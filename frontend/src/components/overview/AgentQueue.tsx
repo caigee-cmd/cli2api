@@ -425,6 +425,7 @@ export function AgentQueue({
     msgAt: 0,
     mounted: false,
   })
+  // oxlint-disable-next-line react/purity -- transition timestamps are sampled once per render by design
   const real = typeof performance !== 'undefined' ? performance.now() : 0
   {
     const m = mem.current
@@ -468,6 +469,7 @@ export function AgentQueue({
     }
   }
   const [announce, setAnnounce] = useState('')
+  // oxlint-disable-next-line react-hooks/exhaustive-deps -- announce must pick up ref-mutated messages on every render
   useEffect(() => {
     mem.current.mounted = true
     if (mem.current.msg && mem.current.msg !== announce) setAnnounce(mem.current.msg)
@@ -611,7 +613,7 @@ export function AgentQueue({
   useEffect(() => {
     let raf = 0
     let visible = true
-    let last = performance.now()
+    let last = 0
     let lastClock = 0
     let shownMax = live.current.ymax
     rootRef.current?.style.setProperty('--ui-agqc-ymax', String(shownMax))
@@ -706,7 +708,7 @@ export function AgentQueue({
   useLayoutEffect(() => {
     const h = popRef.current?.offsetHeight
     if (h && Math.abs(h - popH) > 1) setPopH(h)
-  })
+  }, [wantOpen, popH])
 
   const walkOrder = [
     ...runningAll.filter((j) => j.worker !== undefined && slotOf.has(j.worker)).sort((a, b) => slotOf.get(a.worker!)! - slotOf.get(b.worker!)!),
