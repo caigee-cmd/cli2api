@@ -487,8 +487,8 @@ func TestParseModelsReadsMapCatalog(t *testing.T) {
 		"version":"1.0",
 		"ttlSeconds":300,
 		"providers":[{"providerId":"minimax","config":{"models":{
-			"MiniMax-M3":{"name":"M3","attachment":true,"reasoning":true,"tool_call":true,"limit":{"context":512000,"output":128000},"modalities":{"input":["text","image","video"],"output":["text"]}},
-			"MiniMax-M3.1-Flash":{"name":"M3.1 Flash","attachment":true,"reasoning":true,"tool_call":true,"limit":{"context":512000,"output":128000},"modalities":{"input":["text","image"],"output":["text"]}}
+			"MiniMax-M3":{"name":"M3","attachment":true,"reasoning":true,"tool_call":true,"limit":{"context":512000,"output":128000},"modalities":{"input":["text","image","video"],"output":["text"]},"thinking_config":{"mode":"switchable","default_value":"true"},"variants":{"none-thinking":{"thinking":{"type":"disabled"}},"thinking":{"thinking":{"type":"adaptive"}}}},
+			"MiniMax-M3.1-Flash":{"name":"M3.1 Flash","attachment":true,"reasoning":true,"tool_call":true,"limit":{"context":512000,"output":128000},"modalities":{"input":["text","image"],"output":["text"]},"thinking_config":{"mode":"forced_on"},"variants":{"none-thinking":{"thinking":{"type":"disabled"}},"thinking":{"thinking":{"type":"adaptive"}}}}
 		}}}]
 	}`)
 	models, err := parseModels(raw)
@@ -502,6 +502,14 @@ func TestParseModelsReadsMapCatalog(t *testing.T) {
 	if models[0].NativeModel != "MiniMax-M3" || models[1].NativeModel != "MiniMax-M3.1-Flash" {
 		t.Fatalf("model order = %+v", models)
 	}
+	m3 := models[0].Capabilities
+	if !m3.Reasoning || !m3.CanDisableThinking || m3.ReasoningDefault != "none" || strings.Join(m3.ReasoningOptions, ",") != "none,medium" || m3.ReasoningType != "toggle" {
+		t.Fatalf("M3 reasoning caps = %+v", m3)
+	}
+	flash := models[1].Capabilities
+	if !flash.Reasoning || flash.CanDisableThinking || flash.ReasoningDefault != "max" || strings.Join(flash.ReasoningOptions, ",") != "low,medium,high,xhigh,max" || flash.ReasoningType != "effort" {
+		t.Fatalf("M3.1 reasoning caps = %+v", flash)
+	}
 	for _, model := range models {
 		if !model.Capabilities.Tools || !model.Capabilities.Images {
 			t.Fatalf("capabilities = %+v", model.Capabilities)
@@ -509,6 +517,239 @@ func TestParseModelsReadsMapCatalog(t *testing.T) {
 		if model.Capabilities.ContextWindow != 512000 || model.Capabilities.MaxOutput != 128000 {
 			t.Fatalf("limits = %+v", model.Capabilities)
 		}
+	}
+}
+
+func TestApplyReasoning(t *testing.T) {
+	cases := []struct {
+		name       string
+		model      string
+		req        translate.ChatRequest
+		wantLevel  string
+		wantThink  string
+		wantEffort string
+	}{
+		{name: "M3 default off", model: "MiniMax-M3", wantLevel: "none", wantThink: "disabled"},
+		{name: "M3 depth request becomes adaptive", model: "MiniMax-M3", req: translate.ChatRequest{ReasoningEffort: json.RawMessage(`"high"`)}, wantLevel: "medium", wantThink: "adaptive"},
+		{name: "M3 explicit off", model: "MiniMax-M3", req: translate.ChatRequest{ReasoningEffort: json.RawMessage(`"none"`)}, wantLevel: "none", wantThink: "disabled"},
+		{name: "Flash default max", model: "MiniMax-M3.1-Flash", wantLevel: "max", wantThink: "adaptive", wantEffort: "max"},
+		{name: "Flash low", model: "MiniMax-M3.1-Flash", req: translate.ChatRequest{ReasoningEffort: json.RawMessage(`"low"`)}, wantLevel: "low", wantThink: "adaptive", wantEffort: "low"},
+		{name: "Flash none clamps to low", model: "MiniMax-M3.1-Flash", req: translate.ChatRequest{ReasoningEffort: json.RawMessage(`"none"`)}, wantLevel: "low", wantThink: "adaptive", wantEffort: "low"},
+		{name: "Flash thinking budget", model: "MiniMax-M3.1-Flash", req: translate.ChatRequest{Thinking: json.RawMessage(`{"type":"enabled","budget_tokens":16384}`)}, wantLevel: "high", wantThink: "adaptive", wantEffort: "high"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.req
+			req.Model = tc.model
+			req.Messages = []translate.ChatMessage{{Role: "user", Content: "hi"}}
+			body, err := buildChatBody(req, tc.model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			level := applyReasoning(body, req, staticModelCapabilities(tc.model))
+			if level != tc.wantLevel {
+				t.Fatalf("level = %q want %q body=%#v", level, tc.wantLevel, body)
+			}
+			thinking, _ := body["thinking"].(map[string]any)
+			if thinking["type"] != tc.wantThink {
+				t.Fatalf("thinking = %#v", body["thinking"])
+			}
+			if tc.wantEffort != "" {
+				output, _ := body["output_config"].(map[string]any)
+				if output["effort"] != tc.wantEffort {
+					t.Fatalf("output_config = %#v", body["output_config"])
+				}
+			} else if _, ok := body["output_config"]; ok {
+				t.Fatalf("unexpected output_config = %#v", body["output_config"])
+			}
+		})
+	}
+}
+
+func TestChatNonStreamThinking(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case modelsPath:
+			_, _ = io.WriteString(w, `{"models":[{"id":"MiniMax-M3","reasoning":true,"thinking_config":{"mode":"switchable"}}]}`)
+		case messagesPath:
+			body, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			_ = json.Unmarshal(body, &payload)
+			thinking, _ := payload["thinking"].(map[string]any)
+			if thinking["type"] != "adaptive" {
+				t.Errorf("thinking body = %#v", payload["thinking"])
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"model":"MiniMax-M3","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"answer"}],"usage":{"input_tokens":3,"output_tokens":2,"output_tokens_details":{"thinking_tokens":1}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server.URL, server.URL)
+	outcome, err := client.ChatNonStream(context.Background(), "acct-1", translate.ChatRequest{
+		Model: "MiniMax-M3", ReasoningEffort: json.RawMessage(`"medium"`),
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Reasoning != "plan" || outcome.Content != "answer" || outcome.ReasoningLevel != "medium" {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+}
+
+func TestChatStreamReasoning(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case modelsPath:
+			_, _ = io.WriteString(w, `{"models":[{"id":"MiniMax-M3","reasoning":true,"thinking_config":{"mode":"switchable"}}]}`)
+		case messagesPath:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, strings.Join([]string{
+				"event: message_start",
+				`data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":4}}}`,
+				"",
+				"event: content_block_delta",
+				`data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"think"}}`,
+				"",
+				"event: content_block_delta",
+				`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"}}`,
+				"",
+				"event: message_delta",
+				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2,"output_tokens_details":{"thinking_tokens":3}}}`,
+				"",
+				"event: message_stop",
+				`data: {"type":"message_stop"}`,
+				"",
+			}, "\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server.URL, server.URL)
+	resp, resolved, err := client.ChatStream(context.Background(), "acct-1", translate.ChatRequest{
+		Model: "minimaxcode/MiniMax-M3", ReasoningEffort: json.RawMessage(`"medium"`),
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(raw)
+	if resolved.ReasoningLevel != "medium" {
+		t.Fatalf("resolved = %+v", resolved)
+	}
+	if !strings.Contains(body, `"reasoning_content":"think"`) || !strings.Contains(body, `"content":"hello"`) {
+		t.Fatalf("stream reasoning/content missing: %s", body)
+	}
+	if !strings.Contains(body, `"reasoning_tokens":3`) || !strings.Contains(body, `"finish_reason":"stop"`) {
+		t.Fatalf("stream reasoning usage missing: %s", body)
+	}
+	if strings.Contains(body, "minimaxcode/MiniMax-M3") || !strings.Contains(body, `"model":"MiniMax-M3"`) {
+		t.Fatalf("stream model = %s", body)
+	}
+}
+
+func TestQuotaReadsCredits(t *testing.T) {
+	membershipCalled := false
+	detailsCalled := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case membershipPath:
+			membershipCalled = true
+			if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer tok" {
+				t.Errorf("membership request method/auth = %s/%q", r.Method, r.Header.Get("Authorization"))
+			}
+			_, _ = io.WriteString(w, `{"plan_type":1,"plan_name":"Free","subscription_type":"none","expires_at":0,"has_token_plan":false,"op_credit_summary":{"total_remaining_amount":"2599.694","purchased_remaining_amount":"0","free_remaining_amount":"2599.694"},"base_resp":{"status_code":0,"status_msg":"success"}}`)
+		case creditDetailsPath:
+			detailsCalled = true
+			if r.Method != http.MethodGet {
+				t.Errorf("credit details method = %s", r.Method)
+			}
+			_, _ = io.WriteString(w, `{"details":[{"credit_type":2,"granted_amount":"400.00","remaining_amount":"400.00","consumed_amount":"0.00","granted_at_ms":1795914040140,"expire_at_ms":1798473600000},{"credit_type":2,"granted_amount":"2200.00","remaining_amount":"2199.69","consumed_amount":"0.31","granted_at_ms":1795914040140,"expire_at_ms":1798387200000}],"total_count":2,"base_resp":{"status_code":0,"status_msg":"ok"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server.URL, server.URL)
+	quota, err := client.Quota(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !membershipCalled || !detailsCalled {
+		t.Fatalf("endpoints called membership=%v details=%v", membershipCalled, detailsCalled)
+	}
+	if quota.ProviderID != ProviderID || quota.Plan != "Free" || quota.Unit != "积分" {
+		t.Fatalf("quota identity = %+v", quota)
+	}
+	if quota.Remaining != 2599.694 || quota.Total != 2600 || quota.Used != 0.31 {
+		t.Fatalf("quota values = %+v", quota)
+	}
+	if len(quota.Packages) != 2 || quota.ExpiresAt != 1798387200 || quota.ExpiringRemain != 2199.69 {
+		t.Fatalf("quota packages = %+v expires=%d expiring=%v", quota.Packages, quota.ExpiresAt, quota.ExpiringRemain)
+	}
+	if len(quota.Windows) != 1 || quota.Windows[0].Label != "积分余额" || quota.Windows[0].Remaining != 2599.694 {
+		t.Fatalf("quota windows = %+v", quota.Windows)
+	}
+}
+
+func TestQuotaGlobalFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != membershipPath {
+			t.Fatalf("unexpected path = %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server.URL, server.URL)
+	quota, err := client.Quota(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if quota.Plan != "MiniMax Code" || len(quota.Windows) != 1 || quota.Remaining != 0 {
+		t.Fatalf("global fallback = %+v", quota)
+	}
+}
+
+func TestQuotaRefreshesUnauthorizedToken(t *testing.T) {
+	membershipCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case membershipPath:
+			membershipCalls++
+			if membershipCalls == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer new-token" {
+				t.Errorf("retry authorization = %q", r.Header.Get("Authorization"))
+			}
+			_, _ = io.WriteString(w, `{"plan_name":"Free","op_credit_summary":{"total_remaining_amount":"10"},"base_resp":{"status_code":0}}`)
+		case creditDetailsPath:
+			_, _ = io.WriteString(w, `{"details":[],"base_resp":{"status_code":0}}`)
+		case tokenPath:
+			_, _ = io.WriteString(w, `{"access_token":"new-token","refresh_token":"new-refresh","expires_in":3600}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server.URL, server.URL)
+	quota, err := client.Quota(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if membershipCalls != 2 || quota.Remaining != 10 || quota.Total != 10 {
+		t.Fatalf("quota = %+v membershipCalls=%d", quota, membershipCalls)
 	}
 }
 

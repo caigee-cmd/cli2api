@@ -429,7 +429,7 @@ var MiniMaxCode = ProviderDescriptor{
 	AuthTypes:         []AuthType{AuthOAuth},
 	CredentialFormats: []string{"minimaxcode-oauth-v1"},
 	Capabilities: ProviderCapabilities{
-		Chat: true, Stream: true, Tools: true, Images: true, Reasoning: false,
+		Chat: true, Stream: true, Tools: true, Images: true, Reasoning: true,
 		ModelCatalog: true, Usage: true, Login: true, BrowserLogin: true,
 		PATLogin: false, ImportExport: true,
 	},

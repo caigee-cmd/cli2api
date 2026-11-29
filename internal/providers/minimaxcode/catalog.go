@@ -171,7 +171,55 @@ func parseModelCapabilities(model map[string]any) providers.ModelCapabilities {
 		capabilities.ContextWindow = intValue(limit["context"])
 		capabilities.MaxOutput = intValue(limit["output"])
 	}
+	if reasoning, ok := model["reasoning"].(bool); ok {
+		capabilities.Reasoning = reasoning
+	}
+	applyThinkingCapabilities(&capabilities, model)
 	return capabilities
+}
+
+// applyThinkingCapabilities translates the product catalog's thinking_config
+// into the gateway's neutral reasoning vocabulary. MiniMax has two distinct
+// modes:
+//   - switchable (MiniMax-M3): thinking defaults off and can be turned on with
+//     {"type":"adaptive"} or off with {"type":"disabled"}.
+//   - forced_on (MiniMax-M3.1-Flash): thinking is always on and its depth is
+//     selected through output_config.effort; a disabled request is rejected by
+//     the upstream.
+//
+// Do not expose a depth ladder for a switchable model: the upstream treats
+// every non-none effort as plain adaptive thinking, so advertising high or max
+// would promise a depth the model does not provide.
+func applyThinkingCapabilities(capabilities *providers.ModelCapabilities, model map[string]any) {
+	config, _ := model["thinking_config"].(map[string]any)
+	mode := strings.ToLower(jsonStr(config, "mode"))
+	switch mode {
+	case "switchable":
+		capabilities.Reasoning = true
+		capabilities.CanDisableThinking = true
+		capabilities.ReasoningOptions = []string{"none", "medium"}
+		capabilities.ReasoningDefault = "none"
+		capabilities.ReasoningType = "toggle"
+		capabilities.ReasoningWire = providers.ReasoningWireThinking
+	case "forced_on":
+		capabilities.Reasoning = true
+		capabilities.CanDisableThinking = false
+		capabilities.ReasoningOptions = []string{"low", "medium", "high", "xhigh", "max"}
+		capabilities.ReasoningDefault = "max"
+		capabilities.ReasoningType = "effort"
+		capabilities.ReasoningWire = providers.ReasoningWireNested
+	case "disabled":
+		capabilities.Reasoning = false
+	default:
+		// Older catalog entries may omit thinking_config. Keep the explicit
+		// reasoning flag from the payload, but do not invent a depth ladder.
+		if capabilities.Reasoning {
+			capabilities.ReasoningOptions = []string{"medium"}
+			capabilities.ReasoningDefault = "medium"
+			capabilities.ReasoningType = "toggle"
+			capabilities.ReasoningWire = providers.ReasoningWireThinking
+		}
+	}
 }
 
 func anyList(raw any) []string {
@@ -211,26 +259,57 @@ func staticModels() []providers.ModelInfo {
 	models := make([]providers.ModelInfo, 0, len(knownModels))
 	for _, id := range knownModels {
 		models = append(models, providers.ModelInfo{
-			NativeModel: id, PublicModel: id, DisplayName: id,
-			Capabilities: providers.ModelCapabilities{
-				Tools: true, Images: true, ContextWindow: 512000, MaxOutput: 128000,
-			},
+			NativeModel: id, PublicModel: id, DisplayName: staticDisplayName(id),
+			Capabilities: staticModelCapabilities(id),
 		})
 	}
 	return models
 }
 
-func normalizedModelKey(snapshot []providers.ModelInfo, requested string) (string, bool) {
+func staticDisplayName(id string) string {
+	switch id {
+	case "MiniMax-M3":
+		return "M3"
+	case "MiniMax-M3.1-Flash":
+		return "M3.1-Flash"
+	default:
+		return id
+	}
+}
+
+func staticModelCapabilities(id string) providers.ModelCapabilities {
+	caps := providers.ModelCapabilities{
+		Tools: true, Images: true, ContextWindow: 512000, MaxOutput: 128000,
+	}
+	switch id {
+	case "MiniMax-M3":
+		caps.Reasoning = true
+		caps.CanDisableThinking = true
+		caps.ReasoningOptions = []string{"none", "medium"}
+		caps.ReasoningDefault = "none"
+		caps.ReasoningType = "toggle"
+		caps.ReasoningWire = providers.ReasoningWireThinking
+	case "MiniMax-M3.1-Flash":
+		caps.Reasoning = true
+		caps.ReasoningOptions = []string{"low", "medium", "high", "xhigh", "max"}
+		caps.ReasoningDefault = "max"
+		caps.ReasoningType = "effort"
+		caps.ReasoningWire = providers.ReasoningWireNested
+	}
+	return caps
+}
+
+func normalizedModelInfo(snapshot []providers.ModelInfo, requested string) (providers.ModelInfo, bool) {
 	want := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(requested), ProviderID+"/"))
 	if want == "" {
-		return "", false
+		return providers.ModelInfo{}, false
 	}
 	for _, info := range snapshot {
 		if strings.ToLower(info.NativeModel) == want || strings.ToLower(info.PublicModel) == want {
-			return info.NativeModel, true
+			return info, true
 		}
 	}
-	return "", false
+	return providers.ModelInfo{}, false
 }
 
 func jsonStr(payload map[string]any, key string) string {
