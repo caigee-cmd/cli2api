@@ -324,7 +324,15 @@ func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver Aggregati
 		if len(text) > 0 {
 			targets, err := accounts.ClassifierTargets(agg.ID, agg.Document, catalog)
 			if err == nil {
-				labels = e.ClassifyIntent(ctx, targets, text)
+				classifyCtx := ctx
+				// Classifiers run before the request-level allowed-provider context
+				// is installed. Give them the same non-aggregation grants so a
+				// provider-scoped key cannot send the user's text to an out-of-scope
+				// provider merely because it appears in the pipeline.
+				if !accounts.IsAggregationOnly(grants) && len(grants) > 0 {
+					classifyCtx = WithAllowedProviders(ctx, grants)
+				}
+				labels = e.ClassifyIntent(classifyCtx, targets, text)
 			}
 		}
 		compiled, seats, _, err := accounts.CompilePipeline(agg, catalog, text, labels, allowed)
@@ -359,18 +367,33 @@ func (e ChatExecutor) oneIntent(ctx context.Context, target accounts.ClassifierT
 	ctx, cancel := context.WithTimeout(context.WithValue(ctx, intentCallKey{}, true), 8*time.Second)
 	defer cancel()
 	model := target.Provider + "/" + target.Model
-	region := strings.ToLower(strings.TrimSpace(target.Region))
-	if region != "" && region != "global" && region != "gl" {
-		model = target.Provider + "-" + region + "/" + target.Model
+	region := accounts.NormalizeRegion(target.Region)
+	if region != "" {
+		suffix := region
+		if region == "global" {
+			suffix = "gl"
+		}
+		model = target.Provider + "-" + suffix + "/" + target.Model
 	}
-	result, err := e.ChatNonStream(ctx, translate.ChatRequest{
+	request := translate.ChatRequest{
 		Model: model,
 		Messages: []translate.ChatMessage{
 			{Role: "system", Content: "Reply with only the path label."},
 			{Role: "user", Content: text},
 		},
 		MaxTokens: json.RawMessage("32"),
-	}, "", "")
+	}
+	// ChatNonStream is the already-prepared request entry point: it expects a
+	// bare model plus an explicit provider/region filter. oneIntent builds the
+	// provider-prefixed spelling to keep the classifier target unambiguous, so
+	// resolve that prefix back into filters here. Passing the prefixed string
+	// straight through makes every account look unable to serve the model and
+	// silently disables AI branch classification.
+	providerFilter, modelRegion := ResolveProviderFilter(&request, true)
+	if modelRegion != "" {
+		ctx = WithRegionFilter(ctx, modelRegion)
+	}
+	result, err := e.ChatNonStream(ctx, request, "", providerFilter)
 	if err != nil {
 		return "", err
 	}

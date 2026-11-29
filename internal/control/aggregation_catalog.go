@@ -146,18 +146,21 @@ func resolveAggregationCatalogMembers(agg accounts.Aggregation, index map[string
 		if key == "" {
 			continue
 		}
-		var picked map[string]any
 		for _, candidate := range index[key] {
-			if member.Region == "" || accountServesRegion(member.Region, EntryModelRegions(candidate)) {
-				picked = candidate
-				break
+			if member.Region != "" && !accountServesRegion(member.Region, EntryModelRegions(candidate)) {
+				continue
 			}
+			id, _ := candidate["id"].(string)
+			if strings.TrimSpace(id) == "" {
+				continue
+			}
+			// A region-wide member can fail over to the same model in several
+			// regions. Keep every candidate so the advertised capability
+			// intersection covers all of them, and so no regional duplicate of a
+			// hidden member leaks back into the logical model list. IDs may repeat
+			// across those rows; the hidden set below naturally deduplicates them.
+			resolved = append(resolved, aggregationCatalogMember{id: id, entry: candidate})
 		}
-		if picked == nil {
-			continue
-		}
-		id, _ := picked["id"].(string)
-		resolved = append(resolved, aggregationCatalogMember{id: id, entry: picked})
 	}
 	return resolved
 }

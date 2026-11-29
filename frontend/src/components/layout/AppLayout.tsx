@@ -53,7 +53,6 @@ export function AppLayout() {
               : wide
                 ? 'w-full px-3 pb-6 pt-3 sm:px-4 lg:px-5 lg:pb-8 lg:pt-4'
                 : 'mx-auto w-full max-w-[1480px] px-4 pb-12 pt-5 sm:px-6 lg:px-8 lg:pb-16 lg:pt-6'}>
-            
               <Suspense fallback={<RouteFallback />}>
                 <div key={location.pathname} className={fillsViewport ? 'flex min-h-0 flex-1 flex-col' : undefined}>
                   <Outlet />

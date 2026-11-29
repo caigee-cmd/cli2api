@@ -74,6 +74,28 @@ func TestMergeAggregationModelsResolvesMemberByProvider(t *testing.T) {
 	}
 }
 
+func TestMergeAggregationModelsUsesAllRegionCandidates(t *testing.T) {
+	models := []map[string]any{
+		{"id": "glm", "provider": "qoder", "regions": []string{"cn"}, "catalog_context_length": 128000, "max_output_tokens": 32000, "supports_images": true},
+		{"id": "glm", "provider": "qoder", "regions": []string{"global"}, "catalog_context_length": 200000, "max_output_tokens": 64000, "supports_images": false},
+	}
+	list := aggregationCatalogLister{{
+		ID: "pool", Name: "Pool", Enabled: true,
+		Members: []accounts.AggregationMember{{Provider: "qoder", Model: "glm"}},
+	}}
+	got := MergeAggregationModels(context.Background(), list, models)
+	if len(got) != 1 || got[0]["id"] != "pool" {
+		t.Fatalf("both regional rows should be hidden behind one logical ID, got %#v", got)
+	}
+	entry := got[0]
+	if entry["catalog_context_length"] != 128000 || entry["max_output_tokens"] != 32000 {
+		t.Fatalf("capabilities ignored one region: %#v", entry)
+	}
+	if entry["supports_images"] != false {
+		t.Fatalf("supports_images must be the intersection of both regions: %#v", entry)
+	}
+}
+
 func TestMergeAggregationModelsStaysConservativeAcrossMembers(t *testing.T) {
 	models := []map[string]any{
 		{

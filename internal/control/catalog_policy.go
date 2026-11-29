@@ -322,7 +322,12 @@ func ModelServedByAccounts(entry map[string]any, identity auth.Identity, pool []
 	if strings.TrimSpace(provider) == "" {
 		return true
 	}
-	if !identity.AllowsProvider(provider) {
+	// An aggregation-only key reaches real providers through logical models,
+	// not directly. Its catalog view still has to contain every member row that
+	// a connected account serves; otherwise MergeAggregationModels resolves no
+	// members and /v1/models hides the logical models the key exists to call.
+	aggregationOnly := identity.ModelAggregation && accounts.IsAggregationOnly(identity.AllowedProviders)
+	if !aggregationOnly && !identity.AllowsProvider(provider) {
 		return false
 	}
 	regions := EntryModelRegions(entry)
@@ -335,7 +340,7 @@ func ModelServedByAccounts(entry map[string]any, identity auth.Identity, pool []
 		if accounts.NormalizeProviderFamily(account.Provider) != provider {
 			continue
 		}
-		if !identity.AllowsProviderRegion(provider, account.Region) {
+		if !aggregationOnly && !identity.AllowsProviderRegion(provider, account.Region) {
 			continue
 		}
 		if !accountServesRegion(account.Region, regions) {
@@ -567,6 +572,13 @@ func modelAllowKey(id string) string {
 // FilterModelsForIdentity applies grants after loading the shared catalog.
 func FilterModelsForIdentity(identity auth.Identity, models []map[string]any) []map[string]any {
 	if len(identity.AllowedProviders) == 0 {
+		return models
+	}
+	// An aggregation-only grant intentionally names no real provider. The
+	// account allowlist above already decided which real rows can back a
+	// logical member; rejecting their providers here would empty the member
+	// index and make the key's /v1/models response contain no logical models.
+	if identity.ModelAggregation && accounts.IsAggregationOnly(identity.AllowedProviders) {
 		return models
 	}
 	filtered := make([]map[string]any, 0, len(models))

@@ -222,25 +222,44 @@ export function validatePipeline(doc: PipelineDocument, selfId: string): Pipelin
 
 export function selectedAccountIds(step: PipelineStep): string[] {
   const ids = (step.account_ids ?? []).map((id) => id.trim()).filter(Boolean)
-  if (ids.length) return ids
+  if (ids.length) return [...new Set(ids)]
   const one = step.account_id?.trim()
   return one ? [one] : []
 }
 
-export function accountRangePending(doc: PipelineDocument): boolean {
-  let pending = false
-  const walk = (steps: PipelineStep[]) => {
-    for (const step of steps) {
-      if (step.kind === 'member' && selectedAccountIds(step).length > 1) pending = true
-      for (const path of step.paths ?? []) walk(path.steps)
-    }
-  }
-  walk(doc.steps)
-  return pending
+export function canonicalDocument(doc: PipelineDocument): PipelineDocument {
+  return { version: 1, steps: canonicalSteps(doc.steps) }
 }
 
-export function canonicalDocument(doc: PipelineDocument): PipelineDocument {
-  return { version: 1, steps: doc.steps.map(cleanStep) }
+// A member node can pin several accounts in check order. The API models each
+// concrete account as its own seat, so expand here instead of silently saving
+// only the first account (which used to change the route to provider-wide).
+function canonicalSteps(steps: PipelineStep[]): PipelineStep[] {
+  return steps.flatMap(canonicalStep)
+}
+
+function canonicalStep(step: PipelineStep): PipelineStep[] {
+  if (step.kind === 'member') {
+    const single = cleanStep(step)
+    const ids = selectedAccountIds(step)
+    if (ids.length <= 1) return [single]
+    return ids.map((accountID, index) => ({
+      ...single,
+      id: `${single.id || 'member'}-acct${index + 1}`,
+      account_id: accountID,
+    }))
+  }
+  if (step.kind === 'branch') {
+    const single = cleanStep(step)
+    return [{
+      ...single,
+      paths: (step.paths ?? []).map((path, pathIndex) => ({
+        ...(single.paths?.[pathIndex] ?? { id: path.id, label: path.label, steps: [] }),
+        steps: canonicalSteps(path.steps),
+      })),
+    }]
+  }
+  return [cleanStep(step)]
 }
 
 export function previewPathStatus(doc: PipelineDocument, pathLabel: string): Record<string, 'skipped'> {

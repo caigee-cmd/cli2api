@@ -261,12 +261,19 @@ func (a *Aggregations) Resolve(ctx context.Context, id string, allowedProviders 
 	}
 	members := make([]accounts.AggregationMember, 0, len(agg.Members))
 	for _, member := range agg.Members {
-		if allowedProviders != nil && !allowedProviders[member.Provider] {
+		provider := accounts.NormalizeProviderFamily(member.Provider)
+		if raw := strings.ToLower(strings.TrimSpace(member.Provider)); raw == "" {
+			provider = ""
+		}
+		if allowedProviders != nil && !allowedProviders[provider] {
 			continue
+		}
+		if provider != "" {
+			member.Provider = provider
 		}
 		members = append(members, member)
 	}
-	if len(members) == 0 {
+	if len(members) == 0 && strings.TrimSpace(agg.Document) == "" {
 		return accounts.Aggregation{}, ErrAggregationNotFound
 	}
 	// Stable priority order; DoS-safe cap even if a stale row has more members.

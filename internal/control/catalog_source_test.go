@@ -385,6 +385,34 @@ func TestAggregateModelEntriesFoldsProviderAliases(t *testing.T) {
 	}
 }
 
+func TestAggregationOnlyKeyKeepsMemberCatalogRows(t *testing.T) {
+	models := []map[string]any{
+		{"id": "glm-5.2", "provider": "qoder", "regions": []string{"global"}},
+		{"id": "glm-5.3", "provider": "workbuddy", "regions": []string{"cn"}},
+	}
+	pool := []AccountModelAllow{
+		{Provider: "qoder", Region: "global", ModelsRestricted: true, EnabledModels: []string{"glm-5.2"}},
+		{Provider: "workbuddy", Region: "cn", ModelsRestricted: true, EnabledModels: []string{"glm-5.3"}},
+	}
+	identity := auth.Identity{Kind: auth.KindKey, AllowedProviders: []string{"aggregation"}, ModelAggregation: true}
+	visible := FilterModelsByAccountAllow(models, identity, pool)
+	visible = FilterModelsForIdentity(identity, visible)
+	if len(visible) != 2 {
+		t.Fatalf("aggregation-only key lost its member rows: %#v", visible)
+	}
+	list := aggregationCatalogLister{{
+		ID: "pool", Name: "Pool", Enabled: true,
+		Members: []accounts.AggregationMember{{Provider: "qoder", Model: "glm-5.2"}},
+	}}
+	got := MergeAggregationModels(context.Background(), list, visible)
+	if aggregationTestEntry(got, "pool") == nil {
+		t.Fatalf("logical model was hidden from its own key: %#v", got)
+	}
+	if aggregationTestEntry(got, "glm-5.2") != nil {
+		t.Fatalf("member row leaked beside the logical model: %#v", got)
+	}
+}
+
 func TestFilterModelsForIdentityDropsDisallowedProviderAndRegion(t *testing.T) {
 	models := []map[string]any{
 		{"id": "glm-5.2", "provider": "qoder", "regions": []string{"cn"}},

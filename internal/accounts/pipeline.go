@@ -155,7 +155,48 @@ func parsePipeline(document string) (pipelineDoc, error) {
 	if len(doc.Steps) == 0 {
 		return pipelineDoc{}, fmt.Errorf("aggregation document has no steps")
 	}
+	normalizePipelineSteps(doc.Steps)
 	return doc, nil
+}
+
+// normalizePipelineSteps makes the stored document and the live compiler
+// agree on provider/region/model spelling. A hand-written API document can
+// otherwise carry "Qoder" or "qoder/glm" while every catalog and route item
+// uses the bare canonical model, which would compile to a seat no account
+// can serve.
+func normalizePipelineSteps(steps []pipelineStep) {
+	for i := range steps {
+		step := &steps[i]
+		switch step.Kind {
+		case "member":
+			step.AccountID = strings.TrimSpace(step.AccountID)
+			rawProvider := strings.ToLower(strings.TrimSpace(step.Provider))
+			if rawProvider != "" {
+				step.Provider = NormalizeProviderFamily(rawProvider)
+			}
+			step.Region = strings.ToLower(strings.TrimSpace(step.Region))
+			if strings.TrimSpace(step.Model) != "" {
+				step.Model = normalizeAggregationModel(rawProvider, step.Region, step.Model)
+			}
+		case "group":
+			step.AggregationID = strings.ToLower(strings.TrimSpace(step.AggregationID))
+		case "branch":
+			if step.Classifier != nil {
+				rawProvider := strings.ToLower(strings.TrimSpace(step.Classifier.Provider))
+				if rawProvider != "" {
+					step.Classifier.Provider = NormalizeProviderFamily(rawProvider)
+				}
+				step.Classifier.Region = strings.ToLower(strings.TrimSpace(step.Classifier.Region))
+				if strings.TrimSpace(step.Classifier.Model) != "" {
+					step.Classifier.Model = normalizeAggregationModel(rawProvider, step.Classifier.Region, step.Classifier.Model)
+				}
+			}
+			for j := range step.Paths {
+				normalizePipelineSteps(step.Paths[j].Steps)
+			}
+			normalizePipelineSteps(step.Fallback)
+		}
+	}
 }
 
 func collectSteps(self string, steps []pipelineStep, depth int, stack map[string]bool, catalog map[string]Aggregation, seq *int) ([]AggregationMember, error) {
@@ -357,13 +398,16 @@ func openGroup(self string, step pipelineStep, depth int, stack map[string]bool,
 }
 
 func leafMember(step pipelineStep, seq *int) (AggregationMember, error) {
-	if strings.TrimSpace(step.Provider) == "" || strings.TrimSpace(step.Model) == "" {
+	rawProvider := strings.ToLower(strings.TrimSpace(step.Provider))
+	model := strings.TrimSpace(step.Model)
+	if rawProvider == "" || model == "" {
 		return AggregationMember{}, fmt.Errorf("member step %s needs a provider and a model", step.ID)
 	}
+	region := strings.ToLower(strings.TrimSpace(step.Region))
 	member := AggregationMember{
-		Provider:  step.Provider,
-		Region:    step.Region,
-		Model:     step.Model,
+		Provider:  NormalizeProviderFamily(rawProvider),
+		Region:    region,
+		Model:     normalizeAggregationModel(rawProvider, region, model),
 		AccountID: strings.TrimSpace(step.AccountID),
 		Priority:  *seq,
 		Weight:    weightOf(step.Weight),
@@ -383,20 +427,25 @@ func validateClassifier(c *pipelineClassifier, catalog map[string]Aggregation) e
 	if c == nil {
 		return nil
 	}
-	provider := strings.ToLower(strings.TrimSpace(c.Provider))
+	rawProvider := strings.ToLower(strings.TrimSpace(c.Provider))
 	model := strings.TrimSpace(c.Model)
-	if provider == "" || model == "" {
+	if rawProvider == "" || model == "" {
 		return fmt.Errorf("classifier needs a provider and a model")
 	}
-	if provider == AggregationProvider {
+	provider := NormalizeProviderFamily(rawProvider)
+	if provider == AggregationProvider || rawProvider == AggregationProvider {
+		return fmt.Errorf("classifier must be a concrete model")
+	}
+	if _, ok := catalog[rawProvider]; ok {
 		return fmt.Errorf("classifier must be a concrete model")
 	}
 	if _, ok := catalog[provider]; ok {
 		return fmt.Errorf("classifier must be a concrete model")
 	}
+	region := strings.ToLower(strings.TrimSpace(c.Region))
 	c.Provider = provider
-	c.Model = model
-	c.Region = strings.ToLower(strings.TrimSpace(c.Region))
+	c.Model = normalizeAggregationModel(rawProvider, region, model)
+	c.Region = region
 	return nil
 }
 
@@ -455,7 +504,7 @@ func filterMembers(members []AggregationMember, allowed map[string]bool) []Aggre
 	}
 	out := make([]AggregationMember, 0, len(members))
 	for _, member := range members {
-		if allowed[strings.ToLower(member.Provider)] {
+		if memberProviderAllowed(member.Provider, allowed) {
 			out = append(out, member)
 		}
 	}
@@ -470,7 +519,7 @@ func filterSeats(seats []RouteSeat, allowed map[string]bool) []RouteSeat {
 	for _, seat := range seats {
 		switch seat.Kind {
 		case "member":
-			if allowed[strings.ToLower(seat.Member.Provider)] {
+			if memberProviderAllowed(seat.Member.Provider, allowed) {
 				out = append(out, seat)
 			}
 		case "group":
@@ -482,6 +531,17 @@ func filterSeats(seats []RouteSeat, allowed map[string]bool) []RouteSeat {
 		}
 	}
 	return out
+}
+
+// memberProviderAllowed accepts both a stored provider family and its raw
+// spelling. An empty provider never inherits accounts.NormalizeProviderFamily's
+// qoder default here: an unnamed member must not become an allowed qoder route.
+func memberProviderAllowed(provider string, allowed map[string]bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(provider))
+	if raw == "" {
+		return false
+	}
+	return allowed[raw] || allowed[NormalizeProviderFamily(raw)]
 }
 
 func hasGroup(seats []RouteSeat) bool {

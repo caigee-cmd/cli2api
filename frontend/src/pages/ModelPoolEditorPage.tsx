@@ -51,7 +51,7 @@ import { toast } from '@/lib/toast'
 import { accountProviderLabel } from '@/lib/provider'
 
 const REASONING_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'] as const
-const ID_RE = /^[a-z0-9/-]+$/
+const ID_RE = /^[a-z0-9./-]+$/
 
 const ISSUE_KEY: Record<PipelineIssue, string> = {
   empty: 'modelPoolMembersRequired',
@@ -844,4 +844,3 @@ function accountsForProvider(accounts: AccountRow[], provider: string, region: s
     .filter((account) => !wantedRegion || normalizeRegion(account.region) === wantedRegion)
     .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0) || (a.name || a.id).localeCompare(b.name || b.id))
 }
-

@@ -93,11 +93,19 @@ func buildGenerateRequest(req translate.ChatRequest, model string) ([]byte, erro
 // required and null fails validation.
 func wireSystem(parts []string) any {
 	blocks := make([]map[string]any, 0, len(parts))
-	for i, text := range parts {
+	nonEmpty := 0
+	for _, text := range parts {
+		if strings.TrimSpace(text) != "" {
+			nonEmpty++
+		}
+	}
+	seen := 0
+	for _, text := range parts {
 		if strings.TrimSpace(text) == "" {
 			continue
 		}
-		if i < len(parts)-1 {
+		seen++
+		if seen < nonEmpty {
 			text += "\n"
 		}
 		blocks = append(blocks, map[string]any{"type": "text", "text": text})

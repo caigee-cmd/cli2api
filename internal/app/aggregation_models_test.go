@@ -91,4 +91,20 @@ func TestAggregationKeyModelsListsConfiguredAndAccountAliases(t *testing.T) {
 	if byID["kimi-k2.6"] != nil {
 		t.Fatalf("real model leaked: %v", out)
 	}
+
+	// An aggregation-only key has no real provider grant, but it still has to
+	// see the member row so the logical model can be assembled for its list.
+	only := httptest.NewRequest("GET", "/v1/models", nil)
+	only = only.WithContext(auth.WithIdentity(only.Context(), auth.Identity{
+		Kind: auth.KindKey, KeyID: "k2", ModelAggregation: true, AllowedProviders: []string{"aggregation"},
+	}))
+	filtered := a.filterModelsForIdentity(only, models)
+	out = a.aggregationKeyModels(context.Background(), only, filtered)
+	byID = map[string]map[string]any{}
+	for _, model := range out {
+		byID[model["id"].(string)] = model
+	}
+	if byID["glm-5.2"] == nil || byID["kimi-k2.6"] != nil {
+		t.Fatalf("aggregation-only key list=%v filtered=%v", out, filtered)
+	}
 }
