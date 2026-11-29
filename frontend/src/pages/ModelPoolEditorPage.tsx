@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { Button, Card, Input, Label, NumberField, Separator, TextArea } from '@heroui/react'
-import { ArrowLeft, Plus, TrashSimple } from '@phosphor-icons/react'
+import { ArrowLeft, Check, Plus, TrashSimple } from '@phosphor-icons/react'
 import {
   createAggregation,
   previewAggregation,
@@ -197,12 +197,16 @@ export function ModelPoolEditorPage() {
     commitDoc((current) => moveStep(current, parentPathId, from, to))
   }
 
+  function setReasoningLevels(next: string[]) {
+    setReasoningOptions(next)
+    if (reasoningEffort && !next.includes(reasoningEffort)) setReasoningEffort('')
+  }
+
   function toggleReasoningLevel(level: string) {
     const next = reasoningOptions.includes(level)
       ? reasoningOptions.filter((item) => item !== level)
       : [...reasoningOptions, level]
-    setReasoningOptions(next)
-    if (reasoningEffort && !next.includes(reasoningEffort)) setReasoningEffort('')
+    setReasoningLevels(next)
   }
 
   function formError() {
@@ -558,6 +562,7 @@ export function ModelPoolEditorPage() {
                 onContext={setContextLength}
                 onOutput={setMaxOutput}
                 onToggle={toggleReasoningLevel}
+                onOptions={setReasoningLevels}
                 onEffort={setReasoningEffort}
               />
             </div>
@@ -703,6 +708,7 @@ function CapabilityFields({
   onContext,
   onOutput,
   onToggle,
+  onOptions,
   onEffort,
 }: {
   t: (key: string, vars?: Record<string, string | number>) => string
@@ -714,6 +720,7 @@ function CapabilityFields({
   onContext: (value: number) => void
   onOutput: (value: number) => void
   onToggle: (level: string) => void
+  onOptions: (levels: string[]) => void
   onEffort: (value: string) => void
 }) {
   return (
@@ -741,15 +748,63 @@ function CapabilityFields({
         </NumberField>
       </Field>
       <Field label={t('modelPoolReasoningLevels')} hint={t('modelPoolReasoningLevelsHint')}>
-        <div className="flex flex-wrap gap-2">
-          {REASONING_LEVELS.map((level) => {
-            const selected = reasoningOptions.includes(level)
-            return (
-              <Button key={level} size="sm" variant={selected ? 'secondary' : 'ghost'} aria-pressed={selected} isDisabled={busy} onPress={() => onToggle(level)}>
-                <span className="mono">{level}</span>
-              </Button>
-            )
-          })}
+        <div className="space-y-2">
+          <div className="flex min-h-5 items-center justify-between gap-3">
+            <span className="text-caption text-muted">
+              {reasoningOptions.length
+                ? t('modelPoolReasoningSelected', { n: reasoningOptions.length, total: REASONING_LEVELS.length })
+                : t('modelPoolReasoningEmpty')}
+            </span>
+            <div className="flex shrink-0 items-center gap-3">
+              <button
+                type="button"
+                className="text-caption text-muted underline-offset-2 transition-colors hover:text-foreground hover:underline disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={busy}
+                onClick={() => onOptions([...REASONING_LEVELS])}
+              >
+                {t('modelPoolReasoningSelectAll')}
+              </button>
+              <button
+                type="button"
+                className="text-caption text-muted underline-offset-2 transition-colors hover:text-foreground hover:underline disabled:cursor-not-allowed disabled:opacity-40"
+                disabled={busy || reasoningOptions.length === 0}
+                onClick={() => onOptions([])}
+              >
+                {t('modelPoolReasoningClear')}
+              </button>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2" role="group" aria-label={t('modelPoolReasoningLevels')}>
+            {REASONING_LEVELS.map((level) => {
+              const selected = reasoningOptions.includes(level)
+              return (
+                <label
+                  key={level}
+                  className={`inline-flex select-none items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-caption transition-colors ${
+                    selected ? 'border-accent/50 bg-accent-soft text-foreground' : 'border-hairline bg-surface-secondary/40 text-muted hover:bg-surface-secondary'
+                  } ${busy ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}
+                >
+                  <input
+                    type="checkbox"
+                    className="sr-only"
+                    checked={selected}
+                    disabled={busy}
+                    aria-label={`${t('modelPoolReasoningLevels')} ${level}`}
+                    onChange={() => onToggle(level)}
+                  />
+                  <span
+                    aria-hidden="true"
+                    className={`grid size-3.5 shrink-0 place-items-center rounded border ${
+                      selected ? 'border-accent bg-accent text-accent-foreground' : 'border-foreground/25 bg-transparent'
+                    }`}
+                  >
+                    {selected ? <Check size={10} weight="bold" /> : null}
+                  </span>
+                  <span className="mono">{level}</span>
+                </label>
+              )
+            })}
+          </div>
         </div>
       </Field>
       <Field label={t('modelPoolReasoningDefault')} hint={t('modelPoolReasoningDefaultHint')}>
