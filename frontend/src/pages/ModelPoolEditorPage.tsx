@@ -781,7 +781,7 @@ function CapabilityFields({
                 <label
                   key={level}
                   className={`inline-flex select-none items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-caption transition-colors ${
-                    selected ? 'border-accent/50 bg-accent-soft text-foreground' : 'border-hairline bg-surface-secondary/40 text-muted hover:bg-surface-secondary'
+                    selected ? 'border-accent/50 bg-accent-soft text-foreground' : 'border-foreground/15 bg-surface-secondary/40 text-muted hover:bg-surface-secondary'
                   } ${busy ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}`}
                 >
                   <input
