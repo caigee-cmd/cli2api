@@ -186,7 +186,7 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	if !current.NeedsRefresh(c.now()) {
 		return current, nil
 	}
-	refreshed, err := c.refreshToken(ctx, current)
+	refreshed, err := c.refreshToken(ctx, accountID, current)
 	if err != nil {
 		return Credential{}, err
 	}
@@ -208,7 +208,7 @@ func (c *Client) forceRefresh(ctx context.Context, accountID string) (Credential
 	if err != nil {
 		return Credential{}, err
 	}
-	refreshed, err := c.refreshToken(ctx, current)
+	refreshed, err := c.refreshToken(ctx, accountID, current)
 	if err != nil {
 		return Credential{}, err
 	}
