@@ -248,7 +248,7 @@ func (f fefoQuotaFixture) Quota(context.Context, string) (*providers.QuotaInfo, 
 	return f.info, nil
 }
 
-func TestFetchProviderQuotaPreservesPackageScopeOnlyForWorkBuddy(t *testing.T) {
+func TestFetchProviderQuotaPreservesPackageScopeOnlyForDeclaredProviders(t *testing.T) {
 	ctx := context.Background()
 	store, err := sqlstore.OpenStore(filepath.Join(t.TempDir(), "quota-fixture.db"))
 	if err != nil {
@@ -261,11 +261,11 @@ func TestFetchProviderQuotaPreservesPackageScopeOnlyForWorkBuddy(t *testing.T) {
 	}
 	manager := &Manager{pool: NewPool(nil, nil), store: store}
 	manager.pool.Upsert(Item{ID: account.ID, Provider: "workbuddy", Runtime: "in_process"})
-	for _, providerID := range []string{"workbuddy", "trae", ""} {
+	for _, providerID := range []string{"workbuddy", "minimaxcode", "trae", ""} {
 		t.Run(providerID, func(t *testing.T) {
 			info := &providers.QuotaInfo{
 				ProviderID: providerID, Remaining: 10, Total: 10, FetchedAt: "2026-10-24T00:00:00Z",
-				ExpiresAt: 1792857600, ExpiringRemain: 10,
+				Plan: "Free", ExpiresAt: 1792857600, ExpiringRemain: 10,
 				Packages: []providers.QuotaPackage{
 					{Remain: 10, Size: 10, Scope: accounts.QuotaPackageScopeAccountFEFO, EndsAt: 1792857600, EndTime: "2026-10-25 00:00:00"},
 					{Remain: 5, Size: 5, Unit: "credits", Scope: "work-only"},
@@ -282,17 +282,22 @@ func TestFetchProviderQuotaPreservesPackageScopeOnlyForWorkBuddy(t *testing.T) {
 				if quota == nil {
 					t.Fatal("missing quota snapshot")
 				}
-				if providerID != "workbuddy" {
+				allowsPackages := providerID == "workbuddy" || providerID == "minimaxcode"
+				if !allowsPackages {
 					if len(quota.Packages) != 0 || quota.ExpiresAt != 0 || quota.ExpiringRemain != 0 {
-						t.Fatalf("non-WorkBuddy package metadata leaked through gate: %+v", quota)
+						t.Fatalf("non-package provider metadata leaked through gate: %+v", quota)
 					}
-					continue
-				}
-				if len(quota.Packages) != 3 || quota.Packages[0].Scope != accounts.QuotaPackageScopeAccountFEFO ||
+				} else if len(quota.Packages) != 3 || quota.Packages[0].Scope != accounts.QuotaPackageScopeAccountFEFO ||
 					quota.Packages[1].Scope != "work-only" || quota.Packages[2].Scope != "" ||
 					quota.Packages[0].Unit != "credits" || quota.Packages[0].EndTime != "2026-10-25 00:00:00" ||
 					quota.ExpiresAt != info.ExpiresAt || quota.ExpiringRemain != 10 {
 					t.Fatalf("package facts were not preserved: %+v", quota)
+				}
+				if providerID == "minimaxcode" && quota.Plan != "Free" {
+					t.Fatalf("minimax plan was not preserved: %+v", quota)
+				}
+				if providerID != "codex" && providerID != "kiro" && providerID != "minimaxcode" && quota.Plan != "" {
+					t.Fatalf("plan leaked through gate: %+v", quota)
 				}
 			}
 		})
