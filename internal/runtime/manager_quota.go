@@ -103,16 +103,18 @@ func quotaSnapshotFromInfo(info *providers.QuotaInfo) *QuotaSnapshot {
 		quota.ResourcePackageUnit = info.ResourcePackageUnit
 		quota.ResourcePackageAvailable = info.ResourcePackageAvailable
 	}
-	// Package-expiry detail is currently only produced by WorkBuddy's
-	// get-user-resource packs; keep other providers from leaking a stale or
-	// fabricated expiry into the snapshot.
-	if info.ProviderID == "workbuddy" {
+	// Package-expiry detail is currently produced by WorkBuddy's
+	// get-user-resource packs and MiniMax Code's credit detail endpoint. Keep
+	// other providers from leaking a stale or fabricated expiry into the
+	// snapshot.
+	if info.ProviderID == "workbuddy" || info.ProviderID == "minimaxcode" {
 		quota.ExpiresAt = info.ExpiresAt
 		quota.ExpiringRemain = info.ExpiringRemain
 		quota.Packages = quotaPackagesFromInfo(info.Packages)
 	}
-	// Codex and Kiro report a subscription tier the account card shows.
-	if info.ProviderID == "codex" || info.ProviderID == "kiro" {
+	// Codex, Kiro and MiniMax Code report a subscription tier the account card
+	// shows.
+	if info.ProviderID == "codex" || info.ProviderID == "kiro" || info.ProviderID == "minimaxcode" {
 		quota.Plan = strings.TrimSpace(info.Plan)
 	}
 	return quota
