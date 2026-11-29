@@ -401,7 +401,7 @@ func validateClassifier(c *pipelineClassifier, catalog map[string]Aggregation) e
 }
 
 func classifierKey(c pipelineClassifier) string {
-	return ClassifierTarget{Provider: c.Provider, Region: c.Region, Model: c.Model}.Key()
+	return ClassifierTarget(c).Key()
 }
 
 func walkClassifiers(self string, steps []pipelineStep, depth int, stack map[string]bool, catalog map[string]Aggregation, seen map[string]bool, out *[]ClassifierTarget) error {
