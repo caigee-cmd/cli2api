@@ -188,9 +188,7 @@ func normalizePriceModelID(modelID string) string {
 		id = id[idx+1:]
 	}
 	for _, suffix := range []string{"-sg", "_sg"} {
-		if strings.HasSuffix(id, suffix) {
-			id = strings.TrimSuffix(id, suffix)
-		}
+		id = strings.TrimSuffix(id, suffix)
 	}
 	return id
 }

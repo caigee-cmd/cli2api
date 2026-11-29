@@ -911,10 +911,6 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 	return picked, true
 }
 
-func pickFillFirst(available []Item) Item {
-	return pickFillFirstWithWeight(available, RouteQuery{})
-}
-
 func pickFillFirstWithWeight(available []Item, q RouteQuery) Item {
 	picked := available[0]
 	for _, item := range available[1:] {

@@ -756,7 +756,7 @@ func isInProcessItem(item Item) bool {
 // impossible at that point (bytes are on the wire), so this only records the
 // classified state for the next request's scheduling.
 func (e ChatExecutor) ObserveStreamFailure(accountID string, err error, model string) {
-	if e.Pool == nil || accountID == "" || err == nil || requestContextDone(nil, err) {
+	if e.Pool == nil || accountID == "" || err == nil || requestContextDone(context.TODO(), err) {
 		return
 	}
 	classified := e.classifyInProcessError(err)

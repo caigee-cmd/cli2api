@@ -53,11 +53,13 @@ func TestKeyConcurrencyLimitRejectsTheExtraRequest(t *testing.T) {
 func TestKeyConcurrencyUnlimitedDoesNotCount(t *testing.T) {
 	limits := &KeyInFlight{}
 	identity := auth.Identity{Kind: auth.KindKey, KeyID: "key", MaxInFlight: 0}
-	if !limits.acquire(identity) || !limits.acquire(identity) {
+	first, second := limits.acquire(identity), limits.acquire(identity)
+	if !first || !second {
 		t.Fatal("unlimited keys must not consume a slot")
 	}
 	console := auth.Identity{Kind: auth.KindConsole, MaxInFlight: 1}
-	if !limits.acquire(console) || !limits.acquire(console) {
+	firstConsole, secondConsole := limits.acquire(console), limits.acquire(console)
+	if !firstConsole || !secondConsole {
 		t.Fatal("console traffic must not consume a slot")
 	}
 }

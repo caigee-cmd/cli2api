@@ -405,21 +405,21 @@ func (s *Store) ListRaw(ctx context.Context) ([]accounts.Account, error) {
 		return nil, fmt.Errorf("list accounts: %w", err)
 	}
 	defer rows.Close()
-	var accounts []accounts.Account
+	list := make([]accounts.Account, 0, 64)
 	for rows.Next() {
 		account, err := scanAccount(rows)
 		if err != nil {
 			return nil, fmt.Errorf("scan account: %w", err)
 		}
-		accounts = append(accounts, account)
+		list = append(list, account)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if err := s.loadAccountRoutingList(ctx, accounts); err != nil {
+	if err := s.loadAccountRoutingList(ctx, list); err != nil {
 		return nil, err
 	}
-	return accounts, nil
+	return list, nil
 }
 
 func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAccount) error {
@@ -598,10 +598,72 @@ func (s *Store) loadAccountRouting(ctx context.Context, account *accounts.Accoun
 }
 
 func (s *Store) loadAccountRoutingList(ctx context.Context, list []accounts.Account) error {
+	if len(list) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(list))
+	byID := make(map[string]*accounts.Account, len(list))
 	for i := range list {
-		if err := s.loadAccountRouting(ctx, &list[i]); err != nil {
-			return err
+		id := list[i].ID
+		if id == "" {
+			continue
 		}
+		ids = append(ids, id)
+		byID[id] = &list[i]
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+
+	// One query for aliases and one for enabled models keeps a console refresh
+	// O(1) in SQL round-trips instead of the old two queries per account.
+	rows, err := s.db.QueryContext(ctx, `SELECT account_id, alias, model_id FROM account_model_aliases WHERE account_id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return fmt.Errorf("load model aliases: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var accountID, alias, modelID string
+		if err := rows.Scan(&accountID, &alias, &modelID); err != nil {
+			return fmt.Errorf("scan model alias: %w", err)
+		}
+		account := byID[accountID]
+		if account == nil {
+			continue
+		}
+		if account.ModelAliases == nil {
+			account.ModelAliases = make(map[string]string)
+		}
+		account.ModelAliases[alias] = modelID
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	modelRows, err := s.db.QueryContext(ctx, `SELECT account_id, model_id FROM account_enabled_models WHERE account_id IN (`+placeholders+`) ORDER BY account_id, model_id`, args...)
+	if err != nil {
+		return fmt.Errorf("load enabled models: %w", err)
+	}
+	defer modelRows.Close()
+	for modelRows.Next() {
+		var accountID, modelID string
+		if err := modelRows.Scan(&accountID, &modelID); err != nil {
+			return fmt.Errorf("scan enabled model: %w", err)
+		}
+		if account := byID[accountID]; account != nil {
+			account.EnabledModels = append(account.EnabledModels, modelID)
+		}
+	}
+	if err := modelRows.Err(); err != nil {
+		return err
+	}
+	for i := range list {
+		list[i].ModelsRestricted = len(list[i].EnabledModels) > 0
 	}
 	return nil
 }

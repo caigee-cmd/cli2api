@@ -329,7 +329,6 @@ func (b *Bridge) Checkin(ctx context.Context) (providers.CheckinResult, error) {
 			*bearer = cosyFallback
 			cosyFallback = ""
 			listRaw, _, err = doRequest(checkinCampaignsPath, http.MethodGet, false)
-			items = campaignListFrom(listRaw, err)
 		}
 		if err != nil {
 			// 404 means the credit campaign is not open today; surface as skipped

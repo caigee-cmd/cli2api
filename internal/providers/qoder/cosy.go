@@ -259,10 +259,7 @@ func cosySignPath(rawURL string) string {
 	if err != nil || parsed.Path == "" {
 		return "/"
 	}
-	path := parsed.Path
-	if strings.HasPrefix(path, "/algo") {
-		path = path[len("/algo"):]
-	}
+	path := strings.TrimPrefix(parsed.Path, "/algo")
 	if path == "" {
 		return "/"
 	}

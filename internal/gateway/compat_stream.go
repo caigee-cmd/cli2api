@@ -435,14 +435,14 @@ func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model str
 				if !ok {
 					continue
 				}
-				blockIndex, exists := toolBlocks[index]
+				_, exists := toolBlocks[index]
 				if !exists && delta.Function.Name != "" {
 					if textStarted {
 						if err := closeText(); err != nil {
 							return err
 						}
 					}
-					blockIndex = nextBlock
+					blockIndex := nextBlock
 					nextBlock++
 					toolBlocks[index] = blockIndex
 					callID := delta.ID
@@ -773,16 +773,6 @@ func resolvedCallIndex(output *streamedChatOutput, position int) (int, bool) {
 		return 0, false
 	}
 	return output.resolved[position], true
-}
-
-func accumulatedToolArguments(output *streamedChatOutput, index int) string {
-	if output == nil {
-		return ""
-	}
-	if call := output.toolCalls[index]; call != nil {
-		return call.Arguments
-	}
-	return ""
 }
 
 func sortedBlockIndexes(blocks map[int]int) []int {

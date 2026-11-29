@@ -46,7 +46,7 @@ func InspectMetaReasoningSignature(rawSignature string) (*MetaReasoningSignature
 		return nil, fmt.Errorf("empty Meta reasoning signature")
 	}
 	if len(sig) > MaxMetaReasoningSignatureLen {
-		return nil, fmt.Errorf("Meta reasoning signature exceeds maximum length (%d bytes)", MaxMetaReasoningSignatureLen)
+		return nil, fmt.Errorf("meta reasoning signature exceeds maximum length (%d bytes)", MaxMetaReasoningSignatureLen)
 	}
 	if !strings.HasPrefix(sig, "Q-PaDg") {
 		return nil, fmt.Errorf("invalid Meta reasoning signature: expected Q-PaDg prefix")

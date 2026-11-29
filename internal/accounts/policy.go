@@ -100,7 +100,7 @@ func ValidateAccountProxy(providerID, region, raw string) error {
 	}
 	if descriptor.Runtime == providers.RuntimeChildProcess {
 		if err := proxy.ValidateHTTPOnly(raw); err != nil {
-			return fmt.Errorf("Qoder account proxy: %w", err)
+			return fmt.Errorf("qoder account proxy: %w", err)
 		}
 		return nil
 	}

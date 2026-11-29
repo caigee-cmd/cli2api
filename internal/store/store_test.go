@@ -734,3 +734,58 @@ func TestStorePersistsQuotaAndStatus(t *testing.T) {
 		t.Fatalf("resource-package account state = %+v", stored)
 	}
 }
+
+func TestListRawBatchesAccountRouting(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "routing-batch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+
+	first, err := store.Create(ctx, accounts.CreateAccount{Name: "first", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.Create(ctx, accounts.CreateAccount{Name: "second", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx,
+		`INSERT INTO account_model_aliases (account_id, alias, model_id) VALUES (?, ?, ?), (?, ?, ?)`,
+		first.ID, "fast", "qwen3-coder", second.ID, "smart", "qwen3-max"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx,
+		`INSERT INTO account_enabled_models (account_id, model_id) VALUES (?, ?), (?, ?)`,
+		second.ID, "qwen3-coder", second.ID, "qwen3-max"); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := store.ListRaw(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("accounts = %d, want 2", len(list))
+	}
+	byID := make(map[string]accounts.Account, len(list))
+	for _, account := range list {
+		byID[account.ID] = account
+	}
+	if got := byID[first.ID].ModelAliases["fast"]; got != "qwen3-coder" {
+		t.Fatalf("first alias = %q", got)
+	}
+	if byID[first.ID].ModelsRestricted {
+		t.Fatal("first account should not be model-restricted")
+	}
+	if got := byID[second.ID].ModelAliases["smart"]; got != "qwen3-max" {
+		t.Fatalf("second alias = %q", got)
+	}
+	if got := len(byID[second.ID].EnabledModels); got != 2 {
+		t.Fatalf("second enabled models = %d, want 2", got)
+	}
+	if !byID[second.ID].ModelsRestricted {
+		t.Fatal("second account should be model-restricted")
+	}
+}

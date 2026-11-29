@@ -1130,10 +1130,7 @@ func sigPath(fullURL string) string {
 	if err != nil {
 		return fullURL
 	}
-	path := u.Path
-	if strings.HasPrefix(path, "/algo") {
-		path = path[len("/algo"):]
-	}
+	path := strings.TrimPrefix(u.Path, "/algo")
 	return path
 }
 

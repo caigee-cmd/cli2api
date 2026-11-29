@@ -43,7 +43,6 @@ type streamConverter struct {
 	// per-turn state
 	textStarted      bool
 	reasoningText    strings.Builder
-	reasoningDone    bool
 	toolCalls        map[int]*pendingCall
 	toolOrder        []int
 	finishReason     string
@@ -109,10 +108,7 @@ func scanCodexSSE(body io.Reader, handle func(event, payload string)) {
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-		piece := strings.TrimPrefix(line, "data:")
-		if strings.HasPrefix(piece, " ") {
-			piece = piece[1:]
-		}
+		piece := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
 		if holding && !jsonObjectOpen(data.String()) {
 			flush()
 		}

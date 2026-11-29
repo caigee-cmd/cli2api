@@ -835,7 +835,7 @@ func sanitizeToolChoice(tools, choice json.RawMessage) json.RawMessage {
 	for _, tool := range declared {
 		name, _ := rawJSONString(tool["name"])
 		if name == "" {
-			fn, _ := tool["function"]
+			fn := tool["function"]
 			var function map[string]json.RawMessage
 			if json.Unmarshal(fn, &function) == nil {
 				name, _ = rawJSONString(function["name"])
@@ -888,7 +888,7 @@ func validateToolChoice(tools, choice json.RawMessage) error {
 	for _, tool := range declared {
 		name, _ := rawJSONString(tool["name"])
 		if name == "" {
-			fn, _ := tool["function"]
+			fn := tool["function"]
 			var function map[string]json.RawMessage
 			if json.Unmarshal(fn, &function) == nil {
 				name, _ = rawJSONString(function["name"])
