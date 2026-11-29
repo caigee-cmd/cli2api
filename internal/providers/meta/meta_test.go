@@ -18,11 +18,6 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
-func TestMain(m *testing.M) {
-	acceptTestEndpoint = true
-	m.Run()
-}
-
 type fakeStore struct {
 	mu       sync.Mutex
 	accounts map[string]accounts.Account

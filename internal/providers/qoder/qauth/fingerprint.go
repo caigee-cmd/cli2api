@@ -4,7 +4,6 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"net/http"
-	"net/url"
 	"strings"
 )
 
@@ -74,17 +73,6 @@ func UserAgent(region *RegionConfig) string {
 func UserAgentForURL(rawURL string) string {
 	_ = rawURL
 	return CosyUserAgent
-}
-
-// regionForURL infers the edition from a request URL's host.
-func regionForURL(rawURL string) *RegionConfig {
-	if u, err := url.Parse(rawURL); err == nil {
-		host := strings.ToLower(u.Hostname())
-		if host == "qoder.sh" || strings.HasSuffix(host, ".qoder.sh") {
-			return Global
-		}
-	}
-	return CN
 }
 
 // MachineHostname derives a stable, header-safe hostname for an account so

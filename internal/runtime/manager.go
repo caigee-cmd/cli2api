@@ -96,6 +96,12 @@ type Manager struct {
 	processes      map[string]ManagedProcess
 	restarts       map[string]int
 	restartBackoff map[string]int
+	// startEpoch is bumped under startMu whenever an account is started from
+	// the control path. A recovery goroutine captures its epoch and refuses to
+	// write dead/disabled state after a newer start took ownership, so a stale
+	// recovery cannot clobber a just re-enabled account.
+	startMu        sync.Mutex
+	startEpoch     map[string]uint64
 	recovering     map[string]bool
 	recoverPending map[string]string
 	// recoverUnwindHook runs (tests only) as a recovery goroutine starts unwinding.
@@ -207,6 +213,7 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 		processes:         map[string]ManagedProcess{},
 		restarts:          map[string]int{},
 		restartBackoff:    map[string]int{},
+		startEpoch:        map[string]uint64{},
 		recovering:        map[string]bool{},
 		recoverPending:    map[string]string{},
 		nextPort:          config.BasePort,

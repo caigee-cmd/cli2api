@@ -66,9 +66,11 @@ func dpopKeyPairFor(jwk map[string]string) (*dpopKeyPair, error) {
 	}
 	curve := elliptic.P256()
 	x, y, d := new(big.Int).SetBytes(xRaw), new(big.Int).SetBytes(yRaw), new(big.Int).SetBytes(dRaw)
+	//lint:ignore SA1019 DPoP JWKs arrive as raw P-256 coordinates; crypto/ecdh cannot build the ecdsa key this signer needs.
 	if d.Sign() <= 0 || d.Cmp(curve.Params().N) >= 0 || !curve.IsOnCurve(x, y) {
 		return nil, fmt.Errorf("invalid DPoP JWK key material")
 	}
+	//lint:ignore SA1019 verifying the JWK pair needs the scalar multiplication that crypto/ecdh does not expose for ecdsa keys.
 	wantX, wantY := curve.ScalarBaseMult(dRaw)
 	if wantX.Cmp(x) != 0 || wantY.Cmp(y) != 0 {
 		return nil, fmt.Errorf("DPoP JWK public/private key mismatch")

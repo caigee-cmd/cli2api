@@ -1174,5 +1174,5 @@ func (manager *Manager) restartStuckWorker(id string, probeErr error) {
 	if probeErr != nil {
 		reason = "worker liveness probe failed: " + probeErr.Error()
 	}
-	manager.beginAccountRecovery(id, errors.New(reason))
+	manager.beginAccountRecovery(id, errors.New(reason), manager.currentStartEpoch(id))
 }

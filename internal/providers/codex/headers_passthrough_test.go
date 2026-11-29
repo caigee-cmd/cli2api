@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -46,12 +47,12 @@ func TestWithCodexClientHeadersFilters(t *testing.T) {
 	src := http.Header{}
 	src.Set("X-Codex-Turn-State", "s")
 	src.Set("X-Other", "nope")
-	ctx := providers.WithCodexClientHeaders(nil, src)
+	ctx := providers.WithCodexClientHeaders(context.TODO(), src)
 	got := providers.CodexClientHeadersFromContext(ctx)
 	if got.Get("X-Codex-Turn-State") != "s" || got.Get("X-Other") != "" {
 		t.Fatalf("got=%v", got)
 	}
-	if providers.CodexClientHeadersFromContext(nil) != nil {
+	if providers.CodexClientHeadersFromContext(context.TODO()) != nil {
 		t.Fatal("nil ctx")
 	}
 }

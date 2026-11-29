@@ -328,7 +328,7 @@ func TestChatNonStreamHTTPtest(t *testing.T) {
 			return
 		}
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Basic ") {
-			http.Error(w, "missing auth", 401)
+			http.Error(w, "missing auth", http.StatusUnauthorized)
 			return
 		}
 		if r.Header.Get("Content-Type") != ContentTypeConnectProto {

@@ -297,9 +297,6 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-// importFormat is the credential format accepted by the importer.
-func importFormat() string { return CredentialFormat }
-
 // PrepareImport validates and normalizes a pasted credential. The Ready flag is
 // true when the credential can either chat now or refresh itself.
 func PrepareImport(payload []byte) (providers.CredentialImport, error) {

@@ -62,10 +62,6 @@ func inProcessExecutor(t *testing.T, chat providers.ProviderChat, items ...Item)
 	return ex
 }
 
-func okOutcome(req translate.ChatRequest) (providers.ChatOutcome, error) {
-	return providers.ChatOutcome{Model: req.Model, Content: "ok", FinishReason: "stop"}, nil
-}
-
 func emptyStreamErr() error {
 	return &providers.Error{
 		Kind: accounts.KindUnavailable, Status: 200,

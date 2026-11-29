@@ -112,11 +112,10 @@ func resolveModel(model string) (string, error) {
 
 // toolCallState accumulates one streamed tool call keyed by its gateway id.
 type toolCallState struct {
-	index   int
-	id      string
-	name    string
-	args    strings.Builder
-	started bool
+	index int
+	id    string
+	name  string
+	args  strings.Builder
 }
 
 // aggregate collects a full NDJSON response into a non-stream outcome.

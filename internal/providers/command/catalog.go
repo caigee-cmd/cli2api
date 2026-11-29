@@ -137,21 +137,6 @@ func (c *Client) rememberModels(models []providers.ModelInfo, at time.Time) {
 	c.catalogAt = at
 }
 
-func (c *Client) lookupModel(model string) (providers.ModelInfo, bool) {
-	want := strings.ToLower(strings.TrimSpace(model))
-	if want == "" {
-		return providers.ModelInfo{}, false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, info := range c.catalog {
-		if strings.ToLower(info.NativeModel) == want || strings.ToLower(info.PublicModel) == want {
-			return info, true
-		}
-	}
-	return providers.ModelInfo{}, false
-}
-
 func cloneModels(in []providers.ModelInfo) []providers.ModelInfo {
 	if len(in) == 0 {
 		return nil

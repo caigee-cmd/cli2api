@@ -71,8 +71,6 @@ const (
 	versionRecheckGap   = 10 * time.Minute
 	versionRefreshEvery = 24 * time.Hour
 
-	streamRetryBackoff = 700 * time.Millisecond
-
 	socialRefreshURL = "https://prod.us-east-1.auth.desktop.kiro.dev/refreshToken"
 	restAPIBase      = "https://codewhisperer.us-east-1.amazonaws.com"
 	modelAPIBase     = "https://q.us-east-1.amazonaws.com"
@@ -106,7 +104,3 @@ var kiroOIDCScopes = []string{
 	"codewhisperer:transformations",
 	"codewhisperer:taskassist",
 }
-
-// serviceRegions are the data planes Kiro actually serves. Other AWS region
-// codes name hosts that do not resolve.
-var serviceRegions = []string{DefaultRegion, "eu-central-1"}

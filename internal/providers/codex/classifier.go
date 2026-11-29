@@ -2,7 +2,6 @@ package codex
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -54,13 +53,4 @@ func parseErrorBody(body string) (code, message string) {
 	code = firstNonEmpty(env.Error.Code, env.Error.Type, env.Code)
 	message = firstNonEmpty(env.Error.Message, env.Detail, env.Message)
 	return code, message
-}
-
-func classifiedErrorf(status int, body []byte, format string, args ...any) error {
-	classified := Classify(status, string(body))
-	return &providers.Error{
-		Kind:    classified.Kind,
-		Status:  classified.Status,
-		Message: fmt.Sprintf(format, args...),
-	}
 }

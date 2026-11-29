@@ -305,17 +305,7 @@ type authPayloadStruct struct {
 }
 
 func authPayloadJSON(identity AuthIdentity) []byte {
-	p := authPayloadStruct{
-		Name:               identity.Name,
-		Aid:                identity.Aid,
-		UID:                identity.UID,
-		YxUID:              identity.YxUID,
-		OrganizationID:     identity.OrganizationID,
-		OrganizationName:   identity.OrganizationName,
-		UserType:           identity.UserType,
-		SecurityOauthToken: identity.SecurityOauthToken,
-		RefreshToken:       identity.RefreshToken,
-	}
+	p := authPayloadStruct(identity)
 	b, err := marshalNoEscape(p)
 	if err != nil {
 		panic(err)

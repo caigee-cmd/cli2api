@@ -8,7 +8,6 @@ import (
 	"log"
 	"math"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -786,14 +785,3 @@ func (b *Bridge) quotaFetchedAtString() string {
 	}
 	return b.quotaFetchedAt.UTC().Format(time.RFC3339)
 }
-
-// fmtResetTime renders an epoch-millis reset instant for logs, or "unknown".
-func fmtResetTime(ms int64) string {
-	if ms <= 0 {
-		return "unknown"
-	}
-	return time.UnixMilli(ms).Local().Format("2006-01-02 15:04 MST")
-}
-
-// ensure unused imports stay referenced for future checkin/catalog callers.
-var _ = strings.TrimSpace

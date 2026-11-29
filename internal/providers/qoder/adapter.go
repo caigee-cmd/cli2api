@@ -250,13 +250,6 @@ func (c *Client) Models(ctx context.Context, accountID string) ([]providers.Mode
 	return ModelInfos(entries), nil
 }
 
-func numberField(entry map[string]any, key string) int {
-	if value, ok := numberFieldValue(entry, key); ok {
-		return value
-	}
-	return 0
-}
-
 func numberFieldValue(entry map[string]any, key string) (int, bool) {
 	switch value := entry[key].(type) {
 	case float64:

@@ -70,9 +70,6 @@ const (
 	refreshLead = 15 * time.Minute
 	// metadataTimeout bounds model / statistics / identity calls.
 	metadataTimeout = 30 * time.Second
-	// chatTimeout bounds one streaming HTTP request when the caller does not
-	// set a shorter context.
-	chatTimeout = 10 * time.Minute
 	// firstByteTimeout is the maximum wait for response headers plus the first
 	// SSE event. It is returned as providers.ErrFirstByteTimeout, never as a
 	// context deadline, so the executor can fail over.
@@ -81,8 +78,6 @@ const (
 	catalogTTL = 30 * time.Minute
 	// loginTTL bounds one browser login round.
 	loginTTL = 15 * time.Minute
-	// maxBodyBytes caps upstream error bodies retained for classification.
-	maxBodyBytes = 1 << 20
 )
 
 // HeaderMaasType routes a request to the limited-benefit model gateway.

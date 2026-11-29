@@ -128,23 +128,6 @@ func (s *fakeStore) GetProviderModelSetting(_ context.Context, provider, model s
 	return s.settings[provider+"|"+model], nil
 }
 
-func (s *fakeStore) saveCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.saves
-}
-
-func mustCredential(t *testing.T, accountID, token string) Credential {
-	t.Helper()
-	return Credential{
-		Format:       CredentialFormat,
-		AccessToken:  token,
-		RefreshToken: "refresh-" + token,
-		ExpiresAt:    time.Now().Add(2 * time.Hour).Unix(),
-		DeviceID:     "device-" + accountID,
-	}
-}
-
 func TestDecodeCredentialAcceptsKimiCodeCLIFile(t *testing.T) {
 	payload := []byte(`{"access_token":"at","refresh_token":"rt","expires_at":1792818114,"scope":"openid","token_type":"Bearer","expires_in":3600}`)
 	credential, err := DecodeCredential(payload)

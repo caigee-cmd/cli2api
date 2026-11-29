@@ -63,7 +63,7 @@ func downloadDesktop(ctx context.Context, version, workDir string) (desktopSourc
 		return desktopSource{}, fmt.Errorf("download Devin Desktop %s: %s", match.version, resp.Status)
 	}
 	if resp.ContentLength > maxArchiveBytes {
-		return desktopSource{}, fmt.Errorf("Devin Desktop archive exceeds %d-byte limit", maxArchiveBytes)
+		return desktopSource{}, fmt.Errorf("the Devin Desktop archive exceeds %d-byte limit", maxArchiveBytes)
 	}
 	if err := os.MkdirAll(workDir, 0o755); err != nil {
 		return desktopSource{}, fmt.Errorf("create work directory: %w", err)
@@ -94,13 +94,13 @@ func downloadDesktop(ctx context.Context, version, workDir string) (desktopSourc
 		return desktopSource{}, fmt.Errorf("validate Devin Desktop archive: %w", err)
 	}
 	if expanded.N > maxExpandedBytes {
-		return desktopSource{}, fmt.Errorf("Devin Desktop archive expands beyond %d-byte limit", maxExpandedBytes)
+		return desktopSource{}, fmt.Errorf("the Devin Desktop archive expands beyond %d-byte limit", maxExpandedBytes)
 	}
 	if _, err := io.Copy(io.Discard, io.TeeReader(counted, archiveHash)); err != nil {
 		return desktopSource{}, fmt.Errorf("finish Devin Desktop download: %w", err)
 	}
 	if counted.N > maxArchiveBytes {
-		return desktopSource{}, fmt.Errorf("Devin Desktop archive exceeds %d-byte limit", maxArchiveBytes)
+		return desktopSource{}, fmt.Errorf("the Devin Desktop archive exceeds %d-byte limit", maxArchiveBytes)
 	}
 	binaryPath := filepath.Join(workDir, "language_server")
 	if err := os.Rename(tmpPath, binaryPath); err != nil {
@@ -129,7 +129,7 @@ func selectDesktopRelease(releases, version string) (desktopRelease, error) {
 	if version == "" {
 		return desktopRelease{}, errors.New("no Linux x64 stable Devin Desktop release found")
 	}
-	return desktopRelease{}, fmt.Errorf("Devin Desktop version %q was not found", version)
+	return desktopRelease{}, fmt.Errorf("requested Devin Desktop version %q was not found", version)
 }
 
 func getBody(ctx context.Context, client *http.Client, rawURL string, limit int64) ([]byte, error) {
@@ -170,6 +170,7 @@ func extractDesktopBinary(tr *tar.Reader, dst io.Writer) ([]byte, error) {
 		if hdr.Name != desktopBinaryPath {
 			continue
 		}
+		//lint:ignore SA1019 TypeRegA is the legacy NUL typeflag that some old tars still use.
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			return nil, fmt.Errorf("%s is not a regular file", desktopBinaryPath)
 		}

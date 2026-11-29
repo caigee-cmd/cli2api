@@ -79,8 +79,6 @@ type refreshCall struct {
 	err  error
 }
 
-const catalogTimeout = 15 * time.Second
-
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,

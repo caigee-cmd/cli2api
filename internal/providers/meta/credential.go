@@ -198,18 +198,3 @@ func formatRFC3339(t time.Time) string {
 	}
 	return t.UTC().Format(time.RFC3339)
 }
-
-// acceptTestEndpoint lets package tests drive the adapter against an httptest
-// origin. Production keeps HTTPS-only base URLs.
-var acceptTestEndpoint = false
-
-func allowBaseURL(raw string) bool {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return true
-	}
-	if strings.HasPrefix(strings.ToLower(raw), "https://") {
-		return true
-	}
-	return acceptTestEndpoint && strings.HasPrefix(strings.ToLower(raw), "http://")
-}
