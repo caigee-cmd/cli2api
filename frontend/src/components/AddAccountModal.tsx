@@ -158,7 +158,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   const [phase, setPhase] = useState<Phase>('idle')
   const [message, setMessage] = useState('')
   const [authUrl, setAuthUrl] = useState('')
-  const [qr, setQr] = useState('')
   const [authCopied, setAuthCopied] = useState(false)
   const [callbackUrl, setCallbackUrl] = useState('')
   const [codexLoginMethod, setCodexLoginMethod] = useState<'cli' | 'chatgpt'>('cli')
@@ -266,7 +265,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
     setPhase('idle')
     setMessage('')
     setAuthUrl('')
-    setQr('')
     setAuthCopied(false)
     setCallbackUrl('')
     setCodexLoginMethod('cli')
@@ -340,7 +338,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   async function runBrowser() {
     setMessage('')
     setAuthUrl('')
-    setQr('')
     try {
       setPhase('busy')
       const id = await ensureAccount()
@@ -360,7 +357,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
         await new Promise((resolve) => { pollTimer.current = window.setTimeout(resolve, POLL_INTERVAL) })
         const status = await fetchLoginStatus(id)
         const login = status.login || {}
-        if (status.qr) setQr(status.qr)
         if (login.message) setMessage(login.message)
         if (login.status === 'ok') break
         if (login.status === 'error') throw new Error(login.message || 'login failed')
@@ -372,7 +368,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
       window.setTimeout(finishAndClose, 900)
     } catch (error) {
       setPhase('idle')
-      setQr('')
       setMessage(error instanceof Error ? error.message : String(error))
     }
   }
@@ -747,7 +742,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                         setTab(next as TabKey)
                         setMessage('')
                         setAuthUrl('')
-                        setQr('')
                         setAuthCopied(false)
                       }
                     }}
@@ -796,14 +790,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                             ) : null}
                           </>
                         ) : null}
-                        {qr ? (
-                          <div className="card rounded-xl bg-surface px-3 py-3">
-                            <div className="flex justify-center">
-                              <img src={qr} alt={t('wizardScanQR')} className="size-44 rounded-lg border border-separator bg-white p-1" />
-                            </div>
-                            <p className="mt-2 text-center text-caption text-muted">{t('wizardScanQR')}</p>
-                          </div>
-                        ) : null}
                         {authUrl ? (
                           <div className="card rounded-xl bg-surface px-3 py-2.5">
                             <div className="flex items-center gap-2 text-caption">
@@ -832,7 +818,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                             </div>
                           </div>
                         ) : null}
-                        {message && !authUrl && !qr ? (
+                        {message && !authUrl ? (
                           <p className="flex items-center gap-2 rounded-lg bg-surface-secondary px-3 py-2 text-caption">{isDone ? <CheckCircle size={14} className="shrink-0 text-success" /> : null}<span className={isDone ? 'font-medium text-foreground' : 'text-muted'}>{message}</span></p>
                         ) : null}
                         {showCallbackPaste ? (

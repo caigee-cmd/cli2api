@@ -107,19 +107,6 @@ func (a *Accounts) PollLogin(ctx context.Context, id string) (bool, string, erro
 	return done, message, nil
 }
 
-// LoginQR returns the pending scan-to-login QR for providers that render one
-// inside the console. Providers without QR login return nil.
-func (a *Accounts) LoginQR(ctx context.Context, id string) ([]byte, error) {
-	login, err := a.login(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	qr, ok := login.(providers.LoginQRProvider)
-	if !ok {
-		return nil, nil
-	}
-	return qr.LoginQR(ctx, id)
-}
 func (a *Accounts) CompleteLogin(ctx context.Context, id, callback string) error {
 	login, err := a.login(ctx, id)
 	if err != nil {

@@ -25,11 +25,6 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 # ---- single runtime ----
 FROM node:20-bookworm-slim
-# Scan-to-login renders the QR in a headless Chromium inside the container
-# (no desktop, no X11). Set INSTALL_BROWSER=0 to skip the browser and its
-# system dependencies (~450MB); QR login then falls back to opening the URL.
-ARG INSTALL_BROWSER=1
-ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl tini \
   && rm -rf /var/lib/apt/lists/* \
@@ -41,9 +36,6 @@ COPY worker/package.json worker/package-lock.json /app/worker/
 RUN --mount=type=cache,target=/root/.npm \
   cd /app/worker \
   && npm ci --omit=dev \
-  && if [ "${INSTALL_BROWSER}" != "0" ]; then \
-       npx playwright-core install --with-deps --only-shell chromium; \
-     fi \
   && rm -rf /var/lib/apt/lists/*
 COPY worker/src /app/worker
 COPY worker/NOTICE /app/worker/NOTICE
@@ -61,7 +53,6 @@ ENV HOST=0.0.0.0 \
     QODERCLI_JS=/usr/local/lib/node_modules/@qoder-ai/qodercli/bundle/qodercli.js \
     QODERCNCLI_JS=/usr/local/lib/node_modules/@qodercn-ai/qoderclicn/bundle/qoderclicn.js \
     PLAIN_TEMPLATE_PATH=/app/worker/last-plain.sample.json \
-    CLI2API_BROWSER_NO_SANDBOX=1 \
     QODER_WORKER_BASE_PORT=32100
 EXPOSE 3010
 ENTRYPOINT ["/usr/bin/tini","--"]
