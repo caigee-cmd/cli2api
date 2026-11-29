@@ -52,10 +52,10 @@ const (
 	metadataTimeout    = 20 * time.Second
 )
 
-// knownModels is the static fallback catalog mirroring the Code CLI registry.
+// knownModels is the static fallback catalog mirroring the current MiniMax
+// Code model registry. The live catalog is still authoritative: providers[].config.models
+// is an object keyed by model id and can add/remove models per plan.
 var knownModels = []string{
-	"MiniMax-M3.1-Flash-Preview",
 	"MiniMax-M3",
-	"MiniMax-M2.7",
-	"MiniMax-M2.7-highspeed",
+	"MiniMax-M3.1-Flash",
 }

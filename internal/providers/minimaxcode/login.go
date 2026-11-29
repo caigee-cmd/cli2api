@@ -10,17 +10,28 @@ import (
 
 const loginStateTTL = deviceLoginTimeout + 5*time.Minute
 
+// loginSite resolves the region for a new device-authorization round. The
+// account's stored region is authoritative; credentials are only consulted for
+// endpoints after this decision.
+func (c *Client) loginSite(ctx context.Context, accountID string) string {
+	if account, err := c.store.Get(ctx, accountID); err == nil {
+		return normalizeSite(account.ProviderRegion)
+	}
+	return DefaultSite
+}
+
 // StartLogin opens an OAuth device-authorization round. The verification URI
 // is returned as AuthURL and the user code is surfaced through PollLogin
 // messages, matching the existing device-flow providers.
 func (c *Client) StartLogin(ctx context.Context, accountID string) (providers.LoginSession, error) {
-	siteID := DefaultSite
+	siteID := c.loginSite(ctx, accountID)
 	accountBase := sites[siteID].Account
 	agentBase := sites[siteID].Agent
-	if credential, err := c.loadCredential(ctx, accountID); err == nil {
-		if credential.Site != "" {
-			siteID = credential.Site
-		}
+	if credential, err := c.loadCredential(ctx, accountID); err == nil && normalizeSite(credential.Site) == siteID {
+		// Reuse the endpoints an existing credential was issued for, but only
+		// when it belongs to the account's selected region. A legacy account
+		// whose credential was written against the wrong region must re-authorize
+		// against the region the account was created with.
 		accountBase = credential.accountBase()
 		agentBase = credential.agentBase()
 	}
@@ -28,7 +39,7 @@ func (c *Client) StartLogin(ctx context.Context, accountID string) (providers.Lo
 	if err != nil {
 		return providers.LoginSession{}, err
 	}
-	auth, err := c.requestDeviceCode(ctx, accountBase, pair)
+	auth, err := c.requestDeviceCode(ctx, accountID, accountBase, pair)
 	if err != nil {
 		return providers.LoginSession{}, err
 	}
@@ -86,7 +97,7 @@ func (c *Client) PollLogin(ctx context.Context, accountID string) (bool, string,
 	state.lastPolled = now
 	c.mu.Unlock()
 
-	result, err := c.pollDeviceToken(ctx, state.accountBase, state.deviceCode, state.verifier, state.pollByUser)
+	result, err := c.pollDeviceToken(ctx, accountID, state.accountBase, state.deviceCode, state.verifier, state.pollByUser)
 	if err != nil {
 		return false, "", err
 	}

@@ -2,6 +2,7 @@ package minimaxcode
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/translate"
@@ -20,12 +21,16 @@ func buildChatBody(req translate.ChatRequest, model string) (map[string]any, err
 			}
 			continue
 		case "tool", "function":
+			result := map[string]any{
+				"type": "tool_result", "tool_use_id": first(msg.ToolCallID, msg.Name, "tool"),
+				"content": toolResultContent(msg),
+			}
+			if msg.ToolResultIsError {
+				result["is_error"] = true
+			}
 			messages = append(messages, map[string]any{
-				"role": "user",
-				"content": []any{map[string]any{
-					"type": "tool_result", "tool_use_id": first(msg.ToolCallID, msg.Name, "tool"),
-					"content": toolResultContent(msg),
-				}},
+				"role":    "user",
+				"content": []any{result},
 			})
 			continue
 		case "assistant":
@@ -59,7 +64,7 @@ func buildChatBody(req translate.ChatRequest, model string) (map[string]any, err
 	}
 	body := map[string]any{
 		"model":      model,
-		"max_tokens": requestMaxTokens(req.MaxTokens),
+		"max_tokens": requestMaxTokens(req),
 		"messages":   messages,
 	}
 	if len(systemParts) > 0 {
@@ -68,6 +73,7 @@ func buildChatBody(req translate.ChatRequest, model string) (map[string]any, err
 	if req.Stream {
 		body["stream"] = true
 	}
+	applyRequestOptions(body, req)
 	if len(req.Tools) > 0 {
 		var tools []map[string]any
 		if json.Unmarshal(req.Tools, &tools) == nil {
@@ -90,12 +96,124 @@ func buildChatBody(req translate.ChatRequest, model string) (map[string]any, err
 				}
 				anthropicTools = append(anthropicTools, entry)
 			}
-			if len(anthropicTools) > 0 {
+			choice, sendTools := anthropicToolChoice(req.ToolChoice, req.ParallelToolCalls)
+			if len(anthropicTools) > 0 && sendTools {
 				body["tools"] = anthropicTools
+			}
+			if len(anthropicTools) > 0 && choice != nil {
+				body["tool_choice"] = choice
 			}
 		}
 	}
 	return body, nil
+}
+
+func applyRequestOptions(body map[string]any, req translate.ChatRequest) {
+	if value, ok := jsonNumber(req.Temperature); ok {
+		body["temperature"] = value
+	}
+	if value, ok := jsonNumber(req.TopP); ok {
+		body["top_p"] = value
+	}
+	if stops := jsonStrings(req.Stop); len(stops) > 0 {
+		body["stop_sequences"] = stops
+	}
+}
+
+func jsonNumber(raw json.RawMessage) (float64, bool) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return 0, false
+	}
+	var value float64
+	if json.Unmarshal(raw, &value) == nil {
+		return value, true
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil && strings.TrimSpace(text) != "" {
+		if value, err := strconv.ParseFloat(strings.TrimSpace(text), 64); err == nil {
+			return value, true
+		}
+	}
+	return 0, false
+}
+
+func jsonStrings(raw json.RawMessage) []string {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return nil
+	}
+	var single string
+	if json.Unmarshal(raw, &single) == nil {
+		if text := strings.TrimSpace(single); text != "" {
+			return []string{text}
+		}
+		return nil
+	}
+	var list []string
+	if json.Unmarshal(raw, &list) == nil {
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			if text := strings.TrimSpace(item); text != "" {
+				out = append(out, text)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// anthropicToolChoice translates an OpenAI tool_choice value into the
+// Anthropic Messages equivalent. The bool is false only for "none", where the
+// tool definitions themselves are omitted so the model cannot call a tool.
+func anthropicToolChoice(raw json.RawMessage, parallel *bool) (map[string]any, bool) {
+	parallelDisabled := parallel != nil && !*parallel
+	choice := map[string]any{}
+	if len(raw) > 0 && strings.TrimSpace(string(raw)) != "null" {
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			switch strings.ToLower(strings.TrimSpace(text)) {
+			case "none":
+				return nil, false
+			case "auto":
+				choice["type"] = "auto"
+			case "required", "any":
+				choice["type"] = "any"
+			}
+		} else {
+			var object map[string]any
+			if json.Unmarshal(raw, &object) == nil {
+				typ, _ := object["type"].(string)
+				switch strings.ToLower(strings.TrimSpace(typ)) {
+				case "none":
+					return nil, false
+				case "function":
+					function, _ := object["function"].(map[string]any)
+					name, _ := function["name"].(string)
+					if name = strings.TrimSpace(name); name != "" {
+						choice["type"] = "tool"
+						choice["name"] = name
+					}
+				case "tool":
+					name, _ := object["name"].(string)
+					if name = strings.TrimSpace(name); name != "" {
+						choice["type"] = "tool"
+						choice["name"] = name
+					}
+				case "auto", "any":
+					choice["type"] = strings.ToLower(typ)
+				}
+			}
+		}
+	}
+	if len(choice) == 0 {
+		if !parallelDisabled {
+			return nil, true
+		}
+		return map[string]any{"type": "auto", "disable_parallel_tool_use": true}, true
+	}
+	if parallelDisabled {
+		choice["disable_parallel_tool_use"] = true
+	}
+	return choice, true
 }
 
 func messageText(content any) string {
@@ -215,7 +333,11 @@ func imageURLValue(value any) string {
 // requestMaxTokens forwards the client's max_tokens verbatim; the upstream
 // protocol requires the field, so an absent value falls back to 8192 only
 // as a protocol default, never as a catalog maximum.
-func requestMaxTokens(raw json.RawMessage) int {
+func requestMaxTokens(req translate.ChatRequest) int {
+	raw := req.MaxTokens
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		raw = req.MaxCompletionTokens
+	}
 	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
 		return 8192
 	}

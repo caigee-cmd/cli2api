@@ -3,6 +3,7 @@ package minimaxcode
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 )
@@ -27,9 +28,76 @@ type anthropicDecoder struct {
 	sentRole  bool
 	toolIndex int
 	finish    string
+	usage     streamUsage
+}
+
+type streamUsage struct {
+	promptTokens     int
+	completionTokens int
+	cacheReadTokens  int
+	cacheWriteTokens int
 }
 
 func newAnthropicDecoder() *anthropicDecoder { return &anthropicDecoder{toolIndex: -1} }
+
+func (d *anthropicDecoder) observeUsage(raw any) {
+	usage, ok := raw.(map[string]any)
+	if !ok {
+		return
+	}
+	if value := jsonIntValue(usage["input_tokens"]); value > 0 {
+		d.usage.promptTokens = value
+	}
+	if value := jsonIntValue(usage["output_tokens"]); value > 0 {
+		d.usage.completionTokens = value
+	}
+	if value := jsonIntValue(usage["cache_read_input_tokens"]); value > 0 {
+		d.usage.cacheReadTokens = value
+	}
+	if value := jsonIntValue(usage["cache_creation_input_tokens"]); value > 0 {
+		d.usage.cacheWriteTokens = value
+	}
+}
+
+func jsonIntValue(raw any) int {
+	switch value := raw.(type) {
+	case float64:
+		return int(value)
+	case int:
+		return value
+	case int64:
+		return int(value)
+	case json.Number:
+		n, _ := value.Int64()
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+func (d *anthropicDecoder) usageMap() map[string]any {
+	if d.usage.promptTokens <= 0 && d.usage.completionTokens <= 0 {
+		return nil
+	}
+	usage := map[string]any{
+		"prompt_tokens":     d.usage.promptTokens,
+		"completion_tokens": d.usage.completionTokens,
+		"total_tokens":      d.usage.promptTokens + d.usage.completionTokens,
+	}
+	if d.usage.cacheReadTokens > 0 || d.usage.cacheWriteTokens > 0 {
+		details := map[string]any{}
+		if d.usage.cacheReadTokens > 0 {
+			details["cached_tokens"] = d.usage.cacheReadTokens
+		}
+		if len(details) > 0 {
+			usage["prompt_tokens_details"] = details
+		}
+		if d.usage.cacheWriteTokens > 0 {
+			usage["cache_creation_input_tokens"] = d.usage.cacheWriteTokens
+		}
+	}
+	return usage
+}
 
 func stopReason(reason string) string {
 	switch reason {
@@ -54,6 +122,9 @@ func (d *anthropicDecoder) frame(eventType string, payload string) ([]openAIDelt
 	kind := first(jsonStr(event, "type"), eventType)
 	switch kind {
 	case "message_start", "message":
+		if message, ok := event["message"].(map[string]any); ok {
+			d.observeUsage(message["usage"])
+		}
 		if d.sentRole {
 			return nil, false, nil
 		}
@@ -83,6 +154,7 @@ func (d *anthropicDecoder) frame(eventType string, payload string) ([]openAIDelt
 			}
 		}
 	case "message_delta":
+		d.observeUsage(event["usage"])
 		delta, _ := event["delta"].(map[string]any)
 		if reason := jsonStr(delta, "stop_reason"); reason != "" {
 			d.finish = stopReason(reason)
@@ -93,6 +165,11 @@ func (d *anthropicDecoder) frame(eventType string, payload string) ([]openAIDelt
 			finish = "stop"
 		}
 		return nil, true, nil
+	case "error":
+		errObject, _ := event["error"].(map[string]any)
+		message := first(jsonStr(errObject, "message"), jsonStr(event, "message"), "minimaxcode stream error")
+		kind := first(jsonStr(errObject, "type"), jsonStr(event, "type"), "stream_error")
+		return nil, false, fmt.Errorf("minimaxcode stream: %s: %s", kind, message)
 	}
 	return nil, false, nil
 }
