@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -118,6 +119,96 @@ func applyRequestOptions(body map[string]any, req translate.ChatRequest) {
 	if stops := jsonStrings(req.Stop); len(stops) > 0 {
 		body["stop_sequences"] = stops
 	}
+}
+
+// applyReasoning writes the provider-native thinking controls and returns the
+// neutral reasoning level actually sent upstream. The two MiniMax model
+// families need different wires:
+//   - switchable models use thinking.type=adaptive/disabled;
+//   - forced-on models always use adaptive thinking and select depth through
+//     output_config.effort.
+//
+// An explicit reasoning_effort=none is not promoted to a deeper level: for a
+// forced-on model it degrades to the cheapest thinking tier, while a
+// switchable model is sent disabled.
+func applyReasoning(body map[string]any, req translate.ChatRequest, caps providers.ModelCapabilities) string {
+	delete(body, "thinking")
+	delete(body, "output_config")
+	if !caps.Reasoning {
+		return ""
+	}
+	intent := providers.ParseReasoningIntent(req)
+	if intent.Level == "" && len(req.ReasoningBudgetTokens) > 0 {
+		intent.Level = reasoningBudgetLevel(req.ReasoningBudgetTokens)
+	}
+	level := resolveMiniMaxReasoning(intent.Level, caps)
+	switch caps.ReasoningType {
+	case "toggle":
+		if level == "none" {
+			if caps.CanDisableThinking {
+				body["thinking"] = map[string]any{"type": "disabled"}
+				return "none"
+			}
+			level = toggleThinkingLevel(caps)
+		}
+		body["thinking"] = map[string]any{"type": "adaptive"}
+		return level
+	case "effort":
+		if level == "" || level == "none" {
+			level = providers.LowestThinkingOption(caps)
+			if level == "" {
+				level = toggleThinkingLevel(caps)
+			}
+		}
+		body["thinking"] = map[string]any{"type": "adaptive"}
+		body["output_config"] = map[string]any{"effort": level}
+		return level
+	default:
+		// No declared wire: leave thinking out instead of guessing a field the
+		// upstream may reject.
+		return ""
+	}
+}
+
+func resolveMiniMaxReasoning(requested string, caps providers.ModelCapabilities) string {
+	if caps.ReasoningType != "toggle" {
+		return providers.ResolveReasoningLevel(requested, caps)
+	}
+	level := providers.NormalizeReasoningLevel(requested)
+	if level == "none" {
+		if caps.CanDisableThinking {
+			return "none"
+		}
+		return toggleThinkingLevel(caps)
+	}
+	if level == "" {
+		if fallback := providers.NormalizeReasoningLevel(caps.ReasoningDefault); fallback != "" {
+			if fallback == "none" && !caps.CanDisableThinking {
+				return toggleThinkingLevel(caps)
+			}
+			return fallback
+		}
+		return toggleThinkingLevel(caps)
+	}
+	// A switchable model has only on/off. Any requested depth means adaptive
+	// thinking; it must not fall through the generic ladder and accidentally
+	// resolve "low" to "none".
+	return toggleThinkingLevel(caps)
+}
+
+func toggleThinkingLevel(caps providers.ModelCapabilities) string {
+	if option := providers.LowestThinkingOption(caps); option != "" {
+		return option
+	}
+	return "medium"
+}
+
+func reasoningBudgetLevel(raw json.RawMessage) string {
+	var budget int
+	if json.Unmarshal(raw, &budget) != nil || budget <= 0 {
+		return ""
+	}
+	return providers.ReasoningLevelFromThinkingBudget(budget)
 }
 
 func jsonNumber(raw json.RawMessage) (float64, bool) {

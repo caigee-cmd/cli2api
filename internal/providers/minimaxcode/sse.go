@@ -36,6 +36,7 @@ type streamUsage struct {
 	completionTokens int
 	cacheReadTokens  int
 	cacheWriteTokens int
+	reasoningTokens  int
 }
 
 func newAnthropicDecoder() *anthropicDecoder { return &anthropicDecoder{toolIndex: -1} }
@@ -56,6 +57,11 @@ func (d *anthropicDecoder) observeUsage(raw any) {
 	}
 	if value := jsonIntValue(usage["cache_creation_input_tokens"]); value > 0 {
 		d.usage.cacheWriteTokens = value
+	}
+	if details, ok := usage["output_tokens_details"].(map[string]any); ok {
+		if value := jsonIntValue(details["thinking_tokens"]); value > 0 {
+			d.usage.reasoningTokens = value
+		}
 	}
 }
 
@@ -95,6 +101,9 @@ func (d *anthropicDecoder) usageMap() map[string]any {
 		if d.usage.cacheWriteTokens > 0 {
 			usage["cache_creation_input_tokens"] = d.usage.cacheWriteTokens
 		}
+	}
+	if d.usage.reasoningTokens > 0 {
+		usage["output_tokens_details"] = map[string]any{"reasoning_tokens": d.usage.reasoningTokens}
 	}
 	return usage
 }
@@ -146,6 +155,10 @@ func (d *anthropicDecoder) frame(eventType string, payload string) ([]openAIDelt
 		case "text_delta":
 			if text := jsonStr(delta, "text"); text != "" {
 				return []openAIDelta{{Content: text}}, false, nil
+			}
+		case "thinking_delta":
+			if thinking := jsonStr(delta, "thinking"); thinking != "" {
+				return []openAIDelta{{Reasoning: thinking}}, false, nil
 			}
 		case "input_json_delta":
 			if partial := jsonStr(delta, "partial_json"); partial != "" {

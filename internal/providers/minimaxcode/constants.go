@@ -36,10 +36,12 @@ var sites = map[string]siteConfig{
 const DefaultSite = "cn"
 
 const (
-	deviceCodePath = "/oauth2/device/code"
-	tokenPath      = "/oauth2/token"
-	messagesPath   = "/mavis/api/v1/llm/v1/messages"
-	modelsPath     = "/mavis/api/v1/models"
+	deviceCodePath    = "/oauth2/device/code"
+	tokenPath         = "/oauth2/token"
+	messagesPath      = "/mavis/api/v1/llm/v1/messages"
+	modelsPath        = "/mavis/api/v1/models"
+	membershipPath    = "/matrix/api/v1/commerce/get_membership_info"
+	creditDetailsPath = "/minimax-cloud/api/v1/credit/details"
 )
 
 const (
