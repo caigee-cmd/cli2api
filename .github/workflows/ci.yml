@@ -23,6 +23,14 @@ jobs:
           go-version-file: go.mod
       - name: Import constraints
         run: go test ./internal/app -run TestImportConstraints -count=1
+      - name: gofmt check
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
       - run: go test ./...
       - run: go vet ./...
       - name: Go race tests

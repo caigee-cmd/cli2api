@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button, Chip, Modal } from '@heroui/react'
 import { ArrowClockwise, Cube, X } from '@phosphor-icons/react'
 import { fetchModels, refreshModels } from '@/api/overview'
@@ -39,7 +39,7 @@ export function AccountModelsModal({ account, t, onClose }: Props) {
   const title = t('accountModelsTitle', { name: account?.name || account?.id || '' })
   const provider = account ? accountProviderLabel(account.provider, account.region, t) : ''
 
-  async function load(requestedPage = 1, requestedPageSize = pageSize, refresh = false) {
+  const load = useCallback(async (requestedPage = 1, requestedPageSize = pageSize, refresh = false) => {
     if (!accountId) return
     const currentRequest = ++requestID.current
     if (refresh) setRefreshing(true)
@@ -71,13 +71,13 @@ export function AccountModelsModal({ account, t, onClose }: Props) {
         setRefreshing(false)
       }
     }
-  }
+  }, [accountId, pageSize])
 
   useEffect(() => {
     if (!accountId) return
     setPage(1)
     void load(1, pageSize)
-  }, [accountId])
+  }, [accountId, load, pageSize])
 
   const shownFrom = total === 0 ? 0 : (page - 1) * pageSize + 1
   const shownTo = total === 0 ? 0 : Math.min(total, shownFrom + models.length - 1)

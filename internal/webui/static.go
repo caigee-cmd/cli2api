@@ -37,7 +37,7 @@ var compressibleStaticExtensions = map[string]bool{
 type cacheControlWriter struct {
 	http.ResponseWriter
 	cacheControl string
-	wroteHeader bool
+	wroteHeader  bool
 }
 
 func (w *cacheControlWriter) WriteHeader(status int) {

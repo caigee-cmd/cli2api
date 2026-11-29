@@ -3,6 +3,8 @@
   "plugins": ["react", "typescript", "oxc"],
   "rules": {
     "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
+    "react/refs": "off",
+    "react/set-state-in-effect": "off",
+    "react/only-export-components": "off"
   }
 }

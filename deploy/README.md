@@ -34,6 +34,10 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
 Add `--build` to build from the checked-out source. Only `127.0.0.1:3010` is
 published.
 
+`docker compose build --build-arg INSTALL_BROWSER=0` skips the headless
+Chromium used by scan-to-login; the image drops by roughly 1 GB and QR login
+falls back to opening the authorization URL.
+
 Save the administrator key printed once in the first-start logs:
 
 ```bash

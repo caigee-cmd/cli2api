@@ -269,8 +269,9 @@ export function OverviewPage() {
   }, [statsWindow, customFrom, customTo])
 
   useEffect(() => {
+    const request = statsRequestRef
     loadStats(false)
-    return () => { statsRequestRef.current++ }
+    return () => { request.current++ }
   }, [loadStats])
 
   // Background refresh every 30s; skipped while paused or the tab is hidden,

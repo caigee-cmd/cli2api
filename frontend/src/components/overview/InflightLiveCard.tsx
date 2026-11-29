@@ -429,9 +429,10 @@ export function InflightLiveCard({
     setLandedCellIds(new Set())
   }, [expanded])
   useEffect(() => {
+    const timers = revealTimersRef.current
     return () => {
-      for (const t of revealTimersRef.current.values()) clearTimeout(t)
-      revealTimersRef.current.clear()
+      for (const t of timers.values()) clearTimeout(t)
+      timers.clear()
     }
   }, [])
 

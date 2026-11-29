@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,12 +37,45 @@ type Store struct {
 // the ON DELETE CASCADE clauses on request_attempts, request_usage_details and
 // request_stream_diagnostics silently stopped firing. Carrying the pragma in
 // the DSN makes the driver apply it at open time on every connection.
+//
+// The remaining pragmas keep the pool usable under concurrent load:
+//   - journal_mode=WAL lets readers run while a writer commits, instead of
+//     blocking every read behind the single writer lock;
+//   - synchronous=NORMAL avoids an fsync per commit while still surviving
+//     process crashes (only a power loss can drop the last transactions);
+//   - busy_timeout makes a connection wait out the writer instead of failing
+//     with SQLITE_BUSY;
+//   - txlock=immediate takes the write lock at BEGIN, so a read-then-write
+//     transaction can never deadlock upgrading a deferred lock.
 func sqliteDSN(path string) string {
 	if strings.Contains(path, "?") {
 		// Already a hand-built DSN; leave it alone rather than corrupting it.
 		return path
 	}
-	return path + "?_foreign_keys=on"
+	return path + "?_foreign_keys=on&_journal_mode=WAL&_synchronous=NORMAL&_busy_timeout=5000&_txlock=immediate"
+}
+
+// sqliteMaxOpenConns bounds the pool. SQLite still serialises writers, but WAL
+// allows several concurrent readers, and the console issues many small reads
+// while completions stream in. One connection made every read queue behind
+// every write; 4 keeps reads flowing without piling up lock contention on a
+// small host. CLI2API_SQLITE_MAX_CONNS overrides it.
+func sqliteMaxOpenConns() int {
+	const fallback = 4
+	raw := strings.TrimSpace(os.Getenv("CLI2API_SQLITE_MAX_CONNS"))
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return fallback
+	}
+	// Above this the write lock, not the pool, is the bottleneck.
+	const maxPool = 16
+	if n > maxPool {
+		return maxPool
+	}
+	return n
 }
 
 func OpenStore(path string) (*Store, error) {
@@ -55,7 +89,9 @@ func OpenStore(path string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	db.SetMaxOpenConns(1)
+	maxConns := sqliteMaxOpenConns()
+	db.SetMaxOpenConns(maxConns)
+	db.SetMaxIdleConns(maxConns)
 	// busy_timeout is a per-connection setting too, but it is re-applied below
 	// because a freshly opened pool connection has not run sqliteDSN's pragmas
 	// yet when this Exec lands on it. foreign_keys must NOT be relied on here:
@@ -356,12 +392,15 @@ func (s *Store) List(ctx context.Context) ([]accounts.Account, error) {
 }
 
 func (s *Store) ListRaw(ctx context.Context) ([]accounts.Account, error) {
+	// rowid, not id, breaks created_at ties. ids are random hex, so ordering by
+	// id made the list jump around whenever two accounts landed in the same
+	// clock tick (Windows resolves time.Now to ~15ms).
 	rows, err := s.db.QueryContext(ctx, `
 	SELECT id, name, provider, provider_region, remote_uid, auth_type, enabled, max_inflight, priority, credit_floor, percent_floor,
 	       drop_system_prompt, workbuddy_auto_checkin, workbuddy_checkin_time, proxy_url, last_checkin_at, last_checkin_msg, last_checkin_status,
 	       last_checkin_source, last_checkin_synced_at, checkin_auto_time,
 	       status, last_error, last_error_kind, cooldown_until, quota_json, created_at, updated_at, auto_checkin, checkin_time
-	FROM accounts ORDER BY created_at, id`)
+	FROM accounts ORDER BY created_at, rowid`)
 	if err != nil {
 		return nil, fmt.Errorf("list accounts: %w", err)
 	}

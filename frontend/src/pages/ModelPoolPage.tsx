@@ -374,7 +374,7 @@ function AggregationEditorModal({
     if (!initial) {
       const trimmed = id.trim().toLowerCase()
       if (!trimmed) { setError(t('modelPoolIdRequired')); return }
-      if (!/^[a-z0-9.\-\/]+$/.test(trimmed)) { setError(t('modelPoolIdInvalid')); return }
+      if (!/^[a-z0-9./-]+$/.test(trimmed)) { setError(t('modelPoolIdInvalid')); return }
     }
     if (!members.length) { setError(t('modelPoolMembersRequired')); return }
     if (members.some((m) => !m.provider || !m.model)) { setError(t('modelPoolMemberIncomplete')); return }

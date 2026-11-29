@@ -77,7 +77,8 @@ func TestStaticMissIsNotCached(t *testing.T) {
 	}
 }
 
-func TestIndexIsNeverCached(t *testing.T) {	rec := httptest.NewRecorder()
+func TestIndexIsNeverCached(t *testing.T) {
+	rec := httptest.NewRecorder()
 	if err := WriteIndex(rec); err != nil {
 		t.Fatal(err)
 	}

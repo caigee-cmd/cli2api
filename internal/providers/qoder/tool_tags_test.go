@@ -35,9 +35,9 @@ func TestParseToolCallTagsUserSample(t *testing.T) {
 
 func TestParseToolCallTagsShapes(t *testing.T) {
 	cases := []struct {
-		name string
-		text string
-		allow map[string]struct{}
+		name     string
+		text     string
+		allow    map[string]struct{}
 		wantName string
 	}{
 		{"bare", `<tool_call>Bash {"command":"ls -la"}</tool_call>`, map[string]struct{}{"Bash": {}}, "Bash"},
