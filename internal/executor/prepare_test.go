@@ -74,23 +74,41 @@ func TestPrepareStripsPrefixAndChecksGrants(t *testing.T) {
 	}
 }
 
-func TestPrepareNormalKeyDoesNotResolveAggregationNamespace(t *testing.T) {
-	resolver := &aggResolverStub{agg: accounts.Aggregation{
+func TestPrepareNormalKeyUsesDispatchGroupOnlyWhenCrossProviderPoolIsOn(t *testing.T) {
+	agg := accounts.Aggregation{
 		ID: "deepseek-v4.1-flash", Enabled: true,
 		Members: []accounts.AggregationMember{{Provider: "trae", Model: "deepseek-v4.1-flash"}},
-	}}
+	}
 	ex := NewChatExecutor(NewPool(nil, nil), "")
+	identity := auth.KeyIdentity(accounts.APIKey{ID: "key_1", Name: "normal", Enabled: true})
+	request := translate.ChatRequest{Model: "deepseek-v4.1-flash", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}}
+
+	resolver := &aggResolverStub{agg: agg}
 	got, err := ex.Prepare(PrepareInput{
-		Request:           translate.ChatRequest{Model: "deepseek-v4.1-flash", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
-		Identity:          auth.KeyIdentity(accounts.APIKey{ID: "key_1", Name: "normal", Enabled: true}),
+		Request:           request,
+		Identity:          identity,
 		CrossProviderPool: true,
 		Aggregations:      resolver,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if aggregatePlanFrom(got.Context) != nil || resolver.hit != 0 {
-		t.Fatalf("normal key entered aggregation namespace: hit=%d plan=%+v", resolver.hit, aggregatePlanFrom(got.Context))
+	if plan := aggregatePlanFrom(got.Context); plan == nil || plan.ID != agg.ID {
+		t.Fatalf("normal key did not enter the dispatch group: hit=%d plan=%+v", resolver.hit, plan)
+	}
+
+	resolver = &aggResolverStub{agg: agg}
+	got, err = ex.Prepare(PrepareInput{
+		Request:           translate.ChatRequest{Model: "qoder/deepseek-v4.1-flash", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
+		Identity:          identity,
+		CrossProviderPool: false,
+		Aggregations:      resolver,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan := aggregatePlanFrom(got.Context); plan != nil || resolver.hit != 0 {
+		t.Fatalf("normal key entered aggregation namespace with the pool off: hit=%d plan=%+v", resolver.hit, plan)
 	}
 }
 

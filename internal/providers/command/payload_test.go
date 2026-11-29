@@ -46,10 +46,14 @@ func TestBuildGenerateRequestEnvelopeAndMessages(t *testing.T) {
 		Skills         any            `json:"skills"`
 		PermissionMode string         `json:"permissionMode"`
 		Params         struct {
-			Model     string `json:"model"`
-			System    string `json:"system"`
-			Stream    bool   `json:"stream"`
-			MaxTokens int    `json:"max_tokens"`
+			Model string `json:"model"`
+			// System is the CLI's text-block array, not a bare string.
+			System []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"system"`
+			Stream    bool `json:"stream"`
+			MaxTokens int  `json:"max_tokens"`
 			Tools     []struct {
 				Name        string          `json:"name"`
 				Description string          `json:"description"`
@@ -83,8 +87,8 @@ func TestBuildGenerateRequestEnvelopeAndMessages(t *testing.T) {
 	if !envelope.Params.Stream {
 		t.Error("stream must always be true (the gateway rejects stream:false)")
 	}
-	if envelope.Params.System != "be terse" {
-		t.Errorf("system = %q", envelope.Params.System)
+	if len(envelope.Params.System) != 1 || envelope.Params.System[0].Text != "be terse" {
+		t.Errorf("system = %+v", envelope.Params.System)
 	}
 	if envelope.Params.MaxTokens != 4096 {
 		t.Errorf("max_tokens = %d", envelope.Params.MaxTokens)
@@ -190,5 +194,50 @@ func TestParseReasoningEffort(t *testing.T) {
 		if got := parseReasoningEffort(req); got != want {
 			t.Errorf("parseReasoningEffort(%s) = %q, want %q", raw, got, want)
 		}
+	}
+}
+
+// TestGenerateBodyOmitsUnprovenEnvelopeFields locks the encoded body to exactly
+// what main sent before the version bump, apart from x-command-code-version.
+//
+// CodeArts/Command's /alpha/generate has no public contract and upstream keys it
+// on x-command-code-version, so every body field is a behavioural claim. The
+// struct keeps mode/threadId/promptCache/subagent for a future capture, but until
+// there is a capture of the official CLI's *non-interactive* call, none of them
+// may be set: guessing "agent" from the interactive TUI default would invent a
+// mode we cannot justify.
+//
+// Decoding into map[string]json.RawMessage rather than a struct is deliberate:
+// omitempty on a struct would conflate "sent empty" with "not sent".
+func TestGenerateBodyOmitsUnprovenEnvelopeFields(t *testing.T) {
+	raw, err := buildGenerateRequest(chatRequestWithSystem("be terse"), "deepseek/deepseek-v4.1-flash")
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, raw)
+	}
+	for _, field := range []string{"mode", "threadId", "promptCache", "subagent"} {
+		if _, present := top[field]; present {
+			t.Errorf("envelope must not send %q: %s", field, raw)
+		}
+	}
+	// The required config envelope is unchanged; a missing path is a 400 upstream.
+	var config map[string]json.RawMessage
+	if err := json.Unmarshal(top["config"], &config); err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	for _, key := range []string{"workingDir", "date", "environment", "structure", "isGitRepo", "currentBranch", "mainBranch", "gitStatus", "recentCommits"} {
+		if _, ok := config[key]; !ok {
+			t.Errorf("config missing required field %q", key)
+		}
+	}
+	if got := string(top["permissionMode"]); got != `"standard"` {
+		t.Errorf("permissionMode = %s, want \"standard\"", got)
+	}
+	// And the version header the bump actually changes is not in the body at all.
+	if _, present := top["x-command-code-version"]; present {
+		t.Error("version belongs in the request header, not the body")
 	}
 }

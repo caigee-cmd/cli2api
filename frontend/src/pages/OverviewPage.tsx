@@ -146,7 +146,7 @@ export function OverviewPage() {
   const [now, setNow] = useState(() => Date.now())
   const [inflightOpen, setInflightOpen] = useState(false)
   const [coolingOpen, setCoolingOpen] = useState(false)
-  const { live, samples: liveSamples, error: liveError } = useLive({
+  const { live, samples: liveSamples } = useLive({
     intervalMs: inflightOpen ? LIVE_POLL_EXPANDED_MS : LIVE_POLL_MS,
   })
   const liveById = new Map((live?.accounts ?? []).map((item) => [item.id, item]))
@@ -398,7 +398,7 @@ export function OverviewPage() {
 
       <LiveStrip live={live} samples={liveSamples} t={t} onConcurrencyClick={() => setInflightOpen(true)} />
 
-      <InflightLiveCard t={t} expanded={inflightOpen} onExpandedChange={setInflightOpen} live={inflightOpen ? live : null} liveError={inflightOpen ? liveError : null} />
+      <InflightLiveCard t={t} expanded={inflightOpen} onExpandedChange={setInflightOpen} live={inflightOpen ? live : null} />
 
       <section data-gsap-reveal className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {metrics.map((metric) => (
