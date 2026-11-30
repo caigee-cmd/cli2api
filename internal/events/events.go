@@ -25,12 +25,13 @@ type Event struct {
 
 // Event types.
 const (
-	TypeAccount  = "account"  // one account's real routing/health state changed
-	TypeAccounts = "accounts" // structural change: create/enable/disable/remove
-	TypeQuota    = "quota"    // a real upstream quota snapshot was persisted
-	TypeCheckin  = "checkin"  // a real check-in outcome was recorded
-	TypeRefresh  = "refresh"  // one account's real refresh outcome
-	TypeBulk     = "bulk"     // bulk-op progress (start / per-account / done)
+	TypeAccount       = "account"        // one account's real routing/health state changed
+	TypeAccounts      = "accounts"       // structural change: create/enable/disable/remove
+	TypeQuota         = "quota"          // a real upstream quota snapshot was persisted
+	TypeCheckin       = "checkin"        // a real check-in claim outcome was recorded
+	TypeCheckinStatus = "checkin_status" // a read-only upstream status reconciliation, never a claim
+	TypeRefresh       = "refresh"        // one account's real refresh outcome
+	TypeBulk          = "bulk"           // bulk-op progress (start / per-account / done)
 )
 
 // AccountState is the real routing projection of one account after a health
@@ -57,6 +58,16 @@ type CheckinState struct {
 	Message       string  `json:"message,omitempty"`
 	RewardCredits float64 `json:"reward_credits,omitempty"`
 	At            string  `json:"at"`
+}
+
+// CheckinStatusState carries a read-only upstream check-in state read. It
+// updates the card's status without looking like a fresh check-in: no reward,
+// no claim timestamp, and no transient success banner.
+type CheckinStatusState struct {
+	AccountID string `json:"account_id"`
+	Status    string `json:"status"`
+	Message   string `json:"message,omitempty"`
+	SyncedAt  string `json:"synced_at"`
 }
 
 // BulkProgress reports one bulk operation's real per-account progress.

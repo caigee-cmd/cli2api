@@ -3,6 +3,32 @@ import { openEventStream, type EventStreamStatus, type ServerEvent } from '@/api
 
 const MIN_BACKOFF_MS = 1000
 const MAX_BACKOFF_MS = 15_000
+const LAST_SEQ_STORAGE_KEY = 'cli2api.console.events.lastSeq'
+
+/**
+ * Tabs remount this hook whenever the accounts route reappears. Remembering the
+ * last seq across those mounts turns the SSE re-open into a catch-up instead of
+ * a full 1024-event ring replay, so an old check-in/quota frame cannot pop up
+ * again as if it just happened.
+ */
+function readStoredSeq(): number {
+  if (typeof window === 'undefined') return 0
+  try {
+    const value = Number(window.sessionStorage.getItem(LAST_SEQ_STORAGE_KEY))
+    return Number.isSafeInteger(value) && value > 0 ? value : 0
+  } catch {
+    return 0
+  }
+}
+
+function rememberSeq(seq: number) {
+  if (typeof window === 'undefined') return
+  try {
+    window.sessionStorage.setItem(LAST_SEQ_STORAGE_KEY, String(seq))
+  } catch {
+    /* private mode / storage disabled: replay is harmless for state */
+  }
+}
 
 /**
  * Console real-time channel: streams real runtime events from `GET /api/events`.
@@ -23,8 +49,8 @@ export function useAccountEvents(
   const [status, setStatus] = useState<EventStreamStatus>('connecting')
   const [visible, setVisible] = useState(() => (typeof document === 'undefined' ? true : !document.hidden))
   const [online, setOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine))
-  const [lastSeq, setLastSeq] = useState(0)
-  const lastSeqRef = useRef(0)
+  const [lastSeq, setLastSeq] = useState(() => readStoredSeq())
+  const lastSeqRef = useRef(lastSeq)
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -69,11 +95,13 @@ export function useAccountEvents(
             onEvent: (event) => {
               if (event.seq > lastSeqRef.current) {
                 lastSeqRef.current = event.seq
+                rememberSeq(event.seq)
                 setLastSeq(event.seq)
               } else if (event.seq < lastSeqRef.current) {
                 // The server restarted and its bus seq restarted lower. Accept
                 // the new baseline so subsequent reconnect IDs replay correctly.
                 lastSeqRef.current = event.seq
+                rememberSeq(event.seq)
                 setLastSeq(event.seq)
               }
               if (!disposed) handlerRef.current(event)

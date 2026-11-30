@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	sqlstore "github.com/caigee-cmd/cli2api/internal/store"
 )
@@ -60,6 +61,33 @@ func TestSyncCheckinStatusPersistsUpstreamAlreadyAndAutoTime(t *testing.T) {
 	}
 	if len(mustCheckinRecords(t, manager, account.ID)) != 0 {
 		t.Fatal("status sync must not add a check-in history record")
+	}
+}
+
+func TestSyncCheckinStatusPublishesStatusEventNotCheckinFeedback(t *testing.T) {
+	manager, account := newStatusManager(t, checkinStatusFunc(func(context.Context, string) (providers.CheckinResult, error) {
+		return providers.CheckinResult{Status: "already", Message: "今日已签到"}, nil
+	}))
+	stream, cancel := manager.SubscribeEvents(0)
+	defer cancel()
+
+	manager.SyncCheckinStatuses(context.Background())
+
+	var event events.Event
+	select {
+	case event = <-stream:
+	case <-time.After(time.Second):
+		t.Fatal("status sync published no event")
+	}
+	if event.Type != events.TypeCheckinStatus {
+		t.Fatalf("event type = %q, want %q (a read-only sync must not look like a claim)", event.Type, events.TypeCheckinStatus)
+	}
+	state, ok := event.Data.(events.CheckinStatusState)
+	if !ok {
+		t.Fatalf("payload = %T, want events.CheckinStatusState", event.Data)
+	}
+	if state.AccountID != account.ID || state.Status != "already" || state.SyncedAt == "" {
+		t.Fatalf("payload = %+v", state)
 	}
 }
 

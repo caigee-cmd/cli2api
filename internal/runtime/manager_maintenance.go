@@ -388,11 +388,11 @@ func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) 
 		log.Printf("checkin status account=%s: %v", account.ID, err)
 		return
 	}
-	manager.events.Publish(events.TypeCheckin, account.ID, "", events.CheckinState{
+	manager.events.Publish(events.TypeCheckinStatus, account.ID, "", events.CheckinStatusState{
 		AccountID: account.ID,
 		Status:    update.Status,
 		Message:   update.Message,
-		At:        now.UTC().Format(time.RFC3339),
+		SyncedAt:  now.UTC().Format(time.RFC3339),
 	})
 }
 

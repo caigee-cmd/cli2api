@@ -59,6 +59,7 @@ import type {
   AccountStateEvent,
   BulkEventData,
   CheckinStateEvent,
+  CheckinStatusStateEvent,
   QuotaStateEvent,
   ServerEvent,
 } from '@/api/events'
@@ -139,6 +140,9 @@ export function AccountsPage() {
   const [callbackById, setCallbackById] = useState<Record<string, string>>({})
   const [noteById, setNoteById] = useState<Record<string, string>>({})
   const [checkinFeedbackById, setCheckinFeedbackById] = useState<Record<string, CheckinFeedback>>({})
+  /** Freshness anchor for event-driven banners: a replayed ring event is state,
+   * not news, so it must not pop the check-in banner again on page entry. */
+  const pageOpenedAt = useRef(0)
   const [urlById, setUrlById] = useState<Record<string, string>>({})
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [modelsId, setModelsId] = useState<string | null>(null)
@@ -288,10 +292,37 @@ export function AccountsPage() {
       scheduleReconcile()
       return
     }
+    if (type === 'checkin_status') {
+      const data = (event.data || {}) as CheckinStatusStateEvent
+      const id = data.account_id || event.account_id
+      if (!id) return
+      // Old ring replays are already represented by the list fetch; applying
+      // them would only risk moving the row backwards.
+      const eventAt = Date.parse(event.time)
+      if (!Number.isFinite(eventAt) || eventAt < pageOpenedAt.current - 30_000) return
+      // Read-only upstream reconciliation: patch the stored status fields but
+      // never treat it as a fresh claim. In particular, do not move
+      // last_checkin_at or pop the transient banner.
+      setAccounts((current) => current.map((account) => account.id === id
+        ? {
+            ...account,
+            last_checkin_status: data.status || account.last_checkin_status,
+            last_checkin_msg: data.message || account.last_checkin_msg,
+            last_checkin_synced_at: data.synced_at || account.last_checkin_synced_at,
+          }
+        : account))
+      scheduleReconcile()
+      return
+    }
     if (type === 'checkin') {
       const data = (event.data || {}) as CheckinStateEvent
       const id = data.account_id || event.account_id
       if (!id) return
+      // A ring replay on first connect is state, not a new outcome. The list
+      // fetch already carries that state, so a stale replay neither patches the
+      // row (which could move last_checkin_at backwards) nor flashes the banner.
+      const eventAt = Date.parse(event.time)
+      if (!Number.isFinite(eventAt) || eventAt < pageOpenedAt.current - 30_000) return
       const status = String(data.status || '').toLowerCase()
       const kind = status === 'already' || status === 'skipped' || status === 'error' || status === 'unknown'
         ? status
@@ -300,10 +331,6 @@ export function AccountsPage() {
         ? t('checkinRewardSuffix', { credits: formatQuotaAmount(data.reward_credits) })
         : ''
       const message = `${data.message || (kind === 'error' ? t('checkinRecordFailed') : kind === 'unknown' ? t('checkinStatusUnknown') : '')}${reward}`.trim()
-      setCheckinFeedbackById((current) => ({
-        ...current,
-        [id]: { kind, message: message || undefined },
-      }))
       setAccounts((current) => current.map((account) => account.id === id
         ? {
             ...account,
@@ -312,6 +339,10 @@ export function AccountsPage() {
             last_checkin_at: data.at || account.last_checkin_at,
           }
         : account))
+      setCheckinFeedbackById((current) => ({
+        ...current,
+        [id]: { kind, message: message || undefined },
+      }))
       return
     }
     if (type === 'accounts') {
@@ -330,6 +361,10 @@ export function AccountsPage() {
       setBulkProgress({ kind, total: data.total, done: data.done || 0 })
     }
   }, [reloadAccounts, scheduleReconcile, t])
+
+  useEffect(() => {
+    pageOpenedAt.current = Date.now()
+  }, [])
 
   const { status: eventStatus } = useAccountEvents(onAccountEvent)
 

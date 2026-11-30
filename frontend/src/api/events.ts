@@ -9,7 +9,7 @@ const EVENT_STREAM_IDLE_TIMEOUT_MS = 45_000
 const ERROR_BODY_TIMEOUT_MS = 10_000
 
 /** Event types published by the runtime event bus (`internal/events`). */
-export type ServerEventType = 'account' | 'accounts' | 'quota' | 'checkin' | 'refresh' | 'bulk'
+export type ServerEventType = 'account' | 'accounts' | 'quota' | 'checkin' | 'checkin_status' | 'refresh' | 'bulk'
 
 /** Real per-account payloads carried by each event type. */
 export type AccountStateEvent = {
@@ -32,6 +32,13 @@ export type CheckinStateEvent = {
   message?: string
   reward_credits?: number
   at?: string
+}
+
+export type CheckinStatusStateEvent = {
+  account_id?: string
+  status?: string
+  message?: string
+  synced_at?: string
 }
 
 export type RefreshStateEvent = {
@@ -64,7 +71,7 @@ export type ServerEvent = {
   time: string
   account_id?: string
   op_id?: string
-  data?: AccountStateEvent | QuotaStateEvent | CheckinStateEvent | RefreshStateEvent | BulkEventData
+  data?: AccountStateEvent | QuotaStateEvent | CheckinStateEvent | CheckinStatusStateEvent | RefreshStateEvent | BulkEventData
 }
 
 export type EventStreamStatus = 'connecting' | 'live' | 'offline'
