@@ -3,6 +3,28 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.1 - 2026-11-30
+
+### English
+
+- Switching the stats window on Overview and Usage crossfades the numbers and the traffic chart.
+- The usage breakdown shows each model, account, or provider as a share of requests. The bar eases, rows glide into their new rank, and pointing at a slice reads that slice.
+- Page headings no longer repeat the name already shown in the top bar.
+- A dispatch group list leads with the client model ID. The console name sits under it.
+- WorkBuddy refresh now checks the stored token with the billing API. A revoked session shows as needing re-login instead of staying ready while check-in fails.
+- A billing outage during that check does not mark the account as logged out.
+- A billing check that does not finish leaves the account status unchanged, so a timeout cannot turn a revoked session back into ready.
+
+### 中文
+
+- 总览和用量切换统计窗口时，数字和流量图会交叉淡入。
+- 用量拆分会显示每个模型、账号或供应商占请求的比例。比例条会滑开，名次变化时行会滑到新位置，指向某一段可以读这一段的数量。
+- 页面里不再重复顶栏已经写过的标题。
+- 调度组列表第一眼是客户端模型 ID，控制台名称放在下面。
+- WorkBuddy 刷新会用账单接口校验已保存的 token。被吊销的会话会显示为需要重新登录，而不会在签到失败时仍显示就绪。
+- 这次校验遇到账单接口故障时，不会把账号标成未登录。
+- 账单校验没有完成时，账号状态保持原样，因此超时不会把已吊销的会话改回就绪。
+
 ## 0.8.0 - 2026-11-27
 
 ### English
