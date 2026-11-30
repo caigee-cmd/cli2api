@@ -84,12 +84,7 @@ export function ModelPoolPage() {
 
   return (
     <div className="space-y-6">
-      <section className="flex flex-wrap items-end justify-between gap-4 pb-4">
-        <div>
-          <h1 className="text-title font-semibold tracking-tight">{t('modelPoolTitle')}</h1>
-          <p className="mt-1 max-w-2xl text-caption text-muted">{t('modelPoolLead')}</p>
-          <p className="mt-1 max-w-2xl text-caption leading-5 text-muted">{t('modelPoolScope')}</p>
-        </div>
+      <section className="flex flex-wrap items-center justify-end gap-4 pb-4">
         <Button onPress={() => navigate('/model-pool/new')}>
           <Plus size={16} />{t('modelPoolCreate')}
         </Button>
@@ -119,8 +114,8 @@ export function ModelPoolPage() {
                     <Table.Row key={agg.id}>
                       <Table.Cell>
                         <div className="min-w-0">
-                          <div className="font-medium">{agg.name}</div>
-                          <div className="mono text-caption text-muted">{agg.id}</div>
+                          <div className="mono font-medium">{agg.id}</div>
+                          <div className="truncate text-caption text-muted">{agg.name}</div>
                         </div>
                       </Table.Cell>
                       <Table.Cell><Chip size="sm" variant="soft">{strategyLabel(agg.strategy, t)}</Chip></Table.Cell>

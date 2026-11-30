@@ -150,11 +150,7 @@ export function SystemPage() {
 
   return (
     <div className="space-y-6">
-      <section className="flex flex-wrap items-end justify-between gap-4 pb-4">
-        <div>
-          <h2 data-gsap-reveal className="text-title font-semibold">{t('systemSettingsTitle')}</h2>
-          <p className="mt-1 max-w-2xl text-body leading-6 text-muted">{t('systemSettingsLead')}</p>
-        </div>
+      <section className="flex flex-wrap items-center justify-end gap-4 pb-4">
         <Button size="sm" variant="secondary" isPending={checking} onPress={() => void load(true)}>
           <ArrowClockwise size={15} />{t('checkUpdates')}
         </Button>

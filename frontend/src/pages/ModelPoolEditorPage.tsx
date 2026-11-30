@@ -314,15 +314,6 @@ export function ModelPoolEditorPage() {
         </div>
       </div>
       <div className="grid gap-4 sm:grid-cols-2 sm:max-w-3xl">
-        <Field label={t('modelPoolName')} hint={t('modelPoolNameHint')}>
-          <Input
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            placeholder={t('modelPoolNamePh')}
-            aria-label={t('modelPoolName')}
-            disabled={busy}
-          />
-        </Field>
         {isNew ? (
           <Field label={t('modelPoolId')} hint={t('modelPoolIdHint')}>
             <Input
@@ -342,8 +333,16 @@ export function ModelPoolEditorPage() {
             <p className="mono truncate pt-2 text-body text-foreground">{routeId}</p>
           </Field>
         )}
+        <Field label={t('modelPoolName')} hint={t('modelPoolNameHint')}>
+          <Input
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder={t('modelPoolNamePh')}
+            aria-label={t('modelPoolName')}
+            disabled={busy}
+          />
+        </Field>
       </div>
-      <p className="max-w-3xl text-caption leading-5 text-muted">{t('modelPoolScope')}</p>
 
       {error ? <PageAlert status="danger" title={error} /> : null}
       {missing ? <PageAlert status="danger" title={t('modelPoolMissing')} /> : null}

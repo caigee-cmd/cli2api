@@ -750,13 +750,10 @@ export function ProvidersPage() {
 
   return (
     <div className="space-y-6">
-      <section className="grid gap-5 pb-6 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
-        <div data-gsap-reveal>
-          <h2 className="text-title font-semibold">{t('availableModels')}</h2>
-          <p className="mt-1 text-body text-muted">
-            {models.length ? shownLabel : t('noModelsYet')}
-          </p>
-        </div>
+      <section className="flex flex-wrap items-center justify-end gap-3 pb-6">
+        <p data-gsap-reveal className="mr-auto text-body text-muted">
+          {models.length ? shownLabel : t('noModelsYet')}
+        </p>
         <div data-gsap-reveal className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
           <SearchBar className="w-full min-w-0 sm:w-72" value={filter} onChange={setFilter} placeholder={t('filterPh')} ariaLabel={t('filter')} />
           <div className="flex min-w-0 items-center gap-2">

@@ -449,7 +449,6 @@ export function AccessPage() {
   return (
     <div className="access-page space-y-4">
       <section className="access-info-row flex flex-wrap items-center gap-x-3 gap-y-2 px-0.5 py-0.5" title={t('apiPlaygroundHint')}>
-        <h2 className="shrink-0 text-body font-semibold text-foreground">{t('apiPlayground')}</h2>
         <div className="flex min-w-0 flex-1 items-center gap-1.5 text-caption text-muted">
           <span className="shrink-0">{t('baseUrl')}</span>
           <code className="mono min-w-0 truncate font-medium text-foreground">{base}</code>

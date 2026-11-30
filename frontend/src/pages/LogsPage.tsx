@@ -609,11 +609,7 @@ export function LogsPage() {
 
   return (
     <div className="space-y-6">
-      <section className="flex flex-wrap items-end justify-between gap-4 pb-4">
-        <div>
-          <h2 className="text-title font-semibold">{t('navLogs')}</h2>
-          <p className="mt-1 max-w-2xl text-body leading-6 text-muted">{t('logsLead')}</p>
-        </div>
+      <section className="flex flex-wrap items-center justify-end gap-4 pb-4">
         <div className="flex items-center gap-2">
           {tab === 'requests' ? (
             <Button size="sm" variant="ghost" onPress={() => setClearOpen(true)} isDisabled={busy || total === 0}>
