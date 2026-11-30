@@ -174,11 +174,7 @@ export function KeysPage() {
 
   return (
     <div className="space-y-6">
-      <section className="flex flex-wrap items-end justify-between gap-4 pb-4">
-        <div>
-          <h2 data-gsap-reveal className="text-title font-semibold">{t('navKeys')}</h2>
-          <p className="mt-1 max-w-2xl text-body leading-6 text-muted">{t('keysLead')}</p>
-        </div>
+      <section className="flex flex-wrap items-center justify-end gap-4 pb-4">
         <Button size="sm" isDisabled={!optionsReady} onPress={() => setCreateOpen(true)}>
           <Plus size={14} />{t('keysCreate')}
         </Button>

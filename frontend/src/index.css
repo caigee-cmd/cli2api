@@ -223,6 +223,65 @@ body {
   }
 }
 
+/* Stats window swap: outgoing layer blurs away while the box eases to the new height. */
+.blur-x { position: relative; display: block; }
+.blur-x[data-busy] { overflow: hidden; }
+.blur-x__layer { display: block; }
+.blur-x__layer--out {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  pointer-events: none;
+}
+
+/* Usage share: one bar, widths ease, a hovered slice stands out. */
+.usage-share { padding: 1rem 1.25rem 0.75rem; }
+.usage-share__bar { display: flex; gap: 2px; height: 6px; margin-top: 0.75rem; }
+.usage-share__seg {
+  flex: 0 1 0;
+  min-width: 2px;
+  height: 100%;
+  border: 0;
+  border-radius: 2px;
+  padding: 0;
+  cursor: pointer;
+  transform-origin: center;
+  transition: flex-grow 420ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.usage-share[data-hover] .usage-share__seg:not([data-active]) { opacity: 0.35; }
+.usage-share__seg[data-active] { transform: scaleY(1.7); }
+.usage-share__rows { margin: 0.5rem 0 0; padding: 0; list-style: none; }
+.usage-share__row {
+  animation: usage-share-in 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition: opacity 160ms ease;
+}
+.usage-share[data-hover] .usage-share__row:not([data-active]) { opacity: 0.4; }
+.usage-share__hit {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  padding: 0.3rem 0.25rem;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+}
+.usage-share__row[data-active] .usage-share__hit { background: var(--surface-secondary); }
+.usage-share__swatch { width: 8px; height: 8px; flex: none; border-radius: 2px; }
+.usage-row--hot { background: var(--surface-secondary); }
+@keyframes usage-share-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .usage-share__row { animation: none; }
+  .usage-share__seg, .usage-share__row { transition: none; }
+}
+
 /* Access chat: quiet fade for newly streamed text segments. */
 @keyframes access-stream-seg {
   from { opacity: 0.35; }

@@ -5,7 +5,10 @@ import { ChartBar, Cube, Stack, UsersThree } from '@phosphor-icons/react'
 import { fetchRequestStats, type RequestStats, type RequestStatsDim, type RequestStatsNamed } from '@/api/logs'
 import { fetchAccounts } from '@/api/overview'
 import type { Overview } from '@/api/types'
+import { CountUp } from '@/components/overview/CountUp'
 import { StatsWindowControls } from '@/components/overview/StatsWindowControls'
+import { BlurCrossfade } from '@/components/motion/BlurCrossfade'
+import { UsageShare } from '@/components/usage/UsageShare'
 import { ExpiryDistribution } from '@/components/overview/ExpiryDistribution'
 import { STATS_WINDOW_LABEL, statsQuery, type StatsWindow } from '@/lib/statsWindow'
 import { ProviderMark } from '@/components/ProviderMark'
@@ -95,6 +98,9 @@ export function UsagePage() {
   const [customRange, setCustomRange] = useState<DateRangeValue | null>(null)
   const [stats, setStats] = useState<RequestStats | null>(null)
   const [loading, setLoading] = useState(true)
+  const [frameKey, setFrameKey] = useState('loading')
+  const [shownDim, setShownDim] = useState<RequestStatsDim>('model')
+  const [shareActive, setShareActive] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [accounts, setAccounts] = useState<NonNullable<Overview['accounts']>>([])
   const [sortKey, setSortKey] = useState<UsageSortKey>('count')
@@ -134,11 +140,15 @@ export function UsagePage() {
       return
     }
     const version = ++requestRef.current
+    const nextKey = `${statsWindow}|${customFrom}|${customTo}`
+    const nextDim = dim
     void fetchRequestStats({ ...query, dim: [dim], limit: USAGE_LIMIT, api_key: apiKeyFilter || undefined })
       .then((data) => {
         if (version !== requestRef.current) return
         setStats(data)
         setError('')
+        setFrameKey(nextKey)
+        setShownDim(nextDim)
       })
       .catch((err) => {
         if (version !== requestRef.current) return
@@ -196,32 +206,36 @@ export function UsagePage() {
           onChange={setStatsWindow}
           custom={customRange}
           onCustomChange={setCustomRange}
-          onBusy={() => setLoading(true)}
+          onBusy={() => { if (!stats) setLoading(true) }}
           t={t}
         />
       </section>
 
       {error ? <PageAlert title={t('failedStats', { msg: error })} /> : null}
 
+      <BlurCrossfade id={stats ? frameKey : 'loading'}>
       <section className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-5">
-        {[
-          [t('usageColRequests'), totals ? formatCompact(totals.requests) : '—', t('statsWindowHint', { window: t(STATS_WINDOW_LABEL[statsWindow]) })],
-          [t('usageColSuccess'), totals ? formatPercent(totals.success_rate) : '—', totals ? `${totals.ok} / ${totals.requests}` : ''],
-          [t('usageColTokens'), tokens ? formatCompact(tokens.total) : '—', tokens ? `${formatCompact(tokens.prompt)} / ${formatCompact(tokens.completion)}` : ''],
-          [t('usageColCacheWrite'), tokens ? formatCompact(tokens.cache_write ?? 0) : '—', tokens ? `${t('chartCacheRead')} ${formatCompact(tokens.cache_read)}` : ''],
-          [t('usageColCredits'), totals ? formatCredits(totals.credits ?? 0) : '—', ''],
-        ].map(([label, value, detail]) => (
-          <Card key={label} className="gap-0 p-4">
-            <div className="text-body text-muted">{label}</div>
-            <div className="tabular mt-1.5 text-section font-semibold">{loading ? <SkeletonBlock className="h-5 w-16" /> : value}</div>
-            <div className="mono mt-1 truncate text-caption text-muted">{loading ? <SkeletonBlock className="h-3 w-24" /> : detail || '\u00a0'}</div>
+        {([
+          { label: t('usageColRequests'), text: totals ? formatCompact(totals.requests) : '—', detail: t('statsWindowHint', { window: t(STATS_WINDOW_LABEL[statsWindow]) }), roll: totals ? { value: totals.requests, kind: 'compact' as const } : null },
+          { label: t('usageColSuccess'), text: totals ? formatPercent(totals.success_rate) : '—', detail: totals ? `${totals.ok} / ${totals.requests}` : '', roll: totals ? { value: totals.success_rate, kind: 'percent' as const } : null },
+          { label: t('usageColTokens'), text: tokens ? formatCompact(tokens.total) : '—', detail: tokens ? `${formatCompact(tokens.prompt)} / ${formatCompact(tokens.completion)}` : '', roll: tokens ? { value: tokens.total, kind: 'compact' as const } : null },
+          { label: t('usageColCacheWrite'), text: tokens ? formatCompact(tokens.cache_write ?? 0) : '—', detail: tokens ? `${t('chartCacheRead')} ${formatCompact(tokens.cache_read)}` : '', roll: tokens ? { value: tokens.cache_write ?? 0, kind: 'compact' as const } : null },
+          { label: t('usageColCredits'), text: totals ? formatCredits(totals.credits ?? 0) : '—', detail: '', roll: null },
+        ]).map((item) => (
+          <Card key={item.label} className="gap-0 p-4">
+            <div className="text-body text-muted">{item.label}</div>
+            <div className="tabular mt-1.5 text-section font-semibold">
+              {!stats ? <SkeletonBlock className="h-5 w-16" /> : item.roll ? <CountUp value={item.roll.value} kind={item.roll.kind} /> : item.text}
+            </div>
+            <div className="mono mt-1 truncate text-caption text-muted">{!stats ? <SkeletonBlock className="h-3 w-24" /> : item.detail || '\u00a0'}</div>
           </Card>
         ))}
       </section>
+      </BlurCrossfade>
 
       <Card className="overflow-hidden p-0">
         <div className="flex flex-col gap-3 border-b border-separator px-5 py-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-          <Tabs selectedKey={dim} onSelectionChange={(key) => { setLoading(true); setDim(String(key) as RequestStatsDim) }}>
+          <Tabs selectedKey={dim} onSelectionChange={(key) => setDim(String(key) as RequestStatsDim)}>
             <Tabs.ListContainer className="w-fit">
               <Tabs.List aria-label={t('usageTitle')}>
                 <Tab id="model" className="gap-1.5 whitespace-nowrap"><Tabs.Indicator className="transition-none" /><Cube size={14} />{t('usageByModel')}</Tab>
@@ -230,9 +244,26 @@ export function UsagePage() {
               </Tabs.List>
             </Tabs.ListContainer>
           </Tabs>
-          <span className="mono text-caption text-muted">{loading ? '' : t('usageRowCount', { count: rows.length })}</span>
+          <span className="mono text-caption text-muted">{!stats ? '' : t('usageRowCount', { count: rows.length })}</span>
         </div>
-        {loading ? (
+        {rows.some((row) => row.count > 0) ? (
+          <div className="border-b border-separator">
+            <BlurCrossfade id={shownDim}>
+              <UsageShare
+                parts={rows.map((row) => ({ id: row.key, label: row.label, value: row.count }))}
+                totalLabel={t('usageColRequests')}
+                otherLabel={t('usageShareOther')}
+                format={formatCompact}
+                onOpen={(id) => {
+                  const row = rows.find((item) => item.key === id)
+                  if (row) openLogsFor(row)
+                }}
+                onActiveChange={setShareActive}
+              />
+            </BlurCrossfade>
+          </div>
+        ) : null}
+        {loading && !stats ? (
           <>
             <div className="divide-y divide-separator md:hidden" aria-busy="true">
               {Array.from({ length: 4 }, (_, index) => (
@@ -277,7 +308,7 @@ export function UsagePage() {
                 return (
                   <article
                     key={row.key}
-                    className={`space-y-3 px-5 py-4 ${clickable ? 'cursor-pointer' : ''}`}
+                    className={`space-y-3 px-5 py-4 ${clickable ? 'cursor-pointer' : ''} ${shareActive === row.key ? 'usage-row--hot' : ''}`}
                     onClick={clickable ? () => openLogsFor(row) : undefined}
                     onKeyDown={clickable ? (event) => {
                       if (event.key === 'Enter' || event.key === ' ') {
@@ -333,7 +364,7 @@ export function UsagePage() {
                       <Table.Row
                         key={row.key}
                         id={row.key}
-                        className={row.filter && stats ? 'cursor-pointer' : undefined}
+                        className={[row.filter && stats ? 'cursor-pointer' : '', shareActive === row.key ? 'usage-row--hot' : ''].filter(Boolean).join(' ') || undefined}
                         onAction={row.filter && stats ? () => openLogsFor(row) : undefined}
                       >
                         <Table.Cell>
@@ -370,17 +401,11 @@ export function UsagePage() {
 
   return (
     <div className="space-y-6 sm:space-y-6">
-      <section className="flex flex-wrap items-end justify-between gap-3 pb-1">
-        <div>
-          <h2 className="text-title font-semibold">{t('usageTitle')}</h2>
-          <p className="mt-1 max-w-2xl text-body leading-6 text-muted">
-            {pageTab === 'cost' ? t('usageCostLead') : t('usageLead')}
-          </p>
-        </div>
+      <section className="flex flex-wrap items-center justify-end gap-3 pb-1">
         <FilterSearchSelect
           ariaLabel={t('logsColApiKey')}
           value={apiKeyFilter}
-          onChange={(next) => { setLoading(true); setApiKeyFilter(next) }}
+          onChange={setApiKeyFilter}
           options={apiKeyOptions}
           allLabel={t('logsFilterApiKeyAll')}
           searchPlaceholder={t('logsSearchApiKey')}

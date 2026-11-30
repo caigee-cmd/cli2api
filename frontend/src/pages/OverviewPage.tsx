@@ -15,6 +15,7 @@ import { fetchRequestStats, type RequestStats } from '@/api/logs'
 import { fetchSystemResources, type SystemResources } from '@/api/system'
 import type { Overview } from '@/api/types'
 import { CountUp } from '@/components/overview/CountUp'
+import { BlurCrossfade } from '@/components/motion/BlurCrossfade'
 import { TrafficChartEmpty } from '@/components/overview/TrafficChartEmpty'
 
 const TrafficChart = lazy(() => import('@/components/overview/TrafficChart').then((mod) => ({ default: mod.TrafficChart })))
@@ -137,7 +138,8 @@ export function OverviewPage() {
   const navigate = useNavigate()
   const [stats, setStats] = useState<RequestStats | null>(null)
   const [statsError, setStatsError] = useState('')
-  const [statsLoading, setStatsLoading] = useState(true)
+  const [statsPending, setStatsPending] = useState(true)
+  const [frameKey, setFrameKey] = useState('loading')
   const [accounts, setAccounts] = useState<NonNullable<Overview['accounts']>>([])
   const [accountsLoading, setAccountsLoading] = useState(true)
   const [modelCount, setModelCount] = useState(0)
@@ -207,15 +209,18 @@ export function OverviewPage() {
   const loadStats = useCallback((quiet: boolean) => {
     const query = statsQuery(statsWindow, customRange)
     if (!query) {
-      setStatsLoading(false)
+      setStatsPending(false)
       return
     }
+    if (!quiet) setStatsPending(true)
     const version = ++statsRequestRef.current
+    const nextKey = `${statsWindow}|${customFrom}|${customTo}`
     void fetchRequestStats(query)
       .then((data) => {
         if (version !== statsRequestRef.current) return
         setStats(data)
         setStatsError('')
+        setFrameKey(nextKey)
       })
       .catch((err) => {
         if (version !== statsRequestRef.current || quiet) return
@@ -223,7 +228,7 @@ export function OverviewPage() {
         setStatsError(err instanceof Error ? err.message : String(err))
       })
       .finally(() => {
-        if (version === statsRequestRef.current) setStatsLoading(false)
+        if (version === statsRequestRef.current) setStatsPending(false)
       })
     // customRange is tracked through its string form.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -317,18 +322,14 @@ export function OverviewPage() {
 
   return (
     <div className="space-y-5 sm:space-y-4">
-      <section className="grid gap-3 pb-1 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
-        <div>
-          <h2 data-gsap-reveal className="text-title font-semibold">{t('homeDisplay')}</h2>
-          <p className="mt-1 max-w-2xl text-body leading-6 text-muted">{t('homeLead')}</p>
-        </div>
+      <section className="flex flex-wrap items-center justify-end gap-3 pb-1">
         <div className="flex flex-wrap items-center gap-3">
           <StatsWindowControls
             value={statsWindow}
             onChange={setStatsWindow}
             custom={customRange}
             onCustomChange={setCustomRange}
-            onBusy={() => setStatsLoading(true)}
+            onBusy={() => setStatsPending(true)}
             t={t}
           />
           <Tooltip delay={300}>
@@ -360,6 +361,8 @@ export function OverviewPage() {
 
       <InflightLiveCard t={t} expanded={inflightOpen} onExpandedChange={setInflightOpen} live={inflightOpen ? live : null} />
 
+      <BlurCrossfade id={stats ? frameKey : 'loading'} busy={statsPending}>
+      <div className="space-y-5 sm:space-y-4">
       <section data-gsap-reveal className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         {metrics.map((metric) => (
           <Card key={metric.label} className="gap-0 p-3.5">
@@ -369,11 +372,11 @@ export function OverviewPage() {
             </div>
             <div className="mt-1.5 flex flex-wrap items-center gap-2">
               <div className="tabular text-metric font-medium leading-none">
-                {statsLoading ? <SkeletonBlock className="h-7 w-24" /> : metric.value == null ? '—' : <CountUp value={metric.value} kind={metric.kind} />}
+                {!stats ? <SkeletonBlock className="h-7 w-24" /> : metric.value == null ? '—' : <CountUp value={metric.value} kind={metric.kind} />}
               </div>
-              {!statsLoading && metric.trend != null ? <TrendChip value={metric.trend} hint={t('trendHalfHint')} /> : null}
+              {!!stats && metric.trend != null ? <TrendChip value={metric.trend} hint={t('trendHalfHint')} /> : null}
             </div>
-            <div className="mono mt-2 truncate text-caption text-muted">{statsLoading ? <SkeletonBlock className="h-3 w-28" /> : metric.detail}</div>
+            <div className="mono mt-2 truncate text-caption text-muted">{!stats ? <SkeletonBlock className="h-3 w-28" /> : metric.detail}</div>
           </Card>
         ))}
       </section>
@@ -384,10 +387,10 @@ export function OverviewPage() {
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
               <div className="min-w-0 flex-1">
                 <div className="text-body text-muted">{metric.label}</div>
-                <div className="mono mt-0.5 truncate text-caption text-muted">{statsLoading ? <SkeletonBlock className="h-3 w-28" /> : metric.detail}</div>
+                <div className="mono mt-0.5 truncate text-caption text-muted">{!stats ? <SkeletonBlock className="h-3 w-28" /> : metric.detail}</div>
               </div>
               <div className="tabular text-section font-semibold sm:shrink-0">
-                {statsLoading ? <SkeletonBlock className="h-5 w-12" /> : metric.value == null ? '—' : <CountUp value={metric.value} kind={metric.kind} />}
+                {!stats ? <SkeletonBlock className="h-5 w-12" /> : metric.value == null ? '—' : <CountUp value={metric.value} kind={metric.kind} />}
               </div>
             </div>
           </Card>
@@ -408,7 +411,7 @@ export function OverviewPage() {
           <div className="space-y-4 p-4">
             {statsError ? (
               <div className="text-body text-danger">{t('failedStats', { msg: statsError })}</div>
-            ) : statsLoading ? (
+            ) : !stats ? (
               <TrafficChartSkeleton />
             ) : traffic.series.some((point) => point.requests > 0) ? (
               <Suspense fallback={<TrafficChartSkeleton />}>
@@ -435,13 +438,15 @@ export function OverviewPage() {
               ].map(([label, value]) => (
                 <div key={String(label)}>
                   <div className="text-caption text-muted">{label}</div>
-                  <div className="mono mt-1 text-body font-medium">{statsLoading ? <SkeletonBlock className="h-4 w-16" /> : value}</div>
+                  <div className="mono mt-1 text-body font-medium">{!stats ? <SkeletonBlock className="h-4 w-16" /> : value}</div>
                 </div>
               ))}
             </div>
           </div>
         </Card>
       </section>
+      </div>
+      </BlurCrossfade>
 
       <section className="grid gap-3 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,.85fr)]">
         <Card data-gsap-reveal className="overflow-hidden p-0">
@@ -579,6 +584,7 @@ export function OverviewPage() {
         <ResourcesCard resources={resources} t={t} />
       </section>
 
+      <BlurCrossfade id={stats ? frameKey : 'loading'} busy={statsPending}>
       <section className="grid gap-3 xl:grid-cols-2 2xl:grid-cols-3">
         <Card data-gsap-reveal className="overflow-hidden p-0">
           <div className="flex items-center justify-between gap-3 border-b border-separator px-4 py-3">
@@ -587,7 +593,7 @@ export function OverviewPage() {
               <p className="mt-0.5 text-caption text-muted">{t('statsTopProvidersHint')}</p>
             </div>
           </div>
-          {statsLoading ? (
+          {!stats ? (
             <RankListSkeleton />
           ) : (
             <RankList
@@ -610,7 +616,7 @@ export function OverviewPage() {
               <p className="mt-0.5 text-caption text-muted">{t('providerCatalog')}</p>
             </div>
           </div>
-          {statsLoading ? (
+          {!stats ? (
             <RankListSkeleton rows={4} />
           ) : (
             <RankList
@@ -633,7 +639,7 @@ export function OverviewPage() {
               <p className="mt-0.5 text-caption text-muted">{t('statsStatusMixHint')}</p>
             </div>
           </div>
-          {statsLoading ? (
+          {!stats ? (
             <RankListSkeleton rows={4} />
           ) : (
             <>
@@ -664,6 +670,7 @@ export function OverviewPage() {
           )}
         </Card>
       </section>
+      </BlurCrossfade>
     </div>
   )
 }
