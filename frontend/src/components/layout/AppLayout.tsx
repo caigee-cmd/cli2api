@@ -41,12 +41,12 @@ export function AppLayout() {
             wide={wide}
             onMenu={() => setMobileOpen(true)}
           />
-          <main className="min-h-0 flex-1 overflow-y-auto">
+          <main className={wide ? 'min-h-0 flex-1 overflow-y-auto xl:overflow-hidden' : 'min-h-0 flex-1 overflow-y-auto'}>
             <div className={wide
-              ? 'w-full px-3 pb-6 pt-3 sm:px-4 lg:px-5 lg:pb-8 lg:pt-4'
+              ? 'flex w-full flex-col px-3 pb-6 sm:px-4 lg:px-5 xl:h-full xl:min-h-0 xl:overflow-hidden xl:pb-3'
               : 'mx-auto w-full max-w-[1480px] px-4 pb-12 pt-5 sm:px-6 lg:px-8 lg:pb-16 lg:pt-6'}>
               <Suspense fallback={<RouteFallback />}>
-                <div key={location.pathname}>
+                <div key={location.pathname} className={wide ? 'flex min-h-0 flex-1 flex-col' : undefined}>
                   <Outlet />
                 </div>
               </Suspense>
