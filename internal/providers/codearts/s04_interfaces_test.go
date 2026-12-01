@@ -36,12 +36,13 @@ func TestS04InterfaceContract(t *testing.T) {
 	var _ providers.ErrorClassifier = classifier{}
 	var _ providers.ImportExporter = importer{}
 	var _ providers.AccountCheckiner = client
+	var _ providers.AccountStudentCreditClaimer = client
 
 	adapter := client.Adapter()
 	if adapter.ID != ProviderID {
 		t.Fatalf("adapter id = %q", adapter.ID)
 	}
-	for _, capability := range []string{"credential", "login", "chat", "models", "classifier", "import_export", "prober", "checkin"} {
+	for _, capability := range []string{"credential", "login", "chat", "models", "classifier", "import_export", "prober", "checkin", "student_credit"} {
 		if !adapter.Supports(capability) {
 			t.Fatalf("adapter missing capability %q", capability)
 		}
