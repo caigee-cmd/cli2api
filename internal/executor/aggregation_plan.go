@@ -46,10 +46,21 @@ func NewAggregatePlan(agg accounts.Aggregation) *AggregatePlan {
 		byProvider:      make(map[string][]accounts.AggregationMember, len(agg.Members)),
 	}
 	for _, member := range agg.Members {
-		key := strings.ToLower(strings.TrimSpace(member.Provider))
+		key := aggregateMemberProvider(member.Provider)
 		plan.byProvider[key] = append(plan.byProvider[key], member)
 	}
 	return plan
+}
+
+// aggregateMemberProvider gives the same provider family for stored legacy
+// members and newly compiled pipeline seats. An empty provider stays empty;
+// NormalizeProviderFamily would otherwise default it to qoder.
+func aggregateMemberProvider(provider string) string {
+	raw := strings.ToLower(strings.TrimSpace(provider))
+	if raw == "" {
+		return ""
+	}
+	return accounts.NormalizeProviderFamily(raw)
 }
 
 type aggregatePlanContextKey struct{}
@@ -84,7 +95,7 @@ func (p *AggregatePlan) matchMember(item Item) (accounts.AggregationMember, bool
 	if p == nil {
 		return accounts.AggregationMember{}, false
 	}
-	candidates := p.byProvider[strings.ToLower(strings.TrimSpace(itemProvider(item)))]
+	candidates := p.byProvider[aggregateMemberProvider(itemProvider(item))]
 	region := NormalizeRegion(itemRegion(item))
 	var wildcard *accounts.AggregationMember
 	for _, member := range candidates {
@@ -139,17 +150,40 @@ func (p *AggregatePlan) PriorityTierCount() int {
 	if p == nil {
 		return 1
 	}
-	if len(p.Seats) > 0 {
-		return len(p.Seats)
-	}
 	seen := make(map[int]struct{}, len(p.Members))
-	for _, member := range p.Members {
-		seen[member.Priority] = struct{}{}
+	if len(p.Seats) > 0 {
+		collectSeatPriorities(p.Seats, seen)
+	} else {
+		for _, member := range p.Members {
+			seen[member.Priority] = struct{}{}
+		}
 	}
 	if len(seen) == 0 {
+		if len(p.Seats) > 0 {
+			return len(p.Seats)
+		}
 		return 1
 	}
 	return len(seen)
+}
+
+// collectSeatPriorities mirrors noteTierFailure: a picked account is graded
+// by the leaf member it matched, so a top-level group seat with several
+// inner priorities has to count all of them.
+func collectSeatPriorities(seats []accounts.RouteSeat, seen map[int]struct{}) {
+	for _, seat := range seats {
+		switch seat.Kind {
+		case "member":
+			seen[seat.Member.Priority] = struct{}{}
+		case "group":
+			if len(seat.GroupSeats) > 0 {
+				collectSeatPriorities(seat.GroupSeats, seen)
+			}
+			for _, member := range seat.GroupMembers {
+				seen[member.Priority] = struct{}{}
+			}
+		}
+	}
 }
 
 func (p *AggregatePlan) resolver() func(Item) string {

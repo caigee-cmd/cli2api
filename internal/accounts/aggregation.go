@@ -120,6 +120,54 @@ func NormalizeAggregationStrategy(value string) AggregationStrategy {
 	}
 }
 
+// BareAggregationModel strips a provider or provider-region prefix that
+// belongs to this member. A foreign prefix stays intact.
+func BareAggregationModel(provider, region, model string) string {
+	return normalizeAggregationModel(provider, region, model)
+}
+
+// normalizeAggregationModel stores the concrete upstream model without the
+// provider or provider-region prefix a client-facing model list may have
+// added. A foreign prefix, including Command's org-scoped ids, stays intact.
+// An empty provider does not inherit the qoder default, so an unnamed member
+// cannot strip a qoder/ prefix by accident.
+
+func normalizeAggregationModel(provider, region, model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return ""
+	}
+	first, rest, found := strings.Cut(model, "/")
+	if !found {
+		return model
+	}
+	candidate := strings.ToLower(strings.TrimSpace(first))
+	raw := strings.ToLower(strings.TrimSpace(provider))
+	if raw == "" || strings.TrimSpace(rest) == "" {
+		return model
+	}
+	family := NormalizeProviderFamily(raw)
+	names := []string{family}
+	if raw != family {
+		names = append(names, raw)
+	}
+	region = strings.ToLower(strings.TrimSpace(region))
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if candidate == name || (region != "" && candidate == name+"-"+region) {
+			return strings.TrimSpace(rest)
+		}
+		for _, suffix := range []string{"-cn", "-gl", "-global", "-auto"} {
+			if candidate == name+suffix {
+				return strings.TrimSpace(rest)
+			}
+		}
+	}
+	return model
+}
+
 func normalizeAggregationMembers(members []AggregationMember) ([]AggregationMember, error) {
 	if len(members) == 0 {
 		return nil, fmt.Errorf("aggregation requires at least one member")
