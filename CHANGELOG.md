@@ -3,6 +3,126 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.1 - 2026-12-01
+
+### English
+
+- Trae renews a rejected access token once per request and retries on the same account, and a transient renewal failure no longer marks the account "needs login".
+- A successful credential renewal (Trae, WorkBuddy) clears a stale "needs login" status, so the card stops contradicting the live routing state.
+- WorkBuddy session keepalive covers every enabled account, not only check-in opt-in accounts.
+- Account cards resolve status in one documented order: disabled, recovering, needs login, quota exhausted, cooling, starting, ready, unavailable. A probe failure only reads as "needs login" when it was classified as an auth failure.
+- Entering the accounts page no longer replays old check-in outcomes as a fresh banner: the console remembers the last event sequence across route mounts and only a live claim can flash the transient feedback.
+- Read-only upstream check-in reconciliation now uses its own `checkin_status` event, so a status sync updates the card without being mistaken for a new check-in or overwriting the last check-in time.
+- The accounts page and `GET /api/accounts?refresh=1` now read quota and status live from the upstream on every page load; the stored projection is only used for polling between page loads.
+- When an upstream quota read fails, the account card shows "Quota not readable now" together with the upstream error instead of a stale number, so a logged-in account is never reported with an out-of-date balance.
+- The "quota snapshot is N minutes old" labels are removed; nothing on the account surface presents a cached balance as the current one.
+- CodeArts accounts can now be added with a long-lived IAM AK/SK pair (`access_key_id` + `secret_access_key`), the same keys the official CLI accepts via `CODEARTS_CLI_AK` / `CODEARTS_CLI_SK`. Such a credential needs no browser login or token refresh.
+- Huawei Cloud CodeArts (码道) is a stable provider now: it moves out of the Experimental group in the account picker, and README, architecture summary, deployment and contribution docs list it as stable.
+- CodeArts chat records an unusable-model verdict against the canonical catalog model, so a `codearts/`-prefixed model id rejected by the upstream is also filtered out of the model list.
+- Console account import and admin endpoints now read the request body once and cap it at 1 MiB, so an oversized payload is rejected instead of buffered whole. The admin path also no longer consumes the body twice, which had left `login/pat` forwarding an empty payload.
+- Account list routing (aliases and enabled models) now loads in two batched queries instead of two queries per account: a console refresh with N accounts drops from 2N+1 SQL round-trips to 3.
+- Removed dead helpers and redundant branches flagged by `staticcheck`, including the nil-context call in stream-failure accounting and the unused value in the qoder check-in retry.
+- The runtime image no longer ships the host updater binary.
+- Account recovery now carries a start epoch: a stale recovery goroutine can no longer write `dead` over an account that was re-enabled and restarted, which previously left a just-enabled account unroutable until the next probe.
+- The repository is `staticcheck`-clean (including the legacy DPoP path and tar extraction), and unused provider helpers/tests were removed.
+- `POST /v1/messages/count_tokens` is now served for Anthropic clients: Claude Code can size the context before a turn and auto-compact on time. The estimate counts system prompts, tool schemas and image blocks (1500 tokens per image) instead of forwarding base64 as text.
+- `/v1/responses` answers Codex CLI's empty-input warmup with a synthetic completed response, so startup probes no longer fail with `input required` or spend tokens on an empty prompt.
+- Tool-result screenshots are materialized into a trailing user image turn for the Codex, Meta, Qoder, Devin and Command adapters; previously those adapters built the tool message from text only and the picture vanished.
+- MiniMax Code forwards the client's `max_tokens` verbatim instead of overwriting it with 8192, and its Anthropic-shaped payload now accepts user images and images inside `tool_result`.
+- CodeArts downloads remote images with a browser `User-Agent`/`Accept` (the cause of CDN 403s against hosts such as Wikimedia) and rejects an inline `data:` URL above 32 MiB before it reaches the upstream.
+- Codex and Meta now reject an image part that has no URL with an explicit 400 instead of sending an empty `input_image`.
+- Aggregation members now normalize the provider family and strip a provider/region prefix from the model id. A member picked from a prefixed list entry such as `deepseek/deepseek-v4-flash` is stored as the real model and can route instead of silently matching nothing.
+- Logical aggregation ids may contain `/`. They are resolved by exact name before provider-prefix parsing, so an id such as `custom/v5-probe` or `deepseek/v4-flash` is not mistaken for a real provider model.
+- OpenAI chat streams, Anthropic Messages and Responses now echo the model id the client sent (including streams) instead of the concrete member model, so aggregation and pooled names stay provider-neutral end to end.
+- A model-scoped cooldown no longer hides a healthy sibling member on the same account: routing falls through to that member instead of reporting no route until the whole cooldown expires.
+- `/v1/models` no longer marks the whole catalog stale when a provider with zero served models (for example qoder before any account is added) has a failed sync.
+- Adding a group shows what the two fields are for. The name is only for the console list. The client model ID is the model field in a request, and it cannot be changed after saving. The list and the editor say when a request enters the group: the model matches that ID with no provider prefix, the group is on, and either the system cross-provider pool or the key's aggregation switch is on.
+- The menu item is a dispatch group. A request sits above one strategy, and seats line up left to right beneath it. A seat is one provider and one model. Leave accounts empty to use every connected account of that provider, or check several, in the order checked. Each seat card shows the model, the order, and the account names, with extra names as a count. Drag a seat to reorder it. Pan and zoom stay on the canvas. An intent branch is what splits into paths.
+- Checking several accounts saves as every account of that provider, so the group can be saved now. Checking exactly one account still stores that account. The editor canvas uses the full width beside the sidebar.
+- A sample message previews the path and the attempt order. A classifier model, when set, is called once for that preview; keyword matches stay local.
+- Pools saved before this change open as the same member list. Saving keeps failover, weights, and the capabilities advertised on `/v1/models`.
+- The overview live panel and the login showcase now use the queue flow: waiting jobs, worker bars, done and failed counts, and a depth chart.
+- Trae and WorkBuddy now renew a token once per account instead of once per request: concurrent requests wait on the same per-account lock, and a 401 on an old token reuses the token another request already stored. Both providers rotate the refresh token, so this prevents a second exchange from invalidating the live session.
+- An imported token with no known expiry is no longer renewed on every request; the 401 path renews it once when upstream actually rejects it.
+- Trae joins the nightly session keepalive. WorkBuddy keepalive skips a token that a normal request already renewed within six hours, so the sweep no longer rotates a fresh token twice in one day.
+- Account cards show a concrete balance for every provider that reports one: exact figures with digit grouping instead of an abbreviated `1.9k`, and Trae's `entitlement_pack` now reads as `积分`.
+- A window that reports what was spent but no cap (Codearts' chat-token row) shows the spent amount, e.g. `已用 92,693,518 tokens`, instead of a fabricated `剩余 100%`.
+- A window with no numbers at all (MiniMax Code's plan row) renders as its plan label; it no longer draws a 0/100% bar that read as a spent account.
+- Quota windows that carry a real balance (CodeArts packages, Kiro credits, Command Code caps) now show the concrete remaining amount with its unit plus the used / total pair, instead of only "used 22%".
+- Windows metered purely in percent (Codex, Devin, Kimi, Zhipu) now state the remaining percentage next to the used one, and a window that reports only a plan name (MiniMax Code) renders as a plan row instead of an empty 0% bar.
+- Window balances keep the exact figure instead of the abbreviated `2.5k` form, so a card no longer hides whether 1,007.68 or 1,000 credits are left.
+- A bulk quota refresh that fails partway now opens a dialog listing every failed account, with its provider, status badge and the upstream reason, and offers copying the whole list.
+- The toast names the first failed account and its reason instead of dumping one raw upstream error, and account cards clean HTML error pages and internal account ids out of the displayed reason.
+- Removed the unused headless-Chromium build path and its scan-to-login QR plumbing. No provider implemented `LoginQRProvider`, so the optional `INSTALL_BROWSER` install only risked adding roughly 450 MB to an image nothing could use. Builds now always produce the browser-free runtime, and the console no longer sends a QR data URL that no client could receive.
+- Removed the experimental Doubao Work (`doubaowork`) provider and its pasted-Cookie login path.
+- SQLite now runs in WAL mode with a small read pool and `synchronous=NORMAL`: request-log writes no longer fsync on every commit (about 134× faster single-row commits on a 12-core host), and console reads no longer queue behind writes (about 12× faster parallel reads).
+- Account lists break `created_at` ties by insertion order, so the console no longer reshuffles accounts created within the same clock tick.
+- Switching the stats window on Overview and Usage now crossfades the numbers and the traffic chart.
+- Usage breakdowns show each model, account, or provider as a share of requests, with ranked rows that glide into place.
+- Changelog notes on the update page and in the sidebar keep headings, lists, emphasis, quotes, and fenced code.
+- WorkBuddy refresh now checks the stored token with the billing API. A revoked session shows as needing re-login instead of staying ready while check-in fails.
+- A billing outage during that check does not mark the account as logged out.
+- A billing check that does not finish leaves the account status unchanged, so a timeout cannot turn a revoked session back into ready.
+
+### 中文
+
+- Trae 在请求遇到 401 时会先续期一次并在同一账号上重试；续期过程中的网络/上游故障不再把账号标成「需要登录」。
+- Trae、WorkBuddy 续期成功后清除遗留的「需要登录」状态，卡片不再与实时调度状态互相矛盾。
+- WorkBuddy 保活覆盖所有启用账号，不再只保开启自动签到的账号。
+- 账号卡片按统一顺序判定状态：已停用、恢复中、需要登录、额度用尽、冷却中、启动中、就绪、不可用；探测失败只有被判定为鉴权失败时才显示「需要登录」。
+- 切换到账号页时不再把历史签到结果重放成新的提示：控制台会跨路由记住最后的事件序号，只有实时发生的签到才会弹出一次性反馈。
+- 只读的上游签到状态同步改用独立的 `checkin_status` 事件，状态同步只更新卡片，不会再被当成一次新的签到，也不会覆盖上次签到时间。
+- 账号页与 `GET /api/accounts?refresh=1` 在每次进入页面时都实时读取上游额度与状态；本地投影只在页面停留期间的轮询中使用。
+- 上游额度读取失败时，账号卡片显示「暂时读不到额度」并附上上游错误，不再拿旧数字充当当前余额，登录态账号不会被误报成过期余额。
+- 删除「额度快照已过期 N 分钟」一类文案，账号相关界面不再把缓存余额当作当前值展示。
+- 现在可以用长期有效的 IAM AK/SK 密钥对（`access_key_id` + `secret_access_key`）添加码道账号，与官方 CLI 通过 `CODEARTS_CLI_AK` / `CODEARTS_CLI_SK` 接受的密钥一致；这类凭证无需浏览器登录，也不需要令牌刷新。
+- 华为云码道 CodeArts 转正为稳定供应商：账号选择器里从「实验性」移入稳定分组，README、架构说明、部署与贡献文档同步列为稳定接入。
+- 码道聊天把不可用模型的判定记在目录里的规范模型名上，被上游拒绝的 `codearts/` 前缀模型 ID 现在也能正确从模型列表里过滤掉。
+- 控制台账号导入与账号管理接口改为只读取一次请求体，并统一限制 1 MiB；超大请求会被直接拒绝，不再整体读入内存。管理接口也不再重复消费请求体，修复 `login/pat` 可能转发空 body 的问题。
+- 账号列表的别名与启用模型改为两条批量查询，控制台刷新 N 个账号的 SQL 往返从 2N+1 次降到 3 次。
+- 清理 `staticcheck` 标记的死代码与冗余分支，包括流失败统计里的 nil context 调用和 qoder 签到重试中的无效赋值。
+- 运行镜像不再携带宿主机 updater 二进制。
+- 账号恢复引入启动纪元：过期的恢复协程不再把刚重新启用并启动的账号写回 `dead`，修复账号重新启用后可能短暂不可路由的问题。
+- 仓库达到 `staticcheck` 零告警（含旧版 DPoP 与 tar 解包路径），并删除未使用的 provider 辅助代码与测试桩。
+- 新增 `POST /v1/messages/count_tokens`：Claude Code 可以在每轮之前估算上下文并按时自动压缩。估算覆盖 system、工具 schema 和图片块（每张图按 1500 token），不再把 base64 当普通文本计数。
+- `/v1/responses` 现在本地应答 Codex CLI 的空输入预热请求（返回合成的完成响应），启动探测不再报 `input required`，也不会为空提示词消耗 token。
+- Codex、Meta、Qoder、Devin、Command 适配器会把工具结果里的截图补成一条用户图片消息；此前这些适配器只按文本构造工具消息，图片会静默消失。
+- MiniMax Code 改为原样转发客户端的 `max_tokens`，不再固定覆盖为 8192；其 Anthropic 形状的请求体也开始接受用户图片和 `tool_result` 内的图片。
+- CodeArts 下载远程图片时补齐浏览器 `User-Agent`/`Accept`（修复 Wikimedia 一类 CDN 的 403），并在进入上游前拒绝超过 32 MiB 的内联 `data:` URL。
+- Codex 与 Meta 遇到没有 URL 的图片部件时返回明确的 400，不再发送空的 `input_image`。
+- 聚合成员会归一化供应商标识，并去掉模型名里的供应商/区域前缀。从带前缀的模型列表选中 `deepseek/deepseek-v4-flash` 时，会按真实模型保存并正常路由，不再静默匹配不到任何账号。
+- 逻辑聚合 ID 允许包含 `/`。路由会先按完整名称解析逻辑模型，再做供应商前缀解析，因此 `custom/v5-probe`、`deepseek/v4-flash` 这类 ID 不会被当成真实的供应商模型。
+- OpenAI 聊天流、Anthropic Messages 和 Responses 现在都会回显客户端请求的模型名（流式同样生效），不再泄露实际成员模型名，聚合与同名模型池的名称从入口到出口保持供应商中立。
+- 模型级冷却不再连带隐藏同一账号上的健康兄弟成员：路由会落到该成员，而不是在整个冷却期内一直报无可用路由。
+- 某个供应商零模型（例如尚未添加账号的 qoder）同步失败时，`/v1/models` 不再把整个目录标记为 stale。
+- 新增调度组时，两个输入会写明用途。名称只在控制台列表里辨认。客户端模型 ID 是请求里的 model，保存后不能改。列表和编辑页会写明请求何时进入这组：model 等于这个 ID 且不带供应商前缀，本组开着，并且系统跨 Provider 模型池或这把密钥的跨供应商聚合至少开一个。
+- 菜单叫调度组。请求在上，下面是一种策略，座位从左到右排开。一个座位是一个供应商、一个模型。不选账号就用这个供应商已接入的全部账号，也可以勾上多个，顺序按勾选先后。座位卡片上能看到模型、账号数量、顺序和账号名字，多出来的用数字收起。座位可以拖动换位。平移和缩放只影响画布。意图分支才会再分成路径。
+- 勾了多个账号时，保存按这个供应商的全部账号写入，所以现在可以保存。只勾一个账号时，仍只记那一个。编辑画布会用上侧栏旁边的整行宽度。
+- 可以用一条样例消息预览命中的路径和尝试顺序。配置了分类模型时，预览会调用它一次；关键词匹配在本地完成。
+- 这次改动之前保存的模型池会按原来的成员列表打开。保存后仍保留故障转移、权重，以及 `/v1/models` 上声明的能力。
+- 总览的实时面板和登录页示意改成队列流：等待中的任务、工人进度条、完成与失败计数，以及深度图。
+- Trae、WorkBuddy 的续期改为按账号串行：同一账号的并发请求共用一次换取，遇到 401 时若别的请求已写入新 token 就直接复用。两者都会轮换 refresh token，这样可避免第二次换取把仍在使用的会话顶掉。
+- 导入的凭据在过期时间未知时不再每个请求都续期，改由上游真正返回 401 时续期一次。
+- Trae 接入每晚的会话保活；WorkBuddy 保活会跳过普通请求在 6 小时内刚续过的 token，避免同一天把新 token 再轮换一次。
+- 账号卡片对所有能读到余额的供应商都显示具体数字：用完整数字并加千位分隔，不再缩写成 `1.9k`；Trae 的 `entitlement_pack` 显示为「积分」。
+- 只有已用量、没有上限的窗口（Codearts 的对话 token 额度）改为显示已用数量，例如「已用 92,693,518 tokens」，不再伪装成「剩余 100%」。
+- 完全没有数字的窗口（MiniMax Code 的套餐行）只显示套餐名，不再画一条会被误读成额度耗尽的 0% 进度条。
+- 带真实余额的额度窗口（CodeArts 套餐、Kiro credits、Command Code 上限）现在显示具体剩余数量与单位，并给出「已用 / 总量」，不再只有「已用 22%」。
+- 只有百分比的窗口（Codex、Devin、Kimi、Zhipu）在已用百分比旁显示剩余百分比；只上报套餐名、没有任何数字的窗口（MiniMax Code）改为显示套餐名，不再画一条空的 0% 进度条。
+- 窗口余额使用精确数字而非 `2.5k` 这类缩写，卡片不会再掩盖「还剩 1007.68 还是 1000 credits」。
+- 批量刷新额度部分失败时会弹出对话框，逐个列出失败账号、所属平台、状态徽标和上游返回的原因，并支持一键复制全部。
+- 提示条改为「账号名：原因」的形式，不再直接抛出一段上游原始错误；账号卡片也会清洗展示的原因里的 HTML 错误页和内部账号 ID。
+- 删除未使用的无头 Chromium 构建路径与扫码登录 QR 链路。没有任何 provider 实现 `LoginQRProvider`，可选的 `INSTALL_BROWSER` 只会给镜像白装约 450 MB、却没有代码使用。现在构建始终产出不含浏览器的运行时，控制台也不再返回无人消费的 QR data URL。
+- 移除实验性的豆包工作（`doubaowork`）供应商及其粘贴 Cookie 登录入口。
+- SQLite 改用 WAL 模式并启用小连接池、`synchronous=NORMAL`：请求日志写入不再每次提交都 fsync（12 核机器上单行提交约快 134 倍），控制台读请求也不再排在写锁后面（并发读约快 12 倍）。
+- 账号列表在 `created_at` 相同时按插入顺序兜底，控制台不会再把同一时刻创建的账号乱序。
+- 总览和用量页切换统计窗口时，数字与流量图会交叉淡入。
+- 用量拆分会按请求占比显示模型、账号或供应商，并在排名变化时平滑移动。
+- 更新页和侧栏里的更新说明会保留标题、列表、强调、引用和代码块。
+- WorkBuddy 刷新会用账单接口校验已保存的 token。被吊销的会话会显示为需要重新登录，而不会在签到失败时仍显示就绪。
+- 这次校验遇到账单接口故障时，不会把账号标成未登录。
+- 账单校验没有完成时，账号状态保持原样，因此超时不会把已吊销的会话改回就绪。
+
 ## 0.7.50 - 2026-11-27
 
 ### English
