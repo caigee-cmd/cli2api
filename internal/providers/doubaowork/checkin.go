@@ -28,7 +28,7 @@ const (
 
 // checkinState is the parsed read-only check-in status.
 type checkinState struct {
-	Found     bool
+	Found     bool // The daily task includes an explicit checked_in_today value.
 	Claimed   bool
 	Points    int
 	Streak    int
@@ -47,71 +47,66 @@ func readCheckin(detail map[string]any) checkinState {
 			tasks = asSlice(group["tasks"])
 		}
 	}
-	var chosen map[string]any
 	for _, taskRaw := range tasks {
-		task, ok := taskRaw.(map[string]any)
+		task, _ := taskRaw.(map[string]any)
+		if asString(task["campaign_code"]) != signinTask {
+			continue
+		}
+		daily, _ := task["daily_checkin"].(map[string]any)
+		flag := daily["checked_in_today"]
+		claimed, ok := flag.(bool)
 		if !ok {
-			continue
+			// Accept explicit string booleans, but never coerce a missing flag to false.
+			switch strings.ToLower(asString(flag)) {
+			case "true":
+				claimed = true
+			case "false":
+				claimed = false
+			default:
+				continue
+			}
 		}
-		daily, ok := task["daily_checkin"].(map[string]any)
-		if !ok || daily == nil {
-			continue
+		state := checkinState{
+			Found:     true,
+			Claimed:   claimed,
+			Claimable: intOf(task["task_status"]) == 2,
 		}
-		if asString(task["campaign_code"]) == signinTask {
-			chosen = task
-			break
-		}
-		if chosen == nil {
-			chosen = task
-		}
-	}
-	if chosen == nil {
-		return checkinState{Found: false}
-	}
-	daily, _ := chosen["daily_checkin"].(map[string]any)
-	state := checkinState{
-		Found:     true,
-		Claimed:   asBool(daily["checked_in_today"]),
-		Claimable: intOf(chosen["task_status"]) == 2,
-	}
-	if reward, ok := daily["reward"].(map[string]any); ok {
-		if points, ok := numOf(reward["reward_amount"]); ok {
-			state.Points = int(points)
-		}
-	}
-	if streak, ok := numOf(daily["continuous_days"]); ok {
+		reward, _ := daily["reward"].(map[string]any)
+		points, _ := numOf(reward["reward_amount"])
+		streak, _ := numOf(daily["continuous_days"])
+		state.Points = int(points)
 		state.Streak = int(streak)
+		return state
 	}
-	return state
+	return checkinState{}
 }
 
 // Checkin implements providers.AccountCheckiner as a read-only status query.
 func (c *Client) Checkin(ctx context.Context, accountID string) (providers.CheckinResult, error) {
+	result, err := c.CheckinStatus(ctx, accountID)
+	if result.Status == "pending" {
+		result.Status = "skipped" // This adapter can report the state, but cannot claim.
+	}
+	return result, err
+}
+
+func (c *Client) CheckinStatus(ctx context.Context, accountID string) (providers.CheckinResult, error) {
 	sess := c.sessionFor(accountID)
 	if err := sess.ready(ctx); err != nil {
 		return providers.CheckinResult{Status: "error", Message: err.Error()}, nil
 	}
 
-	group := sess.campaignGroup()
-	if group == "" {
-		if launch, err := sess.json(ctx, "POST", "/alice/user/launch", map[string]any{}, nil); err == nil {
-			if info, ok := launch["ug_campaign_info"].(map[string]any); ok {
-				group = strings.TrimSpace(asString(info["campaign_group_code"]))
-			}
-		}
-	}
-	if group == "" {
-		return providers.CheckinResult{Status: "skipped", Message: "这个账号当前没有投放签到活动"}, nil
-	}
-
-	// READ-ONLY GET: never a claim/reward write.
-	detail, err := sess.json(ctx, "GET", checkinPath, nil, map[string]string{"campaign_group_code": group})
+	sess.mu.Lock()
+	group := firstNonEmpty(sess.campaignGroup(), campaignScene)
+	sess.mu.Unlock()
+	// The detail endpoint is a read-only lookup with a JSON request body.
+	detail, err := sess.json(ctx, "POST", checkinPath, map[string]string{"campaign_group_code": group}, nil)
 	if err != nil {
 		if typed, ok := err.(*providers.Error); ok && typed.Kind == "auth" {
 			return providers.CheckinResult{Status: "error", Message: "登录已失效：" + typed.Message}, nil
 		}
 		if strings.Contains(strings.ToLower(err.Error()), "campaign not found") {
-			return providers.CheckinResult{Status: "skipped", Message: "这个账号当前没有投放签到活动"}, nil
+			return providers.CheckinResult{Status: "unknown", Message: "未找到签到活动，今日签到状态未知"}, nil
 		}
 		return providers.CheckinResult{Status: "error", Message: err.Error()}, nil
 	}
@@ -119,7 +114,7 @@ func (c *Client) Checkin(ctx context.Context, accountID string) (providers.Check
 	state := readCheckin(detail)
 	earliest := doubaoEarliestClock(detail)
 	if !state.Found {
-		return providers.CheckinResult{Status: "skipped", Message: "活动里没有每日签到任务", EarliestCheckin: earliest}, nil
+		return providers.CheckinResult{Status: "unknown", Message: "活动详情未返回今日签到状态", EarliestCheckin: earliest}, nil
 	}
 	if state.Claimed {
 		message := "今天已签到"
@@ -128,25 +123,11 @@ func (c *Client) Checkin(ctx context.Context, accountID string) (providers.Check
 		}
 		return providers.CheckinResult{Status: "already", Message: message, RewardCredits: float64(state.Points), Streak: state.Streak, EarliestCheckin: earliest}, nil
 	}
-	message := "今日未签。豆包把领取限死在电脑版客户端，请在那里点一下"
-	if !state.Claimable {
-		message = "今日签到暂不可领：豆包按账号投放这个活动，你的账号当前没被投放"
+	message := "今日未签到，可在豆包电脑版查看领取条件"
+	if state.Claimable {
+		message = "今日未签到，请在豆包电脑版领取"
 	}
-	return providers.CheckinResult{Status: "skipped", Message: message, RewardCredits: float64(state.Points), EarliestCheckin: earliest}, nil
-}
-
-// CheckinStatus reports the same read-only state without treating the
-// client-only claim as an unavailable activity.
-func (c *Client) CheckinStatus(ctx context.Context, accountID string) (providers.CheckinResult, error) {
-	result, err := c.Checkin(ctx, accountID)
-	if err != nil {
-		return providers.CheckinResult{}, err
-	}
-	if result.Status == "skipped" && strings.Contains(result.Message, "今日未签") {
-		result.Status = "pending"
-		result.Message = "上游显示今日未签到（豆包电脑版领取）"
-	}
-	return result, nil
+	return providers.CheckinResult{Status: "pending", Message: message, RewardCredits: float64(state.Points), EarliestCheckin: earliest}, nil
 }
 
 func doubaoEarliestClock(detail map[string]any) string {
