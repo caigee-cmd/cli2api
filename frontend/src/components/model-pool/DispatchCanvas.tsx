@@ -163,6 +163,9 @@ export function DispatchCanvas({
   }
 
   const fitted = useRef(false)
+  const held = useRef(false)
+  const fitRef = useRef(fit)
+  fitRef.current = fit
   useLayoutEffect(() => {
     if (fitted.current) return
     fitted.current = true
@@ -171,9 +174,23 @@ export function DispatchCanvas({
 
   useEffect(() => {
     const host = vpRef.current
+    if (!host || typeof ResizeObserver === 'undefined') return
+    let height = host.clientHeight
+    const observer = new ResizeObserver(() => {
+      if (held.current || Math.abs(host.clientHeight - height) < 8) return
+      height = host.clientHeight
+      fitRef.current()
+    })
+    observer.observe(host)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    const host = vpRef.current
     if (!host) return
     const onWheel = (event: WheelEvent) => {
       event.preventDefault()
+      held.current = true
       const rect = host.getBoundingClientRect()
       zoomAt(event.deltaY < 0 ? 1.08 : 1 / 1.08, event.clientX - rect.left, event.clientY - rect.top)
     }
@@ -259,6 +276,7 @@ export function DispatchCanvas({
     if (!g.moved && Math.hypot(dx, dy) < 4) return
     g.moved = true
     if (g.type === 'pan') {
+      held.current = true
       setPanning(true)
       commitView({ ...viewRef.current, x: g.ox + dx, y: g.oy + dy })
       return
@@ -507,15 +525,17 @@ export function DispatchCanvas({
 
         <div className="dg-tb" onPointerDown={(event) => event.stopPropagation()}>
           <button type="button" aria-label={labels.zoomOut} onClick={() => {
+            held.current = true
             const host = vpRef.current?.getBoundingClientRect()
             zoomAt(1 / 1.12, (host?.width ?? 0) / 2, (host?.height ?? 0) / 2)
           }}>
             <MagnifyingGlassMinus size={15} />
           </button>
-          <button type="button" className="dg-zoom" onClick={() => zoomAt(1 / viewRef.current.k, (vpRef.current?.clientWidth ?? 0) / 2, (vpRef.current?.clientHeight ?? 0) / 2)}>
+          <button type="button" className="dg-zoom" onClick={() => { held.current = true; zoomAt(1 / viewRef.current.k, (vpRef.current?.clientWidth ?? 0) / 2, (vpRef.current?.clientHeight ?? 0) / 2) }}>
             {Math.round(view.k * 100)}%
           </button>
           <button type="button" aria-label={labels.zoomIn} onClick={() => {
+            held.current = true
             const host = vpRef.current?.getBoundingClientRect()
             zoomAt(1.12, (host?.width ?? 0) / 2, (host?.height ?? 0) / 2)
           }}>
@@ -803,7 +823,7 @@ function clamp(value: number, min: number, max: number) {
 }
 
 const css = `
-.dg-wf { position: relative; height: calc(100dvh - 8.5rem); min-height: 680px; overflow: hidden; border-radius: var(--radius-3xl, 24px); background: var(--surface-secondary); box-shadow: inset 0 0 0 1px var(--border); }
+.dg-wf { position: relative; height: clamp(360px, calc(100dvh - 16rem), 640px); min-height: 360px; overflow: hidden; border-radius: var(--radius-3xl, 24px); background: var(--surface-secondary); box-shadow: inset 0 0 0 1px var(--border); }
 .dg-vp { position: absolute; inset: 0; overflow: hidden; outline: none; touch-action: none; user-select: none; cursor: grab;
   background-image: radial-gradient(circle at 1px 1px, color-mix(in oklch, var(--foreground) 16%, transparent) 0.7px, transparent 1.05px); }
 .dg-vp:active, .dg-vp[data-panning] { cursor: grabbing; }
@@ -874,5 +894,8 @@ const css = `
 @media (max-width: 720px) {
   .dg-pal { width: 168px; }
   .dg-tb { left: calc(50% + 84px); }
+}
+@media (min-width: 80rem) {
+  .dg-wf { height: 100%; min-height: 0; }
 }
 `

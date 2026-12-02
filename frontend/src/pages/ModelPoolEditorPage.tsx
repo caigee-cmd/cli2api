@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { Button, Card, Input, Label, NumberField, Separator, TextArea } from '@heroui/react'
+import { Button, Card, Input, InputGroup, Label, NumberField, Separator, TextField } from '@heroui/react'
 import { ArrowLeft, Plus, TrashSimple } from '@phosphor-icons/react'
 import {
   createAggregation,
@@ -16,7 +16,6 @@ import { fetchAccounts, fetchModels, fetchProviders, type ProviderDescriptor } f
 import type { ModelInfo } from '@/api/types'
 import { ProviderMark } from '@/components/ProviderMark'
 import { AccountChoices } from '@/components/model-pool/AccountChoices'
-import { RouteChain, type FallbackAttempt } from '@/components/model-pool/RouteChain'
 import { DispatchCanvas } from '@/components/model-pool/DispatchCanvas'
 import {
   STRATEGY_ID,
@@ -99,6 +98,7 @@ export function ModelPoolEditorPage() {
   const [previewBusy, setPreviewBusy] = useState(false)
   const [previewError, setPreviewError] = useState('')
   const [preview, setPreview] = useState<{ path: string; attempts: AggregationPreviewAttempt[] } | null>(null)
+  const previewGen = useRef(0)
 
   const commitDoc = useCallback((recipe: (current: PipelineDocument) => PipelineDocument) => {
     setDoc(recipe)
@@ -264,13 +264,14 @@ export function ModelPoolEditorPage() {
     }
   }
 
-  async function runPreview() {
+  const runPreview = useCallback(async () => {
     const invalid = validatePipeline(doc, selfId)
     if (invalid) {
       setPreview(null)
       setPreviewError(t(ISSUE_KEY[invalid]))
       return
     }
+    const gen = ++previewGen.current
     setPreviewBusy(true)
     setPreviewError('')
     try {
@@ -280,31 +281,54 @@ export function ModelPoolEditorPage() {
         document: canonicalDocument(doc),
         message: message.trim(),
       })
+      if (previewGen.current !== gen) return
       setPreview(result)
+      setPreviewError('')
     } catch (err) {
+      if (previewGen.current !== gen) return
       setPreview(null)
       setPreviewError(err instanceof Error ? err.message : String(err))
     } finally {
-      setPreviewBusy(false)
+      if (previewGen.current === gen) setPreviewBusy(false)
     }
-  }
+  }, [doc, message, selfId, strategy, t])
 
-  const attempts = useMemo<FallbackAttempt[]>(() => (preview?.attempts || []).map((attempt, index) => ({
-    id: attempt.id || `${attempt.provider}-${attempt.model}-${index}`,
-    model: attempt.model,
-    provider: attempt.provider,
-    region: attempt.region,
-    status: attempt.status === 'skipped' ? 'skipped' : 'waiting',
-    reason: attempt.reason === 'no ready account' ? t('modelPoolNoReady') : attempt.reason,
-    logo: <ProviderMark provider={attempt.provider} size={14} />,
-  })), [preview, t])
+  // A server preview can call the classifier. Drop it as soon as the draft
+  // changes so editing never keeps a stale classification, and never starts
+  // a new one until the operator presses the button.
+  useEffect(() => {
+    previewGen.current += 1
+    setPreview(null)
+    setPreviewError('')
+    setPreviewBusy(false)
+  }, [doc, strategy, message])
+
+  const draft = useMemo(
+    () => draftPreview(doc, message, models, aggregations, t),
+    [aggregations, doc, message, models, t],
+  )
+  const previewRows = useMemo(() => {
+    if (preview?.attempts.length) {
+      return preview.attempts.map((attempt, index) => ({
+        id: attempt.id || `${attempt.provider}-${attempt.model}-${index}`,
+        title: accountProviderLabel(attempt.provider, attempt.region || '', t),
+        detail: attempt.model ? modelTitle(models, attempt.model) : '',
+        note: attempt.status === 'skipped'
+          ? (attempt.reason === 'no ready account' ? t('modelPoolNoReady') : (attempt.reason || t('modelPoolCanvasSkip')))
+          : '',
+        provider: attempt.provider,
+      }))
+    }
+    return draft.rows
+  }, [draft.rows, models, preview, t])
+  const previewPath = preview?.path || draft.path
 
   if (poolLoading) return <SkeletonBlock className="h-64 w-full rounded-xl" />
   if (!enabled) return <Navigate to="/" replace />
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
+      <div className="sticky top-0 z-20 -mx-3 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-separator bg-background px-3 py-2 sm:-mx-4 sm:px-4 lg:-mx-5 lg:px-5 xl:static xl:mx-0 xl:px-0">
         <Button variant="ghost" onPress={() => navigate('/model-pool')}>
           <ArrowLeft size={16} />{t('modelPoolBack')}
         </Button>
@@ -313,7 +337,7 @@ export function ModelPoolEditorPage() {
           <Button onPress={() => void save()} isPending={busy}>{t('save')}</Button>
         </div>
       </div>
-      <div className="grid gap-4 sm:grid-cols-2 sm:max-w-3xl">
+      <div className="grid shrink-0 gap-4 sm:grid-cols-2 sm:max-w-3xl">
         {isNew ? (
           <Field label={t('modelPoolId')} hint={t('modelPoolIdHint')}>
             <Input
@@ -348,10 +372,12 @@ export function ModelPoolEditorPage() {
       {missing ? <PageAlert status="danger" title={t('modelPoolMissing')} /> : null}
 
       {loading ? (
-        <SkeletonBlock className="h-[640px] w-full rounded-xl" />
+        <SkeletonBlock className="min-h-[420px] w-full flex-1 rounded-xl" />
       ) : missing || !ready ? null : (
-        <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_22rem]">
-          <div className="min-w-0 xl:col-start-1 xl:row-start-1">
+        <div className="grid items-start gap-4 xl:min-h-0 xl:flex-1 xl:grid-cols-[minmax(0,1fr)_22rem] xl:items-stretch">
+          <div className="flex min-h-0 min-w-0 flex-col gap-2">
+            <div className="relative min-h-[360px] xl:min-h-0 xl:flex-1">
+            <div className="xl:absolute xl:inset-0">
             <DispatchCanvas
               steps={doc.steps}
               selected={selected}
@@ -396,9 +422,46 @@ export function ModelPoolEditorPage() {
                 setSelected(STRATEGY_ID)
               }}
             />
+            </div>
+            </div>
+
+          <section className="shrink-0 rounded-xl bg-surface-secondary p-1.5">
+            <TextField aria-label={t('modelPoolPreview')} className="w-full">
+              <InputGroup className="w-full" fullWidth>
+                <InputGroup.Input
+                  value={message}
+                  onChange={(event) => setMessage(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') void runPreview()
+                  }}
+                  placeholder={t('modelPoolPreviewPh')}
+                  aria-label={t('modelPoolPreview')}
+                  title={t('modelPoolPreviewHint')}
+                />
+                <InputGroup.Suffix>
+                  <Button size="sm" variant="secondary" onPress={() => void runPreview()} isPending={previewBusy}>{t('modelPoolPreviewRun')}</Button>
+                </InputGroup.Suffix>
+              </InputGroup>
+            </TextField>
+            {previewPath ? <p className="mt-1.5 px-1.5 text-caption text-muted">{t('modelPoolPreviewPath')} · {previewPath}</p> : null}
+            {previewError ? <div className="mt-1.5"><PageAlert status="danger" title={previewError} /></div> : null}
+            {previewRows.length ? (
+              <ol className="mt-1.5 flex flex-wrap gap-1.5">
+                {previewRows.map((row, index) => (
+                  <li key={row.id} className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-surface px-2 py-1 text-caption">
+                    <span className="mono text-muted">{String(index + 1).padStart(2, '0')}</span>
+                    {row.provider ? <ProviderMark provider={row.provider} size={14} /> : null}
+                    <span className="truncate">{row.title}</span>
+                    {row.detail ? <span className="truncate text-muted">{row.detail}</span> : null}
+                    {row.note ? <span className="truncate text-muted">{row.note}</span> : null}
+                  </li>
+                ))}
+              </ol>
+            ) : null}
+          </section>
           </div>
 
-          <Card className="p-4 xl:sticky xl:top-4 xl:col-start-2 xl:row-span-2 xl:max-h-[calc(100dvh-8rem)] xl:overflow-y-auto">
+          <Card className="min-h-0 p-4 xl:overflow-y-auto">
             <div className="space-y-4">
               {selected === STRATEGY_ID || selected == null ? (
                 <div className="space-y-4">
@@ -561,33 +624,6 @@ export function ModelPoolEditorPage() {
               />
             </div>
           </Card>
-
-          <section className="min-w-0 space-y-3 xl:col-start-1">
-            <div>
-              <h2 className="text-body font-semibold">{t('modelPoolPreview')}</h2>
-              <p className="mt-1 text-caption leading-5 text-muted">{t('modelPoolPreviewHint')}</p>
-            </div>
-            <TextArea
-              className="min-h-24"
-              value={message}
-              onChange={(event) => setMessage(event.target.value)}
-              placeholder={t('modelPoolPreviewPh')}
-              aria-label={t('modelPoolPreview')}
-            />
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-caption text-muted">{preview?.path ? `${t('modelPoolPreviewPath')} · ${preview.path}` : ''}</span>
-              <Button variant="secondary" onPress={() => void runPreview()} isPending={previewBusy}>{t('modelPoolPreviewRun')}</Button>
-            </div>
-            {previewError ? <PageAlert status="danger" title={previewError} /> : null}
-            {preview ? (
-              <RouteChain
-                attempts={attempts}
-                title={message.trim() || t('modelPoolPreview')}
-                route={selfId || 'preview'}
-                request={{ text: message.trim() }}
-              />
-            ) : null}
-          </section>
         </div>
       )}
     </div>
@@ -763,6 +799,62 @@ function CapabilityFields({
       </Field>
     </div>
   )
+}
+
+function draftPreview(
+  doc: PipelineDocument,
+  message: string,
+  models: ModelInfo[],
+  aggregations: AggregationRecord[],
+  t: (key: string, vars?: Record<string, string | number>) => string,
+) {
+  const rows: { id: string; title: string; detail: string; note: string; provider?: string }[] = []
+  let path = ''
+  const walk = (steps: PipelineStep[]) => {
+    for (const step of steps) {
+      if (step.kind === 'member') {
+        rows.push({
+          id: step.id,
+          title: step.provider ? accountProviderLabel(step.provider, step.region || '', t) : t('modelPoolStepProvider'),
+          detail: step.model ? modelTitle(models, step.model) : t('modelPoolCanvasIncomplete'),
+          note: '',
+          provider: step.provider || undefined,
+        })
+      } else if (step.kind === 'group') {
+        const pool = aggregations.find((item) => item.id === step.aggregation_id)
+        rows.push({
+          id: step.id,
+          title: pool?.name || step.aggregation_id || t('modelPoolStepGroup'),
+          detail: step.aggregation_id ? '' : t('modelPoolCanvasIncomplete'),
+          note: '',
+        })
+      } else if (step.kind === 'branch') {
+        const chosen = chooseDraftPath(step, message)
+        if (!path && chosen.label) path = chosen.label
+        walk(chosen.steps)
+      }
+    }
+  }
+  walk(doc.steps)
+  return { rows, path }
+}
+
+// chooseDraftPath follows the same order as the compiler before a classifier
+// label exists: a keyword hit, then the fallback path, then the last path.
+function chooseDraftPath(step: PipelineStep, message: string) {
+  const paths = step.paths ?? []
+  const lower = message.toLowerCase()
+  for (const path of paths) {
+    if (path.fallback) continue
+    for (const word of path.keywords ?? []) {
+      const needle = word.trim().toLowerCase()
+      if (needle && lower.includes(needle)) return { steps: path.steps, label: path.label }
+    }
+  }
+  const fallback = paths.find((path) => path.fallback)
+  if (fallback) return { steps: fallback.steps, label: fallback.label }
+  const last = paths[paths.length - 1]
+  return { steps: last?.steps ?? [], label: last?.label ?? '' }
 }
 
 function requestToken(name: string, id: string) {
