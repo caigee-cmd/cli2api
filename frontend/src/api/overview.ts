@@ -519,6 +519,19 @@ export function checkinAccount(accountId: string) {
   )
 }
 
+export type StudentCreditResult = {
+  status: string
+  message: string
+  reward_credits?: number
+}
+
+export function claimStudentCredit(accountId: string) {
+  return api<StudentCreditResult>(`/api/accounts/${encodeURIComponent(accountId)}/student-credit`, {
+    method: 'POST',
+    body: '{}',
+  })
+}
+
 export type CheckinAllResult = {
   account_id: string
   provider: string

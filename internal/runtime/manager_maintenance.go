@@ -20,6 +20,32 @@ func (manager *Manager) CheckinAccount(ctx context.Context, accountID string) (A
 	return manager.checkinAccount(ctx, accountID, false, false)
 }
 
+func (manager *Manager) ClaimStudentCredit(ctx context.Context, accountID string) (providers.CheckinResult, error) {
+	if manager == nil {
+		return providers.CheckinResult{}, fmt.Errorf("account manager unavailable")
+	}
+	account, err := manager.store.Get(ctx, accountID)
+	if err != nil {
+		return providers.CheckinResult{}, err
+	}
+	adapter, registered := manager.providers.Get(account.Provider)
+	if !registered || adapter.StudentCredit == nil {
+		return providers.CheckinResult{}, providers.ErrUnsupported
+	}
+	claimCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(manager.runCtx, cancel)
+	defer stop()
+	result, err := adapter.StudentCredit.ClaimStudentCredit(claimCtx, accountID)
+	if err == nil && !result.Valid() {
+		err = fmt.Errorf("provider returned an invalid student-credit result")
+	}
+	if err == nil && result.Status == "success" {
+		manager.refreshCheckinQuota(claimCtx, accountID, adapter)
+	}
+	return result, err
+}
+
 // CheckinAll runs a manual all-account pass on the server. It selects from the
 // full store instead of the browser's current page/filter, honors the system
 // "check in disabled accounts" setting, and reports every account outcome.

@@ -304,6 +304,7 @@ type Adapter struct {
 	Prober        AccountProber
 	Checkin       AccountCheckiner
 	CheckinStatus AccountCheckinStatusReader
+	StudentCredit AccountStudentCreditClaimer
 	// StreamFormat declares the SSE dialect ChatStream returns (see
 	// StreamFormat* constants). Empty means chat-completions deltas.
 	StreamFormat string
@@ -332,6 +333,8 @@ func (a Adapter) Supports(capability string) bool {
 		return a.Checkin != nil
 	case "checkin_status":
 		return a.CheckinStatus != nil
+	case "student_credit":
+		return a.StudentCredit != nil
 	case "native_responses":
 		return a.NativeResponses != nil
 	default:

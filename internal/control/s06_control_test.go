@@ -403,6 +403,9 @@ func (r *fakeRuntime) CheckinAll(context.Context, bool, bool) ([]accounts.Checki
 	}
 	return []accounts.CheckinAllResult{{AccountID: r.checkedIn.ID, Status: "success"}}, nil
 }
+func (r *fakeRuntime) ClaimStudentCredit(context.Context, string) (providers.CheckinResult, error) {
+	return providers.CheckinResult{Status: "success"}, nil
+}
 func (r *fakeRuntime) ReloadProxyURL(_ context.Context, value string) error {
 	r.log.add("runtime.ReloadProxyURL")
 	r.proxyURL = value
