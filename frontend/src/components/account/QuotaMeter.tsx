@@ -1,6 +1,7 @@
-import { useRef } from 'react'
+import { useRef, useState } from 'react'
 import { useFillReveal } from '@/hooks/useFillReveal'
-import { Meter, Tooltip } from '@heroui/react'
+import { Button, Meter, Tooltip } from '@heroui/react'
+import { CaretDown, CaretUp } from '@phosphor-icons/react'
 import type { AccountQuota, AccountQuotaWindow } from '@/api/types'
 import {
   codexPlanLabel,
@@ -12,6 +13,8 @@ import {
   quotaWindowLabel,
   quotaWindows,
 } from '@/lib/account'
+
+const COLLAPSED_WINDOW_COUNT = 4
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
 
@@ -103,6 +106,9 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
   const remaining = `${formatQuotaAmount(quota.remaining)}`
   const extra = extraQuotaLines(quota, remainingLabel, addOnLabel, resourcePackageLabel, t, provider)
   const windows = quotaWindows(quota)
+  const [showAllWindows, setShowAllWindows] = useState(false)
+  const visibleWindows = showAllWindows ? windows : windows.slice(0, COLLAPSED_WINDOW_COUNT)
+  const hiddenWindowCount = Math.max(0, windows.length - COLLAPSED_WINDOW_COUNT)
   const plan = provider === 'codex' || provider === 'kiro' ? codexPlanLabel(quota.plan) : ''
   const ratio = quotaUsedRatio(quota)
   const tone = quotaTone(quota)
@@ -120,7 +126,7 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
             <span className="font-medium text-foreground">{plan}</span>
           </div>
         ) : null}
-        {windows.map((window, index) => (
+        {visibleWindows.map((window, index) => (
           <div key={window.id || String(index)} className="w-full min-w-0">
             <WindowMeter
               window={window}
@@ -129,6 +135,18 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
             />
           </div>
         ))}
+        {hiddenWindowCount > 0 ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="mx-auto -my-1 min-w-0 px-2 text-caption text-muted"
+            aria-expanded={showAllWindows}
+            onPress={() => setShowAllWindows((current) => !current)}
+          >
+            {showAllWindows ? <CaretUp size={13} /> : <CaretDown size={13} />}
+            {t(showAllWindows ? 'quotaWindowsCollapse' : 'quotaWindowsExpand', { count: hiddenWindowCount })}
+          </Button>
+        ) : null}
       </div>
     )
   }
