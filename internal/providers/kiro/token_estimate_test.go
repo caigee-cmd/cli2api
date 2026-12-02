@@ -1,11 +1,6 @@
 package kiro
 
-import (
-	"errors"
-	"testing"
-)
-
-var errUpstreamTest = errors.New("upstream reset")
+import "testing"
 
 func TestEstimateTokens(t *testing.T) {
 	cases := map[string]int{
@@ -19,10 +14,16 @@ func TestEstimateTokens(t *testing.T) {
 		"hello, 世界123": 5, // 6 ascii incl. space/4.5 + 1 comma/1.5 + 2/1.5 + 3/2 = 4.83
 	}
 	for text, want := range cases {
-		if got := estimateTokens(text); got != want {
-			t.Errorf("estimateTokens(%q) = %d, want %d", text, got, want)
+		if got := countTokens(text); got != want {
+			t.Errorf("countTokens(%q) = %d, want %d", text, got, want)
 		}
 	}
+}
+
+func countTokens(text string) int {
+	var counter tokenCounter
+	counter.add(text)
+	return counter.total()
 }
 
 // Rounding happens once, so many small fragments add up to the same estimate
@@ -32,7 +33,7 @@ func TestTokenCounterRoundsOnce(t *testing.T) {
 	for range 9 {
 		counter.add("ab")
 	}
-	if got, want := counter.total(), estimateTokens("ababababababababab"); got != want {
+	if got, want := counter.total(), countTokens("ababababababababab"); got != want {
 		t.Fatalf("total = %d, want %d", got, want)
 	}
 }
