@@ -94,6 +94,13 @@ type Props = {
   onViewModels: () => void
 }
 
+function quotaPlaceholder(state: ReturnType<typeof accountState>, provider: string, region: string, t: Translate) {
+  // Zen has no public usage endpoint. A ready card must not sit on "loading".
+  if (provider === 'opencode' && region === 'zen') return t('quotaUnavailable')
+  if (state === 'hot' || state === 'ready' || state === 'loading' || state === 'starting') return t('quotaLoading')
+  return t('quotaUnavailable')
+}
+
 function stateCopyFor(state: ReturnType<typeof accountState>, cooldown: string, t: Translate) {
   if (state === 'hot') return t('signedIn')
   if (state === 'ready') return t('ready')
@@ -342,7 +349,7 @@ export function AccountCard({
             exceededLabel={t('quotaExceeded')}
             provider={account.provider}
           />
-        ) : <span className="text-caption text-foreground/65">{state === 'hot' || state === 'ready' || state === 'loading' || state === 'starting' ? t('quotaLoading') : t('quotaUnavailable')}</span>}
+        ) : <span className="text-caption text-foreground/65">{quotaPlaceholder(state, account.provider || '', region, t)}</span>}
 
         {lastError ? (
           <Tooltip>

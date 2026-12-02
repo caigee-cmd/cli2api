@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -101,20 +102,89 @@ func TestParseCatalogDropsUnsupported(t *testing.T) {
 }
 
 func TestParseUsageWindows(t *testing.T) {
-	raw := []byte(`{"usage":{"rolling":{"percent":80,"resetsAt":"2026-12-02T00:00:00Z","status":"ok"},"weekly":{"percent":10,"status":"exceeded"}}}`)
-	info, err := parseUsage(raw, time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC))
+	fetched := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	raw := []byte(`{"usage":{"rolling":{"percent":80,"resetsAt":"2026-12-02T00:00:00.949Z","status":"ok"},"weekly":{"percentage":"10","reset_at":1764633600000,"status":"Exceeded"},"monthly":null}}`)
+	info, err := parseUsage(raw, fetched)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info == nil || info.ProviderID != ProviderID || info.Percentage != 80 || !info.Exceeded {
+	if info == nil || info.ProviderID != ProviderID || info.Percentage != 80 || !info.Exceeded || info.Remaining != 20 {
 		t.Fatalf("info=%+v", info)
 	}
-	if len(info.Windows) != 2 || info.Windows[0].ID != "fiveHour" || info.Windows[0].Percentage != 80 || info.Windows[0].ResetAt == "" {
+	if len(info.Windows) != 2 || info.Windows[0].ID != "fiveHour" || info.Windows[0].Percentage != 80 || info.Windows[0].ResetAt != "2026-12-02T00:00:00Z" {
 		t.Fatalf("windows=%+v", info.Windows)
 	}
-	if info.Windows[1].ID != "weekly" || !info.Windows[1].Exceeded {
-		t.Fatalf("windows=%+v", info.Windows)
+	if info.Windows[1].ID != "weekly" || !info.Windows[1].Exceeded || info.Windows[1].Percentage != 10 || info.Windows[1].ResetAt != "2025-12-02T00:00:00Z" {
+		t.Fatalf("weekly=%+v", info.Windows[1])
 	}
+
+	over, err := parseUsage([]byte(`{"rolling":{"percent":130,"status":"ok","resetsAt":"not-a-time"},"weekly":{},"monthly":{"status":"ok"}}`), fetched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if over == nil || over.Percentage != 130 || over.Remaining != 0 || !over.Exceeded || len(over.Windows) != 2 {
+		t.Fatalf("over=%+v windows=%+v", over, overWindows(over))
+	}
+	if over.Windows[0].ID != "fiveHour" || over.Windows[0].ResetAt != "" || over.Windows[0].Remaining != 0 {
+		t.Fatalf("rolling=%+v", over.Windows[0])
+	}
+	if over.Windows[1].ID != "monthly" || over.Windows[1].Percentage != 0 || over.Windows[1].Exceeded {
+		t.Fatalf("monthly=%+v", over.Windows[1])
+	}
+
+	for _, raw := range []string{``, `null`, `{}`, `{"usage":null}`, `{"usage":{}}`, `{"usage":{"rolling":null}}`} {
+		info, err := parseUsage([]byte(raw), fetched)
+		if err != nil || info != nil {
+			t.Fatalf("raw %q info=%+v err=%v", raw, info, err)
+		}
+	}
+	if _, err := parseUsage([]byte(`{"usage":[1]}`), fetched); err == nil {
+		t.Fatal("expected a parse error")
+	}
+	negative, err := parseUsage([]byte(`{"rolling":{"percent":-4,"status":"depleted"}}`), fetched)
+	if err != nil || negative == nil || negative.Percentage != 0 || !negative.Exceeded || negative.Windows[0].Remaining != 100 {
+		t.Fatalf("negative=%+v err=%v", negative, err)
+	}
+
+	// Documented Go usage body: integer percents, rate-limited at 100, ISO resets.
+	official, err := parseUsage([]byte(`{"usage":{"monthly":{"status":"ok","percent":50,"resetsAt":"2026-12-01T00:00:00.000Z"},"rolling":{"status":"ok","percent":30,"resetsAt":"2026-11-21T15:00:00.000Z"},"weekly":{"status":"rate-limited","percent":100,"resetsAt":"2026-11-23T00:00:00.000Z"}}}`), fetched)
+	if err != nil || official == nil || official.Percentage != 100 || official.Remaining != 0 || !official.Exceeded || len(official.Windows) != 3 {
+		t.Fatalf("official=%+v err=%v windows=%+v", official, err, overWindows(official))
+	}
+	if official.Windows[0].ID != "fiveHour" || official.Windows[0].Percentage != 30 || official.Windows[0].Exceeded || official.Windows[0].ResetAt != "2026-11-21T15:00:00Z" {
+		t.Fatalf("rolling=%+v", official.Windows[0])
+	}
+	if official.Windows[1].ID != "weekly" || !official.Windows[1].Exceeded || official.Windows[1].ResetAt != "2026-11-23T00:00:00Z" {
+		t.Fatalf("weekly=%+v", official.Windows[1])
+	}
+	if official.Windows[2].ID != "monthly" || official.Windows[2].Percentage != 50 || official.Windows[2].Exceeded {
+		t.Fatalf("monthly=%+v", official.Windows[2])
+	}
+
+	// A fresh allowance is a real 0% snapshot, including the placeholder reset.
+	fresh, err := parseUsage([]byte(`{"usage":{"rolling":{"status":"ok","percent":0,"resetsAt":"2026-12-02T05:00:00Z"},"weekly":{"status":"ok","percent":10.4},"monthly":{"status":"OK","percent":0}}}`), fetched)
+	if err != nil || fresh == nil || fresh.Percentage != 10.4 || fresh.Exceeded || len(fresh.Windows) != 3 || fresh.Windows[0].Percentage != 0 || fresh.Windows[0].ResetAt != "2026-12-02T05:00:00Z" {
+		t.Fatalf("fresh=%+v err=%v windows=%+v", fresh, err, overWindows(fresh))
+	}
+
+	// rate-limited below 100, a limited flag, and a tighter sibling all mark the account.
+	limited, err := parseUsage([]byte(`{"usage":{"rolling":{"percent":10,"status":"depleted"},"weekly":{"percent":99,"status":"Rate Limited"},"monthly":{"percent":40,"limited":true,"resetsAt":1792890000000}}}`), fetched)
+	if err != nil || limited == nil || limited.Percentage != 99 || limited.Remaining != 1 || !limited.Exceeded || len(limited.Windows) != 3 {
+		t.Fatalf("limited=%+v err=%v windows=%+v", limited, err, overWindows(limited))
+	}
+	if !limited.Windows[0].Exceeded || !limited.Windows[1].Exceeded || !limited.Windows[2].Exceeded || limited.Windows[2].ResetAt == "" {
+		t.Fatalf("flags=%+v", limited.Windows)
+	}
+	if got := time.UnixMilli(1792890000000).UTC().Format(time.RFC3339); limited.Windows[2].ResetAt != got {
+		t.Fatalf("reset=%s want %s", limited.Windows[2].ResetAt, got)
+	}
+}
+
+func overWindows(info *providers.QuotaInfo) []providers.QuotaWindow {
+	if info == nil {
+		return nil
+	}
+	return info.Windows
 }
 
 func TestPayloads(t *testing.T) {
@@ -436,5 +506,143 @@ func TestUsageURL(t *testing.T) {
 	}
 	if got := usageURL(ZenBaseURL); got != "https://opencode.ai/zen/v1/usage" {
 		t.Fatal(got)
+	}
+	goURLs := usageCandidates(RegionGo, GoBaseURL, false)
+	if len(goURLs) != 2 || goURLs[0] != "https://opencode.ai/zen/go/v1/usage" || goURLs[1] != InferenceGoUsageURL {
+		t.Fatalf("go candidates %v", goURLs)
+	}
+	if got := usageCandidates(RegionZen, ZenBaseURL, false); len(got) != 1 || got[0] != "https://opencode.ai/zen/v1/usage" {
+		t.Fatalf("zen candidates %v", got)
+	}
+	if got := usageCandidates(RegionGo, "https://example.com/v1", true); len(got) != 1 || got[0] != "https://example.com/v1/usage" {
+		t.Fatalf("explicit candidates %v", got)
+	}
+	if got := usageCandidates("", GoBaseURL, false); len(got) != 2 {
+		t.Fatalf("default region candidates %v", got)
+	}
+}
+
+func TestQuotaHTTP(t *testing.T) {
+	previous := acceptChatBase
+	acceptChatBase = func(parsed *url.URL) bool { return parsed != nil && parsed.Host != "" }
+	t.Cleanup(func() { acceptChatBase = previous })
+
+	official := []byte(`{"usage":{"rolling":{"status":"ok","percent":30,"resetsAt":"2026-11-21T15:00:00.000Z"},"weekly":{"status":"rate-limited","percent":100,"resetsAt":"2026-11-23T00:00:00.000Z"},"monthly":{"status":"ok","percent":50,"resetsAt":"2026-12-01T00:00:00.000Z"}}}`)
+	mode := "ok"
+	var hits int
+	var auth, accept, ua string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		auth = r.Header.Get("Authorization")
+		accept = r.Header.Get("Accept")
+		ua = r.Header.Get("User-Agent")
+		if r.URL.Path != "/v1/usage" {
+			http.NotFound(w, r)
+			return
+		}
+		switch mode {
+		case "empty":
+			w.WriteHeader(http.StatusOK)
+		case "missing":
+			w.WriteHeader(http.StatusNotFound)
+		case "method":
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		case "denied":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"type":"authentication_error","message":"invalid api key"}}`))
+		case "entitlement":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}`))
+		case "down":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`upstream down`))
+		case "bad":
+			_, _ = w.Write([]byte(`{"usage":[1]}`))
+		default:
+			_, _ = w.Write(official)
+		}
+	}))
+	defer server.Close()
+
+	payload, err := json.Marshal(Credential{APIKey: "sk-test", BaseURL: server.URL + "/v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(fakeStore{
+		account: accounts.Account{ID: "acc", Provider: ProviderID, ProviderRegion: RegionGo},
+		payload: payload,
+	})
+	call := func() (*providers.QuotaInfo, error) {
+		hits = 0
+		return client.Quota(context.Background(), "acc")
+	}
+
+	info, err := call()
+	if err != nil || info == nil || info.Percentage != 100 || len(info.Windows) != 3 || hits != 1 {
+		t.Fatalf("info=%+v hits=%d err=%v", info, hits, err)
+	}
+	if auth != "Bearer sk-test" || accept != "application/json" || !strings.HasPrefix(ua, "opencode/") {
+		t.Fatalf("auth=%q accept=%q ua=%q", auth, accept, ua)
+	}
+
+	for _, next := range []string{"empty", "missing", "method"} {
+		mode = next
+		info, err = call()
+		if err != nil || info != nil || hits != 1 {
+			t.Fatalf("mode %s info=%+v hits=%d err=%v", next, info, hits, err)
+		}
+	}
+
+	mode = "denied"
+	if _, err = call(); err == nil || !strings.Contains(err.Error(), "invalid api key") {
+		t.Fatalf("denied err=%v", err)
+	}
+	mode = "entitlement"
+	_, err = call()
+	var providerErr *providers.Error
+	if err == nil || !strings.Contains(err.Error(), "OpenCode Go subscription required.") || !errors.As(err, &providerErr) || providerErr.Kind != accounts.KindAuth {
+		t.Fatalf("entitlement err=%v", err)
+	}
+	mode = "down"
+	if _, err = call(); err == nil || !strings.Contains(err.Error(), "upstream down") {
+		t.Fatalf("down err=%v", err)
+	}
+	mode = "bad"
+	if _, err = call(); err == nil || !strings.Contains(err.Error(), "opencode usage") {
+		t.Fatalf("bad err=%v", err)
+	}
+}
+
+func TestQuotaFallback(t *testing.T) {
+	var primaryHits, fallbackHits int
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits++
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer primary.Close()
+	fallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits++
+		if r.Header.Get("Authorization") != "Bearer sk-test" {
+			t.Errorf("auth %q", r.Header.Get("Authorization"))
+		}
+		_, _ = w.Write([]byte(`{"usage":{"rolling":{"status":"ok","percent":12,"resetsAt":"2026-12-02T05:00:00Z"}}}`))
+	}))
+	defer fallback.Close()
+
+	info, err := readUsage(context.Background(), primary.Client(), []string{
+		primary.URL + "/v1/usage",
+		fallback.URL + "/v1/usage",
+	}, "sk-test")
+	if err != nil || info == nil || info.Percentage != 12 || len(info.Windows) != 1 || info.Windows[0].ID != "fiveHour" {
+		t.Fatalf("info=%+v err=%v", info, err)
+	}
+	if primaryHits != 1 || fallbackHits != 1 {
+		t.Fatalf("hits primary=%d fallback=%d", primaryHits, fallbackHits)
+	}
+
+	primaryHits, fallbackHits = 0, 0
+	info, err = readUsage(context.Background(), primary.Client(), []string{primary.URL + "/usage"}, "sk-test")
+	if err != nil || info != nil || primaryHits != 1 || fallbackHits != 0 {
+		t.Fatalf("zen info=%+v hits=%d/%d err=%v", info, primaryHits, fallbackHits, err)
 	}
 }

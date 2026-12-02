@@ -15,6 +15,10 @@ const (
 	// GoBaseURL and ZenBaseURL already include the /v1 segment.
 	GoBaseURL  = "https://opencode.ai/zen/go/v1"
 	ZenBaseURL = "https://opencode.ai/zen/v1"
+	// InferenceGoUsageURL is the Go usage route in the current console docs.
+	// Chat stays on GoBaseURL. Quota tries that base first and this URL only
+	// after a 404 or 405.
+	InferenceGoUsageURL = "https://opencode.ai/inference/go/v1/usage"
 
 	pathChat      = "/chat/completions"
 	pathMessages  = "/messages"
