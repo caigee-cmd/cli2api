@@ -3,6 +3,34 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.2 - 2026-12-02
+
+### English
+
+- An aggregation member that names several accounts, or a model with a provider prefix, keeps each checked account and the bare model instead of widening the route to the whole provider.
+- An API key limited to aggregation models still lists those logical models. A logical model that can fail over across regions advertises only the capabilities every region can meet, and priority fallback still reaches later seats.
+- Command system text keeps its block newline when a blank block is present, and WorkBuddy drops expired quota-cache entries.
+- CodeArts accounts now have an explicit graduation-cap action for claiming the current year's monthly student benefit; automatic daily check-in remains unchanged and one-time student verification rewards are never claimed by this action.
+- The console receives live account, quota, and check-in updates. A read-only check-in status sync updates the card and does not open the check-in result banner.
+- Kiro usage on `/v1/messages` reports the input Kiro measured and the output it produced. Estimated prompt-cache reads and writes are no longer included, so a billing client is not charged a cache-write price for a number Kiro did not send.
+- MiniMax Code reads the live model catalog, forwards the client's output limit, and keeps images inside tool results. The account card shows its reasoning levels, credits, and credit-package expiry.
+- The dispatch group editor selects reasoning levels explicitly. Leaving them empty still advertises only the levels every member shares.
+- The dispatch group editor keeps Save on screen. The attempt order follows the draft, including a keyword or fallback path. The preview button is what asks the classifier.
+- Added an experimental in-process OpenCode provider. Paste an API key and choose Go or Zen. Requests follow the official model routing for Responses, Anthropic Messages, or Chat Completions. A Go account shows the official 5-hour, weekly, and monthly usage on its card. Zen has no public usage endpoint, so its card says usage is unavailable.
+
+### 中文
+
+- 聚合成员写了多个账号，或模型名带供应商前缀时，会保留每个勾选的账号和去掉前缀的模型，不再把路线放宽到整个供应商。
+- 只能调用聚合模型的 API 密钥仍然能列出这些逻辑模型。可以跨地区切换的逻辑模型只公布每个地区都能满足的能力，优先级回退也会继续尝试后面的座位。
+- Command 的系统文本在出现空白块时仍按块保留换行，WorkBuddy 会丢掉过期的配额缓存。
+- 码道账号卡新增博士帽按钮，可手动领取当前年份的每月学生专属福利；每日自动签到保持不变，该按钮不会领取一次性学生认证奖励。
+- 控制台会实时收到账号、额度和签到变化。只读的签到状态同步会更新卡片，不会弹出签到结果。
+- Kiro 在 `/v1/messages` 上报的用量只包含 Kiro 测到的输入和它产出的输出。不再附带本地估算的提示缓存读写，计费方不会把 Kiro 没返回的缓存写入按写入价计费。
+- MiniMax Code 读取实时模型目录，转发客户端给出的输出上限，并保留工具结果里的图片。账号卡会显示思考档位、积分和积分包到期时间。
+- 调度组编辑器改为显式勾选思考档位。留空时，对外仍只声明所有成员共有的档位。
+- 调度组编辑页的保存按钮保持在屏幕上。尝试顺序跟着草稿变，关键字和兜底路径会先反映出来。只有按下预览按钮才会去问分类模型。
+- 新增实验性的进程内 OpenCode 供应商。粘贴 API Key 并选择 Go 或 Zen。请求按官方模型路由走 Responses、Anthropic Messages 或 Chat Completions。Go 账号的卡片显示官方的 5 小时、每周和每月用量。Zen 没有公开用量接口，卡片显示额度不可用。
+
 ## 0.8.1 - 2026-11-30
 
 ### English
