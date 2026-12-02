@@ -123,7 +123,19 @@ func TestQuotaDegradesWhenSummaryMissing(t *testing.T) {
 
 func TestCheckinReadOnlyNeverWrites(t *testing.T) {
 	log := &requestLog{}
-	client := newChatClient(t, quotaCheckinHandler(log))
+	handler := quotaCheckinHandler(log)
+	client := newChatClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /passport/account/info/v2/", "POST /alice/user/launch":
+		case "POST " + checkinPath:
+			assertDetailGroup(t, r, "grp-1")
+		default:
+			t.Errorf("unexpected check-in request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	result, err := client.Checkin(context.Background(), "acc1")
 	if err != nil {
 		t.Fatalf("checkin: %v", err)
@@ -134,41 +146,22 @@ func TestCheckinReadOnlyNeverWrites(t *testing.T) {
 	if result.Status != "skipped" {
 		t.Fatalf("unclaimed status = %q", result.Status)
 	}
-	for _, record := range log.all() {
-		if strings.Contains(record, "landing") || strings.Contains(record, "reward") || strings.Contains(record, "claim") {
-			t.Fatalf("check-in issued a write-like request: %q", record)
-		}
-		if strings.HasPrefix(record, "POST /alice/ug/campaign/v3/detail") {
-			t.Fatalf("check-in detail must be GET, got: %q", record)
-		}
+	result, err = client.CheckinStatus(context.Background(), "acc1")
+	if err != nil || result.Status != "pending" || !strings.Contains(result.Message, "今日未签到") {
+		t.Fatalf("explicit false with task_status=1: %+v, %v", result, err)
 	}
 }
 
-func TestCheckinAlreadyReported(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/passport/account/info/v2/", func(w http.ResponseWriter, _ *http.Request) {
-		writeEnvelope(w, map[string]any{"user_id_str": "42"})
-	})
-	mux.HandleFunc("/alice/user/launch", func(w http.ResponseWriter, _ *http.Request) {
-		writeEnvelope(w, map[string]any{"assistant_bot_id": "998877", "ug_campaign_info": map[string]any{"campaign_group_code": "grp-1"}})
-	})
-	mux.HandleFunc("/alice/ug/campaign/v3/detail/", func(w http.ResponseWriter, _ *http.Request) {
-		writeEnvelope(w, map[string]any{"data": map[string]any{"tasks": []any{
-			map[string]any{"campaign_code": "daily_signin", "task_status": 2, "daily_checkin": map[string]any{"checked_in_today": true, "continuous_days": 7, "reward": map[string]any{"reward_amount": 200}}},
-		}}})
-	})
-	client := newChatClient(t, mux)
-	result, err := client.Checkin(context.Background(), "acc1")
-	if err != nil {
-		t.Fatalf("checkin: %v", err)
-	}
-	if result.Status != "already" {
-		t.Fatalf("status = %q", result.Status)
+func assertDetailGroup(t *testing.T, r *http.Request, want string) {
+	t.Helper()
+	var body map[string]string
+	if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil ||
+		len(body) != 1 || body["campaign_group_code"] != want {
+		t.Errorf("campaign detail lookup: method=%s body=%v, want POST for group %q", r.Method, body, want)
 	}
 }
 
-func TestQuotaNoopWhenAccountInactive(t *testing.T) {
-	// launch carries no campaign group -> checkin skipped, quota still computes.
+func TestCheckinAlreadyReportedWithoutLaunchGroup(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/passport/account/info/v2/", func(w http.ResponseWriter, _ *http.Request) {
 		writeEnvelope(w, map[string]any{"user_id_str": "42"})
@@ -176,15 +169,54 @@ func TestQuotaNoopWhenAccountInactive(t *testing.T) {
 	mux.HandleFunc("/alice/user/launch", func(w http.ResponseWriter, _ *http.Request) {
 		writeEnvelope(w, map[string]any{"assistant_bot_id": "998877"})
 	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { writeEnvelope(w, map[string]any{}) })
+	mux.HandleFunc(checkinPath, func(w http.ResponseWriter, r *http.Request) {
+		assertDetailGroup(t, r, "pc_incentive_task_mvp_v3")
+		writeEnvelope(w, map[string]any{"tasks": []any{
+			map[string]any{"campaign_code": "daily_signin", "task_status": 3, "daily_checkin": map[string]any{"checked_in_today": true, "continuous_days": 2, "reward": map[string]any{"reward_amount": 200}}},
+		}})
+	})
 	client := newChatClient(t, mux)
 	result, err := client.Checkin(context.Background(), "acc1")
 	if err != nil {
 		t.Fatalf("checkin: %v", err)
 	}
-	if result.Status != "skipped" {
-		t.Fatalf("inactive status = %q", result.Status)
+	if result.Status != "already" || result.Streak != 2 || result.RewardCredits != 200 {
+		t.Fatalf("signed state = %+v", result)
 	}
 }
 
-var _ = json.Marshal
+func TestCheckinUnknownWhenStatusMissing(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/passport/account/info/v2/", func(w http.ResponseWriter, _ *http.Request) {
+		writeEnvelope(w, map[string]any{"user_id_str": "42"})
+	})
+	mux.HandleFunc("/alice/user/launch", func(w http.ResponseWriter, _ *http.Request) {
+		writeEnvelope(w, map[string]any{"assistant_bot_id": "998877"})
+	})
+	for _, tc := range []struct {
+		name string
+		task map[string]any
+	}{
+		{"unrelated task", map[string]any{"campaign_code": "bonus", "daily_checkin": map[string]any{"checked_in_today": true}}},
+		{"missing flag", map[string]any{"campaign_code": "daily_signin", "daily_checkin": map[string]any{}}},
+		{"invalid flag", map[string]any{"campaign_code": "daily_signin", "daily_checkin": map[string]any{"checked_in_today": "unknown"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newChatClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == checkinPath {
+					writeEnvelope(w, map[string]any{"tasks": []any{tc.task}})
+					return
+				}
+				mux.ServeHTTP(w, r)
+			}))
+			result, err := client.CheckinStatus(context.Background(), "acc1")
+			if err != nil || result.Status != "unknown" {
+				t.Fatalf("inconclusive response: %+v, %v", result, err)
+			}
+			claimed, claimErr := client.Checkin(context.Background(), "acc1")
+			if claimErr != nil || claimed.Status != "skipped" || claimed.Message != result.Message {
+				t.Fatalf("claim surface: %+v, %v", claimed, claimErr)
+			}
+		})
+	}
+}
