@@ -411,6 +411,7 @@ func TestProviderPrefixRecognizesCommand(t *testing.T) {
 		"codearts/GLM-5.2":                 "codearts",
 		"kiro/claude-sonnet-4.5":           "kiro",
 		"doubaowork/doubao-auto":           "doubaowork",
+		"opencode/glm-5.3":                 "opencode",
 		// Region-qualified dash form.
 		"workbuddy-cn/glm-5.3-flash":   "workbuddy",
 		"workbuddy-gl/glm-5.3-flash":   "workbuddy",
@@ -443,6 +444,7 @@ func TestResolveProviderFilterRegionPrefix(t *testing.T) {
 		{"command/deepseek/deepseek-v4-pro", "command", "", "deepseek/deepseek-v4-pro"},
 		{"codearts/GLM-5.2", "codearts", "", "GLM-5.2"},
 		{"kiro/claude-sonnet-4.5", "kiro", "", "claude-sonnet-4.5"},
+		{"opencode/glm-5.3", "opencode", "", "glm-5.3"},
 	}
 	for _, tc := range cases {
 		req := translate.ChatRequest{Model: tc.model}

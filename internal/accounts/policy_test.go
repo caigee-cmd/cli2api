@@ -24,6 +24,9 @@ func TestDefaultAccountPolicyValues(t *testing.T) {
 	if DefaultDropSystemPrompt("codearts", nil) {
 		t.Fatal("codearts must keep caller system prompts by default")
 	}
+	if DefaultDropSystemPrompt("opencode", nil) {
+		t.Fatal("opencode must keep caller system prompts by default")
+	}
 	off := false
 	if DefaultDropSystemPrompt("workbuddy", &off) {
 		t.Fatal("explicit drop system prompt false must stick")

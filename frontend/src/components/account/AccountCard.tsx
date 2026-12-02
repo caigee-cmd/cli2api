@@ -185,7 +185,7 @@ export function AccountCard({
   // The provider mark already names the family, so the header tag only carries
   // the region. The full provider label stays in the mark and tag tooltips.
   const region = String(account.region || '').toLowerCase()
-  const regionLabel = region === 'cn' ? t('regionCN') : region === 'global' ? t('regionGlobal') : ''
+  const regionLabel = region === 'cn' ? t('regionCN') : region === 'global' ? t('regionGlobal') : region === 'go' ? 'Go' : region === 'zen' ? 'Zen' : ''
   const identity = account.remote_uid || account.id
   const shortIdentity = identity.length > 12 ? identity.slice(0, 8) : identity
   const checkinStatus = account.last_checkin_status

@@ -44,6 +44,31 @@ func TestListIncludesEveryRegisteredDescriptor(t *testing.T) {
 	}
 }
 
+func TestOpenCodeDescriptorRegistered(t *testing.T) {
+	descriptor, ok := Get("opencode")
+	if !ok {
+		t.Fatal("opencode descriptor missing")
+	}
+	if descriptor.Runtime != RuntimeInProcess || descriptor.DefaultRegion != "go" {
+		t.Fatalf("unexpected opencode descriptor: %+v", descriptor)
+	}
+	if !descriptor.SupportsCredentialFormat("opencode-key-v1") || !descriptor.SupportsAuthType(AuthPAT) {
+		t.Fatal("opencode must accept a pasted API key")
+	}
+	if descriptor.Capabilities.BrowserLogin || descriptor.Capabilities.Reasoning || descriptor.Capabilities.Login {
+		t.Fatal("opencode must not advertise browser login, reasoning levels, or an OAuth session")
+	}
+	if _, region, err := Resolve("opencode", ""); err != nil || region.ID != "go" || region.ChatBase != "https://opencode.ai/zen/go/v1" {
+		t.Fatalf("resolve opencode default region: %+v, %v", region, err)
+	}
+	if _, region, err := Resolve("opencode", "zen"); err != nil || region.ID != "zen" || region.ChatBase != "https://opencode.ai/zen/v1" {
+		t.Fatalf("resolve opencode zen: %+v, %v", region, err)
+	}
+	if _, ok := CheckinFor("opencode", "go"); ok {
+		t.Fatal("opencode does not advertise check-in")
+	}
+}
+
 func TestDoubaoWorkDescriptorRegistered(t *testing.T) {
 	descriptor, ok := Get("doubaowork")
 	if !ok {

@@ -74,6 +74,8 @@ const labelKeys: Record<string, string> = {
   'meta-global': 'accountTypeMetaGlobal',
   'minimaxcode-cn': 'accountTypeMiniMaxCodeCN',
   'minimaxcode-global': 'accountTypeMiniMaxCodeGlobal',
+  'opencode-go': 'accountTypeOpenCode',
+  'opencode-zen': 'accountTypeOpenCode',
 }
 
 const hintKeys: Record<string, string> = {
@@ -96,6 +98,8 @@ const hintKeys: Record<string, string> = {
   'meta-global': 'accountTypeMetaGlobalHint',
   'minimaxcode-cn': 'accountTypeMiniMaxCodeCNHint',
   'minimaxcode-global': 'accountTypeMiniMaxCodeGlobalHint',
+  'opencode-go': 'accountTypeOpenCodeGoHint',
+  'opencode-zen': 'accountTypeOpenCodeZenHint',
 }
 
 async function loadProviderOptions(): Promise<ProviderOption[]> {
@@ -539,6 +543,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
         if (id === 'trae') bundle.format = 'trae-oauth-v1'
         else if (id === 'devin') bundle.format = 'devin-session-v1'
         else if (id === 'command') bundle.format = 'command-key-v1'
+        else if (id === 'opencode') bundle.format = 'opencode-key-v1'
         else if (id === 'qwenwork') bundle.format = 'qwenwork-oauth-v1'
         else if (id === 'kimi') bundle.format = 'kimi-oauth-v1'
         else if (id === 'codearts') bundle.format = 'codearts-oauth-v1'
@@ -599,6 +604,8 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
     : tab === 'pat'
       ? t(activeOption?.provider === 'command'
           ? 'wizardPatLeadCommand'
+          : activeOption?.provider === 'opencode'
+            ? 'wizardPatLeadOpenCode'
           : activeOption?.region === 'cn' && activeOption?.provider === 'qoder'
             ? 'wizardPatLeadCN'
             : 'wizardPatLead')

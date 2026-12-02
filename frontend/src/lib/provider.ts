@@ -43,6 +43,10 @@ export function isMiniMaxCodeProvider(provider?: string) {
   return String(provider || '').toLowerCase() === 'minimaxcode'
 }
 
+export function isOpenCodeProvider(provider?: string) {
+  return String(provider || '').toLowerCase() === 'opencode'
+}
+
 export function isMetaProvider(provider?: string) {
   const value = String(provider || '').toLowerCase()
   return value === 'meta' || value === 'muse'
@@ -63,6 +67,7 @@ export function accountProviderFamilyLabel(
   if (isCodeArtsProvider(providerID)) return 'CodeArts'
   if (isDoubaoworkProvider(providerID)) return 'Doubao Work'
   if (isMiniMaxCodeProvider(providerID)) return 'MiniMax Code'
+  if (isOpenCodeProvider(providerID)) return 'OpenCode'
   if (isMetaProvider(providerID)) return 'Muse (Meta)'
   if (isQoderProvider(providerID)) return 'Qoder'
   return provider || t('account')
@@ -104,6 +109,9 @@ export function accountProviderLabel(
   }
   if (isMiniMaxCodeProvider(providerID)) {
     return regionID === 'global' ? t('accountTypeMiniMaxCodeGlobal') : t('accountTypeMiniMaxCodeCN')
+  }
+  if (isOpenCodeProvider(providerID)) {
+    return regionID === 'zen' ? t('accountTypeOpenCodeZen') : t('accountTypeOpenCodeGo')
   }
   if (isMetaProvider(providerID)) {
     return t('accountTypeMetaGlobal')
