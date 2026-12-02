@@ -10,6 +10,7 @@ import {
   Copy,
   Cube,
   DotsThreeVertical,
+  GraduationCap,
   Key,
   ListBullets,
   PencilSimple,
@@ -34,7 +35,7 @@ import {
 import { accountProviderLabel } from '@/lib/provider'
 import { copyText } from '@/lib/clipboard'
 
-export type AccountBusyKind = 'create' | 'import' | 'device' | 'pat' | 'callback' | 'rewarm' | 'refresh' | 'toggle' | 'delete' | 'export' | 'settings' | 'checkin'
+export type AccountBusyKind = 'create' | 'import' | 'device' | 'pat' | 'callback' | 'rewarm' | 'refresh' | 'toggle' | 'delete' | 'export' | 'settings' | 'checkin' | 'student-credit'
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
 
@@ -85,6 +86,7 @@ type Props = {
   checkinTimezone?: string
   onToggleAutoCheckin?: (selected: boolean) => void
   onCheckin?: () => void
+  onClaimStudentCredit?: () => void
   onViewCheckins?: () => void
   checkinFeedback?: CheckinFeedback | null
   onEdit: () => void
@@ -128,6 +130,7 @@ export function AccountCard({
   checkinTimezone,
   onToggleAutoCheckin,
   onCheckin,
+  onClaimStudentCredit,
   onViewCheckins,
   checkinFeedback = null,
   onEdit,
@@ -566,6 +569,16 @@ export function AccountCard({
           </Tooltip.Trigger>
           <Tooltip.Content>{t('editAccount')}</Tooltip.Content>
         </Tooltip>
+        {onClaimStudentCredit ? (
+          <Tooltip>
+            <Tooltip.Trigger>
+              <Button isIconOnly size="sm" variant="ghost" isPending={busyKind === 'student-credit'} isDisabled={!account.enabled} onPress={onClaimStudentCredit} aria-label={t('claimStudentCredit')}>
+                <GraduationCap size={15} />
+              </Button>
+            </Tooltip.Trigger>
+            <Tooltip.Content>{t('claimStudentCredit')}</Tooltip.Content>
+          </Tooltip>
+        ) : null}
         <Dropdown>
           <Dropdown.Trigger>
             <Button isIconOnly size="sm" variant={cooldownsOpen ? 'secondary' : 'ghost'} isPending={busyKind === 'checkin'} aria-label={t('more')} className="relative">

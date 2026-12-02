@@ -27,6 +27,7 @@ import { useI18n } from '@/hooks/useI18n'
 import {
   checkinAccount,
   checkinAll,
+  claimStudentCredit,
   deleteAccount,
   exportAccount,
   exportAccountBundle,
@@ -670,6 +671,26 @@ export function AccountsPage() {
     })
   }
 
+  async function onClaimStudentCredit(id: string) {
+    await run(id, 'student-credit', async () => {
+      const result = await claimStudentCredit(id)
+      const titleKey = result.status === 'success'
+        ? 'studentCreditClaimed'
+        : result.status === 'already'
+          ? 'studentCreditAlready'
+          : result.status === 'error'
+            ? 'studentCreditFailed'
+            : 'studentCreditUnavailable'
+      toast({
+        type: result.status === 'success' ? 'success' : result.status === 'error' ? 'error' : 'info',
+        title: t(titleKey),
+        description: result.message,
+      })
+      await reloadAccounts(false).catch(() => undefined)
+      await refreshAccountsInBatches([id]).catch(() => undefined)
+    })
+  }
+
   async function onSaveSettings(id: string, input: { name: string; max_inflight: number; priority: number }) {
     if (!id) throw new Error(t('accountNameRequired'))
     setNameById((current) => ({ ...current, [id]: input.name }))
@@ -914,6 +935,7 @@ export function AccountsPage() {
             checkinTimezone={checkinTimezoneFor(account)}
             onToggleAutoCheckin={checkinPolicyFor(account) ? (selected) => void onToggleAutoCheckin(account.id, selected) : undefined}
             onCheckin={checkinPolicyFor(account) ? () => void onCheckin(account.id) : undefined}
+            onClaimStudentCredit={account.provider === 'codearts' ? () => void onClaimStudentCredit(account.id) : undefined}
             checkinFeedback={checkinFeedbackById[account.id] ?? null}
             onViewCheckins={checkinPolicyFor(account) ? () => setCheckinHistoryId(account.id) : undefined}
             onEdit={() => setEditId(account.id)}

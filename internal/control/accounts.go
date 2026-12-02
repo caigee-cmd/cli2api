@@ -23,6 +23,7 @@ type Runtime interface {
 	RefreshAll(ctx context.Context, forceQuota bool) error
 	CheckinAccount(ctx context.Context, accountID string) (accounts.Account, error)
 	CheckinAll(ctx context.Context, force, includeDisabled bool) ([]accounts.CheckinAllResult, error)
+	ClaimStudentCredit(ctx context.Context, accountID string) (providers.CheckinResult, error)
 	ReloadProxyURL(ctx context.Context, value string) error
 	ReplaceProxyAPIKey(ctx context.Context, key string) error
 	WorkerAdmin(ctx context.Context, input providers.AdminRequest) (providers.AdminResponse, error)
@@ -194,6 +195,17 @@ func (a *Accounts) CheckinAll(ctx context.Context, force, includeDisabled bool) 
 		return nil, operationError("checkin_all_failed", err.Error())
 	}
 	return results, nil
+}
+
+func (a *Accounts) ClaimStudentCredit(ctx context.Context, id string) (providers.CheckinResult, error) {
+	account, err := a.GetStored(ctx, id)
+	if err != nil {
+		return providers.CheckinResult{}, err
+	}
+	if account.Provider != "codearts" {
+		return providers.CheckinResult{}, operationError("provider_unsupported", "student-credit claim is only available for CodeArts")
+	}
+	return a.runtime.ClaimStudentCredit(ctx, id)
 }
 
 func (a *Accounts) LoadCredentialPayload(ctx context.Context, id string) (string, []byte, error) {
