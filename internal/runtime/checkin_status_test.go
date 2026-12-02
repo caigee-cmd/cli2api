@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	sqlstore "github.com/caigee-cmd/cli2api/internal/store"
 )
@@ -42,6 +43,34 @@ func newStatusManager(t *testing.T, read providers.AccountCheckinStatusReader) (
 		t.Fatal(err)
 	}
 	return manager, account
+}
+
+func TestSyncCheckinStatusPublishesStatusNotClaim(t *testing.T) {
+	manager, account := newStatusManager(t, checkinStatusFunc(func(context.Context, string) (providers.CheckinResult, error) {
+		return providers.CheckinResult{Status: "already", Message: "今日已签到"}, nil
+	}))
+	stream, cancel := manager.SubscribeEvents(0)
+	defer cancel()
+	manager.SyncCheckinStatuses(context.Background())
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case event := <-stream:
+			if event.Type == events.TypeCheckin {
+				t.Fatalf("status sync published a claim: %+v", event)
+			}
+			if event.Type != events.TypeCheckinStatus || event.AccountID != account.ID {
+				continue
+			}
+			state, ok := event.Data.(events.CheckinStatusState)
+			if !ok || state.Status != "already" || state.SyncedAt == "" {
+				t.Fatalf("payload = %#v", event.Data)
+			}
+			return
+		case <-deadline:
+			t.Fatal("status sync published no checkin_status event")
+		}
+	}
 }
 
 func TestSyncCheckinStatusPersistsUpstreamAlreadyAndAutoTime(t *testing.T) {

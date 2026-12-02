@@ -12,6 +12,7 @@ import (
 	_ "time/tzdata"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 )
@@ -175,9 +176,19 @@ func (manager *Manager) checkinAccount(ctx context.Context, accountID string, al
 	if checkErr != nil {
 		result = providers.CheckinResult{Status: "error", Message: checkErr.Error()}
 	}
+	claimedAt := time.Now().UTC()
 	recordCtx, stopRecording := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	recordErr := manager.store.RecordCheckin(recordCtx, accountID, result.Status, result.Message, time.Now().UTC())
+	recordErr := manager.store.RecordCheckin(recordCtx, accountID, result.Status, result.Message, claimedAt)
 	stopRecording()
+	if recordErr == nil && manager.events != nil {
+		manager.events.Publish(events.TypeCheckin, accountID, "", events.CheckinState{
+			AccountID:     accountID,
+			Status:        result.Status,
+			Message:       result.Message,
+			RewardCredits: result.RewardCredits,
+			At:            claimedAt.Format(time.RFC3339Nano),
+		})
+	}
 	if recordErr != nil {
 		return account, errors.Join(checkErr, fmt.Errorf("save check-in result: %w", recordErr))
 	}
@@ -364,6 +375,15 @@ func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) 
 	defer cancelPersist()
 	if err := manager.store.RecordCheckinStatus(persistCtx, account.ID, update); err != nil {
 		log.Printf("checkin status account=%s: %v", account.ID, err)
+		return
+	}
+	if manager.events != nil {
+		manager.events.Publish(events.TypeCheckinStatus, account.ID, "", events.CheckinStatusState{
+			AccountID: account.ID,
+			Status:    update.Status,
+			Message:   update.Message,
+			SyncedAt:  now.UTC().Format(time.RFC3339),
+		})
 	}
 }
 
