@@ -13,6 +13,72 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
+func TestClassifyIntentResolvesProviderPrefix(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "q1", Provider: "qoder", Region: "global", Runtime: "in_process", Models: []string{"glm-5.2"}})
+	registry := providers.NewRegistry()
+	fake := &fakeInProcessChat{}
+	registry.Register(providers.Adapter{ID: "qoder", Chat: fake})
+	ex := NewChatExecutor(pool, "")
+	ex.Providers = registry
+	target := accounts.ClassifierTarget{Provider: "qoder", Region: "global", Model: "qoder/glm-5.2"}
+	got := ex.ClassifyIntent(context.Background(), []accounts.ClassifierTarget{target}, "hello")
+	if got[target.Key()] != "OK" || fake.calls != 1 {
+		t.Fatalf("labels=%v calls=%d", got, fake.calls)
+	}
+}
+
+func TestClassifyIntentBlankRegionCanUseAnyRegion(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "q1", Provider: "qoder", Region: "cn", Runtime: "in_process", Models: []string{"glm-5.2"}})
+	registry := providers.NewRegistry()
+	fake := &fakeInProcessChat{}
+	registry.Register(providers.Adapter{ID: "qoder", Chat: fake})
+	ex := NewChatExecutor(pool, "")
+	ex.Providers = registry
+	target := accounts.ClassifierTarget{Provider: "qoder", Model: "glm-5.2"}
+	got := ex.ClassifyIntent(context.Background(), []accounts.ClassifierTarget{target}, "hello")
+	if got[target.Key()] != "OK" || fake.calls != 1 {
+		t.Fatalf("blank region should reach a cn account, labels=%v calls=%d", got, fake.calls)
+	}
+}
+
+func TestClassifyIntentExplicitGlobalSkipsOtherRegions(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "q1", Provider: "qoder", Region: "cn", Runtime: "in_process", Models: []string{"glm-5.2"}})
+	registry := providers.NewRegistry()
+	fake := &fakeInProcessChat{}
+	registry.Register(providers.Adapter{ID: "qoder", Chat: fake})
+	ex := NewChatExecutor(pool, "")
+	ex.Providers = registry
+	target := accounts.ClassifierTarget{Provider: "qoder", Region: "global", Model: "glm-5.2"}
+	got := ex.ClassifyIntent(context.Background(), []accounts.ClassifierTarget{target}, "hello")
+	if len(got) != 0 || fake.calls != 0 {
+		t.Fatalf("explicit global used a cn account, labels=%v calls=%d", got, fake.calls)
+	}
+}
+
+func TestClassifyIntentHonorsAllowedProviders(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "q1", Provider: "qoder", Region: "global", Runtime: "in_process", Models: []string{"glm-5.2"}})
+	registry := providers.NewRegistry()
+	fake := &fakeInProcessChat{}
+	registry.Register(providers.Adapter{ID: "qoder", Chat: fake})
+	ex := NewChatExecutor(pool, "")
+	ex.Providers = registry
+	target := accounts.ClassifierTarget{Provider: "qoder", Region: "global", Model: "glm-5.2"}
+
+	got := ex.ClassifyIntent(WithAllowedProviders(context.Background(), []string{"workbuddy"}), []accounts.ClassifierTarget{target}, "hello")
+	if len(got) != 0 || fake.calls != 0 {
+		t.Fatalf("out-of-grant classifier labels=%v calls=%d", got, fake.calls)
+	}
+
+	got = ex.ClassifyIntent(WithAllowedProviders(context.Background(), []string{"qoder"}), []accounts.ClassifierTarget{target}, "hello")
+	if got[target.Key()] != "OK" || fake.calls != 1 {
+		t.Fatalf("granted classifier labels=%v calls=%d", got, fake.calls)
+	}
+}
+
 func TestClassifyPromptLimitDoesNotCoolAccount(t *testing.T) {
 	got := Classify(500, `{"error":{"code":"insufficient_quota","message":"token-limit"}}`, "", "", "")
 	if got.Kind != KindInvalidRequest || got.Failover || got.Status != 400 || got.Cooldown != 0 {

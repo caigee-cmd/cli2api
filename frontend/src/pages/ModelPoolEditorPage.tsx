@@ -264,18 +264,16 @@ export function ModelPoolEditorPage() {
     }
   }
 
-  const runPreview = useCallback(async (manual = false) => {
+  const runPreview = useCallback(async () => {
     const invalid = validatePipeline(doc, selfId)
     if (invalid) {
       setPreview(null)
-      if (manual) setPreviewError(t(ISSUE_KEY[invalid]))
+      setPreviewError(t(ISSUE_KEY[invalid]))
       return
     }
     const gen = ++previewGen.current
-    if (manual) {
-      setPreviewBusy(true)
-      setPreviewError('')
-    }
+    setPreviewBusy(true)
+    setPreviewError('')
     try {
       const result = await previewAggregation({
         id: selfId || 'preview',
@@ -291,16 +289,24 @@ export function ModelPoolEditorPage() {
       setPreview(null)
       setPreviewError(err instanceof Error ? err.message : String(err))
     } finally {
-      if (manual && previewGen.current === gen) setPreviewBusy(false)
+      if (previewGen.current === gen) setPreviewBusy(false)
     }
   }, [doc, message, selfId, strategy, t])
 
+  // A server preview can call the classifier. Drop it as soon as the draft
+  // changes so editing never keeps a stale classification, and never starts
+  // a new one until the operator presses the button.
   useEffect(() => {
-    if (!enabled || poolLoading || !ready || missing || loading) return
-    const timer = window.setTimeout(() => { void runPreview(false) }, 350)
-    return () => window.clearTimeout(timer)
-  }, [enabled, poolLoading, ready, missing, loading, runPreview])
+    previewGen.current += 1
+    setPreview(null)
+    setPreviewError('')
+    setPreviewBusy(false)
+  }, [doc, strategy, message])
 
+  const draft = useMemo(
+    () => draftPreview(doc, message, models, aggregations, t),
+    [aggregations, doc, message, models, t],
+  )
   const previewRows = useMemo(() => {
     if (preview?.attempts.length) {
       return preview.attempts.map((attempt, index) => ({
@@ -313,8 +319,9 @@ export function ModelPoolEditorPage() {
         provider: attempt.provider,
       }))
     }
-    return draftPreviewRows(doc, models, aggregations, t)
-  }, [aggregations, doc, models, preview, t])
+    return draft.rows
+  }, [draft.rows, models, preview, t])
+  const previewPath = preview?.path || draft.path
 
   if (poolLoading) return <SkeletonBlock className="h-64 w-full rounded-xl" />
   if (!enabled) return <Navigate to="/" replace />
@@ -425,18 +432,18 @@ export function ModelPoolEditorPage() {
                   value={message}
                   onChange={(event) => setMessage(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter') void runPreview(true)
+                    if (event.key === 'Enter') void runPreview()
                   }}
                   placeholder={t('modelPoolPreviewPh')}
                   aria-label={t('modelPoolPreview')}
                   title={t('modelPoolPreviewHint')}
                 />
                 <InputGroup.Suffix>
-                  <Button size="sm" variant="secondary" onPress={() => void runPreview(true)} isPending={previewBusy}>{t('modelPoolPreviewRun')}</Button>
+                  <Button size="sm" variant="secondary" onPress={() => void runPreview()} isPending={previewBusy}>{t('modelPoolPreviewRun')}</Button>
                 </InputGroup.Suffix>
               </InputGroup>
             </TextField>
-            {preview?.path ? <p className="mt-1.5 px-1.5 text-caption text-muted">{t('modelPoolPreviewPath')} · {preview.path}</p> : null}
+            {previewPath ? <p className="mt-1.5 px-1.5 text-caption text-muted">{t('modelPoolPreviewPath')} · {previewPath}</p> : null}
             {previewError ? <div className="mt-1.5"><PageAlert status="danger" title={previewError} /></div> : null}
             {previewRows.length ? (
               <ol className="mt-1.5 flex flex-wrap gap-1.5">
@@ -794,13 +801,15 @@ function CapabilityFields({
   )
 }
 
-function draftPreviewRows(
+function draftPreview(
   doc: PipelineDocument,
+  message: string,
   models: ModelInfo[],
   aggregations: AggregationRecord[],
   t: (key: string, vars?: Record<string, string | number>) => string,
 ) {
   const rows: { id: string; title: string; detail: string; note: string; provider?: string }[] = []
+  let path = ''
   const walk = (steps: PipelineStep[]) => {
     for (const step of steps) {
       if (step.kind === 'member') {
@@ -820,12 +829,32 @@ function draftPreviewRows(
           note: '',
         })
       } else if (step.kind === 'branch') {
-        for (const path of step.paths ?? []) walk(path.steps)
+        const chosen = chooseDraftPath(step, message)
+        if (!path && chosen.label) path = chosen.label
+        walk(chosen.steps)
       }
     }
   }
   walk(doc.steps)
-  return rows
+  return { rows, path }
+}
+
+// chooseDraftPath follows the same order as the compiler before a classifier
+// label exists: a keyword hit, then the fallback path, then the last path.
+function chooseDraftPath(step: PipelineStep, message: string) {
+  const paths = step.paths ?? []
+  const lower = message.toLowerCase()
+  for (const path of paths) {
+    if (path.fallback) continue
+    for (const word of path.keywords ?? []) {
+      const needle = word.trim().toLowerCase()
+      if (needle && lower.includes(needle)) return { steps: path.steps, label: path.label }
+    }
+  }
+  const fallback = paths.find((path) => path.fallback)
+  if (fallback) return { steps: fallback.steps, label: fallback.label }
+  const last = paths[paths.length - 1]
+  return { steps: last?.steps ?? [], label: last?.label ?? '' }
 }
 
 function requestToken(name: string, id: string) {

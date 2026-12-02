@@ -1,6 +1,9 @@
 package accounts
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestPipelineKeywordSelectsPathAndKeepsOrder(t *testing.T) {
 	doc := `{
@@ -99,6 +102,46 @@ func TestPipelineNestedGroupKeepsInnerOrder(t *testing.T) {
 	}
 	if seats[1].Member.Model != "tail" {
 		t.Fatalf("tail = %+v", seats[1])
+	}
+}
+
+func TestPipelineNormalizesRawMemberSpelling(t *testing.T) {
+	doc := `{"version":1,"steps":[{"id":"m","kind":"member","provider":"Qoder","region":"GL","model":"qoder/model-a"},{"id":"c","kind":"branch","classifier":{"provider":"Qoder","model":"qoder/small"},"paths":[{"id":"p","label":"Plan","intent":"plan","steps":[{"id":"pm","kind":"member","provider":"WorkBuddy","model":"workbuddy/model-b"}]}]}]}`
+	canonical, members, err := CollectPipeline("mine", doc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 2 {
+		t.Fatalf("members = %+v", members)
+	}
+	for _, member := range members {
+		if member.Provider != strings.ToLower(member.Provider) || strings.Contains(member.Model, "/") {
+			t.Fatalf("member was not normalized: %+v", member)
+		}
+	}
+	if !strings.Contains(canonical, `"provider":"qoder"`) || strings.Contains(canonical, "Qoder") || strings.Contains(canonical, "qoder/model-a") {
+		t.Fatalf("canonical document still carries raw spelling: %s", canonical)
+	}
+	agg, _, _, err := CompilePipeline(Aggregation{ID: "mine", Document: canonical}, nil, "", map[string]string{"qoder||small": "plan"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agg.Members) != 2 || agg.Members[0].Provider != "qoder" || agg.Members[0].Model != "model-a" || agg.Members[1].Provider != "workbuddy" || agg.Members[1].Model != "model-b" {
+		t.Fatalf("compiled normalized members = %+v", agg.Members)
+	}
+}
+
+func TestPipelineExpandsCheckedAccountsInOrder(t *testing.T) {
+	doc := `{"version":1,"steps":[{"id":"m","kind":"member","provider":"qoder","model":"model-a","account_ids":["b"," a ","b"]}]}`
+	canonical, members, err := CollectPipeline("mine", doc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(members) != 2 || members[0].AccountID != "b" || members[1].AccountID != "a" {
+		t.Fatalf("members = %+v", members)
+	}
+	if strings.Contains(canonical, "account_ids") || !strings.Contains(canonical, `"id":"m-acct1"`) || !strings.Contains(canonical, `"account_id":"a"`) {
+		t.Fatalf("canonical document did not expand seats: %s", canonical)
 	}
 }
 

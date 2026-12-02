@@ -68,6 +68,10 @@ type AccountCheckiner interface {
 	Checkin(ctx context.Context, accountID string) (CheckinResult, error)
 }
 
+type AccountStudentCreditClaimer interface {
+	ClaimStudentCredit(ctx context.Context, accountID string) (CheckinResult, error)
+}
+
 // AccountCheckinStatusReader reads the upstream check-in state without claiming
 // anything. Providers that share one endpoint for read and claim only implement
 // this when the read path can be separated safely.

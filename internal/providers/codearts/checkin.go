@@ -65,6 +65,11 @@ func isAutomaticCreditCampaign(campaign creditCampaign) bool {
 	return isDailyCreditCampaign(campaign) || isNewUserCreditCampaign(campaign)
 }
 
+func isStudentMonthlyBenefitCampaign(campaign creditCampaign, now time.Time) bool {
+	title := strings.Join(strings.Fields(strings.TrimSpace(campaign.Title)), " ")
+	return title == fmt.Sprintf("%d年学生专属福利", providers.CheckinCalendarNow(now).Year())
+}
+
 // creditCampaignTime parses both RFC3339 timestamps and the plain Asia/Shanghai
 // wall-clock strings the ops API may return.
 func creditCampaignTime(value string) (time.Time, bool) {
@@ -171,6 +176,52 @@ func (c *Client) Checkin(ctx context.Context, accountID string) (providers.Check
 		Message:       strings.Join(parts, "; "),
 		RewardCredits: total,
 	}, nil
+}
+
+func (c *Client) ClaimStudentCredit(ctx context.Context, accountID string) (providers.CheckinResult, error) {
+	credential, err := c.credential(ctx, accountID)
+	if err != nil {
+		return providers.CheckinResult{}, err
+	}
+	campaigns, err := c.fetchCampaigns(ctx, accountID, credential)
+	if err != nil {
+		return providers.CheckinResult{}, err
+	}
+	matches := make([]creditCampaign, 0, 1)
+	for _, campaign := range campaigns {
+		if campaign.BenefitUnit != "" && campaign.BenefitUnit != "CREDIT" {
+			continue
+		}
+		if isStudentMonthlyBenefitCampaign(campaign, c.now()) {
+			matches = append(matches, campaign)
+		}
+	}
+	if len(matches) == 0 {
+		return providers.CheckinResult{Status: "skipped", Message: "monthly student benefit is unavailable"}, nil
+	}
+	if len(matches) > 1 {
+		return providers.CheckinResult{}, fmt.Errorf("multiple monthly student benefit campaigns found")
+	}
+	campaign := matches[0]
+	if !campaign.Claimable {
+		switch campaign.Status {
+		case "CONFIRMED", "CONSUMED", "CLAIMED":
+			return providers.CheckinResult{Status: "already", Message: campaign.Title + ": already claimed"}, nil
+		default:
+			return providers.CheckinResult{Status: "skipped", Message: "monthly student benefit is not claimable"}, nil
+		}
+	}
+	claim := c.claimCampaign(ctx, accountID, credential, campaign)
+	result := providers.CheckinResult{Message: claim.Title + ": " + claim.Message, RewardCredits: claim.Credits}
+	switch {
+	case !claim.OK:
+		result.Status = "error"
+	case claim.Credits > 0:
+		result.Status = "success"
+	default:
+		result.Status = "already"
+	}
+	return result, nil
 }
 
 func (c *Client) CheckinStatus(ctx context.Context, accountID string) (providers.CheckinResult, error) {

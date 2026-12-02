@@ -299,7 +299,15 @@ func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver Aggregati
 		if len(text) > 0 {
 			targets, err := accounts.ClassifierTargets(agg.ID, agg.Document, catalog)
 			if err == nil {
-				labels = e.ClassifyIntent(ctx, targets, text)
+				classifyCtx := ctx
+				// Classifiers run before the request-level allowed-provider
+				// context is installed. Give them the same non-aggregation
+				// grants so a provider-scoped key cannot send the user's text
+				// to an out-of-scope provider named in the pipeline.
+				if !accounts.IsAggregationOnly(grants) && len(grants) > 0 {
+					classifyCtx = WithAllowedProviders(ctx, grants)
+				}
+				labels = e.ClassifyIntent(classifyCtx, targets, text)
 			}
 		}
 		compiled, seats, _, err := accounts.CompilePipeline(agg, catalog, text, labels, allowed)
@@ -333,10 +341,18 @@ func (e ChatExecutor) ClassifyIntent(ctx context.Context, targets []accounts.Cla
 func (e ChatExecutor) oneIntent(ctx context.Context, target accounts.ClassifierTarget, text string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.WithValue(ctx, intentCallKey{}, true), 8*time.Second)
 	defer cancel()
-	model := target.Provider + "/" + target.Model
-	region := strings.ToLower(strings.TrimSpace(target.Region))
-	if region != "" && region != "global" && region != "gl" {
-		model = target.Provider + "-" + region + "/" + target.Model
+	rawProvider := strings.ToLower(strings.TrimSpace(target.Provider))
+	provider := ""
+	if rawProvider != "" {
+		provider = accounts.NormalizeProviderFamily(rawProvider)
+	}
+	// ChatNonStream expects a bare model plus an explicit provider filter.
+	// A prefixed classifier model makes every account look unable to serve it.
+	// A blank region means any region of that provider. Only an explicit
+	// region pins the pool; NormalizeRegion would turn a blank into global.
+	model := accounts.BareAggregationModel(rawProvider, target.Region, target.Model)
+	if region, pin := classifierRegionPin(target.Region); pin {
+		ctx = WithRegionFilter(ctx, region)
 	}
 	result, err := e.ChatNonStream(ctx, translate.ChatRequest{
 		Model: model,
@@ -345,7 +361,7 @@ func (e ChatExecutor) oneIntent(ctx context.Context, target accounts.ClassifierT
 			{Role: "user", Content: text},
 		},
 		MaxTokens: json.RawMessage("32"),
-	}, "", "")
+	}, "", provider)
 	if err != nil {
 		return "", err
 	}
@@ -354,6 +370,20 @@ func (e ChatExecutor) oneIntent(ctx context.Context, target accounts.ClassifierT
 		line = strings.TrimSpace(line[:i])
 	}
 	return strings.Trim(line, "\"'."), nil
+}
+
+// classifierRegionPin reports the region a classifier target explicitly
+// names. A blank or auto region does not pin, so a CN-only account can still
+// classify when the pipeline leaves the region empty.
+func classifierRegionPin(region string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(region)) {
+	case "", "auto":
+		return "", false
+	case "gl", "global":
+		return "global", true
+	default:
+		return accounts.NormalizeRegion(region), true
+	}
 }
 
 func latestUserText(req translate.ChatRequest) string {

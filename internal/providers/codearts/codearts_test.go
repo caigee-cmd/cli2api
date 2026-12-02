@@ -690,6 +690,98 @@ func TestCheckinClaimsOnlyAutomaticCampaigns(t *testing.T) {
 	}
 }
 
+func TestClaimStudentCredit(t *testing.T) {
+	var claims []map[string]any
+	var confirmations []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case creditDeliveryPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[
+				{"campaignId":1,"type":"USER_LOGIN","title":"Daily","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","benefitAmount":100},
+				{"campaignId":2,"type":"STUDENT_CERTIFIED","title":"Student verification","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","benefitAmount":4000},
+				{"campaignId":3,"type":"STUDENT_CERTIFIED","title":"2026年学生专属福利","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","benefitAmount":5000}
+			]}}`)
+		case creditClaimPath:
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			claims = append(claims, body)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":42,"benefitAmount":5000}}`)
+		case creditConfirmPath:
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			confirmations = append(confirmations, body)
+			_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+
+	result, err := client.ClaimStudentCredit(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "success" || result.RewardCredits != 5000 {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if len(claims) != 1 || claims[0]["campaignId"] != float64(3) || claims[0]["channel"] != creditChannel {
+		t.Fatalf("monthly student benefit must be the only claim: %+v", claims)
+	}
+	if len(confirmations) != 1 || confirmations[0]["campaignId"] != float64(3) {
+		t.Fatalf("monthly student confirmation mismatch: %+v", confirmations)
+	}
+}
+
+func TestClaimStudentCreditRejectsUnsafeOrUnavailableCampaigns(t *testing.T) {
+	tests := []struct {
+		name       string
+		items      string
+		wantStatus string
+		wantError  bool
+	}{
+		{name: "one-time student verification", items: `{"campaignId":2,"type":"STUDENT_CERTIFIED","title":"Student verification","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT"}`, wantStatus: "skipped"},
+		{name: "title without year", items: `{"campaignId":2,"type":"STUDENT_MONTHLY","title":"学生专属福利","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT"}`, wantStatus: "skipped"},
+		{name: "wrong year", items: `{"campaignId":2,"type":"STUDENT_MONTHLY","title":"2025年学生专属福利","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT"}`, wantStatus: "skipped"},
+		{name: "not claimable", items: `{"campaignId":2,"type":"STUDENT_MONTHLY","title":"2026年学生专属福利","status":"ELIGIBLE","claimable":false,"benefitUnit":"CREDIT"}`, wantStatus: "skipped"},
+		{name: "already claimed", items: `{"campaignId":2,"type":"STUDENT_MONTHLY","title":"2026年学生专属福利","status":"CONFIRMED","claimable":false,"benefitUnit":"CREDIT"}`, wantStatus: "already"},
+		{name: "not credits", items: `{"campaignId":2,"type":"STUDENT_MONTHLY","title":"2026年学生专属福利","status":"ELIGIBLE","claimable":true,"benefitUnit":"COFFEE"}`, wantStatus: "skipped"},
+		{name: "expired", items: `{"campaignId":2,"type":"STUDENT_MONTHLY","title":"2026年学生专属福利","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","extra":{"endTime":"2025-01-01T00:00:00Z"}}`, wantStatus: "error"},
+		{name: "multiple candidates", items: `{"campaignId":2,"type":"STUDENT_MONTHLY","title":"2026年学生专属福利","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT"},{"campaignId":4,"type":"STUDENT_MONTHLY","title":"2026年学生专属福利","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT"}`, wantError: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			claims := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case creditDeliveryPath:
+					_, _ = io.WriteString(w, `{"code":0,"data":{"items":[`+test.items+`]}}`)
+				case creditClaimPath:
+					claims++
+					_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			client, _ := newTestClient(t, server)
+			client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+
+			result, err := client.ClaimStudentCredit(context.Background(), "acct-1")
+			if (err != nil) != test.wantError {
+				t.Fatalf("error=%v wantError=%v", err, test.wantError)
+			}
+			if !test.wantError && result.Status != test.wantStatus {
+				t.Fatalf("status=%q want %q", result.Status, test.wantStatus)
+			}
+			if claims != 0 {
+				t.Fatalf("unsafe campaign triggered %d claims", claims)
+			}
+		})
+	}
+}
+
 func TestCheckinTreatsAlreadyClaimedBusinessCodeAsAlready(t *testing.T) {
 	confirmations := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

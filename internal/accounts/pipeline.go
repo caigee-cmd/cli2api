@@ -46,12 +46,16 @@ type pipelinePath struct {
 }
 
 type pipelineStep struct {
-	ID            string              `json:"id"`
-	Kind          string              `json:"kind"`
-	Provider      string              `json:"provider,omitempty"`
-	Region        string              `json:"region,omitempty"`
-	Model         string              `json:"model,omitempty"`
-	AccountID     string              `json:"account_id,omitempty"`
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	Provider  string `json:"provider,omitempty"`
+	Region    string `json:"region,omitempty"`
+	Model     string `json:"model,omitempty"`
+	AccountID string `json:"account_id,omitempty"`
+	// AccountIDs is the console's checked-account list. Parsing expands it
+	// into one member seat per account so a saved document and a live compile
+	// agree. The canonical document keeps AccountID only.
+	AccountIDs    []string            `json:"account_ids,omitempty"`
 	Weight        int                 `json:"weight,omitempty"`
 	AggregationID string              `json:"aggregation_id,omitempty"`
 	Classifier    *pipelineClassifier `json:"classifier,omitempty"`
@@ -155,7 +159,111 @@ func parsePipeline(document string) (pipelineDoc, error) {
 	if len(doc.Steps) == 0 {
 		return pipelineDoc{}, fmt.Errorf("aggregation document has no steps")
 	}
+	doc.Steps = normalizePipelineSteps(doc.Steps)
 	return doc, nil
+}
+
+// normalizePipelineSteps makes the stored document and the live compiler
+// agree on provider, region, and model spelling, and turns a multi-account
+// member into one seat per checked account. A hand-written document can
+// otherwise carry "Qoder" or "qoder/glm" and compile to a seat no account
+// can serve, or keep only the first checked account and widen the rest of
+// the route to the whole provider.
+func normalizePipelineSteps(steps []pipelineStep) []pipelineStep {
+	steps = expandMemberAccounts(steps)
+	for i := range steps {
+		step := &steps[i]
+		switch step.Kind {
+		case "member":
+			rawProvider := strings.ToLower(strings.TrimSpace(step.Provider))
+			if rawProvider != "" {
+				step.Provider = NormalizeProviderFamily(rawProvider)
+			}
+			step.Region = strings.ToLower(strings.TrimSpace(step.Region))
+			if strings.TrimSpace(step.Model) != "" {
+				step.Model = normalizeAggregationModel(rawProvider, step.Region, step.Model)
+			}
+			step.AccountID = strings.TrimSpace(step.AccountID)
+		case "group":
+			step.AggregationID = strings.ToLower(strings.TrimSpace(step.AggregationID))
+		case "branch":
+			if step.Classifier != nil {
+				rawProvider := strings.ToLower(strings.TrimSpace(step.Classifier.Provider))
+				if rawProvider != "" {
+					step.Classifier.Provider = NormalizeProviderFamily(rawProvider)
+				}
+				step.Classifier.Region = strings.ToLower(strings.TrimSpace(step.Classifier.Region))
+				if strings.TrimSpace(step.Classifier.Model) != "" {
+					step.Classifier.Model = normalizeAggregationModel(rawProvider, step.Classifier.Region, step.Classifier.Model)
+				}
+			}
+			for j := range step.Paths {
+				step.Paths[j].Steps = normalizePipelineSteps(step.Paths[j].Steps)
+			}
+			step.Fallback = normalizePipelineSteps(step.Fallback)
+		}
+	}
+	return steps
+}
+
+// expandMemberAccounts splits a member that pins several accounts into one
+// step per account, in check order. A single account, or none, stays one step.
+func expandMemberAccounts(steps []pipelineStep) []pipelineStep {
+	out := make([]pipelineStep, 0, len(steps))
+	for _, step := range steps {
+		if step.Kind != "member" {
+			out = append(out, step)
+			continue
+		}
+		ids := selectedAccountIDs(step)
+		step.AccountIDs = nil
+		if len(ids) <= 1 {
+			if len(ids) == 1 {
+				step.AccountID = ids[0]
+			} else {
+				step.AccountID = ""
+			}
+			out = append(out, step)
+			continue
+		}
+		base := strings.TrimSpace(step.ID)
+		if base == "" {
+			base = "member"
+		}
+		for index, id := range ids {
+			clone := step
+			clone.AccountIDs = nil
+			clone.AccountID = id
+			clone.ID = fmt.Sprintf("%s-acct%d", base, index+1)
+			out = append(out, clone)
+		}
+	}
+	return out
+}
+
+// selectedAccountIDs prefers the checked-account list. Duplicates collapse
+// in place. An empty list falls back to the single account id.
+func selectedAccountIDs(step pipelineStep) []string {
+	seen := make(map[string]struct{}, len(step.AccountIDs)+1)
+	ids := make([]string, 0, len(step.AccountIDs))
+	add := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, id := range step.AccountIDs {
+		add(id)
+	}
+	if len(ids) == 0 {
+		add(step.AccountID)
+	}
+	return ids
 }
 
 func collectSteps(self string, steps []pipelineStep, depth int, stack map[string]bool, catalog map[string]Aggregation, seq *int) ([]AggregationMember, error) {
@@ -357,13 +465,16 @@ func openGroup(self string, step pipelineStep, depth int, stack map[string]bool,
 }
 
 func leafMember(step pipelineStep, seq *int) (AggregationMember, error) {
-	if strings.TrimSpace(step.Provider) == "" || strings.TrimSpace(step.Model) == "" {
+	rawProvider := strings.ToLower(strings.TrimSpace(step.Provider))
+	model := strings.TrimSpace(step.Model)
+	if rawProvider == "" || model == "" {
 		return AggregationMember{}, fmt.Errorf("member step %s needs a provider and a model", step.ID)
 	}
+	region := strings.ToLower(strings.TrimSpace(step.Region))
 	member := AggregationMember{
-		Provider:  step.Provider,
-		Region:    step.Region,
-		Model:     step.Model,
+		Provider:  NormalizeProviderFamily(rawProvider),
+		Region:    region,
+		Model:     normalizeAggregationModel(rawProvider, region, model),
 		AccountID: strings.TrimSpace(step.AccountID),
 		Priority:  *seq,
 		Weight:    weightOf(step.Weight),
@@ -383,20 +494,25 @@ func validateClassifier(c *pipelineClassifier, catalog map[string]Aggregation) e
 	if c == nil {
 		return nil
 	}
-	provider := strings.ToLower(strings.TrimSpace(c.Provider))
+	rawProvider := strings.ToLower(strings.TrimSpace(c.Provider))
 	model := strings.TrimSpace(c.Model)
-	if provider == "" || model == "" {
+	if rawProvider == "" || model == "" {
 		return fmt.Errorf("classifier needs a provider and a model")
 	}
-	if provider == AggregationProvider {
+	provider := NormalizeProviderFamily(rawProvider)
+	if provider == AggregationProvider || rawProvider == AggregationProvider {
+		return fmt.Errorf("classifier must be a concrete model")
+	}
+	if _, ok := catalog[rawProvider]; ok {
 		return fmt.Errorf("classifier must be a concrete model")
 	}
 	if _, ok := catalog[provider]; ok {
 		return fmt.Errorf("classifier must be a concrete model")
 	}
+	region := strings.ToLower(strings.TrimSpace(c.Region))
 	c.Provider = provider
-	c.Model = model
-	c.Region = strings.ToLower(strings.TrimSpace(c.Region))
+	c.Model = normalizeAggregationModel(rawProvider, region, model)
+	c.Region = region
 	return nil
 }
 
@@ -455,7 +571,7 @@ func filterMembers(members []AggregationMember, allowed map[string]bool) []Aggre
 	}
 	out := make([]AggregationMember, 0, len(members))
 	for _, member := range members {
-		if allowed[strings.ToLower(member.Provider)] {
+		if memberProviderAllowed(member.Provider, allowed) {
 			out = append(out, member)
 		}
 	}
@@ -470,7 +586,7 @@ func filterSeats(seats []RouteSeat, allowed map[string]bool) []RouteSeat {
 	for _, seat := range seats {
 		switch seat.Kind {
 		case "member":
-			if allowed[strings.ToLower(seat.Member.Provider)] {
+			if memberProviderAllowed(seat.Member.Provider, allowed) {
 				out = append(out, seat)
 			}
 		case "group":
@@ -482,6 +598,17 @@ func filterSeats(seats []RouteSeat, allowed map[string]bool) []RouteSeat {
 		}
 	}
 	return out
+}
+
+// memberProviderAllowed accepts both a stored provider family and its raw
+// spelling. An empty provider never inherits NormalizeProviderFamily's qoder
+// default: an unnamed member must not become an allowed qoder route.
+func memberProviderAllowed(provider string, allowed map[string]bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(provider))
+	if raw == "" {
+		return false
+	}
+	return allowed[raw] || allowed[NormalizeProviderFamily(raw)]
 }
 
 func hasGroup(seats []RouteSeat) bool {

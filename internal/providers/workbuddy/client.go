@@ -1176,8 +1176,13 @@ func (c *Client) cachedUserResource(accountID, accessToken string) ([]byte, int,
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	hit, ok := c.resourceCache[userResourceCacheKey(accountID, accessToken)]
-	if !ok || time.Since(hit.at) >= userResourceCacheTTL {
+	key := userResourceCacheKey(accountID, accessToken)
+	hit, ok := c.resourceCache[key]
+	if !ok {
+		return nil, 0, false
+	}
+	if time.Since(hit.at) >= userResourceCacheTTL {
+		delete(c.resourceCache, key)
 		return nil, 0, false
 	}
 	return append([]byte(nil), hit.body...), hit.status, true
@@ -1192,10 +1197,18 @@ func (c *Client) rememberUserResource(accountID, accessToken string, body []byte
 	if c.resourceCache == nil {
 		c.resourceCache = map[string]userResourceHit{}
 	}
+	now := time.Now()
+	// Tokens rotate on login. Clear every expired key on write so a
+	// long-running process does not keep one dead body per rotated token.
+	for key, hit := range c.resourceCache {
+		if now.Sub(hit.at) >= userResourceCacheTTL {
+			delete(c.resourceCache, key)
+		}
+	}
 	c.resourceCache[userResourceCacheKey(accountID, accessToken)] = userResourceHit{
 		body:   append([]byte(nil), body...),
 		status: status,
-		at:     time.Now(),
+		at:     now,
 	}
 }
 

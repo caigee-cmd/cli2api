@@ -1724,6 +1724,29 @@ func TestProbeReadyWithCredential(t *testing.T) {
 	}
 }
 
+func TestUserResourceCacheDropsExpiredTokens(t *testing.T) {
+	client := &Client{}
+	client.rememberUserResource("a", "old", []byte("old"), http.StatusOK)
+	oldKey := userResourceCacheKey("a", "old")
+	client.mu.Lock()
+	hit := client.resourceCache[oldKey]
+	hit.at = time.Now().Add(-userResourceCacheTTL - time.Second)
+	client.resourceCache[oldKey] = hit
+	client.mu.Unlock()
+	if _, _, ok := client.cachedUserResource("a", "old"); ok {
+		t.Fatal("expired token was reused")
+	}
+	client.rememberUserResource("a", "new", []byte("new"), http.StatusOK)
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if _, exists := client.resourceCache[oldKey]; exists {
+		t.Fatal("expired token stayed in the cache")
+	}
+	if _, exists := client.resourceCache[userResourceCacheKey("a", "new")]; !exists {
+		t.Fatal("new token was not cached")
+	}
+}
+
 func TestProbeAndQuotaShareOneBillingRead(t *testing.T) {
 	var calls atomic.Int32
 	client, store := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

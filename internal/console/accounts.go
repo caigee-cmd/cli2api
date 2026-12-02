@@ -271,12 +271,22 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 	required := map[string]string{
 		"checkins":       http.MethodGet,
 		"checkin":        http.MethodPost,
+		"student-credit": http.MethodPost,
 		"login/device":   http.MethodPost,
 		"login/status":   http.MethodGet,
 		"login/callback": http.MethodPost,
 	}
 	if want, ok := required[action]; ok && r.Method != want {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", want+" only")
+		return
+	}
+	if action == "student-credit" {
+		result, err := h.Control.Accounts.ClaimStudentCredit(r.Context(), accountID)
+		if err != nil {
+			writeOperationError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
 	if action == "export" {
