@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -116,6 +117,10 @@ type Manager struct {
 	proxyReloadMu      sync.Mutex
 	proxyReloadPending bool
 
+	// events publishes real console state changes. A check-in claim and a
+	// read-only status sync use different event types.
+	events *events.Bus
+
 	// Latest resource sample (server + workers), published by the maintenance
 	// loop ticker or lazily on first read. atomic.Pointer, never nil after a
 	// successful sampleResources call.
@@ -202,6 +207,7 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 		quotaProbeLevels:  map[string]int{},
 		healthFailures:    map[string]int{},
 		reconcileAt:       map[string]time.Time{},
+		events:            events.NewBus(),
 	}
 	manager.persistCond = sync.NewCond(&manager.persistMu)
 	manager.persistDone.Add(1)
@@ -222,8 +228,38 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 			}
 		}
 		manager.persistMu.Unlock()
+		manager.publishAccount(item)
 	})
 	return manager
+}
+
+// SubscribeEvents exposes the state-change stream to the console facade.
+func (m *Manager) SubscribeEvents(lastSeq uint64) (<-chan events.Event, func()) {
+	if m == nil || m.events == nil {
+		ch := make(chan events.Event)
+		close(ch)
+		return ch, func() {}
+	}
+	return m.events.Subscribe(lastSeq)
+}
+
+func (m *Manager) publishAccount(item Item) {
+	if m == nil || m.events == nil {
+		return
+	}
+	state := events.AccountState{
+		AccountID:    item.ID,
+		RuntimeState: item.RuntimeState,
+		LastError:    item.LastError,
+		LastKind:     item.LastKind,
+	}
+	if item.Ready != nil {
+		state.Ready = *item.Ready
+	}
+	if !item.DownUntil.IsZero() {
+		state.CooldownUntil = item.DownUntil.UTC().Format(time.RFC3339)
+	}
+	m.events.Publish(events.TypeAccount, item.ID, "", state)
 }
 
 // drainCooldowns persists pool state changes for one account at a time,

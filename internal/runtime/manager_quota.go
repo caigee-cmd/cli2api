@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 )
@@ -229,6 +230,10 @@ func (m *Manager) persistQuota(ctx context.Context, accountID string, quota *Quo
 	m.pool.MergeQuota(accountID, quota)
 	if err := m.store.SaveQuota(ctx, accountID, quota); err != nil {
 		log.Printf("persist quota account=%s: %v", accountID, err)
+		return
+	}
+	if m.events != nil {
+		m.events.Publish(events.TypeQuota, accountID, "", events.QuotaState{AccountID: accountID, Quota: quota})
 	}
 }
 

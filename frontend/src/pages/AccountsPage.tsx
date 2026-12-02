@@ -1,6 +1,6 @@
 import { toast } from '@/lib/toast'
 import { copyText } from '@/lib/clipboard'
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { Button, Label, ListBox, Select } from '@heroui/react'
 import {
   ArrowsClockwise,
@@ -23,7 +23,9 @@ import { PageAlert } from '@/components/ui/PageAlert'
 import { FilterToggle } from '@/components/ui/FilterToggle'
 import { ACCOUNT_PAGE_SIZES, ListPager, type PageSize } from '@/components/ui/ListPager'
 import { SearchBar } from '@/components/ui/SearchBar'
+import { useAccountEvents } from '@/hooks/useAccountEvents'
 import { useI18n } from '@/hooks/useI18n'
+import type { AccountStateEvent, CheckinStateEvent, CheckinStatusStateEvent, QuotaStateEvent, ServerEvent } from '@/api/events'
 import {
   checkinAccount,
   checkinAll,
@@ -47,6 +49,7 @@ import { fetchSystemSettings, type SystemSettings } from '@/api/system'
 import { AccountsPageSkeleton } from '@/components/ui/PageSkeletons'
 import {
   accountState,
+  formatQuotaAmount,
   type AccountRow,
 } from '@/lib/account'
 import { accountProviderFamilyLabel } from '@/lib/provider'
@@ -144,6 +147,7 @@ export function AccountsPage() {
   const [priorityById, setPriorityById] = useState<Record<string, number>>({})
   const [quotaRefreshing, setQuotaRefreshing] = useState(false)
   const [checkinAllRunning, setCheckinAllRunning] = useState(false)
+  const pageOpenedAt = useRef(Date.now())
   const reloadAccounts = useCallback(async (refresh = false) => {
     try {
       const response = await fetchAccounts(refresh)
@@ -181,6 +185,80 @@ export function AccountsPage() {
     }
     return { total, failed: failures.size, errors: [...failures.values()] }
   }, [])
+
+  const onAccountEvent = useCallback((event: ServerEvent) => {
+    const fresh = () => {
+      const eventAt = Date.parse(event.time)
+      return Number.isFinite(eventAt) && eventAt >= pageOpenedAt.current - 30_000
+    }
+    if (event.type === 'account') {
+      const data = (event.data || {}) as AccountStateEvent
+      const id = data.account_id || event.account_id
+      if (!id) return
+      setAccounts((current) => current.map((account) => {
+        if (account.id !== id) return account
+        const next = { ...account }
+        if (data.runtime_state) next.runtime_state = data.runtime_state
+        if (typeof data.ready === 'boolean') {
+          next.ready = data.ready
+          if (data.ready) next.cooldown_until = null
+        }
+        if (data.cooldown_until) next.cooldown_until = data.cooldown_until
+        if (data.last_error !== undefined) next.last_error = data.last_error
+        if (data.last_kind !== undefined) next.last_error_kind = data.last_kind || undefined
+        return next
+      }))
+      return
+    }
+    if (event.type === 'quota') {
+      const data = (event.data || {}) as QuotaStateEvent
+      const id = data.account_id || event.account_id
+      if (!id || !data.quota) return
+      setAccounts((current) => current.map((account) => account.id === id ? { ...account, quota: data.quota } : account))
+      return
+    }
+    if (event.type === 'checkin_status') {
+      const data = (event.data || {}) as CheckinStatusStateEvent
+      const id = data.account_id || event.account_id
+      if (!id || !fresh()) return
+      // Status sync is a read. It must not move the claim time or open the
+      // transient check-in banner.
+      setAccounts((current) => current.map((account) => account.id === id
+        ? {
+            ...account,
+            last_checkin_status: data.status || account.last_checkin_status,
+            last_checkin_msg: data.message || account.last_checkin_msg,
+            last_checkin_synced_at: data.synced_at || account.last_checkin_synced_at,
+          }
+        : account))
+      return
+    }
+    if (event.type === 'checkin') {
+      const data = (event.data || {}) as CheckinStateEvent
+      const id = data.account_id || event.account_id
+      if (!id || !fresh()) return
+      const status = String(data.status || '').toLowerCase()
+      const kind: CheckinFeedback['kind'] = status === 'already' || status === 'skipped'
+        ? status
+        : status === 'error' || status === 'unknown'
+          ? 'error'
+          : 'success'
+      const reward = typeof data.reward_credits === 'number' && data.reward_credits > 0
+        ? t('checkinRewardSuffix', { credits: formatQuotaAmount(data.reward_credits) })
+        : ''
+      const message = `${data.message || ''}${reward}`.trim()
+      setAccounts((current) => current.map((account) => account.id === id
+        ? {
+            ...account,
+            last_checkin_status: data.status || account.last_checkin_status,
+            last_checkin_msg: data.message || account.last_checkin_msg,
+            last_checkin_at: data.at || account.last_checkin_at,
+          }
+        : account))
+      setCheckinFeedbackById((current) => ({ ...current, [id]: { kind, message: message || undefined } }))
+    }
+  }, [t])
+  useAccountEvents(onAccountEvent)
 
   useEffect(() => {
     void reloadAccounts(false).catch(() => undefined)
