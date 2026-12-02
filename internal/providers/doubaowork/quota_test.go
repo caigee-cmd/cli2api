@@ -213,6 +213,10 @@ func TestCheckinUnknownWhenStatusMissing(t *testing.T) {
 			if err != nil || result.Status != "unknown" {
 				t.Fatalf("inconclusive response: %+v, %v", result, err)
 			}
+			claimed, claimErr := client.Checkin(context.Background(), "acc1")
+			if claimErr != nil || claimed.Status != "skipped" || claimed.Message != result.Message {
+				t.Fatalf("claim surface: %+v, %v", claimed, claimErr)
+			}
 		})
 	}
 }

@@ -84,7 +84,7 @@ func readCheckin(detail map[string]any) checkinState {
 // Checkin implements providers.AccountCheckiner as a read-only status query.
 func (c *Client) Checkin(ctx context.Context, accountID string) (providers.CheckinResult, error) {
 	result, err := c.CheckinStatus(ctx, accountID)
-	if result.Status == "pending" {
+	if result.Status == "pending" || result.Status == "unknown" {
 		result.Status = "skipped" // This adapter can report the state, but cannot claim.
 	}
 	return result, err
