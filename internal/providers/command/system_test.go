@@ -53,3 +53,17 @@ func TestWireSystemKeepsBlocksAndOmitsEmpty(t *testing.T) {
 		t.Errorf("last block = %q", blocks[1]["text"])
 	}
 }
+
+func TestWireSystemIgnoresBlankMiddleBlockForNewlines(t *testing.T) {
+	blocks, ok := wireSystem([]string{"first", "  ", "last"}).([]map[string]any)
+	if !ok || len(blocks) != 2 {
+		t.Fatalf("blank block must be dropped, got %#v", blocks)
+	}
+	if blocks[0]["text"] != "first\n" || blocks[1]["text"] != "last" {
+		t.Fatalf("newline should follow the last emitted block, got %#v", blocks)
+	}
+	trailing, ok := wireSystem([]string{"first", "last", ""}).([]map[string]any)
+	if !ok || len(trailing) != 2 || trailing[0]["text"] != "first\n" || trailing[1]["text"] != "last" {
+		t.Fatalf("trailing blank must not add a newline to the last block, got %#v", trailing)
+	}
+}

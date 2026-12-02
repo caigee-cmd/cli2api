@@ -3,6 +3,7 @@ package executor
 import (
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -62,8 +63,8 @@ func (e ChatExecutor) orderedSeats(plan *AggregatePlan, publicModel string, allo
 		ready := e.readyFor(plan, publicModel, allowed, excluded, eligible)
 		now := time.Now()
 		sort.SliceStable(seats, func(i, j int) bool {
-			left, leftOK := seatExpiry(seats[i], ready, publicModel, now)
-			right, rightOK := seatExpiry(seats[j], ready, publicModel, now)
+			left, leftOK := seatExpiry(seats[i], ready, now)
+			right, rightOK := seatExpiry(seats[j], ready, now)
 			if leftOK != rightOK {
 				return leftOK
 			}
@@ -74,18 +75,36 @@ func (e ChatExecutor) orderedSeats(plan *AggregatePlan, publicModel string, allo
 		})
 	case accounts.AggregationRoundRobin:
 		sort.SliceStable(seats, func(i, j int) bool { return seats[i].Priority < seats[j].Priority })
-		ids := make([]string, len(seats))
-		byID := make(map[string]accounts.RouteSeat, len(seats))
+		// Seat ids come from the editable document and are not guaranteed
+		// unique. Rotate a stable key so a duplicate id cannot collapse two
+		// seats onto the map's last value. The list index is added only when
+		// two seats are otherwise identical, so reordering distinct seats
+		// does not move the cursor.
+		base := make([]string, len(seats))
+		count := make(map[string]int, len(seats))
 		for i, seat := range seats {
-			ids[i] = seat.ID
-			byID[seat.ID] = seat
+			base[i] = seatRotationKey(seat)
+			count[base[i]]++
+		}
+		keys := make([]string, len(seats))
+		byKey := make(map[string]accounts.RouteSeat, len(seats))
+		dup := make(map[string]int, len(seats))
+		for i, seat := range seats {
+			key := base[i]
+			if count[key] > 1 {
+				n := dup[key]
+				dup[key]++
+				key = key + "#" + strconv.Itoa(n)
+			}
+			keys[i] = key
+			byKey[key] = seat
 		}
 		if e.Pool != nil {
-			ids = e.Pool.RotateIDs(plan.ID+"|seats", ids, advance)
+			keys = e.Pool.RotateIDs(plan.ID+"|seats", keys, advance)
 		}
-		rotated := make([]accounts.RouteSeat, 0, len(ids))
-		for _, id := range ids {
-			rotated = append(rotated, byID[id])
+		rotated := make([]accounts.RouteSeat, 0, len(keys))
+		for _, key := range keys {
+			rotated = append(rotated, byKey[key])
 		}
 		return rotated
 	default:
@@ -161,15 +180,42 @@ func seatRatio(seat accounts.RouteSeat, ready []Item) (float64, bool) {
 	return best, ok
 }
 
-func seatExpiry(seat accounts.RouteSeat, ready []Item, publicModel string, now time.Time) (int64, bool) {
+func seatRotationKey(seat accounts.RouteSeat) string {
+	switch seat.Kind {
+	case "member":
+		member := seat.Member
+		return strings.Join([]string{
+			"member",
+			seat.ID,
+			strings.TrimSpace(member.AccountID),
+			strings.ToLower(strings.TrimSpace(member.Provider)),
+			strings.ToLower(strings.TrimSpace(member.Region)),
+			strings.TrimSpace(member.Model),
+			strconv.Itoa(member.Priority),
+		}, "\x00")
+	default:
+		return strings.Join([]string{
+			seat.Kind,
+			seat.ID,
+			seat.GroupID,
+			strconv.Itoa(seat.Priority),
+		}, "\x00")
+	}
+}
+
+func seatExpiry(seat accounts.RouteSeat, ready []Item, now time.Time) (int64, bool) {
 	plan := NewAggregatePlan(accounts.Aggregation{Members: seatLeaves(seat)})
 	best := int64(0)
 	ok := false
 	for _, item := range ready {
-		if !plan.CanServeAccount(item) {
+		member, matched := plan.matchMember(item)
+		if !matched {
 			continue
 		}
-		expiry, depleted := fefoExpiry(item, publicModel, now)
+		// FEFO packs are scoped to the concrete member model, not the logical
+		// aggregation id. The public logical model made a group seat look like
+		// it had no expiry at all.
+		expiry, depleted := fefoExpiry(item, member.Model, now)
 		if depleted || expiry == 0 {
 			continue
 		}

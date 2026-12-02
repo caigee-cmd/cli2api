@@ -29,6 +29,20 @@ func TestAggregationResolveFiltersByProviderAndOrders(t *testing.T) {
 	}
 }
 
+func TestAggregationResolveKeepsDocumentWithoutStoredMembers(t *testing.T) {
+	store := &aggTestStore{agg: accounts.Aggregation{
+		ID: "my-model", Enabled: true, Document: `{"version":1,"steps":[{"id":"m","kind":"member","provider":"qoder","model":"m1"}]}`,
+	}}
+	svc := NewAggregations(store)
+	got, err := svc.Resolve(context.Background(), "my-model", nil)
+	if err != nil {
+		t.Fatalf("document aggregation without persisted members should still resolve: %v", err)
+	}
+	if got.Document == "" || len(got.Members) != 0 {
+		t.Fatalf("resolved aggregation lost its document or invented members: %+v", got)
+	}
+}
+
 func TestAggregationResolveRejectsDisabledAndUnknown(t *testing.T) {
 	store := &aggTestStore{agg: accounts.Aggregation{
 		ID: "my-model", Enabled: false,

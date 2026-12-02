@@ -261,12 +261,22 @@ func (a *Aggregations) Resolve(ctx context.Context, id string, allowedProviders 
 	}
 	members := make([]accounts.AggregationMember, 0, len(agg.Members))
 	for _, member := range agg.Members {
-		if allowedProviders != nil && !allowedProviders[member.Provider] {
+		provider := accounts.NormalizeProviderFamily(member.Provider)
+		if raw := strings.ToLower(strings.TrimSpace(member.Provider)); raw == "" {
+			provider = ""
+		}
+		if allowedProviders != nil && !allowedProviders[provider] {
 			continue
+		}
+		if provider != "" {
+			member.Provider = provider
 		}
 		members = append(members, member)
 	}
-	if len(members) == 0 {
+	// A document-only row has no persisted members. Keep it so the compiler
+	// can build seats from the document. An empty member list with no
+	// document is still not found.
+	if len(members) == 0 && strings.TrimSpace(agg.Document) == "" {
 		return accounts.Aggregation{}, ErrAggregationNotFound
 	}
 	// Stable priority order; DoS-safe cap even if a stale row has more members.
