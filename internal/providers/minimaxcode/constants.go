@@ -36,10 +36,12 @@ var sites = map[string]siteConfig{
 const DefaultSite = "cn"
 
 const (
-	deviceCodePath = "/oauth2/device/code"
-	tokenPath      = "/oauth2/token"
-	messagesPath   = "/mavis/api/v1/llm/v1/messages"
-	modelsPath     = "/mavis/api/v1/models"
+	deviceCodePath    = "/oauth2/device/code"
+	tokenPath         = "/oauth2/token"
+	messagesPath      = "/mavis/api/v1/llm/v1/messages"
+	modelsPath        = "/mavis/api/v1/models"
+	membershipPath    = "/matrix/api/v1/commerce/get_membership_info"
+	creditDetailsPath = "/minimax-cloud/api/v1/credit/details"
 )
 
 const (
@@ -52,12 +54,12 @@ const (
 	metadataTimeout    = 20 * time.Second
 )
 
-// knownModels is the static fallback catalog mirroring the Code CLI registry.
+// knownModels is the static fallback catalog mirroring the current MiniMax
+// Code model registry. The live catalog is still authoritative: providers[].config.models
+// is an object keyed by model id and can add/remove models per plan.
 var knownModels = []string{
-	"MiniMax-M3.1-Flash-Preview",
 	"MiniMax-M3",
-	"MiniMax-M2.7",
-	"MiniMax-M2.7-highspeed",
+	"MiniMax-M3.1-Flash",
 }
 
 const defaultModel = "MiniMax-M3"

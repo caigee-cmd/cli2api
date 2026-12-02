@@ -18,7 +18,7 @@ import (
 )
 
 func (c *Client) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
-	upstream, err := c.doChat(ctx, accountID, req, true)
+	upstream, model, level, err := c.doChat(ctx, accountID, req, true)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -26,7 +26,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	go func() {
 		defer upstream.Body.Close()
 		defer pw.Close()
-		if err := relayStream(pw, upstream.Body, req.Model); err != nil {
+		if err := relayStream(pw, upstream.Body, model); err != nil {
 			_ = pw.CloseWithError(err)
 		}
 	}()
@@ -36,11 +36,11 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "Cache-Control": []string{"no-cache"}},
 		Body:       pr,
 		Request:    upstream.Request,
-	}, providers.ResolvedChat{}, nil
+	}, providers.ResolvedChat{ReasoningLevel: level}, nil
 }
 
 func (c *Client) ChatNonStream(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
-	upstream, err := c.doChat(ctx, accountID, req, false)
+	upstream, model, level, err := c.doChat(ctx, accountID, req, false)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
@@ -49,37 +49,40 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	outcome, err := parseNonStream(raw, req.Model)
+	outcome, err := parseNonStream(raw, model)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
 	outcome.UsageSource = "upstream"
+	outcome.ReasoningLevel = level
 	return outcome, nil
 }
 
-func (c *Client) doChat(ctx context.Context, accountID string, req translate.ChatRequest, stream bool) (*http.Response, error) {
+func (c *Client) doChat(ctx context.Context, accountID string, req translate.ChatRequest, stream bool) (*http.Response, string, string, error) {
 	credential, err := c.credential(ctx, accountID)
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	models, err := c.Models(ctx, accountID)
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
-	model, found := normalizedModelKey(models, req.Model)
+	info, found := normalizedModelInfo(models, req.Model)
 	if !found {
-		return nil, &providers.Error{
+		return nil, "", "", &providers.Error{
 			Kind:    accounts.KindModelNotAvailable,
 			Status:  http.StatusNotFound,
 			Message: fmt.Sprintf("minimaxcode model %q is not available", req.Model),
 		}
 	}
+	model := info.NativeModel
 	copyReq := req
 	copyReq.Stream = stream
 	body, err := buildChatBody(copyReq, model)
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
+	reasoningLevel := applyReasoning(body, copyReq, info.Capabilities)
 	raw, _ := json.Marshal(body)
 	endpoint := credential.agentBase() + messagesPath
 	makeRequest := func(token string) (*http.Request, error) {
@@ -101,51 +104,59 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	httpReq, err := makeRequest(credential.AccessToken)
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, &providers.Error{Kind: accounts.KindUnavailable, Status: http.StatusBadGateway, Message: err.Error()}
+		return nil, "", "", &providers.Error{Kind: accounts.KindUnavailable, Status: http.StatusBadGateway, Message: err.Error()}
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
+		// A plan/model entitlement is also reported as 403 by some Code
+		// gateways. Refreshing the token cannot fix that, so classify before
+		// spending a single-use refresh token.
+		if Classify(resp.StatusCode, string(payload)).Kind == accounts.KindModelNotAvailable {
+			return nil, "", "", newProviderError(resp.StatusCode, string(payload))
+		}
 		refreshed, refreshErr := c.forceRefresh(ctx, accountID)
 		if refreshErr != nil {
-			return nil, refreshErr
+			return nil, "", "", refreshErr
 		}
 		httpReq, err = makeRequest(refreshed.AccessToken)
 		if err != nil {
-			return nil, err
+			return nil, "", "", err
 		}
 		resp, err = client.Do(httpReq)
 		if err != nil {
-			return nil, &providers.Error{Kind: accounts.KindUnavailable, Status: http.StatusBadGateway, Message: err.Error()}
+			return nil, "", "", &providers.Error{Kind: accounts.KindUnavailable, Status: http.StatusBadGateway, Message: err.Error()}
 		}
-		_ = payload
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
-		return nil, newProviderError(resp.StatusCode, string(payload))
+		return nil, "", "", newProviderError(resp.StatusCode, string(payload))
 	}
-	return resp, nil
+	return resp, model, reasoningLevel, nil
 }
 
 func relayStream(dst io.Writer, src io.Reader, model string) error {
 	decoder := newAnthropicDecoder()
 	id := "chatcmpl-" + randomHex(12)
 	created := time.Now().Unix()
-	emit := func(delta map[string]any, finish any) error {
+	emit := func(delta map[string]any, finish any, usage map[string]any) error {
 		choice := map[string]any{"index": 0, "delta": delta}
 		if finish != nil && finish != "" {
 			choice["finish_reason"] = finish
 		}
 		chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []any{choice}}
+		if usage != nil {
+			chunk["usage"] = usage
+		}
 		raw, _ := json.Marshal(chunk)
 		_, err := fmt.Fprintf(dst, "data: %s\n\n", raw)
 		return err
@@ -160,8 +171,9 @@ func relayStream(dst io.Writer, src io.Reader, model string) error {
 			out := map[string]any{}
 			if delta.Content != "" {
 				out["content"] = delta.Content
-			} else if len(delta.ToolCalls) == 0 {
-				out["role"] = "assistant"
+			}
+			if delta.Reasoning != "" {
+				out["reasoning_content"] = delta.Reasoning
 			}
 			if len(delta.ToolCalls) > 0 {
 				calls := make([]any, 0, len(delta.ToolCalls))
@@ -181,10 +193,11 @@ func relayStream(dst io.Writer, src io.Reader, model string) error {
 				}
 				out["tool_calls"] = calls
 			}
-			if len(out) > 0 {
-				if err := emit(out, nil); err != nil {
-					return false, err
-				}
+			if len(out) == 0 {
+				out["role"] = "assistant"
+			}
+			if err := emit(out, nil, nil); err != nil {
+				return false, err
 			}
 		}
 		if done {
@@ -202,7 +215,7 @@ func relayStream(dst io.Writer, src io.Reader, model string) error {
 	if finish == "" {
 		finish = "stop"
 	}
-	if err := emit(map[string]any{}, finish); err != nil {
+	if err := emit(map[string]any{}, finish, decoder.usageMap()); err != nil {
 		return err
 	}
 	_, err = io.WriteString(dst, "data: [DONE]\n\n")
@@ -215,15 +228,18 @@ func parseNonStream(raw []byte, model string) (providers.ChatOutcome, error) {
 		Model      string `json:"model"`
 		StopReason string `json:"stop_reason"`
 		Content    []struct {
-			Type  string          `json:"type"`
-			Text  string          `json:"text"`
-			ID    string          `json:"id"`
-			Name  string          `json:"name"`
-			Input json.RawMessage `json:"input"`
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			ID       string          `json:"id"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
 		} `json:"content"`
 		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens          int `json:"input_tokens"`
+			OutputTokens         int `json:"output_tokens"`
+			CacheReadInputTokens int `json:"cache_read_input_tokens"`
+			CacheCreationTokens  int `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
@@ -235,9 +251,11 @@ func parseNonStream(raw []byte, model string) (providers.ChatOutcome, error) {
 		switch block.Type {
 		case "text":
 			outcome.Content += block.Text
+		case "thinking":
+			outcome.Reasoning += block.Thinking
 		case "tool_use":
 			arguments := string(block.Input)
-			if arguments == "" {
+			if arguments == "" || arguments == "null" {
 				arguments = "{}"
 			}
 			toolCalls = append(toolCalls, map[string]any{
@@ -253,6 +271,14 @@ func parseNonStream(raw []byte, model string) (providers.ChatOutcome, error) {
 	}
 	outcome.PromptTokens = payload.Usage.InputTokens
 	outcome.CompletionTokens = payload.Usage.OutputTokens
+	if payload.Usage.CacheReadInputTokens > 0 {
+		value := payload.Usage.CacheReadInputTokens
+		outcome.CacheReadTokens = &value
+	}
+	if payload.Usage.CacheCreationTokens > 0 {
+		value := payload.Usage.CacheCreationTokens
+		outcome.CacheWriteTokens = &value
+	}
 	return outcome, nil
 }
 

@@ -83,7 +83,7 @@ func applyToken(credential Credential, token tokenResult, now time.Time) Credent
 	return credential
 }
 
-func (c *Client) requestDeviceCode(ctx context.Context, accountBase string, pair pkcePair) (deviceAuth, error) {
+func (c *Client) requestDeviceCode(ctx context.Context, accountID, accountBase string, pair pkcePair) (deviceAuth, error) {
 	form := url.Values{
 		"client_id":             {ClientID},
 		"scope":                 {Scope},
@@ -91,7 +91,7 @@ func (c *Client) requestDeviceCode(ctx context.Context, accountBase string, pair
 		"code_challenge":        {pair.Challenge},
 		"code_challenge_method": {"S256"},
 	}
-	body, status, err := c.postForm(ctx, accountBase+deviceCodePath, form)
+	body, status, err := c.postForm(ctx, accountID, accountBase+deviceCodePath, form)
 	if err != nil {
 		return deviceAuth{}, err
 	}
@@ -118,7 +118,7 @@ func (c *Client) requestDeviceCode(ctx context.Context, accountBase string, pair
 	}, nil
 }
 
-func (c *Client) pollDeviceToken(ctx context.Context, accountBase, deviceCode, verifier string, pollByUser bool) (pollResult, error) {
+func (c *Client) pollDeviceToken(ctx context.Context, accountID, accountBase, deviceCode, verifier string, pollByUser bool) (pollResult, error) {
 	form := url.Values{
 		"grant_type":    {DeviceGrantType},
 		"client_id":     {ClientID},
@@ -129,7 +129,7 @@ func (c *Client) pollDeviceToken(ctx context.Context, accountBase, deviceCode, v
 	} else {
 		form.Set("device_code", deviceCode)
 	}
-	body, status, err := c.postForm(ctx, accountBase+tokenPath, form)
+	body, status, err := c.postForm(ctx, accountID, accountBase+tokenPath, form)
 	if err != nil {
 		return pollResult{}, err
 	}
@@ -137,7 +137,7 @@ func (c *Client) pollDeviceToken(ctx context.Context, accountBase, deviceCode, v
 	_ = json.Unmarshal(body, &payload)
 	if st := jsonString(payload, "status"); st != "" {
 		switch st {
-		case "pending":
+		case "pending", "authorization_pending":
 			return pollResult{Kind: pollPending}, nil
 		case "slow_down":
 			return pollResult{Kind: pollSlowDown}, nil
@@ -150,7 +150,18 @@ func (c *Client) pollDeviceToken(ctx context.Context, accountBase, deviceCode, v
 		}
 	}
 	if code := jsonString(payload, "error"); code != "" {
-		return pollResult{Kind: pollFailed, Error: code + ": " + jsonString(payload, "error_description")}, nil
+		switch code {
+		case "authorization_pending":
+			return pollResult{Kind: pollPending}, nil
+		case "slow_down":
+			return pollResult{Kind: pollSlowDown}, nil
+		case "access_denied":
+			return pollResult{Kind: pollDenied}, nil
+		case "expired_token":
+			return pollResult{Kind: pollExpired}, nil
+		default:
+			return pollResult{Kind: pollFailed, Error: code + ": " + jsonString(payload, "error_description")}, nil
+		}
 	}
 	access := jsonString(payload, "access_token")
 	if access == "" {
@@ -162,7 +173,10 @@ func (c *Client) pollDeviceToken(ctx context.Context, accountBase, deviceCode, v
 	return pollResult{Kind: pollReady, Token: tokenFromJSON(payload)}, nil
 }
 
-func (c *Client) refreshToken(ctx context.Context, credential Credential) (tokenResult, error) {
+func (c *Client) refreshToken(ctx context.Context, accountID string, credential Credential) (tokenResult, error) {
+	if strings.TrimSpace(credential.RefreshToken) == "" {
+		return tokenResult{}, fmt.Errorf("minimaxcode token refresh failed: credential has no refresh token")
+	}
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {credential.RefreshToken},
@@ -170,7 +184,7 @@ func (c *Client) refreshToken(ctx context.Context, credential Credential) (token
 		"scope":         {Scope},
 		"audience":      {Audience},
 	}
-	body, status, err := c.postForm(ctx, credential.accountBase()+tokenPath, form)
+	body, status, err := c.postForm(ctx, accountID, credential.accountBase()+tokenPath, form)
 	if err != nil {
 		return tokenResult{}, err
 	}
@@ -182,14 +196,14 @@ func (c *Client) refreshToken(ctx context.Context, credential Credential) (token
 	return tokenFromJSON(payload), nil
 }
 
-func (c *Client) postForm(ctx context.Context, endpoint string, form url.Values) ([]byte, int, error) {
+func (c *Client) postForm(ctx context.Context, accountID, endpoint string, form url.Values) ([]byte, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	client, err := c.httpClient(ctx, "")
+	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return nil, 0, err
 	}

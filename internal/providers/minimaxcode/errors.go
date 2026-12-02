@@ -20,7 +20,7 @@ func Classify(status int, body string) providers.ClassifiedError {
 		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: http.StatusPaymentRequired, Message: message}
 	case status == http.StatusTooManyRequests || strings.Contains(lower, "rate limit"):
 		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: http.StatusTooManyRequests, Message: message}
-	case status == http.StatusNotFound || strings.Contains(lower, "model not found") || strings.Contains(lower, "not registered"):
+	case status == http.StatusNotFound || strings.Contains(lower, "model not found") || strings.Contains(lower, "not registered") || strings.Contains(lower, "unknown model"):
 		return providers.ClassifiedError{Kind: accounts.KindModelNotAvailable, Status: http.StatusNotFound, Message: message}
 	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity || accounts.IsInvalidRequestText(message):
 		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: http.StatusBadRequest, Message: message}

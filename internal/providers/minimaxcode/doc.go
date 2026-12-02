@@ -7,6 +7,8 @@
 // serialized per account and persisted immediately. Chat speaks the Anthropic
 // Messages protocol the Code CLI uses and is translated to/from the gateway's
 // OpenAI-compatible surface. Model discovery reads the live catalog with a
-// static fallback; quota is status-only because the gateway exposes no numeric
-// balance endpoint over this surface.
+// static fallback; quota reads the desktop client's read-only membership and
+// credit-detail endpoints so the console can show numeric credits and package
+// expiry. Reasoning is wired for both model modes: switchable thinking for
+// MiniMax-M3 and output_config.effort for MiniMax-M3.1-Flash.
 package minimaxcode
