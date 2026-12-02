@@ -463,6 +463,35 @@ var MiniMaxCode = ProviderDescriptor{
 	DefaultRegion: "cn",
 }
 
+// OpenCode is one family with two gateways. Go is the subscription endpoint
+// and Zen is pay-as-you-go. Auth is a pasted API key; the adapter picks
+// Responses, Anthropic Messages, or Chat Completions from the model id.
+var OpenCode = ProviderDescriptor{
+	ID:                "opencode",
+	Label:             "OpenCode",
+	Runtime:           RuntimeInProcess,
+	AuthTypes:         []AuthType{AuthPAT},
+	CredentialFormats: []string{"opencode-key-v1"},
+	Capabilities: ProviderCapabilities{
+		Chat: true, Stream: true, Tools: true, Images: true, Reasoning: false,
+		ModelCatalog: true, Usage: true, Login: false, BrowserLogin: false,
+		PATLogin: true, ImportExport: true,
+	},
+	Regions: []RegionDescriptor{
+		{
+			ID: "go", Label: "Go", ChatBase: "https://opencode.ai/zen/go/v1",
+			BillingBase: "https://opencode.ai/zen/go/v1", AuthBase: "https://opencode.ai/zen/go/v1",
+			DefaultDomain: "opencode.ai",
+		},
+		{
+			ID: "zen", Label: "Zen", ChatBase: "https://opencode.ai/zen/v1",
+			BillingBase: "https://opencode.ai/zen/v1", AuthBase: "https://opencode.ai/zen/v1",
+			DefaultDomain: "opencode.ai",
+		},
+	},
+	DefaultRegion: "go",
+}
+
 var registry = map[string]ProviderDescriptor{
 	Qoder.ID:       Qoder,
 	WorkBuddy.ID:   WorkBuddy,
@@ -478,6 +507,7 @@ var registry = map[string]ProviderDescriptor{
 	Meta.ID:        Meta,
 	DoubaoWork.ID:  DoubaoWork,
 	MiniMaxCode.ID: MiniMaxCode,
+	OpenCode.ID:    OpenCode,
 }
 
 func Get(id string) (ProviderDescriptor, bool) {
@@ -490,7 +520,7 @@ func Get(id string) (ProviderDescriptor, bool) {
 }
 
 func List() []ProviderDescriptor {
-	return []ProviderDescriptor{Qoder, WorkBuddy, Trae, Devin, Command, Codex, Zhipu, QwenWork, Kimi, CodeArts, Kiro, Meta, DoubaoWork, MiniMaxCode}
+	return []ProviderDescriptor{Qoder, WorkBuddy, Trae, Devin, Command, Codex, Zhipu, QwenWork, Kimi, CodeArts, Kiro, Meta, DoubaoWork, MiniMaxCode, OpenCode}
 }
 
 // Resolve validates a provider/region pair. Empty values fall back to the

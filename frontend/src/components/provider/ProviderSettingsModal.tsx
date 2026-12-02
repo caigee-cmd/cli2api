@@ -24,7 +24,7 @@ type Props = {
 
 function defaultDropSystemPrompt(provider: string) {
   const value = provider.toLowerCase()
-  return !['trae', 'kimi', 'codearts', 'minimaxcode'].includes(value)
+  return !['trae', 'kimi', 'codearts', 'minimaxcode', 'opencode'].includes(value)
 }
 
 function supportsDropSwitch(provider: string) {

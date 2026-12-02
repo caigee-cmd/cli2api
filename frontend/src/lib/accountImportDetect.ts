@@ -25,6 +25,7 @@ const FORMAT_TO_PROVIDER: Record<string, string> = {
   'trae-oauth-v1': 'trae',
   'devin-session-v1': 'devin',
   'command-key-v1': 'command',
+  'opencode-key-v1': 'opencode',
   'codex-oauth-v1': 'codex',
   'zhipu-key-v1': 'zhipu',
   'qwenwork-oauth-v1': 'qwenwork',

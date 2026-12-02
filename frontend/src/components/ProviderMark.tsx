@@ -7,6 +7,7 @@ import { KiroMark } from '@/components/KiroMark'
 import { KimiMark } from '@/components/KimiMark'
 import { MiniMaxCodeMark } from '@/components/MiniMaxCodeMark'
 import { MuseMark } from '@/components/MuseMark'
+import { OpenCodeMark } from '@/components/OpenCodeMark'
 import { QoderMark } from '@/components/QoderMark'
 import { QwenworkMark } from '@/components/QwenworkMark'
 import { TraeMark } from '@/components/TraeMark'
@@ -60,6 +61,9 @@ export function ProviderMark({ provider, size = 16, className = '' }: Props) {
   }
   if (id === 'minimaxcode') {
     return <MiniMaxCodeMark size={size} className={className} />
+  }
+  if (id === 'opencode') {
+    return <OpenCodeMark size={size} className={className} />
   }
   return <QoderMark size={size} className={className} />
 }
