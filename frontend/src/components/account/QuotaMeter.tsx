@@ -59,16 +59,18 @@ function WindowMeter({
   t,
   extra,
   amountLine,
+  resetAt,
 }: {
   window: AccountQuotaWindow
   t: Translate
   extra?: string[]
   amountLine?: string
+  resetAt?: string
 }) {
   const percent = Math.round(window.percentage ?? 0)
   const label = quotaWindowLabel(window, t)
   const usedText = t('quotaUsedPercent', { n: percent })
-  const reset = quotaResetLabel(window.reset_at, t)
+  const reset = quotaResetLabel(resetAt, t)
   const valueLabel = `${label} · ${usedText}${amountLine ? ` · ${amountLine}` : ''}${reset ? ` · ${reset}` : ''}`
   const ratio = quotaUsedRatio(window)
   const tone = quotaTone(window)
@@ -120,6 +122,11 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
   const remaining = `${formatQuotaAmount(quota.remaining)}`
   const extra = extraQuotaLines(quota, remainingLabel, addOnLabel, resourcePackageLabel, t, provider)
   const windows = quotaWindows(quota)
+  const isCodeArts = provider === 'codearts'
+  // Older snapshots copied the same calendar date onto every CodeArts window.
+  const periodEndDate = quota.period_end_date || (isCodeArts
+    ? windows.find(w => /^\d{4}-\d{2}-\d{2}$/.test(w.reset_at ?? ''))?.reset_at
+    : undefined)
   const [showAllWindows, setShowAllWindows] = useState(false)
   const visibleWindows = showAllWindows ? windows : windows.slice(0, COLLAPSED_WINDOW_COUNT)
   const hiddenWindowCount = Math.max(0, windows.length - COLLAPSED_WINDOW_COUNT)
@@ -134,6 +141,19 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
   if (windows.length > 0) {
     return (
       <div ref={rootRef} className="account-quota-windows flex w-full min-w-0 flex-col gap-3">
+        {isCodeArts && (
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-caption">
+            <div className="text-muted">
+              {periodEndDate && <div>{t('quotaPeriodEndDate', { date: periodEndDate })}</div>}
+              {quota.expiring_soon_credits != null && (
+                <div className="tabular-nums">{t('quotaExpiringSoonCredits', { amount: quota.expiring_soon_credits })}</div>
+              )}
+            </div>
+            <a href="https://codearts.huaweicloud.com/portal/" target="_blank" rel="noopener noreferrer" className="text-foreground underline underline-offset-2">
+              {t('codeArtsConsole')}
+            </a>
+          </div>
+        )}
         {plan ? (
           <div className="flex items-center justify-between gap-3 text-caption">
             <span className="text-muted">{t('quotaPlan')}</span>
@@ -145,6 +165,7 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
             <WindowMeter
               window={window}
               t={t}
+              resetAt={isCodeArts ? undefined : window.reset_at}
               extra={index === 0 ? extra : undefined}
               amountLine={provider === 'kiro' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
             />

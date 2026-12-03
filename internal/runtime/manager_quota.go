@@ -114,6 +114,10 @@ func quotaSnapshotFromInfo(info *providers.QuotaInfo) *QuotaSnapshot {
 		FetchedAt:  info.FetchedAt,
 		Windows:    quotaWindowsFromInfo(info.Windows),
 	}
+	if info.ProviderID == "codearts" {
+		quota.PeriodEndDate = info.PeriodEndDate
+		quota.ExpiringSoonCredits = info.ExpiringSoonCredits
+	}
 	// Qoder reports a plan/add-on/organization-package breakdown that the
 	// browser/worker path persists; carry it through so a token account's card
 	// shows the same detail lines instead of collapsing to a single headline.

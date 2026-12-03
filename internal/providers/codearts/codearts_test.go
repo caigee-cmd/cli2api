@@ -882,12 +882,46 @@ func TestQuotaPlaceholderTokenMeterIsNotExceeded(t *testing.T) {
 	if quota.Total != 4500 || quota.Remaining != 4499.73 {
 		t.Fatalf("top-level quota = %+v", quota)
 	}
+	if quota.PeriodEndDate != "2026-11-30" || quota.ExpiringSoonCredits != nil || quota.ExpiresAt != 0 {
+		t.Fatalf("unexpected expiry detail: %+v", quota)
+	}
 	for _, window := range quota.Windows {
+		if window.ResetAt != "" {
+			t.Fatalf("%s inherited the plan date as a reset: %q", window.ID, window.ResetAt)
+		}
 		if window.ID == "usageTokenChatMessages" {
 			if window.Total != 0 || window.Exceeded {
 				t.Fatalf("placeholder token meter = %+v", window)
 			}
 		}
+	}
+}
+
+func TestStatisticsExpiringCredits(t *testing.T) {
+	for _, tc := range []struct {
+		amount string
+		want   float64
+		known  bool
+	}{
+		{"12.34", 12.34, true},
+		{"0", 0, true},
+		{"null", 0, false},
+		{"-1", 0, false},
+	} {
+		t.Run(tc.amount, func(t *testing.T) {
+			raw := `{"end_date":"invalid","metrics":[
+				{"name":"usageTotalPackageCredit","show":true,"package_credit_amount":100,"package_credit_expiring_amount":` + tc.amount + `},
+				{"name":"usageBonusPackageCredit","show":true,"package_credit_amount":100,"package_credit_expiring_amount":10}
+			]}`
+			stats, err := parseStatistics([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := stats.ExpiringSoonCredits
+			if stats.PeriodEndDate != "" || (got != nil) != tc.known || (got != nil && *got != tc.want) {
+				t.Fatalf("unexpected expiry detail: %+v", stats)
+			}
+		})
 	}
 }
 

@@ -20,6 +20,8 @@ export type AccountQuotaPackage = {
 }
 
 export type AccountQuota = {
+  period_end_date?: string
+  expiring_soon_credits?: number
   used?: number
   total?: number
   remaining?: number
