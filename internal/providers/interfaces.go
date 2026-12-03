@@ -293,10 +293,33 @@ func (s OverageSnapshot) Capable() bool {
 	return capability == "" || capability == "OVERAGE_CAPABLE"
 }
 
+// Spendable is the routing window for an enabled overage allowance.
+// ok is false unless the switch is ENABLED and the cap is positive.
+// Callers that also draw the credit meter must use this instead of a
+// second parse, so the window and the snapshot cannot drift apart.
+func (s OverageSnapshot) Spendable() (used, total, remaining, percentage float64, exceeded, ok bool) {
+	if strings.ToUpper(strings.TrimSpace(s.Status)) != "ENABLED" || s.Cap <= 0 {
+		return 0, 0, 0, 0, false, false
+	}
+	remaining = s.Cap - s.Current
+	if remaining < 0 {
+		remaining = 0
+	}
+	percentage = s.Current / s.Cap * 100
+	if percentage > 100 {
+		percentage = 100
+	}
+	exceeded = remaining <= 0
+	return s.Current, s.Cap, remaining, percentage, exceeded, true
+}
+
 // AccountOverageController reads and sets the upstream overage switch.
 type AccountOverageController interface {
 	FetchOverage(ctx context.Context, accountID string) (OverageSnapshot, error)
 	SetOverage(ctx context.Context, accountID string, enabled bool) (OverageSnapshot, error)
+	// CanSetOverage reports whether this login can name a profile on the
+	// write. An API key cannot. The answer must not call upstream.
+	CanSetOverage(ctx context.Context, accountID string) bool
 }
 
 // AccountProber refreshes provider-native readiness and optional display quota.

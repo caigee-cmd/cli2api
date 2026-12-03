@@ -1061,6 +1061,7 @@ export function AccountsPage() {
             onViewModels={() => setModelsId(account.id)}
             onPullOverage={account.provider === 'kiro' ? () => void onPullOverage(account.id) : undefined}
             onToggleOverage={account.provider === 'kiro' ? (enabled) => void onToggleOverage(account.id, enabled) : undefined}
+            overageWritable={account.overage_writable !== false}
           />
         ))}
       </section>

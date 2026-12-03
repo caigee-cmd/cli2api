@@ -224,6 +224,7 @@ func (m *Manager) AccountView(ctx context.Context, id string) (AccountView, erro
 			view.LastErrorKind = item.LastKind
 		}
 	}
+	m.markOverageWritable(ctx, &view)
 	reconcileExpiredCooldown(&view, time.Now())
 	return view, nil
 }
@@ -263,6 +264,7 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 				view.LastErrorKind = item.LastKind
 			}
 		}
+		m.markOverageWritable(ctx, &view)
 		reconcileExpiredCooldown(&view, time.Now())
 		views = append(views, view)
 	}
@@ -274,6 +276,20 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 // rewritten when pool state changes; a cooldown that simply expires leaves the
 // cached status and its last error behind. The deadline (and any live pool
 // cooldown) is authoritative, so derive the displayed status at read time.
+// markOverageWritable tells the console whether the Kiro switch can be
+// written. The check reads the stored credential only.
+func (m *Manager) markOverageWritable(ctx context.Context, view *AccountView) {
+	if m == nil || view == nil || view.Provider != "kiro" || m.providers == nil {
+		return
+	}
+	adapter, ok := m.providers.Get(view.Provider)
+	if !ok || adapter.Overage == nil {
+		return
+	}
+	writable := adapter.Overage.CanSetOverage(ctx, view.ID)
+	view.OverageWritable = &writable
+}
+
 func reconcileExpiredCooldown(view *AccountView, now time.Time) {
 	if view == nil || view.Status != "cooling" {
 		return

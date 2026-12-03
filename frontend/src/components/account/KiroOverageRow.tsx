@@ -6,6 +6,7 @@ type Translate = (key: string, vars?: Record<string, string | number>) => string
 
 type Props = {
   quota?: AccountQuota
+  writable: boolean
   pulling: boolean
   switching: boolean
   t: Translate
@@ -24,7 +25,7 @@ function overageCapable(quota: AccountQuota | undefined) {
   return capability === '' || capability === 'OVERAGE_CAPABLE'
 }
 
-export function KiroOverageRow({ quota, pulling, switching, t, onPull, onToggle }: Props) {
+export function KiroOverageRow({ quota, writable, pulling, switching, t, onPull, onToggle }: Props) {
   const status = quota?.overage_status?.trim().toUpperCase() ?? ''
   const capable = overageCapable(quota)
   const enabled = status === 'ENABLED'
@@ -46,7 +47,7 @@ export function KiroOverageRow({ quota, pulling, switching, t, onPull, onToggle 
           </Button>
           <CompactSwitch
             isSelected={enabled}
-            isDisabled={!capable || busy}
+            isDisabled={!capable || !writable || busy}
             ariaLabel={t('overageTitle')}
             onChange={onToggle}
           />
@@ -62,10 +63,12 @@ export function KiroOverageRow({ quota, pulling, switching, t, onPull, onToggle 
           })}
         </p>
       ) : null}
-      {capable ? (
-        <p className="mt-1 text-caption leading-4 text-muted">{t('overageHint')}</p>
-      ) : (
+      {!capable ? (
         <p className="mt-1 text-caption leading-4 text-danger">{t('overageNotCapable')}</p>
+      ) : !writable ? (
+        <p className="mt-1 text-caption leading-4 text-muted">{t('overageReadOnly')}</p>
+      ) : (
+        <p className="mt-1 text-caption leading-4 text-muted">{t('overageHint')}</p>
       )}
     </section>
   )

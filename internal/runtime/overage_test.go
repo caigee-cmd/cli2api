@@ -34,6 +34,48 @@ func TestApplyOverageSnapshotKeepsExhaustedPlanSelectable(t *testing.T) {
 	}
 }
 
+func TestCloneQuotaSnapshotDoesNotShareWindows(t *testing.T) {
+	src := &accounts.QuotaSnapshot{
+		Used: 1,
+		Windows: []accounts.QuotaWindow{{
+			ID: "credits", Used: 1,
+		}},
+	}
+	cloned := cloneQuotaSnapshot(src)
+	cloned.Used = 9
+	cloned.Windows[0].Used = 9
+	if src.Used != 1 || src.Windows[0].Used != 1 {
+		t.Fatalf("clone shares the pool snapshot: %+v", src)
+	}
+}
+
+func TestKeepStoredOverageWhenRefreshOmitsSwitch(t *testing.T) {
+	prev := &accounts.QuotaSnapshot{
+		OverageStatus: "ENABLED", OverageCapability: "OVERAGE_CAPABLE",
+		OverageCap: 50, OverageRate: 0.04, OverageCurrent: 12,
+	}
+	next := &accounts.QuotaSnapshot{
+		Used: 100, Total: 100, Remaining: 0, Percentage: 100, Exceeded: true, Unit: "credits",
+		OverageStatus: "UNKNOWN",
+		Windows: []accounts.QuotaWindow{{
+			ID: "credits", Used: 100, Total: 100, Remaining: 0, Percentage: 100, Exceeded: true, Unit: "credits",
+		}},
+	}
+	keepStoredOverage(prev, next)
+	if next.OverageStatus != "ENABLED" || next.OverageCap != 50 || next.Exceeded || next.Remaining != 38 {
+		t.Fatalf("stored switch lost: %+v", next)
+	}
+}
+
+func TestKeepStoredOverageAcceptsExplicitStatus(t *testing.T) {
+	prev := &accounts.QuotaSnapshot{OverageStatus: "ENABLED", OverageCap: 50, OverageCurrent: 12}
+	next := &accounts.QuotaSnapshot{OverageStatus: "DISABLED", OverageCap: 10}
+	keepStoredOverage(prev, next)
+	if next.OverageStatus != "DISABLED" || next.OverageCap != 10 {
+		t.Fatalf("explicit refresh was overwritten: %+v", next)
+	}
+}
+
 func TestApplyOverageSnapshotDisableRestoresPlanCredits(t *testing.T) {
 	quota := &accounts.QuotaSnapshot{
 		Used: 12, Total: 50, Remaining: 38, Unit: "credits",

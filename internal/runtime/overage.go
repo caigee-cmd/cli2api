@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -38,29 +39,28 @@ func (m *Manager) SyncOverage(ctx context.Context, accountID string, enabled *bo
 	if enabled == nil {
 		snap, err = adapter.Overage.FetchOverage(syncCtx, accountID)
 	} else {
+		// SetOverage already forces the status to the value it just wrote.
 		snap, err = adapter.Overage.SetOverage(syncCtx, accountID, *enabled)
-		if err == nil {
-			if *enabled {
-				snap.Status = "ENABLED"
-			} else {
-				snap.Status = "DISABLED"
-			}
-		}
 	}
 	if err != nil {
 		return accounts.AccountView{}, err
 	}
 
-	quota := m.quotaFor(syncCtx, accountID)
+	// quotaFor hands back the pool's quota pointer. Copy it before editing.
+	// PickRoute reads that same object, and an in-place write races with it.
+	quota := cloneQuotaSnapshot(m.quotaFor(syncCtx, accountID))
 	if adapter.Prober != nil {
 		if qerr := m.fetchProviderQuotaErr(syncCtx, accountID, adapter.Prober); qerr == nil {
-			if fresh := m.quotaFor(syncCtx, accountID); fresh != nil {
+			if fresh := cloneQuotaSnapshot(m.quotaFor(syncCtx, accountID)); fresh != nil {
 				quota = fresh
 			}
 		}
 	}
 	if quota == nil {
-		quota = &accounts.QuotaSnapshot{Unit: "credits"}
+		// No unit and no totals. Routing treats that like a nil quota:
+		// unknown, and not blocked by the credit floor. A Unit of
+		// "credits" with Remaining 0 would trip the floor.
+		quota = &accounts.QuotaSnapshot{}
 	}
 	if quota.FetchedAt == "" {
 		quota.FetchedAt = snap.CheckedAt
@@ -68,6 +68,19 @@ func (m *Manager) SyncOverage(ctx context.Context, accountID string, enabled *bo
 	applyOverageSnapshot(quota, snap)
 	m.persistQuota(syncCtx, accountID, quota)
 	return m.AccountView(syncCtx, accountID)
+}
+
+// cloneQuotaSnapshot copies the snapshot and its windows. The pool stores
+// the original pointer and routing reads it without a write lock around the
+// fields, so a caller that edits quota must edit the copy.
+func cloneQuotaSnapshot(quota *accounts.QuotaSnapshot) *accounts.QuotaSnapshot {
+	if quota == nil {
+		return nil
+	}
+	copied := *quota
+	copied.Windows = append([]accounts.QuotaWindow(nil), quota.Windows...)
+	copied.Packages = append([]accounts.QuotaPackage(nil), quota.Packages...)
+	return &copied
 }
 
 func (m *Manager) quotaFor(ctx context.Context, accountID string) *accounts.QuotaSnapshot {
@@ -114,32 +127,21 @@ func applyOverageSnapshot(quota *accounts.QuotaSnapshot, snap providers.OverageS
 			credits = &copy
 		}
 	}
-	if snap.Status == "ENABLED" && snap.Cap > 0 {
+	if used, total, remaining, pct, exceeded, ok := snap.Spendable(); ok {
 		unit := quota.Unit
 		if unit == "" {
 			unit = "credits"
 		}
-		remaining := snap.Cap - snap.Current
-		if remaining < 0 {
-			remaining = 0
-		}
-		pct := 0.0
-		if snap.Cap > 0 {
-			pct = snap.Current / snap.Cap * 100
-			if pct > 100 {
-				pct = 100
-			}
-		}
 		kept = append(kept, accounts.QuotaWindow{
-			ID: "overage", Label: "Overage", Used: snap.Current, Total: snap.Cap,
-			Remaining: remaining, Percentage: pct, Unit: unit, Exceeded: remaining <= 0,
+			ID: "overage", Label: "Overage", Used: used, Total: total,
+			Remaining: remaining, Percentage: pct, Unit: unit, Exceeded: exceeded,
 		})
 		if credits != nil && credits.Exceeded {
-			quota.Used = snap.Current
-			quota.Total = snap.Cap
+			quota.Used = used
+			quota.Total = total
 			quota.Remaining = remaining
 			quota.Percentage = pct
-			quota.Exceeded = remaining <= 0
+			quota.Exceeded = exceeded
 		}
 	} else if credits != nil {
 		quota.Used = credits.Used
@@ -149,4 +151,34 @@ func applyOverageSnapshot(quota *accounts.QuotaSnapshot, snap providers.OverageS
 		quota.Exceeded = credits.Exceeded
 	}
 	quota.Windows = kept
+}
+
+// overageStatusKnown is true only for a switch AWS actually named.
+// UNKNOWN is the local default for a payload that omitted overageConfiguration.
+func overageStatusKnown(status string) bool {
+	switch strings.ToUpper(strings.TrimSpace(status)) {
+	case "ENABLED", "DISABLED":
+		return true
+	default:
+		return false
+	}
+}
+
+// keepStoredOverage keeps a confirmed switch when a later credit refresh
+// did not name one. Kiro's scheduled quota read uses the CodeWhisperer host.
+// The switch itself is owned by the Q host, and a CodeWhisperer payload that
+// omits overageConfiguration must not turn a stored ENABLED back into UNKNOWN.
+// prev and next must not be the same pointer: next is the snapshot about to
+// be stored, and this edits only next.
+func keepStoredOverage(prev, next *accounts.QuotaSnapshot) {
+	if next == nil || prev == nil || prev == next || overageStatusKnown(next.OverageStatus) || !overageStatusKnown(prev.OverageStatus) {
+		return
+	}
+	applyOverageSnapshot(next, providers.OverageSnapshot{
+		Status:     prev.OverageStatus,
+		Capability: prev.OverageCapability,
+		Cap:        prev.OverageCap,
+		Rate:       prev.OverageRate,
+		Current:    prev.OverageCurrent,
+	})
 }

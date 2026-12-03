@@ -126,6 +126,80 @@ func TestSetOverageRefusesIncapableSubscription(t *testing.T) {
 	}
 }
 
+func TestSetOverageStopsWhenCapabilityReadFails(t *testing.T) {
+	skipVersionFetch(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/getUsageLimits" {
+			t.Fatalf("write continued after a failed read: %s", r.URL.Path)
+		}
+		http.Error(w, "unavailable", http.StatusBadGateway)
+	}))
+	defer server.Close()
+	defer setTestHosts(server.URL)()
+	client := &Client{store: &memStore{payload: mustCred(t, Credential{
+		AccessToken: "access-1", AuthMethod: "builder_id", Region: "us-east-1",
+	})}, http: server.Client()}
+
+	_, err := client.SetOverage(context.Background(), "acct", true)
+	if err == nil {
+		t.Fatal("expected the pre-write read to fail the set")
+	}
+}
+
+func TestSetOverageKeepsFiguresWhenRereadFails(t *testing.T) {
+	skipVersionFetch(t)
+	gets := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/getUsageLimits":
+			gets++
+			if gets > 1 {
+				http.Error(w, "lag", http.StatusBadGateway)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"overageConfiguration": map[string]any{"overageStatus": "DISABLED"},
+				"subscriptionInfo":     map[string]any{"overageCapability": "OVERAGE_CAPABLE"},
+				"usageBreakdownList": []map[string]any{{
+					"resourceType": "CREDIT", "overageCap": 50, "overageRate": 0.04, "currentOverages": 1.25,
+				}},
+			})
+		case "/setUserPreference":
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Fatalf("path = %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	defer setTestHosts(server.URL)()
+	client := &Client{store: &memStore{payload: mustCred(t, Credential{
+		AccessToken: "access-1", AuthMethod: "builder_id", Region: "us-east-1",
+	})}, http: server.Client()}
+
+	snap, err := client.SetOverage(context.Background(), "acct", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Status != "ENABLED" || snap.Cap != 50 || snap.Rate != 0.04 || snap.Current != 1.25 {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+}
+
+func TestCanSetOverageRejectsAPIKey(t *testing.T) {
+	apiKey := &Client{store: &memStore{payload: mustCred(t, Credential{
+		AccessToken: "ksk_test", AuthMethod: "api_key", Region: "us-east-1",
+	})}}
+	if apiKey.CanSetOverage(context.Background(), "acct") {
+		t.Fatal("api key reported writable")
+	}
+	builder := &Client{store: &memStore{payload: mustCred(t, Credential{
+		AccessToken: "access-1", AuthMethod: "builder_id", Region: "us-east-1",
+	})}}
+	if !builder.CanSetOverage(context.Background(), "acct") {
+		t.Fatal("builder id reported read-only")
+	}
+}
+
 func TestSetOverageRefusesAPIKeyWithoutProfile(t *testing.T) {
 	skipVersionFetch(t)
 	client := &Client{store: &memStore{payload: mustCred(t, Credential{

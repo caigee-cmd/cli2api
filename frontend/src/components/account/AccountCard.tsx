@@ -96,6 +96,7 @@ type Props = {
   onViewModels: () => void
   onPullOverage?: () => void
   onToggleOverage?: (enabled: boolean) => void
+  overageWritable?: boolean
 }
 
 function quotaPlaceholder(state: ReturnType<typeof accountState>, provider: string, region: string, t: Translate) {
@@ -149,6 +150,7 @@ export function AccountCard({
   onViewModels,
   onPullOverage,
   onToggleOverage,
+  overageWritable = true,
 }: Props) {
   const chipRef = useRef<HTMLSpanElement>(null)
   const authRef = useRef<HTMLElement>(null)
@@ -360,6 +362,7 @@ export function AccountCard({
         {account.provider === 'kiro' && onPullOverage && onToggleOverage ? (
           <KiroOverageRow
             quota={account.quota}
+            writable={overageWritable}
             pulling={busyKind === 'overage-pull'}
             switching={busyKind === 'overage-switch'}
             t={t}

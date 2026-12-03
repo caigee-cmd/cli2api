@@ -14,8 +14,10 @@ import (
 )
 
 // snapshotFromUsage reads the overage switch from a getUsageLimits payload.
-// The status lives on overageConfiguration. The cap, rate, and amount already
-// billed live on a usage breakdown.
+// The status lives on overageConfiguration. The cap, rate, and the amount
+// already billed live on a usage breakdown. A payload that omits the switch
+// stays UNKNOWN. That is not a stored value: the credit refresh must keep
+// the last confirmed status instead of writing this default.
 func snapshotFromUsage(usage usageLimits, at time.Time) providers.OverageSnapshot {
 	snap := providers.OverageSnapshot{
 		Status:    "UNKNOWN",
@@ -69,9 +71,12 @@ func (c *Client) FetchOverage(ctx context.Context, accountID string) (providers.
 }
 
 // SetOverage turns the AWS Q overage switch on or off, then reads it back.
-// A subscription that already reported it cannot take overages is refused
-// before the write. The read-after-write status is forced to the value just
-// sent, because AWS can lag one response behind the POST.
+// The pre-write read has to succeed: a failed read would skip the capability
+// check and still POST. A subscription that reports it cannot take overages
+// is refused before the write. The read-after-write status is forced to the
+// value just sent, because AWS can lag one response behind the POST. When
+// that second read fails, the cap, rate, and amount already billed stay
+// from the pre-write read.
 func (c *Client) SetOverage(ctx context.Context, accountID string, enabled bool) (providers.OverageSnapshot, error) {
 	cred, client, err := c.overageClient(ctx, accountID)
 	if err != nil {
@@ -82,11 +87,12 @@ func (c *Client) SetOverage(ctx context.Context, accountID string, enabled bool)
 		return providers.OverageSnapshot{}, fmt.Errorf("this Kiro account has no profile, so the overage switch cannot be changed: %w", providers.ErrOverageUnavailable)
 	}
 	current, readErr := c.fetchUsageFrom(ctx, client, cred, restBase(cred))
-	if readErr == nil {
-		snap := snapshotFromUsage(current, time.Now())
-		if !snap.Capable() {
-			return snap, fmt.Errorf("this subscription does not support overages: %w", providers.ErrOverageUnavailable)
-		}
+	if readErr != nil {
+		return providers.OverageSnapshot{}, fmt.Errorf("read the overage switch before changing it: %w", readErr)
+	}
+	prior := snapshotFromUsage(current, time.Now())
+	if !prior.Capable() {
+		return prior, fmt.Errorf("this subscription does not support overages: %w", providers.ErrOverageUnavailable)
 	}
 	status := "DISABLED"
 	if enabled {
@@ -101,10 +107,29 @@ func (c *Client) SetOverage(ctx context.Context, accountID string, enabled bool)
 	}
 	snap, err := c.FetchOverage(ctx, accountID)
 	if err != nil {
-		return providers.OverageSnapshot{Status: status, CheckedAt: time.Now().UTC().Format(time.RFC3339)}, nil
+		prior.Status = status
+		prior.CheckedAt = time.Now().UTC().Format(time.RFC3339)
+		return prior, nil
 	}
 	snap.Status = status
 	return snap, nil
+}
+
+// CanSetOverage reports whether the stored login can name a profile on the
+// write. API keys never can. This does not refresh the credential or call AWS.
+func (c *Client) CanSetOverage(ctx context.Context, accountID string) bool {
+	if c == nil || c.store == nil {
+		return false
+	}
+	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
+	if err != nil {
+		return false
+	}
+	cred, err := DecodeCredential(payload)
+	if err != nil {
+		return false
+	}
+	return !cred.isAPIKey()
 }
 
 func (c *Client) overageClient(ctx context.Context, accountID string) (Credential, *http.Client, error) {

@@ -39,7 +39,11 @@ func (m *Manager) fetchProviderQuota(ctx context.Context, accountID string, prob
 		// makes the account card render 0/0 and hides a later real reading.
 		return
 	}
-	m.persistQuota(ctx, accountID, quotaSnapshotFromInfo(info))
+	quota := quotaSnapshotFromInfo(info)
+	if info.ProviderID == "kiro" {
+		m.preserveStoredOverage(ctx, accountID, quota)
+	}
+	m.persistQuota(ctx, accountID, quota)
 	m.clearRecoveredDevinQuota(ctx, accountID, info)
 }
 
@@ -63,9 +67,22 @@ func (m *Manager) fetchProviderQuotaErr(ctx context.Context, accountID string, p
 	if info == nil || !quotaInfoHasWindows(info) {
 		return &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: empty response", accountID)}
 	}
-	m.persistQuota(ctx, accountID, quotaSnapshotFromInfo(info))
+	quota := quotaSnapshotFromInfo(info)
+	if info.ProviderID == "kiro" {
+		m.preserveStoredOverage(ctx, accountID, quota)
+	}
+	m.persistQuota(ctx, accountID, quota)
 	m.clearRecoveredDevinQuota(ctx, accountID, info)
 	return nil
+}
+
+// preserveStoredOverage copies a confirmed Kiro switch onto a credit refresh
+// that did not report one.
+func (m *Manager) preserveStoredOverage(ctx context.Context, accountID string, quota *QuotaSnapshot) {
+	if m == nil {
+		return
+	}
+	keepStoredOverage(m.quotaFor(ctx, accountID), quota)
 }
 
 // quotaSnapshotFromInfo maps a provider QuotaInfo onto the persisted snapshot,
