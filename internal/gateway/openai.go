@@ -215,20 +215,21 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		ConsumedCredits: res.ConsumedCredits, Model: res.Model,
 		UpstreamTerminal: "done", RequestState: "sent",
 	}
+	rendered := toolcall.RenderChat(turn)
 	message := map[string]any{
 		"role":    "assistant",
-		"content": turn.Text,
+		"content": rendered.Text,
 	}
-	if turn.Reasoning != "" {
-		message["reasoning_content"] = turn.Reasoning
+	if rendered.Reasoning != "" {
+		message["reasoning_content"] = rendered.Reasoning
 	}
-	if len(turn.Calls) > 0 {
-		message["tool_calls"] = canonicalChatToolCalls(turn)
-		if turn.Text == "" {
+	if len(rendered.Calls) > 0 {
+		message["tool_calls"] = canonicalChatToolCalls(rendered.Calls)
+		if rendered.Text == "" {
 			message["content"] = nil
 		}
 	}
-	finishReason := toolcall.RenderChat(turn).FinishReason
+	finishReason := rendered.FinishReason
 	if res.AccountID != "" {
 		w.Header().Set("X-Qoder-Account", res.AccountID)
 		w.Header().Set("X-CLI2API-Account", res.AccountID)

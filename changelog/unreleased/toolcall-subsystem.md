@@ -4,7 +4,10 @@
 - Reject malformed, truncated, or undeclared tool calls before any success frame or buffered assistant message is written. A partial argument buffer, a violated `required`/`named`/`none` choice, or a missing terminal frame now becomes a structured error.
 - Route tool requests only to providers that can enforce the requested choice, strict schema, and `parallel_tool_calls: false`. Plain and aggregation routing share the same gate, so an incapable member is skipped before an account is reserved.
 - A model whose live catalog entry declares `supports_tool_use: false` is excluded from tool routing even when its provider family supports tools.
-- Buffer native Responses tool events until the terminal response passes validation, and drop them when the turn is invalid or incomplete instead of delivering arguments that cannot be retracted.
+- Buffer native Responses tool events until the terminal response passes validation. Validate every buffered tool frame, not only the terminal snapshot: a completed frame with missing arguments is rejected even when the terminal repairs it, and an incomplete turn never releases a tool call.
+- Render non-stream Chat Completions from the canonical turn, so a truncated turn keeps its text and `finish_reason: length` but never exposes `tool_calls`.
+- Validate buffered Chat and native Responses tool results before recording a dispatch as successful, so an upstream that ignores `tool_choice` becomes a 502 `invalid_upstream_tool_call` attempt error instead of an `ok` record.
+- Write at most one downstream failure terminal for compatibility Messages and Responses streams; when the relay has already written the structured error, the handler no longer appends a second one.
 - Non-stream Messages and Responses now build their text and tool-call items through `RenderMessagesBlocks` / `RenderResponsesItems`, so a successful response is rendered from the canonical turn rather than an independent gateway merger.
 - Fix provider dialects: stable call IDs in WorkBuddy/Trae, native Devin `tool_choice`, Qoder error and same-frame text preservation, MiniMaxCode block-index arguments, Codex/Meta failure and tool terminal mapping, Zhipu/Kimi/OpenCode terminal checks, and OpenCode choice mapping across Chat, Messages, and Responses.
 
@@ -14,6 +17,9 @@
 - 在写出任何成功帧或缓冲的成功消息之前拒绝非法、截断或未声明的工具调用。参数只写了一半、`required`/`named`/`none` 选择未满足、缺少终止帧，都会变成结构化错误。
 - 只有能兑现所选 choice、严格 schema 和 `parallel_tool_calls: false` 的供应商才会被普通路由和聚合路由选中，能力不足的成员在占槽之前即被跳过。
 - 实时目录声明 `supports_tool_use: false` 的模型，即使所属供应商家族支持工具，也不会进入工具路由。
-- 原生 Responses 的工具事件会缓冲到终态校验通过再下发；非法或未完成的回合直接丢弃缓冲，不再发送无法撤回的工具参数。
+- 原生 Responses 的工具事件会缓冲到终态校验通过再下发，并校验每一批缓冲帧而不只是终态快照：已完成帧缺少参数时，即使终态补齐也会被拒绝；未完成回合绝不放出工具调用。
+- 非流式 Chat Completions 从 canonical 回合渲染，截断回合保留文本和 `finish_reason: length`，但不再暴露 `tool_calls`。
+- 缓冲的 Chat 与原生 Responses 工具结果先校验再记录派发成功。假上游忽略 `tool_choice` 时返回 502 `invalid_upstream_tool_call` 并记为该次尝试失败，而不是 `ok`。
+- 兼容 Messages 与 Responses 流最多写一次下游失败终态；转发层已经写出结构化错误时，handler 不再追加第二条。
 - 非流式 Messages 与 Responses 的文本和工具项统一由 `RenderMessagesBlocks` / `RenderResponsesItems` 生成，成功响应来自 canonical 回合，而不是网关独立拼装。
 - 修正供应商方言：WorkBuddy/Trae 的稳定调用 ID、Devin 原生 `tool_choice`、Qoder 错误帧与同帧文本、MiniMaxCode 按块索引绑定参数、Codex/Meta 失败与工具终态映射、Zhipu/Kimi/OpenCode 终止帧校验，以及 OpenCode 在三种协议下的 choice 映射。

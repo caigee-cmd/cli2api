@@ -23,67 +23,11 @@ func canonicalNonStreamTurn(request toolcall.Request, result executor.ChatResult
 	return turn, nil
 }
 
-// validateNativeResponsesToolOutput validates a native Responses body without
-// rewriting it. The upstream may use function_call or custom_tool_call items;
-// both are folded through the same canonical reducer before the body is
-// delivered, so a malformed argument or an unmet choice cannot pass through.
+// validateNativeResponsesToolOutput delegates to the shared canonical
+// validator so the gateway and the executor cannot disagree about a native
+// Responses body.
 func validateNativeResponsesToolOutput(raw json.RawMessage, request toolcall.Request) error {
-	var document struct {
-		Status            string `json:"status"`
-		IncompleteDetails struct {
-			Reason string `json:"reason"`
-		} `json:"incomplete_details"`
-		Output []struct {
-			Type      string          `json:"type"`
-			Name      string          `json:"name"`
-			Arguments string          `json:"arguments"`
-			Input     json.RawMessage `json:"input"`
-			CallID    string          `json:"call_id"`
-		} `json:"output"`
-	}
-	if err := json.Unmarshal(raw, &document); err != nil {
-		return err
-	}
-	rawCalls := make([]map[string]any, 0)
-	for _, item := range document.Output {
-		switch item.Type {
-		case "function_call":
-			rawCalls = append(rawCalls, map[string]any{
-				"id": item.CallID, "type": "function",
-				"function": map[string]any{"name": item.Name, "arguments": item.Arguments},
-			})
-		case "custom_tool_call":
-			input := item.Input
-			if len(input) == 0 {
-				input = json.RawMessage(`""`)
-			}
-			var text string
-			if json.Unmarshal(input, &text) != nil {
-				text = string(input)
-			}
-			arguments, _ := json.Marshal(map[string]string{"input": text})
-			rawCalls = append(rawCalls, map[string]any{
-				"id": item.CallID, "type": "function",
-				"function": map[string]any{"name": item.Name, "arguments": string(arguments)},
-			})
-		}
-	}
-	finish := "stop"
-	if len(rawCalls) > 0 {
-		finish = "tool_calls"
-	}
-	if document.Status == "incomplete" {
-		finish = "length"
-	}
-	encoded, err := json.Marshal(rawCalls)
-	if err != nil {
-		return err
-	}
-	turn, err := toolcall.ReduceChatCompletion(request, "", "", finish, encoded)
-	if err != nil {
-		return err
-	}
-	return turn.Validate()
+	return toolcall.ValidateNativeResponsesOutput(raw, request)
 }
 
 func writeToolCallResultError(w http.ResponseWriter, err error) {
@@ -96,9 +40,9 @@ func writeToolCallResultError(w http.ResponseWriter, err error) {
 	}, nil))
 }
 
-func canonicalChatToolCalls(turn toolcall.TurnResult) []any {
-	out := make([]any, 0, len(turn.Calls))
-	for _, call := range turn.Calls {
+func canonicalChatToolCalls(calls []toolcall.Call) []any {
+	out := make([]any, 0, len(calls))
+	for _, call := range calls {
 		out = append(out, map[string]any{
 			"id":   call.InternalID,
 			"type": "function",

@@ -273,9 +273,9 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	}
 	h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, status, ttfb, &stats, logErr, upstream.AttemptCount, upstream.ReasoningLevel)
 	h.finishRelayedStream(execution.Context, upstream, relayErr)
-	// A native failure event was already relayed as the stream's terminal
-	// frame. Appending a second error event would contradict it.
-	if relayErr != nil && !IsStreamClientDisconnect(relayErr) && !(upstream.NativeResponses && stats.FinishReason == "error") {
+	// When the relay already wrote its structured failure terminal, appending
+	// another error event would duplicate it.
+	if relayErr != nil && !IsStreamClientDisconnect(relayErr) && stats.DownstreamTerminal != "error" {
 		_ = writeResponsesStreamError(writer, relayErr)
 	}
 }

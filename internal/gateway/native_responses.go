@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -15,7 +16,7 @@ import (
 // RelayNativeResponsesStream relays an upstream OpenAI Responses SSE body
 // while observing the frames needed for accounting: first-token timing,
 // terminal status, and token usage. It writes no events of its own except one:
-// when the terminal response carries a tool call that violates the request
+// when a buffered tool frame or the terminal response violates the request
 // contract, the success terminal is replaced with a structured error.
 //
 // Frames are relayed verbatim except for one rewrite: when names is non-empty,
@@ -36,12 +37,20 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 	var frame []string
 	// Native Responses normally relays frames as they arrive. A tool item is
 	// different: its argument events carry the client-visible tool payload, and
-	// the terminal response is the only place the complete call can be
-	// validated. Buffer from the first tool event through the terminal so a
+	// earlier completed frames must remain valid even when the terminal snapshot
+	// repairs them. Buffer from the first tool event through the terminal so a
 	// rejected turn never delivers tool arguments it cannot retract. Text
 	// frames after the tool starts are held with it to preserve stream order.
 	var pending []string
 	buffering := false
+	tracker := &nativeToolTracker{}
+
+	// nativeToolTracker reassembles tool items from the frames that will
+	// actually be flushed. Validating only the terminal snapshot is not enough:
+	// an earlier output_item.done can carry arguments the terminal happens to
+	// repair, and an incomplete terminal can still contain a call. Every
+	// completed call must validate against the request before any buffered
+	// frame is released.
 	writeChunk := func(output string) error {
 		if _, err := io.WriteString(writer, output); err != nil {
 			stats.DownstreamTerminal, stats.FlushState = "error", "error"
@@ -67,9 +76,12 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		eventName, data := parseSSEFrame(frame)
 		classifiedErr := classifyStreamSSEError(eventName, data)
 		event, eventOK := translate.ParseResponsesEvent(data)
+		if eventOK {
+			tracker.observe(event, data)
+		}
 		terminalSuccess := eventOK && event.Terminal && event.FinishReason != "error"
 		if terminalSuccess {
-			if validateErr := validateNativeResponsesToolOutput(event.Response, canonical); validateErr != nil {
+			if validateErr := validateNativeBufferedToolOutput(tracker, event, canonical); validateErr != nil {
 				pending = nil
 				buffering = false
 				stats.UpstreamTerminal = "done"
@@ -113,6 +125,7 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 			if err := writeChunk(output); err != nil {
 				return err
 			}
+			stats.DownstreamTerminal, stats.FlushState = "error", "ok"
 		} else if terminalSuccess {
 			if err := flushPending(); err != nil {
 				frame = nil
@@ -320,4 +333,322 @@ func nativeToolEvent(event translate.ResponsesEvent, data string) bool {
 		return true
 	}
 	return false
+}
+
+type nativeTrackedCall struct {
+	key       string
+	itemID    string
+	callID    string
+	name      string
+	itemType  string
+	arguments string
+	input     string
+	completed bool
+}
+
+type nativeToolTracker struct {
+	calls     map[string]*nativeTrackedCall
+	aliases   map[string]string
+	order     []string
+	snapshots []nativeToolSnapshot
+}
+
+type nativeToolSnapshot struct {
+	key       string
+	name      string
+	itemType  string
+	arguments string
+	input     string
+}
+
+type nativeToolFrame struct {
+	Type        string          `json:"type"`
+	ItemID      string          `json:"item_id"`
+	CallID      string          `json:"call_id"`
+	OutputIndex *int            `json:"output_index"`
+	Delta       string          `json:"delta"`
+	Arguments   string          `json:"arguments"`
+	Input       json.RawMessage `json:"input"`
+	Item        *struct {
+		ID        string          `json:"id"`
+		CallID    string          `json:"call_id"`
+		Type      string          `json:"type"`
+		Name      string          `json:"name"`
+		Arguments string          `json:"arguments"`
+		Input     json.RawMessage `json:"input"`
+	} `json:"item"`
+}
+
+func (t *nativeToolTracker) observe(event translate.ResponsesEvent, data string) {
+	if t.calls == nil {
+		t.calls = make(map[string]*nativeTrackedCall)
+		t.aliases = make(map[string]string)
+	}
+	var frame nativeToolFrame
+	if json.Unmarshal([]byte(strings.TrimSpace(data)), &frame) != nil {
+		return
+	}
+	switch event.Type {
+	case "response.output_item.added", "response.output_item.done":
+		if frame.Item == nil || (frame.Item.Type != "function_call" && frame.Item.Type != "custom_tool_call") {
+			return
+		}
+		call := t.call(frame.Item.ID, frame.Item.CallID, frame.OutputIndex)
+		if call == nil {
+			return
+		}
+		if frame.Item.Name != "" {
+			call.name = frame.Item.Name
+		}
+		if frame.Item.Type != "" {
+			call.itemType = frame.Item.Type
+		}
+		if event.Type == "response.output_item.done" {
+			call.arguments = frame.Item.Arguments
+			call.input = nativeInputText(frame.Item.Input)
+			call.completed = true
+			t.recordSnapshot(call)
+		}
+	case "response.function_call_arguments.delta":
+		call := t.call(frame.ItemID, frame.CallID, frame.OutputIndex)
+		if call != nil {
+			call.itemType = "function_call"
+			call.arguments += frame.Delta
+		}
+	case "response.function_call_arguments.done":
+		call := t.call(frame.ItemID, frame.CallID, frame.OutputIndex)
+		if call != nil {
+			call.itemType = "function_call"
+			call.arguments = frame.Arguments
+			call.completed = true
+			t.recordSnapshot(call)
+		}
+	case "response.custom_tool_call_input.delta":
+		call := t.call(frame.ItemID, frame.CallID, frame.OutputIndex)
+		if call != nil {
+			call.itemType = "custom_tool_call"
+			call.input += frame.Delta
+		}
+	case "response.custom_tool_call_input.done":
+		call := t.call(frame.ItemID, frame.CallID, frame.OutputIndex)
+		if call != nil {
+			call.itemType = "custom_tool_call"
+			call.input = nativeInputText(frame.Input)
+			call.completed = true
+			t.recordSnapshot(call)
+		}
+	}
+}
+
+func (t *nativeToolTracker) recordSnapshot(call *nativeTrackedCall) {
+	if call == nil {
+		return
+	}
+	t.snapshots = append(t.snapshots, nativeToolSnapshot{
+		key: call.key, name: call.name, itemType: call.itemType,
+		arguments: call.arguments, input: call.input,
+	})
+}
+
+func (t *nativeToolTracker) call(itemID, callID string, outputIndex *int) *nativeTrackedCall {
+	for _, alias := range []string{itemID, callID} {
+		if alias == "" {
+			continue
+		}
+		if key, ok := t.aliases[alias]; ok {
+			call := t.calls[key]
+			if call != nil {
+				if call.itemID == "" {
+					call.itemID = itemID
+				}
+				if call.callID == "" {
+					call.callID = callID
+				}
+			}
+			return call
+		}
+	}
+	key := itemID
+	if key == "" {
+		key = callID
+	}
+	if key == "" && outputIndex != nil {
+		key = fmt.Sprintf("index:%d", *outputIndex)
+	}
+	if key == "" {
+		return nil
+	}
+	call := t.calls[key]
+	if call == nil {
+		call = &nativeTrackedCall{key: key}
+		t.calls[key] = call
+		t.order = append(t.order, key)
+	}
+	if call.itemID == "" {
+		call.itemID = itemID
+	}
+	if call.callID == "" {
+		call.callID = callID
+	}
+	if itemID != "" {
+		t.aliases[itemID] = key
+	}
+	if callID != "" {
+		t.aliases[callID] = key
+	}
+	return call
+}
+
+func nativeTerminalCalls(raw json.RawMessage) nativeTerminalCallSet {
+	var document struct {
+		Output []struct {
+			ID        string          `json:"id"`
+			Type      string          `json:"type"`
+			Name      string          `json:"name"`
+			Arguments string          `json:"arguments"`
+			Input     json.RawMessage `json:"input"`
+			CallID    string          `json:"call_id"`
+		} `json:"output"`
+	}
+	set := nativeTerminalCallSet{byID: make(map[string]nativeTerminalCall), byCallID: make(map[string]nativeTerminalCall)}
+	if json.Unmarshal(raw, &document) != nil {
+		return set
+	}
+	for _, item := range document.Output {
+		if item.Type != "function_call" && item.Type != "custom_tool_call" {
+			continue
+		}
+		call := nativeTerminalCall{
+			name: item.Name, itemType: item.Type, arguments: item.Arguments, input: nativeInputText(item.Input),
+		}
+		if item.ID != "" {
+			set.byID[item.ID] = call
+		}
+		if item.CallID != "" {
+			set.byCallID[item.CallID] = call
+		}
+	}
+	return set
+}
+
+type nativeTerminalCall struct {
+	name      string
+	itemType  string
+	arguments string
+	input     string
+}
+
+type nativeTerminalCallSet struct {
+	byID     map[string]nativeTerminalCall
+	byCallID map[string]nativeTerminalCall
+}
+
+func (s nativeTerminalCallSet) lookup(itemID, callID string) (nativeTerminalCall, bool) {
+	if call, ok := s.byID[itemID]; ok {
+		return call, true
+	}
+	if call, ok := s.byCallID[callID]; ok {
+		return call, true
+	}
+	return nativeTerminalCall{}, false
+}
+
+func (t *nativeToolTracker) validate(request toolcall.Request, response json.RawMessage, finish string) error {
+	if len(t.order) > 0 && finish == "length" {
+		return fmt.Errorf("tool calls were buffered from an incomplete turn")
+	}
+	// Each completed frame is a delivered frame. Validate the snapshot it
+	// contained, not just the final call state: a later output_item.done must
+	// not be allowed to repair an earlier invalid arguments.done.
+	for _, snapshot := range t.snapshots {
+		if err := validateNativeCall(request, snapshot.name, snapshot.itemType, snapshot.arguments, snapshot.input); err != nil {
+			return err
+		}
+	}
+	terminal := nativeTerminalCalls(response)
+	for _, key := range t.order {
+		call := t.calls[key]
+		if call == nil || call.completed {
+			continue
+		}
+		// An added/delta-only frame is not a completed call by itself. The
+		// terminal snapshot must supply the matching final call; otherwise the
+		// start frame announced something the upstream never finished.
+		completed, ok := terminal.lookup(call.itemID, call.callID)
+		if !ok {
+			return fmt.Errorf("tool call %q was announced but never completed", call.name)
+		}
+		if err := validateNativeCall(request, completed.name, completed.itemType, completed.arguments, completed.input); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateNativeCall(request toolcall.Request, name, itemType, arguments, input string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("tool call %q has no name", name)
+	}
+	spec, ok := nativeToolSpec(request, name)
+	if !ok {
+		return fmt.Errorf("tool %q was returned without being declared", name)
+	}
+	if itemType == "custom_tool_call" {
+		encoded, err := json.Marshal(map[string]string{"input": input})
+		if err != nil {
+			return err
+		}
+		arguments = string(encoded)
+	}
+	if _, _, err := toolcall.ValidateArguments(spec, arguments, toolcall.RepairSafe); err != nil {
+		return fmt.Errorf("tool call %q arguments are invalid: %w", name, err)
+	}
+	return nil
+}
+
+func validateNativeBufferedToolOutput(tracker *nativeToolTracker, event translate.ResponsesEvent, request toolcall.Request) error {
+	if err := validateNativeResponsesToolOutput(event.Response, request); err != nil {
+		return err
+	}
+	if event.FinishReason == "length" && nativeTerminalHasToolCall(event.Response) {
+		return fmt.Errorf("incomplete native response cannot deliver a tool call")
+	}
+	return tracker.validate(request, event.Response, event.FinishReason)
+}
+
+func nativeTerminalHasToolCall(raw json.RawMessage) bool {
+	var document struct {
+		Output []struct {
+			Type string `json:"type"`
+		} `json:"output"`
+	}
+	if json.Unmarshal(raw, &document) != nil {
+		return false
+	}
+	for _, item := range document.Output {
+		if item.Type == "function_call" || item.Type == "custom_tool_call" {
+			return true
+		}
+	}
+	return false
+}
+
+func nativeInputText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text
+	}
+	return string(raw)
+}
+
+func nativeToolSpec(request toolcall.Request, name string) (toolcall.Spec, bool) {
+	for _, spec := range request.Specs {
+		if spec.Name == name || spec.OriginalName == name {
+			return spec, true
+		}
+	}
+	return toolcall.Spec{}, false
 }

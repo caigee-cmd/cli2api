@@ -408,7 +408,11 @@ func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model str
 		return stats, err
 	}
 	if err := output.finalize("done"); err != nil {
-		_ = writeAnthropicStreamError(writer, err)
+		if writeErr := writeAnthropicStreamError(writer, err); writeErr != nil {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
+			return stats, writeErr
+		}
+		stats.DownstreamTerminal, stats.FlushState = "error", "ok"
 		return stats, err
 	}
 	if err := closeThinking(); err != nil {
@@ -571,7 +575,11 @@ func RelayResponsesStream(writer io.Writer, body io.Reader, requestID, model str
 		return stats, err
 	}
 	if err := output.finalize("done"); err != nil {
-		_ = writeResponsesStreamError(writer, err)
+		if writeErr := writeResponsesStreamError(writer, err); writeErr != nil {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
+			return stats, writeErr
+		}
+		stats.DownstreamTerminal, stats.FlushState = "error", "ok"
 		return stats, err
 	}
 	stats.FinishReason = output.canonicalFinishReason()

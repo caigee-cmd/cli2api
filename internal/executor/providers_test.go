@@ -28,7 +28,12 @@ type recordingChat struct {
 func (f *recordingChat) ChatNonStream(_ context.Context, _ string, req translate.ChatRequest) (providers.ChatOutcome, error) {
 	f.calls++
 	f.got = req
-	return providers.ChatOutcome{Model: req.Model, Content: "OK", FinishReason: "stop"}, nil
+	outcome := providers.ChatOutcome{Model: req.Model, Content: "OK", FinishReason: "stop"}
+	if len(req.Tools) > 0 {
+		outcome.ToolCalls = json.RawMessage(`[{"id":"call_1","type":"function","function":{"name":"run","arguments":"{\"cmd\":\"echo ok\"}"}}]`)
+		outcome.FinishReason = "tool_calls"
+	}
+	return outcome, nil
 }
 
 func (f *recordingChat) ChatStream(context.Context, string, translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {

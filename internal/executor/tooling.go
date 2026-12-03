@@ -53,6 +53,34 @@ func toolingFromRequest(req translate.ChatRequest) toolcall.Request {
 	return request
 }
 
+// validateChatToolResult validates a buffered Chat result before dispatch
+// accounting is allowed to mark the account and attempt successful.
+func validateChatToolResult(request toolcall.Request, result ChatResult) error {
+	turn, err := toolcall.ReduceChatCompletion(request, result.Content, result.Reasoning, result.FinishReason, result.ToolCalls)
+	if err != nil {
+		return err
+	}
+	return turn.Validate()
+}
+
+func validateNativeToolResult(request toolcall.Request, result NativeResponseResult) error {
+	if len(result.Response) == 0 {
+		return nil
+	}
+	return toolcall.ValidateNativeResponsesOutput(result.Response, request)
+}
+
+func upstreamToolValidationError(err error) (Classified, error) {
+	classified := Classified{
+		Kind:    accounts.KindInvalidRequest,
+		Status:  http.StatusBadGateway,
+		Code:    "invalid_upstream_tool_call",
+		Type:    "api_error",
+		Message: err.Error(),
+	}
+	return classified, NewExecutionError(classified, err)
+}
+
 func (e ChatExecutor) itemSupportsTooling(item Item, model string, request toolcall.Request) bool {
 	if !request.HasTools() {
 		return true

@@ -156,7 +156,7 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 	}
 	h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, status, ttfb, &stats, logErr, upstream.AttemptCount, upstream.ReasoningLevel)
 	h.finishRelayedStream(execution.Context, upstream, relayErr)
-	if relayErr != nil && !IsStreamClientDisconnect(relayErr) {
+	if relayErr != nil && !IsStreamClientDisconnect(relayErr) && stats.DownstreamTerminal != "error" {
 		_ = writeAnthropicStreamError(writer, relayErr)
 	}
 }

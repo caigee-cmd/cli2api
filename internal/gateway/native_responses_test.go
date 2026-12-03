@@ -109,6 +109,146 @@ func TestRelayNativeResponsesStreamDropsToolEventsOnIncompleteTurn(t *testing.T)
 	}
 }
 
+func TestRelayNativeResponsesStreamRejectsInvalidEarlierFrameWithValidTerminal(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]`)
+	request, err := toolcall.ParseRequest(toolcall.ProtocolResponses, tools, json.RawMessage(`"required"`), nil, toolcall.RepairSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := strings.Join([]string{
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{}"}}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}]}}`,
+		``,
+	}, "\n")
+	var out bytes.Buffer
+	stats, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), nil, request)
+	if err == nil {
+		t.Fatal("an invalid buffered frame with a valid terminal must fail")
+	}
+	if stats.DownstreamTerminal != "error" {
+		t.Fatalf("stats = %+v", stats)
+	}
+	if strings.Contains(out.String(), "response.output_item.done") || strings.Contains(out.String(), "response.completed") {
+		t.Fatalf("frame leaked despite invalid earlier tool frame: %s", out.String())
+	}
+	if !strings.Contains(out.String(), "event: error") {
+		t.Fatalf("structured terminal error missing: %s", out.String())
+	}
+}
+
+func TestRelayNativeResponsesStreamRejectsCompleteArgumentsFromIncompleteTurn(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]`)
+	request, err := toolcall.ParseRequest(toolcall.ProtocolResponses, tools, json.RawMessage(`"required"`), nil, toolcall.RepairSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := strings.Join([]string{
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}}`,
+		``,
+		`event: response.incomplete`,
+		`data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}]}}`,
+		``,
+	}, "\n")
+	var out bytes.Buffer
+	stats, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), nil, request)
+	if err == nil {
+		t.Fatal("incomplete turn with a complete-looking tool call must fail")
+	}
+	if stats.DownstreamTerminal != "error" {
+		t.Fatalf("stats = %+v", stats)
+	}
+	if strings.Contains(out.String(), "response.output_item.done") || strings.Contains(out.String(), "response.incomplete") {
+		t.Fatalf("buffered tool frame leaked from incomplete turn: %s", out.String())
+	}
+	if !strings.Contains(out.String(), "event: error") {
+		t.Fatalf("structured terminal error missing: %s", out.String())
+	}
+}
+
+func TestRelayNativeResponsesStreamRejectsInvalidArgumentsDoneRepairedByLaterFrame(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]`)
+	request, err := toolcall.ParseRequest(toolcall.ProtocolResponses, tools, json.RawMessage(`"required"`), nil, toolcall.RepairSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := strings.Join([]string{
+		`event: response.output_item.added`,
+		`data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}`,
+		``,
+		`event: response.function_call_arguments.done`,
+		`data: {"type":"response.function_call_arguments.done","item_id":"fc_1","call_id":"call_1","arguments":"{}"}`,
+		``,
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}]}}`,
+		``,
+	}, "\n")
+	var out bytes.Buffer
+	if _, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), nil, request); err == nil {
+		t.Fatal("later frame repaired an invalid completed arguments frame")
+	}
+	if strings.Contains(out.String(), "response.function_call_arguments.done") || strings.Contains(out.String(), "response.output_item.done") {
+		t.Fatalf("invalid completed frame leaked: %s", out.String())
+	}
+}
+
+func TestRelayNativeResponsesStreamAllowsAddedFrameCompletedByTerminal(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]`)
+	request, err := toolcall.ParseRequest(toolcall.ProtocolResponses, tools, nil, nil, toolcall.RepairSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := strings.Join([]string{
+		`event: response.output_item.added`,
+		`data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}]}}`,
+		``,
+	}, "\n")
+	var out bytes.Buffer
+	if _, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), nil, request); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "response.output_item.added") || !strings.Contains(out.String(), "response.completed") {
+		t.Fatalf("valid added+terminal call was dropped: %s", out.String())
+	}
+}
+
+func TestRelayNativeResponsesStreamAcceptsCustomToolCall(t *testing.T) {
+	request, err := toolcall.ParseRequest(toolcall.ProtocolResponses, json.RawMessage(`[{"type":"custom","name":"exec"}]`), json.RawMessage(`"required"`), nil, toolcall.RepairSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := strings.Join([]string{
+		`event: response.output_item.added`,
+		`data: {"type":"response.output_item.added","item":{"id":"ct_1","type":"custom_tool_call","call_id":"call_1","name":"exec","input":""}}`,
+		``,
+		`event: response.custom_tool_call_input.delta`,
+		`data: {"type":"response.custom_tool_call_input.delta","item_id":"ct_1","delta":"pwd"}`,
+		``,
+		`event: response.custom_tool_call_input.done`,
+		`data: {"type":"response.custom_tool_call_input.done","item_id":"ct_1","input":"pwd"}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"custom_tool_call","id":"ct_1","call_id":"call_1","name":"exec","input":"pwd"}]}}`,
+		``,
+	}, "\n")
+	var out bytes.Buffer
+	if _, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), nil, request); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "response.custom_tool_call_input.done") || !strings.Contains(out.String(), "response.completed") {
+		t.Fatalf("valid custom tool call was dropped: %s", out.String())
+	}
+}
+
 func TestRelayNativeResponsesStreamPassthrough(t *testing.T) {
 	upstream := strings.Join([]string{
 		`event: response.created`,
