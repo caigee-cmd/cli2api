@@ -88,3 +88,36 @@ export type LiveSnapshot = {
 export function fetchLive() {
   return api<LiveSnapshot>('/api/live')
 }
+
+function bit(on: boolean) {
+  return on ? '1' : '0'
+}
+
+/** Who is waiting, who holds a slot, and which cooldowns exist.
+ * Rate-limit remaining and the poll timestamp are left out: those move on
+ * the frame clock and must not rebuild the queue. */
+export function liveQueueKey(data: LiveSnapshot) {
+  const workers = data.workers.map((worker) =>
+    [worker.id, worker.name, worker.provider, worker.in_flight, worker.max_inflight, bit(worker.busy), bit(worker.rate_limited), bit(worker.enabled)].join(':'),
+  ).join(',')
+  const queue = (data.queue ?? []).map((job) =>
+    [job.id, job.account_id ?? '', job.name, job.status, job.started_at ?? ''].join(':'),
+  ).join(',')
+  const occupancy = (data.occupancy ?? []).map((job) =>
+    [job.id, job.account_id ?? '', job.name, job.status, job.started_at ?? ''].join(':'),
+  ).join(',')
+  const done = (data.recent_completions ?? []).map((item) =>
+    [item.request_id ?? '', item.account_id, item.status].join(':'),
+  ).join(',')
+  const limits = data.rate_limits.map((limit) => limit.id).join(',')
+  const sticky = data.sticky
+  return [workers, queue, occupancy, done, limits, sticky.bindings, sticky.hits, sticky.misses].join('|')
+}
+
+/** Strip and account chips. Includes the rolling rpm and per-account counts. */
+export function liveFrameKey(data: LiveSnapshot) {
+  const accounts = data.accounts.map((account) =>
+    [account.id, account.in_flight, account.max_inflight, bit(account.enabled)].join(':'),
+  ).join(',')
+  return [data.in_flight, data.capacity, data.rpm, accounts, liveQueueKey(data)].join('|')
+}
