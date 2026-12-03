@@ -118,12 +118,23 @@ func writeSSEEvent(writer io.Writer, event string, payload any) error {
 		return err
 	}
 	if event != "" {
-		if _, err := fmt.Fprintf(writer, "event: %s\n", event); err != nil {
-			return &StreamRelayWriteError{err: err}
+		if err := writeSSEString(writer, "event: "+event+"\n"); err != nil {
+			return err
 		}
 	}
-	if _, err := fmt.Fprintf(writer, "data: %s\n\n", encoded); err != nil {
+	if err := writeSSEString(writer, "data: "+string(encoded)+"\n\n"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeSSEString(writer io.Writer, value string) error {
+	n, err := writer.Write([]byte(value))
+	if err != nil {
 		return &StreamRelayWriteError{err: err}
+	}
+	if n < len(value) {
+		return &StreamRelayWriteError{err: io.ErrShortWrite}
 	}
 	return nil
 }

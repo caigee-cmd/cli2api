@@ -75,6 +75,8 @@ type nativeSnapshot struct {
 
 type nativeEvent struct {
 	Type        string          `json:"type"`
+	Name        string          `json:"name"`
+	Namespace   string          `json:"namespace"`
 	ItemID      string          `json:"item_id"`
 	CallID      string          `json:"call_id"`
 	OutputIndex *int            `json:"output_index"`
@@ -160,8 +162,8 @@ func NewNativeTurn(request Request, limits ...NativeLimits) *NativeTurn {
 
 // Observe consumes one SSE JSON payload. eventName is the SSE event name when
 // present; a payload whose JSON type conflicts with it is rejected. A response
-// object embedded in response.created / response.in_progress is inspected too,
-// so a tool item cannot bypass buffering by arriving inside a control frame.
+// object embedded in any non-terminal event is inspected too, so a tool item
+// cannot bypass reconciliation by arriving inside a control frame.
 func (t *NativeTurn) Observe(eventName string, data []byte) error {
 	if t.finished {
 		return fmt.Errorf("native tool turn is already finished")
@@ -194,11 +196,9 @@ func (t *NativeTurn) Observe(eventName string, data []byte) error {
 		t.frameCount++
 		t.bufferBytes += len(data)
 	}
-	if event.Type == "response.created" || event.Type == "response.in_progress" {
-		if len(event.Response) > 0 {
-			if err := t.observeResponseEnvelope(event.Response); err != nil {
-				return err
-			}
+	if len(event.Response) > 0 && !nativeTerminalEventType(event.Type) {
+		if err := t.observeResponseEnvelope(event.Response); err != nil {
+			return err
 		}
 	}
 	switch event.Type {
@@ -208,15 +208,65 @@ func (t *NativeTurn) Observe(eventName string, data []byte) error {
 		}
 		return t.observeItem(*event.Item, event.OutputIndex, event.Type == "response.output_item.done")
 	case "response.function_call_arguments.delta":
-		return t.observeArgumentsDelta(event.ItemID, event.CallID, event.OutputIndex, event.Delta, false)
+		name, namespace := eventArgumentIdentity(event)
+		itemID, callID := eventArgumentIDs(event)
+		return t.observeArgumentsDelta(itemID, callID, event.OutputIndex, name, namespace, event.Delta, false)
 	case "response.function_call_arguments.done":
-		return t.observeArgumentsDone(event.ItemID, event.CallID, event.OutputIndex, event.Arguments, false)
+		name, namespace := eventArgumentIdentity(event)
+		itemID, callID := eventArgumentIDs(event)
+		raw := event.Arguments
+		if len(bytes.TrimSpace(raw)) == 0 && event.Item != nil {
+			raw = event.Item.Arguments
+		}
+		return t.observeArgumentsDone(itemID, callID, event.OutputIndex, name, namespace, raw, false)
 	case "response.custom_tool_call_input.delta":
-		return t.observeArgumentsDelta(event.ItemID, event.CallID, event.OutputIndex, event.Delta, true)
+		name, namespace := eventArgumentIdentity(event)
+		itemID, callID := eventArgumentIDs(event)
+		return t.observeArgumentsDelta(itemID, callID, event.OutputIndex, name, namespace, event.Delta, true)
 	case "response.custom_tool_call_input.done":
-		return t.observeArgumentsDone(event.ItemID, event.CallID, event.OutputIndex, event.Input, true)
+		name, namespace := eventArgumentIdentity(event)
+		itemID, callID := eventArgumentIDs(event)
+		raw := event.Input
+		if len(bytes.TrimSpace(raw)) == 0 && event.Item != nil {
+			raw = event.Item.Input
+		}
+		return t.observeArgumentsDone(itemID, callID, event.OutputIndex, name, namespace, raw, true)
 	}
 	return nil
+}
+
+func eventArgumentIDs(event nativeEvent) (string, string) {
+	itemID, callID := event.ItemID, event.CallID
+	if event.Item != nil {
+		if itemID == "" {
+			itemID = event.Item.ID
+		}
+		if callID == "" {
+			callID = event.Item.CallID
+		}
+	}
+	return itemID, callID
+}
+
+func eventArgumentIdentity(event nativeEvent) (string, string) {
+	name, namespace := event.Name, event.Namespace
+	if event.Item != nil {
+		if name == "" {
+			name = event.Item.Name
+		}
+		if namespace == "" {
+			namespace = event.Item.Namespace
+		}
+	}
+	return name, namespace
+}
+
+func nativeTerminalEventType(kind string) bool {
+	switch kind {
+	case "response.completed", "response.incomplete", "response.failed", "error":
+		return true
+	}
+	return false
 }
 
 func (t *NativeTurn) observeResponseEnvelope(raw json.RawMessage) error {
@@ -274,7 +324,10 @@ func (t *NativeTurn) observeItem(item nativeItem, outputIndex *int, completed bo
 	if err := call.mergeIdentity(item.ID, item.CallID, outputIndex); err != nil {
 		return err
 	}
-	if err := call.mergeName(item.Name, item.Namespace, item.Type); err != nil {
+	if err := call.mergeName("", item.Namespace, item.Type); err != nil {
+		return err
+	}
+	if err := t.mergeEventName(call, item.Name, item.Namespace, item.Type == "custom_tool_call"); err != nil {
 		return err
 	}
 	arguments, hasArguments, err := nativeRawString(item.Arguments, false)
@@ -307,12 +360,15 @@ func (t *NativeTurn) observeItem(item nativeItem, outputIndex *int, completed bo
 	return nil
 }
 
-func (t *NativeTurn) observeArgumentsDelta(itemID, callID string, outputIndex *int, delta string, custom bool) error {
+func (t *NativeTurn) observeArgumentsDelta(itemID, callID string, outputIndex *int, name, namespace, delta string, custom bool) error {
 	call, err := t.resolve(itemID, callID, outputIndex)
 	if err != nil {
 		return err
 	}
 	if err := call.mergeIdentity(itemID, callID, outputIndex); err != nil {
+		return err
+	}
+	if err := t.mergeEventName(call, name, namespace, custom); err != nil {
 		return err
 	}
 	if call.completed {
@@ -343,12 +399,15 @@ func (t *NativeTurn) observeArgumentsDelta(itemID, callID string, outputIndex *i
 	return nil
 }
 
-func (t *NativeTurn) observeArgumentsDone(itemID, callID string, outputIndex *int, raw json.RawMessage, custom bool) error {
+func (t *NativeTurn) observeArgumentsDone(itemID, callID string, outputIndex *int, name, namespace string, raw json.RawMessage, custom bool) error {
 	call, err := t.resolve(itemID, callID, outputIndex)
 	if err != nil {
 		return err
 	}
 	if err := call.mergeIdentity(itemID, callID, outputIndex); err != nil {
+		return err
+	}
+	if err := t.mergeEventName(call, name, namespace, custom); err != nil {
 		return err
 	}
 	itemType := "function_call"
@@ -392,6 +451,12 @@ func (t *NativeTurn) observeArgumentsDone(itemID, callID string, outputIndex *in
 }
 
 func (t *NativeTurn) addSnapshot(call *nativeCall, kind, arguments, input string) error {
+	if len([]byte(arguments)) > t.limits.MaxArgumentBytes {
+		return fmt.Errorf("native tool call %q completed arguments exceed the limit", call.name)
+	}
+	if len([]byte(input)) > t.limits.MaxArgumentBytes {
+		return fmt.Errorf("native custom tool call %q completed input exceeds the limit", call.name)
+	}
 	if call.completed && call.done == nil {
 		return fmt.Errorf("native tool call %q has inconsistent completion state", call.name)
 	}
@@ -405,6 +470,11 @@ func (t *NativeTurn) addSnapshot(call *nativeCall, kind, arguments, input string
 		return nil
 	}
 	snapshot := nativeSnapshot{call: call, kind: kind, arguments: arguments, input: input}
+	if strings.Contains(kind, "custom") {
+		call.input = input
+	} else {
+		call.arguments = arguments
+	}
 	call.done[kind] = snapshot
 	call.completed = true
 	t.snapshots = append(t.snapshots, snapshot)
@@ -416,8 +486,11 @@ func (t *NativeTurn) validateSnapshotValues(call *nativeCall, itemType, argument
 		if err := validateStrictJSONObject(arguments, t.limits.MaxJSONDepth); err != nil {
 			return fmt.Errorf("native tool call %q arguments are invalid: %w", call.name, err)
 		}
-	} else if strings.TrimSpace(call.name) == "" {
-		return fmt.Errorf("native custom tool call has no name")
+	} else if len(bytes.TrimSpace([]byte(call.name))) == 0 {
+		// A custom completion can arrive before the item name is bound. The
+		// terminal response is the authority for its identity and declaration,
+		// and Finish rejects the turn if no such call exists.
+		return nil
 	}
 	if len(bytes.TrimSpace([]byte(call.name))) > 0 {
 		spec, err := resolveNativeSpec(t.request, call.name, call.namespace, itemType)
@@ -528,6 +601,47 @@ func (c *nativeCall) mergeName(name, namespace, itemType string) error {
 		}
 		c.namespace = namespace
 	}
+	return nil
+}
+
+// mergeEventName binds a name carried by an argument event. Argument events
+// often arrive after an added item and may spell the same declared tool either
+// as its flattened wire name or as namespace + original name; that alias is
+// legal. A different declared tool is an identity conflict and must fail.
+func (t *NativeTurn) mergeEventName(call *nativeCall, name, namespace string, custom bool) error {
+	name = strings.TrimSpace(name)
+	namespace = strings.TrimSpace(namespace)
+	itemType := "function_call"
+	if custom {
+		itemType = "custom_tool_call"
+	}
+	if namespace != "" {
+		if call.namespace != "" && call.namespace != namespace {
+			return fmt.Errorf("native tool call changed namespace from %q to %q", call.namespace, namespace)
+		}
+		if call.name != "" {
+			if _, err := resolveNativeSpec(t.request, call.name, namespace, itemType); err != nil {
+				return err
+			}
+		}
+		call.namespace = namespace
+	}
+	if name == "" {
+		return nil
+	}
+	if call.name == "" {
+		call.name = name
+		return nil
+	}
+	if call.name == name {
+		return nil
+	}
+	streamSpec, streamErr := resolveNativeSpec(t.request, call.name, call.namespace, itemType)
+	eventSpec, eventErr := resolveNativeSpec(t.request, name, namespace, itemType)
+	if streamErr != nil || eventErr != nil || streamSpec.Name != eventSpec.Name {
+		return fmt.Errorf("native tool call changed name from %q to %q", call.name, name)
+	}
+	call.name = streamSpec.Name
 	return nil
 }
 
@@ -653,19 +767,19 @@ func resolveNativeSpec(request Request, name, namespace, itemType string) (Spec,
 		if spec.Name != name {
 			continue
 		}
-		if namespace != "" && spec.Namespace != "" && spec.Namespace != namespace {
+		if namespace != "" && spec.Namespace != namespace {
 			continue
 		}
 		candidates = append(candidates, spec)
 	}
 	if len(candidates) == 0 && namespace != "" {
 		for _, spec := range request.Specs {
-			if spec.Namespace == namespace && spec.OriginalName == name {
+			if spec.Namespace == namespace && (spec.OriginalName == name || spec.Name == name) {
 				candidates = append(candidates, spec)
 			}
 		}
 	}
-	if len(candidates) == 0 {
+	if len(candidates) == 0 && namespace == "" {
 		for _, spec := range request.Specs {
 			if spec.OriginalName == name {
 				candidates = append(candidates, spec)
@@ -851,6 +965,12 @@ func (t *NativeTurn) ValidateTerminal(responseRaw []byte, finish string) (*Nativ
 			finish = "stop"
 		}
 	}
+	switch {
+	case finish == "stop" && response.Status == "incomplete":
+		return nil, fmt.Errorf("native terminal event claims completion while the response is incomplete")
+	case finish == "length" && response.Status == "completed":
+		return nil, fmt.Errorf("native terminal event claims an incomplete turn while the response is completed")
+	}
 	terminal, err := t.parseTerminalCalls(response)
 	if err != nil {
 		return nil, err
@@ -911,6 +1031,9 @@ func (t *NativeTurn) parseTerminalCalls(response nativeResponse) ([]nativeTermin
 		}
 		if item.Type != "function_call" && item.Type != "custom_tool_call" {
 			continue
+		}
+		if strings.TrimSpace(item.CallID) == "" {
+			return nil, fmt.Errorf("native terminal tool call %q has no call id", item.Name)
 		}
 		if item.ID != "" {
 			if previous, exists := byItem[item.ID]; exists {
@@ -985,7 +1108,13 @@ func (t *NativeTurn) reconcile(terminal []nativeTerminalCall) ([]nativeTerminalC
 			byCall[call.callID] = index
 		}
 		byIndex[call.outputIndex] = index
-		byName[call.name] = append(byName[call.name], index)
+		byName[call.name] = appendUniqueIndex(byName[call.name], index)
+		if call.spec.Name != "" && call.spec.Name != call.name {
+			byName[call.spec.Name] = appendUniqueIndex(byName[call.spec.Name], index)
+		}
+		if call.spec.OriginalName != "" && call.spec.OriginalName != call.name {
+			byName[call.spec.OriginalName] = appendUniqueIndex(byName[call.spec.OriginalName], index)
+		}
 	}
 	matched := make(map[int]bool)
 	for _, key := range t.order {
@@ -1011,6 +1140,11 @@ func (t *NativeTurn) reconcile(terminal []nativeTerminalCall) ([]nativeTerminalC
 		}
 		if len(candidates) == 0 && call.name != "" {
 			candidates = byName[call.name]
+			if len(candidates) == 0 {
+				if spec, err := resolveNativeSpec(t.request, call.name, call.namespace, call.itemType); err == nil {
+					candidates = byName[spec.Name]
+				}
+			}
 		}
 		if len(candidates) != 1 {
 			return nil, fmt.Errorf("native visible tool call %q does not map to exactly one terminal call", call.name)
@@ -1117,6 +1251,13 @@ func containsInt(values []int, value int) bool {
 		}
 	}
 	return false
+}
+
+func appendUniqueIndex(values []int, value int) []int {
+	if containsInt(values, value) {
+		return values
+	}
+	return append(values, value)
 }
 
 func validateNativeRoundConstraints(request Request, calls []nativeTerminalCall) error {

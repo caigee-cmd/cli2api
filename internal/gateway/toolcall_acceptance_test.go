@@ -165,6 +165,49 @@ func TestNativeResponsesToolViolationIsRecordedAsErrorNotSuccess(t *testing.T) {
 	}
 }
 
+func TestNativeResponsesStreamToolViolationDoesNotCoolAccount(t *testing.T) {
+	pool := executor.NewPool(nil, nil)
+	pool.Upsert(executor.Item{ID: "codex", Provider: "codex", Region: "global", Runtime: "in_process", Models: []string{"model"}, MaxInFlight: 1})
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "codex", NativeResponses: nativeRouteAdapter(func(string, *translate.NativeResponsesRequest, providers.RequestOptions) (*http.Response, providers.ResolvedChat, error) {
+		body := "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, providers.ResolvedChat{}, nil
+	})})
+	ex := executor.NewChatExecutor(pool, "")
+	ex.Providers = registry
+	var attempts []accounts.RequestAttempt
+	ex.OnAttempt = func(attempt accounts.RequestAttempt) { attempts = append(attempts, attempt) }
+	h := &Handler{Executor: ex, Pool: pool}
+	identity := auth.Identity{Kind: auth.KindKey, KeyID: "native-stream-violating", AllowedProviders: []string{"codex"}}
+	body := `{"model":"codex/model","stream":true,"input":"hi","tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}],"tool_choice":"required"}`
+	response := callGateway(h.HandleResponses, "/v1/responses", body, identity)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	frames := parseClientSSE(response.Body.String())
+	if len(frames) != 1 || frames[0].Event != "error" {
+		t.Fatalf("stream failure wrote %d frames: %s", len(frames), response.Body.String())
+	}
+	var payload struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(frames[0].Data), &payload); err != nil {
+		t.Fatalf("stream error payload: %v (%q)", err, frames[0].Data)
+	}
+	if payload.Error.Code != "invalid_upstream_tool_call" {
+		t.Fatalf("code=%q body=%s", payload.Error.Code, response.Body.String())
+	}
+	if len(attempts) != 1 || attempts[0].Status != accounts.AttemptStatusError || attempts[0].ErrorKind != accounts.KindInvalidRequest {
+		t.Fatalf("stream violation attempts=%+v", attempts)
+	}
+	item, _ := pool.ByID("codex")
+	if item.LastKind != "" || !item.DownUntil.IsZero() || len(item.ModelDownUntil) != 0 {
+		t.Fatalf("stream tool violation changed account health: %+v", item)
+	}
+}
+
 func TestCompatibilityStreamsWriteToolFailureTerminalOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

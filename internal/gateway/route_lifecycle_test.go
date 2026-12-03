@@ -730,3 +730,74 @@ func TestNamedAggregationCompatibleResponsesSharesAttemptBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeResponsesTwoRoundToolTurn(t *testing.T) {
+	const accountID, model = "codex-two-round", "model"
+	pool := executor.NewPool(nil, nil)
+	pool.Upsert(executor.Item{ID: accountID, Provider: "codex", Region: "global", Runtime: "in_process", Models: []string{model}, MaxInFlight: 1})
+	var inputs []string
+	fake := nativeRouteAdapter(func(_ string, req *translate.NativeResponsesRequest, _ providers.RequestOptions) (*http.Response, providers.ResolvedChat, error) {
+		input := string(req.Fields()["input"])
+		inputs = append(inputs, input)
+		if strings.Contains(input, `"function_call_output"`) {
+			body := "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}]}}\n\n"
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, providers.ResolvedChat{}, nil
+		}
+		body := strings.Join([]string{
+			`event: response.output_item.done`,
+			`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}}`,
+			``,
+			`event: response.completed`,
+			`data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}]}}`,
+			``,
+		}, "\n")
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, providers.ResolvedChat{}, nil
+	})
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "codex", NativeResponses: fake})
+	var attempts []accounts.RequestAttempt
+	ex := executor.NewChatExecutor(pool, "")
+	ex.Providers = registry
+	ex.OnAttempt = func(a accounts.RequestAttempt) { attempts = append(attempts, a) }
+	h := &Handler{Executor: ex, Pool: pool}
+	identity := auth.Identity{Kind: auth.KindKey, KeyID: "two-round", AllowedProviders: []string{"codex"}}
+	tools := `,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]`
+	firstBody := `{"model":"codex/model","stream":true,"input":"hi"` + tools + `}`
+	first := callGateway(h.HandleResponses, "/v1/responses", firstBody, identity)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first status=%d body=%s", first.Code, first.Body.String())
+	}
+	var callID string
+	for _, frame := range parseClientSSE(first.Body.String()) {
+		var event struct {
+			Item struct {
+				CallID string `json:"call_id"`
+			} `json:"item"`
+		}
+		if json.Unmarshal([]byte(frame.Data), &event) == nil && event.Item.CallID != "" {
+			callID = event.Item.CallID
+		}
+	}
+	if callID == "" {
+		t.Fatalf("first round delivered no call id: %s", first.Body.String())
+	}
+	secondInput := fmt.Sprintf(`[{"role":"user","content":"hi"},{"type":"function_call_output","call_id":%q,"output":"ok"}]`, callID)
+	secondBody := `{"model":"codex/model","stream":true,"input":` + secondInput + tools + `}`
+	second := callGateway(h.HandleResponses, "/v1/responses", secondBody, identity)
+	if second.Code != http.StatusOK {
+		t.Fatalf("second status=%d body=%s", second.Code, second.Body.String())
+	}
+	if !strings.Contains(second.Body.String(), "response.completed") || !strings.Contains(second.Body.String(), "done") {
+		t.Fatalf("second round did not complete: %s", second.Body.String())
+	}
+	if len(inputs) != 2 || !strings.Contains(inputs[0], "hi") || !strings.Contains(inputs[1], callID) || !strings.Contains(inputs[1], "function_call_output") {
+		t.Fatalf("adapter inputs=%q", inputs)
+	}
+	if len(attempts) != 2 || attempts[0].Status != accounts.AttemptStatusOK || attempts[1].Status != accounts.AttemptStatusOK {
+		t.Fatalf("attempts=%+v", attempts)
+	}
+	item, _ := pool.ByID(accountID)
+	if item.InFlight != 0 {
+		t.Fatalf("slot leaked after two rounds: %+v", item)
+	}
+}

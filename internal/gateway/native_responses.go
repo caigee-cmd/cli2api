@@ -3,11 +3,14 @@ package gateway
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
@@ -27,6 +30,27 @@ import (
 type nativeDeliveryPlan struct {
 	calls  []toolcall.NativeCall
 	frames []string
+}
+
+// nativeToolValidationError keeps a native contract violation out of the
+// account-health path. The stream has already been accepted, so it is a failed
+// turn, not an unavailable account; the executor must record it as a client /
+// upstream tool-contract error. The error is still terminal for the relay.
+func nativeToolValidationError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var execution *executor.ExecutionError
+	if errors.As(err, &execution) {
+		return err
+	}
+	return executor.NewExecutionError(executor.Classified{
+		Kind:    accounts.KindInvalidRequest,
+		Status:  http.StatusBadGateway,
+		Code:    "invalid_upstream_tool_call",
+		Type:    "api_error",
+		Message: "native tool delivery failed validation",
+	}, err)
 }
 
 func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[string]translate.ResponseToolName, requests ...toolcall.Request) (StreamRelayStats, error) {
@@ -52,13 +76,19 @@ func relayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 	// frames after the tool starts are held with it to preserve stream order.
 	var pending []string
 	pendingBytes := 0
+	pendingClientTool := false
 	buffering := false
-	validator := toolcall.NewNativeTurn(canonical)
+	validator := toolcall.NewNativeTurn(canonical, limits)
 
 	writeChunk := func(output string) error {
-		if _, err := io.WriteString(writer, output); err != nil {
+		n, err := writer.Write([]byte(output))
+		if err != nil {
 			stats.DownstreamTerminal, stats.FlushState = "error", "error"
 			return &StreamRelayWriteError{err: err}
+		}
+		if n < len(output) {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
+			return &StreamRelayWriteError{err: io.ErrShortWrite}
 		}
 		return nil
 	}
@@ -69,6 +99,7 @@ func relayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		plan := &nativeDeliveryPlan{calls: delivery.Calls, frames: frames}
 		pending = nil
 		pendingBytes = 0
+		pendingClientTool = false
 		buffering = false
 		for _, output := range plan.frames {
 			if err := writeChunk(output); err != nil {
@@ -80,10 +111,12 @@ func relayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 	failPending := func(err error) error {
 		pending = nil
 		pendingBytes = 0
+		pendingClientTool = false
 		buffering = false
 		stats.UpstreamTerminal = "error"
 		stats.FinishReason = "error"
 		stats.DownstreamTerminal, stats.FlushState = "error", "ok"
+		err = nativeToolValidationError(err)
 		if writeErr := writeResponsesStreamError(writer, err); writeErr != nil {
 			stats.DownstreamTerminal, stats.FlushState = "error", "error"
 			return writeErr
@@ -105,18 +138,17 @@ func relayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 			}
 		}
 		if eventOK {
-			if validateErr := validator.Observe(eventName, []byte(data)); validateErr != nil {
-				pending = nil
-				buffering = false
-				stats.UpstreamTerminal = "error"
-				stats.FinishReason = "error"
-				stats.DownstreamTerminal, stats.FlushState = "error", "ok"
+			observeName := eventName
+			if observeName == "message" {
+				// parseSSEFrame supplies "message" when the frame had no event:
+				// field. Native Responses payloads carry their own type, and a
+				// data-only terminal must not be rejected as an event-name
+				// conflict.
+				observeName = ""
+			}
+			if validateErr := validator.Observe(observeName, []byte(data)); validateErr != nil {
 				frame = nil
-				if writeErr := writeResponsesStreamError(writer, validateErr); writeErr != nil {
-					stats.DownstreamTerminal, stats.FlushState = "error", "error"
-					return writeErr
-				}
-				return validateErr
+				return failPending(validateErr)
 			}
 		}
 		terminalSuccess := eventOK && event.Terminal && event.FinishReason != "error"
@@ -125,17 +157,12 @@ func relayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 			var validateErr error
 			delivery, validateErr = validator.Finish(event.Response, event.FinishReason)
 			if validateErr != nil {
-				pending = nil
-				buffering = false
-				stats.UpstreamTerminal = "error"
-				stats.FinishReason = "error"
-				stats.DownstreamTerminal, stats.FlushState = "error", "ok"
 				frame = nil
-				if writeErr := writeResponsesStreamError(writer, validateErr); writeErr != nil {
-					stats.DownstreamTerminal, stats.FlushState = "error", "error"
-					return writeErr
-				}
-				return validateErr
+				return failPending(validateErr)
+			}
+			if pendingClientTool && (delivery == nil || len(delivery.Calls) == 0) {
+				frame = nil
+				return failPending(fmt.Errorf("native tool suffix has no validated client call"))
 			}
 		}
 		output := restoreNativeFrameToolNames(frame, data, names)
@@ -151,6 +178,8 @@ func relayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		}
 		if failure != nil {
 			pending = nil
+			pendingBytes = 0
+			pendingClientTool = false
 			buffering = false
 			frame = nil
 			if err := writeChunk(output); err != nil {
@@ -167,6 +196,8 @@ func relayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 			// A failed terminal is an exit frame, not a successful turn. Drop
 			// buffered tool events before relaying the failure.
 			pending = nil
+			pendingBytes = 0
+			pendingClientTool = false
 			buffering = false
 			frame = nil
 			if err := writeChunk(output); err != nil {
@@ -190,6 +221,9 @@ func relayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 			buffering = true
 			pending = append(pending, output)
 			pendingBytes += len(output)
+			if eventOK && nativeClientToolEvent(event, data) {
+				pendingClientTool = true
+			}
 			frame = nil
 		} else {
 			frame = nil
@@ -277,7 +311,7 @@ func sanitizeNativeFailureFrame(eventName, data string, classified executor.Clas
 			object["type"] = "response.failed"
 			encoded, err := json.Marshal(object)
 			if err == nil {
-				return "event: response.failed\ndata: " + string(encoded)
+				return "event: response.failed\ndata: " + string(encoded) + "\n\n"
 			}
 		}
 	}
@@ -293,7 +327,7 @@ func sanitizeNativeFailureFrame(eventName, data string, classified executor.Clas
 			"message": message,
 		},
 	})
-	return "event: error\ndata: " + string(encoded)
+	return "event: error\ndata: " + string(encoded) + "\n\n"
 }
 
 func publicNativeErrorCode(code string) string {
@@ -358,6 +392,38 @@ func frameMentionsToolName(data string, names map[string]translate.ResponseToolN
 // nativeToolEvent reports whether an upstream Responses event carries a tool
 // item or tool arguments. These frames must not reach the client until the
 // terminal response has passed canonical validation.
+func nativeClientToolEvent(event translate.ResponsesEvent, data string) bool {
+	switch event.Type {
+	case "response.function_call_arguments.delta",
+		"response.function_call_arguments.done",
+		"response.custom_tool_call_input.delta",
+		"response.custom_tool_call_input.done":
+		return true
+	}
+	var envelope struct {
+		Item struct {
+			Type string `json:"type"`
+		} `json:"item"`
+		Response struct {
+			Output []struct {
+				Type string `json:"type"`
+			} `json:"output"`
+		} `json:"response"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(data)), &envelope) != nil {
+		return false
+	}
+	if envelope.Item.Type == "function_call" || envelope.Item.Type == "custom_tool_call" {
+		return true
+	}
+	for _, item := range envelope.Response.Output {
+		if item.Type == "function_call" || item.Type == "custom_tool_call" {
+			return true
+		}
+	}
+	return false
+}
+
 func nativeToolEvent(event translate.ResponsesEvent, data string) bool {
 	switch event.Type {
 	case "response.function_call_arguments.delta",

@@ -154,8 +154,8 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader, requests ...toolca
 			if err != nil {
 				continue
 			}
-			if _, err := io.WriteString(writer, "data: "+string(encoded)+"\n\n"); err != nil {
-				return &StreamRelayWriteError{err: err}
+			if err := writeSSEString(writer, "data: "+string(encoded)+"\n\n"); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -241,9 +241,9 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader, requests ...toolca
 				stats = usage
 			}
 		}
-		if _, err := io.WriteString(writer, strings.Join(lines, "\n")+"\n\n"); err != nil {
+		if err := writeSSEString(writer, strings.Join(lines, "\n")+"\n\n"); err != nil {
 			stats.DownstreamTerminal, stats.FlushState = "error", "error"
-			return &StreamRelayWriteError{err: err}
+			return err
 		}
 		stats.SawDone = frameDone
 		if frameDone {
@@ -288,9 +288,9 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader, requests ...toolca
 			if err := flushToolArguments(); err != nil {
 				return stats, err
 			}
-			if _, err := io.WriteString(writer, "data: [DONE]\n\n"); err != nil {
+			if err := writeSSEString(writer, "data: [DONE]\n\n"); err != nil {
 				stats.DownstreamTerminal, stats.FlushState = "error", "error"
-				return stats, &StreamRelayWriteError{err: err}
+				return stats, err
 			}
 			stats.DownstreamDone = true
 			stats.DownstreamTerminal, stats.FlushState = "done", "ok"
@@ -350,8 +350,8 @@ func writeStructuredStreamError(writer io.Writer, err error) error {
 	if marshalErr != nil {
 		return marshalErr
 	}
-	if _, writeErr := io.WriteString(writer, "data: "+string(payload)+"\n\n"); writeErr != nil {
-		return &StreamRelayWriteError{err: writeErr}
+	if writeErr := writeSSEString(writer, "data: "+string(payload)+"\n\n"); writeErr != nil {
+		return writeErr
 	}
 	return nil
 }

@@ -195,7 +195,10 @@ func (h *streamHeartbeat) pump() {
 		case <-h.stop:
 			return
 		case <-ticker.C:
-			_, err := io.WriteString(h.w, ": keepalive\n\n")
+			n, err := h.w.Write([]byte(": keepalive\n\n"))
+			if err == nil && n < len(": keepalive\n\n") {
+				err = io.ErrShortWrite
+			}
 			if err == nil {
 				h.flusher.Flush()
 			}

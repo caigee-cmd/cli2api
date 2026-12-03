@@ -108,6 +108,17 @@ func TestNativeLimitsRejectSuffixBytesBeforeAppend(t *testing.T) {
 	}
 }
 
+func TestNativeLimitsRejectCompleteOutputSnapshotBytes(t *testing.T) {
+	request := nativeTestRequest(t, `[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`, "", nil)
+	limits := DefaultNativeLimits()
+	limits.MaxArgumentBytes = 8
+	turn := NewNativeTurn(request, limits)
+	done := `{"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":\"123456789\"}"}}`
+	if err := turn.Observe("response.output_item.done", []byte(done)); err == nil {
+		t.Fatal("oversized completed output item must be rejected")
+	}
+}
+
 func TestNativeLimitsRejectCallCount(t *testing.T) {
 	request := nativeTestRequest(t, `[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`, "", nil)
 	limits := DefaultNativeLimits()
