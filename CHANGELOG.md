@@ -3,6 +3,24 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.3 - 2026-12-03
+
+### English
+
+- Account cards show the first four quota rows by default. Expand the list to see the remaining rows, then collapse it again.
+- Doubao Work account cards read the daily task from the desktop campaign to show today's check-in status and streak even when the launch response omits the campaign group.
+- Kiro account cards show remaining and used credits under each quota bar, next to the used percentage.
+- The overview live panel no longer rebuilds its queue on a timer, so the console stays responsive while many requests are in flight.
+- A live poll that does not move a request updates the concurrency trace only. Slot flights, the sweep, and the glow stay as they are.
+
+### 中文
+
+- 账号卡片默认展示前四条额度。可以展开其余额度，也可以再次收起。
+- 豆包工作账号卡现在从电脑版活动的每日任务读取签到状态和连续天数，启动接口缺少活动编号时也能显示今天是否已签到。
+- Kiro 账号卡片在每条额度进度条下方显示剩余积分和已用积分，与已用百分比一起展示。
+- 总览实时面板不再按定时器重画队列，请求很多时控制台也不会卡住。
+- 一次轮询如果没有请求换槽，只更新并发走势。槽位飞入、扫光和光晕保持原样。
+
 ## 0.8.2 - 2026-12-02
 
 ### English
