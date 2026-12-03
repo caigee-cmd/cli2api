@@ -40,7 +40,9 @@ import {
   fetchLoginStatus,
   importAccount,
   loginWithPat,
+  pullAccountOverage,
   refreshAccount,
+  setAccountOverage,
   startDeviceLogin,
   updateAccount,
   type ProviderDescriptor,
@@ -551,6 +553,44 @@ export function AccountsPage() {
     })
   }
 
+  async function onPullOverage(id: string) {
+    toast({ id: `overage-${id}`, type: 'loading', title: t('overagePull') })
+    setBusy({ id, kind: 'overage-pull' })
+    try {
+      const refreshed = await pullAccountOverage(id)
+      setAccounts((current) => current.map((account) => account.id === id ? refreshed : account))
+      toast({ id: `overage-${id}`, type: 'success', title: t('toastOveragePulled') })
+    } catch (error) {
+      toast({
+        id: `overage-${id}`,
+        type: 'error',
+        title: t('toastFailed'),
+        description: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function onToggleOverage(id: string, enabled: boolean) {
+    toast({ id: `overage-${id}`, type: 'loading', title: t('overageTitle') })
+    setBusy({ id, kind: 'overage-switch' })
+    try {
+      const refreshed = await setAccountOverage(id, enabled)
+      setAccounts((current) => current.map((account) => account.id === id ? refreshed : account))
+      toast({ id: `overage-${id}`, type: 'success', title: t(enabled ? 'toastOverageOn' : 'toastOverageOff') })
+    } catch (error) {
+      toast({
+        id: `overage-${id}`,
+        type: 'error',
+        title: t('toastFailed'),
+        description: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      setBusy(null)
+    }
+  }
+
   async function onRefreshAccount(id: string) {
     toast({ id: `refresh-${id}`, type: 'loading', title: t('toastRefreshingAccount') })
     setBusy({ id, kind: 'refresh' })
@@ -1019,6 +1059,9 @@ export function AccountsPage() {
             onEdit={() => setEditId(account.id)}
             onToggleAuthPanel={() => setAuthPanelId((current) => current === account.id ? null : account.id)}
             onViewModels={() => setModelsId(account.id)}
+            onPullOverage={account.provider === 'kiro' ? () => void onPullOverage(account.id) : undefined}
+            onToggleOverage={account.provider === 'kiro' ? (enabled) => void onToggleOverage(account.id, enabled) : undefined}
+            overageWritable={account.overage_writable !== false}
           />
         ))}
       </section>

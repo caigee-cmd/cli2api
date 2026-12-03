@@ -406,6 +406,9 @@ func (r *fakeRuntime) CheckinAll(context.Context, bool, bool) ([]accounts.Checki
 func (r *fakeRuntime) ClaimStudentCredit(context.Context, string) (providers.CheckinResult, error) {
 	return providers.CheckinResult{Status: "success"}, nil
 }
+func (r *fakeRuntime) SyncOverage(context.Context, string, *bool) (accounts.AccountView, error) {
+	return accounts.AccountView{}, nil
+}
 func (r *fakeRuntime) ReloadProxyURL(_ context.Context, value string) error {
 	r.log.add("runtime.ReloadProxyURL")
 	r.proxyURL = value

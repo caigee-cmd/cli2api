@@ -44,6 +44,9 @@ func (r *providerTestRuntime) CheckinAll(context.Context, bool, bool) ([]account
 func (r *providerTestRuntime) ClaimStudentCredit(context.Context, string) (providers.CheckinResult, error) {
 	return providers.CheckinResult{Status: "success"}, nil
 }
+func (r *providerTestRuntime) SyncOverage(context.Context, string, *bool) (accounts.AccountView, error) {
+	return accounts.AccountView{}, nil
+}
 func (r *providerTestRuntime) ReloadProxyURL(context.Context, string) error { return nil }
 func (r *providerTestRuntime) ReplaceProxyAPIKey(context.Context, string) error {
 	return nil
