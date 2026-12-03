@@ -260,6 +260,22 @@ func FuzzNativeTurnNeverDeliversAnOmittedVisibleCall(f *testing.F) {
 	})
 }
 
+func TestNativeDeliveryContainsFinalIdentityAndFullArguments(t *testing.T) {
+	request := nativeTestRequest(t, `[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}]`, "", nil)
+	turn := NewNativeTurn(request)
+	if err := turn.Observe("response.output_item.added", []byte(`{"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","name":"lookup","arguments":""}}`)); err != nil {
+		t.Fatal(err)
+	}
+	terminal := `[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":\"ok\"}"}]`
+	delivery, err := turn.Finish(nativeTerminalResponse(terminal), "stop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(delivery.Calls) != 1 || delivery.Calls[0].CallID != "call_1" || delivery.Calls[0].Arguments != `{"q":"ok"}` {
+		t.Fatalf("delivery lost final identity/arguments: %+v", delivery.Calls)
+	}
+}
+
 func BenchmarkNativeTurnFinish(b *testing.B) {
 	request, err := ParseRequest(ProtocolResponses,
 		json.RawMessage(`[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`), nil, nil, RepairSafe)

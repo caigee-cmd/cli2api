@@ -1072,6 +1072,22 @@ func (t *NativeTurn) reconcileNativeCall(call *nativeCall, terminal nativeTermin
 	if call.outputIndex != nil && *call.outputIndex != terminal.outputIndex {
 		return fmt.Errorf("native tool call %q is at output index %d in the stream but %d in the terminal response", call.name, *call.outputIndex, terminal.outputIndex)
 	}
+	if call.itemID == "" {
+		call.itemID = terminal.itemID
+	}
+	if call.callID == "" {
+		call.callID = terminal.callID
+	}
+	if call.itemType == "" {
+		call.itemType = terminal.itemType
+	}
+	if call.namespace == "" {
+		call.namespace = terminal.namespace
+	}
+	if call.outputIndex == nil {
+		index := terminal.outputIndex
+		call.outputIndex = &index
+	}
 	if call.itemType == "custom_tool_call" {
 		if call.completed {
 			if call.input != terminal.input {
@@ -1080,17 +1096,17 @@ func (t *NativeTurn) reconcileNativeCall(call *nativeCall, terminal nativeTermin
 		} else if !strings.HasPrefix(terminal.input, call.input) {
 			return fmt.Errorf("native custom tool call %q visible input is not a prefix of the terminal input", call.name)
 		}
+		call.input = terminal.input
 		return nil
 	}
 	if call.completed {
 		if call.arguments != "" && !semanticJSONEqual(call.arguments, terminal.arguments) {
 			return fmt.Errorf("native tool call %q completed with arguments different from the terminal snapshot", call.name)
 		}
-		return nil
-	}
-	if !strings.HasPrefix(terminal.arguments, call.arguments) {
+	} else if !strings.HasPrefix(terminal.arguments, call.arguments) {
 		return fmt.Errorf("native tool call %q visible arguments are not a prefix of the terminal arguments", call.name)
 	}
+	call.arguments = terminal.arguments
 	return nil
 }
 
