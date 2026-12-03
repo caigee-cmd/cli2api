@@ -120,6 +120,19 @@ func TestClassifyRateLimitHonorsRetryAfter(t *testing.T) {
 	}
 }
 
+func TestClassifyErrorDoesNotCoolKiroServerToolRejection(t *testing.T) {
+	got := ClassifyError(&providers.Error{
+		Kind:    KindInvalidRequest,
+		Status:  400,
+		Code:    "invalid_request",
+		Type:    "invalid_request_error",
+		Message: "kiro does not support Anthropic server tools: computer_20250124",
+	})
+	if got.Kind != KindInvalidRequest || got.Failover || got.Cooldown != 0 || got.Status != 400 {
+		t.Fatalf("server tool rejection must stay on the request, got %+v", got)
+	}
+}
+
 func TestClassifyErrorClampsProviderRateLimitCooldown(t *testing.T) {
 	got := ClassifyError(&providers.Error{
 		Kind: KindRateLimit, Status: 429, Message: "slow down", RetryAfter: 5 * time.Second,

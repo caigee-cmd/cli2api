@@ -3,8 +3,10 @@ package kiro
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 	"github.com/google/uuid"
@@ -399,6 +401,99 @@ func (a assistantTurn) responses(includeReasoning bool) []map[string]any {
 		})
 	}
 	return items
+}
+
+// omitUnsupportedServerTools removes Anthropic server web search from a Kiro
+// request. Kiro has no server_tool_use result block, and offering the tool as
+// a client function makes the caller wait for an execution it will not run.
+func omitUnsupportedServerTools(req translate.ChatRequest) translate.ChatRequest {
+	dropped := false
+	kept := make([]string, 0, len(req.AnthropicServerTools))
+	for _, kind := range req.AnthropicServerTools {
+		if droppedServerTool(kind) {
+			dropped = true
+			continue
+		}
+		kept = append(kept, kind)
+	}
+	if !dropped {
+		return req
+	}
+	req.AnthropicServerTools = kept
+	req.Tools = withoutFunctionNamed(req.Tools, webSearchClientName)
+	req.ToolChoice = withoutMissingToolChoice(req.Tools, req.ToolChoice)
+	return req
+}
+
+func droppedServerTool(kind string) bool {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	return kind == webSearchClientName || strings.HasPrefix(kind, webSearchClientName+"_")
+}
+
+func unsupportedServerToolsError(kinds []string) error {
+	return &providers.Error{
+		Kind:    accounts.KindInvalidRequest,
+		Status:  http.StatusBadRequest,
+		Code:    "invalid_request",
+		Type:    "invalid_request_error",
+		Message: "kiro does not support Anthropic server tools: " + strings.Join(kinds, ", "),
+	}
+}
+
+func withoutFunctionNamed(raw json.RawMessage, name string) json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var tools []json.RawMessage
+	if json.Unmarshal(raw, &tools) != nil {
+		return raw
+	}
+	kept := make([]json.RawMessage, 0, len(tools))
+	for _, tool := range tools {
+		if functionToolName(tool) == name || hostedWebSearchTool(tool) {
+			continue
+		}
+		kept = append(kept, tool)
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func functionToolName(raw json.RawMessage) string {
+	var tool openAITool
+	if json.Unmarshal(raw, &tool) != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(tool.Function.Name))
+}
+
+func hostedWebSearchTool(raw json.RawMessage) bool {
+	var tool struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &tool) != nil {
+		return false
+	}
+	return isHostedWebSearch(tool.Type)
+}
+
+// withoutMissingToolChoice drops a choice that named the removed search tool,
+// and drops any choice once no tools remain.
+func withoutMissingToolChoice(tools, choice json.RawMessage) json.RawMessage {
+	if len(tools) == 0 || string(tools) == "null" || string(tools) == "[]" {
+		return nil
+	}
+	kind, name := openAIToolChoice(choice)
+	if kind == "tool" && strings.EqualFold(strings.TrimSpace(name), webSearchClientName) {
+		return nil
+	}
+	return choice
 }
 
 func toolsFrom(raw json.RawMessage) ([]toolSpec, error) {
