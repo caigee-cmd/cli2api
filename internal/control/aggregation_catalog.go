@@ -6,11 +6,38 @@ import (
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 type AggregationLister interface {
 	List(ctx context.Context) ([]accounts.Aggregation, error)
+}
+
+// aggregateCatalogSnapshot uses the same copy-on-write snapshot as dispatch
+// when backed by the control facade. Lightweight listers may supply one list.
+func aggregateCatalogSnapshot(ctx context.Context, lister AggregationLister) (map[string]accounts.Aggregation, error) {
+	if lister == nil {
+		return nil, nil
+	}
+	if source, ok := lister.(interface {
+		Catalog(context.Context) (map[string]accounts.Aggregation, error)
+	}); ok {
+		return source.Catalog(ctx)
+	}
+	aggs, err := lister.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	catalog := make(map[string]accounts.Aggregation, len(aggs))
+	for _, agg := range aggs {
+		catalog[logicalCatalogID(agg.ID)] = agg
+	}
+	return catalog, nil
+}
+
+func logicalCatalogID(id string) string {
+	return strings.ToLower(strings.TrimSpace(id))
 }
 
 // aggregationCatalogMember is one configured member resolved to the catalog
@@ -65,51 +92,116 @@ var inheritedAggregationFields = []string{
 // The catalog slices passed in/out are plain value maps, so this never mutates
 // the shared catalog cache.
 func MergeAggregationModels(ctx context.Context, lister AggregationLister, models []map[string]any) []map[string]any {
-	if lister == nil || len(models) == 0 {
-		return models
-	}
-	aggs, err := lister.List(ctx)
-	if err != nil || len(aggs) == 0 {
-		return models
-	}
+	return MergeAggregationModelsForIdentity(ctx, lister, models, auth.Identity{}, nil)
+}
 
+// MergeAggregationModelsForIdentity also checks live account policy when a
+// pool snapshot is supplied. A nil pool means the caller has no live view.
+func MergeAggregationModelsForIdentity(ctx context.Context, lister AggregationLister, models []map[string]any, identity auth.Identity, pool []AccountModelAllow) []map[string]any {
+	if len(models) == 0 {
+		return models
+	}
+	catalog, err := aggregateCatalogSnapshot(ctx, lister)
+	if err != nil || len(catalog) == 0 {
+		return models
+	}
+	view := buildAggregationCatalog(models, catalog, identity, pool)
+	out := make([]map[string]any, 0, len(models)+len(view.entries))
+	for _, model := range models {
+		id, _ := model["id"].(string)
+		key := logicalCatalogID(id)
+		if !view.shadowed[key] && !view.members[key] {
+			out = append(out, model)
+		}
+	}
+	out = append(out, view.entries...)
+	sortAggregationCatalog(out)
+	return out
+}
+
+// AggregationKeyModelEntries publishes logical entries and unshadowed public
+// aliases. Both group visibility and name ownership use the same snapshot,
+// including enabled groups that a key cannot currently route to.
+func AggregationKeyModelEntries(ctx context.Context, lister AggregationLister, models []map[string]any, identity auth.Identity, pool []AccountModelAllow) []map[string]any {
+	catalog, err := aggregateCatalogSnapshot(ctx, lister)
+	if err != nil {
+		// Without the logical namespace, an alias cannot be safely advertised.
+		return []map[string]any{}
+	}
+	view := buildAggregationCatalog(models, catalog, identity, pool)
+	out := view.entries
+	for _, alias := range AggregateModelEntries(models, identity, pool) {
+		id, _ := alias["id"].(string)
+		if !view.shadowed[logicalCatalogID(id)] {
+			out = append(out, alias)
+		}
+	}
+	sortAggregationCatalog(out)
+	return out
+}
+
+type aggregationCatalogView struct {
+	entries  []map[string]any
+	shadowed map[string]bool
+	members  map[string]bool
+}
+
+func buildAggregationCatalog(models []map[string]any, catalog map[string]accounts.Aggregation, identity auth.Identity, pool []AccountModelAllow) aggregationCatalogView {
+	view := aggregationCatalogView{
+		entries:  make([]map[string]any, 0, len(catalog)),
+		shadowed: make(map[string]bool, len(catalog)),
+		members:  make(map[string]bool),
+	}
+	if len(catalog) == 0 {
+		return view
+	}
 	index := aggregationCatalogIndex(models)
-	hidden := map[string]bool{}
-	entries := make([]map[string]any, 0, len(aggs))
-	for _, agg := range aggs {
-		if !agg.Enabled || len(agg.Members) == 0 {
+	scope := aggregationCatalogScope{identity: identity, aggregationOnly: identity.ModelAggregation && accounts.IsAggregationOnly(identity.AllowedProviders)}
+	if pool != nil {
+		scope.byProvider = make(map[string][]AccountModelAllow)
+		for _, account := range pool {
+			provider := accounts.NormalizeProviderFamily(account.Provider)
+			if scope.allows(provider, account.Region) {
+				scope.byProvider[provider] = append(scope.byProvider[provider], account)
+			}
+		}
+	}
+	for _, agg := range catalog {
+		if !agg.Enabled || logicalCatalogID(agg.ID) == "" {
 			continue
 		}
-		members := resolveAggregationCatalogMembers(agg, index)
+		if provider, _, _ := accounts.SplitProviderModelPrefix(agg.ID); provider != "" {
+			// A legacy name using a reserved prefix routes directly, not here.
+			continue
+		}
+		// The runtime looks up the enabled logical ID before raw models.
+		// Avoid listing a duplicate or falsely advertising a shadowed model.
+		view.shadowed[logicalCatalogID(agg.ID)] = true
+		current, err := accounts.PipelineCatalogMembers(agg, catalog)
+		if err != nil {
+			continue
+		}
+		agg.Members = current
+		members := scope.resolveMembers(agg, index)
 		if len(members) == 0 {
 			// Every member is filtered out by the caller's provider policy. Do
 			// not advertise a logical ID that cannot route to any real model.
 			continue
 		}
 		for _, member := range members {
-			hidden[member.id] = true
+			view.members[logicalCatalogID(member.id)] = true
 		}
-		entries = append(entries, buildAggregationEntry(agg, members))
+		view.entries = append(view.entries, buildAggregationEntry(agg, members))
 	}
-	if len(entries) == 0 && len(hidden) == 0 {
-		return models
-	}
+	return view
+}
 
-	out := make([]map[string]any, 0, len(models)-len(hidden)+len(entries))
-	for _, model := range models {
-		id, _ := model["id"].(string)
-		if hidden[id] {
-			continue
-		}
-		out = append(out, model)
-	}
-	out = append(out, entries...)
-	sort.SliceStable(out, func(i, j int) bool {
-		left, _ := out[i]["id"].(string)
-		right, _ := out[j]["id"].(string)
+func sortAggregationCatalog(models []map[string]any) {
+	sort.SliceStable(models, func(i, j int) bool {
+		left, _ := models[i]["id"].(string)
+		right, _ := models[j]["id"].(string)
 		return left < right
 	})
-	return out
 }
 
 // aggregationCatalogIndex groups catalog rows by (provider family, canonical
@@ -122,7 +214,8 @@ func aggregationCatalogIndex(models []map[string]any) map[string][]map[string]an
 		if strings.TrimSpace(id) == "" {
 			continue
 		}
-		key := aggregationCatalogKey(modelEntryProvider(model), modelAllowKey(id))
+		provider := modelEntryProvider(model)
+		key := aggregationCatalogKey(provider, id)
 		if key == "" {
 			continue
 		}
@@ -131,34 +224,85 @@ func aggregationCatalogIndex(models []map[string]any) map[string][]map[string]an
 	return index
 }
 
-func aggregationCatalogKey(provider, modelKey string) string {
-	provider = accounts.NormalizeProviderFamily(provider)
-	if provider == "" || modelKey == "" {
+func aggregationCatalogKey(provider, model string) string {
+	if model = modelAllowKey(provider, model); model == "" {
 		return ""
 	}
-	return provider + "\x00" + modelKey
+	return provider + "\x00" + model
 }
 
-func resolveAggregationCatalogMembers(agg accounts.Aggregation, index map[string][]map[string]any) []aggregationCatalogMember {
+type aggregationCatalogScope struct {
+	identity        auth.Identity
+	aggregationOnly bool
+	byProvider      map[string][]AccountModelAllow
+}
+
+func (s aggregationCatalogScope) allows(provider, region string) bool {
+	return s.aggregationOnly || s.identity.AllowsProviderRegion(provider, region)
+}
+
+func (s aggregationCatalogScope) resolveMembers(agg accounts.Aggregation, index map[string][]map[string]any) []aggregationCatalogMember {
 	resolved := make([]aggregationCatalogMember, 0, len(agg.Members))
 	for _, member := range agg.Members {
-		key := aggregationCatalogKey(member.Provider, modelAllowKey(member.Model))
-		if key == "" {
+		provider := accounts.NormalizeProviderFamily(member.Provider)
+		model := modelAllowKey(provider, member.Model)
+		if model == "" || (!s.aggregationOnly && !s.identity.AllowsProvider(provider)) {
 			continue
 		}
-		for _, candidate := range index[key] {
-			if member.Region != "" && !accountServesRegion(member.Region, EntryModelRegions(candidate)) {
+		if s.byProvider == nil {
+			for _, candidate := range index[provider+"\x00"+model] {
+				if member.Region != "" {
+					if !s.allows(provider, member.Region) || !accountServesRegion(member.Region, catalogEntryRegions(candidate, provider)) {
+						continue
+					}
+				} else if !s.aggregationOnly && !identityAllowsAnyModelRegion(s.identity, candidate) {
+					continue
+				}
+				id, _ := candidate["id"].(string)
+				resolved = append(resolved, aggregationCatalogMember{id: id, entry: candidate})
+			}
+			continue
+		}
+		// Resolve the member, its alias target and the row through the same
+		// account. A provider-wide catalog row cannot authorize a different
+		// region or account, and a display alias cannot prove model support.
+		targets := make(map[string][]string)
+		for _, account := range s.byProvider[provider] {
+			region := accounts.NormalizeRegion(account.Region)
+			if (member.AccountID != "" && member.AccountID != account.AccountID) ||
+				(member.Region != "" && accounts.NormalizeRegion(member.Region) != region) ||
+				!accountServesModel(account, model) ||
+				(account.CanRouteModel != nil && !account.CanRouteModel(member.Model)) {
 				continue
 			}
-			id, _ := candidate["id"].(string)
-			if strings.TrimSpace(id) == "" {
-				continue
+			target := model
+			if alias := account.Aliases[model]; alias != "" {
+				target = accounts.CanonicalModelID(alias)
 			}
-			// A region-wide member can fail over to the same model in several
-			// regions. Keep every candidate so the advertised capability
-			// intersection covers all of them. IDs may repeat across those
-			// rows; the hidden set below deduplicates them.
-			resolved = append(resolved, aggregationCatalogMember{id: id, entry: candidate})
+			targets[target] = append(targets[target], region)
+		}
+		keys := make([]string, 0, len(targets))
+		for target := range targets {
+			keys = append(keys, target)
+		}
+		sort.Strings(keys)
+		for _, target := range keys {
+			for _, candidate := range index[provider+"\x00"+target] {
+				if alias, _ := candidate["alias_of"].(string); alias != "" {
+					continue
+				}
+				for _, region := range targets[target] {
+					if !accountServesRegion(region, catalogEntryRegions(candidate, provider)) {
+						continue
+					}
+					id, _ := candidate["id"].(string)
+					if target != model {
+						id = model // hide the configured alias, not its underlying row
+					}
+					resolved = append(resolved, aggregationCatalogMember{id: id, entry: candidate})
+					break
+				}
+			}
 		}
 	}
 	return resolved

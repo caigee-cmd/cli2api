@@ -120,55 +120,111 @@ func NormalizeAggregationStrategy(value string) AggregationStrategy {
 	}
 }
 
+// SplitProviderModelPrefix separates the gateway's reserved provider selector
+// from a model ID. The remaining model may itself have slash-separated parts.
+// Prefixes are case-sensitive; lookup in the registry alone is not.
+func SplitProviderModelPrefix(model string) (provider, region, bare string) {
+	model = strings.TrimSpace(model)
+	prefix, bare, found := strings.Cut(model, "/")
+	if !found {
+		return "", "", model
+	}
+	family := func(segment string) string {
+		descriptor, ok := providers.Get(segment)
+		if ok && (segment == descriptor.ID || segment == "muse") {
+			return descriptor.ID
+		}
+		return ""
+	}
+	if provider = family(prefix); provider != "" {
+		return provider, "", bare
+	}
+	if i := strings.LastIndexByte(prefix, '-'); i >= 0 {
+		switch prefix[i+1:] {
+		case "cn":
+			region = "cn"
+		case "gl":
+			region = "global"
+		case "auto":
+			// No explicit region pin.
+		default:
+			return "", "", model
+		}
+		if provider = family(prefix[:i]); provider != "" {
+			return provider, region, bare
+		}
+	}
+	return "", "", model
+}
+
 // BareAggregationModel strips a provider or provider-region prefix that
 // belongs to this member. A foreign prefix stays intact.
 func BareAggregationModel(provider, region, model string) string {
-	return normalizeAggregationModel(provider, region, model)
+	bare, _ := splitAggregationTarget(provider, region, model)
+	return bare
 }
 
-// normalizeAggregationModel stores the concrete upstream model without the
-// provider or provider-region prefix a client-facing model list may have
-// added. A foreign prefix, including Command's org-scoped ids, stays intact.
-// An empty provider does not inherit the qoder default, so an unnamed member
-// cannot strip a qoder/ prefix by accident.
-
-func normalizeAggregationModel(provider, region, model string) string {
+// splitAggregationTarget recognizes a prefix belonging to the target's own
+// provider. A foreign prefix, including Command's org-scoped IDs, stays intact.
+// The region result is a hard pin implied by an explicit region qualifier.
+func splitAggregationTarget(provider, region, model string) (bare, impliedRegion string) {
 	model = strings.TrimSpace(model)
-	if model == "" {
-		return ""
-	}
 	first, rest, found := strings.Cut(model, "/")
-	if !found {
-		return model
-	}
-	candidate := strings.ToLower(strings.TrimSpace(first))
 	raw := strings.ToLower(strings.TrimSpace(provider))
-	if raw == "" || strings.TrimSpace(rest) == "" {
-		return model
+	rest = strings.TrimSpace(rest)
+	if !found || raw == "" || rest == "" {
+		return model, ""
 	}
+	prefix := strings.ToLower(strings.TrimSpace(first))
 	family := NormalizeProviderFamily(raw)
-	names := []string{family}
-	if raw != family {
-		names = append(names, raw)
+	sameFamily := func(name string) bool {
+		return name != "" && NormalizeProviderFamily(name) == family
 	}
-	region = strings.ToLower(strings.TrimSpace(region))
-	for _, name := range names {
-		if name == "" {
-			continue
-		}
-		if candidate == name || (region != "" && candidate == name+"-"+region) {
-			return strings.TrimSpace(rest)
-		}
-		for _, suffix := range []string{"-cn", "-gl", "-global", "-auto"} {
-			if candidate == name+suffix {
-				return strings.TrimSpace(rest)
+	if sameFamily(prefix) {
+		return rest, ""
+	}
+	if i := strings.LastIndexByte(prefix, '-'); i >= 0 && sameFamily(prefix[:i]) {
+		switch suffix := prefix[i+1:]; suffix {
+		case "cn", "gl", "global":
+			return rest, NormalizeRegion(suffix)
+		case "auto":
+			return rest, ""
+		default:
+			// Legacy explicit region spelling (e.g. opencode-go). Do not
+			// infer unrecognized region qualifiers without a matching pin.
+			if suffix != "" && suffix == strings.ToLower(strings.TrimSpace(region)) {
+				return rest, ""
 			}
 		}
 	}
-	return model
+	return model, ""
 }
 
-func normalizeAggregationMembers(members []AggregationMember) ([]AggregationMember, error) {
+func normalizeAggregationTarget(provider, region, model string) (bare, targetRegion string, err error) {
+	region = strings.ToLower(strings.TrimSpace(region))
+	bare = strings.TrimSpace(model)
+	// Remove all own-provider wrappers in one pass so serializing and parsing
+	// a document again cannot discover a different model or region.
+	for {
+		next, impliedRegion := splitAggregationTarget(provider, region, bare)
+		if next == bare {
+			return bare, region, nil
+		}
+		if impliedRegion != "" {
+			if region == "" || region == "auto" {
+				region = impliedRegion
+			} else if NormalizeRegion(region) != impliedRegion {
+				return "", "", fmt.Errorf("model %q specifies region %q, which conflicts with region %q", strings.TrimSpace(model), impliedRegion, region)
+			}
+		}
+		bare = next
+	}
+}
+
+// normalizeAggregationMembers validates and orders the compatibility member
+// list. Normalize targets on flat writes; a pipeline has already normalized
+// its own leaves and may contain unchanged flat members from a legacy child.
+func normalizeAggregationMembers(members []AggregationMember, normalizeTargets bool) ([]AggregationMember, error) {
 	if len(members) == 0 {
 		return nil, fmt.Errorf("aggregation requires at least one member")
 	}
@@ -184,6 +240,13 @@ func normalizeAggregationMembers(members []AggregationMember) ([]AggregationMemb
 		accountID := strings.TrimSpace(member.AccountID)
 		if provider == "" || model == "" {
 			return nil, fmt.Errorf("aggregation member requires provider and model")
+		}
+		if normalizeTargets {
+			var err error
+			model, region, err = normalizeAggregationTarget(provider, region, model)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if len(accountID) > 256 {
 			return nil, fmt.Errorf("aggregation member account id is too long")
@@ -318,6 +381,15 @@ func PrepareCreateAggregation(input CreateAggregation) (CreateAggregation, error
 	if !validAggregationID(id) {
 		return CreateAggregation{}, fmt.Errorf("aggregation id required (lowercase letters, digits, '-' and '/')")
 	}
+	if strings.HasPrefix(id, "/") || strings.HasSuffix(id, "/") || strings.Contains(id, "//") {
+		return CreateAggregation{}, fmt.Errorf("aggregation id must not contain an empty path segment")
+	}
+	if id == "new" {
+		return CreateAggregation{}, fmt.Errorf("aggregation id %q uses a reserved editor path", id)
+	}
+	if provider, _, _ := SplitProviderModelPrefix(id); provider != "" {
+		return CreateAggregation{}, fmt.Errorf("aggregation id %q uses a reserved provider prefix", id)
+	}
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
 		name = id
@@ -327,7 +399,7 @@ func PrepareCreateAggregation(input CreateAggregation) (CreateAggregation, error
 	}
 	var members []AggregationMember
 	if strings.TrimSpace(input.Document) == "" {
-		normalized, err := normalizeAggregationMembers(input.Members)
+		normalized, err := normalizeAggregationMembers(input.Members, true)
 		if err != nil {
 			return CreateAggregation{}, err
 		}
@@ -391,7 +463,7 @@ func ApplyAggregationUpdate(current Aggregation, input UpdateAggregation) (Aggre
 		current.Document = strings.TrimSpace(*input.Document)
 	}
 	if input.Members != nil && strings.TrimSpace(current.Document) == "" {
-		members, err := normalizeAggregationMembers(*input.Members)
+		members, err := normalizeAggregationMembers(*input.Members, true)
 		if err != nil {
 			return Aggregation{}, err
 		}

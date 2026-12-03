@@ -55,10 +55,8 @@ const maxConcurrentProbeAttempts = 8
 var probeAttemptSem = make(chan struct{}, maxConcurrentProbeAttempts)
 
 // ProbeModel checks publicModel against every currently routable account. It
-// reuses normal routing and provider adapters, but caps output at one token so
-// a full account/model matrix check stays cheap. Unlike a chat failover loop,
-// it never stops after the first working account: the operator needs to know
-// which accounts actually serve the model.
+// uses the pool's availability checks and caps output at one token. Each
+// account is checked independently of the request router and its feedback.
 func (e ChatExecutor) ProbeModel(ctx context.Context, publicModel string) ProbeModelResult {
 	result := ProbeModelResult{Model: publicModel, Accounts: []ProbeAccountResult{}}
 	publicModel = strings.TrimSpace(publicModel)
@@ -86,89 +84,44 @@ func (e ChatExecutor) ProbeModel(ctx context.Context, publicModel string) ProbeM
 	// bare when it is on. Resolve prefixes while allowing both; explicit
 	// region prefixes still pin the route.
 	providerFilter, modelRegion := ResolveProviderFilter(&request, true)
-	routeModel := request.Model
-	regionFilter := regionFilterFromContext(probeCtx)
+	regionFilter := strings.TrimSpace(regionFilterFromContext(probeCtx))
 	if regionFilter == "" {
 		regionFilter = modelRegion
+	} else if modelRegion != "" && NormalizeRegion(regionFilter) != modelRegion {
+		result.Message = "no accounts available"
+		return result
 	}
-	allowed := allowedProvidersFrom(probeCtx)
-
-	items := e.probeAccounts(providerFilter, regionFilter, routeModel, allowed)
+	q := RouteQuery{
+		PublicModel:      request.Model,
+		ProviderFilter:   providerFilter,
+		RegionFilter:     regionFilter,
+		AllowedProviders: allowedProvidersFrom(probeCtx),
+	}
+	// Take a read-only snapshot of the matrix, excluding accounts that are
+	// already cooling or busy. Each row is rechecked before dispatch.
+	items := e.Pool.ReadyItems(q)
 	if len(items) == 0 {
 		result.Message = "no accounts available"
 		return result
 	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Provider != items[j].Provider {
+			return items[i].Provider < items[j].Provider
+		}
+		return items[i].ID < items[j].ID
+	})
 
 	started := time.Now()
 	firstOK := -1
-	firstFailure := -1
-probeAccountsLoop:
-	for _, item := range items {
-		// If the operator request (or the batch deadline) is gone, stop making
-		// new upstream calls instead of marking every remaining account as a
-		// client cancellation.
-		if err := probeCtx.Err(); err != nil {
+	for _, candidate := range items {
+		accountResult, checked := e.probeAccount(probeCtx, ctx, q, candidate, request)
+		if !checked {
 			break
 		}
-		accountResult := ProbeAccountResult{
-			AccountID: item.ID,
-			Provider:  firstNonEmpty(item.Provider, providerFilter),
-			Region:    item.Region,
-		}
-		if !e.acquireInFlight("", item.ID) {
-			accountResult.Code = "account_busy"
-			accountResult.Kind = accounts.KindRateLimit
-			accountResult.Message = "account is at capacity"
-			result.Accounts = append(result.Accounts, accountResult)
-			if firstFailure < 0 {
-				firstFailure = len(result.Accounts) - 1
-			}
-			continue
-		}
-		// Bound the number of simultaneous live calls across all probe batches.
-		select {
-		case probeAttemptSem <- struct{}{}:
-		case <-probeCtx.Done():
-			e.releaseInFlight("", item.ID)
-			break probeAccountsLoop
-		}
-		accountStarted := time.Now()
-		accountCtx, accountCancel := context.WithTimeout(probeCtx, 15*time.Second)
-		probeErr := e.probeModelAttempt(accountCtx, item, request)
-		// Capture the deadline state before cancel(): cancel() always sets Err()
-		// to Canceled, which would hide a genuine probe-owned timeout.
-		accountTimedOut := errors.Is(accountCtx.Err(), context.DeadlineExceeded)
-		accountCancel()
-		<-probeAttemptSem
-		e.releaseInFlight("", item.ID)
-		accountResult.LatencyMS = int(time.Since(accountStarted).Milliseconds())
-		if probeErr == nil {
-			accountResult.OK = true
-			accountResult.Status = http.StatusOK
-			result.Accounts = append(result.Accounts, accountResult)
-			if firstOK < 0 {
-				firstOK = len(result.Accounts) - 1
-			}
-			continue
-		}
-		// A deadline owned by this probe is an upstream timeout, not a client
-		// cancellation. Only a cancelled parent request is a real cancellation.
-		if errors.Is(probeErr, context.DeadlineExceeded) && ctx.Err() == nil && accountTimedOut {
-			accountResult.Status = http.StatusBadGateway
-			accountResult.Code = "probe_timeout"
-			accountResult.Kind = accounts.KindUnavailable
-			accountResult.Message = "upstream probe timed out"
-		} else {
-			classified := classifyProbeError(probeErr)
-			accountResult.Status = classified.Status
-			accountResult.Code = classified.Code
-			accountResult.Kind = classified.Kind
-			accountResult.Message = classified.Message
+		if accountResult.OK && firstOK < 0 {
+			firstOK = len(result.Accounts)
 		}
 		result.Accounts = append(result.Accounts, accountResult)
-		if firstFailure < 0 {
-			firstFailure = len(result.Accounts) - 1
-		}
 	}
 
 	result.AttemptCount = len(result.Accounts)
@@ -181,8 +134,8 @@ probeAccountsLoop:
 		result.LatencyMS = okAccount.LatencyMS
 		return result
 	}
-	if firstFailure >= 0 {
-		failed := result.Accounts[firstFailure]
+	if len(result.Accounts) > 0 {
+		failed := result.Accounts[0]
 		result.Status = failed.Status
 		result.Code = failed.Code
 		result.Kind = failed.Kind
@@ -191,30 +144,106 @@ probeAccountsLoop:
 	return result
 }
 
-// probeAccounts enumerates every currently routable account for the model.
-// It uses a read-only Pool snapshot so probing never advances rotation cursors,
-// region latches, or weight counters used by live traffic.
-func (e ChatExecutor) probeAccounts(providerFilter, regionFilter, publicModel string, allowed []string) []Item {
-	if e.Pool == nil {
-		return nil
+// probeAccount returns false if the batch stops before checking this row.
+func (e ChatExecutor) probeAccount(ctx, parentCtx context.Context, q RouteQuery, candidate Item, request translate.ChatRequest) (ProbeAccountResult, bool) {
+	if ctx.Err() != nil {
+		return ProbeAccountResult{}, false
 	}
-	q := RouteQuery{
-		PublicModel:      publicModel,
-		ProviderFilter:   providerFilter,
-		RegionFilter:     regionFilter,
-		AllowedProviders: allowed,
+	// Wait for the shared probe limit before occupying an account slot.
+	select {
+	case probeAttemptSem <- struct{}{}:
+	case <-ctx.Done():
+		return ProbeAccountResult{}, false
 	}
-	items := e.Pool.RoutableItems(q)
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].Provider != items[j].Provider {
-			return items[i].Provider < items[j].Provider
+	defer func() { <-probeAttemptSem }()
+
+	item, busy := e.Pool.reserveProbeAccount(ctx, candidate.ID, q)
+	if item.ID == "" {
+		if ctx.Err() != nil {
+			return ProbeAccountResult{}, false
 		}
-		return items[i].ID < items[j].ID
-	})
-	return items
+		result := ProbeAccountResult{
+			AccountID: candidate.ID,
+			Provider:  firstNonEmpty(candidate.Provider, q.ProviderFilter),
+			Region:    candidate.Region,
+		}
+		if busy {
+			result.Code = "account_busy"
+			result.Kind = accounts.KindRateLimit
+			result.Message = "account is at capacity"
+		} else {
+			result.Status = http.StatusServiceUnavailable
+			result.Code = "account_unavailable"
+			result.Kind = accounts.KindUnavailable
+			result.Message = "account is no longer available for this model"
+		}
+		return result, true
+	}
+	defer e.Pool.Release(item.ID)
+
+	started := time.Now()
+	accountCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if accountCtx.Err() != nil {
+		return ProbeAccountResult{}, false
+	}
+	probeErr := e.probeModelAttempt(accountCtx, item, request)
+	result := ProbeAccountResult{
+		AccountID: item.ID,
+		Provider:  firstNonEmpty(item.Provider, q.ProviderFilter),
+		Region:    item.Region,
+		LatencyMS: int(time.Since(started).Milliseconds()),
+	}
+	if probeErr == nil {
+		result.OK = true
+		result.Status = http.StatusOK
+		return result, true
+	}
+	// A probe-owned deadline is an upstream timeout while the parent request
+	// is still active. Check the deadline before the deferred cancel.
+	if errors.Is(probeErr, context.DeadlineExceeded) && parentCtx.Err() == nil && errors.Is(accountCtx.Err(), context.DeadlineExceeded) {
+		result.Status = http.StatusBadGateway
+		result.Code = "probe_timeout"
+		result.Kind = accounts.KindUnavailable
+		result.Message = "upstream probe timed out"
+	} else {
+		classified := classifyProbeError(probeErr)
+		result.Status = classified.Status
+		result.Code = classified.Code
+		result.Kind = classified.Kind
+		result.Message = classified.Message
+	}
+	return result, true
+}
+
+// reserveProbeAccount rechecks a single matrix row and occupies its slot in
+// the same critical section. Only that account can satisfy this reservation.
+// The second result reports an otherwise eligible account at capacity.
+func (p *Pool) reserveProbeAccount(ctx context.Context, id string, q RouteQuery) (Item, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ctx.Err() != nil {
+		return Item{}, false
+	}
+	i := p.itemIndexLocked(id)
+	if i < 0 {
+		return Item{}, false
+	}
+	item := &p.items[i]
+	now := time.Now()
+	q, _ = p.configureRouteLocked(q, now)
+	if !routeMatches(*item, q) || itemDown(*item, now) || itemModelDown(*item, q, now) {
+		return Item{}, false
+	}
+	if itemSaturated(*item) {
+		return Item{}, true
+	}
+	acquireItemLocked(item, now)
+	return item.clone(), false
 }
 
 func (e ChatExecutor) probeModelAttempt(ctx context.Context, item Item, request translate.ChatRequest) error {
+	request = sanitizeForItem(item, request)
 	if isInProcessItem(item) || e.qoderDirect(item) {
 		if e.Providers == nil {
 			return fmt.Errorf("provider registry unavailable")
@@ -223,7 +252,7 @@ func (e ChatExecutor) probeModelAttempt(ctx context.Context, item Item, request 
 		if !ok || adapter.Chat == nil {
 			return fmt.Errorf("provider %s does not implement chat", itemProvider(item))
 		}
-		_, err := adapter.Chat.ChatNonStream(ctx, item.ID, sanitizeForItem(item, request))
+		_, err := adapter.Chat.ChatNonStream(ctx, item.ID, request)
 		return err
 	}
 

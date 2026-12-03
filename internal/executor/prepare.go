@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -40,13 +42,21 @@ type CatalogPreparer interface {
 
 // AggregationResolver resolves a logical model ID to a read-only snapshot of
 // its provider/model members. Implemented by control.Aggregations and injected
-// by the gateway. The executor never imports control directly.
+// by the gateway. ErrAggregationNotFound means no enabled logical model by
+// that ID exists. A known model with no permitted members still resolves, so
+// the caller cannot accidentally route to an ordinary model of the same name.
 type AggregationResolver interface {
 	Resolve(ctx context.Context, id string, allowedProviders map[string]bool) (accounts.Aggregation, error)
 }
 
-// AggregationCatalog is implemented by the control facade. Prepare uses it to
-// compile nested aggregations from the same snapshot Resolve just read.
+// aggregationWithCatalog keeps the root and any referenced groups on one
+// configuration version, including while the control plane applies an edit.
+type aggregationWithCatalog interface {
+	ResolveWithCatalog(context.Context, string, map[string]bool) (accounts.Aggregation, map[string]accounts.Aggregation, error)
+}
+
+// AggregationCatalog is the compatibility interface for resolvers that do not
+// expose a single snapshot. Production preparation uses aggregationWithCatalog.
 type AggregationCatalog interface {
 	Catalog(ctx context.Context) (map[string]accounts.Aggregation, error)
 }
@@ -85,6 +95,54 @@ type PrepareInput struct {
 	Catalogs         CatalogPreparer
 	Aggregations     AggregationResolver
 	Logs             RequestStarter
+	// BeforeSideEffects admits the request after pure validation and before
+	// aggregation resolution (which can dispatch a classifier), catalog reads
+	// or request logging. A non-nil error stops preparation unchanged.
+	BeforeSideEffects func() error
+}
+
+// RouteInput is the complete routing snapshot for a prepared request. Empty
+// fields are authoritative too: they do not fall back to context values.
+type RouteInput struct {
+	RequestID        string
+	PublicModel      string // Original client-facing name.
+	RouteModel       string // Model without its gateway provider/region prefix.
+	ProviderFilter   string
+	RegionFilter     string
+	Prefer           string
+	SessionKey       string
+	AllowedProviders []string
+	AggregatePlan    *AggregatePlan
+	// RequireModelAlias prevents an alias-only key from taking another
+	// account’s identically named catalog model.
+	RequireModelAlias bool
+}
+
+// routeInputFromContext adapts legacy executor entry points exactly once,
+// including their content-derived session key when no key was supplied.
+func routeInputFromContext(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) RouteInput {
+	publicModel := req.Model
+	sessionKey := resolveSessionKey(ctx, req)
+	regionFilter := regionFilterFromContext(ctx)
+	// Keep the old entry point's precedence: an explicit model prefix
+	// replaces the corresponding filter; omitted options stay in force.
+	if provider, region := ResolveProviderFilter(&req, true); provider != "" {
+		providerFilter = provider
+		if region != "" {
+			regionFilter = region
+		}
+	}
+	return RouteInput{
+		RequestID:        RequestIDFromContext(ctx),
+		PublicModel:      publicModel,
+		RouteModel:       req.Model,
+		ProviderFilter:   strings.ToLower(strings.TrimSpace(providerFilter)),
+		RegionFilter:     regionFilter,
+		Prefer:           strings.TrimSpace(prefer),
+		SessionKey:       sessionKey,
+		AllowedProviders: append([]string(nil), allowedProvidersFrom(ctx)...),
+		AggregatePlan:    aggregatePlanFrom(ctx),
+	}
 }
 
 type PreparedRequest struct {
@@ -96,6 +154,7 @@ type PreparedRequest struct {
 	PublicModel    string
 	ProviderFilter string
 	Prefer         string
+	Route          RouteInput
 }
 
 func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
@@ -109,32 +168,10 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		request.Model = publicModel
 		request.Stream = in.NativeRequest.Stream()
 	}
-	// Resolve a logical aggregation model into an immutable per-request plan.
-	// This happens once, before any Pool lock, and the plan is carried in the
-	// context so routing uses a stable snapshot (no DB/facade access under lock,
-	// no cross-request mutable state). An aggregation key accepts both its
-	// provider-neutral account aliases and the logical models configured in the
-	// model pool, so the plan must exist before the key contract is checked.
-	var aggregatePlan *AggregatePlan
-	if in.Aggregations != nil && (in.CrossProviderPool || in.ModelAggregation) && ProviderPrefix(publicModel) == "" {
-		if plan, ok := e.resolveAggregation(in.Context, in.Aggregations, publicModel, in.Identity.AllowedProviders, request); ok {
-			aggregatePlan = plan
-		}
+	if in.ModelAggregation && ProviderPrefix(publicModel) != "" {
+		return PreparedRequest{}, aggregationModelRequired()
 	}
-	if in.ModelAggregation {
-		// An aggregation key's contract is stricter than the shared pool: it may
-		// only call the provider-neutral names it exposes — an account alias or a
-		// configured logical model. A real catalog id or a provider-prefixed id
-		// would leak the split view back.
-		if strings.Contains(strings.TrimSpace(publicModel), "/") ||
-			(aggregatePlan == nil && !e.servesAggregationAlias(publicModel, in.Identity)) {
-			return PreparedRequest{}, &PrepareError{
-				Status:  400,
-				Code:    "model_not_aggregated",
-				Message: "this API key only accepts its aggregated model names; call /v1/models for the list",
-			}
-		}
-	} else if RejectsBareModel(publicModel, in.CrossProviderPool) {
+	if !in.ModelAggregation && RejectsBareModel(publicModel, in.CrossProviderPool) {
 		return PreparedRequest{}, &PrepareError{
 			Status:  400,
 			Code:    "provider_prefix_required",
@@ -143,14 +180,37 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	}
 
 	providerFilter, modelRegion := ResolveProviderFilter(&request, in.CrossProviderPool || in.ModelAggregation)
-	prefer := strings.TrimSpace(in.PreferAccount)
-	providerFilter = ApplyPinnedProviderFilter(e.Pool, providerFilter, publicModel, prefer)
-	if providerFilter != "" && !in.Identity.AllowsProvider(providerFilter) {
-		return PreparedRequest{}, &PrepareError{
-			Status:  403,
-			Code:    "provider_not_allowed",
-			Message: "This API key cannot use provider " + providerFilter,
+	if !in.Identity.AllowsProvider(providerFilter) {
+		return PreparedRequest{}, providerNotAllowed(providerFilter)
+	}
+	if in.BeforeSideEffects != nil {
+		if err := in.BeforeSideEffects(); err != nil {
+			return PreparedRequest{}, err
 		}
+	}
+
+	// Resolve a logical model exactly once, before selection. An aggregation
+	// key accepts only account aliases or logical model names. Verifying these
+	// names needs the admitted request to read the catalog and possibly run
+	// a classifier, so it comes after the pure model and grant checks above.
+	var aggregatePlan *AggregatePlan
+	if in.Aggregations != nil && (in.CrossProviderPool || in.ModelAggregation) && providerFilter == "" {
+		var err error
+		aggregatePlan, err = e.resolveAggregation(in.Context, in.Aggregations, publicModel, in.Identity.AllowedProviders, request)
+		if err != nil {
+			return PreparedRequest{}, err
+		}
+	}
+	requireModelAlias := in.ModelAggregation && aggregatePlan == nil
+	if requireModelAlias && (strings.Contains(publicModel, "/") || !e.servesAggregationAlias(publicModel, in.Identity)) {
+		return PreparedRequest{}, aggregationModelRequired()
+	}
+	prefer := strings.TrimSpace(in.PreferAccount)
+	if pinnedProvider := ApplyPinnedProviderFilter(e.Pool, providerFilter, publicModel, prefer); pinnedProvider != providerFilter {
+		if !in.Identity.AllowsProvider(pinnedProvider) {
+			return PreparedRequest{}, providerNotAllowed(pinnedProvider)
+		}
+		providerFilter = pinnedProvider
 	}
 	if in.NativeRequest == nil {
 		if err := ApplyModelContextDefaults(in.Context, in.ModelContexts, &request, providerFilter); err != nil {
@@ -210,7 +270,6 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		// layer; membership is already constrained by the resolved plan.
 		effectiveAllow = nil
 	}
-	ctx := WithAllowedProviders(WithRequestID(in.Context, requestID), effectiveAllow)
 	sessionKey := sessionKeyFor(in.SessionHeader, in.ConversationID, in.Identity, request)
 	if sessionKey == "" && in.NativeRequest != nil {
 		sessionKey = NativeSessionKeyFor(in.NativeRequest, in.Identity)
@@ -225,18 +284,8 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 			sessionKey = shard
 		}
 	}
-	if sessionKey != "" {
-		ctx = WithSessionKey(ctx, sessionKey)
-		ctx = WithConversation(ctx, sessionKey)
-	}
-	if modelRegion != "" {
-		ctx = WithRegionFilter(ctx, modelRegion)
-	}
 	if requestedReasoning != "" {
 		log.Printf("request reasoning request_id=%q model=%q level=%q", requestID, request.Model, requestedReasoning)
-	}
-	if aggregatePlan != nil {
-		ctx = WithAggregatePlan(ctx, aggregatePlan)
 	}
 	if sessionKey != "" && sessionAffinityDebugOn() {
 		source := "content-seed"
@@ -250,6 +299,21 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		log.Printf("session affinity request_id=%q source=%q key=%q model=%q tools=%t msgs=%d",
 			requestID, source, shortSessionKey(sessionKey), request.Model, len(request.Tools) > 0, len(request.Messages))
 	}
+	route := RouteInput{
+		RequestID:         requestID,
+		PublicModel:       publicModel,
+		RouteModel:        request.Model,
+		ProviderFilter:    providerFilter,
+		RegionFilter:      modelRegion,
+		Prefer:            prefer,
+		SessionKey:        sessionKey,
+		AllowedProviders:  append([]string(nil), effectiveAllow...),
+		AggregatePlan:     aggregatePlan,
+		RequireModelAlias: requireModelAlias,
+	}
+	// Request ID and the provider-facing conversation are transport metadata,
+	// not a second source of routing constraints.
+	ctx := dispatchContext(in.Context, route)
 	return PreparedRequest{
 		Context:        ctx,
 		RequestID:      requestID,
@@ -259,21 +323,37 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		PublicModel:    publicModel,
 		ProviderFilter: providerFilter,
 		Prefer:         prefer,
+		Route:          route,
 	}, nil
 }
 
+func aggregationModelRequired() *PrepareError {
+	return &PrepareError{
+		Status:  400,
+		Code:    "model_not_aggregated",
+		Message: "this API key only accepts its aggregated model names; call /v1/models for the list",
+	}
+}
+
+func providerNotAllowed(provider string) *PrepareError {
+	return &PrepareError{
+		Status:  403,
+		Code:    "provider_not_allowed",
+		Message: "This API key cannot use provider " + provider,
+	}
+}
+
 // resolveAggregation attempts to resolve a bare public model ID as a logical
-// aggregation model. It returns false for ordinary models so the normal route
-// path is unchanged. Provider grants are reduced to a family set used to
-// filter members; an empty allowlist means "all providers allowed" (nil map).
-func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver AggregationResolver, model string, grants []string, request translate.ChatRequest) (*AggregatePlan, bool) {
+// aggregation model. Only a definite absence permits the ordinary route path.
+// Provider grants are reduced to a family set used to filter members; an
+// empty allowlist means "all providers allowed" (nil map).
+func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver AggregationResolver, model string, grants []string, request translate.ChatRequest) (*AggregatePlan, error) {
 	allowed := map[string]bool(nil)
+	aggregationOnly := accounts.IsAggregationOnly(grants)
 	// An aggregation-only key must not filter members by its own sentinel
 	// grant (that would drop every real provider). nil means "no member
 	// filtering"; the pool-level allowlist is cleared for these requests too.
-	if accounts.IsAggregationOnly(grants) {
-		allowed = nil
-	} else if len(grants) > 0 {
+	if !aggregationOnly && len(grants) > 0 {
 		allowed = make(map[string]bool, len(grants))
 		for _, entry := range grants {
 			// ParseProviderGrant already lowercases and trims; do not pre-fold
@@ -285,83 +365,133 @@ func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver Aggregati
 			allowed[grant.Provider] = true
 		}
 	}
-	agg, err := resolver.Resolve(ctx, model, allowed)
-	if err != nil || (strings.TrimSpace(agg.Document) == "" && len(agg.Members) == 0) {
-		return nil, false
+	var (
+		agg     accounts.Aggregation
+		catalog map[string]accounts.Aggregation
+		err     error
+	)
+	snapshot, hasSnapshot := resolver.(aggregationWithCatalog)
+	if hasSnapshot {
+		agg, catalog, err = snapshot.ResolveWithCatalog(ctx, model, allowed)
+	} else {
+		agg, err = resolver.Resolve(ctx, model, allowed)
 	}
-	if strings.TrimSpace(agg.Document) != "" {
-		var catalog map[string]accounts.Aggregation
-		if source, ok := resolver.(AggregationCatalog); ok {
-			catalog, _ = source.Catalog(ctx)
-		}
-		text := latestUserText(request)
-		labels := map[string]string{}
-		if len(text) > 0 {
-			targets, err := accounts.ClassifierTargets(agg.ID, agg.Document, catalog)
-			if err == nil {
-				classifyCtx := ctx
-				// Classifiers run before the request-level allowed-provider
-				// context is installed. Give them the same non-aggregation
-				// grants so a provider-scoped key cannot send the user's text
-				// to an out-of-scope provider named in the pipeline.
-				if !accounts.IsAggregationOnly(grants) && len(grants) > 0 {
-					classifyCtx = WithAllowedProviders(ctx, grants)
-				}
-				labels = e.ClassifyIntent(classifyCtx, targets, text)
+	if errors.Is(err, accounts.ErrAggregationNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, aggregationUnavailable()
+	}
+	if strings.TrimSpace(agg.Document) == "" {
+		if len(agg.Members) == 0 {
+			return nil, &PrepareError{
+				Status:  http.StatusBadRequest,
+				Code:    "model_not_available",
+				Message: "The requested model has no available aggregation members",
 			}
 		}
-		compiled, seats, _, err := accounts.CompilePipeline(agg, catalog, text, labels, allowed)
-		if err != nil || len(compiled.Members) == 0 {
-			return nil, false
-		}
-		plan := NewAggregatePlan(compiled)
-		plan.Seats = seats
-		return plan, true
+		return NewAggregatePlan(agg), nil
 	}
-	return NewAggregatePlan(agg), true
+
+	if !hasSnapshot {
+		if source, ok := resolver.(AggregationCatalog); ok {
+			catalog, err = source.Catalog(ctx)
+			if err != nil {
+				return nil, aggregationUnavailable()
+			}
+		}
+	}
+	text := latestUserText(request)
+	// A classifier routes to its own concrete target, never the virtual
+	// model's plan or session. Carry the full region-scoped grants, and let
+	// the compiler request a label only when it reaches that branch.
+	classifierRoute := RouteInput{}
+	if !aggregationOnly {
+		classifierRoute.AllowedProviders = grants
+	}
+	classifier := e.intentClassifier(ctx, text, classifierRoute)
+	compiled, seats, _, err := accounts.CompilePipelineWithClassifier(agg, catalog, text, allowed, classifier)
+	if err != nil || len(compiled.Members) == 0 {
+		return nil, aggregationUnavailable()
+	}
+	plan := NewAggregatePlan(compiled)
+	plan.Seats = seats
+	return plan, nil
+}
+
+func aggregationUnavailable() *PrepareError {
+	return &PrepareError{
+		Status:  http.StatusServiceUnavailable,
+		Code:    "aggregation_unavailable",
+		Message: "The requested model could not be resolved through the aggregation catalog",
+	}
 }
 
 type intentCallKey struct{}
 
 func (e ChatExecutor) ClassifyIntent(ctx context.Context, targets []accounts.ClassifierTarget, text string) map[string]string {
-	if e.Pool == nil || len(targets) == 0 || strings.TrimSpace(text) == "" || ctx.Value(intentCallKey{}) != nil {
+	// Keep the direct entry point's explicit legacy constraints, not any
+	// aggregate plan or affinity key of the caller.
+	classify := e.intentClassifier(ctx, text, RouteInput{
+		RequestID:        RequestIDFromContext(ctx),
+		RegionFilter:     regionFilterFromContext(ctx),
+		AllowedProviders: append([]string(nil), allowedProvidersFrom(ctx)...),
+	})
+	if len(targets) == 0 || classify == nil {
 		return nil
 	}
 	labels := make(map[string]string, len(targets))
 	for _, target := range targets {
-		label, err := e.oneIntent(ctx, target, text)
-		if err != nil || strings.TrimSpace(label) == "" {
-			continue
+		if label := classify(target); label != "" {
+			labels[target.Key()] = label
 		}
-		labels[target.Key()] = label
 	}
 	return labels
 }
 
-func (e ChatExecutor) oneIntent(ctx context.Context, target accounts.ClassifierTarget, text string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.WithValue(ctx, intentCallKey{}, true), 8*time.Second)
-	defer cancel()
+func (e ChatExecutor) intentClassifier(ctx context.Context, text string, route RouteInput) func(accounts.ClassifierTarget) string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if e.Pool == nil || strings.TrimSpace(text) == "" || ctx.Value(intentCallKey{}) != nil {
+		return nil
+	}
+	return func(target accounts.ClassifierTarget) string {
+		label, err := e.oneIntent(ctx, target, text, route)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(label)
+	}
+}
+
+func (e ChatExecutor) oneIntent(ctx context.Context, target accounts.ClassifierTarget, text string, route RouteInput) (string, error) {
 	rawProvider := strings.ToLower(strings.TrimSpace(target.Provider))
 	provider := ""
 	if rawProvider != "" {
 		provider = accounts.NormalizeProviderFamily(rawProvider)
 	}
-	// ChatNonStream expects a bare model plus an explicit provider filter.
-	// A prefixed classifier model makes every account look unable to serve it.
-	// A blank region means any region of that provider. Only an explicit
-	// region pins the pool; NormalizeRegion would turn a blank into global.
+	// Dispatch the bare model with the classifier target's provider and any
+	// explicit target region. A blank target region adds no hard pin.
 	model := accounts.BareAggregationModel(rawProvider, target.Region, target.Model)
+	route.PublicModel, route.RouteModel = target.Model, model
+	route.ProviderFilter = provider
 	if region, pin := classifierRegionPin(target.Region); pin {
-		ctx = WithRegionFilter(ctx, region)
+		if inherited := strings.TrimSpace(route.RegionFilter); inherited != "" && accounts.NormalizeRegion(inherited) != region {
+			return "", nil // Neither hard region can override the other.
+		}
+		route.RegionFilter = region
 	}
-	result, err := e.ChatNonStream(ctx, translate.ChatRequest{
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, intentCallKey{}, true), 8*time.Second)
+	defer cancel()
+	result, err := e.ChatNonStreamPrepared(ctx, translate.ChatRequest{
 		Model: model,
 		Messages: []translate.ChatMessage{
 			{Role: "system", Content: "Reply with only the path label."},
 			{Role: "user", Content: text},
 		},
 		MaxTokens: json.RawMessage("32"),
-	}, "", provider)
+	}, route)
 	if err != nil {
 		return "", err
 	}
@@ -395,46 +525,9 @@ func latestUserText(req translate.ChatRequest) string {
 	return ""
 }
 
-// providerPrefixes are the provider segments a client may pin with a leading
-// "<provider>/" model id. Command Code's own model ids are org-namespaced
-// ("deepseek/…", "moonshotai/…"), so its provider prefix sits in front of an
-// already-namespaced id ("command/deepseek/…").
-var providerPrefixes = []string{"qoder/", "workbuddy/", "trae/", "devin/", "command/", "codex/", "zhipu/", "qwenwork/", "kimi/", "codearts/", "kiro/", "meta/", "muse/", "doubaowork/", "minimaxcode/", "opencode/"}
-
-// regionDashSuffixes are the region qualifiers that may be appended to a
-// provider prefix with a dash: "workbuddy-cn/", "workbuddy-gl/",
-// "workbuddy-auto/". "-auto/" is the opt-out: it pins the provider family
-// while letting the pool pick the region (the lastRegion latch in pool.go).
-var regionDashSuffixes = []string{"-cn/", "-gl/", "-auto/"}
-
-// regionAliases maps shorthand region tags to canonical region IDs.
-// "auto" maps to "" (no region pin), which triggers the pool's automatic
-// region selection instead of a fixed region.
-var regionAliases = map[string]string{
-	"cn":   "cn",
-	"gl":   "global",
-	"auto": "",
-}
-
-// regionTag extracts the bare region tag from a dash suffix like "-cn/".
-func regionTag(suffix string) string {
-	return strings.TrimSuffix(strings.TrimPrefix(suffix, "-"), "/")
-}
-
 func ProviderPrefix(model string) string {
-	model = strings.TrimSpace(model)
-	for _, prefix := range providerPrefixes {
-		if strings.HasPrefix(model, prefix) {
-			return strings.TrimSuffix(prefix, "/")
-		}
-		base := strings.TrimSuffix(prefix, "/")
-		for _, rs := range regionDashSuffixes {
-			if strings.HasPrefix(model, base+rs) {
-				return base
-			}
-		}
-	}
-	return ""
+	provider, _, _ := accounts.SplitProviderModelPrefix(model)
+	return provider
 }
 
 func RejectsBareModel(model string, crossProviderPool bool) bool {
@@ -456,7 +549,7 @@ func (e ChatExecutor) servesAggregationAlias(model string, identity auth.Identit
 		if !identity.AllowsProvider(item.Provider) || !identity.AllowsProviderRegion(item.Provider, item.Region) {
 			continue
 		}
-		if strings.TrimSpace(item.ModelAliases[want]) == "" {
+		if !definesModelAlias(item, want) {
 			continue
 		}
 		if itemHasModel(item, want) {
@@ -464,6 +557,10 @@ func (e ChatExecutor) servesAggregationAlias(model string, identity auth.Identit
 		}
 	}
 	return false
+}
+
+func definesModelAlias(item Item, model string) bool {
+	return strings.TrimSpace(item.ModelAliases[routeModel(model)]) != ""
 }
 
 // ResolveProviderFilter parses the provider prefix (and an optional region
@@ -479,26 +576,12 @@ func (e ChatExecutor) servesAggregationAlias(model string, identity auth.Identit
 // The region coexists with API-key grants: routeBaseMatches enforces both
 // independently, so a prefix that conflicts with a grant yields no candidates.
 func ResolveProviderFilter(req *translate.ChatRequest, crossProviderPool bool) (provider, region string) {
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		return "", ""
+	provider, region, bare := accounts.SplitProviderModelPrefix(req.Model)
+	if provider != "" {
+		req.Model = bare
+		return provider, region
 	}
-	for _, prefix := range providerPrefixes {
-		base := strings.TrimSuffix(prefix, "/")
-		// Region-qualified dash form: "workbuddy-cn/model"
-		for _, rs := range regionDashSuffixes {
-			if strings.HasPrefix(model, base+rs) {
-				req.Model = strings.TrimPrefix(model, base+rs)
-				return accounts.NormalizeProviderFamily(base), regionAliases[regionTag(rs)]
-			}
-		}
-		// Standard form: "workbuddy/model"
-		if strings.HasPrefix(model, prefix) {
-			req.Model = strings.TrimPrefix(model, prefix)
-			return accounts.NormalizeProviderFamily(base), ""
-		}
-	}
-	if crossProviderPool {
+	if crossProviderPool || bare == "" {
 		return "", ""
 	}
 	return "qoder", ""

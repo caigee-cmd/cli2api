@@ -27,7 +27,6 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
 	var frame []string
-	var sawTerminal bool
 	flush := func() error {
 		if len(frame) == 0 {
 			return nil
@@ -39,6 +38,9 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		}
 		frame = nil
 		if classified := classifyStreamSSEError(eventName, data); classified != nil {
+			// This error frame is already on the wire. Mark it terminal so the
+			// handler does not synthesize another failure frame.
+			stats.FinishReason = "error"
 			return classified
 		}
 		payload := strings.TrimSpace(data)
@@ -56,7 +58,6 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		if !event.Terminal {
 			return nil
 		}
-		sawTerminal = true
 		stats.FinishReason = event.FinishReason
 		stats.PromptTokens = event.InputTokens
 		stats.CompletionTokens = event.OutputTokens
@@ -68,12 +69,15 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		if event.FinishReason == "error" {
 			return executor.ClassifyUpstreamBody(0, payload)
 		}
+		stats.SawDone = true
 		return nil
 	}
 	for scanner.Scan() {
 		line := strings.TrimSuffix(scanner.Text(), "\r")
 		if line == "" {
-			if err := flush(); err != nil {
+			// The first successfully relayed terminal event settles the
+			// request; an error reading beyond it cannot change that result.
+			if err := flush(); err != nil || stats.SawDone {
 				return stats, err
 			}
 			continue
@@ -83,14 +87,10 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 	if err := scanner.Err(); err != nil {
 		return stats, executor.StreamReadError(err)
 	}
-	if err := flush(); err != nil {
+	if err := flush(); err != nil || stats.SawDone {
 		return stats, err
 	}
-	if !sawTerminal {
-		return stats, executor.StreamIncompleteError()
-	}
-	stats.SawDone = true
-	return stats, nil
+	return stats, executor.StreamIncompleteError()
 }
 
 // restoreNativeFrameToolNames returns the frame to write. Without a mapping, or

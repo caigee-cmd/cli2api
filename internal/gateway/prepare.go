@@ -23,23 +23,28 @@ type Execution struct {
 	PublicModel        string
 	ProviderFilter     string
 	Prefer             string
+	Route              executor.RouteInput
 	// ResponseToolNames restores namespaced Responses tool identities on the
 	// reply. Gateway-local: it is never handed to the executor or a provider.
 	ResponseToolNames map[string]translate.ResponseToolName
 }
 
 func (h *Handler) PrepareNativeResponsesExecution(r *http.Request, native *translate.NativeResponsesRequest, compat translate.ChatRequest) (Execution, error) {
+	return h.prepareNativeResponsesExecution(r, native, compat, nil)
+}
+
+func (h *Handler) prepareNativeResponsesExecution(r *http.Request, native *translate.NativeResponsesRequest, compat translate.ChatRequest, beforeSideEffects func() error) (Execution, error) {
 	if native == nil {
 		return Execution{}, &chatHTTPError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "responses request required"}
 	}
-	return h.prepareExecution(r, compat, native)
+	return h.prepareExecution(r, compat, native, beforeSideEffects)
 }
 
 func (h *Handler) PrepareChatExecution(r *http.Request, request translate.ChatRequest) (Execution, error) {
-	return h.prepareExecution(r, request, nil)
+	return h.prepareExecution(r, request, nil, nil)
 }
 
-func (h *Handler) prepareExecution(r *http.Request, request translate.ChatRequest, native *translate.NativeResponsesRequest) (Execution, error) {
+func (h *Handler) prepareExecution(r *http.Request, request translate.ChatRequest, native *translate.NativeResponsesRequest, beforeSideEffects func() error) (Execution, error) {
 	var identity auth.Identity
 	if r != nil {
 		identity = h.requestIdentity(r)
@@ -86,6 +91,7 @@ func (h *Handler) prepareExecution(r *http.Request, request translate.ChatReques
 		Catalogs:          catalogs,
 		Aggregations:      aggregations,
 		Logs:              logs,
+		BeforeSideEffects: beforeSideEffects,
 	})
 	if err != nil {
 		return Execution{}, err
@@ -100,10 +106,15 @@ func (h *Handler) prepareExecution(r *http.Request, request translate.ChatReques
 
 		ProviderFilter: got.ProviderFilter,
 		Prefer:         got.Prefer,
+		Route:          got.Route,
 	}, nil
 }
 
 func writeChatHTTPError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errKeyConcurrencyLimited) {
+		writeKeyConcurrencyLimited(w)
+		return
+	}
 	var requestErr *chatHTTPError
 	if errors.As(err, &requestErr) {
 		writeErr(w, requestErr.Status, requestErr.Code, requestErr.Message)

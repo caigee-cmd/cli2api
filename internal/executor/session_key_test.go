@@ -61,7 +61,7 @@ func TestPrepareUsesConversationID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sessionKeyFromContext(plain.Context) == sessionKeyFromContext(withID.Context) {
+	if plain.Route.SessionKey == withID.Route.SessionKey {
 		t.Fatal("conversation id must change the affinity key")
 	}
 	if providers.ConversationFromContext(withID.Context) == "" {
@@ -100,7 +100,7 @@ func TestMessageStatShardsEnvAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	contentKey := sessionKeyFor("", "", auth.ConsoleIdentity(), req)
-	if got := sessionKeyFromContext(prepared.Context); got != contentKey || got == a {
+	if got := prepared.Route.SessionKey; got != contentKey || got == a {
 		t.Fatalf("shard replaced content seed: got %q seed %q shard %q", got, contentKey, a)
 	}
 	// No user anchor and no conversation id: the shard key is the only affinity.
@@ -112,7 +112,7 @@ func TestMessageStatShardsEnvAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantShard := ShardFallbackKey(auth.ConsoleIdentity(), anchorless)
-	if got := sessionKeyFromContext(fallback.Context); got == "" || got != wantShard {
+	if got := fallback.Route.SessionKey; got == "" || got != wantShard {
 		t.Fatalf("anchorless request did not use shard: got %q want %q", got, wantShard)
 	}
 	t.Setenv("CLI2API_MSGSTAT_SHARDS", "bad")

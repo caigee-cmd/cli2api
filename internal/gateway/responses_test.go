@@ -4,12 +4,46 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/executor"
+	applogs "github.com/caigee-cmd/cli2api/internal/logs"
 )
+
+func TestUnsupportedResponsesRequestFinishesLogAndReleasesKey(t *testing.T) {
+	store := &recordingRequestStore{}
+	recorder := applogs.NewRequestRecorder(store)
+	t.Cleanup(recorder.Close)
+	pool := executor.NewPool(nil, nil)
+	pool.Upsert(executor.Item{ID: "chat-only", Provider: "qoder", Region: "global", Models: []string{"mock"}})
+	h := &Handler{Executor: executor.NewChatExecutor(pool, ""), Pool: pool, Recorder: recorder, KeyLimits: &KeyInFlight{}}
+	id := auth.Identity{Kind: auth.KindKey, KeyID: "limited", MaxInFlight: 1}
+	response := callGateway(h.HandleResponses, "/v1/responses", `{"model":"qoder/mock","stream":true,"input":[{"type":"input_file","file_id":"fixture"}]}`, id)
+	requestID := response.Header().Get("X-Request-Id")
+	if response.Code != http.StatusBadRequest || requestID == "" || response.Header().Get("Content-Type") != "application/json" || !strings.Contains(response.Body.String(), `"code":"unsupported_request"`) {
+		t.Fatalf("unsupported request response: %d %v %s", response.Code, response.Header(), response.Body.String())
+	}
+	if !h.KeyLimits.acquire(id) {
+		t.Fatal("unsupported request did not release the Key slot")
+	}
+	h.KeyLimits.release(id)
+	recorder.Close() // Wait for queued Start/Finish writes.
+	if len(store.updates) != 2 {
+		t.Fatalf("want one Start and one Finish, got %+v", store.updates)
+	}
+	started, finished := store.updates[0], store.updates[1]
+	if started.ID != requestID || started.Status != accounts.RequestStatusStarted || started.APIKeyID != id.KeyID {
+		t.Fatalf("unexpected Start: %+v", started)
+	}
+	if finished.ID != requestID || finished.Status != accounts.RequestStatusError || finished.FinishedAt == nil || finished.ErrorKind != accounts.KindInvalidRequest || finished.ErrorCode != "unsupported_request" || finished.AccountID != "" || finished.AttemptCount != 0 {
+		t.Fatalf("unexpected Finish: %+v", finished)
+	}
+}
 
 func TestRelayOpenAIStreamDoneSurvivesUsageReplacement(t *testing.T) {
 	body := strings.Join([]string{

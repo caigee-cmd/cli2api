@@ -34,16 +34,12 @@ func ClientUserAgentFromContext(ctx context.Context) string {
 
 // WithConversation records the gateway session key so a provider can keep one
 // upstream conversation id across the turns of a chat. Routing still owns the
-// key; this only carries it.
+// key; this only carries it. An empty key clears any inherited conversation.
 func WithConversation(ctx context.Context, key string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, conversationKey{}, key)
+	return context.WithValue(ctx, conversationKey{}, strings.TrimSpace(key))
 }
 
 // ConversationFromContext returns the session key set by WithConversation, or

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/control"
 	apigateway "github.com/caigee-cmd/cli2api/internal/gateway"
 )
@@ -30,10 +31,11 @@ func (a *App) newGateway() *apigateway.Handler {
 			return a.fetchDisplayModels(refresh, accountID, control.CatalogModeMerge)
 		},
 		MergeAggregationModels: func(ctx context.Context, models []map[string]any) []map[string]any {
-			if a.Control == nil {
+			if a.Control == nil || a.Control.Aggregations == nil {
 				return models
 			}
-			return control.MergeAggregationModels(ctx, a.Control.Aggregations, models)
+			identity, _ := auth.IdentityFrom(ctx)
+			return control.MergeAggregationModelsForIdentity(ctx, a.Control.Aggregations, models, identity, a.accountModelAllows())
 		},
 		AggregationKeyModels: a.aggregationKeyModels,
 		CatalogStatus: func() map[string]any {
@@ -56,7 +58,7 @@ func (a *App) newGateway() *apigateway.Handler {
 	}
 	if a.Manager != nil {
 		h.Catalogs = a.Manager
-		h.AfterAccountUse = a.Manager.RefreshFEFOQuotaAfterUse
+		h.AfterAccountUse = a.Manager.RefreshRouteQuotaAfterUse
 	}
 	if a.Recorder != nil {
 		h.Logs = a.Recorder

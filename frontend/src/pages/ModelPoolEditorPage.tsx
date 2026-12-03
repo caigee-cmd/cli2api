@@ -312,20 +312,18 @@ export function ModelPoolEditorPage() {
     [aggregations, doc, message, models, t],
   )
   const previewRows = useMemo(() => {
-    if (preview?.attempts.length) {
-      return preview.attempts.map((attempt, index) => ({
-        id: attempt.id || `${attempt.provider}-${attempt.model}-${index}`,
-        title: accountProviderLabel(attempt.provider, attempt.region || '', t),
-        detail: attempt.model ? modelTitle(models, attempt.model) : '',
-        note: attempt.status === 'skipped'
-          ? (attempt.reason === 'no ready account' ? t('modelPoolNoReady') : (attempt.reason || t('modelPoolCanvasSkip')))
-          : '',
-        provider: attempt.provider,
-      }))
-    }
-    return draft.rows
-  }, [draft.rows, models, preview, t])
-  const previewPath = preview?.path || draft.path
+    if (!preview) return previewError ? [] : draft.rows
+    return preview.attempts.map((attempt, index) => ({
+      id: attempt.id || `${attempt.provider}-${attempt.model}-${index}`,
+      title: accountProviderLabel(attempt.provider, attempt.region || '', t),
+      detail: attempt.model ? modelTitle(models, attempt.model) : '',
+      note: attempt.status === 'skipped'
+        ? (attempt.reason === 'no ready account' ? t('modelPoolNoReady') : (attempt.reason || t('modelPoolCanvasSkip')))
+        : '',
+      provider: attempt.provider,
+    }))
+  }, [draft.rows, models, preview, previewError, t])
+  const previewPath = preview ? preview.path : previewError ? '' : draft.path
 
   if (poolLoading) return <SkeletonBlock className="h-64 w-full rounded-xl" />
   if (!enabled) return <Navigate to="/" replace />
@@ -448,6 +446,7 @@ export function ModelPoolEditorPage() {
               </InputGroup>
             </TextField>
             {previewPath ? <p className="mt-1.5 px-1.5 text-caption text-muted">{t('modelPoolPreviewPath')} · {previewPath}</p> : null}
+            {preview && preview.attempts.length === 0 ? <p className="mt-1.5 px-1.5 text-caption text-muted">{t('modelPoolPreviewNoCandidate')}</p> : null}
             {previewError ? <div className="mt-1.5"><PageAlert status="danger" title={previewError} /></div> : null}
             {previewRows.length ? (
               <ol className="mt-1.5 flex flex-wrap gap-1.5">
@@ -990,4 +989,3 @@ function accountsForProvider(accounts: AccountRow[], provider: string, region: s
     .filter((account) => !wantedRegion || normalizeRegion(account.region) === wantedRegion)
     .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0) || (a.name || a.id).localeCompare(b.name || b.id))
 }
-

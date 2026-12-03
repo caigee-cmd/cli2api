@@ -57,20 +57,15 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	execution, err := h.PrepareChatExecution(r, req)
+	reserveKey, releaseKey := h.keySlotHooks(r)
+	defer releaseKey()
+	execution, err := h.prepareExecution(r, req, nil, reserveKey)
 	if err != nil {
 		writeChatHTTPError(w, err)
 		return
 	}
-	releaseKey, ok := h.reserveKeySlot(r)
-	if !ok {
-		writeKeyConcurrencyLimited(w)
-		return
-	}
-	defer releaseKey()
 	req = execution.Request
 	publicModel := execution.PublicModel
-	prefer := execution.Prefer
 	providerFilter := execution.ProviderFilter
 	requestID := execution.RequestID
 	started := execution.Started
@@ -88,20 +83,14 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 
-		// The heartbeat may commit SSE headers while ChatStreamProxy is still
-		// waiting for the upstream head. Account/provider are known as soon as
-		// the executor picks a route, so the timer reads them from this hint
-		// and includes them in the first flush.
-		routeHint := &executor.StreamRouteHint{}
-		ctx = executor.WithStreamRouteHint(ctx, routeHint)
-
+		// The heartbeat can commit before an upstream stream is accepted.
+		// The selected account and provider can still change on failover, so
+		// only the handler may add identity headers from the accepted result.
 		setStreamHeaders := func() {
 			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("Connection", "keep-alive")
 			w.Header().Set("X-Accel-Buffering", "no")
-			accountID, provider := routeHint.Get()
-			applyStreamIdentityHeaders(accountID, firstNonEmpty(provider, providerFilter))
 		}
 
 		// Start heartbeating before blocking on the upstream head. Silence
@@ -111,7 +100,8 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		heartbeat := newStreamHeartbeat(w)
 		heartbeat.Arm(setStreamHeaders)
 
-		upstream, err := h.Executor.ChatStreamProxy(ctx, req, prefer, providerFilter)
+		upstream, err := h.Executor.ChatStreamProxyPrepared(ctx, req, nil, execution.Route)
+		defer h.refreshQuotaAfterUse(upstream.PoolAccountID, upstream.CooldownModel, upstream.AggregateFEFO)
 		if err != nil {
 			if heartbeat.Abandon() {
 				// The headers are already on the wire, so the only channel left
@@ -137,9 +127,9 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		if heartbeat.clientGone() != nil || r.Context().Err() != nil {
 			// The client left during the heartbeat wait. Do not record this
 			// as a normal stream open; the headers may already be on the
-			// wire, but no upstream tokens were relayed. CommitSession stays
-			// uncalled: it binds only a stream that finished without a client
-			// error, and this one ended because the client left.
+			// wire, but no upstream tokens were relayed. There is no stream
+			// outcome to apply to account health; only cancel the attempt.
+			h.Executor.FinishStream(ctx, upstream, context.Canceled)
 			h.finishRequestLog(requestID, started, req, publicModel, upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter), upstream.Routing, accounts.RequestStatusCanceled, upstream.TTFBMs, nil, context.Canceled, upstream.AttemptCount, upstream.ReasoningLevel)
 			return
 		}
@@ -170,26 +160,15 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			logErr = nil
 		}
 		h.finishRequestLog(requestID, started, req, publicModel, upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter), upstream.Routing, status, ttfb, &stats, logErr, upstream.AttemptCount, upstream.ReasoningLevel)
-		if relayErr == nil {
-			h.Executor.CommitSession(ctx, req, upstream.Routing, firstNonEmpty(upstream.PoolAccountID, upstream.AccountID))
-		}
+		h.finishRelayedStream(ctx, upstream, relayErr)
 		if relayErr != nil {
-			// The upstream answered 200 and failed inside the stream, so the
-			// executor's attempt loop never saw it. Feed the classified state
-			// back into the pool so the next request can route around a
-			// quota-exhausted account. Use req.Model (prefix-stripped by
-			// resolveProviderFilter) so the cooldown key matches the key
-			// PickRoute uses; publicModel may still carry "qoder/" and would
-			// write a cooldown that routing never hits.
-			if r.Context().Err() == nil && !errors.Is(relayErr, context.Canceled) && !errors.Is(relayErr, context.DeadlineExceeded) && !IsStreamClientDisconnect(relayErr) {
-				h.Executor.ObserveStreamFailure(firstNonEmpty(upstream.PoolAccountID, upstream.AccountID), relayErr, req.Model)
-			}
 			panic(http.ErrAbortHandler)
 		}
 		return
 	}
 
-	res, err := h.Executor.ChatNonStream(ctx, req, prefer, providerFilter)
+	res, err := h.Executor.ChatNonStreamPrepared(ctx, req, execution.Route)
+	defer h.refreshQuotaAfterUse(res.PoolAccountID, res.CooldownModel, res.AggregateFEFO)
 	if err != nil {
 		h.finishRequestLog(requestID, started, req, publicModel, res.AccountID, firstNonEmpty(res.Provider, providerFilter), res.Routing, accounts.RequestStatusError, 0, nil, err, res.AttemptCount, res.ReasoningLevel)
 		WriteClassifiedErr(w, err)
@@ -247,9 +226,6 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) finishRequestLog(requestID string, started time.Time, req translate.ChatRequest, publicModel, accountID, provider, routing, status string, ttfb int, stats *StreamRelayStats, err error, attemptCount int, resolvedReasoning string) {
-	if accountID != "" && h.AfterAccountUse != nil && status != accounts.RequestStatusStarted && status != accounts.RequestStatusStreaming {
-		h.AfterAccountUse(accountID, firstNonEmpty(req.Model, publicModel))
-	}
 	if h.Recorder == nil || requestID == "" {
 		return
 	}

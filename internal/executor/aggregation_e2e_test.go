@@ -45,7 +45,7 @@ func TestAggregateFailoverSettingsDriveAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
-	loop := e.newRouteLoop(prepared.Context, "", "", prepared.Request)
+	loop := e.newRouteLoop(prepared.Route, prepared.Request.Model, nil)
 	if loop.attempts != 1 {
 		t.Fatalf("allow_fallbacks=false must cap attempts to 1, got %d", loop.attempts)
 	}
@@ -63,7 +63,7 @@ func TestAggregateFailoverSettingsDriveAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
-	loop = e.newRouteLoop(prepared.Context, "", "", prepared.Request)
+	loop = e.newRouteLoop(prepared.Route, prepared.Request.Model, nil)
 	if loop.attempts != 2 {
 		t.Fatalf("max_attempts=2 must cap attempts to 2, got %d", loop.attempts)
 	}
@@ -95,23 +95,21 @@ func TestAggregatePrepareToRoute(t *testing.T) {
 	if resolver.hit != 1 {
 		t.Fatalf("resolver called %d times, want 1 (snapshot once)", resolver.hit)
 	}
-	plan := aggregatePlanFrom(prepared.Context)
+	plan := prepared.Route.AggregatePlan
 	if plan == nil || plan.ID != "my-model" {
-		t.Fatalf("plan not attached to context: %+v", plan)
+		t.Fatalf("plan not present in explicit route: %+v", plan)
 	}
 	// The loop must not pin a provider for an aggregated request and must route
 	// only to members.
-	loop := e.newRouteLoop(prepared.Context, "", "", prepared.Request)
-	if loop.resolver == nil {
-		t.Fatal("route loop missing aggregate resolver")
-	}
 	counts := map[string]int{}
 	for i := 0; i < 10; i++ {
-		item, _, err := loop.pickNext(e, "my-model")
+		loop := e.newRouteLoop(prepared.Route, prepared.Request.Model, nil)
+		target, _, err := loop.pickNextReserved(e)
 		if err != nil {
 			t.Fatalf("pick: %v", err)
 		}
-		counts[item.ID]++
+		counts[target.item.ID]++
+		e.releaseInFlight(prepared.RequestID, target.item.ID)
 	}
 	if counts["trae"] != 0 || counts["qoder"]+counts["workbuddy"] != 10 {
 		t.Fatalf("unexpected aggregate routing: %v", counts)

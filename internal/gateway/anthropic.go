@@ -61,23 +61,20 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	execution, err := h.PrepareCompatibilityExecution(r, request)
+	reserveKey, releaseKey := h.keySlotHooks(r)
+	defer releaseKey()
+	execution, err := h.prepareCompatibilityExecution(r, request, reserveKey)
 	if err != nil {
 		writeAnthropicCompatibilityError(w, err)
 		return
 	}
-	releaseKey, ok := h.reserveKeySlot(r)
-	if !ok {
-		writeAnthropicKeyConcurrencyLimited(w)
-		return
-	}
-	defer releaseKey()
 	w.Header().Set("X-Request-Id", execution.RequestID)
 	if execution.Request.Stream {
 		h.handleAnthropicMessagesStream(w, r, execution)
 		return
 	}
-	result, err := h.Executor.ChatNonStream(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
+	result, err := h.Executor.ChatNonStreamPrepared(execution.Context, execution.Request, execution.Route)
+	defer h.refreshQuotaAfterUse(result.PoolAccountID, result.CooldownModel, result.AggregateFEFO)
 	if err != nil {
 		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusError, 0, nil, err, result.AttemptCount, result.ReasoningLevel)
 		writeAnthropicCompatibilityError(w, err)
@@ -93,7 +90,8 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.Request, execution Execution) {
-	upstream, err := h.Executor.ChatStreamProxy(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
+	upstream, err := h.Executor.ChatStreamProxyPrepared(execution.Context, execution.Request, nil, execution.Route)
+	defer h.refreshQuotaAfterUse(upstream.PoolAccountID, upstream.CooldownModel, upstream.AggregateFEFO)
 	if err != nil {
 		h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusError, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
 		writeAnthropicCompatibilityError(w, err)
@@ -119,17 +117,17 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 		logErr = nil
 	}
 	h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, status, ttfb, &stats, logErr, upstream.AttemptCount, upstream.ReasoningLevel)
-	if relayErr == nil {
-		h.Executor.CommitSession(execution.Context, execution.Request, upstream.Routing, firstNonEmpty(upstream.PoolAccountID, upstream.AccountID))
-		return
-	}
-	if !IsStreamClientDisconnect(relayErr) {
+	h.finishRelayedStream(execution.Context, upstream, relayErr)
+	if relayErr != nil && !IsStreamClientDisconnect(relayErr) {
 		_ = writeAnthropicStreamError(writer, relayErr)
 	}
-	h.observeCompatibilityStreamFailure(r, execution, upstream, relayErr)
 }
 
 func writeAnthropicCompatibilityError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errKeyConcurrencyLimited) {
+		writeAnthropicKeyConcurrencyLimited(w)
+		return
+	}
 	var requestErr *chatHTTPError
 	if errors.As(err, &requestErr) {
 		writeAnthropicError(w, requestErr.Status, "invalid_request_error", requestErr.Message)

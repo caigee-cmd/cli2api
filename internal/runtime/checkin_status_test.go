@@ -186,16 +186,19 @@ func TestSyncCheckinStatusDoesNotOverwriteCheckinFinishedDuringProbe(t *testing.
 }
 
 func TestSyncCheckinStatusUnknownKeepsRealLocalSuccess(t *testing.T) {
+	oldNow := checkinStatusNow
+	fakeNow := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	checkinStatusNow = func() time.Time { return fakeNow }
+	defer func() { checkinStatusNow = oldNow }()
 	manager, account := newStatusManager(t, checkinStatusFunc(func(context.Context, string) (providers.CheckinResult, error) {
 		// A provisional rollover answer: the provider cannot yet confirm today.
 		return providers.CheckinResult{Status: "unknown", Message: "上游日界尚未确认，稍后复核", EarliestCheckin: "00:00"}, nil
 	}))
-	loc := time.FixedZone("UTC+8", 8*3600)
-	nowLocal := time.Now().In(loc)
-	claimed := nowLocal.Add(-2 * time.Hour)
-	if claimed.Format("2006-01-02") != nowLocal.Format("2006-01-02") {
-		claimed = time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 1, 0, 0, loc)
-	}
+
+	// Keep the claim on the same pinned day as the sync pass: the sync reads
+	// "today" from checkinStatusNow, so a wall-clock claim would land on a
+	// different date and be erased for the wrong reason.
+	claimed := fakeNow.Add(-2 * time.Hour)
 	if err := manager.store.RecordCheckin(context.Background(), account.ID, "success", "claimed earlier", claimed.UTC()); err != nil {
 		t.Fatal(err)
 	}
@@ -217,3 +220,4 @@ func mustCheckinRecords(t *testing.T, manager *Manager, id string) []accounts.Ch
 	}
 	return records
 }
+

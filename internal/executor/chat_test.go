@@ -277,11 +277,11 @@ func TestRouteFailoverKeepsAttemptBudgetAndCrossesRegion(t *testing.T) {
 	p.Upsert(Item{ID: "c1", Provider: "workbuddy", Region: "cn", Models: []string{"shared"}})
 	e := ChatExecutor{Pool: p}
 
-	loop := e.newRouteLoop(context.Background(), "", "", translate.ChatRequest{Model: "shared"})
+	loop := e.newRouteLoop(RouteInput{PublicModel: "shared"}, "shared", nil)
 	if loop.attempts != 2 {
 		t.Fatalf("attempts=%d, want 2", loop.attempts)
 	}
-	first, _, err := loop.pickNext(e, "shared")
+	first, _, err := loop.pickNextReserved(e)
 	if err != nil {
 		t.Fatalf("first pick: %v", err)
 	}
@@ -289,13 +289,15 @@ func TestRouteFailoverKeepsAttemptBudgetAndCrossesRegion(t *testing.T) {
 		t.Fatalf("attempt budget shrank after region pin: %d", loop.attempts)
 	}
 
-	loop.failover(e, first)
-	second, _, err := loop.pickNext(e, "shared")
+	loop.failover(e, first, first.item.ID, Classified{Failover: true}, errors.New("first attempt failed"))
+	e.releaseInFlight("", first.item.ID)
+	second, _, err := loop.pickNextReserved(e)
 	if err != nil {
 		t.Fatalf("failover pick: %v", err)
 	}
-	if second.Region == first.Region {
-		t.Fatalf("failover stayed in failed region %s: %+v", first.Region, second)
+	defer e.releaseInFlight("", second.item.ID)
+	if second.item.Region == first.item.Region {
+		t.Fatalf("failover stayed in failed region %s: %+v", first.item.Region, second)
 	}
 }
 
@@ -1022,11 +1024,10 @@ func TestChatStreamProxyWorkerAppliesAccountAlias(t *testing.T) {
 	}
 }
 
-// Priority aggregation must not spend the whole retry budget on sibling
-// accounts of the first provider. Each priority tier gets its own budget, so
-// two exhausted qoder accounts cannot prevent the workbuddy member from being
-// tried.
-func TestAggregatePriorityFallsThroughToNextProvider(t *testing.T) {
+// The global budget is not multiplied by the number of priority tiers.
+// The lower tier only gets traffic when both higher-tier accounts are
+// unavailable and there is still budget, or a new request arrives.
+func TestAggregatePriorityRespectsGlobalBudget(t *testing.T) {
 	var q1Hits, q2Hits, w1Hits atomic.Int32
 	q1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		q1Hits.Add(1)
@@ -1061,14 +1062,15 @@ func TestAggregatePriorityFallsThroughToNextProvider(t *testing.T) {
 		},
 	})
 	executor := NewChatExecutor(pool, "")
-	result, err := executor.ChatNonStream(WithAggregatePlan(context.Background(), plan), translate.ChatRequest{
-		Model: "logical", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
-	}, "", "")
-	if err != nil {
-		t.Fatal(err)
+	req := translate.ChatRequest{Model: "logical", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}}
+	route := RouteInput{PublicModel: "logical", AggregatePlan: plan}
+	result, err := executor.ChatNonStreamPrepared(context.Background(), req, route)
+	if err == nil || result.AttemptCount != 2 || q1Hits.Load() != 1 || q2Hits.Load() != 1 || w1Hits.Load() != 0 {
+		t.Fatalf("budget=2: result=%+v err=%v; hits q1=%d q2=%d w1=%d", result, err, q1Hits.Load(), q2Hits.Load(), w1Hits.Load())
 	}
-	if result.AccountID != "z-w1" || result.AttemptCount != 3 {
-		t.Fatalf("result = %+v, want z-w1 after 3 attempts", result)
+	result, err = executor.ChatNonStreamPrepared(context.Background(), req, route)
+	if err != nil || result.AccountID != "z-w1" || result.AttemptCount != 1 {
+		t.Fatalf("second request result = %+v, err=%v, want z-w1 on first dispatch", result, err)
 	}
 	if q1Hits.Load() != 1 || q2Hits.Load() != 1 || w1Hits.Load() != 1 {
 		t.Fatalf("hits q1=%d q2=%d w1=%d", q1Hits.Load(), q2Hits.Load(), w1Hits.Load())
