@@ -58,3 +58,9 @@ const CodeClientVersionTooLow = "client_version_too_low"
 // CodeUpstreamImageConversionTimeout marks a provider image-conversion TTL
 // (Qoder hub v1.8.0). Same-account bounded retry only; no account rotation.
 const CodeUpstreamImageConversionTimeout = "upstream_image_conversion_timeout"
+
+// CodeStreamTruncated marks an upstream stream that delivered content and then
+// ended without any protocol terminal event. The account is healthy — the
+// upstream or the transport cut the connection — so the executor never cools it
+// down; cooling it turns one cut stream into a frozen account pool.
+const CodeStreamTruncated = "upstream_stream_truncated"

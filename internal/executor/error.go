@@ -180,6 +180,20 @@ func ClassifyError(err error) Classified {
 		classified.Failover = true
 		classified.Cooldown = 0
 	}
+	if providerErr.Code == providers.CodeStreamTruncated {
+		// The upstream answered 200, delivered content, and then ended the
+		// stream without a protocol terminal event. Same reasoning as
+		// upstream_empty: the cut is on the upstream or transport side, not a
+		// credential, quota, or rate-limit problem, so the account stays
+		// routable. Cooldown must be exactly 0: any positive value is lifted to
+		// the 30s backoff floor (see nextBackoffCooldown), which turns a single
+		// cut stream into a frozen pool. The abort is logged as a failure by the
+		// gateway, so the operator still sees it — no cooldown is needed to make
+		// it visible.
+		classified.Failover = true
+		classified.Cooldown = 0
+		classified.RetryAfter = 0
+	}
 	switch classified.Kind {
 	case accounts.KindRateLimit:
 		switch {

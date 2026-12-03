@@ -352,8 +352,6 @@ func TestObserveStreamFailureIgnoresCancellation(test *testing.T) {
 }
 
 func TestClassifyErrorUpstreamEmptyNoCooldown(t *testing.T) {
-	// A heartbeat-only empty upstream stream says nothing about the account's
-	// health: fail over, but never cool the account down.
 	err := ClassifyError(&providers.Error{
 		Kind:    accounts.KindUnavailable,
 		Status:  http.StatusBadGateway,
@@ -384,6 +382,84 @@ func TestClassifyErrorUpstreamEmptyNoCooldown(t *testing.T) {
 	})
 	if generic.Cooldown <= 0 {
 		t.Errorf("expected generic unavailable to keep cooldown, got %v", generic.Cooldown)
+	}
+}
+
+// TestClassifyErrorStreamTruncatedNoCooldown pins the Command Code fix: a stream
+// the upstream cut after delivering content is not an account fault. Cooldown
+// must be exactly zero, because any positive value is lifted to the 30s backoff
+// floor (nextBackoffCooldown) and one cut stream then freezes a single-account
+// route behind "all accounts are cooling down".
+func TestClassifyErrorStreamTruncatedNoCooldown(t *testing.T) {
+	err := ClassifyError(&providers.Error{
+		Kind:    accounts.KindUnavailable,
+		Status:  http.StatusBadGateway,
+		Code:    providers.CodeStreamTruncated,
+		Message: "command code stream ended before a terminal event (532 events, 122605 bytes, last type \"message\", content=true)",
+	})
+	if err.Kind != accounts.KindUnavailable {
+		t.Errorf("kind = %q, want %q", err.Kind, accounts.KindUnavailable)
+	}
+	if err.Code != providers.CodeStreamTruncated {
+		t.Errorf("code = %q, want %q", err.Code, providers.CodeStreamTruncated)
+	}
+	if !err.Failover {
+		t.Error("expected Failover=true so another account can serve the turn")
+	}
+	if err.Cooldown != 0 {
+		t.Errorf("cooldown = %v, want 0 (any positive value is lifted to the 30s floor)", err.Cooldown)
+	}
+	if err.RetryAfter != 0 {
+		t.Errorf("retry-after = %v, want 0", err.RetryAfter)
+	}
+}
+
+// TestStreamReadErrorPreservesTruncatedCode guards the streaming path: the
+// gateway wraps the pipe error with StreamReadError, which unwraps provider
+// errors today. If that changed, the code would be lost and the account would be
+// cooled down again.
+func TestStreamReadErrorPreservesTruncatedCode(t *testing.T) {
+	wrapped := StreamReadError(&providers.Error{
+		Kind:    accounts.KindUnavailable,
+		Status:  http.StatusBadGateway,
+		Code:    providers.CodeStreamTruncated,
+		Message: "command code stream ended before a terminal event",
+	})
+	classified := ClassifyError(wrapped)
+	if classified.Code != providers.CodeStreamTruncated {
+		t.Fatalf("code = %q, want %q", classified.Code, providers.CodeStreamTruncated)
+	}
+	if classified.Cooldown != 0 {
+		t.Errorf("cooldown = %v, want 0 after wrapping", classified.Cooldown)
+	}
+}
+
+// TestStreamTruncationDoesNotCoolPool is the end-to-end assertion the fix exists
+// for: observing a truncation on the only account must leave it routable, so the
+// very next pick succeeds instead of returning "all accounts are cooling down".
+func TestStreamTruncationDoesNotCoolPool(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "only", Provider: "command", Region: "global", Models: []string{"deepseek/deepseek-v4.1-flash"}})
+	ex := NewChatExecutor(pool, "")
+	ex.ObserveStreamFailure("only", &providers.Error{
+		Kind:    accounts.KindUnavailable,
+		Status:  http.StatusBadGateway,
+		Code:    providers.CodeStreamTruncated,
+		Message: "command code stream ended before a terminal event",
+	}, "deepseek/deepseek-v4.1-flash")
+
+	item, ok := pool.ByID("only")
+	if !ok {
+		t.Fatal("account vanished from the pool")
+	}
+	if !item.DownUntil.IsZero() {
+		t.Fatalf("account cooled down until %v", item.DownUntil)
+	}
+	if len(item.ModelDownUntil) != 0 {
+		t.Fatalf("model cooled down: %v", item.ModelDownUntil)
+	}
+	if retryAfter := pool.RetryAfter(item, "deepseek/deepseek-v4.1-flash", nil); retryAfter > 0 {
+		t.Fatalf("pool still reports retry-after %v for the truncated account", retryAfter)
 	}
 }
 

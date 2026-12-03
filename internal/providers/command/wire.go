@@ -3,6 +3,7 @@ package command
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 )
@@ -86,9 +87,57 @@ func (e generateEvent) usage() *eventUsage {
 	return e.TotalUsage
 }
 
+// streamStats is what the reader saw on the wire. A stream that ends without a
+// terminal event is otherwise indistinguishable from a clean close, and the only
+// trace an operator gets is a constant error string; recording the shape lets a
+// later report say whether the upstream cut the answer mid-sentence or aborted
+// before producing anything.
+type streamStats struct {
+	events      int
+	lastType    string
+	contentSeen bool
+	bytesRead   int
+}
+
+// contentEventTypes are the event types that carry real output. `start` and
+// `start-step` are excluded on purpose: an upstream that emits only the envelope
+// and then closes produced nothing the caller can use.
+var contentEventTypes = map[string]bool{
+	"reasoning-delta":  true,
+	"text-delta":       true,
+	"tool-input-start": true,
+	"tool-input-delta": true,
+	"tool-input-end":   true,
+	"tool-call":        true,
+}
+
+func (s *streamStats) observe(event generateEvent) {
+	s.events++
+	s.lastType = event.Type
+	if contentEventTypes[event.Type] {
+		s.contentSeen = true
+	}
+}
+
+// describe renders the observed shape for the truncation error. It never
+// includes prompt or completion content, only counters and event type names.
+func (s *streamStats) describe() string {
+	last := s.lastType
+	if last == "" {
+		last = "none"
+	}
+	return fmt.Sprintf("%d events, %d bytes, last type %q, content=%t",
+		s.events, s.bytesRead, last, s.contentSeen)
+}
+
 // streamEvents parses the NDJSON body line by line. Blank lines are skipped;
 // malformed lines are tolerated (a stray keep-alive must not kill the stream).
 func streamEvents(r io.Reader, onEvent func(generateEvent) error) error {
+	return streamEventsObserved(r, nil, onEvent)
+}
+
+// streamEventsObserved is streamEvents with wire accounting for streamStats.
+func streamEventsObserved(r io.Reader, stats *streamStats, onEvent func(generateEvent) error) error {
 	reader := bufio.NewReaderSize(r, 64*1024)
 	for {
 		line, err := readLine(reader)
@@ -97,6 +146,13 @@ func streamEvents(r io.Reader, onEvent func(generateEvent) error) error {
 			if trimmed != "" {
 				var event generateEvent
 				if json.Unmarshal([]byte(trimmed), &event) == nil && event.Type != "" {
+					if stats != nil {
+						stats.events++
+						stats.lastType = event.Type
+						if contentEventTypes[event.Type] {
+							stats.contentSeen = true
+						}
+					}
 					if cbErr := onEvent(event); cbErr != nil {
 						return cbErr
 					}

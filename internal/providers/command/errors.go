@@ -152,3 +152,27 @@ func newProviderError(status int, body string) error {
 		Message: classified.Message,
 	}
 }
+
+// newStreamTruncatedError reports an upstream stream that ended without any
+// terminal event (`finish-step` / `finish` / `error`). The account is healthy:
+// the upstream answered, delivered events, and then closed. The distinct code
+// lets the executor keep the account routable instead of cooling it down, which
+// otherwise turns a single cut stream into a frozen pool (see
+// executor.ClassifyError).
+//
+// detail carries the observed stream shape (event count, bytes, last event type,
+// whether real content arrived). It never carries prompt or completion text, so
+// it is safe to surface in the request log.
+func newStreamTruncatedError(detail string) error {
+	message := "command code stream ended before a terminal event"
+	if strings.TrimSpace(detail) != "" {
+		message += " (" + redactSecrets(strings.TrimSpace(detail)) + ")"
+	}
+	return &providers.Error{
+		Kind:    accounts.KindUnavailable,
+		Status:  502,
+		Code:    providers.CodeStreamTruncated,
+		Type:    "api_error",
+		Message: message,
+	}
+}
