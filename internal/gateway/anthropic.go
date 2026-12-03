@@ -103,7 +103,14 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		ConsumedCredits: result.ConsumedCredits, Model: result.Model,
 		UpstreamTerminal: "done", RequestState: "sent",
 	}
-	if writeErr := writeJSONResult(w, http.StatusOK, anthropicMessageResponse(execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), turn.Text, turn.Reasoning, canonicalProxyToolCalls(turn), toolcall.RenderChat(turn).FinishReason, result.PromptTokens, result.CompletionTokens, result.CacheReadTokens, result.CacheWriteTokens)); writeErr != nil {
+	response, renderErr := anthropicCanonicalMessageResponse(execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), turn, result.PromptTokens, result.CompletionTokens, result.CacheReadTokens, result.CacheWriteTokens)
+	if renderErr != nil {
+		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusError, 0, stats, renderErr, result.AttemptCount, result.ReasoningLevel)
+		h.finalizeExecution(execution)
+		writeToolCallResultError(w, renderErr)
+		return
+	}
+	if writeErr := writeJSONResult(w, http.StatusOK, response); writeErr != nil {
 		stats.DownstreamTerminal, stats.FlushState = "error", "error"
 		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusCanceled, 0, stats, writeErr, result.AttemptCount, result.ReasoningLevel)
 		h.finalizeExecution(execution)
@@ -237,6 +244,38 @@ func shouldRectifyAnthropicRequest(raw []byte) bool {
 	default:
 		return true
 	}
+}
+
+func anthropicCanonicalMessageResponse(requestID, model string, turn toolcall.TurnResult, promptTokens, completionTokens int, cacheReadTokens, cacheWriteTokens *int) (map[string]any, error) {
+	canonicalBlocks, err := toolcall.RenderMessagesBlocks(turn)
+	if err != nil {
+		return nil, err
+	}
+	blocks := make([]any, 0, 2+len(canonicalBlocks))
+	if turn.Reasoning != "" {
+		blocks = append(blocks, map[string]any{"type": "thinking", "thinking": turn.Reasoning})
+	}
+	for _, block := range canonicalBlocks {
+		switch block.Type {
+		case "text":
+			blocks = append(blocks, map[string]any{"type": "text", "text": block.Text})
+		case "tool_use":
+			input := block.Input
+			if len(input) == 0 {
+				input = json.RawMessage(`{}`)
+			}
+			blocks = append(blocks, map[string]any{"type": "tool_use", "id": block.ID, "name": block.Name, "input": input})
+		}
+	}
+	if len(blocks) == 0 {
+		blocks = append(blocks, map[string]any{"type": "text", "text": ""})
+	}
+	finishReason := toolcall.RenderChat(turn).FinishReason
+	return map[string]any{
+		"id": "msg_" + requestID, "type": "message", "role": "assistant", "model": model,
+		"content": blocks, "stop_reason": anthropicStopReason(finishReason, canonicalProxyToolCalls(turn)), "stop_sequence": nil,
+		"usage": anthropicUsage(promptTokens, completionTokens, cacheReadTokens, cacheWriteTokens),
+	}, nil
 }
 
 func anthropicMessageResponse(requestID, model, content, reasoning string, toolCalls []proxyToolCall, finishReason string, promptTokens, completionTokens int, cacheReadTokens, cacheWriteTokens *int) map[string]any {

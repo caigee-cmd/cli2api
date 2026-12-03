@@ -5,6 +5,7 @@
 - Route tool requests only to providers that can enforce the requested choice, strict schema, and `parallel_tool_calls: false`. Plain and aggregation routing share the same gate, so an incapable member is skipped before an account is reserved.
 - A model whose live catalog entry declares `supports_tool_use: false` is excluded from tool routing even when its provider family supports tools.
 - Buffer native Responses tool events until the terminal response passes validation, and drop them when the turn is invalid or incomplete instead of delivering arguments that cannot be retracted.
+- Non-stream Messages and Responses now build their text and tool-call items through `RenderMessagesBlocks` / `RenderResponsesItems`, so a successful response is rendered from the canonical turn rather than an independent gateway merger.
 - Fix provider dialects: stable call IDs in WorkBuddy/Trae, native Devin `tool_choice`, Qoder error and same-frame text preservation, MiniMaxCode block-index arguments, Codex/Meta failure and tool terminal mapping, Zhipu/Kimi/OpenCode terminal checks, and OpenCode choice mapping across Chat, Messages, and Responses.
 
 ### 中文
@@ -14,4 +15,5 @@
 - 只有能兑现所选 choice、严格 schema 和 `parallel_tool_calls: false` 的供应商才会被普通路由和聚合路由选中，能力不足的成员在占槽之前即被跳过。
 - 实时目录声明 `supports_tool_use: false` 的模型，即使所属供应商家族支持工具，也不会进入工具路由。
 - 原生 Responses 的工具事件会缓冲到终态校验通过再下发；非法或未完成的回合直接丢弃缓冲，不再发送无法撤回的工具参数。
+- 非流式 Messages 与 Responses 的文本和工具项统一由 `RenderMessagesBlocks` / `RenderResponsesItems` 生成，成功响应来自 canonical 回合，而不是网关独立拼装。
 - 修正供应商方言：WorkBuddy/Trae 的稳定调用 ID、Devin 原生 `tool_choice`、Qoder 错误帧与同帧文本、MiniMaxCode 按块索引绑定参数、Codex/Meta 失败与工具终态映射、Zhipu/Kimi/OpenCode 终止帧校验，以及 OpenCode 在三种协议下的 choice 映射。

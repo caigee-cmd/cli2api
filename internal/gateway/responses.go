@@ -136,11 +136,16 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 				ConsumedCredits: compatResult.ConsumedCredits, Model: compatResult.Model, FinishReason: compatResult.FinishReason,
 				UpstreamTerminal: "done", RequestState: "sent",
 			}
-			response := responsesResponse(
-				execution.RequestID, firstNonEmpty(compatResult.Model, execution.PublicModel), turn.Text, turn.Reasoning,
-				canonicalProxyToolCalls(turn), compatResult.PromptTokens, compatResult.CompletionTokens, toolcall.RenderChat(turn).FinishReason,
+			response, renderErr := canonicalResponsesResponse(
+				execution.RequestID, firstNonEmpty(compatResult.Model, execution.PublicModel), turn, compatResult.PromptTokens, compatResult.CompletionTokens, toolcall.RenderChat(turn).FinishReason,
 				compatResult.CacheReadTokens, compatResult.CacheWriteTokens, compatResult.CachedTokens, nil,
 			)
+			if renderErr != nil {
+				h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, stats, renderErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+				h.finalizeExecution(execution)
+				writeToolCallResultError(w, renderErr)
+				return
+			}
 			translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
 			if writeErr := writeJSONResult(w, http.StatusOK, response); writeErr != nil {
 				stats.DownstreamTerminal, stats.FlushState = "error", "error"
@@ -194,11 +199,16 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		ConsumedCredits: result.ConsumedCredits, Model: result.Model, FinishReason: result.FinishReason,
 		UpstreamTerminal: "done", RequestState: "sent",
 	}
-	response := responsesResponse(
-		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), turn.Text, turn.Reasoning,
-		canonicalProxyToolCalls(turn), result.PromptTokens, result.CompletionTokens, toolcall.RenderChat(turn).FinishReason,
+	response, renderErr := canonicalResponsesResponse(
+		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), turn, result.PromptTokens, result.CompletionTokens, toolcall.RenderChat(turn).FinishReason,
 		result.CacheReadTokens, result.CacheWriteTokens, result.CachedTokens, nil,
 	)
+	if renderErr != nil {
+		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusError, 0, stats, renderErr, result.AttemptCount, result.ReasoningLevel)
+		h.finalizeExecution(execution)
+		writeToolCallResultError(w, renderErr)
+		return
+	}
 	translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
 	if writeErr := writeJSONResult(w, http.StatusOK, response); writeErr != nil {
 		stats.DownstreamTerminal, stats.FlushState = "error", "error"
@@ -330,6 +340,60 @@ func responsesRequestStatus(finishReason string) string {
 		return accounts.RequestStatusIncomplete
 	}
 	return accounts.RequestStatusOK
+}
+
+// canonicalResponsesResponse renders a non-stream Responses body from the
+// canonical turn result. The wire shape stays compatible with the historical
+// gateway builder, but text and function-call items come from
+// toolcall.RenderResponsesItems rather than being assembled independently.
+func canonicalResponsesResponse(
+	requestID, model string, turn toolcall.TurnResult,
+	promptTokens, completionTokens int, finishReason string,
+	cacheReadTokens, cacheWriteTokens, cachedTokens, reasoningTokens *int,
+) (map[string]any, error) {
+	items, err := toolcall.RenderResponsesItems(turn)
+	if err != nil {
+		return nil, err
+	}
+	output := make([]any, 0, 2+len(items))
+	if turn.Reasoning != "" {
+		output = append(output, map[string]any{"id": "rs_" + requestID, "type": "reasoning", "status": "completed", "summary": []any{map[string]any{"type": "summary_text", "text": turn.Reasoning}}})
+	}
+	callIndex := 0
+	for _, item := range items {
+		switch item.Type {
+		case "message":
+			content := make([]any, 0, len(item.Content))
+			for _, block := range item.Content {
+				content = append(content, map[string]any{"type": "output_text", "text": block.Text, "annotations": []any{}})
+			}
+			output = append(output, map[string]any{
+				"id": "msg_" + requestID, "type": "message", "status": "completed", "role": "assistant",
+				"content": content,
+			})
+		case "function_call":
+			output = append(output, proxyToolCallItem(requestID, callIndex, proxyToolCall{
+				ID: item.CallID, Name: item.Name, Arguments: item.Arguments,
+			}))
+			callIndex++
+		}
+	}
+	if len(items) == 0 {
+		output = append(output, map[string]any{
+			"id": "msg_" + requestID, "type": "message", "status": "completed", "role": "assistant",
+			"content": []any{map[string]any{"type": "output_text", "text": "", "annotations": []any{}}},
+		})
+	}
+	terminal := responsesTerminalForFinishReason(finishReason)
+	response := map[string]any{
+		"id": "resp_" + requestID, "object": "response", "created_at": time.Now().Unix(), "status": terminal.status, "model": model,
+		"output": output,
+		"usage":  responsesUsage(promptTokens, completionTokens, cacheReadTokens, cacheWriteTokens, cachedTokens, reasoningTokens),
+	}
+	if terminal.incompleteDetails != nil {
+		response["incomplete_details"] = terminal.incompleteDetails
+	}
+	return response, nil
 }
 
 func responsesResponse(
