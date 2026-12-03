@@ -55,7 +55,7 @@ func TestRelayNativeResponsesStreamIncomplete(t *testing.T) {
 func TestRelayNativeResponsesStreamFailedIsTerminalError(t *testing.T) {
 	upstream := strings.Join([]string{
 		`event: response.failed`,
-		`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"slow down"}}}`,
+		`data: {"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"slow down SENSITIVE_MARKER Authorization: Bearer abcdefghijklmnop"}}}`,
 		``,
 	}, "\n")
 	var out bytes.Buffer
@@ -66,8 +66,15 @@ func TestRelayNativeResponsesStreamFailedIsTerminalError(t *testing.T) {
 	if stats.FinishReason != "error" {
 		t.Fatalf("finish %q", stats.FinishReason)
 	}
-	if !strings.Contains(out.String(), "response.failed") {
-		t.Fatalf("failure event was not relayed: %s", out.String())
+	got := out.String()
+	if !strings.Contains(got, "response.failed") {
+		t.Fatalf("failure event was not relayed: %s", got)
+	}
+	if strings.Contains(got, "SENSITIVE_MARKER") || strings.Contains(got, "Bearer") {
+		t.Fatalf("native failure frame leaked upstream body: %s", got)
+	}
+	if !strings.Contains(got, "upstream ") {
+		t.Fatalf("native failure frame lost its public message: %s", got)
 	}
 }
 

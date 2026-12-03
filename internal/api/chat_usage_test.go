@@ -139,7 +139,7 @@ func TestBuildChatUsagePreservesZeroPromptCacheTokens(t *testing.T) {
 
 func TestStreamFlushWriterFlushesEachWrite(t *testing.T) {
 	recorder := httptest.NewRecorder()
-	writer := streamFlushWriter{W: recorder, F: recorder}
+	writer := streamFlushWriter{W: recorder, RC: http.NewResponseController(recorder)}
 	if _, err := writer.Write([]byte("data: test\n\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -229,15 +229,15 @@ func TestRelayOpenAIStreamClassifiesAndSuppressesStructuredError(t *testing.T) {
 	if !errors.As(err, &execErr) || execErr == nil {
 		t.Fatalf("error=%T %v", err, err)
 	}
-	if execErr.Classified.Kind != accounts.KindRateLimit || execErr.Classified.Code != "RESOURCE_EXHAUSTED" || execErr.Classified.RetryAfter != 30*time.Second {
+	if execErr.Classified.Kind != accounts.KindRateLimit || execErr.Classified.Code != "RESOURCE_EXHAUSTED" || execErr.Classified.RetryAfter != time.Second || execErr.Classified.Cooldown != 30*time.Second {
 		t.Fatalf("execution error=%+v", execErr.Classified)
 	}
 	output := recorder.Body.String()
 	if strings.Contains(output, "event: error") {
 		t.Fatalf("internal error event leaked to client: %s", output)
 	}
-	if !strings.Contains(output, `"message":"provider busy"`) || !strings.Contains(output, `"code":"RESOURCE_EXHAUSTED"`) {
-		t.Fatalf("structured error was not emitted: %s", output)
+	if !strings.Contains(output, `"message":"upstream rate limit exceeded"`) || !strings.Contains(output, `"code":"RESOURCE_EXHAUSTED"`) {
+		t.Fatalf("structured error was not emitted safely: %s", output)
 	}
 }
 

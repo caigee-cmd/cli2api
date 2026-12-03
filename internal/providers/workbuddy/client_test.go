@@ -2472,7 +2472,7 @@ func TestOutcomeFromAggregateReadsConsumedCredit(t *testing.T) {
 		`data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":16,"completion_tokens":2,"credit":0.75}}`,
 		`data: [DONE]`,
 		"",
-	}, "\n")))
+	}, "\n\n")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2504,7 +2504,7 @@ func TestOutcomeFromAggregatePreservesCacheUsage(t *testing.T) {
 				`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":16,"completion_tokens":2,` + test.usage + `}}`,
 				`data: [DONE]`,
 				"",
-			}, "\n")))
+			}, "\n\n")))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2527,7 +2527,7 @@ func TestOutcomeFromAggregateMissingCreditStaysNil(t *testing.T) {
 		`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1}}`,
 		`data: [DONE]`,
 		"",
-	}, "\n")))
+	}, "\n\n")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2545,7 +2545,7 @@ func TestOutcomeFromAggregateExplicitZeroCredit(t *testing.T) {
 		`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"credit":0}}`,
 		`data: [DONE]`,
 		"",
-	}, "\n")))
+	}, "\n\n")))
 	if err != nil {
 		t.Fatal(err)
 	}

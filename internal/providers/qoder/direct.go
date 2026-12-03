@@ -197,11 +197,12 @@ func (d *Direct) ChatNonStream(ctx context.Context, accountID string, req transl
 	for attempt := 0; attempt < 2; attempt++ {
 		outcome, err := d.chatNonStreamOnce(ctx, accountID, req)
 		if err == nil {
+			outcome.InternalRetries = attempt
 			return outcome, nil
 		}
 		last = err
 		if !isImageConversionTimeoutErr(err) || attempt == 1 {
-			return providers.ChatOutcome{}, err
+			return providers.ChatOutcome{}, withDirectRetries(err, attempt)
 		}
 		// hub cdd95ef: one same-account bounded retry; no rotation/cooldown.
 	}
@@ -233,7 +234,7 @@ func (d *Direct) chatNonStreamOnce(ctx context.Context, accountID string, req tr
 		return providers.ChatOutcome{}, err
 	}
 	if resp.StatusCode >= 300 {
-		return providers.ChatOutcome{}, upstreamStatusError(resp.StatusCode, raw)
+		return providers.ChatOutcome{}, upstreamStatusError(resp.StatusCode, raw, resp.Header)
 	}
 	outcome, err := outcomeFromUpstreamSSE(prepared.model, raw, prepared.allowed)
 	if err != nil {
@@ -248,14 +249,28 @@ func (d *Direct) ChatStream(ctx context.Context, accountID string, req translate
 	for attempt := 0; attempt < 2; attempt++ {
 		resp, resolved, err := d.chatStreamOnce(ctx, accountID, req)
 		if err == nil {
+			resolved.InternalRetries = attempt
 			return resp, resolved, nil
 		}
 		last = err
 		if !isImageConversionTimeoutErr(err) || attempt == 1 {
-			return nil, providers.ResolvedChat{}, err
+			return nil, providers.ResolvedChat{}, withDirectRetries(err, attempt)
 		}
 	}
 	return nil, providers.ResolvedChat{}, last
+}
+
+// withDirectRetries tags a classified error with the same-account replays the
+// Direct client already performed.
+func withDirectRetries(err error, retries int) error {
+	if err == nil || retries <= 0 {
+		return err
+	}
+	var pe *providers.Error
+	if errors.As(err, &pe) && pe != nil {
+		pe.InternalRetries = retries
+	}
+	return err
 }
 
 func (d *Direct) chatStreamOnce(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
@@ -276,7 +291,7 @@ func (d *Direct) chatStreamOnce(ctx context.Context, accountID string, req trans
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		release()
-		return nil, providers.ResolvedChat{}, upstreamStatusError(resp.StatusCode, raw)
+		return nil, providers.ResolvedChat{}, upstreamStatusError(resp.StatusCode, raw, resp.Header)
 	}
 	resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
 	guarded, err := ensureMeaningfulUpstream(resp, d.ttfb)
@@ -301,16 +316,23 @@ const defaultQueueRetryAfter = 5 * time.Second
 // clientVersionTooLowMessage explains Qoder's HTTP 430 hard gate.
 const clientVersionTooLowMessage = "client version too low (HTTP 430): Qoder requires a newer client version; upgrade cli2api. This is not an account or network problem."
 
-func upstreamStatusError(status int, body []byte) error {
+func upstreamStatusError(status int, body []byte, headers ...http.Header) error {
 	message := strings.TrimSpace(string(body))
 	if message == "" {
 		message = fmt.Sprintf("qoder upstream status %d", status)
+	}
+	var headerHint time.Duration
+	if len(headers) > 0 {
+		headerHint = providers.ParseRetryAfterHeader(headers[0].Get("Retry-After"))
 	}
 	// 10605 is model-level queueing, not an account fault (qoder2api-hub
 	// 6b7f65b / 67aa3ce): no cooldown, no dead mark, no failover (which would
 	// rebind the session to another account); surface Retry-After instead.
 	if busy := qauth.ParseBusyEnvelope(status, body); busy != nil {
 		retry := busy.RetryAfter
+		if retry <= 0 {
+			retry = headerHint
+		}
 		if retry <= 0 {
 			retry = defaultQueueRetryAfter
 		}
@@ -338,7 +360,7 @@ func upstreamStatusError(status int, body []byte) error {
 	case http.StatusBadRequest:
 		kind = accounts.KindInvalidRequest
 	}
-	return &providers.Error{Kind: kind, Status: status, Message: message}
+	return &providers.Error{Kind: kind, Status: status, Message: message, RetryAfter: headerHint}
 }
 
 // emptyUpstreamError mirrors the worker path's upstream_empty classification.
@@ -957,7 +979,7 @@ func outcomeFromUpstreamSSE(model string, raw []byte, names ...map[string]struct
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	if frame.errText != "" && frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
+	if frame.errText != "" {
 		if isImageConversionTimeoutMessage(frame.errText) {
 			return providers.ChatOutcome{}, imageConversionTimeoutError(frame.errText)
 		}
@@ -1366,6 +1388,8 @@ func newCompletionID() string {
 	return "chatcmpl-" + strings.ReplaceAll(id, "-", "")
 }
 
+var errQoderSSETerminal = errors.New("qoder SSE terminal frame")
+
 func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 	completionID := newCompletionID()
 	var sawFinish, sawTools, sawPayload, sawError bool
@@ -1385,7 +1409,10 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 		if len(frame.tools) > 0 {
 			sawTools = true
 		}
-		if frame.errText != "" && frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
+		if frame.errText != "" {
+			// An upstream error frame is terminal even when the same frame (or
+			// an earlier one) carried content. Returning nil here would let the
+			// final [DONE] below report a failed turn as success.
 			sawError = true
 			errPayload := map[string]any{"message": frame.errText, "type": "api_error", "code": frame.busyCode}
 			if frame.busyCode != "" {
@@ -1403,8 +1430,13 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 				}
 			}
 			payload, _ := json.Marshal(map[string]any{"error": errPayload})
-			_, err := fmt.Fprintf(w, "data: %s\n\n", payload)
-			return err
+			if _, writeErr := fmt.Fprintf(w, "data: %s\n\n", payload); writeErr != nil {
+				return writeErr
+			}
+			// The error frame is terminal. Return a sentinel so the converter
+			// stops before any later content or synthetic finish chunk while the
+			// already-written error frame is still relayed cleanly.
+			return errQoderSSETerminal
 		}
 		chunk := map[string]any{
 			"id": completionID, "object": "chat.completion.chunk", "model": model,
@@ -1433,8 +1465,13 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 		_, err = fmt.Fprintf(w, "data: %s\n\n", payload)
 		return err
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, errQoderSSETerminal) {
 		return err
+	}
+	if sawError {
+		// The failure frame is already on the wire; no success terminal may
+		// follow it.
+		return nil
 	}
 	if !sawFinish {
 		if sawPayload {

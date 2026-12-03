@@ -20,6 +20,9 @@ type Server struct {
 	Update        *appupdate.Coordinator
 	TouchKey      func(ctx context.Context, keyID string)
 	CrossProvider *atomic.Bool
+	// RequestID, when set, allocates the per-request correlation id at the
+	// HTTP entry. Nil falls back to accounts.NewRequestID.
+	RequestID func() string
 
 	mux *http.ServeMux
 }

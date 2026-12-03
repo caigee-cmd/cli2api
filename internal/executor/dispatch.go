@@ -35,6 +35,27 @@ func (a dispatchAttempt) record(e ChatExecutor, ctx context.Context, status stri
 		usage.HTTPStatus = ptrInt(a.httpStatus)
 	}
 	usage.ErrorKind, usage.ErrorMessage = classified.Kind, truncateErr(classified.Message)
+	if classified.RequestState != "" {
+		usage.RequestState = classified.RequestState
+		usage.RequestSent = classified.RequestState == RequestStateSent || classified.RequestState == RequestStateMaybeSent
+	} else if status == accounts.AttemptStatusOK {
+		usage.RequestState, usage.RequestSent = RequestStateSent, true
+	}
+	if usage.ErrorCode == "" {
+		usage.ErrorCode = classified.Code
+	}
+	if usage.Model == "" {
+		usage.Model = classified.Model
+	}
+	if usage.Phase == "" {
+		usage.Phase = classified.Phase
+	}
+	if usage.CooldownScope == "" {
+		usage.CooldownScope = classified.Scope
+	}
+	if usage.InternalRetries == 0 {
+		usage.InternalRetries = classified.InternalRetries
+	}
 	e.recordAttempt(ctx, usage)
 }
 
@@ -96,6 +117,7 @@ func (e ChatExecutor) ChatNonStreamPrepared(ctx context.Context, req translate.C
 			e.bindSession(l.routing, target.item.ID)
 			a.record(e, ctx, accounts.AttemptStatusOK, Classified{}, accounts.RequestAttempt{
 				PromptTokens: ptrInt(result.PromptTokens), CompletionTokens: ptrInt(result.CompletionTokens), UsageSource: result.UsageSource,
+				InternalRetries: result.InternalRetries,
 			})
 			e.releaseInFlight(l.requestID, target.item.ID)
 			return result, nil
@@ -134,6 +156,7 @@ func (e ChatExecutor) nonStreamAttempt(ctx context.Context, target dispatchTarge
 			Model: out.Model, Content: out.Content, Reasoning: out.Reasoning, ToolCalls: out.ToolCalls, FinishReason: out.FinishReason,
 			PromptTokens: out.PromptTokens, CompletionTokens: out.CompletionTokens, CacheReadTokens: out.CacheReadTokens, CacheWriteTokens: out.CacheWriteTokens,
 			CachedTokens: out.CacheReadTokens, UsageSource: out.UsageSource, ConsumedCredits: out.Credits, ReasoningLevel: out.ReasoningLevel,
+			InternalRetries: out.InternalRetries,
 		}, Classified{}, attempt, nil
 	}
 	resp, classified, err := e.openWorker(ctx, target, header, req, false)
@@ -244,7 +267,7 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 	upstream.TTFBMs = int(time.Since(started).Milliseconds())
 	// Provisional affinity permits a follow-up while a stream is open.
 	// A late upstream failure only invalidates a binding to this account.
-	completion := &streamCompletion{attempt: a, sessionKey: l.routing.SessionKey, requestID: l.requestID}
+	completion := &streamCompletion{attempt: a, sessionKey: l.routing.SessionKey, requestID: l.requestID, internalRetries: upstream.InternalRetries}
 	if ctx.Err() == nil {
 		completion.bindingVersion = e.bindSession(l.routing, a.target.item.ID)
 	}
@@ -288,7 +311,7 @@ func (e ChatExecutor) openRoutedStream(ctx context.Context, l *routeLoop, req tr
 func (e ChatExecutor) streamAttempt(ctx context.Context, target dispatchTarget, index int, header string, req translate.ChatRequest, native *translate.NativeResponsesRequest, optionalNative bool) (StreamResult, Classified, dispatchAttempt, error) {
 	item := target.item
 	a := dispatchAttempt{target: target, index: index, started: time.Now().UTC()}
-	result := StreamResult{AccountID: item.ID, PoolAccountID: item.ID, Provider: target.provider(), AttemptCount: index + 1, CooldownModel: target.cooldownKey, AggregateFEFO: target.aggregateFEFO}
+	result := StreamResult{AccountID: item.ID, PoolAccountID: item.ID, Provider: target.provider(), AttemptCount: index + 1, CooldownModel: target.cooldownKey, AggregateFEFO: target.aggregateFEFO, RequestState: RequestStateSent}
 	var resp *http.Response
 	var err error
 	var classified Classified
@@ -316,6 +339,7 @@ func (e ChatExecutor) streamAttempt(ctx context.Context, target dispatchTarget, 
 		err = providers.ErrUnsupported
 	}
 	result.ReasoningLevel = resolved.ReasoningLevel
+	result.InternalRetries = resolved.InternalRetries
 	if workerAttempt {
 		if resp != nil {
 			a.httpStatus = resp.StatusCode
@@ -356,11 +380,12 @@ func (e ChatExecutor) streamAttempt(ctx context.Context, target dispatchTarget, 
 }
 
 type streamCompletion struct {
-	once           sync.Once
-	attempt        dispatchAttempt
-	requestID      string
-	sessionKey     string
-	bindingVersion uint64
+	once            sync.Once
+	attempt         dispatchAttempt
+	requestID       string
+	sessionKey      string
+	bindingVersion  uint64
+	internalRetries int
 }
 
 // FinishStream reports the terminal result of an accepted relay. Call before
@@ -383,7 +408,9 @@ func (e ChatExecutor) completeStream(ctx context.Context, completion *streamComp
 		if err == nil {
 			e.Pool.markRouteOK(a.target.item, a.target.cooldownKey)
 			e.SessionAffinity.touchVersion(completion.sessionKey, completion.bindingVersion)
-			a.record(e, ctx, accounts.AttemptStatusOK, Classified{}, accounts.RequestAttempt{})
+			a.record(e, ctx, accounts.AttemptStatusOK, Classified{}, accounts.RequestAttempt{
+				InternalRetries: completion.internalRetries,
+			})
 			return
 		}
 		classified := ClassifyError(err)

@@ -22,9 +22,16 @@ func (h *Handler) finishRelayedStream(ctx context.Context, upstream executor.Str
 	// A downstream write failure cancels the attempt; it says nothing about
 	// the selected account. The executor owns the target for upstream outcomes.
 	if IsStreamClientDisconnect(relayErr) {
-		relayErr = context.Canceled
+		h.Executor.FinishStream(ctx, upstream, executor.ClientDisconnectError(relayErr))
+	} else {
+		h.Executor.FinishStream(ctx, upstream, relayErr)
 	}
-	h.Executor.FinishStream(ctx, upstream, relayErr)
+	// FinishStream writes the main log before the final attempt. Only after
+	// both exist can the recorder drop the id; otherwise a late attempt loses
+	// its parent and an id stays buffered until TTL.
+	if id := executor.RequestIDFromContext(ctx); id != "" && h.Recorder != nil {
+		h.Recorder.Finalize(id)
+	}
 }
 
 func setCompatibilityStreamHeaders(w http.ResponseWriter, accountID, provider string) {
@@ -42,8 +49,8 @@ func setCompatibilityStreamHeaders(w http.ResponseWriter, accountID, provider st
 }
 
 func compatibilityStreamWriter(w http.ResponseWriter) io.Writer {
-	if flusher, ok := w.(http.Flusher); ok {
-		return StreamFlushWriter{W: w, F: flusher}
+	if flushWriter, ok := newStreamFlushWriter(w); ok {
+		return flushWriter
 	}
 	return w
 }
@@ -58,22 +65,40 @@ func streamRequestStatus(err error) string {
 	return accounts.RequestStatusError
 }
 
-// streamLogStatus records a completed upstream stream as success even when the
-// caller closes the connection after the terminal frame. A disconnect before
-// that frame stays canceled; anything else stays an error.
-func streamLogStatus(err error, completed bool, clientGone bool) string {
+// streamLogStatus records a stream as success only when no error stopped it.
+// An upstream terminal frame is not delivery: a downstream write failure before
+// that terminal frame reached the client is a canceled request, not success.
+func streamLogStatus(err error, stats StreamRelayStats, clientGone bool) string {
 	status := streamRequestStatus(err)
 	if err == nil {
 		return status
 	}
-	disconnected := clientGone || IsStreamClientDisconnect(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	disconnected := clientGone || streamClientGone(err)
 	if !disconnected {
 		return accounts.RequestStatusError
 	}
-	if completed {
+	if stats.DownstreamDone {
 		return accounts.RequestStatusOK
 	}
 	return accounts.RequestStatusCanceled
+}
+
+// streamClientGone distinguishes a real downstream/client cancellation from a
+// classified upstream timeout whose message happens to wrap context.Canceled.
+// An ExecutionError classified as unavailable is upstream evidence; a raw
+// context error with no conflict is still treated as the client leaving.
+func streamClientGone(err error) bool {
+	if err == nil {
+		return false
+	}
+	if IsStreamClientDisconnect(err) {
+		return true
+	}
+	var executionErr *executor.ExecutionError
+	if errors.As(err, &executionErr) && executionErr != nil && executionErr.Classified.Kind != accounts.KindCanceled {
+		return false
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func streamTTFB(started time.Time, fallback int, stats StreamRelayStats) int {
@@ -105,12 +130,12 @@ func writeSSEEvent(writer io.Writer, event string, payload any) error {
 
 func writeAnthropicStreamError(writer io.Writer, err error) error {
 	classified := ClassifyAPIError(err)
-	return writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]string{"type": anthropicErrorType(classified.Kind), "message": classified.Message}})
+	return writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]string{"type": anthropicErrorType(classified.Kind), "message": executor.PublicErrorMessage(classified)}})
 }
 
 func writeResponsesStreamError(writer io.Writer, err error) error {
 	classified := ClassifyAPIError(err)
-	return writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]any{"type": classified.Type, "code": classified.Code, "message": classified.Message}})
+	return writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]any{"type": classified.Type, "code": classified.Code, "message": executor.PublicErrorMessage(classified)}})
 }
 
 type streamedChatOutput struct {
@@ -342,6 +367,8 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 }
 
 func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model string) (StreamRelayStats, error) {
+	body, stopFirstFrame := guardFirstFrame(body)
+	defer stopFirstFrame()
 	messageID := "msg_" + requestID
 	if err := writeSSEEvent(writer, "message_start", map[string]any{"type": "message_start", "message": map[string]any{
 		"id": messageID, "type": "message", "role": "assistant", "model": model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil,
@@ -487,9 +514,13 @@ func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model str
 		return stats, err
 	}
 	if err := writeSSEEvent(writer, "message_stop", map[string]string{"type": "message_stop"}); err != nil {
+		stats.DownstreamTerminal, stats.FlushState = "error", "error"
 		return stats, err
 	}
 	stats.SawDone = true
+	stats.UpstreamTerminal = "done"
+	stats.DownstreamDone = true
+	stats.DownstreamTerminal, stats.FlushState = "done", "ok"
 	return stats, nil
 }
 
@@ -509,6 +540,8 @@ func (w *responsesEventWriter) write(event string, payload any) error {
 }
 
 func RelayResponsesStream(writer io.Writer, body io.Reader, requestID, model string, names map[string]translate.ResponseToolName) (StreamRelayStats, error) {
+	body, stopFirstFrame := guardFirstFrame(body)
+	defer stopFirstFrame()
 	eventWriter := responsesEventWriter{writer: writer, toolNames: names}
 	responseID := "resp_" + requestID
 	created := time.Now().Unix()
@@ -731,8 +764,13 @@ func RelayResponsesStream(writer io.Writer, body io.Reader, requestID, model str
 		stats.CacheReadTokens, stats.CacheWriteTokens, stats.CachedTokens, stats.ReasoningTokens,
 	)
 	if err := eventWriter.write(terminal.event, map[string]any{"type": terminal.event, "response": response}); err != nil {
+		stats.DownstreamTerminal, stats.FlushState = "error", "error"
 		return stats, err
 	}
+	stats.SawDone = true
+	stats.UpstreamTerminal = "done"
+	stats.DownstreamDone = true
+	stats.DownstreamTerminal, stats.FlushState = "done", "ok"
 	return stats, nil
 }
 

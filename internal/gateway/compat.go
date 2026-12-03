@@ -108,3 +108,13 @@ func (h *Handler) prepareCompatibilityExecution(r *http.Request, request transla
 func (h *Handler) finishCompatibility(execution Execution, accountID, provider, routing, status string, ttfb int, stats *StreamRelayStats, err error, attempts int, resolvedReasoning string) {
 	h.finishRequestLog(execution.RequestID, execution.Started, execution.Request, execution.PublicModel, accountID, firstNonEmpty(provider, execution.ProviderFilter), routing, status, ttfb, stats, err, attempts, resolvedReasoning)
 }
+
+// finalizeExecution releases the recorder's per-request buffer after the
+// non-stream attempt row has been queued. Streaming paths call Finalize from
+// finishRelayedStream, after FinishStream has queued the final attempt.
+func (h *Handler) finalizeExecution(execution Execution) {
+	if h == nil || h.Recorder == nil || execution.RequestID == "" {
+		return
+	}
+	h.Recorder.Finalize(execution.RequestID)
+}

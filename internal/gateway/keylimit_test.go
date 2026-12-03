@@ -148,7 +148,7 @@ func TestKeyConcurrencyRejectsBeforeAggregationClassifier(t *testing.T) {
 		handler                                http.HandlerFunc
 	}{
 		{"/v1/chat/completions", chatBody, `"code":"rate_limit"`, `"code":"provider_not_allowed"`, h.HandleChatCompletions},
-		{"/v1/messages", `{"model":%q,"messages":[{"role":"user","content":"hello"}],"max_tokens":16}`, `"type":"rate_limit_error"`, `"type":"invalid_request_error"`, h.HandleAnthropicMessages},
+		{"/v1/messages", `{"model":%q,"messages":[{"role":"user","content":"hello"}],"max_tokens":16}`, `"type":"rate_limit_error"`, `"type":"permission_error"`, h.HandleAnthropicMessages},
 		{"/v1/responses", `{"model":%q,"input":"hello"}`, `"code":"rate_limit"`, `"code":"provider_not_allowed"`, h.HandleResponses},
 	} {
 		t.Run(tc.path, func(t *testing.T) {

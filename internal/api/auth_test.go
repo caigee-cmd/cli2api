@@ -51,7 +51,7 @@ func TestCORSHeadersOnUnauthorizedChat(t *testing.T) {
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
 		t.Fatalf("allow-origin=%q", got)
 	}
-	if got := rec.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(got, "X-Request-Id") {
+	if got := rec.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(got, "X-Request-Id") || !strings.Contains(got, "Retry-After") {
 		t.Fatalf("expose-headers=%q", got)
 	}
 }

@@ -99,4 +99,46 @@ func TestOpenAIStreamDoesNotMarkUnwrittenDone(t *testing.T) {
 	if !IsStreamClientDisconnect(err) || stats.SawDone || tail.read {
 		t.Fatalf("want a write failure without a terminal marker: err=%v done=%t readTail=%t", err, stats.SawDone, tail.read)
 	}
+	if stats.DownstreamTerminal != "error" || stats.FlushState != "error" {
+		t.Fatalf("downstream terminal not recorded: %+v", stats)
+	}
+}
+
+type rejectTerminalWriter struct {
+	*httptest.ResponseRecorder
+	marker string
+}
+
+func (w rejectTerminalWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.marker) {
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestCompatibilityRelaysDoNotMarkUnwrittenTerminal(t *testing.T) {
+	cases := []struct {
+		name, marker string
+		relay        func(io.Writer, io.Reader) (StreamRelayStats, error)
+	}{
+		{"anthropic", "event: message_stop\n", func(w io.Writer, body io.Reader) (StreamRelayStats, error) {
+			return RelayAnthropicStream(w, body, "req", "model")
+		}},
+		{"responses", "event: response.completed\n", func(w io.Writer, body io.Reader) (StreamRelayStats, error) {
+			return RelayResponsesStream(w, body, "req", "model", nil)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &rejectTerminalWriter{ResponseRecorder: httptest.NewRecorder(), marker: tc.marker}
+			ups := strings.NewReader(chatStreamText + chatStreamFinish + chatStreamUsage + chatStreamDone)
+			stats, err := tc.relay(w, ups)
+			if err == nil || !IsStreamClientDisconnect(err) {
+				t.Fatalf("terminal write failure not propagated: err=%v", err)
+			}
+			if stats.DownstreamDone || stats.DownstreamTerminal != "error" || stats.FlushState != "error" {
+				t.Fatalf("relay marked an unwritten terminal as delivered: %+v", stats)
+			}
+		})
+	}
 }

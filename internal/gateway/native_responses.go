@@ -23,6 +23,8 @@ import (
 // compatibility relay does. Frames that carry no such tool call stay
 // byte-for-byte.
 func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[string]translate.ResponseToolName) (StreamRelayStats, error) {
+	body, stopFirstFrame := guardFirstFrame(body)
+	defer stopFirstFrame()
 	var stats StreamRelayStats
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
@@ -32,16 +34,27 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 			return nil
 		}
 		eventName, data := parseSSEFrame(frame)
-		if _, err := io.WriteString(writer, restoreNativeFrameToolNames(frame, data, names)); err != nil {
+		classifiedErr := classifyStreamSSEError(eventName, data)
+		output := restoreNativeFrameToolNames(frame, data, names)
+		if classifiedErr != nil {
+			// Native Responses frames are otherwise relayed verbatim, but an
+			// upstream failure frame is an error exit: its message must never
+			// carry an upstream body or credential to the client.
+			output = sanitizeNativeFailureFrame(eventName, data, executor.ClassifyError(classifiedErr))
+		}
+		if _, err := io.WriteString(writer, output); err != nil {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
 			frame = nil
 			return &StreamRelayWriteError{err: err}
 		}
 		frame = nil
-		if classified := classifyStreamSSEError(eventName, data); classified != nil {
+		if classifiedErr != nil {
 			// This error frame is already on the wire. Mark it terminal so the
 			// handler does not synthesize another failure frame.
 			stats.FinishReason = "error"
-			return classified
+			stats.UpstreamTerminal = "error"
+			stats.DownstreamTerminal, stats.FlushState = "error", "ok"
+			return classifiedErr
 		}
 		payload := strings.TrimSpace(data)
 		if payload == "" || payload == "[DONE]" {
@@ -67,9 +80,13 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		stats.ReasoningTokens = event.ReasoningTokens
 		stats.UsageSource = "upstream"
 		if event.FinishReason == "error" {
+			stats.UpstreamTerminal = "error"
 			return executor.ClassifyUpstreamBody(0, payload)
 		}
 		stats.SawDone = true
+		stats.UpstreamTerminal = "done"
+		stats.DownstreamDone = true
+		stats.DownstreamTerminal, stats.FlushState = "done", "ok"
 		return nil
 	}
 	for scanner.Scan() {
@@ -85,12 +102,79 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		frame = append(frame, line)
 	}
 	if err := scanner.Err(); err != nil {
+		stats.UpstreamTerminal = "eof"
 		return stats, executor.StreamReadError(err)
 	}
 	if err := flush(); err != nil || stats.SawDone {
 		return stats, err
 	}
+	stats.UpstreamTerminal = "eof"
 	return stats, executor.StreamIncompleteError()
+}
+
+// sanitizeNativeFailureFrame replaces an upstream failure message before the
+// frame reaches the client. Native Responses is otherwise a verbatim relay, so
+// this is the one place where an upstream error body must be rewritten rather
+// than passed through. The event shape is preserved where possible; malformed
+// or unexpected payloads fall back to a protocol-shaped error event.
+func sanitizeNativeFailureFrame(eventName, data string, classified executor.Classified) string {
+	message := executor.PublicErrorMessage(classified)
+	code := publicNativeErrorCode(classified.Code)
+	payload := strings.TrimSpace(data)
+	var object map[string]any
+	if json.Unmarshal([]byte(payload), &object) == nil {
+		eventType, _ := object["type"].(string)
+		if strings.EqualFold(strings.TrimSpace(eventName), "response.failed") || eventType == "response.failed" {
+			response, _ := object["response"].(map[string]any)
+			if response == nil {
+				response = map[string]any{}
+				object["response"] = response
+			}
+			response["status"] = "failed"
+			errorObject, _ := response["error"].(map[string]any)
+			if errorObject == nil {
+				errorObject = map[string]any{}
+				response["error"] = errorObject
+			}
+			errorObject["message"] = message
+			errorObject["code"] = code
+			object["type"] = "response.failed"
+			encoded, err := json.Marshal(object)
+			if err == nil {
+				return "event: response.failed\ndata: " + string(encoded)
+			}
+		}
+	}
+	errorType := strings.TrimSpace(classified.Type)
+	if errorType == "" {
+		errorType = "api_error"
+	}
+	encoded, _ := json.Marshal(map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    errorType,
+			"code":    code,
+			"message": message,
+		},
+	})
+	return "event: error\ndata: " + string(encoded)
+}
+
+func publicNativeErrorCode(code string) string {
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return "upstream_error"
+	}
+	for _, r := range code {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
+			continue
+		}
+		return "upstream_error"
+	}
+	if len(code) > 64 {
+		return "upstream_error"
+	}
+	return code
 }
 
 // restoreNativeFrameToolNames returns the frame to write. Without a mapping, or

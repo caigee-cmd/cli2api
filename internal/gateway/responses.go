@@ -23,11 +23,17 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	bodyReader := decodeRequestBody(w, r, translate.MaxNativeRequestBytes, translate.MaxNativeRequestBytes)
 	defer bodyReader.Close()
 	if bodyReader.err != nil {
+		h.recordEntryRejection(r, "", accounts.KindInvalidRequest, "invalid_request", bodyReader.err.Error())
 		writeRequestBodyError(w, bodyReader.err)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(bodyReader, translate.MaxNativeRequestBytes+1))
 	if err != nil {
+		code := "invalid_request"
+		if isRequestBodyTooLarge(err) {
+			code = "request_too_large"
+		}
+		h.recordEntryRejection(r, "", accounts.KindInvalidRequest, code, err.Error())
 		if isRequestBodyTooLarge(err) {
 			writeRequestBodyError(w, err)
 			return
@@ -36,6 +42,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(body) > translate.MaxNativeRequestBytes {
+		h.recordEntryRejection(r, "", accounts.KindInvalidRequest, "request_too_large", "request body too large")
 		writeErr(w, http.StatusRequestEntityTooLarge, "invalid_request", "request body too large")
 		return
 	}
@@ -44,6 +51,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	native, err := translate.ParseNativeResponses(body)
 	if err != nil {
+		h.recordEntryRejection(r, "", accounts.KindInvalidRequest, "invalid_request", err.Error())
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -60,6 +68,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	defer releaseKey()
 	execution, err := h.prepareNativeResponsesExecution(r, native, compatRequest, reserveKey)
 	if err != nil {
+		h.recordPrepareRejection(r, native.Model(), err)
 		writeChatHTTPError(w, err)
 		return
 	}
@@ -83,6 +92,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 			Message: "this Responses request requires a native Responses adapter",
 		}
 		h.finishCompatibility(execution, "", "", "", accounts.RequestStatusError, 0, nil, executor.NewExecutionError(classified, nil), 0, "")
+		h.finalizeExecution(execution)
 		writeErr(w, classified.Status, classified.Code, classified.Message)
 		return
 	}
@@ -98,56 +108,84 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 				err = fmt.Errorf("upstream Responses request failed")
 			}
 			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, err, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+			h.finalizeExecution(execution)
 			writeChatHTTPError(w, err)
 			return
 		}
 		if compatResult := nativeResult.CompatResult; compatResult != nil {
-			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, responsesRequestStatus(compatResult.FinishReason), 0, &StreamRelayStats{
+			stats := &StreamRelayStats{
 				PromptTokens: ptrInt(compatResult.PromptTokens), CompletionTokens: ptrInt(compatResult.CompletionTokens),
 				CacheReadTokens: compatResult.CacheReadTokens, CacheWriteTokens: compatResult.CacheWriteTokens,
 				CachedTokens: compatResult.CachedTokens, UsageSource: compatResult.UsageSource, Credits: compatResult.Credits,
 				ConsumedCredits: compatResult.ConsumedCredits, Model: compatResult.Model, FinishReason: compatResult.FinishReason,
-			}, nil, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+				UpstreamTerminal: "done", RequestState: "sent",
+			}
 			response := responsesResponse(
 				execution.RequestID, firstNonEmpty(compatResult.Model, execution.PublicModel), compatResult.Content, compatResult.Reasoning,
 				decodeOpenAIToolCalls(compatResult.ToolCalls), compatResult.PromptTokens, compatResult.CompletionTokens, compatResult.FinishReason,
 				compatResult.CacheReadTokens, compatResult.CacheWriteTokens, compatResult.CachedTokens, nil,
 			)
 			translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
-			writeJSON(w, http.StatusOK, response)
+			if writeErr := writeJSONResult(w, http.StatusOK, response); writeErr != nil {
+				stats.DownstreamTerminal, stats.FlushState = "error", "error"
+				h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusCanceled, 0, stats, writeErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+				h.finalizeExecution(execution)
+				return
+			}
+			stats.DownstreamTerminal, stats.FlushState = "done", "ok"
+			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, responsesRequestStatus(compatResult.FinishReason), 0, stats, nil, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+			h.finalizeExecution(execution)
 			return
 		}
-		h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, responsesRequestStatus(nativeResult.FinishReason), 0, &StreamRelayStats{
+		stats := &StreamRelayStats{
 			PromptTokens: nativeResult.PromptTokens, CompletionTokens: nativeResult.OutputTokens, CachedTokens: nativeResult.CachedTokens,
-			FinishReason: nativeResult.FinishReason,
-		}, nil, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+			FinishReason: nativeResult.FinishReason, UpstreamTerminal: "done", RequestState: "sent",
+		}
 		response := restoreNativeResponseJSON(nativeResult.Response, execution.ResponseToolNames)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(response)
+		if _, writeErr := w.Write(response); writeErr != nil {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
+			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusCanceled, 0, stats, writeErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+			h.finalizeExecution(execution)
+			return
+		}
+		stats.DownstreamTerminal, stats.FlushState = "done", "ok"
+		h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, responsesRequestStatus(nativeResult.FinishReason), 0, stats, nil, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+		h.finalizeExecution(execution)
 		return
 	}
 	result, err := h.Executor.ChatNonStreamPrepared(execution.Context, execution.Request, execution.Route)
 	defer h.refreshQuotaAfterUse(result.PoolAccountID, result.CooldownModel, result.AggregateFEFO)
 	if err != nil {
 		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusError, 0, nil, err, result.AttemptCount, result.ReasoningLevel)
+		h.finalizeExecution(execution)
 		writeChatHTTPError(w, err)
 		return
 	}
 	requestStatus := responsesRequestStatus(result.FinishReason)
-	h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, requestStatus, 0, &StreamRelayStats{
+	stats := &StreamRelayStats{
 		PromptTokens: ptrInt(result.PromptTokens), CompletionTokens: ptrInt(result.CompletionTokens),
 		CacheReadTokens: result.CacheReadTokens, CacheWriteTokens: result.CacheWriteTokens,
 		CachedTokens: result.CachedTokens, UsageSource: result.UsageSource, Credits: result.Credits,
 		ConsumedCredits: result.ConsumedCredits, Model: result.Model, FinishReason: result.FinishReason,
-	}, nil, result.AttemptCount, result.ReasoningLevel)
+		UpstreamTerminal: "done", RequestState: "sent",
+	}
 	response := responsesResponse(
 		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), result.Content, result.Reasoning,
 		decodeOpenAIToolCalls(result.ToolCalls), result.PromptTokens, result.CompletionTokens, result.FinishReason,
 		result.CacheReadTokens, result.CacheWriteTokens, result.CachedTokens, nil,
 	)
 	translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
-	writeJSON(w, http.StatusOK, response)
+	if writeErr := writeJSONResult(w, http.StatusOK, response); writeErr != nil {
+		stats.DownstreamTerminal, stats.FlushState = "error", "error"
+		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusCanceled, 0, stats, writeErr, result.AttemptCount, result.ReasoningLevel)
+		h.finalizeExecution(execution)
+		return
+	}
+	stats.DownstreamTerminal, stats.FlushState = "done", "ok"
+	h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, requestStatus, 0, stats, nil, result.AttemptCount, result.ReasoningLevel)
+	h.finalizeExecution(execution)
 }
 
 func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, execution Execution) {
@@ -161,6 +199,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	defer h.refreshQuotaAfterUse(upstream.PoolAccountID, upstream.CooldownModel, upstream.AggregateFEFO)
 	if err != nil {
 		h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusError, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
+		h.finalizeExecution(execution)
 		writeChatHTTPError(w, err)
 		return
 	}
@@ -168,11 +207,15 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusStreaming, upstream.TTFBMs, nil, nil, upstream.AttemptCount, upstream.ReasoningLevel)
 	setCompatibilityStreamHeaders(w, upstream.AccountID, firstNonEmpty(upstream.Provider, execution.ProviderFilter))
 	w.WriteHeader(http.StatusOK)
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
+	if flushErr := flushResponse(w); flushErr != nil {
+		stats := StreamRelayStats{DownstreamTerminal: "error", FlushState: "error"}
+		h.Executor.FinishStream(execution.Context, upstream, executor.ClientDisconnectError(flushErr))
+		h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusCanceled, upstream.TTFBMs, &stats, flushErr, upstream.AttemptCount, upstream.ReasoningLevel)
+		h.finalizeExecution(execution)
+		return
 	}
 	writer := compatibilityStreamWriter(w)
-	var stats StreamRelayStats
+	stats := StreamRelayStats{}
 	var relayErr error
 	if upstream.NativeResponses {
 		// The upstream already speaks the Responses protocol: relay verbatim and
@@ -181,8 +224,8 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	} else {
 		stats, relayErr = RelayResponsesStream(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.ResponseToolNames)
 	}
-	completed := stats.SawDone || (stats.FinishReason != "" && stats.FinishReason != "error")
-	status := streamLogStatus(relayErr, completed, r.Context().Err() != nil)
+	stats.RequestState = upstream.RequestState
+	status := streamLogStatus(relayErr, stats, r.Context().Err() != nil)
 	if relayErr == nil {
 		status = responsesRequestStatus(stats.FinishReason)
 	}

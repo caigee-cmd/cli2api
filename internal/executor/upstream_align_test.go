@@ -40,7 +40,7 @@ func TestClassifyErrorTLSVerifyNoFailover(t *testing.T) {
 func TestClassifyErrorImageConversionTimeoutNoFailover(t *testing.T) {
 	c := ClassifyError(&providers.Error{
 		Kind: accounts.KindUnavailable, Status: 502,
-		Code: providers.CodeUpstreamImageConversionTimeout,
+		Code:    providers.CodeUpstreamImageConversionTimeout,
 		Message: "Image conversion timeout",
 	})
 	if c.Failover || c.Cooldown != 0 || c.Code != providers.CodeUpstreamImageConversionTimeout {

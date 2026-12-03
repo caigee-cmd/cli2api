@@ -124,7 +124,7 @@ func TestClassifyErrorClampsProviderRateLimitCooldown(t *testing.T) {
 	got := ClassifyError(&providers.Error{
 		Kind: KindRateLimit, Status: 429, Message: "slow down", RetryAfter: 5 * time.Second,
 	})
-	if got.Kind != KindRateLimit || got.Cooldown != 30*time.Second || got.RetryAfter != 30*time.Second {
+	if got.Kind != KindRateLimit || got.Cooldown != 30*time.Second || got.RetryAfter != 5*time.Second {
 		t.Fatalf("got %+v", got)
 	}
 }
@@ -303,7 +303,7 @@ func TestStreamReadErrorPreservesExecutionErrorWrapper(test *testing.T) {
 	}
 }
 
-func TestStreamReadErrorPreservesCancellation(test *testing.T) {
+func TestStreamReadErrorTreatsContextCauseAsUpstreamTimeout(t *testing.T) {
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
 		for _, scenario := range []struct {
 			name string
@@ -313,18 +313,21 @@ func TestStreamReadErrorPreservesCancellation(test *testing.T) {
 			{"wrapped", fmt.Errorf("stream read: %w", cause)},
 			{"joined", errors.Join(&providers.Error{Kind: KindUnavailable, Status: 502, Message: "stream closed"}, cause)},
 		} {
-			test.Run(cause.Error()+"/"+scenario.name, func(test *testing.T) {
+			t.Run(cause.Error()+"/"+scenario.name, func(test *testing.T) {
 				got := StreamReadError(scenario.err)
 				if !errors.Is(got, cause) || !errors.Is(got, scenario.err) {
-					test.Fatalf("cancellation cause was lost: %v", got)
+					test.Fatalf("original cause was lost: %v", got)
 				}
 				var executionErr *ExecutionError
 				if !errors.As(got, &executionErr) {
-					test.Fatalf("cancellation was not classified: %T", got)
+					test.Fatalf("stream failure was not classified: %T", got)
 				}
 				classified := ClassifyError(got)
-				if classified.Kind != KindCanceled || classified.Status != 499 || classified.Failover || classified.Cooldown != 0 || classified.RetryAfter != 0 {
-					test.Fatalf("cancellation classification=%+v", classified)
+				if classified.Kind != KindUnavailable || classified.Failover || classified.Cooldown != 0 {
+					test.Fatalf("stream-body timeout classification=%+v", classified)
+				}
+				if classified.RequestState != RequestStateSent || !classified.RequestSent {
+					test.Fatalf("stream-body timeout must record a sent request: %+v", classified)
 				}
 			})
 		}
@@ -334,7 +337,6 @@ func TestStreamReadErrorPreservesCancellation(test *testing.T) {
 func TestObserveStreamFailureIgnoresCancellation(test *testing.T) {
 	for _, failure := range []error{
 		context.Canceled,
-		fmt.Errorf("stream read: %w", context.DeadlineExceeded),
 		&providers.Error{Kind: KindCanceled, Status: 499, Message: "canceled"},
 		NewExecutionError(Classified{Kind: KindCanceled, Status: 499}, nil),
 	} {
@@ -348,6 +350,16 @@ func TestObserveStreamFailureIgnoresCancellation(test *testing.T) {
 				test.Fatalf("cancellation mutated pool state: %+v", after)
 			}
 		})
+	}
+}
+
+func TestObserveStreamFailureRecordsLiveReadTimeout(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "healthy"})
+	NewChatExecutor(pool, "").ObserveStreamFailure("healthy", StreamReadError(context.DeadlineExceeded), "swe-2")
+	after, _ := pool.ByID("healthy")
+	if after.LastKind != accounts.KindUnavailable {
+		t.Fatalf("live read timeout was not recorded as an upstream failure: %+v", after)
 	}
 }
 
@@ -387,21 +399,19 @@ func TestClassifyErrorUpstreamEmptyNoCooldown(t *testing.T) {
 	}
 }
 
-// A streaming first-byte timeout is an upstream hang: the client request is
-// still alive, the upstream just never sent a response head. It must classify
-// as upstream_unavailable with failover so the next eligible account serves
-// the turn, plus a short cooldown to shed a stuck worker for a few seconds.
-func TestClassifyErrorFirstByteTimeoutFailsOver(t *testing.T) {
+// A streaming first-byte timeout is an upstream hang after the request may
+// already be on the wire. It must not replay the turn on another account.
+func TestClassifyErrorFirstByteTimeoutDoesNotFailover(t *testing.T) {
 	err := fmt.Errorf("%w: no response head within 1m0s", providers.ErrFirstByteTimeout)
 	got := ClassifyError(err)
-	if got.Kind != accounts.KindUnavailable {
-		t.Fatalf("Kind=%s, want %s", got.Kind, accounts.KindUnavailable)
+	if got.Kind != accounts.KindUnavailable || got.Status != http.StatusGatewayTimeout {
+		t.Fatalf("Kind=%s status=%d", got.Kind, got.Status)
 	}
-	if !got.Failover {
-		t.Fatalf("Failover=false, want true")
+	if got.Failover || got.Cooldown != 0 {
+		t.Fatalf("first-byte timeout must not fail over or cool: %+v", got)
 	}
-	if got.Cooldown != 10*time.Second || got.RetryAfter != 10*time.Second {
-		t.Fatalf("Cooldown=%s RetryAfter=%s, want 10s", got.Cooldown, got.RetryAfter)
+	if got.RequestState != RequestStateMaybeSent || !got.RequestSent {
+		t.Fatalf("request state=%q sent=%t", got.RequestState, got.RequestSent)
 	}
 	if got.Code != "first_byte_timeout" {
 		t.Fatalf("Code=%q, want first_byte_timeout", got.Code)

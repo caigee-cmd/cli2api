@@ -50,6 +50,15 @@ type RequestLog struct {
 	ErrorCode          string     `json:"error_code,omitempty"`
 	ErrorMessage       string     `json:"error_message,omitempty"`
 	AttemptCount       int        `json:"attempt_count"`
+	// UpstreamTerminal records what the upstream sent (done/error/eof/none).
+	// DownstreamTerminal records whether the protocol terminal frame was written
+	// (done/error/none) and FlushState whether its flush succeeded. They are
+	// separate facts: an upstream [DONE] arrives before the relay writes anything.
+	UpstreamTerminal   string `json:"upstream_terminal,omitempty"`
+	DownstreamTerminal string `json:"downstream_terminal,omitempty"`
+	FlushState         string `json:"flush_state,omitempty"`
+	// RequestState is the final send fact of the last routed attempt.
+	RequestState string `json:"request_state,omitempty"`
 	// DetailExpired marks a log whose detail rows and detail-only columns were
 	// cleared by retention. The aggregate columns (tokens, credits, latency,
 	// status, model) are still present, so usage totals stay exact; only the
@@ -102,6 +111,25 @@ type RequestAttempt struct {
 	PromptTokens     *int       `json:"prompt_tokens,omitempty"`
 	CompletionTokens *int       `json:"completion_tokens,omitempty"`
 	UsageSource      string     `json:"usage_source,omitempty"`
+
+	// Decision fields. They explain why the route did what it did instead of
+	// forcing an operator to reconstruct it from free-text error messages.
+	ErrorCode       string `json:"error_code,omitempty"`
+	Model           string `json:"model,omitempty"`
+	Phase           string `json:"phase,omitempty"`
+	RequestSent     bool   `json:"request_sent,omitempty"`
+	CooldownScope   string `json:"cooldown_scope,omitempty"`
+	StopReason      string `json:"stop_reason,omitempty"`
+	InternalRetries int    `json:"internal_retries,omitempty"`
+	// RequestState is the authoritative send fact: not_sent, maybe_sent, sent,
+	// or unknown. It distinguishes "dial failed" from "the request may be on
+	// the wire" so a retry cannot duplicate a request.
+	RequestState string `json:"request_state,omitempty"`
+	// Sequence orders attempts across classifier sub-calls and the main route;
+	// AttemptIndex alone restarts at zero for each route loop.
+	Sequence int64 `json:"sequence,omitempty"`
+	// AttemptKind separates a classifier probe from the routed chat attempt.
+	AttemptKind string `json:"attempt_kind,omitempty"`
 }
 
 type RequestLogFilter struct {

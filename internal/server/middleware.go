@@ -1,17 +1,29 @@
 package server
 
 import (
+	"log"
 	"net/http"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/endpoint"
+	"github.com/caigee-cmd/cli2api/internal/executor"
 	appupdate "github.com/caigee-cmd/cli2api/internal/update"
 )
 
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isOpenAIEndpoint(r.URL.Path) {
+			// Allocate the request ID before authentication, maintenance and
+			// parsing so every rejection (401, 503, bad body) can be correlated.
+			// The gateway reuses this value instead of minting one later.
+			id := s.newRequestID()
+			w.Header().Set("X-Request-Id", id)
+			// Anthropic SDKs read `request-id`; OpenAI SDKs read `x-request-id`.
+			// Emitting both keeps either client's error message correlatable.
+			w.Header().Set("request-id", id)
+			r = r.WithContext(executor.WithEntryRequestID(r.Context(), id))
 			setOpenAICORSHeaders(w, r)
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
@@ -19,11 +31,29 @@ func (s *Server) Handler() http.Handler {
 			}
 		}
 		if s.updater().Maintenance.Load() && appupdate.BlocksDuringUpdate(r.URL.Path) {
-			writeErr(w, http.StatusServiceUnavailable, "service_updating", "Service update in progress")
+			logRequestRejection(r, http.StatusServiceUnavailable, "service_updating")
+			writeProtocolErr(w, r, http.StatusServiceUnavailable, "service_updating", "Service update in progress")
 			return
 		}
 		s.mux.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) newRequestID() string {
+	if s != nil && s.RequestID != nil {
+		return s.RequestID()
+	}
+	return accounts.NewRequestID()
+}
+
+// logRequestRejection leaves a correlatable trace for failures that happen
+// before any handler (and therefore before any request log row exists).
+func logRequestRejection(r *http.Request, status int, code string) {
+	id := executor.EntryRequestIDFromContext(r.Context())
+	if id == "" {
+		return
+	}
+	log.Printf("request rejected id=%s path=%s status=%d code=%s", id, r.URL.Path, status, code)
 }
 
 func isOpenAIEndpoint(path string) bool {
@@ -44,7 +74,7 @@ func setOpenAICORSHeaders(w http.ResponseWriter, r *http.Request) {
 		requestedHeaders = "Authorization, Content-Type, X-API-Key, X-Requested-With"
 	}
 	header.Set("Access-Control-Allow-Headers", requestedHeaders)
-	header.Set("Access-Control-Expose-Headers", "X-Request-Id, X-Qoder-Account, X-CLI2API-Account, X-CLI2API-Provider")
+	header.Set("Access-Control-Expose-Headers", "X-Request-Id, request-id, Retry-After, X-Qoder-Account, X-CLI2API-Account, X-CLI2API-Provider")
 	header.Set("Access-Control-Max-Age", "600")
 }
 
@@ -52,7 +82,8 @@ func (s *Server) withAPIKey(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		identity, ok := s.Auth.Authenticate(r.Context(), r)
 		if !ok {
-			writeErr(w, http.StatusUnauthorized, "invalid_api_key", "Missing/invalid API key")
+			logRequestRejection(r, http.StatusUnauthorized, "invalid_api_key")
+			writeProtocolErr(w, r, http.StatusUnauthorized, "invalid_api_key", "Missing/invalid API key")
 			return
 		}
 		if identity.Kind == auth.KindKey && s.TouchKey != nil {

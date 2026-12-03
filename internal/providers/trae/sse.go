@@ -358,13 +358,23 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 				var se streamError
 				_ = json.Unmarshal(ev.Data, &se)
 				payload, _ := json.Marshal(se.Error())
+				// Emit the failure frame only: a following [DONE] would make a
+				// failed turn look like a successful terminal to strict clients.
 				_, _ = fmt.Fprintf(pw, "event: error\ndata: %s\n\n", payload)
-				_, _ = io.WriteString(pw, "data: [DONE]\n\n")
 				streamErr.Store(classifiedFromSolo(se))
 				return nil
 			}
 			return nil
 		})
+		if err != nil && !ended {
+			// The transport failed before Solo sent a terminal event. Writing a
+			// synthetic finish chunk plus [DONE] here used to convert a truncated
+			// stream (for example UnexpectedEOF) into a reported success; the
+			// downstream relay stopped reading at [DONE] and never saw the
+			// deferred read error. Surface the failure instead.
+			_ = pw.CloseWithError(err)
+			return
+		}
 		if !ended {
 			usage := pendingUsage
 			if usage == nil && lastUsage != nil {

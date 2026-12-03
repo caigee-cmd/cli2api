@@ -17,16 +17,40 @@ import (
 const maxSSELineSize = 16 * 1024 * 1024
 
 type StreamFlushWriter struct {
-	W http.ResponseWriter
-	F http.Flusher
+	W  http.ResponseWriter
+	RC *http.ResponseController
+}
+
+func newStreamFlushWriter(w http.ResponseWriter) (StreamFlushWriter, bool) {
+	if _, ok := w.(http.Flusher); ok {
+		return StreamFlushWriter{W: w, RC: http.NewResponseController(w)}, true
+	}
+	// Since Go 1.20 ResponseController also recognizes a FlushError method even
+	// when the writer does not expose the legacy error-less Flusher interface.
+	if _, ok := w.(interface{ FlushError() error }); ok {
+		return StreamFlushWriter{W: w, RC: http.NewResponseController(w)}, true
+	}
+	return StreamFlushWriter{}, false
 }
 
 func (w StreamFlushWriter) Write(data []byte) (int, error) {
 	n, err := w.W.Write(data)
-	if n > 0 {
-		w.F.Flush()
+	if err != nil {
+		return n, err
+	}
+	if n > 0 && w.RC != nil {
+		if flushErr := w.RC.Flush(); flushErr != nil {
+			return n, &StreamRelayWriteError{err: flushErr}
+		}
 	}
 	return n, err
+}
+
+func flushResponse(w http.ResponseWriter) error {
+	if w == nil {
+		return nil
+	}
+	return http.NewResponseController(w).Flush()
 }
 
 type StreamRelayStats struct {
@@ -46,6 +70,20 @@ type StreamRelayStats struct {
 	BytesRead        int64
 	LastEvent        string
 	SawDone          bool
+	// UpstreamTerminal is done, error, eof, or none. It records what the
+	// upstream sent, not whether the client received it.
+	UpstreamTerminal string
+	// DownstreamDone is true only after the terminal frame for this protocol
+	// was written and flushed successfully.
+	DownstreamDone bool
+	// DownstreamTerminal is done/error/none: what the relay wrote as the final
+	// frame for this protocol. DownstreamDone carries the successful-write bit.
+	DownstreamTerminal string
+	// FlushState is ok/error for the final downstream flush. A write that
+	// returned success but could not flush did not deliver the frame.
+	FlushState string
+	// RequestState mirrors the executor's send fact for the accepted attempt.
+	RequestState string
 }
 
 type countingReader struct {
@@ -78,11 +116,13 @@ func (e *StreamRelayWriteError) Unwrap() error {
 }
 
 func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelayStats, returnErr error) {
+	body, stopFirstFrame := guardFirstFrame(body)
+	defer stopFirstFrame()
 	countedBody := &countingReader{reader: body}
 	defer func() { stats.BytesRead = countedBody.bytes }()
 	var writer io.Writer = w
-	if flusher, ok := w.(http.Flusher); ok {
-		writer = StreamFlushWriter{W: w, F: flusher}
+	if flushWriter, ok := newStreamFlushWriter(w); ok {
+		writer = flushWriter
 	}
 
 	scanner := bufio.NewScanner(countedBody)
@@ -126,6 +166,7 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 			if err := writeStructuredStreamError(writer, classifiedErr); err != nil {
 				return err
 			}
+			stats.UpstreamTerminal = "error"
 			// A structured error is terminal, even if the upstream does not
 			// close the socket or follows it with a synthetic [DONE].
 			return classifiedErr
@@ -192,9 +233,15 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 			}
 		}
 		if _, err := io.WriteString(writer, strings.Join(lines, "\n")+"\n\n"); err != nil {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
 			return &StreamRelayWriteError{err: err}
 		}
 		stats.SawDone = frameDone
+		if frameDone {
+			stats.UpstreamTerminal = "done"
+			stats.DownstreamDone = true
+			stats.DownstreamTerminal, stats.FlushState = "done", "ok"
+		}
 		frame = nil
 		return nil
 	}
@@ -213,10 +260,13 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 		frame = append(frame, line)
 	}
 	if err := scanner.Err(); err != nil {
+		stats.UpstreamTerminal = "eof"
 		streamErr := executor.StreamReadError(err)
 		if writeErr := writeStructuredStreamError(writer, streamErr); writeErr != nil {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
 			return stats, writeErr
 		}
+		stats.DownstreamTerminal, stats.FlushState = "error", "ok"
 		return stats, streamErr
 	}
 	if err := flushFrame(); err != nil {
@@ -225,19 +275,31 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 	if !stats.SawDone {
 		if stats.FinishReason != "" && (stats.FirstTokenAt != nil || stats.SSEEventCount > 0) {
 			stats.SawDone = true
+			stats.UpstreamTerminal = "done"
 			if err := flushToolArguments(); err != nil {
 				return stats, err
 			}
 			if _, err := io.WriteString(writer, "data: [DONE]\n\n"); err != nil {
+				stats.DownstreamTerminal, stats.FlushState = "error", "error"
 				return stats, &StreamRelayWriteError{err: err}
 			}
+			stats.DownstreamDone = true
+			stats.DownstreamTerminal, stats.FlushState = "done", "ok"
 			return stats, nil
 		}
+		stats.UpstreamTerminal = "eof"
 		streamErr := executor.StreamIncompleteError()
 		if writeErr := writeStructuredStreamError(writer, streamErr); writeErr != nil {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
 			return stats, writeErr
 		}
+		stats.DownstreamTerminal, stats.FlushState = "error", "ok"
 		return stats, streamErr
+	}
+	if stats.SawDone && !stats.DownstreamDone {
+		// The upstream terminal frame was seen but its write failed; the
+		// caller must not record success.
+		return stats, &StreamRelayWriteError{err: errors.New("terminal frame was not delivered")}
 	}
 	return stats, nil
 }
@@ -253,7 +315,10 @@ func writeStructuredStreamError(writer io.Writer, err error) error {
 	}
 	code := firstNonEmpty(classified.Code, "upstream_error")
 	typ := firstNonEmpty(classified.Type, "api_error")
-	message := firstNonEmpty(classified.Message, code)
+	message := executor.PublicErrorMessage(classified)
+	if message == "" {
+		message = code
+	}
 	errorPayload := map[string]any{
 		"message":  message,
 		"type":     typ,

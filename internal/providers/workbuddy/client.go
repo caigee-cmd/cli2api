@@ -508,24 +508,25 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	resp, err := c.sendChat(ctx, accountID, credential, req, httpReq)
+	resp, retries, err := c.sendChat(ctx, accountID, credential, req, httpReq)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
 	defer resp.Body.Close()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if readErr != nil {
-		return providers.ChatOutcome{}, fmt.Errorf("read workbuddy stream: %w", readErr)
+		return providers.ChatOutcome{}, providers.TagInternalRetries(fmt.Errorf("read workbuddy stream: %w", readErr), retries)
 	}
 	aggregate, err := Aggregate(bytes.NewReader(body))
 	if err != nil {
-		return providers.ChatOutcome{}, err
+		return providers.ChatOutcome{}, providers.TagInternalRetries(err, retries)
 	}
 	outcome, err := outcomeFromAggregate(aggregate)
 	if err != nil {
-		return providers.ChatOutcome{}, err
+		return providers.ChatOutcome{}, providers.TagInternalRetries(err, retries)
 	}
 	outcome.ReasoningLevel = resolved.ReasoningLevel
+	outcome.InternalRetries = retries
 	return outcome, nil
 }
 
@@ -538,10 +539,11 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	resp, err := c.sendChat(ctx, accountID, credential, req, httpReq)
+	resp, retries, err := c.sendChat(ctx, accountID, credential, req, httpReq)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	resolved.InternalRetries = retries
 	return rewriteChatStream(resp), resolved, nil
 }
 
@@ -554,46 +556,49 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 // so the pool applies short cooldown + failover without marking the account
 // login_required. TLS certificate verification failures are deterministic
 // configuration errors and are reported without retry.
-func (c *Client) sendChat(ctx context.Context, accountID string, credential Credential, req translate.ChatRequest, httpReq *http.Request) (*http.Response, error) {
+func (c *Client) sendChat(ctx context.Context, accountID string, credential Credential, req translate.ChatRequest, httpReq *http.Request) (*http.Response, int, error) {
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	client.Timeout = 0
 	refreshed := false
+	// attempts counts only requests actually sent again after a successful
+	// token refresh. A refresh that fails before the resend is not a retry.
+	attempts := 0
 	for {
 		// Fail over when the upstream accepts but never sends a response head
 		// (see ttfb.go). Kept inside sendChat so the 401 refresh loop still runs.
 		resp, err := doWithFirstByteTimeout(client, httpReq, resolveFirstByteTimeout())
 		if err != nil {
-			return nil, wrapTransportError(err)
+			return nil, attempts, withInternalRetries(wrapTransportError(err), attempts)
 		}
 		if resp.StatusCode < 300 {
-			return resp, nil
+			return resp, attempts, nil
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusUnauthorized || refreshed || credential.RefreshToken == "" {
-			return nil, classifiedError(resp.StatusCode, body)
+			return nil, attempts, withInternalRetries(classifiedError(resp.StatusCode, body, resp.Header), attempts)
 		}
 		refreshed = true
 		fresh, refreshErr := c.Refresh(ctx, accountID, credential)
 		if refreshErr != nil {
 			if tlsErr := tlsVerifyError(refreshErr); tlsErr != nil {
-				return nil, tlsErr
+				return nil, 0, tlsErr
 			}
 			if refreshFailureIsAuth(refreshErr) {
-				out := classifiedError(resp.StatusCode, body)
+				out := classifiedError(resp.StatusCode, body, resp.Header)
 				if pe, ok := out.(*providers.Error); ok && pe.Kind == accounts.KindAuth {
 					pe.Message = "token refresh after 401 failed; re-login required"
 				}
-				return nil, out
+				return nil, 0, out
 			}
 			// Non-auth refresh failure (transport / 5xx / etc.): keep the
 			// account out of login_required; pool short-cools via Unavailable.
 			summary := refreshErr.Error()
 			_ = c.store.Observe(ctx, accountID, credential.UID, "error", "token refresh after 401: "+summary, accounts.KindUnavailable)
-			return nil, &providers.Error{
+			return nil, 0, &providers.Error{
 				Kind:    accounts.KindUnavailable,
 				Status:  http.StatusBadGateway,
 				Message: "token refresh after 401 unavailable: " + summary,
@@ -602,9 +607,24 @@ func (c *Client) sendChat(ctx context.Context, accountID string, credential Cred
 		credential = fresh
 		httpReq, _, err = c.chatRequest(ctx, accountID, credential, req)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
+		attempts = 1
 	}
+}
+
+// withInternalRetries tags a classified adapter error with the number of
+// same-account replays that preceded it. Errors that are not providers.Error
+// stay untouched.
+func withInternalRetries(err error, retries int) error {
+	if err == nil || retries <= 0 {
+		return err
+	}
+	var pe *providers.Error
+	if errors.As(err, &pe) && pe != nil {
+		pe.InternalRetries = retries
+	}
+	return err
 }
 
 // tlsVerifyHint mirrors workbuddy2api-hub #441: certificate failures are a
@@ -706,10 +726,15 @@ func outcomeFromAggregate(aggregate map[string]any) (providers.ChatOutcome, erro
 	return out, nil
 }
 
-func classifiedError(status int, body []byte) error {
+func classifiedError(status int, body []byte, headers ...http.Header) error {
 	classified := Classify(status, string(body))
 	out := &providers.Error{Kind: classified.Kind, Status: classified.Status, Message: classified.Message}
-	if classified.Kind == accounts.KindRateLimit {
+	if len(headers) > 0 {
+		if hint := providers.ParseRetryAfterHeader(headers[0].Get("Retry-After")); hint > 0 {
+			out.RetryAfter = hint
+		}
+	}
+	if classified.Kind == accounts.KindRateLimit && out.RetryAfter <= 0 {
 		if reset := parseQuotaReset(string(body), time.Now()); reset > 0 {
 			out.RetryAfter = reset
 		}

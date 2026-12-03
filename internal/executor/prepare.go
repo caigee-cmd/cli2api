@@ -482,7 +482,7 @@ func (e ChatExecutor) oneIntent(ctx context.Context, target accounts.ClassifierT
 		}
 		route.RegionFilter = region
 	}
-	ctx, cancel := context.WithTimeout(context.WithValue(ctx, intentCallKey{}, true), 8*time.Second)
+	ctx, cancel := context.WithTimeout(WithAttemptKind(context.WithValue(ctx, intentCallKey{}, true), AttemptKindClassifier), 8*time.Second)
 	defer cancel()
 	result, err := e.ChatNonStreamPrepared(ctx, translate.ChatRequest{
 		Model: model,

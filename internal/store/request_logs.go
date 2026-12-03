@@ -29,14 +29,16 @@ func (s *Store) InsertRequestLog(ctx context.Context, log accounts.RequestLog) e
 	INSERT INTO request_logs (
 		  id, created_at, finished_at, stream, status, requested_model, mapped_model, requested_reasoning, resolved_reasoning, account_id, api_key_id, provider, routing,
 		  prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_source, credits,
-		  latency_ms, ttfb_ms, error_kind, error_code, error_message, attempt_count, message_count, empty_message_indexes, message_roles
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		  latency_ms, ttfb_ms, error_kind, error_code, error_message, attempt_count, message_count, empty_message_indexes, message_roles,
+			  upstream_terminal, downstream_terminal, flush_state, request_state
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		log.ID, formatTime(log.CreatedAt), finished, boolToInt(log.Stream), log.Status,
 		log.RequestedModel, log.MappedModel, strings.TrimSpace(log.RequestedReasoning), strings.TrimSpace(log.ResolvedReasoning), nullIfEmpty(log.AccountID), strings.TrimSpace(log.APIKeyID), strings.TrimSpace(log.Provider), strings.TrimSpace(log.Routing),
 		nullableInt(log.PromptTokens), nullableInt(log.CompletionTokens),
 		nullableInt(log.CacheReadTokens), nullableInt(log.CacheWriteTokens),
 		log.UsageSource, nullableFloat(log.Credits), nullableInt(log.LatencyMs), nullableInt(log.TTFBMs),
 		log.ErrorKind, log.ErrorCode, log.ErrorMessage, log.AttemptCount, log.MessageCount, encodeIntSlice(log.EmptyMessageIndexes), encodeStringSlice(log.MessageRoles),
+		log.UpstreamTerminal, log.DownstreamTerminal, log.FlushState, log.RequestState,
 	)
 	if err != nil {
 		return fmt.Errorf("insert request log: %w", err)
@@ -58,13 +60,15 @@ func (s *Store) UpdateRequestLog(ctx context.Context, log accounts.RequestLog) e
 		  api_key_id = COALESCE(NULLIF(?, ''), api_key_id), provider = ?, routing = ?,
 		  prompt_tokens = ?, completion_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?,
 		  usage_source = ?, credits = ?, latency_ms = ?, ttfb_ms = ?,
-		  error_kind = ?, error_code = ?, error_message = ?, attempt_count = ?, message_count = ?, empty_message_indexes = ?, message_roles = ?
+		  error_kind = ?, error_code = ?, error_message = ?, attempt_count = ?, message_count = ?, empty_message_indexes = ?, message_roles = ?,
+		  upstream_terminal = ?, downstream_terminal = ?, flush_state = ?, request_state = ?
 		WHERE id = ?`,
 		finished, log.Status, log.RequestedModel, log.MappedModel, strings.TrimSpace(log.RequestedReasoning), strings.TrimSpace(log.ResolvedReasoning), nullIfEmpty(log.AccountID), strings.TrimSpace(log.APIKeyID), strings.TrimSpace(log.Provider), strings.TrimSpace(log.Routing),
 		nullableInt(log.PromptTokens), nullableInt(log.CompletionTokens),
 		nullableInt(log.CacheReadTokens), nullableInt(log.CacheWriteTokens),
 		log.UsageSource, nullableFloat(log.Credits), nullableInt(log.LatencyMs), nullableInt(log.TTFBMs),
-		log.ErrorKind, log.ErrorCode, log.ErrorMessage, log.AttemptCount, log.MessageCount, encodeIntSlice(log.EmptyMessageIndexes), encodeStringSlice(log.MessageRoles), log.ID,
+		log.ErrorKind, log.ErrorCode, log.ErrorMessage, log.AttemptCount, log.MessageCount, encodeIntSlice(log.EmptyMessageIndexes), encodeStringSlice(log.MessageRoles),
+		log.UpstreamTerminal, log.DownstreamTerminal, log.FlushState, log.RequestState, log.ID,
 	)
 	if err != nil {
 		return fmt.Errorf("update request log: %w", err)
@@ -93,12 +97,17 @@ func (s *Store) InsertRequestAttempt(ctx context.Context, attempt accounts.Reque
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO request_attempts (
   id, request_id, attempt_index, account_id, started_at, finished_at, status, http_status,
-  error_kind, error_message, latency_ms, prompt_tokens, completion_tokens, usage_source
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  error_kind, error_message, latency_ms, prompt_tokens, completion_tokens, usage_source,
+  error_code, route_model, phase, request_sent, cooldown_scope, stop_reason, internal_retries,
+  request_state, sequence, attempt_kind
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		attempt.ID, attempt.RequestID, attempt.AttemptIndex, attempt.AccountID,
 		formatTime(attempt.StartedAt), finished, attempt.Status, nullableInt(attempt.HTTPStatus),
 		attempt.ErrorKind, attempt.ErrorMessage, nullableInt(attempt.LatencyMs),
 		nullableInt(attempt.PromptTokens), nullableInt(attempt.CompletionTokens), attempt.UsageSource,
+		attempt.ErrorCode, attempt.Model, attempt.Phase, boolToInt(attempt.RequestSent),
+		attempt.CooldownScope, attempt.StopReason, attempt.InternalRetries,
+		attempt.RequestState, attempt.Sequence, attempt.AttemptKind,
 	)
 	if err != nil {
 		return fmt.Errorf("insert request attempt: %w", err)
@@ -128,7 +137,8 @@ func (s *Store) ListRequestLogs(ctx context.Context, filter accounts.RequestLogF
 			       COALESCE(NULLIF(provider, ''), (SELECT provider FROM accounts WHERE accounts.id = request_logs.account_id), ''), routing,
 			       prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_source,
 			       COALESCE(credits, (SELECT credit FROM request_usage_details WHERE request_usage_details.request_id = request_logs.id)),
-			       latency_ms, ttfb_ms, error_kind, error_code, error_message, attempt_count, detail_expired, message_count, empty_message_indexes, message_roles
+			       latency_ms, ttfb_ms, error_kind, error_code, error_message, attempt_count, detail_expired, message_count, empty_message_indexes, message_roles,
+			       upstream_terminal, downstream_terminal, flush_state, request_state
 			FROM request_logs` + where + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -428,7 +438,8 @@ func (s *Store) GetRequestLog(ctx context.Context, id string) (accounts.RequestL
 			       COALESCE(NULLIF(provider, ''), (SELECT provider FROM accounts WHERE accounts.id = request_logs.account_id), ''), routing,
 			       prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_source,
 			       COALESCE(credits, (SELECT credit FROM request_usage_details WHERE request_usage_details.request_id = request_logs.id)),
-			       latency_ms, ttfb_ms, error_kind, error_code, error_message, attempt_count, detail_expired, message_count, empty_message_indexes, message_roles
+			       latency_ms, ttfb_ms, error_kind, error_code, error_message, attempt_count, detail_expired, message_count, empty_message_indexes, message_roles,
+			       upstream_terminal, downstream_terminal, flush_state, request_state
 			FROM request_logs WHERE id = ?`, strings.TrimSpace(id))
 	log, err := scanRequestLog(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -574,8 +585,10 @@ FROM request_stream_diagnostics WHERE request_id = ?`, requestID).Scan(
 func (s *Store) listRequestAttempts(ctx context.Context, requestID string) ([]accounts.RequestAttempt, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, request_id, attempt_index, account_id, started_at, finished_at, status, http_status,
-       error_kind, error_message, latency_ms, prompt_tokens, completion_tokens, usage_source
-FROM request_attempts WHERE request_id = ? ORDER BY attempt_index ASC, started_at ASC`, requestID)
+       error_kind, error_message, latency_ms, prompt_tokens, completion_tokens, usage_source,
+       error_code, route_model, phase, request_sent, cooldown_scope, stop_reason, internal_retries,
+       request_state, sequence, attempt_kind
+FROM request_attempts WHERE request_id = ? ORDER BY sequence ASC, started_at ASC, attempt_index ASC`, requestID)
 	if err != nil {
 		return nil, fmt.Errorf("list request attempts: %w", err)
 	}
@@ -851,6 +864,7 @@ func scanRequestLog(row rowScanner) (accounts.RequestLog, error) {
 		&log.ID, &created, &finished, &stream, &log.Status, &log.RequestedModel, &log.MappedModel, &log.RequestedReasoning, &log.ResolvedReasoning, &accountID, &log.APIKeyID, &log.Provider, &log.Routing,
 		&prompt, &completion, &cacheRead, &cacheWrite, &log.UsageSource, &credits,
 		&latency, &ttfb, &log.ErrorKind, &log.ErrorCode, &log.ErrorMessage, &log.AttemptCount, &detailExpired, &log.MessageCount, &emptyIndexes, &messageRoles,
+		&log.UpstreamTerminal, &log.DownstreamTerminal, &log.FlushState, &log.RequestState,
 	)
 	if err != nil {
 		return accounts.RequestLog{}, err
@@ -886,15 +900,19 @@ func scanRequestAttempt(row rowScanner) (accounts.RequestAttempt, error) {
 		finished                    sql.NullString
 		httpStatus                  sql.NullInt64
 		latency, prompt, completion sql.NullInt64
+		requestSent                 int
 		started                     string
 	)
 	err := row.Scan(
 		&attempt.ID, &attempt.RequestID, &attempt.AttemptIndex, &attempt.AccountID, &started, &finished,
 		&attempt.Status, &httpStatus, &attempt.ErrorKind, &attempt.ErrorMessage, &latency, &prompt, &completion, &attempt.UsageSource,
+		&attempt.ErrorCode, &attempt.Model, &attempt.Phase, &requestSent, &attempt.CooldownScope, &attempt.StopReason, &attempt.InternalRetries,
+		&attempt.RequestState, &attempt.Sequence, &attempt.AttemptKind,
 	)
 	if err != nil {
 		return accounts.RequestAttempt{}, err
 	}
+	attempt.RequestSent = requestSent != 0
 	attempt.StartedAt = parseTime(started)
 	if finished.Valid && finished.String != "" {
 		parsed := parseTime(finished.String)

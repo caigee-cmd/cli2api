@@ -62,8 +62,9 @@ type ChatResult struct {
 	ReasoningLevel   string
 	// CooldownModel is the canonical account model key, never a virtual
 	// aggregate ID, per-account alias, or response model label.
-	CooldownModel string
-	AggregateFEFO bool
+	CooldownModel   string
+	AggregateFEFO   bool
+	InternalRetries int
 }
 
 type StreamResult struct {
@@ -80,40 +81,66 @@ type StreamResult struct {
 	ReasoningLevel string
 	// CooldownModel is the effective model key used by routing/cooldown. See
 	// ChatResult.CooldownModel.
-	CooldownModel string
-	AggregateFEFO bool
+	CooldownModel   string
+	AggregateFEFO   bool
+	InternalRetries int
 	// NativeResponses marks the body as an upstream OpenAI Responses SSE stream
 	// that /v1/responses can relay verbatim instead of translating.
 	NativeResponses bool
-	completion      *streamCompletion
+	// RequestState is the send fact of the accepted attempt that opened this
+	// stream; a response head proves the request reached the upstream.
+	RequestState string
+	completion   *streamCompletion
 }
 
 type NativeResponseResult struct {
 	Response json.RawMessage
 	// CompatResult is set when a named aggregate selects a Chat member
 	// for a request that also has a compatible Chat representation.
-	CompatResult   *ChatResult
-	AccountID      string
-	PoolAccountID  string
-	Provider       string
-	AttemptCount   int
-	Routing        string
-	ReasoningLevel string
-	FinishReason   string
-	PromptTokens   *int
-	OutputTokens   *int
-	CachedTokens   *int
-	CooldownModel  string
-	AggregateFEFO  bool
+	CompatResult    *ChatResult
+	AccountID       string
+	PoolAccountID   string
+	Provider        string
+	AttemptCount    int
+	Routing         string
+	ReasoningLevel  string
+	FinishReason    string
+	PromptTokens    *int
+	OutputTokens    *int
+	CachedTokens    *int
+	CooldownModel   string
+	AggregateFEFO   bool
+	InternalRetries int
 }
 
 type requestIDKey struct{}
+
+type entryRequestIDKey struct{}
 
 func WithRequestID(ctx context.Context, id string) context.Context {
 	if strings.TrimSpace(id) == "" {
 		return ctx
 	}
 	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
+// WithEntryRequestID marks the id as allocated by the HTTP entry before auth
+// and parsing. Prepare reuses this one because a rejection must be
+// correlatable; a generic WithRequestID value is not trusted for that role
+// (older callers may carry a stale id).
+func WithEntryRequestID(ctx context.Context, id string) context.Context {
+	if strings.TrimSpace(id) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, entryRequestIDKey{}, id)
+}
+
+func EntryRequestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(entryRequestIDKey{}).(string)
+	return id
 }
 
 func RequestIDFromContext(ctx context.Context) string {
@@ -677,6 +704,30 @@ func (e ChatExecutor) cooldownModel(id, model string) string {
 	return AccountModelID(item, model)
 }
 
+type attemptKindKey struct{}
+
+const (
+	AttemptKindRoute      = "route"
+	AttemptKindClassifier = "classifier"
+)
+
+// WithAttemptKind marks a nested dispatch (the aggregation intent classifier)
+// so its attempt row is distinguishable from the main routed attempt.
+func WithAttemptKind(ctx context.Context, kind string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, attemptKindKey{}, kind)
+}
+
+func attemptKindFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	kind, _ := ctx.Value(attemptKindKey{}).(string)
+	return kind
+}
+
 func (e ChatExecutor) recordAttempt(ctx context.Context, attempt accounts.RequestAttempt) {
 	if e.OnAttempt == nil {
 		return
@@ -689,6 +740,12 @@ func (e ChatExecutor) recordAttempt(ctx context.Context, attempt accounts.Reques
 	}
 	if attempt.RequestID == "" {
 		return
+	}
+	if attempt.AttemptKind == "" {
+		attempt.AttemptKind = attemptKindFromContext(ctx)
+	}
+	if attempt.AttemptKind == "" {
+		attempt.AttemptKind = AttemptKindRoute
 	}
 	e.OnAttempt(attempt)
 }

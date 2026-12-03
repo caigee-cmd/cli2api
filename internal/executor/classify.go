@@ -14,18 +14,61 @@ const maxRetryAfter = 10 * time.Minute
 const minRateLimitCooldown = 30 * time.Second
 
 type Classified struct {
-	Kind       string
-	Status     int
-	Failover   bool
-	Cooldown   time.Duration
-	Code       string
-	Type       string
-	Message    string
-	RetryAfter time.Duration
+	Kind     string
+	Status   int
+	Failover bool
+	Cooldown time.Duration
+	Code     string
+	Type     string
+	Message  string
+	// PublicMessage, when set, is the only text allowed in a client-facing
+	// error. Message stays the internal diagnostic for logs and operators.
+	PublicMessage string
+	RetryAfter    time.Duration
 	// Model scopes the cooldown to one public model. When set, only that
 	// model is cooled; the account keeps serving everything else.
 	Model string
+
+	// Failure facts. They describe where a failure happened; the fields above
+	// are the policy derived from them. Keeping both makes it possible to
+	// change retry/cooldown rules without losing the upstream evidence.
+	//
+	// Source is one of: client, provider_http, provider_sse, adapter, worker,
+	// transport, gateway.
+	Source string
+	// Phase is one of: prepare, connect, request, response, stream_open,
+	// stream_body, collect.
+	Phase string
+	// RequestState distinguishes a request that provably never left this
+	// process from one that may have reached the upstream. Only "not_sent"
+	// permits a replay of a non-idempotent chat turn.
+	RequestState string
+	// RequestSent is retained for older readers; RequestState is authoritative.
+	RequestSent bool
+	// ProviderCode preserves the provider-native code (for example 10605 or
+	// invalid_request_error) after normalization into Code.
+	ProviderCode string
+	// RetryAfterSource records where RetryAfter came from: header, body,
+	// provider, default, or empty when no hint was available.
+	RetryAfterSource string
+	// Scope is the blast radius of the failure: request, model, account, or
+	// shared. It decides what a cooldown may touch; it is not the same thing
+	// as Failover.
+	Scope string
+	// InternalRetries counts adapter-internal upstream replays that happened
+	// before this failure. They are part of the request budget even though
+	// they are not executor route attempts.
+	InternalRetries int
 }
+
+// Request state values. They answer "may this request have reached the
+// upstream", not "did the upstream answer".
+const (
+	RequestStateNotSent   = "not_sent"
+	RequestStateMaybeSent = "maybe_sent"
+	RequestStateSent      = "sent"
+	RequestStateUnknown   = "unknown"
+)
 
 // backoffFloor and backoffCeiling bound the exponential backoff applied to
 // repeated failures of the same kind. A first failure still uses the
@@ -62,14 +105,24 @@ func ParseRetryAfter(raw string, fallback time.Duration) time.Duration {
 }
 
 func ParseRetryAfterHint(body, header string, fallback time.Duration) time.Duration {
-	now := time.Now()
-	if parsed := parseRetryAfterValue(header, now); parsed > 0 {
-		return clampRetryAfter(parsed)
-	}
-	if parsed := retryAfterFromBody(body, now); parsed > 0 {
-		return clampRetryAfter(parsed)
+	hint, _ := retryAfterHint(body, header)
+	if hint > 0 {
+		return hint
 	}
 	return clampRetryAfter(fallback)
+}
+
+// retryAfterHint reports the upstream wait together with its provenance so a
+// cooldown default cannot silently replace a real Retry-After.
+func retryAfterHint(body, header string) (time.Duration, string) {
+	now := time.Now()
+	if parsed := parseRetryAfterValue(header, now); parsed > 0 {
+		return clampRetryAfter(parsed), "header"
+	}
+	if parsed := retryAfterFromBody(body, now); parsed > 0 {
+		return clampRetryAfter(parsed), "body"
+	}
+	return 0, ""
 }
 
 func parseRetryAfterValue(raw string, now time.Time) time.Duration {
@@ -166,6 +219,7 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 	msg, code, typ, nestedKind := extractError(body)
 	kind := strings.TrimSpace(firstNonEmpty(kindHint, nestedKind))
 	lower := strings.ToLower(msg + " " + code + " " + typ)
+	hint, hintSource := retryAfterHint(body, retryAfter)
 	catalogUnavailable := strings.Contains(lower, "model_catalog_unavailable") ||
 		strings.Contains(lower, "dynamic model catalog is unavailable") ||
 		strings.Contains(lower, "model catalog unavailable")
@@ -185,6 +239,11 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 			kind = KindRateLimit
 		case status == 401 || status == 403:
 			kind = KindAuth
+		case strings.EqualFold(typ, "invalid_request_error") || code == "invalid_request" || status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:
+			// A 400/422 that is not quota, model, readiness, rate limiting or
+			// moderation is a request problem. Cooling the account for it made
+			// a malformed client call look like an unhealthy upstream.
+			kind = KindInvalidRequest
 		default:
 			kind = KindUnavailable
 		}
@@ -221,12 +280,15 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 			// ClassifyError(*providers.Error) path for the buffered chat path.
 			out.Failover = false
 			out.Cooldown = 0
-			out.RetryAfter = ParseRetryAfterHint(body, retryAfter, 0)
+			out.RetryAfter = hint
 			break
 		}
 		out.Failover = true
-		out.Cooldown = ParseRetryAfterHint(body, retryAfter, 60*time.Second)
-		if out.Cooldown > 0 && out.Cooldown < minRateLimitCooldown {
+		out.Cooldown = hint
+		if out.Cooldown <= 0 {
+			out.Cooldown = 60 * time.Second
+		}
+		if out.Cooldown < minRateLimitCooldown {
 			out.Cooldown = minRateLimitCooldown
 		}
 	case KindAuth:
@@ -236,12 +298,18 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 			out.Status = 403
 		}
 		out.Failover = true
-		out.Cooldown = ParseRetryAfterHint(body, retryAfter, 30*time.Second)
+		out.Cooldown = hint
+		if out.Cooldown <= 0 {
+			out.Cooldown = 30 * time.Second
+		}
 		out.Code = firstNonEmpty(code, "unauthorized")
 	case KindNotReady:
 		out.Status = 503
 		out.Failover = true
-		out.Cooldown = ParseRetryAfterHint(body, retryAfter, 10*time.Second)
+		out.Cooldown = hint
+		if out.Cooldown <= 0 {
+			out.Cooldown = 10 * time.Second
+		}
 		out.Code = firstNonEmpty(code, "not_ready")
 	case KindInvalidRequest:
 		// Request content the upstream rejected; retrying on another account
@@ -280,7 +348,10 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 			out.Status = 502
 		}
 		out.Failover = true
-		out.Cooldown = ParseRetryAfterHint(body, retryAfter, 15*time.Second)
+		out.Cooldown = hint
+		if out.Cooldown <= 0 {
+			out.Cooldown = 15 * time.Second
+		}
 		out.Code = firstNonEmpty(code, "upstream_error")
 	}
 	if failoverHint == "0" {
@@ -288,13 +359,46 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 	} else if failoverHint == "1" {
 		out.Failover = true
 	}
-	if code != providers.CodeUpstreamQueued {
+	// A real upstream wait survives the local cooldown floor: the client hint
+	// answers "when may I retry", while Cooldown answers "when may this
+	// account serve again". They are related but not identical.
+	out.RetryAfterSource = hintSource
+	if hint > 0 {
+		out.RetryAfter = hint
+	} else if out.Cooldown > 0 {
 		out.RetryAfter = out.Cooldown
+		out.RetryAfterSource = "default"
+	} else {
+		out.RetryAfter = 0
+		out.RetryAfterSource = ""
 	}
+	out.ProviderCode = firstNonEmpty(code, typ)
+	out.Scope = failureScope(out.Kind, out.Code)
 	if out.Message == "" {
 		out.Message = out.Code
 	}
 	return out
+}
+
+// failureScope states what a failure may affect. It never implies failover:
+// a model-scoped 429 can rotate to another model member without cooling the
+// whole account, and a request-scoped 400 cools nothing at all.
+func failureScope(kind, code string) string {
+	switch kind {
+	case KindQuota, KindAuth, KindNotReady, KindUnavailable:
+		return "account"
+	case KindRateLimit:
+		if code == providers.CodeUpstreamQueued {
+			return "shared"
+		}
+		return "model"
+	case KindModelNotAvailable:
+		return "model"
+	case KindInvalidRequest, KindCanceled:
+		return "request"
+	default:
+		return "account"
+	}
 }
 
 func extractError(body string) (msg, code, typ, kind string) {

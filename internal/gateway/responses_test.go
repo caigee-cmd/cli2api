@@ -65,19 +65,19 @@ func TestRelayOpenAIStreamDoneSurvivesUsageReplacement(t *testing.T) {
 
 func TestStreamLogStatusKeepsCompletedDisconnectSuccessful(t *testing.T) {
 	disconnect := &StreamRelayWriteError{err: errors.New("client closed")}
-	if got := streamLogStatus(disconnect, true, true); got != accounts.RequestStatusOK {
+	if got := streamLogStatus(disconnect, StreamRelayStats{DownstreamDone: true}, true); got != accounts.RequestStatusOK {
 		t.Fatalf("completed disconnect status=%s", got)
 	}
-	if got := streamLogStatus(context.Canceled, true, false); got != accounts.RequestStatusOK {
+	if got := streamLogStatus(context.Canceled, StreamRelayStats{DownstreamDone: true}, false); got != accounts.RequestStatusOK {
 		t.Fatalf("completed context cancel status=%s", got)
 	}
-	if got := streamLogStatus(context.Canceled, false, true); got != accounts.RequestStatusCanceled {
+	if got := streamLogStatus(context.Canceled, StreamRelayStats{}, true); got != accounts.RequestStatusCanceled {
 		t.Fatalf("mid-stream cancel status=%s", got)
 	}
-	if got := streamLogStatus(errors.New("upstream reset"), true, false); got != accounts.RequestStatusError {
+	if got := streamLogStatus(errors.New("upstream reset"), StreamRelayStats{DownstreamDone: true}, false); got != accounts.RequestStatusError {
 		t.Fatalf("upstream failure status=%s", got)
 	}
-	if got := streamLogStatus(nil, false, false); got != accounts.RequestStatusOK {
+	if got := streamLogStatus(nil, StreamRelayStats{}, false); got != accounts.RequestStatusOK {
 		t.Fatalf("clean stream status=%s", got)
 	}
 }
