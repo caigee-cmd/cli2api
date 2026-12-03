@@ -30,6 +30,16 @@ func validateSchemaNode(schema map[string]json.RawMessage, depth int) error {
 	if depth > 64 {
 		return fmt.Errorf("tool schema nesting exceeds 64 levels")
 	}
+	if refRaw, ok := schema["$ref"]; ok {
+		var ref string
+		if err := json.Unmarshal(refRaw, &ref); err != nil {
+			return fmt.Errorf("schema $ref must be a string")
+		}
+		ref = strings.TrimSpace(ref)
+		if ref == "" || ref[0] != '#' {
+			return fmt.Errorf("schema $ref %q is not a local JSON pointer", ref)
+		}
+	}
 	if typeRaw, ok := schema["type"]; ok {
 		if err := validateSchemaType(typeRaw); err != nil {
 			return err
@@ -109,6 +119,25 @@ func validateSchemaNode(schema map[string]json.RawMessage, depth int) error {
 			}
 		}
 	}
+	for _, keyword := range []string{"$defs", "definitions"} {
+		raw, ok := schema[keyword]
+		if !ok {
+			continue
+		}
+		var definitions map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &definitions); err != nil {
+			return fmt.Errorf("schema %s must be an object", keyword)
+		}
+		for name, childRaw := range definitions {
+			var child map[string]json.RawMessage
+			if err := json.Unmarshal(childRaw, &child); err != nil {
+				return fmt.Errorf("schema %s.%s must be an object", keyword, name)
+			}
+			if err := validateSchemaNode(child, depth+1); err != nil {
+				return fmt.Errorf("schema %s.%s: %w", keyword, name, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -175,7 +204,7 @@ func ValidateArguments(spec Spec, raw string, mode RepairMode) (json.RawMessage,
 		if err := json.Unmarshal(spec.Parameters, &schema); err != nil {
 			return nil, false, fmt.Errorf("tool %q schema is invalid: %w", spec.Name, err)
 		}
-		if err := validateValue(schema, value, 0); err != nil {
+		if err := validateValue(schema, schema, value, 0); err != nil {
 			return nil, false, fmt.Errorf("tool %q arguments do not match schema: %w", spec.Name, err)
 		}
 	}
@@ -186,7 +215,7 @@ func ValidateArguments(spec Spec, raw string, mode RepairMode) (json.RawMessage,
 	return normalized, repaired, nil
 }
 
-func validateValue(schema any, value any, depth int) error {
+func validateValue(root, schema, value any, depth int) error {
 	if depth > 64 {
 		return fmt.Errorf("schema nesting exceeds 64 levels")
 	}
@@ -198,7 +227,13 @@ func validateValue(schema any, value any, depth int) error {
 		return nil
 	case map[string]any:
 		if ref, ok := typed["$ref"].(string); ok && strings.TrimSpace(ref) != "" {
-			return nil
+			resolved, err := resolveSchemaRef(root, ref)
+			if err != nil {
+				return err
+			}
+			if err := validateValue(root, resolved, value, depth+1); err != nil {
+				return fmt.Errorf("$ref %q: %w", ref, err)
+			}
 		}
 		if enum, ok := typed["enum"].([]any); ok && len(enum) > 0 {
 			matched := false
@@ -215,7 +250,7 @@ func validateValue(schema any, value any, depth int) error {
 		if constant, ok := typed["const"]; ok && !jsonEqual(constant, value) {
 			return fmt.Errorf("value does not equal const")
 		}
-		if err := validateComposed(typed, value, depth); err != nil {
+		if err := validateComposed(root, typed, value, depth); err != nil {
 			return err
 		}
 		if typeValue, ok := typed["type"]; ok {
@@ -225,9 +260,9 @@ func validateValue(schema any, value any, depth int) error {
 		}
 		switch value.(type) {
 		case map[string]any:
-			return validateObject(typed, value.(map[string]any), depth)
+			return validateObject(root, typed, value.(map[string]any), depth)
 		case []any:
-			return validateArray(typed, value.([]any), depth)
+			return validateArray(root, typed, value.([]any), depth)
 		}
 		return nil
 	default:
@@ -235,11 +270,42 @@ func validateValue(schema any, value any, depth int) error {
 	}
 }
 
-func validateComposed(schema map[string]any, value any, depth int) error {
+func resolveSchemaRef(root any, ref string) (any, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "#" {
+		return root, nil
+	}
+	if !strings.HasPrefix(ref, "#/") {
+		return nil, fmt.Errorf("$ref %q is not a local JSON pointer", ref)
+	}
+	current := root
+	for _, token := range strings.Split(strings.TrimPrefix(ref, "#/"), "/") {
+		token = strings.ReplaceAll(strings.ReplaceAll(token, "~1", "/"), "~0", "~")
+		switch node := current.(type) {
+		case map[string]any:
+			value, ok := node[token]
+			if !ok {
+				return nil, fmt.Errorf("$ref %q does not resolve", ref)
+			}
+			current = value
+		case []any:
+			index, err := strconv.Atoi(token)
+			if err != nil || index < 0 || index >= len(node) {
+				return nil, fmt.Errorf("$ref %q does not resolve", ref)
+			}
+			current = node[index]
+		default:
+			return nil, fmt.Errorf("$ref %q does not resolve", ref)
+		}
+	}
+	return current, nil
+}
+
+func validateComposed(root any, schema map[string]any, value any, depth int) error {
 	if anyOf, ok := schema["anyOf"].([]any); ok && len(anyOf) > 0 {
 		matched := false
 		for _, candidate := range anyOf {
-			if validateValue(candidate, value, depth+1) == nil {
+			if validateValue(root, candidate, value, depth+1) == nil {
 				matched = true
 				break
 			}
@@ -251,7 +317,7 @@ func validateComposed(schema map[string]any, value any, depth int) error {
 	if oneOf, ok := schema["oneOf"].([]any); ok && len(oneOf) > 0 {
 		matches := 0
 		for _, candidate := range oneOf {
-			if validateValue(candidate, value, depth+1) == nil {
+			if validateValue(root, candidate, value, depth+1) == nil {
 				matches++
 			}
 		}
@@ -261,7 +327,7 @@ func validateComposed(schema map[string]any, value any, depth int) error {
 	}
 	if allOf, ok := schema["allOf"].([]any); ok {
 		for _, candidate := range allOf {
-			if err := validateValue(candidate, value, depth+1); err != nil {
+			if err := validateValue(root, candidate, value, depth+1); err != nil {
 				return fmt.Errorf("allOf: %w", err)
 			}
 		}
@@ -269,7 +335,7 @@ func validateComposed(schema map[string]any, value any, depth int) error {
 	return nil
 }
 
-func validateObject(schema map[string]any, object map[string]any, depth int) error {
+func validateObject(root any, schema map[string]any, object map[string]any, depth int) error {
 	properties, _ := schema["properties"].(map[string]any)
 	if required, ok := schema["required"].([]any); ok {
 		for _, nameValue := range required {
@@ -282,7 +348,7 @@ func validateObject(schema map[string]any, object map[string]any, depth int) err
 	for name, value := range object {
 		property, declared := properties[name]
 		if declared {
-			if err := validateValue(property, value, depth+1); err != nil {
+			if err := validateValue(root, property, value, depth+1); err != nil {
 				return fmt.Errorf("property %q: %w", name, err)
 			}
 			continue
@@ -294,7 +360,7 @@ func validateObject(schema map[string]any, object map[string]any, depth int) err
 					return fmt.Errorf("additional property %q is not allowed", name)
 				}
 			case map[string]any:
-				if err := validateValue(additional, value, depth+1); err != nil {
+				if err := validateValue(root, additional, value, depth+1); err != nil {
 					return fmt.Errorf("additional property %q: %w", name, err)
 				}
 			}
@@ -303,13 +369,13 @@ func validateObject(schema map[string]any, object map[string]any, depth int) err
 	return nil
 }
 
-func validateArray(schema map[string]any, array []any, depth int) error {
+func validateArray(root any, schema map[string]any, array []any, depth int) error {
 	items, ok := schema["items"]
 	if !ok {
 		return nil
 	}
 	for index, value := range array {
-		if err := validateValue(items, value, depth+1); err != nil {
+		if err := validateValue(root, items, value, depth+1); err != nil {
 			return fmt.Errorf("item %d: %w", index, err)
 		}
 	}

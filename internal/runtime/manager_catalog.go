@@ -138,8 +138,13 @@ func (m *Manager) fetchProviderModels(ctx context.Context, item Item) {
 		return
 	}
 	ids := make([]string, 0, len(models)*2)
+	noTools := make([]string, 0, len(models))
 	for _, model := range models {
 		ids = append(ids, model.PublicModel, model.NativeModel, model.DisplayName)
+		if !model.Capabilities.Tools {
+			noTools = append(noTools, model.PublicModel, model.NativeModel, model.DisplayName)
+		}
 	}
 	m.pool.MergeModels(item.ID, ids)
+	m.pool.MergeModelToolSupport(item.ID, noTools)
 }

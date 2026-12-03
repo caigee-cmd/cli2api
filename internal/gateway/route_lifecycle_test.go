@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -485,6 +486,61 @@ func (c *namedAggregationResponsesChat) ChatStream(_ context.Context, accountID 
 		"data: [DONE]",
 	}, string(rune(10))+string(rune(10)))
 	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, providers.ResolvedChat{}, nil
+}
+
+func TestNamedAggregationResponsesCompatMemberValidatesTools(t *testing.T) {
+	const logicalModel = "logical-model"
+	pool := executor.NewPool(nil, nil)
+	pool.Upsert(executor.Item{ID: "chat-account", Provider: "workbuddy", Region: "global", Runtime: "in_process", Models: []string{"chat-model"}, MaxInFlight: 1})
+	chat := &toolResponsesChat{}
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "workbuddy", Chat: chat})
+	aggregation := accounts.Aggregation{ID: logicalModel, Enabled: true, Strategy: accounts.AggregationPriority, MaxAttempts: 1, Members: []accounts.AggregationMember{
+		{Provider: "workbuddy", Region: "global", Model: "chat-model", Priority: 0},
+	}}
+	ex := executor.NewChatExecutor(pool, "")
+	ex.Providers = registry
+	h := &Handler{Executor: ex, Pool: pool, Aggregations: testAggregationResolver(func(_ context.Context, id string, _ map[string]bool) (accounts.Aggregation, error) {
+		if id != logicalModel {
+			t.Fatalf("aggregation id = %q", id)
+		}
+		return aggregation, nil
+	})}
+	identity := auth.Identity{Kind: auth.KindKey, KeyID: "compat-tools", ModelAggregation: true, AllowedProviders: []string{accounts.AggregationProvider}}
+	input := `{"model":"logical-model","input":"hello","tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}],"tool_choice":"required"}`
+	response := callGateway(h.HandleResponses, "/v1/responses", input, identity)
+	if response.Code != http.StatusOK {
+		t.Fatalf("compat Responses tool status=%d body=%s", response.Code, response.Body.String())
+	}
+	if len(chat.nonStreamCalls) != 1 {
+		t.Fatalf("compat member calls=%+v", chat)
+	}
+	body := response.Body.String()
+	if !strings.Contains(body, `"type":"function_call"`) || !strings.Contains(body, `"name":"read_file"`) || !strings.Contains(body, `"call_id":"call_1"`) {
+		t.Fatalf("compat Responses tool output missing: %s", body)
+	}
+	if !strings.Contains(body, `"arguments":"{\"path\":\"README.md\"}"`) {
+		t.Fatalf("compat Responses tool arguments missing: %s", body)
+	}
+}
+
+type toolResponsesChat struct {
+	nonStreamCalls []string
+}
+
+func (c *toolResponsesChat) ChatNonStream(_ context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
+	c.nonStreamCalls = append(c.nonStreamCalls, accountID+":"+req.Model)
+	if len(req.Tools) == 0 || string(req.ToolChoice) != `"required"` {
+		return providers.ChatOutcome{}, fmt.Errorf("tool contract was lost before the Chat member: tools=%s choice=%s", req.Tools, req.ToolChoice)
+	}
+	return providers.ChatOutcome{
+		Model: req.Model, FinishReason: "tool_calls",
+		ToolCalls: json.RawMessage(`[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"README.md\"}"}}]`),
+	}, nil
+}
+
+func (c *toolResponsesChat) ChatStream(_ context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	return nil, providers.ResolvedChat{}, fmt.Errorf("unexpected stream for non-stream request")
 }
 
 func TestNamedAggregationIncompatibleResponsesKeepsNativeHardFilterAndBudget(t *testing.T) {

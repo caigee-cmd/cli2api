@@ -11,7 +11,7 @@ import (
 
 func feedChunks(t *testing.T, chunks ...string) *streamedChatOutput {
 	t.Helper()
-	output := &streamedChatOutput{canonical: toolcall.NewReducer(toolcall.Request{})}
+	output := &streamedChatOutput{canonical: toolcall.NewReducer(streamToolingRequest(t))}
 	for _, chunk := range chunks {
 		output.add([]byte(chunk))
 	}
@@ -19,6 +19,22 @@ func feedChunks(t *testing.T, chunks ...string) *streamedChatOutput {
 		t.Fatal(err)
 	}
 	return output
+}
+
+func streamToolingRequest(t *testing.T) toolcall.Request {
+	t.Helper()
+	tools := json.RawMessage(`[
+		{"type":"function","function":{"name":"read_file","parameters":{"type":"object","additionalProperties":true}}},
+		{"type":"function","function":{"name":"write_file","parameters":{"type":"object","additionalProperties":true}}},
+		{"type":"function","function":{"name":"grep","parameters":{"type":"object","additionalProperties":true}}},
+		{"type":"function","function":{"name":"a","parameters":{"type":"object","additionalProperties":true}}},
+		{"type":"function","function":{"name":"b","parameters":{"type":"object","additionalProperties":true}}}
+	]`)
+	request, err := toolcall.ParseRequest(toolcall.ProtocolChat, tools, nil, nil, toolcall.RepairSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request
 }
 
 func TestStreamAccumulatesSplitArguments(t *testing.T) {
@@ -129,7 +145,7 @@ func TestRelayOpenAIStreamRejectsTruncatedToolArguments(t *testing.T) {
 		"",
 	}, "\n")
 	recorder := httptest.NewRecorder()
-	stats, err := RelayOpenAIStream(recorder, strings.NewReader(body))
+	stats, err := RelayOpenAIStream(recorder, strings.NewReader(body), streamToolingRequest(t))
 	if err == nil {
 		t.Fatal("expected a truncated tool argument to fail the turn")
 	}

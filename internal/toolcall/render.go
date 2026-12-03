@@ -52,6 +52,9 @@ func RenderChatStream(request Request, deltas []ChatDelta) ([]ChatDelta, TurnRes
 		out = append(out, ChatDelta{Content: result.Text, Reasoning: result.Reasoning})
 	}
 	for index := range result.Calls {
+		if result.Status == TurnTruncated {
+			break
+		}
 		call := result.Calls[index]
 		callIndex := index
 		out = append(out, ChatDelta{ToolCalls: []ChatToolDelta{{
@@ -111,6 +114,8 @@ func RenderChat(result TurnResult) ChatOutput {
 	switch result.Status {
 	case TurnFailed, TurnInvalid, TurnCanceled:
 		return ChatOutput{FinishReason: "error"}
+	case TurnTruncated:
+		return ChatOutput{Text: result.Text, Reasoning: result.Reasoning, FinishReason: finishReasonFor(result)}
 	}
 	return ChatOutput{
 		Text:         result.Text,

@@ -57,7 +57,11 @@ func (e ChatExecutor) itemSupportsTooling(item Item, model string, request toolc
 	if !request.HasTools() {
 		return true
 	}
-	nativeModel := NativeModelID(item, AccountModelID(item, model))
+	accountModel := AccountModelID(item, model)
+	nativeModel := NativeModelID(item, accountModel)
+	if itemDeclaresNoTools(item, accountModel, nativeModel) {
+		return false
+	}
 	profile := providers.ToolProfileFor(itemProvider(item), nativeModel)
 	if !profile.SupportsTools() {
 		return false
@@ -72,6 +76,21 @@ func (e ChatExecutor) itemSupportsTooling(item Item, model string, request toolc
 		return false
 	}
 	return true
+}
+
+func itemDeclaresNoTools(item Item, models ...string) bool {
+	for _, listed := range item.NoToolsModels {
+		listedID := CanonicalModelID(listed)
+		if listedID == "" {
+			continue
+		}
+		for _, candidate := range models {
+			if CanonicalModelID(candidate) == listedID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func toolCapabilityError(provider, model string, request toolcall.Request) error {

@@ -359,16 +359,9 @@ func (r *Reducer) seal(call *Call) error {
 	}
 	spec, ok := r.request.SpecByName(call.Name)
 	if len(r.request.Specs) == 0 {
-		arguments, repaired, err := ValidateArguments(Spec{Name: call.Name}, call.ArgumentsRaw, r.request.Policy.Repair)
-		if err != nil {
-			call.Status = CallInvalid
-			call.Error = err.Error()
-			return err
-		}
-		call.Arguments = arguments
-		call.Repaired = repaired
-		call.Status = CallCompleted
-		return nil
+		call.Status = CallInvalid
+		call.Error = fmt.Sprintf("tool %q was returned without being declared", call.Name)
+		return fmt.Errorf("%s", call.Error)
 	}
 	if !ok {
 		call.Status = CallInvalid

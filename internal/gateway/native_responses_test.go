@@ -36,8 +36,76 @@ func TestRelayNativeResponsesStreamReplacesInvalidToolTerminal(t *testing.T) {
 	if strings.Contains(got, "response.completed") {
 		t.Fatalf("success terminal was written for invalid tool output: %s", got)
 	}
+	if strings.Contains(got, "response.output_item.done") || strings.Contains(got, "function_call_arguments") {
+		t.Fatalf("tool events leaked before terminal validation: %s", got)
+	}
 	if !strings.Contains(got, "event: error") {
 		t.Fatalf("structured terminal error missing: %s", got)
+	}
+}
+
+func TestRelayNativeResponsesStreamBuffersToolEventsUntilValidTerminal(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]`)
+	request, err := toolcall.ParseRequest(toolcall.ProtocolResponses, tools, nil, nil, toolcall.RepairSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := strings.Join([]string{
+		`event: response.output_item.added`,
+		`data: {"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}`,
+		``,
+		`event: response.function_call_arguments.delta`,
+		`data: {"type":"response.function_call_arguments.delta","call_id":"call_1","delta":"{\"path\":\"README.md\"}"}`,
+		``,
+		`event: response.function_call_arguments.done`,
+		`data: {"type":"response.function_call_arguments.done","call_id":"call_1","arguments":"{\"path\":\"README.md\"}"}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}]}}`,
+		``,
+	}, "\n")
+	var out bytes.Buffer
+	stats, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), nil, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.FinishReason != "stop" {
+		t.Fatalf("stats = %+v", stats)
+	}
+	got := out.String()
+	added := strings.Index(got, "response.output_item.added")
+	delta := strings.Index(got, "response.function_call_arguments.delta")
+	done := strings.Index(got, "response.function_call_arguments.done")
+	terminal := strings.Index(got, "response.completed")
+	if added < 0 || delta < 0 || done < 0 || terminal < 0 || !(added < delta && delta < done && done < terminal) {
+		t.Fatalf("tool event order lost: %s", got)
+	}
+}
+
+func TestRelayNativeResponsesStreamDropsToolEventsOnIncompleteTurn(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]`)
+	request, err := toolcall.ParseRequest(toolcall.ProtocolResponses, tools, json.RawMessage(`"required"`), nil, toolcall.RepairSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := strings.Join([]string{
+		`event: response.function_call_arguments.delta`,
+		`data: {"type":"response.function_call_arguments.delta","call_id":"call_1","delta":"{\"path\":"}`,
+		``,
+		`event: response.incomplete`,
+		`data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":"}]}}`,
+		``,
+	}, "\n")
+	var out bytes.Buffer
+	stats, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), nil, request)
+	if err == nil {
+		t.Fatal("incomplete tool turn must fail")
+	}
+	if stats.DownstreamTerminal != "error" {
+		t.Fatalf("stats = %+v", stats)
+	}
+	if strings.Contains(out.String(), "function_call_arguments") {
+		t.Fatalf("truncated tool event leaked: %s", out.String())
 	}
 }
 
@@ -126,6 +194,15 @@ func TestRelayNativeResponsesStreamIncompleteStatus(t *testing.T) {
 	}
 }
 
+func nativeGlobToolRequest(t *testing.T) toolcall.Request {
+	t.Helper()
+	request, err := toolcall.ParseRequest(toolcall.ProtocolResponses, json.RawMessage(`[{"type":"function","name":"mcp__fastctx__glob","parameters":{"type":"object"}}]`), nil, nil, toolcall.RepairSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request
+}
+
 func TestRelayNativeResponsesStreamRestoresNamespacedToolNames(t *testing.T) {
 	upstream := strings.Join([]string{
 		`event: response.output_item.added`,
@@ -140,7 +217,7 @@ func TestRelayNativeResponsesStreamRestoresNamespacedToolNames(t *testing.T) {
 	}, "\n")
 	names := map[string]translate.ResponseToolName{"mcp__fastctx__glob": {Namespace: "mcp__fastctx", Name: "glob"}}
 	var out bytes.Buffer
-	if _, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), names); err != nil {
+	if _, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), names, nativeGlobToolRequest(t)); err != nil {
 		t.Fatal(err)
 	}
 	got := out.String()
@@ -162,7 +239,7 @@ func TestRelayNativeResponsesStreamRestoresNamespacedToolNames(t *testing.T) {
 func TestRelayNativeResponsesStreamWithoutNamesIsVerbatim(t *testing.T) {
 	frame := `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","name":"mcp__fastctx__glob"}]}}`
 	var out bytes.Buffer
-	if _, err := RelayNativeResponsesStream(&out, strings.NewReader("event: response.completed\n"+frame+"\n\n"), nil); err != nil {
+	if _, err := RelayNativeResponsesStream(&out, strings.NewReader("event: response.completed\n"+frame+"\n\n"), nil, nativeGlobToolRequest(t)); err != nil {
 		t.Fatal(err)
 	}
 	if out.String() != "event: response.completed\n"+frame+"\n\n" {

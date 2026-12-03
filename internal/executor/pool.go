@@ -53,6 +53,10 @@ type Item struct {
 	// spelling so Trae config_name case is preserved.
 	Models   []string
 	ModelsAt time.Time
+	// NoToolsModels lists catalog IDs whose provider entry explicitly declares
+	// that the model cannot call tools. Matching is canonical; nil means the
+	// account has no negative catalog fact, so routing fails open.
+	NoToolsModels []string
 	// NativeModels maps a canonical public model ID onto the provider-native
 	// key its own catalog uses for that model. Qoder's catalog carries a
 	// distinct mapped_key ("qfmodel") behind a friendly public ID, and its
@@ -1934,6 +1938,41 @@ func (p *Pool) MergeNativeModels(id string, nativeModels map[string]string) {
 // of those models the provider prices at zero. A nil free list means the
 // provider reported no pricing, which is treated as "nothing known is free"
 // rather than "everything is free".
+// MergeModelToolSupport replaces the account's negative tool-capability list
+// from a successful catalog refresh. Only models whose catalog entry explicitly
+// says tools are unsupported belong here; a nil list means "no negative fact"
+// and routing stays fail-open.
+func (p *Pool) MergeModelToolSupport(id string, noToolsModels []string) {
+	if p == nil || id == "" {
+		return
+	}
+	copied := make([]string, 0, len(noToolsModels))
+	seen := map[string]struct{}{}
+	for _, model := range noToolsModels {
+		native := strings.TrimSpace(model)
+		canonical := CanonicalModelID(native)
+		if canonical == "" || canonical == "auto" || native == "" {
+			continue
+		}
+		if _, ok := seen[canonical]; ok {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		copied = append(copied, native)
+	}
+	if len(copied) == 0 {
+		copied = nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.items {
+		if p.items[i].ID == id {
+			p.items[i].NoToolsModels = copied
+			return
+		}
+	}
+}
+
 func (p *Pool) MergeModelsWithPricing(id string, models, freeModels []string) {
 	if p == nil || id == "" {
 		return

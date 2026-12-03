@@ -40,10 +40,10 @@ func keyedFixture(t *testing.T, server *Server, store *sqlstore.Store) accounts.
 		server.Handler().ServeHTTP(rec, req)
 		return rec
 	}
-	if rec := send(stored.Secret, `{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}]}`); rec.Code != http.StatusOK {
+	if rec := send(stored.Secret, `{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`); rec.Code != http.StatusOK {
 		t.Fatalf("keyed call status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if rec := send("secret", `{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}]}`); rec.Code != http.StatusOK {
+	if rec := send("secret", `{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`); rec.Code != http.StatusOK {
 		t.Fatalf("console call status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	return stored

@@ -185,14 +185,18 @@ func TestReducerRejectsLengthFinishEvenWhenArgumentsParse(t *testing.T) {
 	}
 }
 
-func TestReducerAllowsUnsolicitedCallsWhenRequestDeclaresNoTools(t *testing.T) {
+func TestReducerRejectsUnsolicitedCallsWhenRequestDeclaresNoTools(t *testing.T) {
 	reducer := NewReducer(Request{})
 	if _, err := reducer.Absorb(ChatDelta{ToolCalls: []ChatToolDelta{{ID: "call_1", Name: "read_file", Arguments: `{"path":"a"}`}}, FinishReason: "tool_calls"}); err != nil {
 		t.Fatal(err)
 	}
 	result, err := reducer.Finish("done")
-	if err != nil || result.Status != TurnToolCalls || len(result.Calls) != 1 {
+	if err == nil || result.Status != TurnInvalid {
 		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	out := RenderChat(result)
+	if out.FinishReason != "error" || len(out.Calls) != 0 {
+		t.Fatalf("undeclared call rendered: %+v", out)
 	}
 }
 
@@ -206,6 +210,29 @@ func TestRenderMessagesAndResponsesRejectInvalidTurn(t *testing.T) {
 	}
 }
 
+func TestValidateArgumentsResolvesLocalSchemaRefs(t *testing.T) {
+	spec := Spec{Name: "read_file", Parameters: json.RawMessage(`{
+		"type":"object",
+		"properties":{"file":{"$ref":"#/$defs/file"}},
+		"required":["file"],
+		"$defs":{"file":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}
+	}`)}
+	if _, _, err := ValidateArguments(spec, `{"file":{}}`, RepairSafe); err == nil || !strings.Contains(err.Error(), "path") {
+		t.Fatalf("missing $ref required property error = %v", err)
+	}
+	if _, _, err := ValidateArguments(spec, `{"file":{"path":"README.md"}}`, RepairSafe); err != nil {
+		t.Fatalf("valid $ref arguments rejected: %v", err)
+	}
+	rootRef := Spec{Name: "root_ref", Parameters: json.RawMessage(`{"$ref":"#/$defs/root","$defs":{"root":{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"]}}}`)}
+	if _, _, err := ValidateArguments(rootRef, `{"value":"not-an-integer"}`, RepairSafe); err == nil {
+		t.Fatal("root $ref accepted a non-integer")
+	}
+	external := Spec{Name: "external", Parameters: json.RawMessage(`{"$ref":"https://example.com/schema.json"}`)}
+	if err := ValidateSchema(external.Parameters); err == nil {
+		t.Fatal("external $ref was accepted as a local schema")
+	}
+}
+
 func TestRenderChatMarksToolCalls(t *testing.T) {
 	result := TurnResult{Status: TurnToolCalls, UpstreamTerminal: "done", FinishReason: "stop", Calls: []Call{{InternalID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a"}`), Status: CallCompleted}}}
 	out := RenderChat(result)
@@ -214,6 +241,13 @@ func TestRenderChatMarksToolCalls(t *testing.T) {
 	}
 	if len(out.Calls) != 1 || out.Calls[0].Name != "read_file" {
 		t.Fatalf("calls = %+v", out.Calls)
+	}
+}
+
+func TestRenderChatDropsToolCallsFromTruncatedTurn(t *testing.T) {
+	out := RenderChat(TurnResult{Status: TurnTruncated, FinishReason: "length", Text: "partial", Calls: []Call{{InternalID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a"}`), Status: CallCompleted}}})
+	if out.FinishReason != "length" || out.Text != "partial" || len(out.Calls) != 0 {
+		t.Fatalf("truncated turn exposed calls: %+v", out)
 	}
 }
 

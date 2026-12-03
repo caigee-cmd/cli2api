@@ -80,7 +80,7 @@ func TestOpenAINonStreamContractThroughHandler(t *testing.T) {
 	server.Auth = auth.NewVerifier("secret", store)
 	server.RebuildHTTP()
 
-	req := httptest.NewRequest(http.MethodPost, endpoint.ChatCompletionsPath, strings.NewReader(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+	req := httptest.NewRequest(http.MethodPost, endpoint.ChatCompletionsPath, strings.NewReader(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`))
 	req.Header.Set("Authorization", "Bearer secret")
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -147,7 +147,7 @@ func TestOpenAIStreamAndConsoleChatShareHandler(t *testing.T) {
 	server.RebuildHTTP()
 
 	for _, path := range []string{endpoint.ChatCompletionsPath, "/api/chat"} {
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"qoder/glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"qoder/glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`))
 		req.Header.Set("Authorization", "Bearer secret")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -247,7 +247,7 @@ func TestPinnedMissingAccountFallsBackToPool(t *testing.T) {
 		_, _ = io.WriteString(w, openaiNonStreamBody())
 	})
 	defer closeServer()
-	req := httptest.NewRequest(http.MethodPost, endpoint.ChatCompletionsPath, strings.NewReader(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+	req := httptest.NewRequest(http.MethodPost, endpoint.ChatCompletionsPath, strings.NewReader(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`))
 	req.Header.Set("X-Qoder-Account", "missing")
 	rec := httptest.NewRecorder()
 	server.handleChatCompletions(rec, req)

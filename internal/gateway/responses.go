@@ -113,7 +113,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 			writeChatHTTPError(w, err)
 			return
 		}
-		if execution.Route.Tooling.HasTools() {
+		if nativeResult.CompatResult == nil && execution.Route.Tooling.HasTools() {
 			if validateErr := validateNativeResponsesToolOutput(nativeResult.Response, execution.Route.Tooling); validateErr != nil {
 				h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, validateErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
 				h.finalizeExecution(execution)

@@ -34,6 +34,32 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
 	var frame []string
+	// Native Responses normally relays frames as they arrive. A tool item is
+	// different: its argument events carry the client-visible tool payload, and
+	// the terminal response is the only place the complete call can be
+	// validated. Buffer from the first tool event through the terminal so a
+	// rejected turn never delivers tool arguments it cannot retract. Text
+	// frames after the tool starts are held with it to preserve stream order.
+	var pending []string
+	buffering := false
+	writeChunk := func(output string) error {
+		if _, err := io.WriteString(writer, output); err != nil {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
+			return &StreamRelayWriteError{err: err}
+		}
+		return nil
+	}
+	flushPending := func() error {
+		for _, output := range pending {
+			if err := writeChunk(output); err != nil {
+				pending = nil
+				return err
+			}
+		}
+		pending = nil
+		buffering = false
+		return nil
+	}
 	flush := func() error {
 		if len(frame) == 0 {
 			return nil
@@ -41,8 +67,11 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		eventName, data := parseSSEFrame(frame)
 		classifiedErr := classifyStreamSSEError(eventName, data)
 		event, eventOK := translate.ParseResponsesEvent(data)
-		if classifiedErr == nil && eventOK && event.Terminal && event.FinishReason != "error" {
+		terminalSuccess := eventOK && event.Terminal && event.FinishReason != "error"
+		if terminalSuccess {
 			if validateErr := validateNativeResponsesToolOutput(event.Response, canonical); validateErr != nil {
+				pending = nil
+				buffering = false
 				stats.UpstreamTerminal = "done"
 				stats.DownstreamTerminal, stats.FlushState = "error", "ok"
 				stats.FinishReason = "error"
@@ -61,13 +90,13 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 			// carry an upstream body or credential to the client.
 			output = sanitizeNativeFailureFrame(eventName, data, executor.ClassifyError(classifiedErr))
 		}
-		if _, err := io.WriteString(writer, output); err != nil {
-			stats.DownstreamTerminal, stats.FlushState = "error", "error"
-			frame = nil
-			return &StreamRelayWriteError{err: err}
-		}
-		frame = nil
 		if classifiedErr != nil {
+			pending = nil
+			buffering = false
+			frame = nil
+			if err := writeChunk(output); err != nil {
+				return err
+			}
 			// This error frame is already on the wire. Mark it terminal so the
 			// handler does not synthesize another failure frame.
 			stats.FinishReason = "error"
@@ -75,12 +104,35 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 			stats.DownstreamTerminal, stats.FlushState = "error", "ok"
 			return classifiedErr
 		}
-		payload := strings.TrimSpace(data)
-		if payload == "" || payload == "[DONE]" {
-			return nil
+		if eventOK && event.Terminal && event.FinishReason == "error" {
+			// A failed terminal is an exit frame, not a successful turn. Drop
+			// buffered tool events before relaying the failure.
+			pending = nil
+			buffering = false
+			frame = nil
+			if err := writeChunk(output); err != nil {
+				return err
+			}
+		} else if terminalSuccess {
+			if err := flushPending(); err != nil {
+				frame = nil
+				return err
+			}
+			frame = nil
+			if err := writeChunk(output); err != nil {
+				return err
+			}
+		} else if buffering || (eventOK && nativeToolEvent(event, data)) {
+			buffering = true
+			pending = append(pending, output)
+			frame = nil
+		} else {
+			frame = nil
+			if err := writeChunk(output); err != nil {
+				return err
+			}
 		}
-		event, ok := translate.ParseResponsesEvent(payload)
-		if !ok {
+		if !eventOK {
 			return nil
 		}
 		if stats.FirstTokenAt == nil && event.FirstToken {
@@ -100,7 +152,7 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		stats.UsageSource = "upstream"
 		if event.FinishReason == "error" {
 			stats.UpstreamTerminal = "error"
-			return executor.ClassifyUpstreamBody(0, payload)
+			return executor.ClassifyUpstreamBody(0, data)
 		}
 		stats.SawDone = true
 		stats.UpstreamTerminal = "done"
@@ -234,6 +286,38 @@ func frameMentionsToolName(data string, names map[string]translate.ResponseToolN
 		if strings.Contains(data, flat) {
 			return true
 		}
+	}
+	return false
+}
+
+// nativeToolEvent reports whether an upstream Responses event carries a tool
+// item or tool arguments. These frames must not reach the client until the
+// terminal response has passed canonical validation.
+func nativeToolEvent(event translate.ResponsesEvent, data string) bool {
+	switch event.Type {
+	case "response.function_call_arguments.delta",
+		"response.function_call_arguments.done",
+		"response.custom_tool_call_input.delta",
+		"response.custom_tool_call_input.done":
+		return true
+	}
+	if strings.Contains(event.Type, "mcp_call") {
+		return true
+	}
+	if event.Type != "response.output_item.added" && event.Type != "response.output_item.done" {
+		return false
+	}
+	var envelope struct {
+		Item struct {
+			Type string `json:"type"`
+		} `json:"item"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(data)), &envelope) != nil {
+		return false
+	}
+	switch envelope.Item.Type {
+	case "function_call", "custom_tool_call", "local_shell_call", "mcp_call":
+		return true
 	}
 	return false
 }
