@@ -32,6 +32,8 @@ func (AlreadyCheckedInError) AlreadyCheckedIn() bool { return true }
 // re-probe so success is only reported when the account actually flipped.
 // "今日已签到" maps to Status="already"; session-dead surfaces KindAuth so the
 // manager can flag the account for re-login.
+var checkinNow = time.Now
+
 func (client *Client) Checkin(ctx context.Context, accountID string) (providers.CheckinResult, error) {
 	credential, err := client.credential(ctx, accountID)
 	if err != nil {
@@ -62,7 +64,7 @@ func (client *Client) Checkin(ctx context.Context, accountID string) (providers.
 		if errors.As(err, &already) {
 			// The claim endpoint may replay yesterday's grant during the brief
 			// post-midnight window; do not record that as today's success.
-			if providers.CheckinClaimProvisional(time.Now()) {
+			if providers.CheckinClaimProvisional(checkinNow()) {
 				return providers.CheckinResult{Status: "unknown", Message: "上游日界尚未确认，稍后复核"}, nil
 			}
 			return providers.CheckinResult{Status: "already", Message: already.Msg}, nil

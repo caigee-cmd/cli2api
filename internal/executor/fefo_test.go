@@ -317,3 +317,40 @@ func TestFEFOQuotaTrackingAndDepletion(t *testing.T) {
 		t.Fatal("unknown dates must not be treated as depleted")
 	}
 }
+
+func TestRouteFEFOQuotaChecksDispatchedKeyAndStrategy(t *testing.T) {
+	account := fefoItem("account", fefoPack(10, 0))
+	account.FreeModels = []string{"FREE", "Vendor:Preview"}
+	account.ModelAliases = map[string]string{"public": "paid", "paid": "free", "free": "paid"}
+	untrusted := fefoItem("untrusted", fefoPack(10, 0))
+	untrusted.Quota.Packages[0].Scope = ""
+	p := fefoPool(account, untrusted)
+	if !p.HasFEFOQuota(account.ID, "public") || p.HasFEFOQuota(account.ID, "paid") {
+		t.Fatal("legacy public names should still use one account alias lookup")
+	}
+	if !p.HasRouteFEFOQuota(account.ID, "paid", false) || p.HasRouteFEFOQuota(account.ID, "free", false) {
+		t.Fatal("dispatched keys must not resolve aliases even under global FEFO")
+	}
+
+	p.SetRoutingStrategy(RoutingStrategyFillFirst)
+	if p.HasRouteFEFOQuota(account.ID, "paid", false) || !p.HasRouteFEFOQuota(account.ID, "paid", true) {
+		t.Fatal("only the selected aggregate FEFO path should bypass the global strategy")
+	}
+	for _, model := range []string{"", "auto", " Paid ", "free", "vendor:preview"} {
+		if p.HasRouteFEFOQuota(account.ID, model, true) {
+			t.Errorf("non-concrete or free model %q admitted to after-use refresh", model)
+		}
+	}
+	for _, id := range []string{"", "missing", untrusted.ID} {
+		if p.HasRouteFEFOQuota(id, "paid", true) {
+			t.Errorf("untracked account %q admitted to after-use refresh", id)
+		}
+	}
+	if item, ok := p.FEFOQuotaAccount(account.ID); !ok || item.ID != account.ID {
+		t.Fatalf("after-use worker could not find tracked account outside global FEFO: %q, %v", item.ID, ok)
+	}
+	p.MergeQuota(account.ID, untrusted.Quota)
+	if _, ok := p.FEFOQuotaAccount(account.ID); ok {
+		t.Fatal("after-use worker must not refresh an account once its packages lose their trusted scope")
+	}
+}

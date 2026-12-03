@@ -1,23 +1,11 @@
 package executor
 
 import (
-	"context"
 	"testing"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
-	"github.com/caigee-cmd/cli2api/internal/translate"
 )
-
-func aggRouteQuery(plan *AggregatePlan) RouteQuery {
-	return RouteQuery{
-		PublicModel:      "my-model",
-		ModelResolver:    plan.resolver(),
-		StrategyOverride: string(plan.Strategy),
-		PriorityResolver: plan.priorityResolver(),
-		WeightResolver:   plan.weightResolver(),
-	}
-}
 
 // A member with AccountID is a deployment pinned to that account rather than
 // the whole provider pool. Sibling accounts keep serving legacy members but
@@ -41,9 +29,9 @@ func TestAggregateMemberAccountPin(t *testing.T) {
 		t.Fatalf("q2 member = %+v ok=%v", member, ok)
 	}
 	for i := 0; i < 5; i++ {
-		item, ok := p.PickRoute(aggRouteQuery(plan))
-		if !ok || item.ID != "q2" {
-			t.Fatalf("pinned member pick %d = %+v ok=%v", i, item, ok)
+		item, _ := reserveAggregateTest(t, p, plan, RouteQuery{PublicModel: plan.ID})
+		if item.ID != "q2" {
+			t.Fatalf("pinned member pick %d = %+v", i, item)
 		}
 	}
 }
@@ -62,9 +50,9 @@ func TestAggregateExcludesUnknownCatalogOutsideMemberRegion(t *testing.T) {
 		},
 	})
 	for i := 0; i < 10; i++ {
-		item, ok := p.PickRoute(aggRouteQuery(plan))
-		if !ok || item.ID != "q-global" {
-			t.Fatalf("aggregate pick %d = %+v ok=%v, want q-global", i, item, ok)
+		item, _ := reserveAggregateTest(t, p, plan, RouteQuery{PublicModel: plan.ID})
+		if item.ID != "q-global" {
+			t.Fatalf("aggregate pick %d = %+v, want q-global", i, item)
 		}
 	}
 }
@@ -97,11 +85,11 @@ func TestAggregatePriorityAlwaysPicksHighestPriority(t *testing.T) {
 			{Provider: "qoder", Model: "model-a", Priority: 1, Weight: 100},
 		},
 	})
-	q := aggRouteQuery(plan)
+	q := RouteQuery{PublicModel: plan.ID}
 	for i := 0; i < 10; i++ {
-		item, ok := p.PickRoute(q)
-		if !ok || item.ID != "workbuddy" {
-			t.Fatalf("priority strategy pick %d = %+v (%v), want workbuddy", i, item, ok)
+		item, _ := reserveAggregateTest(t, p, plan, q)
+		if item.ID != "workbuddy" {
+			t.Fatalf("priority strategy pick %d = %+v, want workbuddy", i, item)
 		}
 	}
 }
@@ -117,10 +105,66 @@ func TestAggregatePriorityFallsToNextOnCooldown(t *testing.T) {
 	})
 	// Cool the top-priority member's real model.
 	top, _ := p.ByID("workbuddy")
-	p.MarkClassified("workbuddy", Classified{Kind: KindRateLimit, Model: effectiveModel(top, aggRouteQuery(plan)), Cooldown: time.Minute})
-	item, ok := p.PickRoute(aggRouteQuery(plan))
-	if !ok || item.ID != "qoder" {
-		t.Fatalf("after top-priority cooldown want qoder, got %+v ok=%v", item, ok)
+	p.MarkClassified("workbuddy", Classified{Kind: KindRateLimit, Model: cooldownModel(top, "model-b"), Cooldown: time.Minute})
+	item, _ := reserveAggregateTest(t, p, plan, RouteQuery{PublicModel: plan.ID})
+	if item.ID != "qoder" {
+		t.Fatalf("after top-priority cooldown want qoder, got %+v", item)
+	}
+}
+
+func TestAggregateQuotaGateUsesResolvedAliasTarget(t *testing.T) {
+	for _, layout := range []string{"flat", "nested"} {
+		for _, strategy := range []accounts.AggregationStrategy{accounts.AggregationPriority, accounts.AggregationFEFOStrategy} {
+			for _, gate := range []struct {
+				name  string
+				quota accounts.QuotaSnapshot
+			}{
+				{name: "exhausted", quota: accounts.QuotaSnapshot{Exceeded: true}},
+				{name: "credit-floor", quota: accounts.QuotaSnapshot{Unit: "credits", Remaining: 1}},
+			} {
+				t.Run(layout+"/"+string(strategy)+"/"+gate.name, func(t *testing.T) {
+					pool := NewPool(nil, nil)
+					pool.SetDefaultCreditFloor(10)
+					pool.Upsert(Item{
+						ID: "account", Provider: "qoder", Models: []string{"free", "paid"},
+						// Dispatch resolves aliases exactly once. "free" used as
+						// a member name points at paid, not the free entry in the catalog.
+						ModelAliases: map[string]string{"free-alias": "free", "free": "paid"},
+						FreeModels:   []string{"free"}, Quota: &gate.quota,
+					})
+					for _, tc := range []struct {
+						model     string
+						available bool
+					}{
+						{model: "free-alias", available: true},
+						{model: "free", available: false},
+					} {
+						t.Run(tc.model, func(t *testing.T) {
+							members := []accounts.AggregationMember{{Provider: "qoder", Model: tc.model, AccountID: "account"}}
+							plan := NewAggregatePlan(accounts.Aggregation{ID: "logical", Strategy: strategy, Members: members})
+							if layout == "nested" {
+								plan.Strategy = accounts.AggregationPriority
+								plan.Seats = []accounts.RouteSeat{{ID: "group", Kind: "group", GroupID: "inner", GroupStrategy: strategy, GroupMembers: members}}
+							}
+							q := RouteQuery{PublicModel: plan.ID}
+							if !pool.HasAggregateRoute(plan, q) {
+								t.Fatalf("quota must not hide the %q capability", tc.model)
+							}
+							result := pool.selectAggregate(plan, q, true)
+							if result.Available {
+								pool.Release(result.Item.ID)
+							}
+							if result.Available != tc.available || result.QuotaBlocked != !tc.available {
+								t.Fatalf("%q pick available=%t quotaBlocked=%t, want available=%t quotaBlocked=%t", tc.model, result.Available, result.QuotaBlocked, tc.available, !tc.available)
+							}
+							if result.Available && (result.Member.Model != tc.model || targetFor(result.Item, result.Member.Model).upstreamModel != "free") {
+								t.Fatalf("reservation must keep the configured spelling and dispatch the real free model, got %+v", result)
+							}
+						})
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -137,8 +181,8 @@ func TestAggregateFillFirstUsesMemberWeight(t *testing.T) {
 	p.items[1].Weight = 1   // workbuddy account weight tiny
 	p.items[0].Weight = 200 // qoder account weight large
 	for i := 0; i < 6; i++ {
-		item, ok := p.PickRoute(aggRouteQuery(plan))
-		if !ok || item.ID != "workbuddy" {
+		item, _ := reserveAggregateTest(t, p, plan, RouteQuery{PublicModel: plan.ID})
+		if item.ID != "workbuddy" {
 			t.Fatalf("fill-first should use member weight, pick %d = %+v", i, item)
 		}
 	}
@@ -154,13 +198,10 @@ func TestAggregateRoundRobinRotates(t *testing.T) {
 			{Provider: "qoder", Model: "model-a", Priority: 1, Weight: 100},
 		},
 	})
-	q := aggRouteQuery(plan)
+	q := RouteQuery{PublicModel: plan.ID}
 	seen := map[string]bool{}
 	for i := 0; i < 6; i++ {
-		item, ok := p.PickRoute(q)
-		if !ok {
-			t.Fatal("no route")
-		}
+		item, _ := reserveAggregateTest(t, p, plan, q)
 		seen[item.ID] = true
 	}
 	if !seen["workbuddy"] || !seen["qoder"] {
@@ -185,13 +226,10 @@ func TestAggregateRoundRobinDoesNotLatchRegion(t *testing.T) {
 			{Provider: "workbuddy", Model: "shared", Priority: 0, Weight: 100},
 		},
 	})
-	q := aggRouteQuery(plan)
+	q := RouteQuery{PublicModel: plan.ID}
 	counts := map[string]int{}
 	for i := 0; i < 20; i++ {
-		item, ok := p.PickRoute(q)
-		if !ok {
-			t.Fatal("no aggregate route")
-		}
+		item, _ := reserveAggregateTest(t, p, plan, q)
 		counts[item.Provider]++
 	}
 	if counts["qoder"] == 0 || counts["workbuddy"] == 0 {
@@ -224,35 +262,38 @@ func TestAggregateFailoverCrossesMemberRegions(t *testing.T) {
 			{Provider: "workbuddy", Region: "", Model: "shared", Priority: 1, Weight: 100},
 		},
 	})
-	ctx := WithAggregatePlan(context.Background(), plan)
 	e := ChatExecutor{Pool: p}
-	loop := e.newRouteLoop(ctx, "", "", translate.ChatRequest{Model: "my-model"})
+	loop := e.newRouteLoop(RouteInput{AggregatePlan: plan, PublicModel: "my-model"}, "my-model", nil)
 
-	first, _, err := loop.pickNext(e, "my-model")
+	first, _, err := loop.pickNextReserved(e)
 	if err != nil {
 		t.Fatalf("first pick: %v", err)
 	}
-	if got := NormalizeRegion(first.Region); got != "cn" {
+	if got := NormalizeRegion(first.item.Region); got != "cn" {
 		t.Fatalf("first pick region=%q, want cn", got)
 	}
-	if loop.regionFilter != "" {
-		t.Fatalf("aggregated loop must not pin a region, got %q", loop.regionFilter)
+	e.releaseInFlight("", first.item.ID)
+	if loop.working.RegionFilter != "" {
+		t.Fatalf("aggregated loop must not pin a region, got %q", loop.working.RegionFilter)
 	}
-	if loop.attempts != 2 {
-		t.Fatalf("attempts after first pick=%d, want 2 (plan.MaxAttempts capped by candidates)", loop.attempts)
+	if loop.attempts != 3 {
+		t.Fatalf("attempts after first pick=%d, want 3 (plan.MaxAttempts is a total budget)", loop.attempts)
 	}
 
 	// A second attempt must be allowed to cross the member region. Excluding the
 	// cn member leaves the global workbuddy member as the next candidate.
-	loop.excluded[first.ID] = struct{}{}
-	second, _, err := loop.pickNext(e, "my-model")
+	if !loop.failover(e, first, first.item.ID, Classified{Failover: true}, nil) {
+		t.Fatal("expected remaining attempt budget")
+	}
+	second, _, err := loop.pickNextReserved(e)
 	if err != nil {
 		t.Fatalf("failover should reach the global member: %v", err)
 	}
-	if got := NormalizeRegion(second.Region); got != "global" {
+	e.releaseInFlight("", second.item.ID)
+	if got := NormalizeRegion(second.item.Region); got != "global" {
 		t.Fatalf("failover region=%q, want global", got)
 	}
-	if loop.attempts != 2 {
-		t.Fatalf("attempts after failover=%d, want 2 (plan.MaxAttempts must not be overwritten)", loop.attempts)
+	if loop.attempts != 3 {
+		t.Fatalf("attempts after failover=%d, want 3 (plan.MaxAttempts must not be overwritten)", loop.attempts)
 	}
 }

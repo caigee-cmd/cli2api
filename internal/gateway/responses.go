@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -57,39 +56,65 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	if compatErr == nil {
 		compatRequest = translated.Chat
 	}
-	execution, err := h.PrepareNativeResponsesExecution(r, native, compatRequest)
-	if err != nil {
-		writeCompatibilityOpenAIError(w, err)
-		return
-	}
-	releaseKey, ok := h.reserveKeySlot(r)
-	if !ok {
-		writeKeyConcurrencyLimited(w)
-		return
-	}
+	reserveKey, releaseKey := h.keySlotHooks(r)
 	defer releaseKey()
+	execution, err := h.prepareNativeResponsesExecution(r, native, compatRequest, reserveKey)
+	if err != nil {
+		writeChatHTTPError(w, err)
+		return
+	}
+	w.Header().Set("X-Request-Id", execution.RequestID)
 	execution.ResponseToolNames = translated.ToolNames
 	if len(execution.ResponseToolNames) == 0 && execution.NativeRequest != nil {
 		execution.ResponseToolNames = translate.ResponseToolNames(execution.NativeRequest.Body())
 	}
-	execution.UseNativeResponses = h.Executor.HasNativeResponsesRoute(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
+	// A compatible named aggregation must choose the same member it would for
+	// Chat first, then let that selected target decide whether native Responses
+	// is available. An incompatible request still requires a native member.
+	execution.UseNativeResponses = execution.Route.AggregatePlan != nil && compatErr == nil
+	if !execution.UseNativeResponses {
+		execution.UseNativeResponses = h.Executor.HasNativeResponsesRoutePrepared(execution.Context, execution.Request, execution.Route)
+	}
 	if !execution.UseNativeResponses && compatErr != nil {
-		writeErr(w, http.StatusBadRequest, "unsupported_request", "this Responses request requires a native Responses adapter")
+		classified := executor.Classified{
+			Kind:    accounts.KindInvalidRequest,
+			Status:  http.StatusBadRequest,
+			Code:    "unsupported_request",
+			Message: "this Responses request requires a native Responses adapter",
+		}
+		h.finishCompatibility(execution, "", "", "", accounts.RequestStatusError, 0, nil, executor.NewExecutionError(classified, nil), 0, "")
+		writeErr(w, classified.Status, classified.Code, classified.Message)
 		return
 	}
-	w.Header().Set("X-Request-Id", execution.RequestID)
 	if execution.Request.Stream {
 		h.handleResponsesStream(w, r, execution)
 		return
 	}
 	if execution.UseNativeResponses {
-		nativeResult, err := h.Executor.NativeResponsesNonStream(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
+		nativeResult, err := h.Executor.NativeResponsesNonStreamPrepared(execution.Context, execution.Request, execution.NativeRequest, execution.Route)
+		defer h.refreshQuotaAfterUse(nativeResult.PoolAccountID, nativeResult.CooldownModel, nativeResult.AggregateFEFO)
 		if err != nil || nativeResult.FinishReason == "error" {
 			if err == nil {
 				err = fmt.Errorf("upstream Responses request failed")
 			}
 			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, err, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
-			writeCompatibilityOpenAIError(w, err)
+			writeChatHTTPError(w, err)
+			return
+		}
+		if compatResult := nativeResult.CompatResult; compatResult != nil {
+			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, responsesRequestStatus(compatResult.FinishReason), 0, &StreamRelayStats{
+				PromptTokens: ptrInt(compatResult.PromptTokens), CompletionTokens: ptrInt(compatResult.CompletionTokens),
+				CacheReadTokens: compatResult.CacheReadTokens, CacheWriteTokens: compatResult.CacheWriteTokens,
+				CachedTokens: compatResult.CachedTokens, UsageSource: compatResult.UsageSource, Credits: compatResult.Credits,
+				ConsumedCredits: compatResult.ConsumedCredits, Model: compatResult.Model, FinishReason: compatResult.FinishReason,
+			}, nil, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+			response := responsesResponse(
+				execution.RequestID, firstNonEmpty(compatResult.Model, execution.PublicModel), compatResult.Content, compatResult.Reasoning,
+				decodeOpenAIToolCalls(compatResult.ToolCalls), compatResult.PromptTokens, compatResult.CompletionTokens, compatResult.FinishReason,
+				compatResult.CacheReadTokens, compatResult.CacheWriteTokens, compatResult.CachedTokens, nil,
+			)
+			translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
+			writeJSON(w, http.StatusOK, response)
 			return
 		}
 		h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, responsesRequestStatus(nativeResult.FinishReason), 0, &StreamRelayStats{
@@ -102,10 +127,11 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(response)
 		return
 	}
-	result, err := h.Executor.ChatNonStream(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
+	result, err := h.Executor.ChatNonStreamPrepared(execution.Context, execution.Request, execution.Route)
+	defer h.refreshQuotaAfterUse(result.PoolAccountID, result.CooldownModel, result.AggregateFEFO)
 	if err != nil {
 		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusError, 0, nil, err, result.AttemptCount, result.ReasoningLevel)
-		writeCompatibilityOpenAIError(w, err)
+		writeChatHTTPError(w, err)
 		return
 	}
 	requestStatus := responsesRequestStatus(result.FinishReason)
@@ -128,13 +154,14 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	var upstream executor.StreamResult
 	var err error
 	if execution.UseNativeResponses {
-		upstream, err = h.Executor.ChatStreamProxyNativeResponses(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
+		upstream, err = h.Executor.ChatStreamProxyNativeResponsesPrepared(execution.Context, execution.Request, execution.NativeRequest, execution.Route)
 	} else {
-		upstream, err = h.Executor.ChatStreamProxy(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
+		upstream, err = h.Executor.ChatStreamProxyPrepared(execution.Context, execution.Request, nil, execution.Route)
 	}
+	defer h.refreshQuotaAfterUse(upstream.PoolAccountID, upstream.CooldownModel, upstream.AggregateFEFO)
 	if err != nil {
 		h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusError, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
-		writeCompatibilityOpenAIError(w, err)
+		writeChatHTTPError(w, err)
 		return
 	}
 	defer upstream.Response.Body.Close()
@@ -154,7 +181,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	} else {
 		stats, relayErr = RelayResponsesStream(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.ResponseToolNames)
 	}
-	completed := stats.SawDone || stats.FinishReason != ""
+	completed := stats.SawDone || (stats.FinishReason != "" && stats.FinishReason != "error")
 	status := streamLogStatus(relayErr, completed, r.Context().Err() != nil)
 	if relayErr == nil {
 		status = responsesRequestStatus(stats.FinishReason)
@@ -169,16 +196,12 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 		logErr = nil
 	}
 	h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, status, ttfb, &stats, logErr, upstream.AttemptCount, upstream.ReasoningLevel)
-	if relayErr == nil {
-		h.Executor.CommitSession(execution.Context, execution.Request, upstream.Routing, firstNonEmpty(upstream.PoolAccountID, upstream.AccountID))
-		return
-	}
+	h.finishRelayedStream(execution.Context, upstream, relayErr)
 	// A native failure event was already relayed as the stream's terminal
 	// frame. Appending a second error event would contradict it.
-	if !IsStreamClientDisconnect(relayErr) && !(upstream.NativeResponses && stats.FinishReason == "error") {
+	if relayErr != nil && !IsStreamClientDisconnect(relayErr) && !(upstream.NativeResponses && stats.FinishReason == "error") {
 		_ = writeResponsesStreamError(writer, relayErr)
 	}
-	h.observeCompatibilityStreamFailure(r, execution, upstream, relayErr)
 }
 
 func restoreNativeResponseJSON(raw json.RawMessage, names map[string]translate.ResponseToolName) []byte {
@@ -197,15 +220,6 @@ func restoreNativeResponseJSON(raw json.RawMessage, names map[string]translate.R
 		return raw
 	}
 	return encoded
-}
-
-func writeCompatibilityOpenAIError(w http.ResponseWriter, err error) {
-	var requestErr *chatHTTPError
-	if errors.As(err, &requestErr) {
-		writeErr(w, requestErr.Status, requestErr.Code, requestErr.Message)
-		return
-	}
-	WriteClassifiedErr(w, err)
 }
 
 type responsesTerminal struct {

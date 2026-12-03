@@ -304,7 +304,13 @@ func extractError(body string) (msg, code, typ, kind string) {
 	}
 	var parsed map[string]any
 	if json.Unmarshal([]byte(text), &parsed) == nil {
-		if errObj, ok := parsed["error"].(map[string]any); ok {
+		errObj, _ := parsed["error"].(map[string]any)
+		if errObj == nil {
+			if response, ok := parsed["response"].(map[string]any); ok {
+				errObj, _ = response["error"].(map[string]any)
+			}
+		}
+		if errObj != nil {
 			msg, _ = errObj["message"].(string)
 			if msg == "" {
 				msg, _ = errObj["msg"].(string)

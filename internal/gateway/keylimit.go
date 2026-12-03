@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"errors"
 	"net/http"
 	"sync"
 
@@ -49,27 +50,37 @@ func (k *KeyInFlight) release(identity auth.Identity) {
 	k.count[identity.KeyID]--
 }
 
-// reserveKeySlot takes one concurrency slot for a named key. A false result
-// is a 429 the caller should write and return from. The returned function
-// releases the slot and is safe to call when nothing was reserved.
-func (h *Handler) reserveKeySlot(r *http.Request) (func(), bool) {
+var errKeyConcurrencyLimited = errors.New("API key concurrency limit reached")
+
+// keySlotHooks gives Prepare a gate after pure validation and before side
+// effects. The handler defers release before calling Prepare, keeping the
+// slot through dispatch and response writing (including a stream body).
+func (h *Handler) keySlotHooks(r *http.Request) (reserve func() error, release func()) {
 	identity := h.requestIdentity(r)
-	if h == nil || h.KeyLimits == nil || !h.KeyLimits.acquire(identity) {
-		if h == nil || h.KeyLimits == nil {
-			return func() {}, true
+	limits := h.KeyLimits
+	held := false
+	return func() error {
+			if limits != nil && !held {
+				if !limits.acquire(identity) {
+					return errKeyConcurrencyLimited
+				}
+				held = true
+			}
+			return nil
+		}, func() {
+			if held {
+				limits.release(identity)
+				held = false
+			}
 		}
-		return func() {}, false
-	}
-	var once sync.Once
-	return func() { once.Do(func() { h.KeyLimits.release(identity) }) }, true
 }
 
 func writeKeyConcurrencyLimited(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "1")
-	writeErr(w, http.StatusTooManyRequests, "rate_limit", "API key concurrency limit reached")
+	writeErr(w, http.StatusTooManyRequests, "rate_limit", errKeyConcurrencyLimited.Error())
 }
 
 func writeAnthropicKeyConcurrencyLimited(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "1")
-	writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", "API key concurrency limit reached")
+	writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", errKeyConcurrencyLimited.Error())
 }

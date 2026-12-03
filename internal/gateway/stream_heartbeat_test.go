@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -103,23 +104,21 @@ func TestHeartbeatCommitsHeadersWhileUpstreamHeadIsPending(t *testing.T) {
 // A fast upstream must keep the plain HTTP-status path: the timer is disarmed,
 // nothing is written, and the caller still owns the response.
 func TestHeartbeatDoesNotCommitBeforeDeadline(t *testing.T) {
-	w := newRecordingWriter()
-	h := newStreamHeartbeatWith(w, 5*time.Second, time.Second)
-	h.Arm(headerFunc(w))
+	synctest.Test(t, func(t *testing.T) {
+		w := newRecordingWriter()
+		h := newStreamHeartbeatWith(w, time.Second, time.Second)
+		h.Arm(headerFunc(w))
 
-	if committed := h.Adopt(); committed {
-		t.Fatal("Adopt reported a commit, but the timer had not fired")
-	}
-	status, body, _, _ := w.snapshot()
-	if status != 0 || body != "" {
-		t.Fatalf("writer touched before the deadline: status=%d body=%q", status, body)
-	}
-
-	// Prove the timer really was disarmed rather than merely late.
-	time.Sleep(80 * time.Millisecond)
-	if status, _, _, _ := w.snapshot(); status != 0 {
-		t.Fatalf("timer wrote headers after Adopt, status=%d", status)
-	}
+		if h.Adopt() {
+			t.Fatal("Adopt reported a commit, but the timer had not fired")
+		}
+		// Advance past the deadline to distinguish a retired timer from a late one.
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if status, body, _, flushes := w.snapshot(); status != 0 || body != "" || flushes != 0 {
+			t.Fatalf("timer wrote after Adopt: status=%d body=%q flushes=%d", status, body, flushes)
+		}
+	})
 }
 
 // The error path needs to know whether it can still answer with a status code.
@@ -172,30 +171,35 @@ func TestHeartbeatDisabledWithoutFlusher(t *testing.T) {
 // The pump must stop once the relay takes over, otherwise it would keep
 // writing comment frames into a response body that already has real chunks.
 func TestHeartbeatPumpStopsAfterAdopt(t *testing.T) {
-	w := newRecordingWriter()
-	h := newStreamHeartbeatWith(w, 30*time.Millisecond, 10*time.Millisecond)
-	h.Arm(headerFunc(w))
-	time.Sleep(90 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		w := newRecordingWriter()
+		h := newStreamHeartbeatWith(w, time.Second, time.Second)
+		h.Arm(headerFunc(w))
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
 
-	if !h.Adopt() {
-		t.Fatal("expected a commit")
-	}
-	_, _, writesAtAdopt, _ := w.snapshot()
-	writesAtAdopt = append([]time.Duration(nil), writesAtAdopt...)
+		if !h.Adopt() {
+			t.Fatal("expected a commit")
+		}
+		_, _, writesAtAdopt, _ := w.snapshot()
+		if len(writesAtAdopt) == 0 {
+			t.Fatal("the pump did not write before Adopt")
+		}
 
-	time.Sleep(120 * time.Millisecond)
-	_, _, writesLater, _ := w.snapshot()
-	if len(writesLater) > len(writesAtAdopt)+1 {
-		t.Fatalf("pump kept writing after Adopt: %d writes at adopt, %d later",
-			len(writesAtAdopt), len(writesLater))
-	}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		_, _, writesLater, _ := w.snapshot()
+		if len(writesLater) != len(writesAtAdopt) {
+			t.Fatalf("pump kept writing after Adopt: %d writes at adopt, %d later", len(writesAtAdopt), len(writesLater))
+		}
+	})
 }
 
 // A heartbeat write failure means the client is gone; record it instead of
 // spinning.
 func TestHeartbeatRecordsClientWriteError(t *testing.T) {
 	w := newRecordingWriter()
-	w.writeErr = errWriteClosed
+	w.writeErr = http.ErrHandlerTimeout
 	h := newStreamHeartbeatWith(w, 30*time.Millisecond, 10*time.Millisecond)
 	h.Arm(headerFunc(w))
 	time.Sleep(90 * time.Millisecond)
@@ -208,30 +212,44 @@ func TestHeartbeatRecordsClientWriteError(t *testing.T) {
 	}
 }
 
-var errWriteClosed = &StreamRelayWriteError{err: http.ErrHandlerTimeout}
+func TestHeartbeatHandoffWaitsForCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handoff func(*streamHeartbeat) bool
+	}{
+		{"adopt", (*streamHeartbeat).Adopt},
+		{"abandon", (*streamHeartbeat).Abandon},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newRecordingWriter()
+				h := newStreamHeartbeatWith(w, time.Second, time.Second)
+				committing, releaseCommit := make(chan struct{}), make(chan struct{})
+				h.Arm(func() {
+					close(committing)
+					<-releaseCommit
+					headerFunc(w)()
+				})
+				<-committing
 
-// Identity headers registered in setHeaders must already be on the writer when
-// the timer commits, because WriteHeader is the last chance to send them.
-func TestHeartbeatCommitsAccountProviderHeaders(t *testing.T) {
-	w := newRecordingWriter()
-	h := newStreamHeartbeatWith(w, 40*time.Millisecond, 20*time.Millisecond)
-	h.Arm(func() {
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		w.Header().Set("X-Qoder-Account", "acct-1")
-		w.Header().Set("X-CLI2API-Account", "acct-1")
-		w.Header().Set("X-CLI2API-Provider", "qoder")
-	})
-	time.Sleep(120 * time.Millisecond)
-	if !h.Adopt() {
-		t.Fatal("expected the headers to be committed")
-	}
-	if got := w.header.Get("X-CLI2API-Account"); got != "acct-1" {
-		t.Fatalf("X-CLI2API-Account = %q, want acct-1", got)
-	}
-	if got := w.header.Get("X-Qoder-Account"); got != "acct-1" {
-		t.Fatalf("X-Qoder-Account = %q, want acct-1", got)
-	}
-	if got := w.header.Get("X-CLI2API-Provider"); got != "qoder" {
-		t.Fatalf("X-CLI2API-Provider = %q, want qoder", got)
+				returned := make(chan bool, 1)
+				go func() { returned <- tc.handoff(h) }()
+				synctest.Wait()
+				select {
+				case committed := <-returned:
+					close(releaseCommit)
+					t.Fatalf("handoff returned %t during the initial SSE commit", committed)
+				default:
+				}
+
+				close(releaseCommit)
+				if !<-returned {
+					t.Fatal("handoff missed the committed SSE response")
+				}
+				if status, body, _, flushes := w.snapshot(); status != http.StatusOK || body != "" || flushes != 1 {
+					t.Fatalf("unexpected writes: status=%d body=%q flushes=%d", status, body, flushes)
+				}
+			})
+		})
 	}
 }

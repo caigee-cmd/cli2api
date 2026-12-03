@@ -288,6 +288,7 @@ func ProviderModelEntry(model providers.ModelInfo, provider string) map[string]a
 // contributes every model of its provider and region. Enabled IDs are the
 // canonical form stored by NormalizeAccountRouting.
 type AccountModelAllow struct {
+	AccountID        string
 	Provider         string
 	Region           string
 	ModelsRestricted bool
@@ -296,6 +297,8 @@ type AccountModelAllow struct {
 	// model this account rewrites it to. The public list keeps an alias only
 	// when some granted account both defines it and may serve its target.
 	Aliases map[string]string
+	// CanRouteModel optionally checks the account’s live model snapshot.
+	CanRouteModel func(string) bool
 }
 
 // ModelServedByAccounts reports whether at least one account the caller can
@@ -330,9 +333,9 @@ func ModelServedByAccounts(entry map[string]any, identity auth.Identity, pool []
 	if !aggregationOnly && !identity.AllowsProvider(provider) {
 		return false
 	}
-	regions := EntryModelRegions(entry)
+	regions := catalogEntryRegions(entry, provider)
 	id, _ := entry["id"].(string)
-	modelKey := modelAllowKey(id)
+	modelKey := modelAllowKey(provider, id)
 	if modelKey == "" {
 		return true
 	}
@@ -365,12 +368,12 @@ func ExpandModelAliases(models []map[string]any, pool []AccountModelAllow) []map
 	existing := make(map[string]bool, len(models))
 	for _, model := range models {
 		id, _ := model["id"].(string)
-		key := modelAllowKey(id)
+		provider := modelEntryProvider(model)
+		key := modelAllowKey(provider, id)
 		if key == "" {
 			continue
 		}
 		existing[key] = true
-		provider := modelEntryProvider(model)
 		if provider != "" {
 			byTarget[provider+"@"+key] = model
 		}
@@ -401,7 +404,7 @@ func ExpandModelAliases(models []map[string]any, pool []AccountModelAllow) []map
 			if base == nil {
 				base = byTarget["@"+targetKey]
 			}
-			if base == nil || !accountServesRegion(account.Region, EntryModelRegions(base)) {
+			if base == nil || !accountServesRegion(account.Region, catalogEntryRegions(base, modelEntryProvider(base))) {
 				continue
 			}
 			dedupeKey := provider + "@" + aliasKey
@@ -439,7 +442,7 @@ func AggregateModelEntries(models []map[string]any, identity auth.Identity, pool
 	realIDs := make(map[string]bool, len(models))
 	for _, model := range models {
 		id, _ := model["id"].(string)
-		key := modelAllowKey(id)
+		key := modelAllowKey(modelEntryProvider(model), id)
 		if key == "" {
 			continue
 		}
@@ -458,10 +461,11 @@ func AggregateModelEntries(models []map[string]any, identity auth.Identity, pool
 		for alias, target := range account.Aliases {
 			aliasKey := accounts.CanonicalModelID(alias)
 			targetKey := accounts.CanonicalModelID(target)
-			if aliasKey == "" || aliasKey == "auto" || targetKey == "" || targetKey == "auto" || aliasKey == targetKey {
+			if aliasKey == "" || aliasKey == "auto" || strings.Contains(aliasKey, "/") || targetKey == "" || targetKey == "auto" || aliasKey == targetKey {
 				continue
 			}
-			if realIDs[aliasKey] || seen[aliasKey] || !accountServesModel(account, targetKey) {
+			if realIDs[aliasKey] || seen[aliasKey] || !accountServesModel(account, aliasKey) ||
+				(account.CanRouteModel != nil && !account.CanRouteModel(aliasKey)) {
 				continue
 			}
 			base := aliasBaseEntry(byTarget[targetKey], provider, account.Region)
@@ -492,12 +496,7 @@ func AggregateModelEntries(models []map[string]any, identity auth.Identity, pool
 // account lives in another region.
 func aliasBaseEntry(candidates []map[string]any, provider, region string) map[string]any {
 	for _, candidate := range candidates {
-		if modelEntryProvider(candidate) == provider && accountServesRegion(region, EntryModelRegions(candidate)) {
-			return candidate
-		}
-	}
-	for _, candidate := range candidates {
-		if accountServesRegion(region, EntryModelRegions(candidate)) {
+		if modelEntryProvider(candidate) == provider && accountServesRegion(region, catalogEntryRegions(candidate, provider)) {
 			return candidate
 		}
 	}
@@ -556,17 +555,25 @@ func accountServesModel(account AccountModelAllow, modelKey string) bool {
 	return false
 }
 
-// modelAllowKey folds a catalog id the same way routing folds a request, and
-// strips a provider prefix ("qoder/glm-5.2", "workbuddy-cn/glm-5.2") so a
-// prefixed public list matches the bare ids stored on the account. "auto" is a
-// real catalog entry and must obey a restricted account's enabled list; only an
-// empty/unparseable id bypasses the allowlist.
-func modelAllowKey(id string) string {
-	id = strings.TrimSpace(id)
-	if slash := strings.LastIndex(id, "/"); slash >= 0 {
-		id = id[slash+1:]
+// modelAllowKey removes only the owning provider's route selector. The
+// remaining ID can contain slashes (for example, Command's org/model IDs).
+func modelAllowKey(provider, id string) string {
+	prefix, _, bare := accounts.SplitProviderModelPrefix(id)
+	if prefix != "" && prefix == accounts.NormalizeProviderFamily(provider) {
+		id = bare
+	}
+	if strings.TrimSpace(id) == "" {
+		return ""
 	}
 	return accounts.CanonicalModelID(id)
+}
+
+func catalogEntryRegions(entry map[string]any, provider string) []string {
+	id, _ := entry["id"].(string)
+	if prefix, region, _ := accounts.SplitProviderModelPrefix(id); prefix != "" && prefix == provider && region != "" {
+		return []string{region}
+	}
+	return EntryModelRegions(entry)
 }
 
 // FilterModelsForIdentity applies grants after loading the shared catalog.
@@ -600,9 +607,9 @@ func FilterModelsForIdentity(identity auth.Identity, models []map[string]any) []
 // cross-provider pool is on; with it off, RejectsBareModel refuses them, so
 // model lists must match what the gateway accepts or every client that picks a
 // model from the list (console access page, /v1/models consumers) gets a 400.
-// Entries already carrying a prefix, and the pooled qoder view (empty provider,
-// owned_by=qoder), pass through unchanged. Region-qualified entries use the
-// dash form so a specific region stays pinned ("workbuddy-cn/glm-5.3").
+// Entries already carrying their provider's route prefix pass through. A
+// provider-native namespace is part of the model ID, not a route prefix.
+// Region-qualified entries use the dash form ("workbuddy-cn/glm-5.3").
 func PrefixModelEntries(models []map[string]any) []map[string]any {
 	if len(models) == 0 {
 		return models
@@ -615,7 +622,12 @@ func PrefixModelEntries(models []map[string]any) []map[string]any {
 		if provider == "" {
 			provider, _ = model["owned_by"].(string)
 		}
-		if id == "" || provider == "" || strings.Contains(id, "/") {
+		if id == "" || strings.TrimSpace(provider) == "" {
+			out = append(out, model)
+			continue
+		}
+		provider = accounts.NormalizeProviderFamily(provider)
+		if current, _, _ := accounts.SplitProviderModelPrefix(id); current == provider {
 			out = append(out, model)
 			continue
 		}
@@ -647,13 +659,10 @@ func CloneModelEntry(model map[string]any) map[string]any {
 }
 
 func identityAllowsAnyModelRegion(identity auth.Identity, model map[string]any) bool {
-	regions := EntryModelRegions(model)
+	provider := modelEntryProvider(model)
+	regions := catalogEntryRegions(model, provider)
 	if len(regions) == 0 {
 		return true
-	}
-	provider, _ := model["provider"].(string)
-	if provider == "" {
-		provider, _ = model["owned_by"].(string)
 	}
 	for _, region := range regions {
 		if identity.AllowsProviderRegion(provider, region) {

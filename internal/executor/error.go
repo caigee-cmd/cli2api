@@ -2,9 +2,11 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,9 +48,146 @@ func NewExecutionError(classified Classified, err error) *ExecutionError {
 	return &ExecutionError{Classified: classified, Err: err}
 }
 
-// ClassifyUpstreamBody classifies an upstream HTTP/SSE error body once.
+// ClassifyUpstreamBody classifies a known upstream failure envelope.
 func ClassifyUpstreamBody(status int, body string) error {
-	return NewExecutionError(Classify(status, body, "", "", ""), nil)
+	return newUpstreamResponseError(inspectUpstreamFailure(body).classify(status))
+}
+
+// ClassifyStreamEvent returns nil for ordinary SSE events. Use this for both
+// pre-dispatch probing and the relay so nested worker and Responses errors
+// have the same meaning before and after the stream is exposed.
+func ClassifyStreamEvent(eventName, data string) error {
+	failure := inspectUpstreamFailure(data)
+	event := strings.ToLower(strings.TrimSpace(eventName))
+	if event != "error" && event != "response.failed" && !failure.recognized {
+		return nil
+	}
+	return newUpstreamResponseError(failure.classify(0))
+}
+
+// An explicit upstream reply is distinct from a failed read. Keep that
+// distinction through wrappers when the client disconnects at the same time.
+type upstreamResponseError struct{ *ExecutionError }
+
+func (e upstreamResponseError) Unwrap() error { return e.ExecutionError }
+
+func newUpstreamResponseError(classified Classified) error {
+	return upstreamResponseError{NewExecutionError(classified, nil)}
+}
+
+// dispatchCancellation treats an ambiguous read/open failure as cancellation
+// only when the request context is actually done. An observed upstream reply
+// (or a specific classification such as quota or rate limit) is still evidence
+// about the selected account. A successful terminal result has no error.
+func dispatchCancellation(ctx context.Context, err error, classified Classified) error {
+	if ctx == nil || err == nil {
+		return nil
+	}
+	cause := ctx.Err()
+	if cause == nil {
+		return nil
+	}
+	if requestContextDone(ctx, err) {
+		return cause
+	}
+	var upstream upstreamResponseError
+	if errors.As(err, &upstream) {
+		return nil
+	}
+	switch classified.Kind {
+	case "", accounts.KindCanceled, accounts.KindUnavailable:
+		return cause
+	default:
+		return nil
+	}
+}
+
+type upstreamFailure struct {
+	raw, body  string
+	status     int
+	noFailover bool
+	recognized bool
+}
+
+func inspectUpstreamFailure(raw string) upstreamFailure {
+	raw = strings.TrimSpace(raw)
+	f := upstreamFailure{raw: raw, body: raw}
+	// Wrapper metadata remains authoritative even when the diagnostic lives
+	// in a JSON string or an inner body. Bound traversal of wrappers.
+	for depth := 0; depth < 8; depth++ {
+		var value any
+		if json.Unmarshal([]byte(f.body), &value) != nil {
+			break
+		}
+		switch value := value.(type) {
+		case string:
+			f.body = strings.TrimSpace(value)
+		case map[string]any:
+			response, _ := value["response"].(map[string]any)
+			typ, _ := value["type"].(string)
+			if typ == "error" || typ == "response.failed" || value["error"] != nil || response["error"] != nil {
+				f.recognized = true
+			}
+			for _, obj := range []map[string]any{value, nestedFailureObject(value, "error"), response, nestedFailureObject(response, "error")} {
+				f.readMetadata(obj)
+				f.readMetadata(nestedFailureObject(obj, "data"))
+			}
+			if _, isChatChunk := value["choices"]; !isChatChunk && !strings.HasPrefix(typ, "response.") {
+				message, _ := value["message"].(string)
+				f.recognized = f.recognized || value["code"] != nil || value["msgCode"] != nil || value["kind"] != nil || strings.TrimSpace(message) != ""
+			}
+			if value["body"] == nil || value["error"] != nil || response["error"] != nil {
+				return f
+			}
+			inner, err := json.Marshal(value["body"])
+			if err != nil {
+				return f
+			}
+			f.body = string(inner)
+		default:
+			return f
+		}
+	}
+	return f
+}
+
+func nestedFailureObject(obj map[string]any, field string) map[string]any {
+	nested, _ := obj[field].(map[string]any)
+	return nested
+}
+
+func (f *upstreamFailure) readMetadata(obj map[string]any) {
+	if v, ok := obj["failover"].(bool); ok && !v {
+		f.noFailover = true
+	}
+	if f.status != 0 {
+		return
+	}
+	for _, key := range []string{"status", "status_code", "statusCode", "statusCodeValue"} {
+		if status, err := strconv.Atoi(stringifyJSONCode(obj[key])); err == nil && status >= 400 && status <= 599 {
+			f.status, f.recognized = status, true
+			return
+		}
+	}
+}
+
+func (f upstreamFailure) classify(status int) Classified {
+	if status == 0 {
+		status = f.status
+	}
+	var retryAfter string
+	if f.body != f.raw {
+		if retry := retryAfterFromBody(f.raw, time.Now()); retry > 0 {
+			retryAfter = retry.String()
+		}
+	}
+	var failover string
+	if f.noFailover {
+		// An upstream can forbid switching; it cannot make a request-level
+		// failure retryable against the executor's classification.
+		failover = "0"
+	}
+	return Classify(status, f.body, retryAfter, "", failover)
 }
 
 // StreamIncompleteError is a mid-body stream that ended without [DONE].

@@ -218,6 +218,8 @@ const (
 	checkinStatusGrace = 15 * time.Minute
 )
 
+var checkinStatusNow = time.Now
+
 // SyncCheckinStatuses refreshes every check-in-capable account from upstream.
 // It is safe to call concurrently; only one pass runs at a time.
 func (manager *Manager) SyncCheckinStatuses(ctx context.Context) {
@@ -296,7 +298,7 @@ func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) 
 	stop := context.AfterFunc(manager.runCtx, cancel)
 	defer stop()
 	result, readErr := adapter.CheckinStatus.CheckinStatus(syncCtx, account.ID)
-	now := time.Now().UTC()
+	now := checkinStatusNow().UTC()
 	// A manual/scheduled check-in can finish while the read-only probe is in
 	// flight. Re-read the account before deciding, so the slower probe cannot
 	// overwrite a fresh success with the state that preceded it.

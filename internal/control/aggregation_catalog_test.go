@@ -2,15 +2,102 @@ package control
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/auth"
 )
 
 type aggregationCatalogLister []accounts.Aggregation
 
 func (l aggregationCatalogLister) List(context.Context) ([]accounts.Aggregation, error) {
 	return l, nil
+}
+
+type aggregationCatalogSnapshotStub struct {
+	loads int
+	err   error
+}
+
+func (*aggregationCatalogSnapshotStub) List(context.Context) ([]accounts.Aggregation, error) {
+	panic("the live catalog must use its routing snapshot")
+}
+
+func (s *aggregationCatalogSnapshotStub) Catalog(context.Context) (map[string]accounts.Aggregation, error) {
+	s.loads++
+	return map[string]accounts.Aggregation{
+		"active":   {ID: "active", Enabled: true, Members: []accounts.AggregationMember{{Provider: "qoder", Model: "target"}}},
+		"shadowed": {ID: "shadowed", Enabled: true, Members: []accounts.AggregationMember{{Provider: "workbuddy", Model: "target"}}},
+		"disabled": {ID: "disabled"},
+	}, s.err
+}
+
+func TestAggregationKeyModelEntriesUsesOneSnapshotForShadowing(t *testing.T) {
+	source := &aggregationCatalogSnapshotStub{}
+	models := []map[string]any{{"id": "target", "provider": "qoder"}}
+	pool := []AccountModelAllow{{Provider: "qoder", Aliases: map[string]string{"shadowed": "target", "disabled": "target"}}}
+	identity := auth.Identity{ModelAggregation: true, AllowedProviders: []string{"qoder"}}
+	got := AggregationKeyModelEntries(t.Context(), source, models, identity, pool)
+	if source.loads != 1 || len(got) != 2 || got[0]["id"] != "active" || got[1]["id"] != "disabled" {
+		t.Fatalf("loads=%d, list=%#v: want active group and disabled group’s unshadowed alias", source.loads, got)
+	}
+	source.err = errors.New("snapshot unavailable")
+	if got := AggregationKeyModelEntries(t.Context(), source, models, identity, pool); len(got) != 0 {
+		t.Fatalf("advertised aliases without their logical namespace: %#v", got)
+	}
+}
+
+func TestMergeAggregationModelsUsesCurrentNestedMembers(t *testing.T) {
+	old := accounts.AggregationMember{Provider: "qoder", Model: "old-model"}
+	list := aggregationCatalogLister{
+		{ID: "parent", Enabled: true, Document: `{"steps":[{"kind":"group","aggregation_id":"child"}]}`, Members: []accounts.AggregationMember{old}},
+		{ID: "child", Enabled: true, Members: []accounts.AggregationMember{{Provider: "qoder", Model: "new-model"}}},
+	}
+	models := []map[string]any{
+		{"id": "old-model", "provider": "qoder", "catalog_context_length": 32768},
+		{"id": "new-model", "provider": "qoder", "catalog_context_length": 128000},
+		{"id": "parent", "provider": "qoder"},
+	}
+	got := MergeAggregationModels(t.Context(), list, models)
+	if parent := aggregationTestEntry(got, "parent"); parent == nil || parent["catalog_context_length"] != 128000 {
+		t.Fatalf("parent did not use live child capability: %#v", got)
+	}
+	if aggregationTestEntry(got, "old-model") == nil || len(got) != 3 {
+		t.Fatalf("retired leaf hidden or duplicate logical ID advertised: %#v", got)
+	}
+	list[1].Enabled = false
+	got = MergeAggregationModels(t.Context(), list, models[:2])
+	if aggregationTestEntry(got, "parent") != nil || len(got) != 2 {
+		t.Fatalf("disabled child still advertised by its parent: %#v", got)
+	}
+}
+
+func TestMergeAggregationModelsDoesNotBorrowAnotherNamespace(t *testing.T) {
+	list := aggregationCatalogLister{{ID: "logical", Enabled: true, Members: []accounts.AggregationMember{{Provider: "command", Model: "alpha/shared"}}}}
+	models := []map[string]any{
+		{"id": "beta/shared", "provider": "command", "catalog_context_length": 32768},
+		{"id": "command/alpha/shared", "provider": "command", "catalog_context_length": 128000},
+	}
+	if got := MergeAggregationModels(t.Context(), list, models[:1]); len(got) != 1 || aggregationTestEntry(got, "logical") != nil {
+		t.Fatalf("advertised alpha using beta model: %#v", got)
+	}
+	got := MergeAggregationModels(t.Context(), list, models)
+	if entry := aggregationTestEntry(got, "logical"); entry == nil || entry["catalog_context_length"] != 128000 || aggregationTestEntry(got, "beta/shared") == nil {
+		t.Fatalf("did not match exact namespace: %#v", got)
+	}
+}
+
+func TestMergeAggregationModelsKeepsUnrelatedModelsWhenGroupsAreMissingTargets(t *testing.T) {
+	models := []map[string]any{{"id": "usable-model", "provider": "qoder"}}
+	list := aggregationCatalogLister{
+		{ID: "logical-a", Enabled: true, Members: []accounts.AggregationMember{{Provider: "qoder", Model: "missing-a"}}},
+		{ID: "logical-b", Enabled: true, Members: []accounts.AggregationMember{{Provider: "qoder", Model: "missing-b"}}},
+	}
+	got := MergeAggregationModels(t.Context(), list, models)
+	if len(got) != 1 || got[0]["id"] != "usable-model" {
+		t.Fatalf("unrelated catalog model lost: %#v", got)
+	}
 }
 
 func TestMergeAggregationModelsOmitsAggregationWithNoVisibleMembers(t *testing.T) {

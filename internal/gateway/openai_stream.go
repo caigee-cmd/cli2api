@@ -87,9 +87,7 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 
 	scanner := bufio.NewScanner(countedBody)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
-	sawDone := false
 	var frame []string
-	var streamErr error
 	normalizer := newOpenAIToolNormalizer()
 	argsFlushed := false
 
@@ -125,19 +123,18 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 		stats.SSEEventCount++
 		stats.LastEvent = eventName
 		if classifiedErr := classifyStreamSSEError(eventName, data); classifiedErr != nil {
-			if streamErr == nil {
-				streamErr = classifiedErr
-			}
 			if err := writeStructuredStreamError(writer, classifiedErr); err != nil {
 				return err
 			}
-			frame = nil
-			return nil
+			// A structured error is terminal, even if the upstream does not
+			// close the socket or follows it with a synthetic [DONE].
+			return classifiedErr
 		}
 		// Each data line is handled on its own: upstreams differ on whether they
 		// put one JSON payload per line, and a frame may bundle content, usage and
 		// [DONE] together. Tool-call fragments are absorbed and withheld here so
 		// a damaged buffer never reaches the client as fragments.
+		frameDone := false
 		lines := make([]string, 0, len(frame))
 		for _, rawLine := range frame {
 			line := strings.TrimSuffix(rawLine, "\r")
@@ -153,10 +150,9 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 				if err := flushToolArguments(); err != nil {
 					return err
 				}
-				sawDone = true
-				stats.SawDone = true
+				frameDone = true
 				lines = append(lines, line)
-				continue
+				break
 			}
 			if payload != "" {
 				var decoded map[string]any
@@ -198,6 +194,7 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 		if _, err := io.WriteString(writer, strings.Join(lines, "\n")+"\n\n"); err != nil {
 			return &StreamRelayWriteError{err: err}
 		}
+		stats.SawDone = frameDone
 		frame = nil
 		return nil
 	}
@@ -208,14 +205,14 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 			if err := flushFrame(); err != nil {
 				return stats, err
 			}
+			if stats.SawDone {
+				return stats, nil
+			}
 			continue
 		}
 		frame = append(frame, line)
 	}
 	if err := scanner.Err(); err != nil {
-		if streamErr != nil {
-			return stats, streamErr
-		}
 		streamErr := executor.StreamReadError(err)
 		if writeErr := writeStructuredStreamError(writer, streamErr); writeErr != nil {
 			return stats, writeErr
@@ -225,12 +222,8 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 	if err := flushFrame(); err != nil {
 		return stats, err
 	}
-	if streamErr != nil {
-		return stats, streamErr
-	}
-	if !sawDone {
+	if !stats.SawDone {
 		if stats.FinishReason != "" && (stats.FirstTokenAt != nil || stats.SSEEventCount > 0) {
-			sawDone = true
 			stats.SawDone = true
 			if err := flushToolArguments(); err != nil {
 				return stats, err
@@ -313,121 +306,7 @@ func parseSSEFrame(lines []string) (eventName, data string) {
 }
 
 func classifyStreamSSEError(eventName, data string) error {
-	force := strings.EqualFold(strings.TrimSpace(eventName), "error")
-	if !force && !streamJSONLooksLikeError(data) {
-		return nil
-	}
-	status := streamErrorStatus(data)
-	body := strings.TrimSpace(data)
-	if inner := streamErrorBody(data); inner != "" {
-		body = inner
-	}
-	return executor.ClassifyUpstreamBody(status, body)
-}
-
-func streamJSONLooksLikeError(raw string) bool {
-	var value any
-	if json.Unmarshal([]byte(strings.TrimSpace(raw)), &value) != nil {
-		return false
-	}
-	return streamValueLooksLikeError(value)
-}
-
-func streamValueLooksLikeError(value any) bool {
-	object, ok := value.(map[string]any)
-	if !ok {
-		if nested, ok := value.(string); ok {
-			var parsed any
-			return json.Unmarshal([]byte(strings.TrimSpace(nested)), &parsed) == nil && streamValueLooksLikeError(parsed)
-		}
-		return false
-	}
-	if _, ok := object["choices"]; ok {
-		return false
-	}
-	if _, ok := object["error"]; ok {
-		return true
-	}
-	if nested, ok := object["body"]; ok {
-		if streamValueLooksLikeError(nested) {
-			return true
-		}
-	}
-	if status, ok := object["status"].(float64); ok && status >= 400 {
-		return true
-	}
-	for _, key := range []string{"code", "msgCode", "kind"} {
-		if _, ok := object[key]; ok {
-			return true
-		}
-	}
-	if message, ok := object["message"].(string); ok && strings.TrimSpace(message) != "" {
-		return true
-	}
-	return false
-}
-
-func streamErrorBody(raw string) string {
-	var value any
-	if json.Unmarshal([]byte(strings.TrimSpace(raw)), &value) != nil {
-		return ""
-	}
-	for {
-		switch current := value.(type) {
-		case string:
-			var nested any
-			if json.Unmarshal([]byte(strings.TrimSpace(current)), &nested) != nil {
-				return current
-			}
-			value = nested
-		case map[string]any:
-			nested, ok := current["body"]
-			if !ok {
-				encoded, err := json.Marshal(current)
-				if err != nil {
-					return raw
-				}
-				return string(encoded)
-			}
-			value = nested
-		default:
-			return raw
-		}
-	}
-}
-
-func streamErrorStatus(raw string) int {
-	var value any
-	if json.Unmarshal([]byte(strings.TrimSpace(raw)), &value) != nil {
-		return 0
-	}
-	for {
-		switch current := value.(type) {
-		case map[string]any:
-			for _, key := range []string{"status", "statusCode", "statusCodeValue"} {
-				if status, ok := current[key].(float64); ok && int(status) >= 400 {
-					return int(status)
-				}
-			}
-			if nested, ok := current["body"]; ok {
-				value = nested
-				continue
-			}
-			if nested, ok := current["error"]; ok {
-				value = nested
-				continue
-			}
-			return 0
-		case string:
-			var nested any
-			if json.Unmarshal([]byte(strings.TrimSpace(current)), &nested) != nil {
-				return 0
-			}
-			value = nested
-		default:
-			return 0
-		}
-	}
+	return executor.ClassifyStreamEvent(eventName, data)
 }
 
 func IsStreamClientDisconnect(err error) bool {

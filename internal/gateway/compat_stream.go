@@ -18,10 +18,13 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
-func (h *Handler) observeCompatibilityStreamFailure(r *http.Request, execution Execution, upstream executor.StreamResult, relayErr error) {
-	if r.Context().Err() == nil && !errors.Is(relayErr, context.Canceled) && !errors.Is(relayErr, context.DeadlineExceeded) && !IsStreamClientDisconnect(relayErr) {
-		h.Executor.ObserveStreamFailure(firstNonEmpty(upstream.PoolAccountID, upstream.AccountID), relayErr, execution.Request.Model)
+func (h *Handler) finishRelayedStream(ctx context.Context, upstream executor.StreamResult, relayErr error) {
+	// A downstream write failure cancels the attempt; it says nothing about
+	// the selected account. The executor owns the target for upstream outcomes.
+	if IsStreamClientDisconnect(relayErr) {
+		relayErr = context.Canceled
 	}
+	h.Executor.FinishStream(ctx, upstream, relayErr)
 }
 
 func setCompatibilityStreamHeaders(w http.ResponseWriter, accountID, provider string) {
@@ -289,7 +292,6 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
 	var frame []string
-	sawDone := false
 	flush := func() error {
 		if len(frame) == 0 {
 			return nil
@@ -300,7 +302,7 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 			return classified
 		}
 		if strings.TrimSpace(data) == "[DONE]" {
-			sawDone = true
+			stats.SawDone = true
 			return nil
 		}
 		payload := json.RawMessage(strings.TrimSpace(data))
@@ -323,7 +325,7 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 	for scanner.Scan() {
 		line := strings.TrimSuffix(scanner.Text(), "\r")
 		if line == "" {
-			if err := flush(); err != nil {
+			if err := flush(); err != nil || stats.SawDone {
 				return stats, output, err
 			}
 			continue
@@ -333,14 +335,10 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 	if err := scanner.Err(); err != nil {
 		return stats, output, executor.StreamReadError(err)
 	}
-	if err := flush(); err != nil {
+	if err := flush(); err != nil || stats.SawDone {
 		return stats, output, err
 	}
-	if !sawDone {
-		return stats, output, executor.StreamIncompleteError()
-	}
-	stats.SawDone = true
-	return stats, output, nil
+	return stats, output, executor.StreamIncompleteError()
 }
 
 func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model string) (StreamRelayStats, error) {

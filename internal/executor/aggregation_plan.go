@@ -8,10 +8,8 @@ import (
 )
 
 // AggregatePlan is an immutable per-request snapshot of one logical model.
-// It is resolved once in Prepare (before any Pool lock) and stored in the
-// request context. Everything downstream treats it as read-only, so parallel
-// requests never share mutable state and configuration updates cannot change
-// the candidate set mid-flight.
+// Prepare resolves it before taking the Pool lock and passes it in RouteInput.
+// Routing treats the snapshot as read-only for the duration of the request.
 type AggregatePlan struct {
 	ID             string
 	Strategy       accounts.AggregationStrategy
@@ -43,13 +41,18 @@ func NewAggregatePlan(agg accounts.Aggregation) *AggregatePlan {
 		MaxAttempts:     agg.MaxAttempts,
 		ReasoningEffort: agg.ReasoningEffort,
 		Members:         agg.Members,
-		byProvider:      make(map[string][]accounts.AggregationMember, len(agg.Members)),
-	}
-	for _, member := range agg.Members {
-		key := aggregateMemberProvider(member.Provider)
-		plan.byProvider[key] = append(plan.byProvider[key], member)
+		byProvider:      indexAggregateMembers(agg.Members),
 	}
 	return plan
+}
+
+func indexAggregateMembers(members []accounts.AggregationMember) map[string][]accounts.AggregationMember {
+	index := make(map[string][]accounts.AggregationMember, len(members))
+	for _, member := range members {
+		key := aggregateMemberProvider(member.Provider)
+		index[key] = append(index[key], member)
+	}
+	return index
 }
 
 // aggregateMemberProvider gives the same provider family for stored legacy
@@ -81,16 +84,9 @@ func aggregatePlanFrom(ctx context.Context) *AggregatePlan {
 	return plan
 }
 
-// resolver returns a pure function that maps an Item to the concrete real
-// model it should serve for this plan. The function:
-//   - reads only the immutable plan snapshot and the passed-in Item;
-//   - never calls Pool methods, the facade, DB, network, or channels;
-//   - is O(candidates for provider), typically O(1), with no allocation.
-//
-// It is safe to invoke while Pool.mu is held. If a member's region filter is
-// set, only items in that region are considered; an empty region matches any.
-// matchMember returns the member this item resolves to. Shared by resolver,
-// priorityResolver and weightResolver so all three agree on the same member.
+// matchMember is the single-model compatibility resolver. Request scheduling
+// evaluates each concrete member independently; an account may serve more than
+// one member and its first match need not be the one that is ready to dispatch.
 func (p *AggregatePlan) matchMember(item Item) (accounts.AggregationMember, bool) {
 	if p == nil {
 		return accounts.AggregationMember{}, false
@@ -99,13 +95,7 @@ func (p *AggregatePlan) matchMember(item Item) (accounts.AggregationMember, bool
 	region := NormalizeRegion(itemRegion(item))
 	var wildcard *accounts.AggregationMember
 	for _, member := range candidates {
-		if member.AccountID != "" && member.AccountID != item.ID {
-			continue
-		}
-		if member.Region != "" && NormalizeRegion(member.Region) != region {
-			continue
-		}
-		if !itemHasModel(item, member.Model) {
+		if !aggregateMemberInScope(item.ID, region, member) || !itemHasModel(item, member.Model) {
 			continue
 		}
 		// A deployment pinned to this exact account is more specific than a
@@ -126,66 +116,32 @@ func (p *AggregatePlan) matchMember(item Item) (accounts.AggregationMember, bool
 	return accounts.AggregationMember{}, false
 }
 
+func aggregateMemberInScope(accountID, region string, member accounts.AggregationMember) bool {
+	return routeModel(member.Model) != "" && (member.AccountID == "" || member.AccountID == accountID) &&
+		(member.Region == "" || NormalizeRegion(member.Region) == region)
+}
+
 // CanServeAccount reports whether this account can serve at least one member
 // of the logical model. Sticky routing uses it because the public model is a
 // virtual ID that is intentionally absent from every account catalog.
 func (p *AggregatePlan) CanServeAccount(item Item) bool {
-	_, ok := p.matchMember(item)
-	return ok
-}
-
-// Priority returns the configured priority of the member this account serves.
-func (p *AggregatePlan) Priority(item Item) (int, bool) {
-	member, ok := p.matchMember(item)
-	if !ok {
-		return 0, false
-	}
-	return member.Priority, true
-}
-
-// PriorityTierCount counts distinct configured priority tiers. It is used to
-// give each tier its own retry budget instead of spending the whole budget on
-// sibling accounts of the first provider.
-func (p *AggregatePlan) PriorityTierCount() int {
 	if p == nil {
-		return 1
+		return false
 	}
-	seen := make(map[int]struct{}, len(p.Members))
 	if len(p.Seats) > 0 {
-		collectSeatPriorities(p.Seats, seen)
-	} else {
-		for _, member := range p.Members {
-			seen[member.Priority] = struct{}{}
+		return seatsCanServeAccount(p.Seats, item)
+	}
+	region := itemRegion(item)
+	for _, member := range p.byProvider[itemProvider(item)] {
+		if aggregateMemberInScope(item.ID, region, member) && itemCouldServeModel(item, member.Model) {
+			return true
 		}
 	}
-	if len(seen) == 0 {
-		if len(p.Seats) > 0 {
-			return len(p.Seats)
-		}
-		return 1
-	}
-	return len(seen)
+	return false
 }
 
-// collectSeatPriorities mirrors noteTierFailure: a picked account is graded
-// by the leaf member it matched, so a top-level group seat with several
-// inner priorities has to count all of them.
-func collectSeatPriorities(seats []accounts.RouteSeat, seen map[int]struct{}) {
-	for _, seat := range seats {
-		switch seat.Kind {
-		case "member":
-			seen[seat.Member.Priority] = struct{}{}
-		case "group":
-			if len(seat.GroupSeats) > 0 {
-				collectSeatPriorities(seat.GroupSeats, seen)
-			}
-			for _, member := range seat.GroupMembers {
-				seen[member.Priority] = struct{}{}
-			}
-		}
-	}
-}
-
+// resolver maps one account to its historical default member for consumers
+// that need a single model. It is not used to resolve a reserved target.
 func (p *AggregatePlan) resolver() func(Item) string {
 	if p == nil || len(p.Members) == 0 {
 		return nil

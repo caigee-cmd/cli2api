@@ -5,12 +5,30 @@ import (
 	"time"
 )
 
-// RefreshFEFOQuotaAfterUse invalidates a trusted credit balance after the whole
-// response (including an SSE body) finishes. It never waits on upstream quota in
-// the request path. Concurrent completions share one fetch; a completion during
-// that fetch requests one trailing fetch so its consumption is not lost.
+// RefreshFEFOQuotaAfterUse is the legacy entry point for a public model under
+// the global FEFO strategy.
 func (m *Manager) RefreshFEFOQuotaAfterUse(accountID, publicModel string) {
-	if m == nil || m.pool == nil || m.runCtx == nil || !m.pool.HasFEFOQuota(accountID, publicModel) {
+	if m == nil || m.pool == nil || !m.pool.HasFEFOQuota(accountID, publicModel) {
+		return
+	}
+	m.queueFEFOQuotaAfterUse(accountID)
+}
+
+// RefreshRouteQuotaAfterUse requests an asynchronous refresh after the whole
+// response (including any SSE body) finishes. The model key and aggregate
+// FEFO flag describe the actual dispatch, not the public model or other seats.
+func (m *Manager) RefreshRouteQuotaAfterUse(accountID, concreteModel string, aggregateFEFO bool) {
+	if m == nil || m.pool == nil || !m.pool.HasRouteFEFOQuota(accountID, concreteModel, aggregateFEFO) {
+		return
+	}
+	m.queueFEFOQuotaAfterUse(accountID)
+}
+
+// Admission is per completion; fetching and coalescing are per account. An
+// admitted completion during a fetch requests one trailing fetch, even if its
+// model or strategy differs from the one that started the worker.
+func (m *Manager) queueFEFOQuotaAfterUse(accountID string) {
+	if m.runCtx == nil {
 		return
 	}
 	m.mu.Lock()
@@ -33,7 +51,7 @@ func (m *Manager) RefreshFEFOQuotaAfterUse(accountID, publicModel string) {
 	go func() {
 		defer m.quotaAfterUseDone.Done()
 		for {
-			if item, ok := m.pool.ByID(accountID); ok && m.pool.HasFEFOQuota(accountID, publicModel) {
+			if item, ok := m.pool.FEFOQuotaAccount(accountID); ok {
 				ctx, cancel := context.WithTimeout(m.runCtx, 10*time.Second)
 				m.refreshQuotaOnly(ctx, item)
 				cancel()

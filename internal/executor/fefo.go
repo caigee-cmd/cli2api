@@ -196,29 +196,76 @@ func fefoCandidates(available []Item, publicModel string, now time.Time, resolve
 }
 
 // HasFEFOQuota reports whether a completed request could have consumed a
-// trustworthy package balance. Runtime uses this gate to refresh only opt-in,
-// supported routes; the historical strategies add no upstream traffic.
+// trustworthy package balance under the global FEFO strategy. The legacy
+// caller supplies a public model, so account aliases still apply.
 func (p *Pool) HasFEFOQuota(accountID, publicModel string) bool {
+	return p.hasFEFOQuotaForUse(accountID, publicModel, false, false)
+}
+
+// HasRouteFEFOQuota checks the actual model key captured at dispatch. An
+// aggregate FEFO path is eligible independently of the global pool strategy.
+func (p *Pool) HasRouteFEFOQuota(accountID, concreteModel string, aggregateFEFO bool) bool {
+	return p.hasFEFOQuotaForUse(accountID, concreteModel, aggregateFEFO, true)
+}
+
+func (p *Pool) hasFEFOQuotaForUse(accountID, model string, aggregateFEFO, concrete bool) bool {
 	if p == nil || accountID == "" {
 		return false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.routingStrategy != RoutingStrategyFEFO {
+	if !aggregateFEFO && p.routingStrategy != RoutingStrategyFEFO {
 		return false
 	}
+	item, ok := p.fefoQuotaAccountLocked(accountID)
+	if !ok {
+		return false
+	}
+	if !concrete {
+		model = effectiveCreditModel(item, model)
+		return model != "" && !itemServesFreeModel(item, model)
+	}
+	// The dispatched key is authoritative, even if it is also an alias in
+	// the current pool snapshot. Compare it directly to canonical free IDs.
+	if model == "" || model == "auto" || model != CanonicalModelID(model) {
+		return false
+	}
+	for _, free := range item.FreeModels {
+		if CanonicalModelID(free) == model {
+			return false
+		}
+	}
+	return true
+}
+
+// FEFOQuotaAccount returns the latest item for a queued after-use refresh
+// only while it still has trustworthy packages. Request-specific strategy
+// and model checks belong to admission, not the account-wide fetch.
+func (p *Pool) FEFOQuotaAccount(accountID string) (Item, bool) {
+	if p == nil || accountID == "" {
+		return Item{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	item, ok := p.fefoQuotaAccountLocked(accountID)
+	if !ok {
+		return Item{}, false
+	}
+	return item.clone(), true
+}
+
+func (p *Pool) fefoQuotaAccountLocked(accountID string) (Item, bool) {
 	for _, item := range p.items {
 		if item.ID != accountID {
 			continue
 		}
-		model := effectiveCreditModel(item, publicModel)
-		if model == "" || itemServesFreeModel(item, model) {
-			return false
-		}
 		_, _, tracked := fefoQuotaState(item, time.Now())
-		return tracked
+		if tracked {
+			return item, true
+		}
+		break
 	}
-	return false
+	return Item{}, false
 }
 
 // FEFOQuotaDepleted reports whether an account routed by FEFO has a

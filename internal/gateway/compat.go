@@ -95,10 +95,14 @@ func normalizeProxyToolCallArguments(calls []proxyToolCall) bool {
 }
 
 func (h *Handler) PrepareCompatibilityExecution(r *http.Request, request translate.ChatRequest) (Execution, error) {
+	return h.prepareCompatibilityExecution(r, request, nil)
+}
+
+func (h *Handler) prepareCompatibilityExecution(r *http.Request, request translate.ChatRequest, beforeSideEffects func() error) (Execution, error) {
 	if len(request.Messages) == 0 {
 		return Execution{}, &chatHTTPError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "input messages required"}
 	}
-	return h.PrepareChatExecution(r, request)
+	return h.prepareExecution(r, request, nil, beforeSideEffects)
 }
 
 func (h *Handler) finishCompatibility(execution Execution, accountID, provider, routing, status string, ttfb int, stats *StreamRelayStats, err error, attempts int, resolvedReasoning string) {

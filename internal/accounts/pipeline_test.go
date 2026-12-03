@@ -72,6 +72,49 @@ func TestPipelineFallbackWhenClassifierMisses(t *testing.T) {
 	}
 }
 
+func TestPipelineClassifierVisitsOnlySelectedBranchesAndCachesLabels(t *testing.T) {
+	const doc = `{"version":1,"steps":[
+	  {"id":"root","kind":"branch","classifier":{"provider":"qoder","model":"classify-root"},"paths":[
+	    {"id":"chosen","label":"Chosen","intent":"choose","steps":[
+	      {"id":"inner","kind":"group","aggregation_id":"inner"}
+	    ]},
+	    {"id":"fallback","label":"Fallback","fallback":true,"steps":[
+	      {"id":"unused","kind":"branch","classifier":{"provider":"qoder","model":"classify-unused"},"fallback":[
+	        {"id":"leaf","kind":"member","provider":"qoder","model":"unused"}
+	      ]}
+	    ]}
+	  ]},
+	  {"id":"repeat","kind":"branch","classifier":{"provider":"qoder","model":"classify-root"},"fallback":[
+	    {"id":"tail","kind":"member","provider":"qoder","model":"tail"}
+	  ]}
+	]}`
+	const innerDoc = `{"version":1,"steps":[
+	  {"id":"inner","kind":"branch","classifier":{"provider":"workbuddy","region":"cn","model":"classify-inner"},"paths":[
+	    {"id":"match","label":"Match","keywords":["plan"],"steps":[
+	      {"id":"leaf","kind":"member","provider":"qoder","model":"chosen"}
+	    ]}
+	  ],"fallback":[{"id":"default","kind":"member","provider":"qoder","model":"default"}]}
+	]}`
+	catalog := map[string]Aggregation{"inner": {ID: "inner", Enabled: true, Document: innerDoc}}
+	var visited []string
+	agg, _, path, err := CompilePipelineWithClassifier(Aggregation{ID: "outer", Document: doc}, catalog, "please plan", nil, func(target ClassifierTarget) string {
+		visited = append(visited, target.Key())
+		if target.Model == "classify-root" {
+			return "choose"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(visited, ","); got != "qoder||classify-root,workbuddy|cn|classify-inner" {
+		t.Fatalf("classifier visits = %s, want only selected and deduplicated targets", got)
+	}
+	if path != "Chosen" || len(agg.Members) != 2 || agg.Members[0].Model != "chosen" || agg.Members[1].Model != "tail" {
+		t.Fatalf("compiled path=%q members=%+v", path, agg.Members)
+	}
+}
+
 func TestPipelineNestedGroupKeepsInnerOrder(t *testing.T) {
 	inner := `{
 	  "version": 1,
@@ -102,6 +145,32 @@ func TestPipelineNestedGroupKeepsInnerOrder(t *testing.T) {
 	}
 	if seats[1].Member.Model != "tail" {
 		t.Fatalf("tail = %+v", seats[1])
+	}
+}
+
+func TestPipelineKeepsLegacyGroupTiersWithoutChangingFlatOrder(t *testing.T) {
+	const doc = `{"version":1,"steps":[{"id":"group","kind":"group","aggregation_id":"inner"},{"id":"tail","kind":"member","provider":"qoder","model":"tail"}]}`
+	inner := Aggregation{ID: "inner", Enabled: true, Strategy: AggregationPriority, Members: []AggregationMember{
+		{Provider: "qoder", Model: "a", Priority: 4},
+		{Provider: "qoder", Model: "b", Priority: 4},
+		{Provider: "qoder", Model: "c", Priority: 7},
+	}}
+	agg, seats, _, err := CompilePipeline(Aggregation{ID: "outer", Document: doc, Strategy: AggregationPriority}, map[string]Aggregation{inner.ID: inner}, "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seats) != 2 || len(seats[0].GroupMembers) != 3 || len(agg.Members) != 4 {
+		t.Fatalf("seats = %+v, members = %+v", seats, agg.Members)
+	}
+	for i, want := range []int{4, 4, 7} {
+		if got := seats[0].GroupMembers[i].Priority; got != want {
+			t.Fatalf("group member %d priority = %d, want %d", i, got, want)
+		}
+	}
+	for i, want := range []string{"a", "b", "c", "tail"} {
+		if got := agg.Members[i]; got.Model != want || got.Priority != i {
+			t.Fatalf("flat member %d = %+v, want %s at sequence %d", i, got, want, i)
+		}
 	}
 }
 
@@ -163,5 +232,70 @@ func TestPipelineRejectsCycleDepthAndLogicalClassifier(t *testing.T) {
 	bad := `{"version":1,"steps":[{"id":"b","kind":"branch","classifier":{"provider":"aggregation","model":"mine"},"paths":[{"id":"p","label":"P","steps":[{"id":"m","kind":"member","provider":"qoder","model":"m"}]}]}]}`
 	if _, _, err := CollectPipeline("mine", bad, nil); err == nil {
 		t.Fatal("expected concrete classifier")
+	}
+}
+
+func TestPipelineRegionSelectorsAgreeBetweenSaveAndCompile(t *testing.T) {
+	const raw = `{"steps":[{"id":"intent","kind":"branch",
+	  "classifier":{"provider":"Qoder","model":"qoder/qoder-global/label"},
+	  "paths":[{"id":"cn","label":"China","intent":"cn","steps":[
+	    {"id":"member","kind":"member","provider":"workbuddy","model":"workbuddy-cn/upstream","account_ids":["cn-b","cn-a"]}]}],
+	  "fallback":[{"id":"def","kind":"member","provider":"command","model":"command/org/upstream"}]}]}`
+	// A group sharing a provider name cannot turn a concrete classifier into
+	// a reference to the group (even if that group is disabled).
+	catalog := map[string]Aggregation{"qoder": {ID: "qoder"}}
+	canonical, members, err := CollectPipeline("team/review", raw, catalog)
+	if err != nil || len(members) != 3 || members[0].Region != "cn" || members[0].Model != "upstream" || members[2].Model != "org/upstream" {
+		t.Fatalf("stored model targets = %+v, %v", members, err)
+	}
+	for _, doc := range []string{raw, canonical} {
+		group := Aggregation{ID: "team/review", Document: doc}
+		got, _, path, err := CompilePipelineWithClassifier(group, catalog, "hi", nil, func(target ClassifierTarget) string {
+			if target.Key() != "qoder|global|label" {
+				t.Errorf("classifier target = %+v", target)
+			}
+			return "cn"
+		})
+		if err != nil || path != "China" || len(got.Members) != 2 || got.Members[0] != members[0] || got.Members[1] != members[1] {
+			t.Fatalf("path = %q, targets = %+v, %v", path, got.Members, err)
+		}
+		if _, _, _, err := CompilePipeline(group, catalog, "hi", map[string]string{"qoder|global|label": "cn"}, map[string]bool{"command": true}); err == nil {
+			t.Fatal("filtered selected path fell through to a different branch")
+		}
+	}
+
+	for _, conflict := range []string{
+		strings.Replace(raw, `"model":"qoder/qoder-global/label"`, `"model":"qoder-cn/qoder-global/label"`, 1),
+		strings.Replace(raw, `"model":"workbuddy-cn/upstream"`, `"region":"global","model":"workbuddy-cn/upstream"`, 1),
+	} {
+		if _, _, err := CollectPipeline("team/review", conflict, catalog); err == nil || !strings.Contains(err.Error(), "conflicts") {
+			t.Fatalf("saved conflicting target: %v", err)
+		}
+		if _, _, _, err := CompilePipeline(Aggregation{ID: "team/review", Document: conflict}, catalog, "hi", map[string]string{"qoder|global|label": "cn"}, nil); err == nil || !strings.Contains(err.Error(), "conflicts") {
+			t.Fatalf("compiled conflicting target: %v", err)
+		}
+	}
+}
+
+func TestPipelineConflictingDefaultsRejectNewWritesButKeepLegacyRoute(t *testing.T) {
+	const mixed = `{"steps":[{"id":"choose","kind":"branch","paths":[
+	  {"id":"old","label":"First","fallback":true,"steps":[{"kind":"member","provider":"qoder","model":"first"}]}],
+	  "fallback":[{"kind":"member","provider":"qoder","model":"unreachable"}]}]}`
+	const repeated = `{"steps":[{"id":"choose","kind":"branch","paths":[
+	  {"id":"old","label":"First","fallback":true,"steps":[{"kind":"member","provider":"qoder","model":"first"}]},
+	  {"id":"second","label":"Second","fallback":true,"steps":[{"kind":"member","provider":"qoder","model":"unreachable"}]}]}]}`
+	for _, doc := range []string{mixed, repeated} {
+		if _, _, err := CollectPipeline("child", doc, nil); err == nil || !strings.Contains(err.Error(), "more than one fallback path") {
+			t.Fatalf("saved duplicate defaults: %v", err)
+		}
+		child := Aggregation{ID: "child", Document: doc, Enabled: true}
+		compiled, _, path, err := CompilePipeline(child, nil, "hi", nil, nil)
+		if err != nil || path != "First" || len(compiled.Members) != 1 || compiled.Members[0].Model != "first" {
+			t.Fatalf("legacy defaults changed: %q, %+v, %v", path, compiled.Members, err)
+		}
+		_, members, err := CollectPipeline("parent", `{"steps":[{"kind":"group","aggregation_id":"child"}]}`, map[string]Aggregation{"child": child})
+		if err != nil || len(members) != 1 || members[0].Model != "first" {
+			t.Fatalf("legacy child leaked an unreachable default into parent: %+v, %v", members, err)
+		}
 	}
 }

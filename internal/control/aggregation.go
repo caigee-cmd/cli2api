@@ -193,11 +193,16 @@ func (a *Aggregations) Catalog(ctx context.Context) (map[string]accounts.Aggrega
 	if err != nil {
 		return nil, err
 	}
+	return snapshot.catalog(), nil
+}
+
+// catalog copies the map; the aggregation values remain read-only.
+func (snapshot aggregationSnapshot) catalog() map[string]accounts.Aggregation {
 	out := make(map[string]accounts.Aggregation, len(snapshot))
 	for id, agg := range snapshot {
 		out[id] = agg
 	}
-	return out, nil
+	return out
 }
 
 func (a *Aggregations) validateMembers(ctx context.Context, members []accounts.AggregationMember) error {
@@ -250,12 +255,33 @@ func (a *Aggregations) resolveSnapshot(ctx context.Context) (aggregationSnapshot
 // filtered by the caller's allowed providers. The executor calls this once per
 // request before taking the Pool lock, and the result is read-only. The hot
 // path is served from an in-memory snapshot, so normal requests add no SQL.
+// An enabled aggregation still resolves when filtering leaves no members;
+// only a missing or disabled name can be treated as an ordinary model.
 func (a *Aggregations) Resolve(ctx context.Context, id string, allowedProviders map[string]bool) (accounts.Aggregation, error) {
 	snapshot, err := a.resolveSnapshot(ctx)
 	if err != nil {
 		return accounts.Aggregation{}, err
 	}
-	agg, ok := snapshot[id]
+	return snapshot.resolve(id, allowedProviders)
+}
+
+// ResolveWithCatalog resolves a root and its nested group catalog from the
+// same snapshot even if a concurrent write invalidates the cache. Flat roots
+// need no catalog; pipeline compilation filters members of the copied catalog.
+func (a *Aggregations) ResolveWithCatalog(ctx context.Context, id string, allowedProviders map[string]bool) (accounts.Aggregation, map[string]accounts.Aggregation, error) {
+	snapshot, err := a.resolveSnapshot(ctx)
+	if err != nil {
+		return accounts.Aggregation{}, nil, err
+	}
+	agg, err := snapshot.resolve(id, allowedProviders)
+	if err != nil || strings.TrimSpace(agg.Document) == "" {
+		return agg, nil, err
+	}
+	return agg, snapshot.catalog(), nil
+}
+
+func (snapshot aggregationSnapshot) resolve(id string, allowedProviders map[string]bool) (accounts.Aggregation, error) {
+	agg, ok := snapshot[strings.ToLower(strings.TrimSpace(id))]
 	if !ok || !agg.Enabled {
 		return accounts.Aggregation{}, ErrAggregationNotFound
 	}
@@ -272,12 +298,6 @@ func (a *Aggregations) Resolve(ctx context.Context, id string, allowedProviders 
 			member.Provider = provider
 		}
 		members = append(members, member)
-	}
-	// A document-only row has no persisted members. Keep it so the compiler
-	// can build seats from the document. An empty member list with no
-	// document is still not found.
-	if len(members) == 0 && strings.TrimSpace(agg.Document) == "" {
-		return accounts.Aggregation{}, ErrAggregationNotFound
 	}
 	// Stable priority order; DoS-safe cap even if a stale row has more members.
 	if len(members) > accounts.MaxAggregationMembers {

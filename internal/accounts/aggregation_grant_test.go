@@ -24,6 +24,8 @@ func TestIsAggregationOnly(t *testing.T) {
 		{[]string{"aggregation"}, true},
 		{[]string{"aggregation", "aggregation"}, true},
 		{[]string{"aggregation", "qoder"}, false},
+		{[]string{" aggregation "}, false},
+		{[]string{"aggregation", " aggregation"}, false},
 		{[]string{"qoder"}, false},
 		{nil, false},
 	}

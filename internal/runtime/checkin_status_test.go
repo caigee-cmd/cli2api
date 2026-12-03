@@ -186,11 +186,15 @@ func TestSyncCheckinStatusDoesNotOverwriteCheckinFinishedDuringProbe(t *testing.
 }
 
 func TestSyncCheckinStatusUnknownKeepsRealLocalSuccess(t *testing.T) {
+	oldNow := checkinStatusNow
+	fakeNow := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	checkinStatusNow = func() time.Time { return fakeNow }
+	defer func() { checkinStatusNow = oldNow }()
 	manager, account := newStatusManager(t, checkinStatusFunc(func(context.Context, string) (providers.CheckinResult, error) {
 		// A provisional rollover answer: the provider cannot yet confirm today.
 		return providers.CheckinResult{Status: "unknown", Message: "上游日界尚未确认，稍后复核", EarliestCheckin: "00:00"}, nil
 	}))
-	old := time.Now().UTC().Add(-2 * time.Hour)
+	old := fakeNow.Add(-2 * time.Hour)
 	if err := manager.store.RecordCheckin(context.Background(), account.ID, "success", "claimed earlier", old); err != nil {
 		t.Fatal(err)
 	}

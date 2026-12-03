@@ -273,12 +273,12 @@ func providerPolicyAllowsModel(policy accounts.ProviderPolicy, model string) boo
 	if len(policy.EnabledModels) == 0 {
 		return true
 	}
-	key := modelAllowKey(model)
+	key := modelAllowKey(policy.Provider, model)
 	if target := policy.ModelAliases[key]; target != "" {
-		key = modelAllowKey(target)
+		key = accounts.CanonicalModelID(target)
 	}
 	for _, enabled := range policy.EnabledModels {
-		if modelAllowKey(enabled) == key {
+		if accounts.CanonicalModelID(enabled) == key {
 			return true
 		}
 	}

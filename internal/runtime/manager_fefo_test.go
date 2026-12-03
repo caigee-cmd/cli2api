@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"net/http"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	sqlstore "github.com/caigee-cmd/cli2api/internal/store"
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 type fefoRefreshProber struct {
@@ -118,6 +120,81 @@ func TestFEFOCompletionRefreshSkipsHistoricalStrategiesAndFreeRoutes(t *testing.
 	m.quotaAfterUseDone.Wait()
 	if p.calls.Load() != 0 {
 		t.Fatal("unsupported route created extra quota traffic")
+	}
+}
+
+type fefoRefreshChat struct{ accountID, model string }
+
+func (p *fefoRefreshChat) ChatNonStream(_ context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
+	p.accountID, p.model = accountID, req.Model
+	return providers.ChatOutcome{Model: "free", Content: "ok"}, nil
+}
+
+func (*fefoRefreshChat) ChatStream(context.Context, string, translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	return nil, providers.ResolvedChat{}, providers.ErrUnsupported
+}
+
+func TestRouteFEFOCompletionRefreshUsesSelectedAggregatePath(t *testing.T) {
+	m, id, p := newFEFORefreshFixture(t)
+	m.pool.SetRoutingStrategy(accounts.RoutingStrategyFillFirst)
+	item, _ := m.pool.ByID(id)
+	item.ModelAliases = map[string]string{"alias": "paid", "paid": "free"}
+	item.NativeModels = map[string]string{"paid": "native-paid-key"}
+	m.pool.Upsert(item)
+	close(p.release)
+	chat := &fefoRefreshChat{}
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "workbuddy", Chat: chat, Prober: p})
+	m.SetProviders(registry)
+	exec := executor.NewChatExecutor(m.pool, "")
+	exec.Providers = registry
+
+	// Both seats send the same real model to the same account, but only the
+	// second seat enters a FEFO subtree. The model name alone cannot opt in.
+	const public = "bundle"
+	member := accounts.AggregationMember{Provider: "workbuddy", Region: "cn", Model: "alias"}
+	plan := executor.NewAggregatePlan(accounts.Aggregation{ID: public, Strategy: accounts.AggregationRoundRobin})
+	plan.Seats = []accounts.RouteSeat{
+		{ID: "direct", Kind: "member", Member: member},
+		{ID: "group", Kind: "group", GroupID: "inner", GroupStrategy: accounts.AggregationFEFOStrategy, GroupMembers: []accounts.AggregationMember{member}},
+	}
+	for i, wantFEFO := range []bool{false, true} {
+		result, err := exec.ChatNonStreamPrepared(t.Context(), translate.ChatRequest{Model: public}, executor.RouteInput{PublicModel: public, RouteModel: public, AggregatePlan: plan})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chat.accountID != id || chat.model != "native-paid-key" || result.PoolAccountID != id || result.CooldownModel != "paid" || result.AggregateFEFO != wantFEFO {
+			t.Fatalf("dispatch %d: adapter got %s/%s, result got %s/%s FEFO=%t; want %s/paid FEFO=%t", i, chat.accountID, chat.model, result.PoolAccountID, result.CooldownModel, result.AggregateFEFO, id, wantFEFO)
+		}
+		m.RefreshRouteQuotaAfterUse(result.PoolAccountID, result.CooldownModel, result.AggregateFEFO)
+		m.quotaAfterUseDone.Wait()
+		if got := p.calls.Load(); got != int32(i) {
+			t.Fatalf("dispatch %d: %d quota fetches, want %d", i, got, i)
+		}
+	}
+	stored, err := m.store.Get(t.Context(), id)
+	if err != nil || stored.Quota == nil || !stored.Quota.Exceeded {
+		t.Fatalf("selected aggregate completion did not persist depleted quota: %v, %+v", err, stored.Quota)
+	}
+}
+
+func TestRouteFEFOCompletionRefreshCoalescesAcrossStrategies(t *testing.T) {
+	m, id, p := newFEFORefreshFixture(t)
+	m.RefreshFEFOQuotaAfterUse(id, "paid")
+	awaitFEFORefresh(t, p, 1)
+
+	// The legacy event that opened the worker no longer qualifies under the
+	// new global strategy; independently admitted aggregate events still do.
+	m.pool.SetRoutingStrategy(accounts.RoutingStrategyRoundRobin)
+	for i := 0; i < 100; i++ {
+		m.RefreshRouteQuotaAfterUse(id, "paid", true)
+	}
+	p.release <- struct{}{}
+	awaitFEFORefresh(t, p, 2)
+	p.release <- struct{}{}
+	m.quotaAfterUseDone.Wait()
+	if got := p.calls.Load(); got != 2 {
+		t.Fatalf("mixed-strategy completions made %d requests, want one initial and one trailing", got)
 	}
 }
 

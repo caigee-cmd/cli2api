@@ -34,9 +34,9 @@ type Handler struct {
 	// AggregationKeyModels builds the provider-neutral list for a key with
 	// model aggregation on: configured logical models plus account aliases.
 	AggregationKeyModels func(context.Context, *http.Request, []map[string]any) []map[string]any
-	// AfterAccountUse is an optional non-blocking quota invalidation hook. It
-	// runs after the response/stream finishes, never on receipt of SSE headers.
-	AfterAccountUse func(accountID, publicModel string)
+	// AfterAccountUse receives the actual pool account and routed model after
+	// the response/stream finishes, never on receipt of SSE headers.
+	AfterAccountUse func(accountID, concreteModel string, aggregateFEFO bool)
 	// KeyLimits caps concurrent chat requests per named API key. Nil means
 	// unlimited, which tests and the console chat path rely on.
 	KeyLimits *KeyInFlight
@@ -62,4 +62,10 @@ func (h *Handler) requestedAccount(r *http.Request) string {
 
 func (h *Handler) crossProviderPoolOn() bool {
 	return h != nil && h.CrossProviderPool != nil && h.CrossProviderPool.Load()
+}
+
+func (h *Handler) refreshQuotaAfterUse(poolAccountID, model string, aggregateFEFO bool) {
+	if h.AfterAccountUse != nil && poolAccountID != "" {
+		h.AfterAccountUse(poolAccountID, model, aggregateFEFO)
+	}
 }
