@@ -2,6 +2,7 @@ package console
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -268,6 +269,10 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, view)
 		return
 	}
+	if action == "overage" {
+		h.handleAccountOverage(w, r, accountID)
+		return
+	}
 	required := map[string]string{
 		"checkins":       http.MethodGet,
 		"checkin":        http.MethodPost,
@@ -369,6 +374,44 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(result.Worker.Body)
 	default:
 		writeErr(w, http.StatusNotFound, "not_found", "unknown account action")
+	}
+}
+
+func (h *Handler) handleAccountOverage(w http.ResponseWriter, r *http.Request, accountID string) {
+	var enabled *bool
+	switch r.Method {
+	case http.MethodGet:
+	case http.MethodPost:
+		var input struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes)).Decode(&input); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		enabled = &input.Enabled
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or POST only")
+		return
+	}
+	view, err := h.Control.Accounts.SyncOverage(r.Context(), accountID, enabled)
+	if err != nil {
+		writeOverageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func writeOverageError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, accounts.ErrAccountNotFound):
+		writeErr(w, http.StatusNotFound, "account_not_found", err.Error())
+	case errors.Is(err, providers.ErrUnsupported):
+		writeErr(w, http.StatusBadRequest, "provider_unsupported", "overages are only available for Kiro accounts")
+	case errors.Is(err, providers.ErrOverageUnavailable):
+		writeErr(w, http.StatusBadRequest, "overage_unavailable", err.Error())
+	default:
+		writeErr(w, http.StatusBadGateway, "overage_failed", err.Error())
 	}
 }
 

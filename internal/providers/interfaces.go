@@ -5,10 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
+
+// ErrOverageUnavailable means this account cannot read or change the upstream
+// overage switch, for example a plan that is not overage-capable or a
+// credential that has no profile to name in the request.
+var ErrOverageUnavailable = errors.New("overage switch unavailable")
 
 // ErrUnsupported is returned by capability interfaces a provider does not
 // implement. Callers must treat nil adapters as missing registrations, not as
@@ -247,6 +253,9 @@ type QuotaInfo struct {
 	ExpiresAt      int64
 	ExpiringRemain float64
 	Packages       []QuotaPackage
+	// Overage is the upstream overage switch. Only providers that expose one
+	// (Kiro) set it. Nil means the provider did not report a switch.
+	Overage *OverageSnapshot
 	// AddOn / ResourcePackage carry the Qoder credit-bucket breakdown so the
 	// persisted snapshot keeps the same detail the browser/worker path shows.
 	// They are only populated by providers that report these buckets (Qoder).
@@ -262,6 +271,55 @@ type QuotaInfo struct {
 	ResourcePackageRemaining float64
 	ResourcePackageUnit      string
 	ResourcePackageAvailable *bool
+}
+
+// OverageSnapshot is the upstream overage switch for one account.
+// Status is ENABLED, DISABLED, or UNKNOWN. Capability is the provider's
+// own token, such as OVERAGE_CAPABLE. Cap, Rate, and Current are the
+// provider-native amounts (USD for Kiro).
+type OverageSnapshot struct {
+	Status     string
+	Capability string
+	Cap        float64
+	Rate       float64
+	Current    float64
+	CheckedAt  string
+}
+
+// Capable is true when the provider did not say, or said the subscription
+// can turn overages on. A known non-capable value keeps the switch off.
+func (s OverageSnapshot) Capable() bool {
+	capability := strings.ToUpper(strings.TrimSpace(s.Capability))
+	return capability == "" || capability == "OVERAGE_CAPABLE"
+}
+
+// Spendable is the routing window for an enabled overage allowance.
+// ok is false unless the switch is ENABLED and the cap is positive.
+// Callers that also draw the credit meter must use this instead of a
+// second parse, so the window and the snapshot cannot drift apart.
+func (s OverageSnapshot) Spendable() (used, total, remaining, percentage float64, exceeded, ok bool) {
+	if strings.ToUpper(strings.TrimSpace(s.Status)) != "ENABLED" || s.Cap <= 0 {
+		return 0, 0, 0, 0, false, false
+	}
+	remaining = s.Cap - s.Current
+	if remaining < 0 {
+		remaining = 0
+	}
+	percentage = s.Current / s.Cap * 100
+	if percentage > 100 {
+		percentage = 100
+	}
+	exceeded = remaining <= 0
+	return s.Current, s.Cap, remaining, percentage, exceeded, true
+}
+
+// AccountOverageController reads and sets the upstream overage switch.
+type AccountOverageController interface {
+	FetchOverage(ctx context.Context, accountID string) (OverageSnapshot, error)
+	SetOverage(ctx context.Context, accountID string, enabled bool) (OverageSnapshot, error)
+	// CanSetOverage reports whether this login can name a profile on the
+	// write. An API key cannot. The answer must not call upstream.
+	CanSetOverage(ctx context.Context, accountID string) bool
 }
 
 // AccountProber refreshes provider-native readiness and optional display quota.
@@ -305,6 +363,7 @@ type Adapter struct {
 	Checkin       AccountCheckiner
 	CheckinStatus AccountCheckinStatusReader
 	StudentCredit AccountStudentCreditClaimer
+	Overage       AccountOverageController
 	// StreamFormat declares the SSE dialect ChatStream returns (see
 	// StreamFormat* constants). Empty means chat-completions deltas.
 	StreamFormat string
@@ -335,6 +394,8 @@ func (a Adapter) Supports(capability string) bool {
 		return a.CheckinStatus != nil
 	case "student_credit":
 		return a.StudentCredit != nil
+	case "overage":
+		return a.Overage != nil
 	case "native_responses":
 		return a.NativeResponses != nil
 	default:
