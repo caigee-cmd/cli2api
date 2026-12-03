@@ -43,20 +43,33 @@ function extraQuotaLines(quota: AccountQuota, remainingLabel: string, addOnLabel
   return [addOn, resourcePackage, expiry].filter(Boolean)
 }
 
+// windowAmountLine renders "Remaining 450 · Used 50 / 500 credits" for a
+// window that reports absolute amounts. Returns '' when it has no total.
+function windowAmountLine(window: AccountQuotaWindow, usedLabel: string, remainingLabel: string) {
+  const total = window.total ?? 0
+  if (!Number.isFinite(total) || total <= 0) return ''
+  const used = window.used ?? 0
+  const remaining = window.remaining ?? Math.max(0, total - used)
+  const unit = window.unit || 'credits'
+  return `${remainingLabel} ${formatQuotaAmount(remaining)} · ${usedLabel} ${formatQuotaAmount(used)} / ${formatQuotaAmount(total)} ${unit}`
+}
+
 function WindowMeter({
   window,
   t,
   extra,
+  amountLine,
 }: {
   window: AccountQuotaWindow
   t: Translate
   extra?: string[]
+  amountLine?: string
 }) {
   const percent = Math.round(window.percentage ?? 0)
   const label = quotaWindowLabel(window, t)
   const usedText = t('quotaUsedPercent', { n: percent })
   const reset = quotaResetLabel(window.reset_at, t)
-  const valueLabel = `${label} · ${usedText}${reset ? ` · ${reset}` : ''}`
+  const valueLabel = `${label} · ${usedText}${amountLine ? ` · ${amountLine}` : ''}${reset ? ` · ${reset}` : ''}`
   const ratio = quotaUsedRatio(window)
   const tone = quotaTone(window)
   const color = tone === 'danger' ? 'danger' : tone === 'warn' ? 'warning' : 'success'
@@ -83,6 +96,7 @@ function WindowMeter({
               <Meter.Fill />
             </Meter.Track>
           </Meter>
+          {amountLine ? <div className="mono mt-1 truncate text-caption leading-4 text-foreground/70 tabular-nums">{amountLine}</div> : null}
           {reset ? <div className="mt-1 text-caption leading-4 text-muted">{reset}</div> : null}
         </div>
       </Tooltip.Trigger>
@@ -132,6 +146,7 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
               window={window}
               t={t}
               extra={index === 0 ? extra : undefined}
+              amountLine={provider === 'kiro' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
             />
           </div>
         ))}
