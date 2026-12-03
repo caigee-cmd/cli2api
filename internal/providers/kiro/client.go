@@ -255,8 +255,12 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if req.Protocol != "anthropic_messages" {
 		return nil, providers.ResolvedChat{}, fmt.Errorf("kiro supports only the Anthropic Messages API")
 	}
+	// web_search_* is attached by default on /v1/messages. Drop it and continue.
+	// Any other server tool is a property of this request, so reject it without
+	// cooling or failing over the account.
+	req = omitUnsupportedServerTools(req)
 	if len(req.AnthropicServerTools) > 0 {
-		return nil, providers.ResolvedChat{}, fmt.Errorf("kiro does not support Anthropic server tools: %s", strings.Join(req.AnthropicServerTools, ", "))
+		return nil, providers.ResolvedChat{}, unsupportedServerToolsError(req.AnthropicServerTools)
 	}
 	model := resolveModel(req.Model)
 	if model == "" {

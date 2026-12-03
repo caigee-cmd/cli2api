@@ -2,12 +2,17 @@ package kiro
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/gateway"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -315,6 +320,79 @@ func TestAnthropicServerWebSearchIsMarkedForProvider(t *testing.T) {
 	}
 	if len(translated.AnthropicServerTools) != 1 || translated.AnthropicServerTools[0] != "web_search_20250305" {
 		t.Fatalf("server tools = %#v", translated.AnthropicServerTools)
+	}
+}
+
+func TestAnthropicWebSearchIsOmittedAndTheRequestContinues(t *testing.T) {
+	translated, err := translate.TranslateAnthropicMessages(translate.AnthropicMessagesRequest{
+		Model:      "kiro/auto",
+		Messages:   []translate.AnthropicMessage{{Role: "user", Content: json.RawMessage(`"read the file"`)}},
+		ToolChoice: json.RawMessage(`{"type":"tool","name":"web_search"}`),
+		Tools: json.RawMessage(`[
+			{"type":"web_search_20250305","name":"web_search","max_uses":3},
+			{"name":"Read","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}
+		]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := omitUnsupportedServerTools(translated)
+	if len(req.AnthropicServerTools) != 0 {
+		t.Fatalf("server tools = %#v", req.AnthropicServerTools)
+	}
+	if len(req.ToolChoice) != 0 {
+		t.Fatalf("tool_choice = %s", req.ToolChoice)
+	}
+	conv, err := buildConversation(req, Credential{}, "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conv.Tools) != 1 {
+		t.Fatalf("tools = %#v", conv.Tools)
+	}
+	tool := conv.Tools[0]
+	if tool.Name == webSearchUpstreamName || tool.ClientName == webSearchClientName || tool.Name == webSearchClientName {
+		t.Fatalf("web search survived: %#v", tool)
+	}
+}
+
+func TestAnthropicWebSearchOnlyRequestDropsTheEmptyToolChoice(t *testing.T) {
+	translated, err := translate.TranslateAnthropicMessages(translate.AnthropicMessagesRequest{
+		Model:      "kiro/auto",
+		Messages:   []translate.AnthropicMessage{{Role: "user", Content: json.RawMessage(`"hello"`)}},
+		ToolChoice: json.RawMessage(`{"type":"any"}`),
+		Tools:      json.RawMessage(`[{"type":"web_search_20250305","name":"web_search"}]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := omitUnsupportedServerTools(translated)
+	conv, err := buildConversation(req, Credential{}, "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conv.Tools) != 0 || conv.ToolChoice == "any" || conv.ToolChoice == "tool" {
+		t.Fatalf("tools=%#v choice=%q", conv.Tools, conv.ToolChoice)
+	}
+}
+
+func TestChatStreamRejectsOtherServerToolsAsInvalidRequest(t *testing.T) {
+	_, _, err := (&Client{}).ChatStream(context.Background(), "acc", translate.ChatRequest{
+		Protocol:             "anthropic_messages",
+		Model:                "auto",
+		AnthropicServerTools: []string{"web_search_20250305", "computer_20250124"},
+		Tools:                json.RawMessage(`[{"type":"function","function":{"name":"web_search"}},{"type":"function","function":{"name":"computer"}}]`),
+		Messages:             []translate.ChatMessage{{Role: "user", Content: "go"}},
+	})
+	var providerErr *providers.Error
+	if !errors.As(err, &providerErr) {
+		t.Fatalf("err = %v", err)
+	}
+	if providerErr.Kind != accounts.KindInvalidRequest || providerErr.Status != http.StatusBadRequest {
+		t.Fatalf("err = %#v", providerErr)
+	}
+	if !strings.Contains(providerErr.Message, "computer_20250124") || strings.Contains(providerErr.Message, "web_search_") {
+		t.Fatalf("message = %q", providerErr.Message)
 	}
 }
 

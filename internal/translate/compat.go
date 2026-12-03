@@ -405,9 +405,9 @@ func translateAnthropicTools(raw json.RawMessage) (json.RawMessage, []string, er
 	for toolIndex, tool := range source {
 		kind := strings.ToLower(strings.TrimSpace(rawMapString(tool, "type")))
 		if strings.HasPrefix(kind, "web_search_") {
-			// Preserve the ordinary function representation for providers that have
-			// their own hosted-search handling; Kiro rejects it explicitly using the
-			// side-channel marker below instead of pretending it executed a search.
+			// Keep the function form for providers that host their own search.
+			// The marker tells Kiro to drop the tool instead of offering it as
+			// a client call the Anthropic client will not execute.
 			serverTools = append(serverTools, kind)
 		}
 		name := rawMapString(tool, "name")
