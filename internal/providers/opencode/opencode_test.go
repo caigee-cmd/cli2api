@@ -646,3 +646,60 @@ func TestQuotaFallback(t *testing.T) {
 		t.Fatalf("zen info=%+v hits=%d/%d err=%v", info, primaryHits, fallbackHits, err)
 	}
 }
+
+func TestBuildPayloadKeepsToolsAndMapsChoiceAcrossProtocols(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]`)
+	cases := []struct {
+		protocol string
+		choice   string
+		want     any
+	}{
+		{protoAnthropic, `"none"`, map[string]any{"type": "none"}},
+		{protoAnthropic, `"required"`, map[string]any{"type": "any"}},
+		{protoResponses, `"none"`, "none"},
+		{protoResponses, `"required"`, "required"},
+		{protoChat, `"none"`, "none"},
+	}
+	for _, tc := range cases {
+		raw, err := buildPayload(tc.protocol, translate.ChatRequest{
+			Model:      "gpt-5",
+			Tools:      tools,
+			ToolChoice: json.RawMessage(tc.choice),
+			Messages:   []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		}, "gpt-5")
+		if err != nil {
+			t.Fatalf("%s/%s: %v", tc.protocol, tc.choice, err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := body["tools"]; !ok {
+			t.Fatalf("%s/%s dropped tools: %s", tc.protocol, tc.choice, raw)
+		}
+		got, _ := body["tool_choice"].(map[string]any)
+		if wantMap, ok := tc.want.(map[string]any); ok {
+			for key, value := range wantMap {
+				if got[key] != value {
+					t.Fatalf("%s/%s tool_choice=%v want %v", tc.protocol, tc.choice, body["tool_choice"], tc.want)
+				}
+			}
+			continue
+		}
+		if got, _ := body["tool_choice"].(string); got != tc.want {
+			t.Fatalf("%s/%s tool_choice=%v want %v", tc.protocol, tc.choice, body["tool_choice"], tc.want)
+		}
+	}
+}
+
+func TestCollectChatSSERejectsErrorAndTruncatedStreams(t *testing.T) {
+	if _, err := collectChatSSE(strings.NewReader(`data: {"error":{"message":"quota exhausted","code":"1113"}}`+"\n\n"), "gpt-5"); err == nil || !strings.Contains(err.Error(), "quota exhausted") {
+		t.Fatalf("error frame error = %v", err)
+	}
+	if _, err := collectChatSSE(strings.NewReader(`data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n"), "gpt-5"); err == nil || !strings.Contains(err.Error(), "terminal") {
+		t.Fatalf("truncated stream error = %v", err)
+	}
+	if outcome, err := collectChatSSE(strings.NewReader(`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n"), "gpt-5"); err != nil || outcome.FinishReason != "stop" {
+		t.Fatalf("finish-only stream outcome=%+v err=%v", outcome, err)
+	}
+}

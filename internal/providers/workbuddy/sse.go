@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 
@@ -22,10 +21,11 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 		"object": "chat.completion",
 	}
 	message := map[string]any{"role": "assistant"}
-	toolCalls := map[int]map[string]any{}
+	toolCalls := map[string]map[string]any{}
+	indexToKey := map[int]string{}
 	finishReason := "stop"
 	var content, reasoning strings.Builder
-	var order []int
+	var order []string
 	sawDone := false
 	var terminalErr error
 
@@ -96,7 +96,7 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 		content.WriteString(choice.Delta.Content)
 		reasoning.WriteString(choice.Delta.ReasoningContent)
 		if len(choice.Delta.ToolCalls) > 0 && string(choice.Delta.ToolCalls) != "null" {
-			mergeToolCalls(toolCalls, &order, choice.Delta.ToolCalls)
+			mergeToolCalls(toolCalls, indexToKey, &order, choice.Delta.ToolCalls)
 		}
 		return nil
 	}
@@ -128,10 +128,9 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 		message["reasoning_content"] = reasoning.String()
 	}
 	if len(toolCalls) > 0 {
-		sort.Ints(order)
 		calls := make([]any, 0, len(order))
-		for _, index := range order {
-			calls = append(calls, toolCalls[index])
+		for _, key := range order {
+			calls = append(calls, toolCalls[key])
 		}
 		message["tool_calls"] = calls
 	}
@@ -149,7 +148,7 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 	return result, nil
 }
 
-func mergeToolCalls(merged map[int]map[string]any, order *[]int, raw json.RawMessage) {
+func mergeToolCalls(merged map[string]map[string]any, indexToKey map[int]string, order *[]string, raw json.RawMessage) {
 	var deltas []struct {
 		Index    int    `json:"index"`
 		ID       string `json:"id"`
@@ -163,11 +162,37 @@ func mergeToolCalls(merged map[int]map[string]any, order *[]int, raw json.RawMes
 		return
 	}
 	for _, delta := range deltas {
-		call, exists := merged[delta.Index]
+		key := ""
+		if delta.ID != "" {
+			key = "id:" + delta.ID
+		} else if previous, ok := indexToKey[delta.Index]; ok {
+			key = previous
+		} else {
+			key = fmt.Sprintf("index:%d", delta.Index)
+		}
+		if delta.ID != "" {
+			if previous, ok := indexToKey[delta.Index]; ok && previous != key {
+				if call, exists := merged[previous]; exists && call["id"] == nil {
+					call["id"] = delta.ID
+					merged[key] = call
+					delete(merged, previous)
+					for i, orderedKey := range *order {
+						if orderedKey == previous {
+							(*order)[i] = key
+							break
+						}
+					}
+				}
+			}
+			indexToKey[delta.Index] = key
+		} else {
+			indexToKey[delta.Index] = key
+		}
+		call, exists := merged[key]
 		if !exists {
 			call = map[string]any{"index": delta.Index}
-			merged[delta.Index] = call
-			*order = append(*order, delta.Index)
+			merged[key] = call
+			*order = append(*order, key)
 		}
 		if delta.ID != "" {
 			call["id"] = delta.ID
@@ -181,7 +206,9 @@ func mergeToolCalls(merged map[int]map[string]any, order *[]int, raw json.RawMes
 				function = map[string]any{}
 				call["function"] = function
 			}
-			function["name"] = delta.Function.Name
+			if name, _ := function["name"].(string); name == "" {
+				function["name"] = delta.Function.Name
+			}
 		}
 		if delta.Function.Arguments != "" {
 			function, _ := call["function"].(map[string]any)

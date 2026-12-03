@@ -326,6 +326,26 @@ func TestChatStreamToolCalls(t *testing.T) {
 	}
 }
 
+func TestAnthropicDecoderBindsArgumentsToBlockIndex(t *testing.T) {
+	decoder := newAnthropicDecoder()
+	first, _, err := decoder.frame("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"first"}}`)
+	if err != nil || len(first) != 1 || first[0].ToolCalls[0].Index != 0 {
+		t.Fatalf("first start = %+v err=%v", first, err)
+	}
+	second, _, err := decoder.frame("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_2","name":"second"}}`)
+	if err != nil || len(second) != 1 || second[0].ToolCalls[0].Index != 1 {
+		t.Fatalf("second start = %+v err=%v", second, err)
+	}
+	delta, _, err := decoder.frame("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}`)
+	if err != nil || len(delta) != 1 || delta[0].ToolCalls[0].Index != 0 {
+		t.Fatalf("first delta bound to %+v err=%v", delta, err)
+	}
+	delta, _, err = decoder.frame("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"b\":2}"}}`)
+	if err != nil || len(delta) != 1 || delta[0].ToolCalls[0].Index != 1 {
+		t.Fatalf("second delta bound to %+v err=%v", delta, err)
+	}
+}
+
 func TestBuildChatBodyCarriesSamplingAndToolChoice(t *testing.T) {
 	req := translate.ChatRequest{
 		Model:               "MiniMax-M3",

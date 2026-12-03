@@ -12,6 +12,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -112,7 +113,22 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 			writeChatHTTPError(w, err)
 			return
 		}
+		if execution.Route.Tooling.HasTools() {
+			if validateErr := validateNativeResponsesToolOutput(nativeResult.Response, execution.Route.Tooling); validateErr != nil {
+				h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, validateErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+				h.finalizeExecution(execution)
+				writeToolCallResultError(w, validateErr)
+				return
+			}
+		}
 		if compatResult := nativeResult.CompatResult; compatResult != nil {
+			turn, canonicalErr := canonicalNonStreamTurn(execution.Route.Tooling, *compatResult)
+			if canonicalErr != nil {
+				h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, canonicalErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+				h.finalizeExecution(execution)
+				writeToolCallResultError(w, canonicalErr)
+				return
+			}
 			stats := &StreamRelayStats{
 				PromptTokens: ptrInt(compatResult.PromptTokens), CompletionTokens: ptrInt(compatResult.CompletionTokens),
 				CacheReadTokens: compatResult.CacheReadTokens, CacheWriteTokens: compatResult.CacheWriteTokens,
@@ -121,8 +137,8 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 				UpstreamTerminal: "done", RequestState: "sent",
 			}
 			response := responsesResponse(
-				execution.RequestID, firstNonEmpty(compatResult.Model, execution.PublicModel), compatResult.Content, compatResult.Reasoning,
-				decodeOpenAIToolCalls(compatResult.ToolCalls), compatResult.PromptTokens, compatResult.CompletionTokens, compatResult.FinishReason,
+				execution.RequestID, firstNonEmpty(compatResult.Model, execution.PublicModel), turn.Text, turn.Reasoning,
+				canonicalProxyToolCalls(turn), compatResult.PromptTokens, compatResult.CompletionTokens, toolcall.RenderChat(turn).FinishReason,
 				compatResult.CacheReadTokens, compatResult.CacheWriteTokens, compatResult.CachedTokens, nil,
 			)
 			translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
@@ -163,6 +179,13 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		writeChatHTTPError(w, err)
 		return
 	}
+	turn, canonicalErr := canonicalNonStreamTurn(execution.Route.Tooling, result)
+	if canonicalErr != nil {
+		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusError, 0, nil, canonicalErr, result.AttemptCount, result.ReasoningLevel)
+		h.finalizeExecution(execution)
+		writeToolCallResultError(w, canonicalErr)
+		return
+	}
 	requestStatus := responsesRequestStatus(result.FinishReason)
 	stats := &StreamRelayStats{
 		PromptTokens: ptrInt(result.PromptTokens), CompletionTokens: ptrInt(result.CompletionTokens),
@@ -172,8 +195,8 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		UpstreamTerminal: "done", RequestState: "sent",
 	}
 	response := responsesResponse(
-		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), result.Content, result.Reasoning,
-		decodeOpenAIToolCalls(result.ToolCalls), result.PromptTokens, result.CompletionTokens, result.FinishReason,
+		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), turn.Text, turn.Reasoning,
+		canonicalProxyToolCalls(turn), result.PromptTokens, result.CompletionTokens, toolcall.RenderChat(turn).FinishReason,
 		result.CacheReadTokens, result.CacheWriteTokens, result.CachedTokens, nil,
 	)
 	translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
@@ -220,9 +243,9 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	if upstream.NativeResponses {
 		// The upstream already speaks the Responses protocol: relay verbatim and
 		// observe the terminal event for usage/finish accounting.
-		stats, relayErr = RelayNativeResponsesStream(writer, upstream.Response.Body, execution.ResponseToolNames)
+		stats, relayErr = RelayNativeResponsesStream(writer, upstream.Response.Body, execution.ResponseToolNames, execution.Route.Tooling)
 	} else {
-		stats, relayErr = RelayResponsesStream(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.ResponseToolNames)
+		stats, relayErr = RelayResponsesStream(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.ResponseToolNames, execution.Route.Tooling)
 	}
 	stats.RequestState = upstream.RequestState
 	status := streamLogStatus(relayErr, stats, r.Context().Err() != nil)

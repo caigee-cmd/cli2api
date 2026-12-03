@@ -1,4 +1,4 @@
-package translate
+package toolcall
 
 import (
 	"encoding/json"
@@ -7,39 +7,10 @@ import (
 
 const maxCloseClosers = 24
 
-// NormalizeToolCallArguments always returns valid JSON for a function tool's
-// argument text, so a damaged tool call degrades into a call the model can
-// retry instead of killing the whole turn. The bool reports whether anything
-// had to change.
-//
-// Order: formatting repair first; then drop the trailing incomplete member
-// (a value cut mid-string, usually by the output-token limit) and keep only
-// fields the model finished writing; last resort an empty object. Dropping
-// beats inventing: a tool called without its unfinished field validates and
-// fails visibly, while padding a truncated `rm -rf /tmp/fo` would execute
-// something the model never wrote.
-func NormalizeToolCallArguments(raw string) (string, bool) {
-	text := strings.TrimSpace(raw)
-	if text == "" {
-		return "{}", true
-	}
-	if json.Valid([]byte(text)) {
-		return text, false
-	}
-	if repaired, ok := RepairToolCallArguments(text); ok {
-		return repaired, true
-	}
-	if trimmed, ok := dropIncompleteMember(text); ok {
-		return trimmed, true
-	}
-	return "{}", true
-}
-
-// RepairToolCallArguments fixes formatting-level damage only: bare quotes
-// inside a value, a trailing comma, missing closing brackets after a complete
-// value, or prose appended after the object. It never pads a value that was
-// cut mid-string and reports ok=false for that case.
-func RepairToolCallArguments(raw string) (string, bool) {
+// RepairArguments attempts formatting-level repair only. It returns ok=false
+// when a value was cut mid-string, so callers never receive a value the model
+// did not finish writing.
+func RepairArguments(raw string) (string, bool) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
 		return "{}", true
@@ -58,68 +29,27 @@ func RepairToolCallArguments(raw string) (string, bool) {
 			return closed, true
 		}
 	}
-	// A model sometimes appends prose after a complete object: keep the value
-	// the decoder actually finished and drop the trailing noise.
 	if prefix, ok := decodeArgumentPrefix(text); ok {
 		return prefix, true
 	}
 	return "", false
 }
 
-// dropIncompleteMember keeps only the members the model finished writing: it
-// cuts at the last top-level comma whose prefix can be closed into valid JSON.
-func dropIncompleteMember(text string) (string, bool) {
-	if !strings.HasPrefix(text, "{") {
+func decodeArgumentPrefix(text string) (string, bool) {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	var value any
+	if err := decoder.Decode(&value); err != nil {
 		return "", false
 	}
-	commas := topLevelCommaPositions(text)
-	for index := len(commas) - 1; index >= 0; index-- {
-		prefix := strings.TrimSpace(strings.TrimSuffix(text[:commas[index]], ","))
-		if prefix == "" || prefix == "{" {
-			continue
-		}
-		if closed, ok := closeArgumentTail(prefix); ok {
-			return closed, true
-		}
+	var extra any
+	if err := decoder.Decode(&extra); err == nil {
+		return "", false
 	}
-	if closed, ok := closeArgumentTail("{"); ok {
-		return closed, true
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "", false
 	}
-	return "", false
-}
-
-// topLevelCommaPositions returns the byte offsets of commas that sit directly
-// inside the outermost object, outside any nested structure or string.
-func topLevelCommaPositions(text string) []int {
-	positions := make([]int, 0, 8)
-	depth := 0
-	inString := false
-	for index := 0; index < len(text); index++ {
-		character := text[index]
-		if inString {
-			if character == '\\' {
-				index++
-				continue
-			}
-			if character == '"' {
-				inString = false
-			}
-			continue
-		}
-		switch character {
-		case '"':
-			inString = true
-		case '{', '[':
-			depth++
-		case '}', ']':
-			depth--
-		case ',':
-			if depth == 1 {
-				positions = append(positions, index)
-			}
-		}
-	}
-	return positions
+	return string(encoded), true
 }
 
 func argumentRepairCandidates(text string) []string {
@@ -197,7 +127,7 @@ func escapeBareQuotes(text string) string {
 }
 
 // closeArgumentTail appends the closers the model never got to emit, but only
-// when no string is left open — a value cut mid-string stays unrepaired.
+// when no string is left open - a value cut mid-string stays unrepaired.
 func closeArgumentTail(text string) (string, bool) {
 	stack := make([]byte, 0, maxCloseClosers)
 	var out strings.Builder
@@ -258,19 +188,6 @@ func closeArgumentTail(text string) (string, bool) {
 	return "", false
 }
 
-func decodeArgumentPrefix(text string) (string, bool) {
-	decoder := json.NewDecoder(strings.NewReader(text))
-	var value any
-	if decoder.Decode(&value) != nil {
-		return "", false
-	}
-	prefix := strings.TrimSpace(text[:decoder.InputOffset()])
-	if prefix == "" || !json.Valid([]byte(prefix)) {
-		return "", false
-	}
-	return prefix, true
-}
-
 func isJSONSpace(character byte) bool {
-	return character == ' ' || character == '\t' || character == '\r' || character == '\n'
+	return character == ' ' || character == '\t' || character == '\n' || character == '\r'
 }

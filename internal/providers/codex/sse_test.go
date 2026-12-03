@@ -47,6 +47,52 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
 	}
 }
 
+func TestRewriteStreamMapsToolOutputToToolCallsFinish(t *testing.T) {
+	sse := `event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"get_weather","arguments":""}}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_1","arguments":"{\"city\":\"Tokyo\"}"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1},"output":[{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Tokyo\"}"}]}}
+
+`
+	stream, err := rewriteStream(strings.NewReader(sse), "gpt-6.1-sol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(stream.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"finish_reason":"tool_calls"`) {
+		t.Fatalf("tool output finished without tool_calls: %s", body)
+	}
+}
+
+func TestRewriteStreamFailureIsAnErrorNotStop(t *testing.T) {
+	sse := `event: response.failed
+data: {"type":"response.failed","response":{"status":"failed","error":{"message":"quota exhausted","code":"insufficient_quota"}}}
+
+`
+	stream, err := rewriteStream(strings.NewReader(sse), "gpt-6.1-sol")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(stream.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(body)
+	if !strings.Contains(out, `"error"`) || !strings.Contains(out, "quota exhausted") {
+		t.Fatalf("failure was not relayed as an error: %s", out)
+	}
+	if strings.Contains(out, `"finish_reason":"stop"`) || strings.Contains(out, "[DONE]") {
+		t.Fatalf("failure was turned into a successful terminal: %s", out)
+	}
+}
+
 // An item that is not a tool call must not consume a tool-call index or emit a
 // chunk, otherwise a reasoning item would shift every later call.
 func TestRewriteStreamIgnoresNonToolOutputItems(t *testing.T) {

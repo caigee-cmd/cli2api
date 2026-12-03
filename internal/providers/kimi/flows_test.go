@@ -1032,3 +1032,15 @@ func TestDeviceLoginPendingDoesNotWidenInterval(t *testing.T) {
 		t.Fatalf("pending widened the interval to %v", got)
 	}
 }
+
+func TestCollectChatStreamRejectsErrorAndTruncatedStreams(t *testing.T) {
+	if _, err := collectChatStream(strings.NewReader(`data: {"error":{"message":"quota exhausted","code":"1113"}}`+"\n\n"), "kimi-k2"); err == nil || !strings.Contains(err.Error(), "quota exhausted") {
+		t.Fatalf("error frame error = %v", err)
+	}
+	if _, err := collectChatStream(strings.NewReader(`data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n"), "kimi-k2"); err == nil || !strings.Contains(err.Error(), "terminal") {
+		t.Fatalf("truncated stream error = %v", err)
+	}
+	if outcome, err := collectChatStream(strings.NewReader(`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n"), "kimi-k2"); err != nil || outcome.FinishReason != "stop" {
+		t.Fatalf("finish-only stream outcome=%+v err=%v", outcome, err)
+	}
+}

@@ -223,6 +223,7 @@ func (c *Client) buildChatHTTPRequestFromPayload(ctx context.Context, credential
 		payload.System,
 		payload.Prompts,
 		payload.Tools,
+		payload.ToolChoice,
 		payload.Temperature,
 		payload.MaxTokens,
 		"",

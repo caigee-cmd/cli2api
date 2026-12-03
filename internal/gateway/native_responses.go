@@ -8,24 +8,29 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 // RelayNativeResponsesStream relays an upstream OpenAI Responses SSE body
 // while observing the frames needed for accounting: first-token timing,
-// terminal status, and token usage. It writes no events of its own — the
-// upstream already emits a well-formed stream including response.created /
-// response.completed.
+// terminal status, and token usage. It writes no events of its own except one:
+// when the terminal response carries a tool call that violates the request
+// contract, the success terminal is replaced with a structured error.
 //
 // Frames are relayed verbatim except for one rewrite: when names is non-empty,
 // flattened namespace tool names (the form providers receive) are restored to
 // the caller's namespace + name on function_call items, exactly as the
 // compatibility relay does. Frames that carry no such tool call stay
 // byte-for-byte.
-func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[string]translate.ResponseToolName) (StreamRelayStats, error) {
+func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[string]translate.ResponseToolName, requests ...toolcall.Request) (StreamRelayStats, error) {
 	body, stopFirstFrame := guardFirstFrame(body)
 	defer stopFirstFrame()
 	var stats StreamRelayStats
+	var canonical toolcall.Request
+	if len(requests) > 0 {
+		canonical = requests[0]
+	}
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
 	var frame []string
@@ -35,6 +40,20 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		}
 		eventName, data := parseSSEFrame(frame)
 		classifiedErr := classifyStreamSSEError(eventName, data)
+		event, eventOK := translate.ParseResponsesEvent(data)
+		if classifiedErr == nil && eventOK && event.Terminal && event.FinishReason != "error" {
+			if validateErr := validateNativeResponsesToolOutput(event.Response, canonical); validateErr != nil {
+				stats.UpstreamTerminal = "done"
+				stats.DownstreamTerminal, stats.FlushState = "error", "ok"
+				stats.FinishReason = "error"
+				frame = nil
+				if writeErr := writeResponsesStreamError(writer, validateErr); writeErr != nil {
+					stats.DownstreamTerminal, stats.FlushState = "error", "error"
+					return writeErr
+				}
+				return validateErr
+			}
+		}
 		output := restoreNativeFrameToolNames(frame, data, names)
 		if classifiedErr != nil {
 			// Native Responses frames are otherwise relayed verbatim, but an

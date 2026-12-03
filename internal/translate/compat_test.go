@@ -6,21 +6,15 @@ import (
 	"testing"
 )
 
-func TestTranslateResponsesDropsOrphanToolChoiceWhenToolsEmpty(t *testing.T) {
-	chat, err := TranslateResponses(ResponsesRequest{
+func TestTranslateResponsesRejectsNamedChoiceWhenToolsEmpty(t *testing.T) {
+	_, err := TranslateResponses(ResponsesRequest{
 		Model:      "devin/gpt-5-6-sol",
 		Input:      json.RawMessage(`[{"role":"user","content":[{"type":"input_text","text":"compact this conversation"}]}]`),
 		Tools:      json.RawMessage(`[{"type":"mcp","server_label":"codex_app"},{"type":"web_search"}]`),
 		ToolChoice: json.RawMessage(`{"type":"function","name":"exec_command"}`),
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(chat.Tools) > 0 {
-		t.Fatalf("tools=%s want empty after hosted shells drop", chat.Tools)
-	}
-	if len(chat.ToolChoice) > 0 {
-		t.Fatalf("tool_choice=%s want dropped", chat.ToolChoice)
+	if err == nil || !strings.Contains(err.Error(), "tool_choice") {
+		t.Fatalf("named choice without tools error = %v", err)
 	}
 }
 

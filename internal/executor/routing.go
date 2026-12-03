@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -146,6 +147,17 @@ func matchesRouteScope(item Item, q RouteQuery) bool {
 }
 
 func (e ChatExecutor) newRouteLoop(route RouteInput, model string, eligible func(Item) bool) routeLoop {
+	tooling := route.Tooling
+	originalEligible := eligible
+	if tooling.HasTools() {
+		previous := eligible
+		eligible = func(item Item) bool {
+			if previous != nil && !previous(item) {
+				return false
+			}
+			return e.itemSupportsTooling(item, routeModel(model), tooling)
+		}
+	}
 	l := e.routeScope(route, model, eligible)
 	if l.plan == nil {
 		l.attempts = e.attemptsFor(l.hard.ProviderFilter, l.hard.RegionFilter, l.hard.PublicModel, l.hard.AllowedProviders, l.hard.Eligible)
@@ -154,7 +166,26 @@ func (e ChatExecutor) newRouteLoop(route RouteInput, model string, eligible func
 	} else {
 		l.attempts = l.plan.MaxAttempts
 	}
+	if tooling.HasTools() && !e.routeAvailable(l) {
+		base := route
+		base.Tooling = toolcall.Request{}
+		baseLoop := e.routeScope(base, model, originalEligible)
+		if e.routeAvailable(baseLoop) {
+			l.lastErr = toolCapabilityError(baseLoop.hard.ProviderFilter, model, tooling)
+			l.attempts = 0
+		}
+	}
 	return l
+}
+
+func (e ChatExecutor) routeAvailable(l routeLoop) bool {
+	if e.Pool == nil {
+		return false
+	}
+	if l.plan != nil {
+		return e.Pool.HasAggregateRoute(l.plan, l.hard)
+	}
+	return e.Pool.HasRoute(l.hard)
 }
 
 // pickNextReserved is the sole commit point for an attempt. A saturated

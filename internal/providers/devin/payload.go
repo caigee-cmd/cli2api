@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	chatpb "github.com/caigee-cmd/cli2api/internal/providers/devin/devinpb/chat_pb"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -24,6 +25,7 @@ type ChatPayload struct {
 	System          string
 	Prompts         []Prompt
 	Tools           []Tool
+	ToolChoice      *chatpb.ChatToolChoice
 	Temperature     *float64
 	MaxTokens       int
 	ModelUID        string
@@ -83,6 +85,7 @@ func BuildChatPayload(req translate.ChatRequest, catalogLevels map[string][]stri
 		System:          system,
 		Prompts:         prompts,
 		Tools:           tools,
+		ToolChoice:      parseToolChoice(req.ToolChoice, aliases),
 		Temperature:     temp,
 		MaxTokens:       maxTokens,
 		ModelUID:        modelUID,
@@ -267,6 +270,47 @@ func parseTools(raw json.RawMessage, aliases *toolAliasMaps) []Tool {
 		}
 	}
 	return out
+}
+
+func parseToolChoice(raw json.RawMessage, aliases *toolAliasMaps) *chatpb.ChatToolChoice {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		switch strings.ToLower(strings.TrimSpace(text)) {
+		case "auto", "none", "required":
+			return &chatpb.ChatToolChoice{Choice: &chatpb.ChatToolChoice_OptionName{OptionName: strings.ToLower(strings.TrimSpace(text))}}
+		default:
+			name := strings.TrimSpace(text)
+			if name == "" {
+				return nil
+			}
+			return &chatpb.ChatToolChoice{Choice: &chatpb.ChatToolChoice_ToolName{ToolName: aliases.alias(name)}}
+		}
+	}
+	var object map[string]any
+	if json.Unmarshal(raw, &object) != nil {
+		return nil
+	}
+	kind, _ := object["type"].(string)
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	switch kind {
+	case "none", "auto", "required":
+		return &chatpb.ChatToolChoice{Choice: &chatpb.ChatToolChoice_OptionName{OptionName: kind}}
+	case "function", "custom", "tool":
+		name, _ := object["name"].(string)
+		if fn, ok := object["function"].(map[string]any); ok {
+			name, _ = fn["name"].(string)
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil
+		}
+		return &chatpb.ChatToolChoice{Choice: &chatpb.ChatToolChoice_ToolName{ToolName: aliases.alias(name)}}
+	default:
+		return nil
+	}
 }
 
 func expandNamespaceTools(raw json.RawMessage, namespace string) []Tool {

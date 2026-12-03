@@ -1,0 +1,96 @@
+package executor
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+
+	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
+	"github.com/caigee-cmd/cli2api/internal/translate"
+)
+
+func canonicalTooling(req translate.ChatRequest, native *translate.NativeResponsesRequest) (toolcall.Request, error) {
+	tools, choice, parallel := req.Tools, req.ToolChoice, req.ParallelToolCalls
+	protocol := toolcall.NormalizeProtocol(req.Protocol)
+	if native != nil {
+		protocol = toolcall.ProtocolResponses
+		var nativeParallel json.RawMessage
+		tools, choice, nativeParallel = native.ToolingFields()
+		parsedParallel, parseErr := parseParallelFlag(nativeParallel)
+		if parseErr != nil {
+			return toolcall.Request{}, &PrepareError{Status: http.StatusBadRequest, Code: "invalid_tool_request", Message: parseErr.Error()}
+		}
+		parallel = parsedParallel
+	}
+	request, err := toolcall.ParseRequest(protocol, tools, choice, parallel, toolcall.RepairSafe)
+	if err != nil {
+		return toolcall.Request{}, &PrepareError{Status: http.StatusBadRequest, Code: "invalid_tool_request", Message: err.Error()}
+	}
+	if request.HasTools() {
+		request.Policy.NativeStrict = request.Policy.Schema == toolcall.SchemaStrict
+	}
+	return request, nil
+}
+
+func parseParallelFlag(raw json.RawMessage) (*bool, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var value bool
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, fmt.Errorf("parallel_tool_calls must be a boolean")
+	}
+	return &value, nil
+}
+
+func toolingFromRequest(req translate.ChatRequest) toolcall.Request {
+	request, err := canonicalTooling(req, nil)
+	if err != nil {
+		return toolcall.Request{}
+	}
+	return request
+}
+
+func (e ChatExecutor) itemSupportsTooling(item Item, model string, request toolcall.Request) bool {
+	if !request.HasTools() {
+		return true
+	}
+	nativeModel := NativeModelID(item, AccountModelID(item, model))
+	profile := providers.ToolProfileFor(itemProvider(item), nativeModel)
+	if !profile.SupportsTools() {
+		return false
+	}
+	if !profile.SupportsChoice(request.Choice.Mode) {
+		return false
+	}
+	if request.Policy.Parallel != nil && !*request.Policy.Parallel && !profile.ParallelOff {
+		return false
+	}
+	if request.Policy.Schema == toolcall.SchemaStrict && !profile.StrictSchema {
+		return false
+	}
+	return true
+}
+
+func toolCapabilityError(provider, model string, request toolcall.Request) error {
+	reason := "tools"
+	if request.Choice.Mode != "" && request.Choice.Mode != toolcall.ChoiceUnspecified {
+		reason = "tool_choice " + string(request.Choice.Mode)
+	}
+	if request.Policy.Parallel != nil && !*request.Policy.Parallel {
+		reason = "parallel_tool_calls=false"
+	}
+	if request.Policy.Schema == toolcall.SchemaStrict {
+		reason = "strict tool schema"
+	}
+	provider = firstNonEmpty(provider, "the selected provider")
+	return NewExecutionError(Classified{
+		Kind:    accounts.KindInvalidRequest,
+		Status:  http.StatusBadRequest,
+		Code:    "tool_capability_unavailable",
+		Type:    "invalid_request_error",
+		Message: fmt.Sprintf("%s cannot enforce %s for model %s", provider, reason, model),
+	}, nil)
+}

@@ -85,7 +85,7 @@ func rewriteToolTagFrames(w io.Writer, src io.Reader, allowed map[string]struct{
 		frame := frameFromBody(body, nil)
 		// Pass errors / usage / structured tools / reasoning through; only
 		// content is subject to tool-tag hold.
-		if frame.errText != "" && frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
+		if frame.errText != "" {
 			if holding {
 				if err := flushHold(""); err != nil {
 					return err
@@ -105,6 +105,9 @@ func rewriteToolTagFrames(w io.Writer, src io.Reader, allowed map[string]struct{
 			delta := map[string]any{}
 			if frame.reasoning != "" {
 				delta["reasoning_content"] = frame.reasoning
+			}
+			if frame.content != "" {
+				delta["content"] = frame.content
 			}
 			if decoded != nil {
 				delta["tool_calls"] = decoded

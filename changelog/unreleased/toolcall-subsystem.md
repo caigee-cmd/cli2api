@@ -1,0 +1,13 @@
+### English
+
+- Add a provider-neutral tool-call contract shared by Chat Completions, Anthropic Messages, and Responses. Tool declarations, `tool_choice`, parallel limits, argument parsing, call identity, terminal state, and finish reasons are validated once instead of per adapter.
+- Reject malformed, truncated, or undeclared tool calls before any success frame or buffered assistant message is written. A partial argument buffer, a violated `required`/`named`/`none` choice, or a missing terminal frame now becomes a structured error.
+- Route tool requests only to providers that can enforce the requested choice, strict schema, and `parallel_tool_calls: false`. Plain and aggregation routing share the same gate, so an incapable member is skipped before an account is reserved.
+- Fix provider dialects: stable call IDs in WorkBuddy/Trae, native Devin `tool_choice`, Qoder error and same-frame text preservation, MiniMaxCode block-index arguments, Codex/Meta failure and tool terminal mapping, Zhipu/Kimi/OpenCode terminal checks, and OpenCode choice mapping across Chat, Messages, and Responses.
+
+### 中文
+
+- 新增统一于 Chat Completions、Anthropic Messages 和 Responses 的供应商无关工具调用契约。工具声明、`tool_choice`、并行限制、参数解析、调用身份、终态和结束原因只校验一次，不再由各适配器各自实现。
+- 在写出任何成功帧或缓冲的成功消息之前拒绝非法、截断或未声明的工具调用。参数只写了一半、`required`/`named`/`none` 选择未满足、缺少终止帧，都会变成结构化错误。
+- 只有能兑现所选 choice、严格 schema 和 `parallel_tool_calls: false` 的供应商才会被普通路由和聚合路由选中，能力不足的成员在占槽之前即被跳过。
+- 修正供应商方言：WorkBuddy/Trae 的稳定调用 ID、Devin 原生 `tool_choice`、Qoder 错误帧与同帧文本、MiniMaxCode 按块索引绑定参数、Codex/Meta 失败与工具终态映射、Zhipu/Kimi/OpenCode 终止帧校验，以及 OpenCode 在三种协议下的 choice 映射。

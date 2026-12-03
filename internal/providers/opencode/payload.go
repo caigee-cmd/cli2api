@@ -393,7 +393,7 @@ func anthropicToolChoice(raw json.RawMessage, parallel *bool) (map[string]any, b
 		if json.Unmarshal(raw, &text) == nil {
 			switch strings.ToLower(strings.TrimSpace(text)) {
 			case "none":
-				return nil, false
+				choice["type"] = "none"
 			case "required", "any":
 				choice["type"] = "any"
 			case "auto":
@@ -405,10 +405,13 @@ func anthropicToolChoice(raw json.RawMessage, parallel *bool) (map[string]any, b
 				typ, _ := object["type"].(string)
 				switch strings.ToLower(strings.TrimSpace(typ)) {
 				case "none":
-					return nil, false
-				case "function":
+					choice["type"] = "none"
+				case "function", "custom":
 					function, _ := object["function"].(map[string]any)
 					name, _ := function["name"].(string)
+					if name == "" {
+						name, _ = object["name"].(string)
+					}
 					if name = strings.TrimSpace(name); name != "" {
 						choice["type"] = "tool"
 						choice["name"] = name
@@ -423,7 +426,7 @@ func anthropicToolChoice(raw json.RawMessage, parallel *bool) (map[string]any, b
 		}
 		return map[string]any{"type": "auto", "disable_parallel_tool_use": true}, true
 	}
-	if parallelDisabled {
+	if parallelDisabled && choice["type"] != "none" {
 		choice["disable_parallel_tool_use"] = true
 	}
 	return choice, true
@@ -437,7 +440,7 @@ func responseToolChoice(raw json.RawMessage) (any, bool) {
 	if json.Unmarshal(raw, &text) == nil {
 		switch strings.ToLower(strings.TrimSpace(text)) {
 		case "none":
-			return nil, false
+			return "none", true
 		case "required", "any":
 			return "required", true
 		case "auto":
@@ -450,15 +453,18 @@ func responseToolChoice(raw json.RawMessage) (any, bool) {
 		return nil, true
 	}
 	typ, _ := object["type"].(string)
-	if strings.EqualFold(typ, "function") {
+	if strings.EqualFold(typ, "function") || strings.EqualFold(typ, "custom") {
 		function, _ := object["function"].(map[string]any)
 		name, _ := function["name"].(string)
+		if name == "" {
+			name, _ = object["name"].(string)
+		}
 		if name = strings.TrimSpace(name); name != "" {
 			return map[string]any{"type": "function", "name": name}, true
 		}
 	}
 	if strings.EqualFold(typ, "none") {
-		return nil, false
+		return "none", true
 	}
 	return nil, true
 }

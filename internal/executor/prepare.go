@@ -16,6 +16,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -113,6 +114,9 @@ type RouteInput struct {
 	SessionKey       string
 	AllowedProviders []string
 	AggregatePlan    *AggregatePlan
+	// Tooling is the canonical tool declaration for this attempt. A zero
+	// request means the client declared no executable tools.
+	Tooling toolcall.Request
 	// RequireModelAlias prevents an alias-only key from taking another
 	// account’s identically named catalog model.
 	RequireModelAlias bool
@@ -142,6 +146,7 @@ func routeInputFromContext(ctx context.Context, req translate.ChatRequest, prefe
 		SessionKey:       sessionKey,
 		AllowedProviders: append([]string(nil), allowedProvidersFrom(ctx)...),
 		AggregatePlan:    aggregatePlanFrom(ctx),
+		Tooling:          toolingFromRequest(req),
 	}
 }
 
@@ -274,6 +279,15 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	if sessionKey == "" && in.NativeRequest != nil {
 		sessionKey = NativeSessionKeyFor(in.NativeRequest, in.Identity)
 	}
+	tooling, toolingErr := canonicalTooling(request, in.NativeRequest)
+	if toolingErr != nil {
+		return PreparedRequest{}, toolingErr
+	}
+	if tooling.HasTools() && prefer != "" && e.Pool != nil {
+		if pinned, found := e.Pool.ByID(prefer); found && !e.itemSupportsTooling(pinned, request.Model, tooling) {
+			return PreparedRequest{}, toolCapabilityError(itemProvider(pinned), request.Model, tooling)
+		}
+	}
 	// Sharding is a fallback for requests that have no conversation id and
 	// no content seed (a one-shot with no user anchor). It must not replace
 	// ContentSessionSeed: that fingerprint already pins one chat to one
@@ -310,6 +324,7 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		AllowedProviders:  append([]string(nil), effectiveAllow...),
 		AggregatePlan:     aggregatePlan,
 		RequireModelAlias: requireModelAlias,
+		Tooling:           tooling,
 	}
 	// Request ID and the provider-facing conversation are transport metadata,
 	// not a second source of routing constraints.

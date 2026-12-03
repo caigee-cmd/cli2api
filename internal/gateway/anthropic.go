@@ -12,6 +12,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -88,6 +89,13 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicCompatibilityError(w, err)
 		return
 	}
+	turn, canonicalErr := canonicalNonStreamTurn(execution.Route.Tooling, result)
+	if canonicalErr != nil {
+		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusError, 0, nil, canonicalErr, result.AttemptCount, result.ReasoningLevel)
+		h.finalizeExecution(execution)
+		writeToolCallResultError(w, canonicalErr)
+		return
+	}
 	stats := &StreamRelayStats{
 		PromptTokens: ptrInt(result.PromptTokens), CompletionTokens: ptrInt(result.CompletionTokens),
 		CacheReadTokens: result.CacheReadTokens, CacheWriteTokens: result.CacheWriteTokens,
@@ -95,7 +103,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		ConsumedCredits: result.ConsumedCredits, Model: result.Model,
 		UpstreamTerminal: "done", RequestState: "sent",
 	}
-	if writeErr := writeJSONResult(w, http.StatusOK, anthropicMessageResponse(execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), result.Content, result.Reasoning, decodeOpenAIToolCalls(result.ToolCalls), result.FinishReason, result.PromptTokens, result.CompletionTokens, result.CacheReadTokens, result.CacheWriteTokens)); writeErr != nil {
+	if writeErr := writeJSONResult(w, http.StatusOK, anthropicMessageResponse(execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), turn.Text, turn.Reasoning, canonicalProxyToolCalls(turn), toolcall.RenderChat(turn).FinishReason, result.PromptTokens, result.CompletionTokens, result.CacheReadTokens, result.CacheWriteTokens)); writeErr != nil {
 		stats.DownstreamTerminal, stats.FlushState = "error", "error"
 		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusCanceled, 0, stats, writeErr, result.AttemptCount, result.ReasoningLevel)
 		h.finalizeExecution(execution)
@@ -127,7 +135,7 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 		return
 	}
 	writer := compatibilityStreamWriter(w)
-	stats, relayErr := RelayAnthropicStream(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model))
+	stats, relayErr := RelayAnthropicStream(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.Route.Tooling)
 	stats.RequestState = upstream.RequestState
 	status := streamLogStatus(relayErr, stats, r.Context().Err() != nil)
 	h.recordStreamDiagnostic(execution.RequestID, upstream.Response, execution.Started, stats, relayErr, r.Context().Err())
@@ -240,10 +248,11 @@ func anthropicMessageResponse(requestID, model, content, reasoning string, toolC
 		blocks = append(blocks, map[string]any{"type": "text", "text": content})
 	}
 	for _, call := range toolCalls {
-		arguments, _ := translate.NormalizeToolCallArguments(call.Arguments)
-		input := json.RawMessage(arguments)
-		if !json.Valid(input) {
+		var input json.RawMessage
+		if call.Arguments == "" {
 			input = json.RawMessage(`{}`)
+		} else {
+			input = json.RawMessage(call.Arguments)
 		}
 		blocks = append(blocks, map[string]any{"type": "tool_use", "id": call.ID, "name": call.Name, "input": input})
 	}

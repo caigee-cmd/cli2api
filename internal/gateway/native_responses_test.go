@@ -2,11 +2,44 @@ package gateway
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
+
+func TestRelayNativeResponsesStreamReplacesInvalidToolTerminal(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]`)
+	request, err := toolcall.ParseRequest(toolcall.ProtocolResponses, tools, json.RawMessage(`"required"`), nil, toolcall.RepairSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := strings.Join([]string{
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":"}}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":"}]}}`,
+		``,
+	}, "\n")
+	var out bytes.Buffer
+	stats, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), nil, request)
+	if err == nil {
+		t.Fatal("invalid native tool terminal must fail")
+	}
+	if stats.FinishReason != "error" || stats.DownstreamTerminal != "error" {
+		t.Fatalf("stats = %+v", stats)
+	}
+	got := out.String()
+	if strings.Contains(got, "response.completed") {
+		t.Fatalf("success terminal was written for invalid tool output: %s", got)
+	}
+	if !strings.Contains(got, "event: error") {
+		t.Fatalf("structured terminal error missing: %s", got)
+	}
+}
 
 func TestRelayNativeResponsesStreamPassthrough(t *testing.T) {
 	upstream := strings.Join([]string{

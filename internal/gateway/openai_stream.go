@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 )
 
 const maxSSELineSize = 16 * 1024 * 1024
@@ -115,7 +115,7 @@ func (e *StreamRelayWriteError) Unwrap() error {
 	return e.err
 }
 
-func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelayStats, returnErr error) {
+func RelayOpenAIStream(w http.ResponseWriter, body io.Reader, requests ...toolcall.Request) (stats StreamRelayStats, returnErr error) {
 	body, stopFirstFrame := guardFirstFrame(body)
 	defer stopFirstFrame()
 	countedBody := &countingReader{reader: body}
@@ -128,7 +128,12 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 	scanner := bufio.NewScanner(countedBody)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
 	var frame []string
-	normalizer := newOpenAIToolNormalizer()
+	normalizer := newOpenAIToolNormalizer(requests...)
+	defer func() {
+		if normalizer.canonical != nil && normalizer.canonicalErr == nil {
+			stats.FinishReason = normalizer.canonicalFinishReason()
+		}
+	}()
 	argsFlushed := false
 
 	flushToolArguments := func() error {
@@ -137,11 +142,12 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 		}
 		argsFlushed = true
 		frames := normalizer.flushFrames()
+		if normalizer.canonicalErr != nil {
+			_ = writeStructuredStreamError(writer, normalizer.canonicalErr)
+			return normalizer.canonicalErr
+		}
 		if len(frames) == 0 {
 			return nil
-		}
-		if normalizer.changed {
-			log.Printf("tool call arguments normalized stream=chat_completion calls=%d finish_reason=%q", len(frames), normalizer.finish)
 		}
 		for _, payload := range frames {
 			encoded, err := json.Marshal(payload)
@@ -211,6 +217,9 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 						if normalizer.finish != "" {
 							if err := flushToolArguments(); err != nil {
 								return err
+							}
+							if normalizer.canonical != nil {
+								stats.FinishReason = normalizer.canonicalFinishReason()
 							}
 						}
 					}

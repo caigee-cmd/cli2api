@@ -5,13 +5,18 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 )
 
 func feedChunks(t *testing.T, chunks ...string) *streamedChatOutput {
 	t.Helper()
-	output := &streamedChatOutput{}
+	output := &streamedChatOutput{canonical: toolcall.NewReducer(toolcall.Request{})}
 	for _, chunk := range chunks {
 		output.add([]byte(chunk))
+	}
+	if err := output.finalize("done"); err != nil {
+		t.Fatal(err)
 	}
 	return output
 }
@@ -43,11 +48,11 @@ func TestStreamHandlesCumulativeArguments(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("calls = %d, want 1: %+v", len(calls), calls)
 	}
-	if calls[0].Arguments != `{"path":"a.go","body":"x"}` {
+	if calls[0].Arguments != `{"body":"x","path":"a.go"}` {
 		t.Fatalf("arguments = %q", calls[0].Arguments)
 	}
-	if normalizeProxyToolCallArguments(calls) {
-		t.Fatal("valid arguments should not be reported as changed")
+	if !json.Valid([]byte(calls[0].Arguments)) {
+		t.Fatalf("arguments not valid JSON: %q", calls[0].Arguments)
 	}
 }
 
@@ -110,7 +115,7 @@ func TestStreamSameToolTwiceStaysSeparate(t *testing.T) {
 	}
 }
 
-func TestRelayOpenAIStreamNormalizesFragmentedToolArguments(t *testing.T) {
+func TestRelayOpenAIStreamRejectsTruncatedToolArguments(t *testing.T) {
 	body := strings.Join([]string{
 		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":"}}]}}]}`,
 		"",
@@ -125,71 +130,20 @@ func TestRelayOpenAIStreamNormalizesFragmentedToolArguments(t *testing.T) {
 	}, "\n")
 	recorder := httptest.NewRecorder()
 	stats, err := RelayOpenAIStream(recorder, strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("expected a truncated tool argument to fail the turn")
 	}
-	if !stats.SawDone {
-		t.Fatalf("stats=%+v", stats)
+	if stats.DownstreamDone {
+		t.Fatalf("a failed tool turn must not report downstream success: %+v", stats)
 	}
-	var arguments []string
-	for _, line := range strings.Split(recorder.Body.String(), "\n") {
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			continue
-		}
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					ToolCalls []struct {
-						Function struct {
-							Arguments string `json:"arguments"`
-						} `json:"function"`
-					} `json:"tool_calls"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
-		if json.Unmarshal([]byte(payload), &chunk) != nil {
-			continue
-		}
-		for _, choice := range chunk.Choices {
-			for _, call := range choice.Delta.ToolCalls {
-				arguments = append(arguments, call.Function.Arguments)
-			}
-		}
+	bodyText := recorder.Body.String()
+	if !strings.Contains(bodyText, `"error"`) {
+		t.Fatalf("expected an in-stream error frame, got:\n%s", bodyText)
 	}
-	if len(arguments) != 1 {
-		t.Fatalf("expected exactly one arguments frame, got %d: %#v", len(arguments), arguments)
+	if strings.Contains(bodyText, "data: [DONE]") {
+		t.Fatalf("a failed tool turn must not synthesize [DONE]:\n%s", bodyText)
 	}
-	// The body field was cut mid-string, so it is dropped rather than padded
-	// into a plausible-looking value; everything the model finished survives.
-	if arguments[0] != `{"path":"a.go"}` {
-		t.Fatalf("arguments = %q", arguments[0])
-	}
-	if !json.Valid([]byte(arguments[0])) {
-		t.Fatalf("arguments not valid JSON: %q", arguments[0])
-	}
-}
-
-func TestNormalizeRepairsFormattingDamage(t *testing.T) {
-	calls := []proxyToolCall{{ID: "call_1", Name: "write_file", Arguments: `{"path":"a.go",`}}
-	if !normalizeProxyToolCallArguments(calls) {
-		t.Fatal("expected repair to be reported")
-	}
-	if !json.Valid([]byte(calls[0].Arguments)) {
-		t.Fatalf("arguments not valid after normalize: %q", calls[0].Arguments)
-	}
-}
-
-func TestNormalizeTruncatedArgumentsNeverFails(t *testing.T) {
-	calls := []proxyToolCall{{ID: "call_1", Name: "run_command", Arguments: `{"cmd":"rm -rf /tmp/fo`}}
-	if !normalizeProxyToolCallArguments(calls) {
-		t.Fatal("expected normalize to change truncated arguments")
-	}
-	if !json.Valid([]byte(calls[0].Arguments)) {
-		t.Fatalf("arguments still invalid: %q", calls[0].Arguments)
-	}
-	// The unfinished command must not survive as a runnable string.
-	if strings.Contains(calls[0].Arguments, "rm -rf") {
-		t.Fatalf("truncated command leaked into arguments: %q", calls[0].Arguments)
+	if strings.Contains(bodyText, `"path"`) || strings.Contains(bodyText, `"body"`) {
+		t.Fatalf("partial arguments leaked to the client:\n%s", bodyText)
 	}
 }
