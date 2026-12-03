@@ -60,6 +60,7 @@ func (c *Client) Adapter() providers.Adapter {
 		Classifier:   classifier{},
 		ImportExport: importer{store: c.store},
 		Prober:       c,
+		Overage:      c,
 	}
 }
 

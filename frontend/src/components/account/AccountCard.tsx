@@ -23,6 +23,7 @@ import {
 import gsap from 'gsap'
 import { ProviderMark } from '@/components/ProviderMark'
 import { CompactSwitch } from '@/components/ui/CompactSwitch'
+import { KiroOverageRow } from '@/components/account/KiroOverageRow'
 import { QuotaMeter } from '@/components/account/QuotaMeter'
 import { RuntimeMeter } from '@/components/account/RuntimeMeter'
 import {
@@ -30,12 +31,13 @@ import {
   checkedInToday,
   cooldownLabel,
   modelCooldownEntries,
+  quotaHasMeter,
   type AccountRow,
 } from '@/lib/account'
 import { accountProviderLabel } from '@/lib/provider'
 import { copyText } from '@/lib/clipboard'
 
-export type AccountBusyKind = 'create' | 'import' | 'device' | 'pat' | 'callback' | 'rewarm' | 'refresh' | 'toggle' | 'delete' | 'export' | 'settings' | 'checkin' | 'student-credit'
+export type AccountBusyKind = 'create' | 'import' | 'device' | 'pat' | 'callback' | 'rewarm' | 'refresh' | 'toggle' | 'delete' | 'export' | 'settings' | 'checkin' | 'student-credit' | 'overage-pull' | 'overage-switch'
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
 
@@ -92,6 +94,8 @@ type Props = {
   onEdit: () => void
   onToggleAuthPanel: () => void
   onViewModels: () => void
+  onPullOverage?: () => void
+  onToggleOverage?: (enabled: boolean) => void
 }
 
 function quotaPlaceholder(state: ReturnType<typeof accountState>, provider: string, region: string, t: Translate) {
@@ -143,6 +147,8 @@ export function AccountCard({
   onEdit,
   onToggleAuthPanel,
   onViewModels,
+  onPullOverage,
+  onToggleOverage,
 }: Props) {
   const chipRef = useRef<HTMLSpanElement>(null)
   const authRef = useRef<HTMLElement>(null)
@@ -337,7 +343,7 @@ export function AccountCard({
       <Card.Content className="gap-1.5 px-4 pb-3">
         <RuntimeMeter state={state} stateCopy={stateCopy} t={t} />
 
-        {account.quota ? (
+        {quotaHasMeter(account.quota) && account.quota ? (
           <QuotaMeter
             quota={account.quota}
             t={t}
@@ -350,6 +356,17 @@ export function AccountCard({
             provider={account.provider}
           />
         ) : <span className="text-caption text-foreground/65">{quotaPlaceholder(state, account.provider || '', region, t)}</span>}
+
+        {account.provider === 'kiro' && onPullOverage && onToggleOverage ? (
+          <KiroOverageRow
+            quota={account.quota}
+            pulling={busyKind === 'overage-pull'}
+            switching={busyKind === 'overage-switch'}
+            t={t}
+            onPull={onPullOverage}
+            onToggle={onToggleOverage}
+          />
+        ) : null}
 
         {lastError ? (
           <Tooltip>

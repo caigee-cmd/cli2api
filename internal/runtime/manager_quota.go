@@ -117,6 +117,13 @@ func quotaSnapshotFromInfo(info *providers.QuotaInfo) *QuotaSnapshot {
 	if info.ProviderID == "codex" || info.ProviderID == "kiro" || info.ProviderID == "minimaxcode" {
 		quota.Plan = strings.TrimSpace(info.Plan)
 	}
+	if info.ProviderID == "kiro" && info.Overage != nil {
+		quota.OverageStatus = info.Overage.Status
+		quota.OverageCapability = info.Overage.Capability
+		quota.OverageCap = info.Overage.Cap
+		quota.OverageRate = info.Overage.Rate
+		quota.OverageCurrent = info.Overage.Current
+	}
 	return quota
 }
 

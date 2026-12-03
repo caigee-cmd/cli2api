@@ -286,7 +286,11 @@ func (c *Client) postProfilePage(ctx context.Context, client *http.Client, cred 
 }
 
 func (c *Client) fetchUsage(ctx context.Context, client *http.Client, cred Credential) (usageLimits, error) {
-	endpoint := codeWhispererBase(cred) + "/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true"
+	return c.fetchUsageFrom(ctx, client, cred, codeWhispererBase(cred))
+}
+
+func (c *Client) fetchUsageFrom(ctx context.Context, client *http.Client, cred Credential, base string) (usageLimits, error) {
+	endpoint := strings.TrimRight(base, "/") + "/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true"
 	endpoint = withProfileQuery(endpoint, cred.requestProfileArn())
 	body, err := c.getJSON(ctx, client, cred, endpoint)
 	if err != nil {
@@ -370,9 +374,10 @@ func quotaFromUsage(usage usageLimits, fetchedAt time.Time) *providers.QuotaInfo
 	if breakdown != nil && !strings.EqualFold(breakdown.ResourceType, "CREDIT") {
 		unit = firstNonEmpty(strings.TrimSpace(breakdown.Unit), strings.TrimSpace(breakdown.Currency), "credits")
 	}
+	overage := snapshotFromUsage(usage, fetchedAt)
 	info := &providers.QuotaInfo{
 		Unit: unit, FetchedAt: fetchedAt.Format(time.RFC3339), ProviderID: "kiro",
-		Plan: subscriptionPlan(usage),
+		Plan: subscriptionPlan(usage), Overage: &overage,
 	}
 	if breakdown != nil {
 		info.Used = breakdown.used()
