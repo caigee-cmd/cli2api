@@ -141,17 +141,12 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
   if (windows.length > 0) {
     return (
       <div ref={rootRef} className="account-quota-windows flex w-full min-w-0 flex-col gap-3">
-        {isCodeArts && (
-          <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-caption">
-            <div className="text-muted">
-              {periodEndDate && <div>{t('quotaPeriodEndDate', { date: periodEndDate })}</div>}
-              {quota.expiring_soon_credits != null && (
-                <div className="tabular-nums">{t('quotaExpiringSoonCredits', { amount: quota.expiring_soon_credits })}</div>
-              )}
-            </div>
-            <a href="https://codearts.huaweicloud.com/portal/" target="_blank" rel="noopener noreferrer" className="text-foreground underline underline-offset-2">
-              {t('codeArtsConsole')}
-            </a>
+        {isCodeArts && (periodEndDate || quota.expiring_soon_credits != null) && (
+          <div className="text-caption text-muted">
+            {periodEndDate && <div>{t('quotaPeriodEndDate', { date: periodEndDate })}</div>}
+            {quota.expiring_soon_credits != null && (
+              <div className="tabular-nums">{t('quotaExpiringSoonCredits', { amount: quota.expiring_soon_credits })}</div>
+            )}
           </div>
         )}
         {plan ? (

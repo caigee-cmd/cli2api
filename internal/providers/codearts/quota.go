@@ -210,7 +210,7 @@ func parseStatistics(raw []byte) (statistics, error) {
 			continue
 		}
 		// The total already includes gift credits. The statistics API gives
-		// an expiring amount without an individual grant date or time horizon.
+		// the amount expiring within seven days, without individual grant dates.
 		if name == "usageTotalPackageCredit" && metric.ExpiringSoonCredits != nil && *metric.ExpiringSoonCredits >= 0 {
 			out.ExpiringSoonCredits = metric.ExpiringSoonCredits
 		}
