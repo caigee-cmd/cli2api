@@ -1,8 +1,8 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Card } from '@heroui/react'
 import { ArrowUpRight, CaretRight } from '@phosphor-icons/react'
-import type { LiveSnapshot, LiveSticky } from '@/api/live'
+import { liveQueueKey, type LiveSnapshot, type LiveSticky } from '@/api/live'
 import {
   applyLiveProjection,
   cloneMockInflight,
@@ -43,7 +43,7 @@ type T = (key: string, vars?: Record<string, string | number>) => string
  * Mock tick only when the demo switch is on and live is null.
  * Pause, concurrency, and cancel stay off: the gateway does not expose them.
  */
-export function InflightLiveCard({
+function InflightLiveCardInner({
   t,
   snapshot,
   live = null,
@@ -86,7 +86,6 @@ export function InflightLiveCard({
   )
   const [useMockFallback, setUseMockFallback] = useState(false)
   const [sticky, setSticky] = useState<LiveSticky | null>(null)
-  const [clockMs, setClockMs] = useState(() => Date.now())
   const snap = controlled ? snapshot! : liveSnap
   const viewingSessionRef = useRef(false)
 
@@ -106,7 +105,6 @@ export function InflightLiveCard({
     if (live !== null) {
       setUseMockFallback(false)
       setSticky(live.sticky)
-      setClockMs(Date.now())
       setLiveSnap((prev) => {
         const base = !viewingSessionRef.current
           ? { ...cloneMockInflight(prev), waitP95Ms: 1, totals: { done: 0, failed: 0 } }
@@ -152,32 +150,11 @@ export function InflightLiveCard({
     }
   }, [controlled, expanded, useMockFallback, mockDemoEnabled, live, mockPace])
 
-  useEffect(() => {
-    if (!expanded) return
-    if (prefersReducedMotion()) {
-      setClockMs(Date.now())
-      return
-    }
-    let raf = 0
-    let last = 0
-    let alive = true
-    const step = (now: number) => {
-      if (!alive) return
-      if (!document.hidden && now - last >= 150) {
-        last = now
-        setClockMs(Date.now())
-      }
-      raf = requestAnimationFrame(step)
-    }
-    setClockMs(Date.now())
-    raf = requestAnimationFrame(step)
-    return () => {
-      alive = false
-      cancelAnimationFrame(raf)
-    }
-  }, [expanded])
-
-  const model = useInflightQueueModel(snap, clockMs, expanded, t('inflightSticky'))
+  // Snapshot time only. A 150ms clock re-rendered this card, the queue model,
+  // and the depth chart on every tick and froze the tab under live traffic.
+  // AgentQueue paints elapsed labels on the frame clock without setState.
+  const modelNow = snap.generatedAt
+  const model = useInflightQueueModel(snap, modelNow, expanded, t('inflightSticky'))
   const labels = useMemo<Partial<AgentQueueLabels>>(() => ({
     waiting: t('inflightWaiting'),
     running: t('inflightRunning'),
@@ -311,7 +288,7 @@ export function InflightLiveCard({
             embedded={!bare}
             jobs={model.jobs}
             workers={model.workers}
-            now={clockMs}
+            now={modelNow}
             rateLimits={model.rateLimits}
             backpressure={snap.backpressure}
             totals={snap.totals}
@@ -323,3 +300,21 @@ export function InflightLiveCard({
     </Card>
   )
 }
+
+/** Skip the queue rebuild when the poll only moved the clock or the rpm.
+ * A real enter, leave, or slot change still renders, so the CSS flight plays. */
+export const InflightLiveCard = memo(InflightLiveCardInner, (prev, next) => {
+  if (
+    prev.t !== next.t
+    || prev.snapshot !== next.snapshot
+    || prev.expanded !== next.expanded
+    || prev.onExpandedChange !== next.onExpandedChange
+    || prev.defaultExpanded !== next.defaultExpanded
+    || prev.forceMockDemo !== next.forceMockDemo
+    || prev.mockPace !== next.mockPace
+    || prev.bare !== next.bare
+  ) return false
+  if (prev.live === next.live) return true
+  if (!prev.live || !next.live) return false
+  return liveQueueKey(prev.live) === liveQueueKey(next.live)
+})

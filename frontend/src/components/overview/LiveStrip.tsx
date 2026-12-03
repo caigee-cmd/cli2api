@@ -1,5 +1,5 @@
 import type { LiveSnapshot } from '@/api/live'
-import type { LiveSample } from '@/hooks/useLive'
+import { useLiveFrame, type LiveSample } from '@/hooks/useLive'
 import { LiveSparkline } from '@/components/overview/LiveSparkline'
 
 type T = (key: string, vars?: Record<string, string | number>) => string
@@ -64,6 +64,48 @@ export function LiveStrip({
       <span className="inline-flex flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
         {t('liveTrace')}
         <LiveSparkline samples={samples} capacity={capacity} label={t('liveTrace')} />
+      </span>
+    </div>
+  )
+}
+
+/** Pool summary cell. Subscribes on its own so the charts below do not. */
+export function LivePoolInFlight({ fallback }: { fallback: number }) {
+  const live = useLiveFrame()
+  const inFlight = live?.in_flight ?? fallback
+  return (
+    <>
+      <span className="mono text-section font-semibold">{inFlight}</span>
+      {inFlight ? <span className="status-dot" data-state="ok" /> : null}
+    </>
+  )
+}
+
+/** One account's live concurrency. Falls back to the last overview row. */
+export function AccountInFlight({
+  id,
+  fallbackInFlight,
+  fallbackMax,
+  label,
+  saturatedLabel,
+}: {
+  id: string
+  fallbackInFlight: number
+  fallbackMax: number
+  label: string
+  saturatedLabel: string
+}) {
+  const live = useLiveFrame()
+  const row = live?.accounts.find((account) => account.id === id)
+  const inFlight = row?.in_flight ?? fallbackInFlight
+  const max = row?.max_inflight || fallbackMax || 4
+  const saturated = inFlight >= max
+  return (
+    <div className="flex items-center gap-1.5" title={saturated ? saturatedLabel : label} data-testid="account-inflight">
+      <span className="text-caption text-muted sm:hidden">{label}</span>
+      <span className={`mono text-caption tabular ${saturated ? 'text-warning' : 'text-muted'}`}>{inFlight}/{max}</span>
+      <span className="inline-block h-[2px] w-10 overflow-hidden rounded-[1px] bg-separator">
+        <span className={`block h-full ${saturated ? 'bg-warning' : 'bg-foreground/50'}`} style={{ width: `${Math.min(100, max > 0 ? (inFlight / max) * 100 : 0)}%` }} />
       </span>
     </div>
   )

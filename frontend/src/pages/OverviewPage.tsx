@@ -31,7 +31,7 @@ import { fetchAccounts, fetchModels } from '@/api/overview'
 import { formatBytes, formatCompact, formatLatency, formatPercent } from '@/lib/format'
 import { accountProviderFamilyLabel, accountProviderLabel } from '@/lib/provider'
 import { ProviderMark } from '@/components/ProviderMark'
-import { LiveStrip } from '@/components/overview/LiveStrip'
+import { AccountInFlight, LivePoolInFlight, LiveStrip } from '@/components/overview/LiveStrip'
 import { InflightLiveCard } from '@/components/overview/InflightLiveCard'
 import { LIVE_POLL_EXPANDED_MS, LIVE_POLL_MS, useLive } from '@/hooks/useLive'
 
@@ -129,6 +129,26 @@ function quotaTone(percentage?: number, exceeded?: boolean) {
   return 'ok'
 }
 
+function OverviewLive({
+  t,
+  expanded,
+  onExpandedChange,
+}: {
+  t: (key: string, vars?: Record<string, string | number>) => string
+  expanded: boolean
+  onExpandedChange: (open: boolean) => void
+}) {
+  const { live, samples } = useLive({
+    intervalMs: expanded ? LIVE_POLL_EXPANDED_MS : LIVE_POLL_MS,
+  })
+  return (
+    <>
+      <LiveStrip live={live} samples={samples} t={t} onConcurrencyClick={() => onExpandedChange(true)} />
+      <InflightLiveCard t={t} expanded={expanded} onExpandedChange={onExpandedChange} live={expanded ? live : null} />
+    </>
+  )
+}
+
 export function OverviewPage() {
   const { lang, t } = useI18n()
   const { overview, loading, error } = useOverview()
@@ -147,16 +167,11 @@ export function OverviewPage() {
   const [now, setNow] = useState(() => Date.now())
   const [inflightOpen, setInflightOpen] = useState(false)
   const [coolingOpen, setCoolingOpen] = useState(false)
-  const { live, samples: liveSamples } = useLive({
-    intervalMs: inflightOpen ? LIVE_POLL_EXPANDED_MS : LIVE_POLL_MS,
-  })
-  const liveById = new Map((live?.accounts ?? []).map((item) => [item.id, item]))
 
   const proxyOk = Boolean(overview?.proxy?.ok)
   const workerOk = Boolean(overview?.worker?.ok)
   const readyAccounts = overview?.worker?.ready_count ?? 0
   const hotAccounts = overview?.worker?.hot_count ?? 0
-  const inFlight = live?.in_flight ?? overview?.worker?.in_flight ?? 0
   const traffic = stats ?? EMPTY_STATS
   const chartLabels = useMemo(() => ({
     requests: t('chartMetricRequests'),
@@ -357,9 +372,7 @@ export function OverviewPage() {
 
       {error ? <PageAlert title={t('failedOverview', { msg: error })} /> : null}
 
-      <LiveStrip live={live} samples={liveSamples} t={t} onConcurrencyClick={() => setInflightOpen(true)} />
-
-      <InflightLiveCard t={t} expanded={inflightOpen} onExpandedChange={setInflightOpen} live={inflightOpen ? live : null} />
+      <OverviewLive t={t} expanded={inflightOpen} onExpandedChange={setInflightOpen} />
 
       <BlurCrossfade id={stats ? frameKey : 'loading'} busy={statsPending}>
       <div className="space-y-5 sm:space-y-4">
@@ -479,14 +492,20 @@ export function OverviewPage() {
             {[
               [t('ready'), readyAccounts, 'ok'],
               [t('hot'), hotAccounts, hotAccounts ? 'ok' : ''],
-              [t('inFlight'), inFlight, inFlight ? 'ok' : ''],
+              [t('inFlight'), 'live', ''],
               [t('statsAffinityHit'), affinityHitRate == null ? '—' : formatPercent(affinityHitRate), '', affinity ? t('statsAffinityHint', { hits: affinity.hits ?? 0, misses: affinity.misses ?? 0, bindings: affinity.bindings ?? 0 }) : ''],
             ].map(([label, value, state, hint]) => (
               <div key={String(label)} className="px-4 py-3 sm:py-2.5" title={hint ? String(hint) : undefined}>
                 <div className="text-caption text-muted">{label}</div>
                 <div className="mt-1.5 flex items-center gap-2 sm:mt-1">
-                  <span className="mono text-section font-semibold">{value}</span>
-                  {state ? <span className="status-dot" data-state={state} /> : null}
+                  {value === 'live' ? (
+                    <LivePoolInFlight fallback={overview?.worker?.in_flight ?? 0} />
+                  ) : (
+                    <>
+                      <span className="mono text-section font-semibold">{value}</span>
+                      {state ? <span className="status-dot" data-state={state} /> : null}
+                    </>
+                  )}
                 </div>
               </div>
             ))}
@@ -518,10 +537,6 @@ export function OverviewPage() {
             ) : poolAccounts.map((account) => {
               const quota = account.quota
               const tone = quotaTone(quota?.percentage, quota?.exceeded)
-              const liveRow = liveById.get(account.id)
-              const rowInFlight = liveRow?.in_flight ?? account.in_flight ?? account.inFlight ?? 0
-              const rowMax = liveRow?.max_inflight || account.max_inflight || 4
-              const rowSaturated = rowInFlight >= rowMax
               return (
                 <div key={account.id} className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:gap-3 sm:py-2.5">
                   <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
@@ -539,13 +554,13 @@ export function OverviewPage() {
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pl-6 sm:shrink-0 sm:pl-0">
-                    <div className="flex items-center gap-1.5" title={rowSaturated ? t('liveSaturated') : t('inFlight')} data-testid="account-inflight">
-                      <span className="text-caption text-muted sm:hidden">{t('inFlight')}</span>
-                      <span className={`mono text-caption tabular ${rowSaturated ? 'text-warning' : 'text-muted'}`}>{rowInFlight}/{rowMax}</span>
-                      <span className="inline-block h-[2px] w-10 overflow-hidden rounded-[1px] bg-separator">
-                        <span className={`block h-full ${rowSaturated ? 'bg-warning' : 'bg-foreground/50'}`} style={{ width: `${Math.min(100, (rowInFlight / rowMax) * 100)}%` }} />
-                      </span>
-                    </div>
+                    <AccountInFlight
+                      id={account.id}
+                      fallbackInFlight={account.in_flight ?? account.inFlight ?? 0}
+                      fallbackMax={account.max_inflight || 4}
+                      label={t('inFlight')}
+                      saturatedLabel={t('liveSaturated')}
+                    />
                     {quota ? (
                       <div className="flex items-center gap-1.5" title={t('quota')}>
                         <span className="text-caption text-muted sm:hidden">{t('quota')}</span>
