@@ -50,10 +50,11 @@ func (m *Manager) SyncOverage(ctx context.Context, accountID string, enabled *bo
 	// PickRoute reads that same object, and an in-place write races with it.
 	quota := cloneQuotaSnapshot(m.quotaFor(syncCtx, accountID))
 	if adapter.Prober != nil {
-		if qerr := m.fetchProviderQuotaErr(syncCtx, accountID, adapter.Prober); qerr == nil {
-			if fresh := cloneQuotaSnapshot(m.quotaFor(syncCtx, accountID)); fresh != nil {
-				quota = fresh
-			}
+		// Probe without publishing. The publishing refresh would keep the
+		// previous switch and emit it before this call stores the status it
+		// just read, so the console would flash the old value.
+		if fresh, qerr := m.fetchProviderQuotaSnapshot(syncCtx, accountID, adapter.Prober, false); qerr == nil && fresh != nil {
+			quota = fresh
 		}
 	}
 	if quota == nil {
@@ -168,17 +169,26 @@ func overageStatusKnown(status string) bool {
 // did not name one. Kiro's scheduled quota read uses the CodeWhisperer host.
 // The switch itself is owned by the Q host, and a CodeWhisperer payload that
 // omits overageConfiguration must not turn a stored ENABLED back into UNKNOWN.
+// Only the status and capability come from prev. A breakdown can carry a
+// fresh billed amount without the switch; those figures stay on next.
+// A refresh with no figures keeps prev's cap, rate, and current.
 // prev and next must not be the same pointer: next is the snapshot about to
 // be stored, and this edits only next.
 func keepStoredOverage(prev, next *accounts.QuotaSnapshot) {
 	if next == nil || prev == nil || prev == next || overageStatusKnown(next.OverageStatus) || !overageStatusKnown(prev.OverageStatus) {
 		return
 	}
-	applyOverageSnapshot(next, providers.OverageSnapshot{
+	snap := providers.OverageSnapshot{
 		Status:     prev.OverageStatus,
 		Capability: prev.OverageCapability,
 		Cap:        prev.OverageCap,
 		Rate:       prev.OverageRate,
 		Current:    prev.OverageCurrent,
-	})
+	}
+	if next.OverageCap > 0 || next.OverageCurrent > 0 {
+		snap.Cap = next.OverageCap
+		snap.Rate = next.OverageRate
+		snap.Current = next.OverageCurrent
+	}
+	applyOverageSnapshot(next, snap)
 }

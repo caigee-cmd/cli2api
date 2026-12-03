@@ -67,6 +67,25 @@ func TestKeepStoredOverageWhenRefreshOmitsSwitch(t *testing.T) {
 	}
 }
 
+func TestKeepStoredOverageKeepsFreshBilledAmount(t *testing.T) {
+	prev := &accounts.QuotaSnapshot{
+		OverageStatus: "ENABLED", OverageCapability: "OVERAGE_CAPABLE",
+		OverageCap: 50, OverageRate: 0.04, OverageCurrent: 12,
+	}
+	next := &accounts.QuotaSnapshot{
+		Used: 100, Total: 100, Remaining: 0, Percentage: 100, Exceeded: true, Unit: "credits",
+		OverageStatus: "UNKNOWN",
+		OverageCap:    50, OverageRate: 0.04, OverageCurrent: 30,
+		Windows: []accounts.QuotaWindow{{
+			ID: "credits", Used: 100, Total: 100, Remaining: 0, Percentage: 100, Exceeded: true, Unit: "credits",
+		}},
+	}
+	keepStoredOverage(prev, next)
+	if next.OverageStatus != "ENABLED" || next.OverageCurrent != 30 || next.Remaining != 20 {
+		t.Fatalf("fresh billed amount overwritten: %+v", next)
+	}
+}
+
 func TestKeepStoredOverageAcceptsExplicitStatus(t *testing.T) {
 	prev := &accounts.QuotaSnapshot{OverageStatus: "ENABLED", OverageCap: 50, OverageCurrent: 12}
 	next := &accounts.QuotaSnapshot{OverageStatus: "DISABLED", OverageCap: 10}

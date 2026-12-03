@@ -271,11 +271,6 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 	return views, nil
 }
 
-// reconcileExpiredCooldown keeps the console projection honest when a
-// persisted "cooling" status outlives its deadline. The status column is only
-// rewritten when pool state changes; a cooldown that simply expires leaves the
-// cached status and its last error behind. The deadline (and any live pool
-// cooldown) is authoritative, so derive the displayed status at read time.
 // markOverageWritable tells the console whether the Kiro switch can be
 // written. The check reads the stored credential only.
 func (m *Manager) markOverageWritable(ctx context.Context, view *AccountView) {
@@ -290,6 +285,11 @@ func (m *Manager) markOverageWritable(ctx context.Context, view *AccountView) {
 	view.OverageWritable = &writable
 }
 
+// reconcileExpiredCooldown keeps the console projection honest when a
+// persisted "cooling" status outlives its deadline. The status column is only
+// rewritten when pool state changes; a cooldown that simply expires leaves the
+// cached status and its last error behind. The deadline (and any live pool
+// cooldown) is authoritative, so derive the displayed status at read time.
 func reconcileExpiredCooldown(view *AccountView, now time.Time) {
 	if view == nil || view.Status != "cooling" {
 		return

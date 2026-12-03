@@ -52,32 +52,43 @@ func (m *Manager) fetchProviderQuota(ctx context.Context, accountID string, prob
 // report that the number could not be refreshed. A quota outage still never
 // flips readiness in persistQuota.
 func (m *Manager) fetchProviderQuotaErr(ctx context.Context, accountID string, prober providers.AccountProber) error {
+	_, err := m.fetchProviderQuotaSnapshot(ctx, accountID, prober, true)
+	return err
+}
+
+// fetchProviderQuotaSnapshot probes credits. publish stores that snapshot
+// and, for Kiro, keeps a confirmed switch the payload omitted. SyncOverage
+// passes publish false: it already holds the switch it just read and writes
+// the quota once, so this probe cannot flash the previous status.
+func (m *Manager) fetchProviderQuotaSnapshot(ctx context.Context, accountID string, prober providers.AccountProber, publish bool) (*QuotaSnapshot, error) {
 	if prober == nil {
-		return nil
+		return nil, nil
 	}
 	release, ok := m.acquireQuotaFetch(ctx, accountID)
 	if !ok {
-		return &QuotaRefreshError{Err: ctx.Err()}
+		return nil, &QuotaRefreshError{Err: ctx.Err()}
 	}
 	defer release()
 	info, err := prober.Quota(ctx, accountID)
 	if err != nil {
-		return &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: %w", accountID, err)}
+		return nil, &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: %w", accountID, err)}
 	}
 	if info == nil || !quotaInfoHasWindows(info) {
-		return &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: empty response", accountID)}
+		return nil, &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: empty response", accountID)}
 	}
 	quota := quotaSnapshotFromInfo(info)
-	if info.ProviderID == "kiro" {
+	if publish && info.ProviderID == "kiro" {
 		m.preserveStoredOverage(ctx, accountID, quota)
 	}
-	m.persistQuota(ctx, accountID, quota)
-	m.clearRecoveredDevinQuota(ctx, accountID, info)
-	return nil
+	if publish {
+		m.persistQuota(ctx, accountID, quota)
+		m.clearRecoveredDevinQuota(ctx, accountID, info)
+	}
+	return quota, nil
 }
 
-// preserveStoredOverage copies a confirmed Kiro switch onto a credit refresh
-// that did not report one.
+// preserveStoredOverage keeps a confirmed Kiro switch on a credit refresh
+// that did not report one. A billed amount already on that refresh stays.
 func (m *Manager) preserveStoredOverage(ctx context.Context, accountID string, quota *QuotaSnapshot) {
 	if m == nil {
 		return
