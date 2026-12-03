@@ -5,6 +5,7 @@
 - Route tool requests only to providers that can enforce the requested choice, strict schema, and `parallel_tool_calls: false`. Plain and aggregation routing share the same gate, so an incapable member is skipped before an account is reserved.
 - A model whose live catalog entry declares `supports_tool_use: false` is excluded from tool routing even when its provider family supports tools.
 - Buffer native Responses tool events until the terminal response passes validation. Validate every buffered tool frame, not only the terminal snapshot: a completed frame with missing arguments is rejected even when the terminal repairs it, and an incomplete turn never releases a tool call.
+- Build one immutable native Responses delivery plan from the visible stream and terminal snapshot. Call identity, tool type, name, completed arguments, output position, `tool_choice`, parallel limits, `required`/`named`/`none`, and call caps must reconcile before any buffered tool suffix is written; stream-only calls, terminal-only calls beyond a streamed set, identity changes, and strict JSON argument defects reject the whole suffix.
 - Render non-stream Chat Completions from the canonical turn, so a truncated turn keeps its text and `finish_reason: length` but never exposes `tool_calls`.
 - Validate buffered Chat and native Responses tool results before recording a dispatch as successful, so an upstream that ignores `tool_choice` becomes a 502 `invalid_upstream_tool_call` attempt error instead of an `ok` record.
 - Write at most one downstream failure terminal for compatibility Messages and Responses streams; when the relay has already written the structured error, the handler no longer appends a second one.
@@ -18,6 +19,7 @@
 - 只有能兑现所选 choice、严格 schema 和 `parallel_tool_calls: false` 的供应商才会被普通路由和聚合路由选中，能力不足的成员在占槽之前即被跳过。
 - 实时目录声明 `supports_tool_use: false` 的模型，即使所属供应商家族支持工具，也不会进入工具路由。
 - 原生 Responses 的工具事件会缓冲到终态校验通过再下发，并校验每一批缓冲帧而不只是终态快照：已完成帧缺少参数时，即使终态补齐也会被拒绝；未完成回合绝不放出工具调用。
+- 原生 Responses 在落盘前生成唯一不可变的交付计划，把流中可见调用和终态快照逐一对一：身份、工具类型、名称、完成参数、输出位置、`tool_choice`、并行限制、`required`/`named`/`none` 与调用上限全部对齐后才写出工具后缀；流中多调用、终态多调用、身份改写和严格 JSON 参数缺陷都会拒绝整段后缀。
 - 非流式 Chat Completions 从 canonical 回合渲染，截断回合保留文本和 `finish_reason: length`，但不再暴露 `tool_calls`。
 - 缓冲的 Chat 与原生 Responses 工具结果先校验再记录派发成功。假上游忽略 `tool_choice` 时返回 502 `invalid_upstream_tool_call` 并记为该次尝试失败，而不是 `ok`。
 - 兼容 Messages 与 Responses 流最多写一次下游失败终态；转发层已经写出结构化错误时，handler 不再追加第二条。

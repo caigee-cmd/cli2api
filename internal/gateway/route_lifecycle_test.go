@@ -488,6 +488,66 @@ func (c *namedAggregationResponsesChat) ChatStream(_ context.Context, accountID 
 	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, providers.ResolvedChat{}, nil
 }
 
+func TestNamedAggregationNativeToolFailureDoesNotFallback(t *testing.T) {
+	const logicalModel = "logical-model"
+	pool := executor.NewPool(nil, nil)
+	pool.Upsert(executor.Item{ID: "chat-account", Provider: "workbuddy", Region: "global", Runtime: "in_process", Models: []string{"chat-model"}, MaxInFlight: 1})
+	pool.Upsert(executor.Item{ID: "native-account", Provider: "codex", Region: "global", Runtime: "in_process", Models: []string{"native-model"}, MaxInFlight: 1})
+
+	chat := &namedAggregationResponsesChat{}
+	var nativeAccounts []string
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "workbuddy", Chat: chat})
+	registry.Register(providers.Adapter{ID: "codex", NativeResponses: nativeRouteAdapter(func(accountID string, req *translate.NativeResponsesRequest, options providers.RequestOptions) (*http.Response, providers.ResolvedChat, error) {
+		nativeAccounts = append(nativeAccounts, accountID)
+		frames := []string{
+			`event: response.output_item.done`,
+			`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":"}}`,
+			``,
+			`event: response.completed`,
+			`data: {"type":"response.completed","response":{"id":"native-response","status":"completed","output":[{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}]}}`,
+			``,
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(strings.Join(frames, "\n"))),
+		}, providers.ResolvedChat{}, nil
+	})})
+
+	aggregation := accounts.Aggregation{ID: logicalModel, Enabled: true, Strategy: accounts.AggregationPriority, MaxAttempts: 2, Members: []accounts.AggregationMember{
+		{Provider: "codex", Region: "global", Model: "native-model", Priority: 0},
+		{Provider: "workbuddy", Region: "global", Model: "chat-model", Priority: 1},
+	}}
+	ex := executor.NewChatExecutor(pool, "")
+	ex.Providers = registry
+	h := &Handler{Executor: ex, Pool: pool, Aggregations: testAggregationResolver(func(_ context.Context, id string, _ map[string]bool) (accounts.Aggregation, error) {
+		return aggregation, nil
+	})}
+	identity := auth.Identity{Kind: auth.KindKey, KeyID: "native-tool-failure", ModelAggregation: true, AllowedProviders: []string{accounts.AggregationProvider}}
+	input := fmt.Sprintf(`{"model":%q,"stream":true,"input":"hello","tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}`, logicalModel)
+	response := callGateway(h.HandleResponses, "/v1/responses", input, identity)
+	if response.Code != http.StatusOK {
+		t.Fatalf("Responses status=%d body=%s", response.Code, response.Body.String())
+	}
+	if !reflect.DeepEqual(nativeAccounts, []string{"native-account"}) {
+		t.Fatalf("native member calls=%v", nativeAccounts)
+	}
+	if len(chat.streamCalls)+len(chat.nonStreamCalls) != 0 {
+		t.Fatalf("tool validation failure fell back to another member: chat=%+v", chat)
+	}
+	body := response.Body.String()
+	if !strings.Contains(body, "event: error") || strings.Contains(body, "response.completed") {
+		t.Fatalf("native failure was not a single sanitized terminal: %s", body)
+	}
+	for _, id := range []string{"chat-account", "native-account"} {
+		item, ok := pool.ByID(id)
+		if !ok || item.InFlight != 0 {
+			t.Fatalf("account slot not released for %s: %+v", id, item)
+		}
+	}
+}
+
 func TestNamedAggregationResponsesCompatMemberValidatesTools(t *testing.T) {
 	const logicalModel = "logical-model"
 	pool := executor.NewPool(nil, nil)

@@ -352,7 +352,7 @@ func TestRelayNativeResponsesStreamRestoresNamespacedToolNames(t *testing.T) {
 		`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","name":"mcp__fastctx__glob","call_id":"call_1","arguments":"{\"pattern\":\"mcp__fastctx__glob\"}"}}`,
 		``,
 		`event: response.completed`,
-		`data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","name":"mcp__fastctx__glob","call_id":"call_1","arguments":"{}"}]}}`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[{"id":"fc_1","type":"function_call","name":"mcp__fastctx__glob","call_id":"call_1","arguments":"{\"pattern\":\"mcp__fastctx__glob\"}"}]}}`,
 		``,
 	}, "\n")
 	names := map[string]translate.ResponseToolName{"mcp__fastctx__glob": {Namespace: "mcp__fastctx", Name: "glob"}}
@@ -377,7 +377,7 @@ func TestRelayNativeResponsesStreamRestoresNamespacedToolNames(t *testing.T) {
 }
 
 func TestRelayNativeResponsesStreamWithoutNamesIsVerbatim(t *testing.T) {
-	frame := `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","name":"mcp__fastctx__glob"}]}}`
+	frame := `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","name":"mcp__fastctx__glob","call_id":"call_1","arguments":"{}"}]}}`
 	var out bytes.Buffer
 	if _, err := RelayNativeResponsesStream(&out, strings.NewReader("event: response.completed\n"+frame+"\n\n"), nil, nativeGlobToolRequest(t)); err != nil {
 		t.Fatal(err)
