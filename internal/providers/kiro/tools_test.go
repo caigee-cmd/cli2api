@@ -544,3 +544,14 @@ func TestToolNameCutKeepsValidUTF8(t *testing.T) {
 		t.Fatalf("shortened name = %q (%d bytes)", got, len(got))
 	}
 }
+
+// A duplicate name near the limit is cut before the numeric suffix; that cut
+// must not split a multi-byte character either.
+func TestUniqueToolNameCutKeepsValidUTF8(t *testing.T) {
+	name := "a" + strings.Repeat("工", (maxToolNameLen-1)/3)
+	used := map[string]bool{name: true}
+	got := uniqueToolName(name, used)
+	if !utf8.ValidString(got) || len(got) > maxToolNameLen || !strings.HasSuffix(got, "2") {
+		t.Fatalf("unique name = %q (%d bytes)", got, len(got))
+	}
+}
