@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Button, Chip, Modal } from '@heroui/react'
 import { ArrowClockwise, X } from '@phosphor-icons/react'
 import { fetchCheckinRecords } from '@/api/overview'
@@ -35,7 +35,7 @@ export function AccountCheckinRecordsModal({ account, t, onClose }: Props) {
   const accountId = account?.id || ''
   const title = t('checkinRecordsTitle', { name: account?.name || account?.id || '' })
 
-  async function load() {
+  const load = useCallback(async () => {
     if (!accountId) return
     setLoading(true)
     setError('')
@@ -48,12 +48,12 @@ export function AccountCheckinRecordsModal({ account, t, onClose }: Props) {
     } finally {
       setLoading(false)
     }
-  }
+  }, [accountId])
 
   useEffect(() => {
     if (!accountId) return
     void load()
-  }, [accountId])
+  }, [accountId, load])
 
   return (
     <Modal.Root isOpen={Boolean(account)} onOpenChange={(next: boolean) => { if (!next) onClose() }}>

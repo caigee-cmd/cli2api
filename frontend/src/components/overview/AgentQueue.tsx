@@ -512,6 +512,8 @@ export function AgentQueue({
     }
   }
   const [announce, setAnnounce] = useState('')
+  // Runs after every render to flush the latest announcement; state only updates when the message changed.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
     mem.current.mounted = true
     if (mem.current.msg && mem.current.msg !== announce) setAnnounce(mem.current.msg)
@@ -792,6 +794,8 @@ export function AgentQueue({
   })
 
   const [popH, setPopH] = useState(120)
+  // Re-measure the popover after every render; state only updates when the height changed materially.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
     const h = popRef.current?.offsetHeight
     if (h && Math.abs(h - popH) > 1) setPopH(h)
