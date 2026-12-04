@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -201,16 +202,25 @@ func collectChatStream(body io.Reader, model string) (providers.ChatOutcome, err
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	sawDone, sawFinish := false, false
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			sawDone = true
 			continue
 		}
 		var chunk struct {
+			Error *struct {
+				Message string `json:"message"`
+				Code    any    `json:"code"`
+			} `json:"error"`
 			Choices []struct {
 				Delta struct {
 					Content          string `json:"content"`
@@ -239,6 +249,13 @@ func collectChatStream(body io.Reader, model string) (providers.ChatOutcome, err
 		if json.Unmarshal([]byte(data), &chunk) != nil {
 			continue
 		}
+		if chunk.Error != nil {
+			message := strings.TrimSpace(chunk.Error.Message)
+			if message == "" {
+				message = fmt.Sprintf("kimi stream error (code %v)", chunk.Error.Code)
+			}
+			return providers.ChatOutcome{}, fmt.Errorf("kimi stream: %s", message)
+		}
 		if chunk.Usage != nil {
 			if chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 {
 				agg.usage = chatUsage{
@@ -262,6 +279,7 @@ func collectChatStream(body io.Reader, model string) (providers.ChatOutcome, err
 			}
 			if choice.FinishReason != "" {
 				agg.finish = choice.FinishReason
+				sawFinish = true
 			}
 			for _, call := range choice.Delta.ToolCalls {
 				state := agg.tools[call.Index]
@@ -279,6 +297,9 @@ func collectChatStream(body io.Reader, model string) (providers.ChatOutcome, err
 				state.args.WriteString(call.Function.Arguments)
 			}
 		}
+	}
+	if !sawDone && !sawFinish {
+		return providers.ChatOutcome{}, fmt.Errorf("kimi stream ended without a terminal frame")
 	}
 	outcome := providers.ChatOutcome{
 		Model:            model,

@@ -12,6 +12,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -93,7 +94,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		}
 		h.finishCompatibility(execution, "", "", "", accounts.RequestStatusError, 0, nil, executor.NewExecutionError(classified, nil), 0, "")
 		h.finalizeExecution(execution)
-		writeErr(w, classified.Status, classified.Code, classified.Message)
+		writeTypedErr(w, classified.Status, openaiErrorType(classified), classified.Code, classified.Message)
 		return
 	}
 	if execution.Request.Stream {
@@ -112,7 +113,22 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 			writeChatHTTPError(w, err)
 			return
 		}
+		if nativeResult.CompatResult == nil && execution.Route.Tooling.HasTools() {
+			if validateErr := validateNativeResponsesToolOutput(nativeResult.Response, execution.Route.Tooling, nativeResult.FinishReason); validateErr != nil {
+				h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, validateErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+				h.finalizeExecution(execution)
+				writeToolCallResultError(w, validateErr)
+				return
+			}
+		}
 		if compatResult := nativeResult.CompatResult; compatResult != nil {
+			turn, canonicalErr := canonicalNonStreamTurn(execution.Route.Tooling, *compatResult)
+			if canonicalErr != nil {
+				h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, canonicalErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+				h.finalizeExecution(execution)
+				writeToolCallResultError(w, canonicalErr)
+				return
+			}
 			stats := &StreamRelayStats{
 				PromptTokens: ptrInt(compatResult.PromptTokens), CompletionTokens: ptrInt(compatResult.CompletionTokens),
 				CacheReadTokens: compatResult.CacheReadTokens, CacheWriteTokens: compatResult.CacheWriteTokens,
@@ -120,11 +136,16 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 				ConsumedCredits: compatResult.ConsumedCredits, Model: compatResult.Model, FinishReason: compatResult.FinishReason,
 				UpstreamTerminal: "done", RequestState: "sent",
 			}
-			response := responsesResponse(
-				execution.RequestID, firstNonEmpty(compatResult.Model, execution.PublicModel), compatResult.Content, compatResult.Reasoning,
-				decodeOpenAIToolCalls(compatResult.ToolCalls), compatResult.PromptTokens, compatResult.CompletionTokens, compatResult.FinishReason,
+			response, renderErr := canonicalResponsesResponse(
+				execution.RequestID, firstNonEmpty(compatResult.Model, execution.PublicModel), turn, compatResult.PromptTokens, compatResult.CompletionTokens, toolcall.RenderChat(turn).FinishReason,
 				compatResult.CacheReadTokens, compatResult.CacheWriteTokens, compatResult.CachedTokens, nil,
 			)
+			if renderErr != nil {
+				h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, stats, renderErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+				h.finalizeExecution(execution)
+				writeToolCallResultError(w, renderErr)
+				return
+			}
 			translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
 			if writeErr := writeJSONResult(w, http.StatusOK, response); writeErr != nil {
 				stats.DownstreamTerminal, stats.FlushState = "error", "error"
@@ -163,6 +184,13 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		writeChatHTTPError(w, err)
 		return
 	}
+	turn, canonicalErr := canonicalNonStreamTurn(execution.Route.Tooling, result)
+	if canonicalErr != nil {
+		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusError, 0, nil, canonicalErr, result.AttemptCount, result.ReasoningLevel)
+		h.finalizeExecution(execution)
+		writeToolCallResultError(w, canonicalErr)
+		return
+	}
 	requestStatus := responsesRequestStatus(result.FinishReason)
 	stats := &StreamRelayStats{
 		PromptTokens: ptrInt(result.PromptTokens), CompletionTokens: ptrInt(result.CompletionTokens),
@@ -171,11 +199,16 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		ConsumedCredits: result.ConsumedCredits, Model: result.Model, FinishReason: result.FinishReason,
 		UpstreamTerminal: "done", RequestState: "sent",
 	}
-	response := responsesResponse(
-		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), result.Content, result.Reasoning,
-		decodeOpenAIToolCalls(result.ToolCalls), result.PromptTokens, result.CompletionTokens, result.FinishReason,
+	response, renderErr := canonicalResponsesResponse(
+		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), turn, result.PromptTokens, result.CompletionTokens, toolcall.RenderChat(turn).FinishReason,
 		result.CacheReadTokens, result.CacheWriteTokens, result.CachedTokens, nil,
 	)
+	if renderErr != nil {
+		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusError, 0, stats, renderErr, result.AttemptCount, result.ReasoningLevel)
+		h.finalizeExecution(execution)
+		writeToolCallResultError(w, renderErr)
+		return
+	}
 	translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
 	if writeErr := writeJSONResult(w, http.StatusOK, response); writeErr != nil {
 		stats.DownstreamTerminal, stats.FlushState = "error", "error"
@@ -220,9 +253,9 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	if upstream.NativeResponses {
 		// The upstream already speaks the Responses protocol: relay verbatim and
 		// observe the terminal event for usage/finish accounting.
-		stats, relayErr = RelayNativeResponsesStream(writer, upstream.Response.Body, execution.ResponseToolNames)
+		stats, relayErr = RelayNativeResponsesStream(writer, upstream.Response.Body, execution.ResponseToolNames, execution.Route.Tooling)
 	} else {
-		stats, relayErr = RelayResponsesStream(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.ResponseToolNames)
+		stats, relayErr = RelayResponsesStream(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.ResponseToolNames, execution.Route.Tooling)
 	}
 	stats.RequestState = upstream.RequestState
 	status := streamLogStatus(relayErr, stats, r.Context().Err() != nil)
@@ -240,9 +273,9 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	}
 	h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, status, ttfb, &stats, logErr, upstream.AttemptCount, upstream.ReasoningLevel)
 	h.finishRelayedStream(execution.Context, upstream, relayErr)
-	// A native failure event was already relayed as the stream's terminal
-	// frame. Appending a second error event would contradict it.
-	if relayErr != nil && !IsStreamClientDisconnect(relayErr) && !(upstream.NativeResponses && stats.FinishReason == "error") {
+	// When the relay already wrote its structured failure terminal, appending
+	// another error event would duplicate it.
+	if relayErr != nil && !IsStreamClientDisconnect(relayErr) && stats.DownstreamTerminal != "error" {
 		_ = writeResponsesStreamError(writer, relayErr)
 	}
 }
@@ -307,6 +340,60 @@ func responsesRequestStatus(finishReason string) string {
 		return accounts.RequestStatusIncomplete
 	}
 	return accounts.RequestStatusOK
+}
+
+// canonicalResponsesResponse renders a non-stream Responses body from the
+// canonical turn result. The wire shape stays compatible with the historical
+// gateway builder, but text and function-call items come from
+// toolcall.RenderResponsesItems rather than being assembled independently.
+func canonicalResponsesResponse(
+	requestID, model string, turn toolcall.TurnResult,
+	promptTokens, completionTokens int, finishReason string,
+	cacheReadTokens, cacheWriteTokens, cachedTokens, reasoningTokens *int,
+) (map[string]any, error) {
+	items, err := toolcall.RenderResponsesItems(turn)
+	if err != nil {
+		return nil, err
+	}
+	output := make([]any, 0, 2+len(items))
+	if turn.Reasoning != "" {
+		output = append(output, map[string]any{"id": "rs_" + requestID, "type": "reasoning", "status": "completed", "summary": []any{map[string]any{"type": "summary_text", "text": turn.Reasoning}}})
+	}
+	callIndex := 0
+	for _, item := range items {
+		switch item.Type {
+		case "message":
+			content := make([]any, 0, len(item.Content))
+			for _, block := range item.Content {
+				content = append(content, map[string]any{"type": "output_text", "text": block.Text, "annotations": []any{}})
+			}
+			output = append(output, map[string]any{
+				"id": "msg_" + requestID, "type": "message", "status": "completed", "role": "assistant",
+				"content": content,
+			})
+		case "function_call":
+			output = append(output, proxyToolCallItem(requestID, callIndex, proxyToolCall{
+				ID: item.CallID, Name: item.Name, Arguments: item.Arguments,
+			}))
+			callIndex++
+		}
+	}
+	if len(items) == 0 {
+		output = append(output, map[string]any{
+			"id": "msg_" + requestID, "type": "message", "status": "completed", "role": "assistant",
+			"content": []any{map[string]any{"type": "output_text", "text": "", "annotations": []any{}}},
+		})
+	}
+	terminal := responsesTerminalForFinishReason(finishReason)
+	response := map[string]any{
+		"id": "resp_" + requestID, "object": "response", "created_at": time.Now().Unix(), "status": terminal.status, "model": model,
+		"output": output,
+		"usage":  responsesUsage(promptTokens, completionTokens, cacheReadTokens, cacheWriteTokens, cachedTokens, reasoningTokens),
+	}
+	if terminal.incompleteDetails != nil {
+		response["incomplete_details"] = terminal.incompleteDetails
+	}
+	return response, nil
 }
 
 func responsesResponse(

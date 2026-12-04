@@ -175,6 +175,17 @@ export function updateProviderReasoning(provider: 'trae' | 'workbuddy' | 'kimi' 
   })
 }
 
+export function pullAccountOverage(accountId: string) {
+  return api<NonNullable<Overview['accounts']>[number]>(`/api/accounts/${encodeURIComponent(accountId)}/overage`)
+}
+
+export function setAccountOverage(accountId: string, enabled: boolean) {
+  return api<NonNullable<Overview['accounts']>[number]>(`/api/accounts/${encodeURIComponent(accountId)}/overage`, {
+    method: 'POST',
+    body: JSON.stringify({ enabled }),
+  })
+}
+
 export function refreshAccount(accountId: string, options?: { quota?: boolean }) {
   if (!accountId) throw new Error('account id required')
   const query = options?.quota ? '?quota=1' : ''

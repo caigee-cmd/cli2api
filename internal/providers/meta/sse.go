@@ -261,6 +261,16 @@ func (c *streamConverter) handleEvent(event, payload string) {
 			c.finishReason = "stop"
 			if typ == "response.incomplete" {
 				c.finishReason = "length"
+			} else {
+				for _, item := range resp.Response.Output {
+					var probe struct {
+						Type string `json:"type"`
+					}
+					if json.Unmarshal(item, &probe) == nil && isResponsesToolItem(probe.Type) {
+						c.finishReason = "tool_calls"
+						break
+					}
+				}
 			}
 			c.sawTerminal = true
 			c.emitUsage()
@@ -270,12 +280,33 @@ func (c *streamConverter) handleEvent(event, payload string) {
 		var errObj struct {
 			Message string `json:"message"`
 			Code    string `json:"code"`
+			Error   struct {
+				Message string `json:"message"`
+				Code    string `json:"code"`
+			} `json:"error"`
+			Response struct {
+				Error struct {
+					Message string `json:"message"`
+					Code    string `json:"code"`
+				} `json:"error"`
+			} `json:"response"`
 		}
 		_ = json.Unmarshal([]byte(payload), &errObj)
-		c.emitDone()
+		message := firstNonEmpty(errObj.Message, errObj.Error.Message, errObj.Response.Error.Message, "upstream response failed")
+		code := firstNonEmpty(errObj.Code, errObj.Error.Code, errObj.Response.Error.Code, "upstream_error")
+		c.emitError(message, code)
 		c.sawTerminal = true
 	case "response.created":
 		// no-op; gateway synthesizes its own response.created
+	}
+}
+
+func isResponsesToolItem(kind string) bool {
+	switch kind {
+	case "function_call", "custom_tool_call", "local_shell_call", "mcp_call":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -399,6 +430,18 @@ func (c *streamConverter) emitFinish() {
 
 func (c *streamConverter) emitDone() {
 	_, _ = c.writer.Write([]byte("data: [DONE]\n\n"))
+}
+
+func (c *streamConverter) emitError(message, code string) {
+	payload, err := json.Marshal(map[string]any{"error": map[string]any{
+		"message": message,
+		"code":    code,
+		"type":    "upstream_error",
+	}})
+	if err != nil {
+		return
+	}
+	_, _ = c.writer.Write([]byte("data: " + string(payload) + "\n\n"))
 }
 
 func (c *streamConverter) writeChunk(obj map[string]any) {

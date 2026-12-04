@@ -46,3 +46,18 @@ func TestCollectResponsesRejectsTerminalWithoutResponse(t *testing.T) {
 		t.Fatalf("missing response error = %v", err)
 	}
 }
+
+func TestCollectResponsesKeepsEventFinishReason(t *testing.T) {
+	// The SSE event type is authoritative even when the embedded response
+	// object claims a different status. The collector must expose the event's
+	// finish so the non-stream validator can reject the disagreement.
+	sse := "event: response.incomplete\n" +
+		"data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+	got, err := CollectResponses(strings.NewReader(sse))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FinishReason != "length" {
+		t.Fatalf("event finish reason lost: %q", got.FinishReason)
+	}
+}

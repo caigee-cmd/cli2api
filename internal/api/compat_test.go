@@ -381,7 +381,7 @@ func TestResponsesStreamKeepsDistinctFunctionCallIDs(t *testing.T) {
 	})
 	defer closeServer()
 
-	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"qoder/glm-5.2","stream":true,"input":"hi"}`))
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"qoder/glm-5.2","stream":true,"input":"hi","tools":[{"type":"function","name":"first","parameters":{"type":"object"}},{"type":"function","name":"second","parameters":{"type":"object"}}]}`))
 	recorder := httptest.NewRecorder()
 	server.handleResponses(recorder, request)
 	body := recorder.Body.String()
@@ -409,7 +409,7 @@ func TestResponsesNonStreamRestoresCustomToolCall(t *testing.T) {
 	})
 	defer closeServer()
 
-	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"qoder/glm-5.2","input":"hi"}`))
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"qoder/glm-5.2","input":"hi","tools":[{"type":"custom","name":"exec","description":"run a command"}]}`))
 	recorder := httptest.NewRecorder()
 	server.handleResponses(recorder, request)
 	if recorder.Code != http.StatusOK {
@@ -440,7 +440,7 @@ func TestResponsesStreamWritesCustomToolCallEvents(t *testing.T) {
 	})
 	defer closeServer()
 
-	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"qoder/glm-5.2","stream":true,"input":"hi"}`))
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"qoder/glm-5.2","stream":true,"input":"hi","tools":[{"type":"custom","name":"exec","description":"run a command"}]}`))
 	recorder := httptest.NewRecorder()
 	server.handleResponses(recorder, request)
 	body := recorder.Body.String()

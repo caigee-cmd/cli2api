@@ -11,12 +11,75 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 type fakeInProcessChat struct {
 	calls    int
 	provider string
+}
+
+type recordingChat struct {
+	calls int
+	got   translate.ChatRequest
+}
+
+func (f *recordingChat) ChatNonStream(_ context.Context, _ string, req translate.ChatRequest) (providers.ChatOutcome, error) {
+	f.calls++
+	f.got = req
+	outcome := providers.ChatOutcome{Model: req.Model, Content: "OK", FinishReason: "stop"}
+	if len(req.Tools) > 0 {
+		outcome.ToolCalls = json.RawMessage(`[{"id":"call_1","type":"function","function":{"name":"run","arguments":"{\"cmd\":\"echo ok\"}"}}]`)
+		outcome.FinishReason = "tool_calls"
+	}
+	return outcome, nil
+}
+
+func (f *recordingChat) ChatStream(context.Context, string, translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	return nil, providers.ResolvedChat{}, errors.New("stream unsupported in fake")
+}
+
+func TestToolingContractReachesRegisteredAdapter(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "q1", Provider: "qoder", Runtime: "in_process", Models: []string{"glm-5.2"}})
+	registry := providers.NewRegistry()
+	recorder := &recordingChat{}
+	registry.Register(providers.Adapter{ID: "qoder", Chat: recorder})
+	ex := NewChatExecutor(pool, "")
+	ex.Providers = registry
+
+	tools := json.RawMessage(`[{"type":"function","function":{"name":"run","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]},"strict":true}}]`)
+	choice := json.RawMessage(`"required"`)
+	parallel := false
+	request := translate.ChatRequest{
+		Model:             "glm-5.2",
+		Protocol:          string(toolcall.ProtocolChat),
+		Messages:          []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:             tools,
+		ToolChoice:        choice,
+		ParallelToolCalls: &parallel,
+	}
+	if _, err := ex.ChatNonStream(context.Background(), request, "q1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if recorder.calls != 1 {
+		t.Fatalf("adapter calls=%d", recorder.calls)
+	}
+	if string(recorder.got.Tools) != string(tools) || string(recorder.got.ToolChoice) != string(choice) || recorder.got.ParallelToolCalls == nil || *recorder.got.ParallelToolCalls {
+		t.Fatalf("adapter received mutated tool contract: tools=%s choice=%s parallel=%v", recorder.got.Tools, recorder.got.ToolChoice, recorder.got.ParallelToolCalls)
+	}
+
+	recorder.calls = 0
+	item := Item{ID: "q1", Provider: "qoder", Runtime: "in_process", Models: []string{"glm-5.2"}, NoToolsModels: []string{"qoder/text-only"}}
+	pool.Upsert(item)
+	request.Model = "qoder/text-only"
+	if _, err := ex.ChatNonStream(context.Background(), request, "q1", ""); err == nil {
+		t.Fatal("catalog-declared no-tool model was routed")
+	}
+	if recorder.calls != 0 {
+		t.Fatalf("adapter was called for a no-tool model: %d", recorder.calls)
+	}
 }
 
 func (f *fakeInProcessChat) ChatNonStream(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {

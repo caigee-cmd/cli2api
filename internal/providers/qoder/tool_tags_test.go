@@ -35,9 +35,9 @@ func TestParseToolCallTagsUserSample(t *testing.T) {
 
 func TestParseToolCallTagsShapes(t *testing.T) {
 	cases := []struct {
-		name string
-		text string
-		allow map[string]struct{}
+		name     string
+		text     string
+		allow    map[string]struct{}
 		wantName string
 	}{
 		{"bare", `<tool_call>Bash {"command":"ls -la"}</tool_call>`, map[string]struct{}{"Bash": {}}, "Bash"},
@@ -172,6 +172,26 @@ func TestRecoverToolTagStreamRewritesFakeXML(t *testing.T) {
 	}
 	if !strings.Contains(body, `"finish_reason":"tool_calls"`) {
 		t.Fatalf("finish_reason: %s", body)
+	}
+}
+
+func TestRecoverToolTagStreamPreservesErrorsAndSameFrameText(t *testing.T) {
+	allowed := map[string]struct{}{"Bash": {}}
+	upstream := "data: " + `{"body":{"error":{"message":"upstream exploded"},"choices":[{"delta":{"content":"partial text"}}]}}` + "\n\n" +
+		"data: " + `{"body":{"choices":[{"delta":{"content":"before tool","tool_calls":[{"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"pwd\"}"}}]}}]}}` + "\n\n"
+	var out strings.Builder
+	if err := rewriteToolTagFrames(&out, strings.NewReader(upstream), allowed); err != nil {
+		t.Fatal(err)
+	}
+	body := out.String()
+	if !strings.Contains(body, "upstream exploded") {
+		t.Fatalf("same-frame error dropped: %s", body)
+	}
+	if !strings.Contains(body, "before tool") {
+		t.Fatalf("same-frame text dropped: %s", body)
+	}
+	if !strings.Contains(body, `"tool_calls"`) || !strings.Contains(body, `"Bash"`) {
+		t.Fatalf("tool calls dropped: %s", body)
 	}
 }
 

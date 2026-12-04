@@ -181,7 +181,11 @@ type AccountView struct {
 	DownUntil           string            `json:"down_until,omitempty"`
 	ModelCooldowns      map[string]string `json:"model_cooldowns,omitempty"`
 	Quota               *QuotaSnapshot    `json:"quota,omitempty"`
-	ProxyURL            string            `json:"proxy_url,omitempty"`
+	// OverageWritable is set for Kiro. False means this login cannot name a
+	// profile, so the console keeps the switch disabled. Nil means the
+	// provider has no overage switch.
+	OverageWritable *bool  `json:"overage_writable,omitempty"`
+	ProxyURL        string `json:"proxy_url,omitempty"`
 }
 
 type ProviderModelSetting struct {

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -99,10 +98,11 @@ func normalizeTraeUsage(raw []byte) any {
 func Aggregate(reader io.Reader) (map[string]any, error) {
 	result := map[string]any{"object": "chat.completion"}
 	message := map[string]any{"role": "assistant"}
-	toolCalls := map[int]map[string]any{}
+	toolCalls := map[string]map[string]any{}
+	indexToKey := map[int]string{}
 	finishReason := "stop"
 	var content, reasoning strings.Builder
-	var order []int
+	var order []string
 	sawDone := false
 	var usage any
 	model := ""
@@ -132,7 +132,7 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 			if out.FinishReason != "" {
 				finishReason = out.FinishReason
 			}
-			mergeSoloToolCalls(toolCalls, &order, out.ToolCalls)
+			mergeSoloToolCalls(toolCalls, indexToKey, &order, out.ToolCalls)
 		case "token_usage":
 			usage = normalizeTraeUsage(ev.Data)
 		case "done":
@@ -163,10 +163,9 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 		message["reasoning_content"] = reasoning.String()
 	}
 	if len(toolCalls) > 0 {
-		sort.Ints(order)
 		calls := make([]any, 0, len(order))
-		for _, index := range order {
-			calls = append(calls, toolCalls[index])
+		for _, key := range order {
+			calls = append(calls, toolCalls[key])
 		}
 		message["tool_calls"] = calls
 	}
@@ -518,7 +517,7 @@ func scanSolo(reader io.Reader, handle func(soloEvent) error) error {
 	return flush()
 }
 
-func mergeSoloToolCalls(merged map[int]map[string]any, order *[]int, raw json.RawMessage) {
+func mergeSoloToolCalls(merged map[string]map[string]any, indexToKey map[int]string, order *[]string, raw json.RawMessage) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return
 	}
@@ -528,13 +527,38 @@ func mergeSoloToolCalls(merged map[int]map[string]any, order *[]int, raw json.Ra
 		if v, ok := item["index"].(float64); ok {
 			index = int(v)
 		}
-		call, exists := merged[index]
+		id, _ := item["id"].(string)
+		key := ""
+		if id != "" {
+			key = "id:" + id
+		} else if previous, ok := indexToKey[index]; ok {
+			key = previous
+		} else {
+			key = fmt.Sprintf("index:%d", index)
+		}
+		if id != "" {
+			if previous, ok := indexToKey[index]; ok && previous != key {
+				if call, exists := merged[previous]; exists && call["id"] == nil {
+					call["id"] = id
+					merged[key] = call
+					delete(merged, previous)
+					for i, orderedKey := range *order {
+						if orderedKey == previous {
+							(*order)[i] = key
+							break
+						}
+					}
+				}
+			}
+		}
+		indexToKey[index] = key
+		call, exists := merged[key]
 		if !exists {
 			call = map[string]any{"index": index, "type": "function"}
-			merged[index] = call
-			*order = append(*order, index)
+			merged[key] = call
+			*order = append(*order, key)
 		}
-		if id, _ := item["id"].(string); id != "" {
+		if id != "" {
 			call["id"] = id
 		}
 		if typ, _ := item["type"].(string); typ != "" {

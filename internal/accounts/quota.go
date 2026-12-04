@@ -65,4 +65,11 @@ type QuotaSnapshot struct {
 	FetchedAt                string         `json:"fetched_at"`
 	// Plan is the upstream subscription tier. Empty means not reported.
 	Plan string `json:"plan,omitempty"`
+	// Overage fields are the upstream overage switch. Kiro fills them.
+	// Status is ENABLED, DISABLED, or UNKNOWN. Empty means not reported.
+	OverageStatus     string  `json:"overage_status,omitempty"`
+	OverageCapability string  `json:"overage_capability,omitempty"`
+	OverageCap        float64 `json:"overage_cap,omitempty"`
+	OverageRate       float64 `json:"overage_rate,omitempty"`
+	OverageCurrent    float64 `json:"overage_current,omitempty"`
 }

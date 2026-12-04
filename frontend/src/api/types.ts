@@ -44,6 +44,11 @@ export type AccountQuota = {
   resource_package_available?: boolean
   fetched_at?: string
   plan?: string
+  overage_status?: string
+  overage_capability?: string
+  overage_cap?: number
+  overage_rate?: number
+  overage_current?: number
 }
 
 export type ModelInfo = {
@@ -184,6 +189,7 @@ export type Overview = {
     last_checkin_synced_at?: string
     checkin_auto_time?: string
     quota?: AccountQuota
+    overage_writable?: boolean
     created_at?: string
     updated_at?: string
   }>

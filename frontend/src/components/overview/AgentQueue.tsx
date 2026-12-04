@@ -212,6 +212,50 @@ const took = (ms: number) => {
   const h = Math.floor(m / 60)
   return h < 24 ? `${h}h ${String(m % 60).padStart(2, '0')}m` : `${Math.floor(h / 24)}d ${h % 24}h`
 }
+
+/** Elapsed labels move on the frame clock. A setState here redraws the depth
+ * chart and every job node; under live traffic that freezes the tab. */
+function paintLiveTimes(root: HTMLElement, now: number, pausedLabel: string) {
+  for (const job of root.querySelectorAll<HTMLElement>('.ui-agqc__job')) {
+    const status = job.dataset.status
+    if (status !== 'queued' && status !== 'running') continue
+    const enqueued = Number(job.dataset.enqueued)
+    const started = Number(job.dataset.started)
+    const meta = job.querySelector('.ui-agqc__job-meta')
+    if (meta) {
+      const halted = job.hasAttribute('data-halted')
+      const text =
+        status === 'queued'
+          ? took(now - enqueued)
+          : halted
+            ? pausedLabel
+            : took(now - (Number.isFinite(started) ? started : now))
+      if (meta.textContent !== text) meta.textContent = text
+    }
+    if (status === 'running' && job.dataset.estimate) {
+      const estimate = Number(job.dataset.estimate)
+      if (estimate > 0 && Number.isFinite(started)) {
+        const next = String(clamp((now - started) / estimate, 0.015, 1))
+        if (job.style.getPropertyValue('--p') !== next) job.style.setProperty('--p', next)
+      }
+    }
+  }
+  for (const el of root.querySelectorAll<HTMLElement>('[data-live-clock]')) {
+    const enqueued = Number(el.dataset.enqueued)
+    const started = Number(el.dataset.started)
+    const text = el.dataset.liveClock === 'queue'
+      ? took(now - enqueued)
+      : took(now - (Number.isFinite(started) ? started : now))
+    if (el.textContent !== text) el.textContent = text
+  }
+  const lim = root.querySelector<HTMLElement>('[data-limit-until]')
+  if (!lim) return
+  const until = Number(lim.dataset.limitUntil)
+  if (!Number.isFinite(until)) return
+  const left = Math.max(0, Math.ceil((until - now) / 1000))
+  const text = left < 100 ? `${left}s` : took(left * 1000)
+  if (lim.textContent !== text) lim.textContent = text
+}
 const int = (n: number) => Math.round(n).toLocaleString('en-US')
 /** Counts that must fit a small box: exact up to 99,999, then "128K", "1.3M" – the exact number goes in the title */
 const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 })
@@ -468,6 +512,8 @@ export function AgentQueue({
     }
   }
   const [announce, setAnnounce] = useState('')
+  // Runs after every render to flush the latest announcement; state only updates when the message changed.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
     mem.current.mounted = true
     if (mem.current.msg && mem.current.msg !== announce) setAnnounce(mem.current.msg)
@@ -605,63 +651,108 @@ export function AgentQueue({
       />
     )
   }
-  const live = useRef({ needClock, ymax })
-  live.current = { needClock, ymax }
+  // Jobs are stamped on `now`, which is wall time for /api/live and a
+  // synthetic clock for the mock. Advance that same clock between renders.
+  const clockAnchor = useRef({ now, at: typeof performance !== 'undefined' ? performance.now() : 0 })
+  if (clockAnchor.current.now !== now) {
+    clockAnchor.current = { now, at: typeof performance !== 'undefined' ? performance.now() : 0 }
+  }
+  const live = useRef({ needClock, needPaint: false, ymax, pausedLabel: labels.paused })
+  live.current = {
+    needClock,
+    needPaint: queuedAll.length > 0 || runningAll.length > 0 || limited,
+    ymax,
+    pausedLabel: labels.paused,
+  }
   const wake = useRef<() => void>(() => {})
   useEffect(() => {
     let raf = 0
+    let timer = 0
     let visible = true
     let last = performance.now()
+    let lastPaint = 0
     let lastClock = 0
     let shownMax = live.current.ymax
     rootRef.current?.style.setProperty('--ui-agqc-ymax', String(shownMax))
+    const clearSchedule = () => {
+      cancelAnimationFrame(raf)
+      window.clearTimeout(timer)
+      raf = 0
+      timer = 0
+    }
+    // Number tweens stay on the frame. Elapsed text is 0.1s, so it waits.
+    // Job flights, sweep, and glow are CSS and do not use this loop.
+    const schedule = (fast: boolean) => {
+      if (!visible || document.hidden) return
+      if (fast) {
+        window.clearTimeout(timer)
+        timer = 0
+        if (!raf) raf = requestAnimationFrame(frame)
+        return
+      }
+      if (raf || timer) return
+      timer = window.setTimeout(() => {
+        timer = 0
+        raf = requestAnimationFrame(frame)
+      }, 100)
+    }
     const frame = (t: number) => {
       raf = 0
       const dt = Math.min(64, t - last)
       last = t
       const instant = reduced()
       const k = 1 - Math.exp(-dt / 110)
-      let busy = false
+      let tweening = false
       for (const n of nums.current.values()) {
         if (n.shown === n.target) continue
         const d = n.target - n.shown
         n.shown = instant || Math.abs(d) < 0.02 * Math.max(1, Math.abs(n.target)) * 0.05 + 0.004 ? n.target : n.shown + d * k
         if (n.el) n.el.textContent = n.fmt(n.shown)
-        busy = true
+        tweening = true
       }
       const goal = live.current.ymax
       if (shownMax !== goal) {
         const d = goal - shownMax
         shownMax = instant || Math.abs(d) < 0.01 ? goal : shownMax + d * (1 - Math.exp(-dt / 160))
         rootRef.current?.style.setProperty('--ui-agqc-ymax', String(shownMax))
-        busy = true
+        tweening = true
       }
-      if (live.current.needClock) {
-        busy = true
-        if (t - lastClock > 33) {
-          lastClock = t
-          setTick(Date.now())
+      if (live.current.needPaint && t - lastPaint > 100) {
+        lastPaint = t
+        const root = rootRef.current
+        if (root) {
+          const anchor = clockAnchor.current
+          const clock = anchor.at ? anchor.now + (performance.now() - anchor.at) : anchor.now
+          paintLiveTimes(root, clock, live.current.pausedLabel)
         }
       }
-      if (busy && visible && !document.hidden) raf = requestAnimationFrame(frame)
+      if (live.current.needClock && t - lastClock > 1000) {
+        lastClock = t
+        setTick(Date.now())
+      }
+      if (tweening || live.current.needClock) schedule(true)
+      else if (live.current.needPaint) schedule(false)
     }
     const start = () => {
-      if (raf || !visible || document.hidden) return
+      if (!visible || document.hidden) return
       last = performance.now()
+      clearSchedule()
       raf = requestAnimationFrame(frame)
     }
     wake.current = start
     const io = new IntersectionObserver(([e]) => {
       visible = e.isIntersecting
       if (visible) start()
+      else clearSchedule()
     })
     if (rootRef.current) io.observe(rootRef.current)
-    document.addEventListener('visibilitychange', start)
+    const onVisibility = () => (document.hidden ? clearSchedule() : start())
+    document.addEventListener('visibilitychange', onVisibility)
     start()
     return () => {
-      cancelAnimationFrame(raf)
+      clearSchedule()
       io.disconnect()
-      document.removeEventListener('visibilitychange', start)
+      document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [])
   useEffect(() => wake.current())
@@ -703,6 +794,8 @@ export function AgentQueue({
   })
 
   const [popH, setPopH] = useState(120)
+  // Re-measure the popover after every render; state only updates when the height changed materially.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useLayoutEffect(() => {
     const h = popRef.current?.offsetHeight
     if (h && Math.abs(h - popH) > 1) setPopH(h)
@@ -775,6 +868,9 @@ export function AgentQueue({
         data-halted={halted ? '' : undefined}
         data-priority={j.priority && j.priority !== 'normal' ? j.priority : undefined}
         data-open={wantOpen === j.id ? '' : undefined}
+        data-enqueued={j.enqueuedAt}
+        data-started={j.startedAt}
+        data-estimate={j.status === 'running' && j.progress == null ? j.estimate : undefined}
         tabIndex={!gone && activeId === j.id ? 0 : -1}
         aria-hidden={gone || undefined}
         aria-label={describe(p)}
@@ -821,13 +917,17 @@ export function AgentQueue({
     const pinned = !!openPlaced
     const attempt = j.attempt ?? 1
     const worker = j.worker ? workers.find((w) => w.id === j.worker) : undefined
-    const rows: [string, string][] = [
-      j.status === 'queued' ? [labels.waiting, took(now - j.enqueuedAt)] : [labels.waited, took((j.startedAt ?? now) - j.enqueuedAt)],
-      ...(j.status === 'running' ? [[labels.running, took(now - (j.startedAt ?? now))] as [string, string]] : []),
-      ...(j.status === 'queued' ? [[labels.position, labels.formatPosition((p.index ?? 0) + 1, order.length)] as [string, string]] : []),
-      ...(j.status === 'running' && worker ? [[labels.worker, worker.name] as [string, string]] : []),
-      [labels.priority, j.priority === 'high' ? labels.high : j.priority === 'low' ? labels.low : labels.normal],
-      [labels.attempt, labels.formatAttempt(attempt, j.maxAttempts)],
+    const rows: { k: string; v: string; clock?: 'queue' | 'run'; enqueued?: number; started?: number }[] = [
+      j.status === 'queued'
+        ? { k: labels.waiting, v: took(now - j.enqueuedAt), clock: 'queue', enqueued: j.enqueuedAt }
+        : { k: labels.waited, v: took((j.startedAt ?? now) - j.enqueuedAt) },
+      ...(j.status === 'running'
+        ? [{ k: labels.running, v: took(now - (j.startedAt ?? now)), clock: 'run' as const, started: j.startedAt }]
+        : []),
+      ...(j.status === 'queued' ? [{ k: labels.position, v: labels.formatPosition((p.index ?? 0) + 1, order.length) }] : []),
+      ...(j.status === 'running' && worker ? [{ k: labels.worker, v: worker.name }] : []),
+      { k: labels.priority, v: j.priority === 'high' ? labels.high : j.priority === 'low' ? labels.low : labels.normal },
+      { k: labels.attempt, v: labels.formatAttempt(attempt, j.maxAttempts) },
     ]
     const w = Math.min(L.narrow ? width - 2 * L.pad : 280, width - 16)
     const below = p.box.y + p.box.h + 6
@@ -880,10 +980,10 @@ export function AgentQueue({
           )}
         </div>
         <dl className="ui-agqc__pop-stats">
-          {rows.map(([k, v]) => (
-            <div key={k}>
-              <dt>{k}</dt>
-              <dd>{v}</dd>
+          {rows.map((row) => (
+            <div key={row.k}>
+              <dt>{row.k}</dt>
+              <dd data-live-clock={row.clock} data-enqueued={row.enqueued} data-started={row.started}>{row.v}</dd>
             </div>
           ))}
         </dl>
@@ -967,7 +1067,7 @@ export function AgentQueue({
           {(state === 'live' || state === 'limited') && <span className="ui-agqc__pulse" aria-hidden="true" />}
           {state === 'limited' ? (
             <>
-              {labels.rateLimited} · <span className="ui-agqc__num">{left < 100 ? `${left}s` : took(left * 1000)}</span>
+              {labels.rateLimited} · <span className="ui-agqc__num" data-limit-until={activeLimit?.until}>{left < 100 ? `${left}s` : took(left * 1000)}</span>
             </>
           ) : (
             pillText
@@ -1191,6 +1291,8 @@ const css = /* css */ `
   background: var(--ui-agqc-card);
   box-shadow: var(--ui-agqc-shadow);
   container: ui-agqc / inline-size;
+  /* Slot flights stay inside this box. The page below does not reflow with them. */
+  contain: layout;
   font-family: inherit;
   font-size: 13px;
   font-weight: 400;

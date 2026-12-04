@@ -34,7 +34,6 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 	})
 
 	windows := make([]providers.QuotaWindow, 0)
-	tightest := -1.0
 	for _, section := range subscriptionSections(summary) {
 		sectionData, _ := summary[section.key].(map[string]any)
 		if sectionData == nil {
@@ -74,9 +73,6 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 				}
 				if hasPercent {
 					window.Percentage = percent
-					if tightest < 0 || percent > tightest {
-						tightest = percent
-					}
 				}
 				if asBool(limit["less_than_one_percent"]) {
 					window.Percentage = math.Max(window.Percentage, 1)
@@ -100,22 +96,53 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 		plan += "（赠送）"
 	}
 
-	if tightest < 0 {
-		tightest = 0
+	info := accountQuota(summary)
+	info.FetchedAt = time.Now().UTC().Format(time.RFC3339)
+	info.Windows = windows
+	info.ProviderID = "doubaowork"
+	info.Plan = plan
+	return &info, nil
+}
+
+// Subscription, gift and enterprise credits are alternative balances. Their
+// individual windows can hit 100% while the account can still serve requests.
+func accountQuota(summary map[string]any) providers.QuotaInfo {
+	info := providers.QuotaInfo{Unit: "积分"}
+	remaining, hasBalance := quotaAmount(summary["quota_remaining_amount"])
+	if hasBalance {
+		info.Remaining = remaining
+		info.Exceeded = remaining == 0
 	}
 
-	return &providers.QuotaInfo{
-		Used:       tightest,
-		Total:      100,
-		Remaining:  math.Max(0, 100-tightest),
-		Percentage: tightest,
-		Unit:       "积分",
-		Exceeded:   tightest >= 100,
-		FetchedAt:  time.Now().UTC().Format(time.RFC3339),
-		Windows:    windows,
-		ProviderID: "doubaowork",
-		Plan:       plan,
-	}, nil
+	// "blance" is the spelling in the upstream API. Only use a complete
+	// category breakdown. Display windows can overlap within a category.
+	var capacity, available float64
+	for _, raw := range asSlice(summary["quota_blance_usage"]) {
+		category, _ := raw.(map[string]any)
+		total, hasTotal := quotaAmount(category["total_amount"])
+		used, hasUsed := quotaAmount(category["used_amount"])
+		if !hasTotal || !hasUsed {
+			return info
+		}
+		capacity += total
+		available += math.Max(0, total-used)
+	}
+	if capacity == 0 || (hasBalance && remaining > capacity) {
+		return info
+	}
+	if !hasBalance {
+		info.Remaining = available
+		info.Exceeded = available == 0
+	}
+	info.Total = capacity
+	info.Used = capacity - info.Remaining
+	info.Percentage = 100 * info.Used / capacity
+	return info
+}
+
+func quotaAmount(value any) (float64, bool) {
+	n, ok := numOf(value)
+	return n, ok && n >= 0 && !math.IsInf(n, 0)
 }
 
 type quotaSection struct {

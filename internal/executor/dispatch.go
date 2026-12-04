@@ -113,6 +113,15 @@ func (e ChatExecutor) ChatNonStreamPrepared(ctx context.Context, req translate.C
 		}
 		result, classified, a, err := e.nonStreamAttempt(ctx, target, index, l.headerAccount(target, index), req)
 		if err == nil {
+			if validationErr := validateChatToolResult(route.Tooling, result); validationErr != nil {
+				classified, err = upstreamToolValidationError(validationErr)
+				retry, retryErr := e.dispatchError(ctx, &l, a, result.AccountID, "chat_non_stream", classified, err)
+				e.releaseInFlight(l.requestID, target.item.ID)
+				if !retry {
+					return l.chatError(retryErr)
+				}
+				continue
+			}
 			e.Pool.markRouteOK(target.item, target.cooldownKey)
 			e.bindSession(l.routing, target.item.ID)
 			a.record(e, ctx, accounts.AttemptStatusOK, Classified{}, accounts.RequestAttempt{
@@ -483,6 +492,15 @@ func (e ChatExecutor) NativeResponsesNonStreamPrepared(ctx context.Context, req 
 				chatResult, classified, attempt, attemptErr := e.nonStreamAttempt(ctx, target, index, l.headerAccount(target, index), req)
 				result = nativeResponsesResultFromChat(chatResult)
 				if attemptErr == nil {
+					if validationErr := validateChatToolResult(route.Tooling, chatResult); validationErr != nil {
+						classified, attemptErr = upstreamToolValidationError(validationErr)
+						retry, retryErr := e.dispatchError(ctx, &l, attempt, chatResult.AccountID, "chat_non_stream", classified, attemptErr)
+						e.releaseInFlight(l.requestID, target.item.ID)
+						if !retry {
+							return result, retryErr
+						}
+						continue
+					}
 					e.Pool.markRouteOK(target.item, target.cooldownKey)
 					e.bindSession(l.routing, target.item.ID)
 					attempt.record(e, ctx, accounts.AttemptStatusOK, Classified{}, accounts.RequestAttempt{
@@ -523,6 +541,15 @@ func (e ChatExecutor) NativeResponsesNonStreamPrepared(ctx context.Context, req 
 		if err == nil {
 			result.Response, result.FinishReason = collected.Response, collected.FinishReason
 			result.PromptTokens, result.OutputTokens, result.CachedTokens = collected.InputTokens, collected.OutputTokens, collected.CachedTokens
+			if validationErr := validateNativeToolResult(route.Tooling, result); validationErr != nil {
+				classified, attemptErr := upstreamToolValidationError(validationErr)
+				retry, retryErr := e.dispatchError(ctx, &l, a, upstream.AccountID, "native_responses_body", classified, attemptErr)
+				e.releaseInFlight(l.requestID, a.target.item.ID)
+				if !retry {
+					return result, retryErr
+				}
+				continue
+			}
 			e.Pool.markRouteOK(a.target.item, a.target.cooldownKey)
 			e.bindSession(l.routing, a.target.item.ID)
 			a.record(e, ctx, accounts.AttemptStatusOK, Classified{}, accounts.RequestAttempt{PromptTokens: result.PromptTokens, CompletionTokens: result.OutputTokens})

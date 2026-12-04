@@ -10,23 +10,23 @@ import (
 // Fake XML / marker constants mirrored from qoder2api-hub issue #140 (e6e7622)
 // and the shared leak-marker helpers that parse_tool_call_tags depends on.
 const (
-	toolCallOpen   = "<tool_call"
-	leakMarker     = "[assistant 请求调用工具]"
-	leakMarkerAlt  = "<assistant 请求调用工具>"
-	jsonFence      = "```"
+	toolCallOpen  = "<tool_call"
+	leakMarker    = "[assistant 请求调用工具]"
+	leakMarkerAlt = "<assistant 请求调用工具>"
+	jsonFence     = "```"
 )
 
 var (
-	callTagOpenRE = regexp.MustCompile(`(?i)<\s*tool_call\b([^>]*)>`)
-	callTagCloseRE = regexp.MustCompile(`(?i)<\s*/\s*tool_call\s*>`)
+	callTagOpenRE     = regexp.MustCompile(`(?i)<\s*tool_call\b([^>]*)>`)
+	callTagCloseRE    = regexp.MustCompile(`(?i)<\s*/\s*tool_call\s*>`)
 	callTagAttrNameRE = regexp.MustCompile(`(?i)\b(?:name|tool|tool_name|function)\s*=\s*(?:"([^"]+)"|'([^']+)')`)
-	callTagLeadRE = regexp.MustCompile(`^\s*([A-Za-z_][A-Za-z0-9_.:\-]*)\s*`)
-	leakMarkerRE = regexp.MustCompile(`[\[<(]*\s*assistant\s*请求调用工具\s*[\]>)]?`)
-	leakStructRE = regexp.MustCompile(
+	callTagLeadRE     = regexp.MustCompile(`^\s*([A-Za-z_][A-Za-z0-9_.:\-]*)\s*`)
+	leakMarkerRE      = regexp.MustCompile(`[\[<(]*\s*assistant\s*请求调用工具\s*[\]>)]?`)
+	leakStructRE      = regexp.MustCompile(
 		`name\s*=\s*["']|<tool_call|"(?:arguments|name)"\s*:|\{"`,
 	)
-	toolNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.:\-]*$`)
-	trailingCommaRE = regexp.MustCompile(`,\s*([}\]])`)
+	toolNameRE             = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.:\-]*$`)
+	trailingCommaRE        = regexp.MustCompile(`,\s*([}\]])`)
 	assistantMarkerLooseRE = regexp.MustCompile(`(?i)<\s*assistant\s*请求调用工具\s*>`)
 )
 

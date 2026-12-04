@@ -286,7 +286,11 @@ func (c *Client) postProfilePage(ctx context.Context, client *http.Client, cred 
 }
 
 func (c *Client) fetchUsage(ctx context.Context, client *http.Client, cred Credential) (usageLimits, error) {
-	endpoint := codeWhispererBase(cred) + "/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true"
+	return c.fetchUsageFrom(ctx, client, cred, codeWhispererBase(cred))
+}
+
+func (c *Client) fetchUsageFrom(ctx context.Context, client *http.Client, cred Credential, base string) (usageLimits, error) {
+	endpoint := strings.TrimRight(base, "/") + "/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true"
 	endpoint = withProfileQuery(endpoint, cred.requestProfileArn())
 	body, err := c.getJSON(ctx, client, cred, endpoint)
 	if err != nil {
@@ -370,9 +374,10 @@ func quotaFromUsage(usage usageLimits, fetchedAt time.Time) *providers.QuotaInfo
 	if breakdown != nil && !strings.EqualFold(breakdown.ResourceType, "CREDIT") {
 		unit = firstNonEmpty(strings.TrimSpace(breakdown.Unit), strings.TrimSpace(breakdown.Currency), "credits")
 	}
+	overage := snapshotFromUsage(usage, fetchedAt)
 	info := &providers.QuotaInfo{
 		Unit: unit, FetchedAt: fetchedAt.Format(time.RFC3339), ProviderID: "kiro",
-		Plan: subscriptionPlan(usage),
+		Plan: subscriptionPlan(usage), Overage: &overage,
 	}
 	if breakdown != nil {
 		info.Used = breakdown.used()
@@ -398,21 +403,19 @@ func quotaFromUsage(usage usageLimits, fetchedAt time.Time) *providers.QuotaInfo
 		}
 		// An enabled overage allowance is spendable after the plan credits run
 		// out. Routing reads the top-level Exceeded flag, so the account stays
-		// selectable while that allowance still has room.
-		overage := overageOf(usage, breakdown)
-		if overage.enabled && overage.cap > 0 {
-			remaining := math.Max(0, overage.cap-overage.used)
-			pct := math.Min(100, overage.used/overage.cap*100)
+		// selectable while that allowance still has room. The window comes
+		// from the same snapshot the card stores.
+		if used, total, remaining, pct, exceeded, ok := overage.Spendable(); ok {
 			info.Windows = append(info.Windows, providers.QuotaWindow{
-				ID: "overage", Label: "Overage", Used: overage.used, Total: overage.cap,
-				Remaining: remaining, Percentage: pct, Unit: unit, Exceeded: remaining <= 0,
+				ID: "overage", Label: "Overage", Used: used, Total: total,
+				Remaining: remaining, Percentage: pct, Unit: unit, Exceeded: exceeded,
 			})
 			if planExceeded {
-				info.Used = overage.used
-				info.Total = overage.cap
+				info.Used = used
+				info.Total = total
 				info.Remaining = remaining
 				info.Percentage = pct
-				info.Exceeded = remaining <= 0
+				info.Exceeded = exceeded
 			}
 		} else {
 			info.Exceeded = planExceeded
@@ -429,34 +432,6 @@ func quotaFromUsage(usage usageLimits, fetchedAt time.Time) *providers.QuotaInfo
 		}
 	}
 	return info
-}
-
-type overageState struct {
-	enabled bool
-	cap     float64
-	used    float64
-}
-
-// overageOf reads the allowance Kiro bills after plan credits. The status lives
-// on the response; the cap and the amount already billed live on a breakdown.
-func overageOf(usage usageLimits, credit *usageBreakdown) overageState {
-	status := ""
-	if usage.OverageConfiguration != nil {
-		status = strings.ToUpper(strings.TrimSpace(usage.OverageConfiguration.OverageStatus))
-	}
-	state := overageState{enabled: status == "ENABLED"}
-	if credit != nil && (credit.OverageCap > 0 || credit.CurrentOverages > 0) {
-		state.cap, state.used = credit.OverageCap, credit.CurrentOverages
-		return state
-	}
-	for i := range usage.UsageBreakdownList {
-		item := &usage.UsageBreakdownList[i]
-		if item.OverageCap > 0 || item.CurrentOverages > 0 {
-			state.cap, state.used = item.OverageCap, item.CurrentOverages
-			return state
-		}
-	}
-	return state
 }
 
 func creditBreakdown(list []usageBreakdown) *usageBreakdown {

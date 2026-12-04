@@ -102,3 +102,47 @@ func TestMultiLineErrorFrameStaysTerminal(t *testing.T) {
 		t.Fatalf("success terminator followed the multi-line error: %q", out.String())
 	}
 }
+
+func TestAggregateKeepsToolCallsByStableIDWhenIndexReused(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"first","arguments":"{\"a\":"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"1}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"second","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+	}, "\n\n") + "\n\n"
+	aggregate, err := Aggregate(strings.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := aggregate["choices"].([]map[string]any)[0]["message"].(map[string]any)["tool_calls"].([]any)
+	if len(calls) != 2 {
+		t.Fatalf("index reuse collapsed calls: %#v", calls)
+	}
+	first, _ := calls[0].(map[string]any)
+	second, _ := calls[1].(map[string]any)
+	if first["id"] != "call_1" || second["id"] != "call_2" {
+		t.Fatalf("call ids = %#v", calls)
+	}
+}
+
+func TestAggregateAdoptsLateToolCallID(t *testing.T) {
+	stream := strings.Join([]string{
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_late"}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		`data: [DONE]`,
+	}, "\n\n") + "\n\n"
+	aggregate, err := Aggregate(strings.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := aggregate["choices"].([]map[string]any)[0]["message"].(map[string]any)["tool_calls"].([]any)
+	if len(calls) != 1 {
+		t.Fatalf("late id duplicated call: %#v", calls)
+	}
+	call, _ := calls[0].(map[string]any)
+	if call["id"] != "call_late" {
+		t.Fatalf("late id not adopted: %#v", call)
+	}
+}

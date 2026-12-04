@@ -1086,6 +1086,9 @@ func (c *Client) chatRequest(ctx context.Context, credential Credential, req tra
 		"tools":       req.Tools,
 		"tool_choice": req.ToolChoice,
 	}
+	if req.ParallelToolCalls != nil {
+		body["parallel_tool_calls"] = *req.ParallelToolCalls
+	}
 	if len(req.ResponseFormat) > 0 && string(req.ResponseFormat) != "null" {
 		body["response_format"] = json.RawMessage(req.ResponseFormat)
 	}

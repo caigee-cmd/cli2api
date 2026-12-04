@@ -229,3 +229,15 @@ func mustJSON(t *testing.T, value any) []byte {
 	}
 	return raw
 }
+
+func TestCollectChatSSERejectsErrorAndTruncatedStreams(t *testing.T) {
+	if _, err := collectChatSSE(strings.NewReader(`data: {"error":{"message":"quota exhausted","code":"1113"}}`+"\n\n"), "glm-5.2"); err == nil || !strings.Contains(err.Error(), "quota exhausted") {
+		t.Fatalf("error frame error = %v", err)
+	}
+	if _, err := collectChatSSE(strings.NewReader(`data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n"), "glm-5.2"); err == nil || !strings.Contains(err.Error(), "terminal") {
+		t.Fatalf("truncated stream error = %v", err)
+	}
+	if outcome, err := collectChatSSE(strings.NewReader(`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n"), "glm-5.2"); err != nil || outcome.FinishReason != "stop" {
+		t.Fatalf("finish-only stream outcome=%+v err=%v", outcome, err)
+	}
+}

@@ -479,6 +479,9 @@ func (c *Client) chatRequest(ctx context.Context, accountID string, credential C
 		"tools":       req.Tools,
 		"tool_choice": req.ToolChoice,
 	}
+	if req.ParallelToolCalls != nil {
+		body["parallel_tool_calls"] = *req.ParallelToolCalls
+	}
 	// The re-built body used to drop the caller's `thinking` object entirely.
 	// Keep it so applyChatReasoning (and PrepareBody, which preserves unknown
 	// keys) can relay an explicit disabled-thinking request upstream.

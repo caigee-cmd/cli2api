@@ -143,6 +143,16 @@ func (r *NativeResponsesRequest) Compat() (ResponsesTranslation, error) {
 	return TranslateResponsesRequest(source)
 }
 
+// ToolingFields returns the request's tool declarations, tool_choice and
+// parallel_tool_calls as the client sent them. The native adapter owns their
+// dialect; routing parses them through the same canonical model as Chat.
+func (r *NativeResponsesRequest) ToolingFields() (tools, choice, parallel json.RawMessage) {
+	if r == nil {
+		return nil, nil, nil
+	}
+	return r.fields["tools"], r.fields["tool_choice"], r.fields["parallel_tool_calls"]
+}
+
 // RequestedReasoningEffort is the client's reasoning.effort, empty when absent.
 func (r *NativeResponsesRequest) RequestedReasoningEffort() string {
 	var reasoning struct {

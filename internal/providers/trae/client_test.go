@@ -747,6 +747,54 @@ func TestChatNonStreamAggregatesToolsAndReasoning(t *testing.T) {
 	}
 }
 
+func TestAggregateKeepsSoloToolCallsByStableID(t *testing.T) {
+	stream := "event: output\ndata: {\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"first\",\"arguments\":\"{\\\"a\\\":\"}}]}\n\n" +
+		"event: output\ndata: {\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]}\n\n" +
+		"event: output\ndata: {\"tool_calls\":[{\"index\":0,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"second\",\"arguments\":\"{}\"}}]}\n\n" +
+		"event: done\ndata: {\"finish_reason\":\"tool-calls\"}\n\n"
+	aggregate, err := Aggregate(strings.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	choices, _ := aggregate["choices"].([]map[string]any)
+	if len(choices) != 1 {
+		t.Fatalf("choices=%#v", aggregate["choices"])
+	}
+	message, _ := choices[0]["message"].(map[string]any)
+	calls, _ := message["tool_calls"].([]any)
+	if len(calls) != 2 {
+		t.Fatalf("index reuse collapsed calls: %#v", calls)
+	}
+	first, _ := calls[0].(map[string]any)
+	second, _ := calls[1].(map[string]any)
+	if first["id"] != "call_1" || second["id"] != "call_2" {
+		t.Fatalf("call ids = %#v", calls)
+	}
+}
+
+func TestAggregateAdoptsLateSoloToolCallID(t *testing.T) {
+	stream := "event: output\ndata: {\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]}\n\n" +
+		"event: output\ndata: {\"tool_calls\":[{\"index\":0,\"id\":\"call_late\"}]}\n\n" +
+		"event: done\ndata: {\"finish_reason\":\"tool-calls\"}\n\n"
+	aggregate, err := Aggregate(strings.NewReader(stream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	choices, _ := aggregate["choices"].([]map[string]any)
+	if len(choices) != 1 {
+		t.Fatalf("choices=%#v", aggregate["choices"])
+	}
+	message, _ := choices[0]["message"].(map[string]any)
+	calls, _ := message["tool_calls"].([]any)
+	if len(calls) != 1 {
+		t.Fatalf("late id duplicated call: %#v", calls)
+	}
+	call, _ := calls[0].(map[string]any)
+	if call["id"] != "call_late" {
+		t.Fatalf("late id not adopted: %#v", call)
+	}
+}
+
 // Solo answers 200 and only then fails inside the stream, so the quota error
 // cannot surface as a ChatStream return value: bytes are already committed.
 // The rewritten body must report it as a read error once drained.

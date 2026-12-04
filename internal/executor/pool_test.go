@@ -761,6 +761,22 @@ func TestUpsertPreservesInFlight(t *testing.T) {
 	}
 }
 
+func TestStatusOnlyQuotaMatchesNilForTheCreditFloor(t *testing.T) {
+	query := RouteQuery{creditFloorDefault: 1}
+	nilQuota := Item{Provider: "kiro"}
+	statusOnly := Item{Provider: "kiro", Quota: &accounts.QuotaSnapshot{OverageStatus: "ENABLED"}}
+	zeroCredits := Item{Provider: "kiro", Quota: &accounts.QuotaSnapshot{Unit: "credits"}}
+	if routeQuotaExceeded(nilQuota, query) != routeQuotaExceeded(statusOnly, query) {
+		t.Fatal("a snapshot with no unit and no totals must route like a nil quota")
+	}
+	if !routeQuotaExceeded(zeroCredits, query) {
+		t.Fatal("a zero credit balance must still hit the credit floor")
+	}
+	if _, known := quotaRemainingRatio(statusOnly); known {
+		t.Fatal("status-only quota must stay unknown for quota sorting")
+	}
+}
+
 func TestQuotaRemainingRatioTreatsZeroSnapshotAsUnknown(t *testing.T) {
 	if _, known := quotaRemainingRatio(Item{Quota: &accounts.QuotaSnapshot{}}); known {
 		t.Fatal("empty quota snapshot must be unknown, not 100% remaining")

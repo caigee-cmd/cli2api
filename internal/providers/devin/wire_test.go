@@ -47,6 +47,7 @@ func TestChatRequestWireContract(t *testing.T) {
 			Images:    []Image{{Base64Data: "aGVsbG8=", MimeType: "image/png"}},
 			Thinking:  "reason", Signature: []byte("signature"), SignatureType: "type"}},
 		[]Tool{{Name: "lookup", Description: "description", Parameters: []byte(`{"type":"object"}`)}},
+		nil,
 		&temperature, 1234, t.Name(), "cascade")
 	if err != nil {
 		t.Fatal(err)

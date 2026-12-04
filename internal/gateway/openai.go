@@ -12,6 +12,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -165,7 +166,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 		}
-		stats, relayErr := RelayOpenAIStream(w, upstream.Response.Body)
+		stats, relayErr := RelayOpenAIStream(w, upstream.Response.Body, execution.Route.Tooling)
 		stats.RequestState = upstream.RequestState
 		status := streamLogStatus(relayErr, stats, r.Context().Err() != nil)
 		h.recordStreamDiagnostic(requestID, upstream.Response, started, stats, relayErr, r.Context().Err())
@@ -201,6 +202,12 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	if publicModel != "" {
 		res.Model = publicModel
 	}
+	turn, canonicalErr := canonicalNonStreamTurn(execution.Route.Tooling, res)
+	if canonicalErr != nil {
+		h.finishRequestLog(requestID, started, req, publicModel, res.AccountID, firstNonEmpty(res.Provider, providerFilter), res.Routing, accounts.RequestStatusError, 0, nil, canonicalErr, res.AttemptCount, res.ReasoningLevel)
+		writeToolCallResultError(w, canonicalErr)
+		return
+	}
 	stats := &StreamRelayStats{
 		PromptTokens: ptrInt(res.PromptTokens), CompletionTokens: ptrInt(res.CompletionTokens),
 		CacheReadTokens: res.CacheReadTokens, CacheWriteTokens: res.CacheWriteTokens,
@@ -208,27 +215,21 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		ConsumedCredits: res.ConsumedCredits, Model: res.Model,
 		UpstreamTerminal: "done", RequestState: "sent",
 	}
+	rendered := toolcall.RenderChat(turn)
 	message := map[string]any{
 		"role":    "assistant",
-		"content": res.Content,
+		"content": rendered.Text,
 	}
-	if res.Reasoning != "" {
-		message["reasoning_content"] = res.Reasoning
+	if rendered.Reasoning != "" {
+		message["reasoning_content"] = rendered.Reasoning
 	}
-	if len(res.ToolCalls) > 0 && string(res.ToolCalls) != "null" {
-		message["tool_calls"] = json.RawMessage(res.ToolCalls)
-		if res.Content == "" {
+	if len(rendered.Calls) > 0 {
+		message["tool_calls"] = canonicalChatToolCalls(rendered.Calls)
+		if rendered.Text == "" {
 			message["content"] = nil
 		}
 	}
-	finishReason := res.FinishReason
-	if finishReason == "" {
-		if len(res.ToolCalls) > 0 && string(res.ToolCalls) != "null" {
-			finishReason = "tool_calls"
-		} else {
-			finishReason = "stop"
-		}
-	}
+	finishReason := rendered.FinishReason
 	if res.AccountID != "" {
 		w.Header().Set("X-Qoder-Account", res.AccountID)
 		w.Header().Set("X-CLI2API-Account", res.AccountID)
@@ -303,6 +304,7 @@ func (h *Handler) finishRequestLog(requestID string, started time.Time, req tran
 			entry.MappedModel = stats.Model
 		}
 	}
+	deriveRelayQuality(started, stats)
 	if err != nil {
 		classified := ClassifyAPIError(err)
 		entry.ErrorKind = classified.Kind

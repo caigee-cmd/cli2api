@@ -25,10 +25,11 @@ type toolCallDelta struct {
 }
 
 type anthropicDecoder struct {
-	sentRole  bool
-	toolIndex int
-	finish    string
-	usage     streamUsage
+	sentRole         bool
+	toolIndex        int
+	toolIndexByBlock map[int]int
+	finish           string
+	usage            streamUsage
 }
 
 type streamUsage struct {
@@ -143,6 +144,10 @@ func (d *anthropicDecoder) frame(eventType string, payload string) ([]openAIDelt
 		block, _ := event["content_block"].(map[string]any)
 		if jsonStr(block, "type") == "tool_use" {
 			d.toolIndex++
+			if d.toolIndexByBlock == nil {
+				d.toolIndexByBlock = map[int]int{}
+			}
+			d.toolIndexByBlock[jsonIntValue(event["index"])] = d.toolIndex
 			call := toolCallDelta{Index: d.toolIndex, ID: jsonStr(block, "id"), Name: jsonStr(block, "name"), HasID: true, HasName: true}
 			if call.ID == "" {
 				call.ID = newToolID()
@@ -162,7 +167,11 @@ func (d *anthropicDecoder) frame(eventType string, payload string) ([]openAIDelt
 			}
 		case "input_json_delta":
 			if partial := jsonStr(delta, "partial_json"); partial != "" {
-				call := toolCallDelta{Index: d.toolIndex, Arguments: partial}
+				toolIndex := d.toolIndex
+				if mapped, ok := d.toolIndexByBlock[jsonIntValue(event["index"])]; ok {
+					toolIndex = mapped
+				}
+				call := toolCallDelta{Index: toolIndex, Arguments: partial}
 				return []openAIDelta{{ToolCalls: []toolCallDelta{call}}}, false, nil
 			}
 		}

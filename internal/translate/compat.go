@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 )
 
 // RestoreResponseToolNames only visits protocol containers, never user content
@@ -249,9 +251,9 @@ func translateResponses(request ResponsesRequest) (ChatRequest, map[string]Respo
 	if err != nil {
 		return ChatRequest{}, nil, err
 	}
-	// Codex Desktop compact / recovery turns can keep a tool_choice while
-	// tools normalize to empty (hosted shells dropped, etc). Drop the
-	// orphan choice instead of failing the whole turn.
+	// A hosted-only tool list may normalize to empty while `auto` remains. That
+	// degrades to unspecified; required/named must fail validation instead of
+	// being silently cleared.
 	chat.ToolChoice = sanitizeToolChoice(chat.Tools, toolChoice)
 	chat.ResponseFormat, err = translateResponsesTextFormat(request.Text)
 	if err != nil {
@@ -403,9 +405,9 @@ func translateAnthropicTools(raw json.RawMessage) (json.RawMessage, []string, er
 	for toolIndex, tool := range source {
 		kind := strings.ToLower(strings.TrimSpace(rawMapString(tool, "type")))
 		if strings.HasPrefix(kind, "web_search_") {
-			// Preserve the ordinary function representation for providers that have
-			// their own hosted-search handling; Kiro rejects it explicitly using the
-			// side-channel marker below instead of pretending it executed a search.
+			// Keep the function form for providers that host their own search.
+			// The marker tells Kiro to drop the tool instead of offering it as
+			// a client call the Anthropic client will not execute.
 			serverTools = append(serverTools, kind)
 		}
 		name := rawMapString(tool, "name")
@@ -784,104 +786,38 @@ func ValidateChatRequest(request *ChatRequest) error {
 		return fmt.Errorf("max_tokens and max_completion_tokens are mutually exclusive")
 	}
 	request.ToolChoice = sanitizeToolChoice(request.Tools, request.ToolChoice)
-	return validateToolChoice(request.Tools, request.ToolChoice)
+	_, err := toolcall.ParseRequest(toolcall.ProtocolChat, request.Tools, request.ToolChoice, request.ParallelToolCalls, toolcall.RepairSafe)
+	return err
 }
 
-// sanitizeToolChoice drops orphan tool_choice values when tools are empty, and
-// clears named tool choices that no longer exist after tool normalization.
+// sanitizeToolChoice only degrades an orphan `auto` to unspecified. Every
+// stronger choice is left in place for the canonical parser to reject: silently
+// clearing `required` or a named tool would turn a failed tool request into a
+// successful text turn.
 func sanitizeToolChoice(tools, choice json.RawMessage) json.RawMessage {
 	if emptyJSON(choice) {
 		return nil
 	}
 	if emptyJSON(tools) {
-		return nil
+		return dropOrphanAuto(choice)
 	}
 	var declared []map[string]json.RawMessage
 	if json.Unmarshal(tools, &declared) != nil || len(declared) == 0 {
-		return nil
+		return dropOrphanAuto(choice)
 	}
-	names := make(map[string]bool, len(declared))
-	for _, tool := range declared {
-		name, _ := rawJSONString(tool["name"])
-		if name == "" {
-			fn, _ := tool["function"]
-			var function map[string]json.RawMessage
-			if json.Unmarshal(fn, &function) == nil {
-				name, _ = rawJSONString(function["name"])
-			}
-		}
-		if name != "" {
-			names[strings.TrimSpace(name)] = true
-		}
-	}
-	if text, ok := rawJSONString(choice); ok {
-		switch strings.ToLower(strings.TrimSpace(text)) {
-		case "none", "auto", "required":
-			return choice
-		default:
-			if names[strings.TrimSpace(text)] {
-				return choice
-			}
-			return nil
-		}
-	}
-	var object map[string]json.RawMessage
-	if json.Unmarshal(choice, &object) != nil {
-		return choice
-	}
-	name := rawMapString(object, "name")
-	if name == "" {
-		var function map[string]json.RawMessage
-		if json.Unmarshal(object["function"], &function) == nil {
-			name, _ = rawJSONString(function["name"])
-		}
-	}
-	if name != "" && !names[strings.TrimSpace(name)] {
+	return choice
+}
+
+func dropOrphanAuto(choice json.RawMessage) json.RawMessage {
+	if text, ok := rawJSONString(choice); ok && strings.EqualFold(strings.TrimSpace(text), "auto") {
 		return nil
 	}
 	return choice
 }
 
 func validateToolChoice(tools, choice json.RawMessage) error {
-	if emptyJSON(choice) {
-		return nil
-	}
-	if emptyJSON(tools) {
-		return fmt.Errorf("tool_choice requires tools")
-	}
-	var declared []map[string]json.RawMessage
-	if err := json.Unmarshal(tools, &declared); err != nil || len(declared) == 0 {
-		return fmt.Errorf("tool_choice requires tools")
-	}
-	names := make(map[string]bool, len(declared))
-	for _, tool := range declared {
-		name, _ := rawJSONString(tool["name"])
-		if name == "" {
-			fn, _ := tool["function"]
-			var function map[string]json.RawMessage
-			if json.Unmarshal(fn, &function) == nil {
-				name, _ = rawJSONString(function["name"])
-			}
-		}
-		if name != "" {
-			names[strings.TrimSpace(name)] = true
-		}
-	}
-	var object map[string]json.RawMessage
-	if json.Unmarshal(choice, &object) != nil {
-		return nil
-	}
-	name := rawMapString(object, "name")
-	if name == "" {
-		var function map[string]json.RawMessage
-		if json.Unmarshal(object["function"], &function) == nil {
-			name, _ = rawJSONString(function["name"])
-		}
-	}
-	if name != "" && !names[strings.TrimSpace(name)] {
-		return fmt.Errorf("tool_choice references undeclared tool %q", name)
-	}
-	return nil
+	_, err := toolcall.ParseRequest(toolcall.ProtocolChat, tools, choice, nil, toolcall.RepairSafe)
+	return err
 }
 
 func mergeJSONArray(left, right json.RawMessage) json.RawMessage {
