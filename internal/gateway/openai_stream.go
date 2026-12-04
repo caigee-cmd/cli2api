@@ -259,7 +259,7 @@ func writeStructuredStreamError(writer io.Writer, err error) error {
 		status = http.StatusBadGateway
 	}
 	code := firstNonEmpty(classified.Code, "upstream_error")
-	typ := firstNonEmpty(classified.Type, "api_error")
+	typ := openaiErrorType(classified)
 	message := firstNonEmpty(classified.Message, code)
 	errorPayload := map[string]any{
 		"message":  message,
