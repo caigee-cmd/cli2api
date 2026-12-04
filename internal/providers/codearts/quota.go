@@ -27,10 +27,11 @@ type quotaMeter struct {
 
 // statistics is the parsed /snap-manager/v1/statistics/plugin response.
 type statistics struct {
-	ResetDate string
-	Plan      string
-	PlanName  string
-	Meters    []quotaMeter
+	PeriodEndDate       string
+	ExpiringSoonCredits *float64
+	Plan                string
+	PlanName            string
+	Meters              []quotaMeter
 }
 
 func (s statistics) empty() bool { return len(s.Meters) == 0 }
@@ -103,9 +104,11 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 		return nil, fmt.Errorf("codearts statistics returned no visible quota meters")
 	}
 	info := &providers.QuotaInfo{
-		ProviderID: ProviderID,
-		Plan:       stats.PlanName,
-		FetchedAt:  c.now().Format(time.RFC3339),
+		ProviderID:          ProviderID,
+		Plan:                stats.PlanName,
+		FetchedAt:           c.now().Format(time.RFC3339),
+		PeriodEndDate:       stats.PeriodEndDate,
+		ExpiringSoonCredits: stats.ExpiringSoonCredits,
 	}
 	for _, meter := range stats.Meters {
 		window := providers.QuotaWindow{
@@ -116,7 +119,6 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 			Remaining:  meter.remaining(),
 			Percentage: meter.percentage(),
 			Unit:       meter.unit(),
-			ResetAt:    stats.ResetDate,
 			Exceeded:   meter.remaining() <= 0 && meter.total() > 0,
 		}
 		info.Windows = append(info.Windows, window)
@@ -173,14 +175,15 @@ func parseStatistics(raw []byte) (statistics, error) {
 	var parsed struct {
 		EndDate string `json:"end_date"`
 		Metrics []struct {
-			Name         string   `json:"name"`
-			Show         bool     `json:"show"`
-			UsedTokens   int64    `json:"usage_token_num"`
-			Allowance    int64    `json:"package_token_amount"`
-			CreditTotal  float64  `json:"package_credit_amount"`
-			CreditUsed   float64  `json:"package_credit_used"`
-			CreditRemain float64  `json:"package_credit_remain"`
-			Value        *float64 `json:"value"`
+			Name                string   `json:"name"`
+			Show                bool     `json:"show"`
+			UsedTokens          int64    `json:"usage_token_num"`
+			Allowance           int64    `json:"package_token_amount"`
+			CreditTotal         float64  `json:"package_credit_amount"`
+			CreditUsed          float64  `json:"package_credit_used"`
+			CreditRemain        float64  `json:"package_credit_remain"`
+			ExpiringSoonCredits *float64 `json:"package_credit_expiring_amount"`
+			Value               *float64 `json:"value"`
 		} `json:"metrics"`
 		Package *struct {
 			SpecCode      string `json:"spec_code"`
@@ -191,7 +194,12 @@ func parseStatistics(raw []byte) (statistics, error) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return statistics{}, fmt.Errorf("parse codearts statistics: %w", err)
 	}
-	out := statistics{ResetDate: strings.TrimSpace(parsed.EndDate)}
+	var out statistics
+	if date := strings.TrimSpace(parsed.EndDate); date != "" {
+		if _, err := time.Parse(time.DateOnly, date); err == nil {
+			out.PeriodEndDate = date
+		}
+	}
 	if parsed.Package != nil {
 		out.Plan = strings.TrimSpace(parsed.Package.SpecCode)
 		out.PlanName = firstNonEmpty(parsed.Package.PackageNameEN, parsed.Package.PackageNameCN)
@@ -200,6 +208,11 @@ func parseStatistics(raw []byte) (statistics, error) {
 		name := strings.TrimSpace(metric.Name)
 		if name == "" || !metric.Show {
 			continue
+		}
+		// The total already includes gift credits. The statistics API gives
+		// the amount expiring within seven days, without individual grant dates.
+		if name == "usageTotalPackageCredit" && metric.ExpiringSoonCredits != nil && *metric.ExpiringSoonCredits >= 0 {
+			out.ExpiringSoonCredits = metric.ExpiringSoonCredits
 		}
 		meter := quotaMeter{
 			Name:         name,

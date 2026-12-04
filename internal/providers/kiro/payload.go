@@ -686,7 +686,7 @@ func uniqueToolName(name string, used map[string]bool) string {
 		suffix := fmt.Sprintf("%d", i)
 		base := name
 		if len(base)+len(suffix) > maxToolNameLen {
-			base = base[:maxToolNameLen-len(suffix)]
+			base = cutAtRune(base, maxToolNameLen-len(suffix))
 		}
 		candidate := base + suffix
 		if !used[candidate] {

@@ -3,6 +3,22 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.5 - 2026-12-04
+
+### English
+
+- CodeArts account cards show the plan period end date once and the amount of credit that expires within seven days. Individual quota windows no longer show a countdown based on the plan date.
+- Doubao Work now uses the account credit balance for availability. An exhausted gift allowance no longer prevents requests while subscription credits remain.
+- Kiro no longer garbles the end of a very long tool description or name that contains Chinese or other multi-byte text when it has to be shortened.
+- Kiro no longer garbles a long duplicate tool name that contains Chinese or other multi-byte text when it adds a number to keep the name unique.
+
+### 中文
+
+- 码道账号卡片分别显示套餐周期截止日和华为云报告的 7 天内到期积分。各额度窗口不再使用套餐日期显示重置倒计时。
+- 豆包工作按账户积分余额判断额度是否耗尽。活动赠送额度用完后，只要订阅仍有余额，账号就可以继续接收请求。
+- Kiro 在截短过长的工具描述或工具名时，不再把含中文等多字节字符的结尾截成乱码。
+- Kiro 在给重名的长工具名追加数字后缀时，不再把含中文等多字节字符的名字截成乱码。
+
 ## 0.8.4 - 2026-12-03
 
 ### English

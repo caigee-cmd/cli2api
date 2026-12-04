@@ -237,14 +237,18 @@ type QuotaPackage struct {
 // Callers must treat probe readiness and quota independently; quota errors
 // never flip Ready.
 type QuotaInfo struct {
-	Used       float64
-	Total      float64
-	Remaining  float64
-	Percentage float64
-	Unit       string
-	Exceeded   bool
-	FetchedAt  string
-	Windows    []QuotaWindow
+	// PeriodEndDate is a calendar date. ExpiringSoonCredits is an upstream
+	// aggregate, which may be reported without any dated credit packages.
+	PeriodEndDate       string
+	ExpiringSoonCredits *float64
+	Used                float64
+	Total               float64
+	Remaining           float64
+	Percentage          float64
+	Unit                string
+	Exceeded            bool
+	FetchedAt           string
+	Windows             []QuotaWindow
 	// ProviderID identifies which adapter produced this info. Callers use it
 	// to gate provider-specific fields (e.g. package expiry) instead of
 	// trusting that every adapter populates them.
