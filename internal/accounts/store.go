@@ -55,8 +55,19 @@ type AccountStore interface {
 	ObserveHealth(ctx context.Context, id, remoteUID, lastError, lastKind string) error
 	SaveQuota(ctx context.Context, id string, quota *QuotaSnapshot) error
 	RecordCheckin(ctx context.Context, id, status, msg string, at time.Time) error
+	// RecordCheckinSource records the attempt with its origin (manual,
+	// scheduled, retry) so the console ledger can tell a user click from the
+	// maintenance loop.
+	RecordCheckinSource(ctx context.Context, id, status, msg, source string, at time.Time) error
 	RecordCheckinStatus(ctx context.Context, id string, update CheckinStatusUpdate) error
 	ListCheckinRecords(ctx context.Context, accountID string, limit int) ([]CheckinRecord, error)
+	// Maintenance state backs the renewal/liveness/quota tasks. It lives in its
+	// own table so account rows stay untouched by background bookkeeping.
+	GetMaintenance(ctx context.Context, accountID string) (MaintenanceState, error)
+	ListMaintenance(ctx context.Context) ([]MaintenanceState, error)
+	SaveMaintenanceRefresh(ctx context.Context, accountID string, at time.Time, failures int) error
+	SaveMaintenanceProbe(ctx context.Context, accountID string, at time.Time, failures int) error
+	SetMaintenanceQuotaMinutes(ctx context.Context, accountID string, minutes int) error
 	GetSecret(ctx context.Context, name string) (string, bool, error)
 	SetSecret(ctx context.Context, name, value string) error
 	SetSecretOrEmpty(ctx context.Context, name, value string) error

@@ -30,6 +30,11 @@ type ProviderPolicy struct {
 	// the upstream window + 1 hour without a migration. Manual mode keeps the
 	// operator's CheckinTime.
 	CheckinAuto *bool `json:"checkin_auto,omitempty"`
+	// QuotaRefreshMinutes is the provider-wide periodic credit refresh
+	// interval. Nil inherits the global default (30 minutes); zero disables
+	// periodic refresh for this provider (an explicit account override still
+	// wins).
+	QuotaRefreshMinutes *int `json:"quota_refresh_minutes,omitempty"`
 }
 
 func (policy ProviderPolicy) CheckinScheduleAuto() bool {
@@ -56,6 +61,9 @@ func NormalizeProviderPolicy(policy ProviderPolicy) (ProviderPolicy, error) {
 		return ProviderPolicy{}, fmt.Errorf("percent_floor must be between 0 and 100")
 	}
 	policy.ProxyURL = strings.TrimSpace(policy.ProxyURL)
+	if policy.QuotaRefreshMinutes != nil && *policy.QuotaRefreshMinutes < 0 {
+		return ProviderPolicy{}, fmt.Errorf("quota_refresh_minutes must be >= 0")
+	}
 	if err := ValidateAccountProxy(policy.Provider, policy.Region, policy.ProxyURL); err != nil {
 		return ProviderPolicy{}, err
 	}

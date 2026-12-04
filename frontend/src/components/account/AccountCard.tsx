@@ -58,6 +58,15 @@ function formatCheckinMoment(value: string, timezone: string) {
   }
 }
 
+// Maintenance timestamps come from the backend in RFC3339. Show a compact
+// local time; an empty value means the task has not touched the account yet.
+function maintenanceAge(value?: string) {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' }).format(date)
+}
+
 // Transient check-in feedback pushed from the page after a manual check-in.
 // `kind` selects the glyph/colour; `message` is the raw upstream error text
 // (only present for failures) and may be truncated in the UI with a copy button.
@@ -209,6 +218,7 @@ export function AccountCard({
   const checkinSchedule = account.checkin_time || account.checkin_auto_time || checkinDefaultTime
   const checkinTimeZone = checkinTimezone && checkinTimezone !== 'Local' ? checkinTimezone : 'Asia/Shanghai'
   const syncedAt = account.last_checkin_synced_at ? formatCheckinMoment(account.last_checkin_synced_at, checkinTimeZone) : ''
+  const maintenance = account.maintenance
 
   useLayoutEffect(() => {
     const chip = chipRef.current
@@ -344,6 +354,23 @@ export function AccountCard({
 
       <Card.Content className="gap-1.5 px-4 pb-3">
         <RuntimeMeter state={state} stateCopy={stateCopy} t={t} />
+
+        {maintenance ? (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-muted">
+            <span className="mono">{t('maintenanceRenewed', { time: maintenanceAge(maintenance.last_refresh_at) })}</span>
+            <span className="mono">{t('maintenanceProbed', { time: maintenanceAge(maintenance.last_probe_at) })}</span>
+            {Number(maintenance.refresh_failures || 0) > 0 ? (
+              <Chip size="sm" variant="soft" color="warning">
+                {t('maintenanceRefreshFailures', { count: Number(maintenance.refresh_failures || 0) })}
+              </Chip>
+            ) : null}
+            {Number(maintenance.probe_failures || 0) > 0 ? (
+              <Chip size="sm" variant="soft" color="warning">
+                {t('maintenanceProbeFailures', { count: Number(maintenance.probe_failures || 0) })}
+              </Chip>
+            ) : null}
+          </div>
+        ) : null}
 
         {quotaHasMeter(account.quota) && account.quota ? (
           <QuotaMeter

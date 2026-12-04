@@ -1010,6 +1010,12 @@ func newCheckinRecordID() string {
 }
 
 func (s *Store) RecordCheckin(ctx context.Context, id, status, msg string, at time.Time) error {
+	return s.RecordCheckinSource(ctx, id, status, msg, "manual", at)
+}
+
+// RecordCheckinSource records an attempt and its origin. source is free-form
+// but the runtime uses manual, scheduled, and retry.
+func (s *Store) RecordCheckinSource(ctx context.Context, id, status, msg, source string, at time.Time) error {
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
@@ -1018,6 +1024,7 @@ func (s *Store) RecordCheckin(ctx context.Context, id, status, msg string, at ti
 	if status == "" {
 		status = "success"
 	}
+	source = strings.TrimSpace(source)
 	message := strings.TrimSpace(msg)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1036,8 +1043,8 @@ WHERE id = ?`, formatTime(at), message, status, formatTime(at), formatTime(time.
 		return accounts.ErrAccountNotFound
 	}
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO checkin_records (id, account_id, status, message, created_at) VALUES (?, ?, ?, ?, ?)`,
-		newCheckinRecordID(), accountID, status, message, formatTime(at)); err != nil {
+INSERT INTO checkin_records (id, account_id, status, message, source, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		newCheckinRecordID(), accountID, status, message, source, formatTime(at)); err != nil {
 		return fmt.Errorf("insert checkin record: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -1104,7 +1111,7 @@ func (s *Store) ListCheckinRecords(ctx context.Context, accountID string, limit 
 		limit = 50
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, account_id, status, message, created_at
+SELECT id, account_id, status, message, source, created_at
 FROM checkin_records WHERE account_id = ?
 ORDER BY created_at DESC, id DESC LIMIT ?`, strings.TrimSpace(accountID), limit)
 	if err != nil {
@@ -1115,7 +1122,7 @@ ORDER BY created_at DESC, id DESC LIMIT ?`, strings.TrimSpace(accountID), limit)
 	for rows.Next() {
 		var record accounts.CheckinRecord
 		var created string
-		if err := rows.Scan(&record.ID, &record.AccountID, &record.Status, &record.Message, &created); err != nil {
+		if err := rows.Scan(&record.ID, &record.AccountID, &record.Status, &record.Message, &record.Source, &created); err != nil {
 			return nil, fmt.Errorf("scan checkin record: %w", err)
 		}
 		record.CreatedAt = parseTime(created)

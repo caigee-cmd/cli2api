@@ -226,7 +226,21 @@ func (m *Manager) AccountView(ctx context.Context, id string) (AccountView, erro
 	}
 	m.markOverageWritable(ctx, &view)
 	reconcileExpiredCooldown(&view, time.Now())
+	view.Maintenance = m.maintenanceSnapshot(ctx, account.ID)
 	return view, nil
+}
+
+// maintenanceSnapshot returns the account's maintenance history, or nil when
+// the row has no maintenance data yet (a freshly imported account).
+func (m *Manager) maintenanceSnapshot(ctx context.Context, accountID string) *MaintenanceState {
+	state, err := m.store.GetMaintenance(ctx, accountID)
+	if err != nil {
+		return nil
+	}
+	if state.LastRefreshAt == "" && state.LastProbeAt == "" && state.RefreshFailures == 0 && state.ProbeFailures == 0 && state.QuotaRefreshMins == 0 {
+		return nil
+	}
+	return &state
 }
 
 func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
@@ -266,6 +280,7 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 		}
 		m.markOverageWritable(ctx, &view)
 		reconcileExpiredCooldown(&view, time.Now())
+		view.Maintenance = m.maintenanceSnapshot(ctx, account.ID)
 		views = append(views, view)
 	}
 	return views, nil

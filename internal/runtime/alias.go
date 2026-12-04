@@ -20,6 +20,7 @@ type (
 	CooldownRow      = accounts.CooldownRow
 	QuotaSnapshot    = accounts.QuotaSnapshot
 	CheckinRecord    = accounts.CheckinRecord
+	MaintenanceState = accounts.MaintenanceState
 )
 
 const (

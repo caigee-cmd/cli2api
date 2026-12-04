@@ -166,6 +166,21 @@ type Manager struct {
 	// that stays legitimately unready — waiting for login, for example — from
 	// being re-probed on every 30s tick. Guarded by mu.
 	reconcileAt map[string]time.Time
+
+	// Credential renewal and liveness bookkeeping. The maps only steer
+	// scheduling (backoff and retry deadlines); the counters the console shows
+	// are persisted in account_maintenance. Only the maintenance loop touches
+	// them, but account deletion must not race the sweep, so maintMu guards
+	// both maps.
+	maintMu         sync.Mutex
+	refreshFailures map[string]int
+	refreshNextAt   map[string]time.Time
+	probeFailures   map[string]int
+	// WorkBuddy's once-per-day pass is owned by the task registry: the day and
+	// the already-finished set live here instead of in loop locals. Guarded by
+	// maintMu.
+	workbuddyDay  string
+	workbuddyDone map[string]struct{}
 }
 
 func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter) *Manager {
@@ -207,6 +222,10 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 		quotaProbeLevels:  map[string]int{},
 		healthFailures:    map[string]int{},
 		reconcileAt:       map[string]time.Time{},
+		refreshFailures:   map[string]int{},
+		refreshNextAt:     map[string]time.Time{},
+		probeFailures:     map[string]int{},
+		workbuddyDone:     map[string]struct{}{},
 		events:            events.NewBus(),
 	}
 	manager.persistCond = sync.NewCond(&manager.persistMu)

@@ -870,6 +870,7 @@ func (c *Client) Adapter() providers.Adapter {
 		Prober:        c,
 		Checkin:       c,
 		CheckinStatus: c,
+		Refresher:     c,
 	}
 }
 

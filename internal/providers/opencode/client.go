@@ -170,6 +170,7 @@ func (c *Client) Adapter() providers.Adapter {
 		Classifier:   classifier{},
 		ImportExport: importer{},
 		Prober:       c,
+		Keepaliver:   c,
 	}
 }
 

@@ -18,7 +18,7 @@ import (
 )
 
 func (manager *Manager) CheckinAccount(ctx context.Context, accountID string) (Account, error) {
-	return manager.checkinAccount(ctx, accountID, false, false)
+	return manager.checkinAccount(ctx, accountID, false, false, "manual")
 }
 
 func (manager *Manager) ClaimStudentCredit(ctx context.Context, accountID string) (providers.CheckinResult, error) {
@@ -90,7 +90,7 @@ loop:
 		go func(index int, account accounts.Account) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			updated, checkErr := manager.checkinAccount(ctx, account.ID, includeDisabled, force)
+			updated, checkErr := manager.checkinAccount(ctx, account.ID, includeDisabled, force, checkinSource(force))
 			result := accounts.CheckinAllResult{
 				AccountID: account.ID,
 				Provider:  account.Provider,
@@ -121,7 +121,7 @@ loop:
 	return results, nil
 }
 
-func (manager *Manager) checkinAccount(ctx context.Context, accountID string, allowDisabled, force bool) (Account, error) {
+func (manager *Manager) checkinAccount(ctx context.Context, accountID string, allowDisabled, force bool, source string) (Account, error) {
 	if manager == nil {
 		return Account{}, fmt.Errorf("account manager unavailable")
 	}
@@ -178,7 +178,7 @@ func (manager *Manager) checkinAccount(ctx context.Context, accountID string, al
 	}
 	claimedAt := time.Now().UTC()
 	recordCtx, stopRecording := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	recordErr := manager.store.RecordCheckin(recordCtx, accountID, result.Status, result.Message, claimedAt)
+	recordErr := manager.store.RecordCheckinSource(recordCtx, accountID, result.Status, result.Message, source, claimedAt)
 	stopRecording()
 	if recordErr == nil && manager.events != nil {
 		manager.events.Publish(events.TypeCheckin, accountID, "", events.CheckinState{
@@ -581,7 +581,7 @@ func (manager *Manager) runScheduledCheckins(ctx context.Context, now time.Time)
 		if processed > 0 && !sleepMaintenanceGap(ctx, account.ID, maintenanceAccountGap) {
 			return
 		}
-		if _, err := manager.checkinAccount(ctx, account.ID, allowDisabled, false); err != nil {
+		if _, err := manager.checkinAccount(ctx, account.ID, allowDisabled, false, "scheduled"); err != nil {
 			log.Printf("checkin account=%s: %v", account.ID, err)
 		}
 		processed++
@@ -616,10 +616,27 @@ func (manager *Manager) checkinOptedIn(ctx context.Context, now time.Time, sched
 				continue
 			}
 		}
-		if _, err := manager.checkinAccount(ctx, account.ID, allowDisabled, false); err != nil {
+		if _, err := manager.checkinAccount(ctx, account.ID, allowDisabled, false, checkinRetrySource(retryDue)); err != nil {
 			log.Printf("checkin account=%s: %v", account.ID, err)
 		}
 	}
+}
+
+// checkinSource labels the ledger row for a manual or forced pass.
+func checkinSource(force bool) string {
+	if force {
+		return "retry"
+	}
+	return "manual"
+}
+
+// checkinRetrySource labels a scheduled pass that is catching up after its
+// window instead of claiming inside it.
+func checkinRetrySource(retryDue bool) string {
+	if retryDue {
+		return "retry"
+	}
+	return "scheduled"
 }
 
 func (manager *Manager) allowDisabledCheckin(ctx context.Context) bool {
@@ -697,50 +714,36 @@ func (manager *Manager) RunMaintenanceLoop(stop <-chan struct{}) {
 	}()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	lastKeepaliveDay := ""
-	keepaliveDone := map[string]struct{}{}
-	keepaliveProgressDay := ""
-	// Seed the throttle so the first pass does not duplicate the boot-time
-	// RefreshAll: the next stale-quota sweep runs 5 minutes after startup.
-	lastStaleQuota := time.Now()
-	lastCheckinStatusSync := time.Time{}
-	// Liveness probes start one tick in so boot-time RefreshAll owns the first
-	// /health round-trip and short-lived tests with a stub worker are not probed
-	// the instant the loop starts.
-	lastLiveness := time.Now()
+	tasks := manager.maintenanceTasks()
+	started := time.Now()
+	// Seed each task so its first run happens at started+initialDelay. A zero
+	// interval is always due.
+	last := make(map[string]time.Time, len(tasks))
+	for _, task := range tasks {
+		last[task.name] = started.Add(task.initialDelay - task.interval)
+	}
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		now := time.Now()
-		if now.Sub(lastCheckinStatusSync) >= checkinStatusInterval {
-			lastCheckinStatusSync = now
-			go manager.SyncCheckinStatuses(ctx)
-		}
-		manager.runScheduledCheckins(ctx, now)
-		day := now.Format("2006-01-02")
-		if day != keepaliveProgressDay {
-			keepaliveProgressDay = day
-			keepaliveDone = map[string]struct{}{}
-		}
-		if now.Hour() >= 22 && lastKeepaliveDay != day {
-			// Cap + gap per tick; unfinished accounts continue on later ticks
-			// instead of one 2-minute burst after 22:00.
-			keepaliveCtx, stopKeepalive := context.WithTimeout(ctx, keepaliveTickTimeout)
-			more := manager.KeepaliveWorkBuddy(keepaliveCtx, true, keepaliveDone)
-			stopKeepalive()
-			if !more {
-				lastKeepaliveDay = day
+		for _, task := range tasks {
+			if now.Sub(last[task.name]) < task.interval {
+				continue
 			}
-		}
-		manager.sampleResources()
-		if now.Sub(lastLiveness) >= 30*time.Second {
-			manager.probeWorkerLiveness(ctx)
-			lastLiveness = now
-		}
-		if now.Sub(lastStaleQuota) >= staleQuotaInterval {
-			manager.refreshStaleQuota(ctx)
-			lastStaleQuota = now
+			last[task.name] = now
+			runTask := func() {
+				taskCtx := ctx
+				var taskCancel context.CancelFunc
+				if task.timeout > 0 {
+					taskCtx, taskCancel = context.WithTimeout(ctx, task.timeout)
+				}
+				task.run(taskCtx, now)
+				if taskCancel != nil {
+					taskCancel()
+				}
+			}
+			runTask()
 		}
 		select {
 		case <-ctx.Done():

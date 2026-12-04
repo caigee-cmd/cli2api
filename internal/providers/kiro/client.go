@@ -61,6 +61,8 @@ func (c *Client) Adapter() providers.Adapter {
 		ImportExport: importer{store: c.store},
 		Prober:       c,
 		Overage:      c,
+		Refresher:    c,
+		Keepaliver:   c,
 	}
 }
 

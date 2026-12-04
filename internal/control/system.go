@@ -6,11 +6,16 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/proxy"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// defaultQuotaRefreshMinutes mirrors the runtime default. Control only uses it
+// to present the effective setting; runtime remains the enforcement point.
+const defaultQuotaRefreshMinutes = 30
 
 type System struct {
 	Settings          *Settings
@@ -27,6 +32,9 @@ type SystemSettingsPatch struct {
 	ProxyURL                *string           `json:"proxy_url"`
 	WorkBuddyCheckinTime    *string           `json:"workbuddy_checkin_time"`
 	CheckinTimes            map[string]string `json:"checkin_times"`
+	MaintenanceProbeHours   *int              `json:"maintenance_probe_hours"`
+	CredentialRefresh       *bool             `json:"maintenance_credential_refresh"`
+	QuotaRefreshMinutes     *int              `json:"maintenance_quota_minutes"`
 }
 type SystemSettings struct {
 	CrossProviderModelPool  bool                          `json:"cross_provider_model_pool"`
@@ -37,6 +45,9 @@ type SystemSettings struct {
 	CheckinTimes            map[string]string             `json:"checkin_times"`
 	Timezone                string                        `json:"timezone"`
 	SessionAffinity         executor.SessionAffinityStats `json:"session_affinity"`
+	MaintenanceProbeHours   int                           `json:"maintenance_probe_hours"`
+	CredentialRefresh       bool                          `json:"maintenance_credential_refresh"`
+	QuotaRefreshMinutes     int                           `json:"maintenance_quota_minutes"`
 }
 
 func (h *System) Current(ctx context.Context) SystemSettings {
@@ -58,6 +69,26 @@ func (h *System) Current(ctx context.Context) SystemSettings {
 		WorkBuddyCheckinTime:    checkin,
 		CheckinTimes:            map[string]string{},
 		Timezone:                time.Now().Format("MST -07:00"),
+		MaintenanceProbeHours:   accounts.DefaultMaintenanceProbeHours,
+		CredentialRefresh:       true,
+		QuotaRefreshMinutes:     defaultQuotaRefreshMinutes,
+	}
+	if h.Settings != nil {
+		if raw, ok, err := h.Settings.GetSecret(ctx, accounts.MaintenanceProbeHoursSecret); err == nil && ok {
+			if hours, parseErr := strconv.Atoi(strings.TrimSpace(raw)); parseErr == nil && hours >= 0 {
+				settings.MaintenanceProbeHours = hours
+			}
+		}
+		if raw, ok, err := h.Settings.GetSecret(ctx, accounts.MaintenanceCredentialRefreshSecret); err == nil && ok {
+			if enabled, parseErr := strconv.ParseBool(strings.TrimSpace(raw)); parseErr == nil {
+				settings.CredentialRefresh = enabled
+			}
+		}
+		if raw, ok, err := h.Settings.GetSecret(ctx, accounts.MaintenanceQuotaMinutesSecret); err == nil && ok {
+			if minutes, parseErr := strconv.Atoi(strings.TrimSpace(raw)); parseErr == nil && minutes >= 0 {
+				settings.QuotaRefreshMinutes = minutes
+			}
+		}
 	}
 	for _, descriptor := range providers.List() {
 		if descriptor.SupportsCheckin() && h.Settings != nil {
@@ -74,7 +105,7 @@ func (h *System) Current(ctx context.Context) SystemSettings {
 }
 
 func (h *System) Patch(ctx context.Context, input SystemSettingsPatch) error {
-	if input.CrossProviderModelPool == nil && input.CheckinDisabledAccounts == nil && input.RoutingStrategy == nil && input.ProxyURL == nil && input.WorkBuddyCheckinTime == nil && len(input.CheckinTimes) == 0 {
+	if input.CrossProviderModelPool == nil && input.CheckinDisabledAccounts == nil && input.RoutingStrategy == nil && input.ProxyURL == nil && input.WorkBuddyCheckinTime == nil && len(input.CheckinTimes) == 0 && input.MaintenanceProbeHours == nil && input.CredentialRefresh == nil && input.QuotaRefreshMinutes == nil {
 		return operationError("invalid_request", "a system setting is required")
 	}
 	var strategy string
@@ -175,6 +206,35 @@ func (h *System) Patch(ctx context.Context, input SystemSettingsPatch) error {
 	}
 	for providerID, value := range checkinTimes {
 		if err := h.Settings.SetSecret(ctx, accounts.CheckinTimeSecret(providerID), value); err != nil {
+			return operationError("system_settings_save_failed", err.Error())
+		}
+	}
+	if input.MaintenanceProbeHours != nil {
+		hours := *input.MaintenanceProbeHours
+		// Upper bound keeps a typo from disabling liveness for months, while
+		// zero stays meaningful: it turns the unified probe off.
+		if hours < 0 || hours > 24*30 {
+			return operationError("invalid_maintenance_probe_hours", "maintenance_probe_hours must be between 0 and 720")
+		}
+		if err := h.Settings.SetSecret(ctx, accounts.MaintenanceProbeHoursSecret, strconv.Itoa(hours)); err != nil {
+			return operationError("system_settings_save_failed", err.Error())
+		}
+	}
+	if input.CredentialRefresh != nil {
+		value := "0"
+		if *input.CredentialRefresh {
+			value = "1"
+		}
+		if err := h.Settings.SetSecret(ctx, accounts.MaintenanceCredentialRefreshSecret, value); err != nil {
+			return operationError("system_settings_save_failed", err.Error())
+		}
+	}
+	if input.QuotaRefreshMinutes != nil {
+		minutes := *input.QuotaRefreshMinutes
+		if minutes < 0 || minutes > 24*60 {
+			return operationError("invalid_maintenance_quota_minutes", "maintenance_quota_minutes must be between 0 and 1440")
+		}
+		if err := h.Settings.SetSecret(ctx, accounts.MaintenanceQuotaMinutesSecret, strconv.Itoa(minutes)); err != nil {
 			return operationError("system_settings_save_failed", err.Error())
 		}
 	}

@@ -45,6 +45,8 @@ export function SystemPage() {
   const [consoleKey, setConsoleKey] = useState<ConsoleKeyView | null>(null)
   const [settings, setSettings] = useState<SystemSettings | null>(null)
   const [proxyDraft, setProxyDraft] = useState('')
+  const [probeDraft, setProbeDraft] = useState('6')
+  const [quotaDraft, setQuotaDraft] = useState('30')
   const [settingsBusy, setSettingsBusy] = useState(false)
   const [consoleBusy, setConsoleBusy] = useState(false)
   const [rotateOpen, setRotateOpen] = useState(false)
@@ -66,6 +68,8 @@ export function SystemPage() {
       void fetchSystemSettings().then((result) => {
         setSettings(result)
         setProxyDraft(result.proxy_url || '')
+        setProbeDraft(String(result.maintenance_probe_hours ?? 6))
+        setQuotaDraft(String(result.maintenance_quota_minutes ?? 30))
       }).catch((err) => setError(err instanceof Error ? err.message : String(err)))
     }, 0)
     return () => window.clearTimeout(timer)
@@ -90,8 +94,7 @@ export function SystemPage() {
     }
   }
 
-  async function updateCheckinDisabledAccounts(enabled: boolean) {
-    const previous = settings?.checkin_disabled_accounts ?? false
+  async function updateCheckinDisabledAccounts(enabled: boolean) {    const previous = settings?.checkin_disabled_accounts ?? false
     setSettings((current) => current ? { ...current, checkin_disabled_accounts: enabled } : current)
     setSettingsBusy(true)
     setError('')
@@ -103,6 +106,37 @@ export function SystemPage() {
     } finally {
       setSettingsBusy(false)
     }
+  }
+
+  async function saveMaintenance(patch: { maintenance_probe_hours?: number; maintenance_quota_minutes?: number; maintenance_credential_refresh?: boolean }) {
+    setSettingsBusy(true)
+    setError('')
+    try {
+      const next = await updateSystemSettings(patch)
+      setSettings(next)
+      setProbeDraft(String(next.maintenance_probe_hours ?? 6))
+      setQuotaDraft(String(next.maintenance_quota_minutes ?? 30))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSettingsBusy(false)
+    }
+  }
+
+  function commitMaintenanceNumber(kind: 'probe' | 'quota', raw: string) {
+    const parsed = Number.parseInt(raw.trim(), 10)
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      setProbeDraft(String(settings?.maintenance_probe_hours ?? 6))
+      setQuotaDraft(String(settings?.maintenance_quota_minutes ?? 30))
+      return
+    }
+    if (kind === 'probe') {
+      if (parsed === (settings?.maintenance_probe_hours ?? 6)) return
+      void saveMaintenance({ maintenance_probe_hours: parsed })
+      return
+    }
+    if (parsed === (settings?.maintenance_quota_minutes ?? 30)) return
+    void saveMaintenance({ maintenance_quota_minutes: parsed })
   }
 
   async function updateProxyURL(value: string) {
@@ -221,6 +255,48 @@ export function SystemPage() {
               <span>{t('checkinDisabledAccountsStatus')}</span>
               <span className="font-medium text-foreground">{settings?.checkin_disabled_accounts ? t('enabled') : t('disabled')}</span>
             </div>
+          </Card>
+          <Card data-gsap-reveal>
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="grid size-8 shrink-0 place-items-center rounded-lg bg-surface-secondary text-foreground"><ArrowClockwise size={15} /></div>
+                <div>
+                  <h3 className="font-semibold">{t('maintenanceSettingsTitle')}</h3>
+                  <p className="mt-1 text-caption leading-5 text-muted">{t('maintenanceSettingsHint')}</p>
+                </div>
+              </div>
+              <CompactSwitch
+                isSelected={settings?.maintenance_credential_refresh ?? true}
+                isDisabled={settingsBusy || !settings}
+                ariaLabel={t('maintenanceCredentialRefresh')}
+                onChange={(selected) => void saveMaintenance({ maintenance_credential_refresh: selected })}
+              />
+            </div>
+            <div className="mt-4 grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label className="text-body font-medium text-muted">{t('maintenanceProbeHours')}</Label>
+                <Input
+                  inputMode="numeric"
+                  value={probeDraft}
+                  onChange={(event) => setProbeDraft(event.target.value)}
+                  onBlur={(event) => commitMaintenanceNumber('probe', event.target.value)}
+                  disabled={settingsBusy || !settings}
+                />
+                <Description className="text-caption leading-5 text-muted">{t('maintenanceProbeHoursHint')}</Description>
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-body font-medium text-muted">{t('maintenanceQuotaMinutes')}</Label>
+                <Input
+                  inputMode="numeric"
+                  value={quotaDraft}
+                  onChange={(event) => setQuotaDraft(event.target.value)}
+                  onBlur={(event) => commitMaintenanceNumber('quota', event.target.value)}
+                  disabled={settingsBusy || !settings}
+                />
+                <Description className="text-caption leading-5 text-muted">{t('maintenanceQuotaMinutesHint')}</Description>
+              </div>
+            </div>
+            <Description className="mt-3 text-caption leading-5 text-muted">{t('maintenanceCredentialRefreshHint')}</Description>
           </Card>
           </div>
         </Tabs.Panel>

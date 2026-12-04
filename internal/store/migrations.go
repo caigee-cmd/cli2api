@@ -311,6 +311,17 @@ ALTER TABLE request_logs ADD COLUMN upstream_terminal TEXT NOT NULL DEFAULT '';
 ALTER TABLE request_logs ADD COLUMN downstream_terminal TEXT NOT NULL DEFAULT '';
 ALTER TABLE request_logs ADD COLUMN flush_state TEXT NOT NULL DEFAULT '';
 ALTER TABLE request_logs ADD COLUMN request_state TEXT NOT NULL DEFAULT '';`},
+	{filename: "037_account_maintenance_state.sql", sql: `
+CREATE TABLE IF NOT EXISTS account_maintenance (
+  account_id TEXT PRIMARY KEY,
+  last_refresh_at TEXT NOT NULL DEFAULT '',
+  refresh_failures INTEGER NOT NULL DEFAULT 0,
+  last_probe_at TEXT NOT NULL DEFAULT '',
+  probe_failures INTEGER NOT NULL DEFAULT 0,
+  quota_refresh_minutes INTEGER NOT NULL DEFAULT 0
+);`},
+	{filename: "038_checkin_record_source.sql", sql: `
+ALTER TABLE checkin_records ADD COLUMN source TEXT NOT NULL DEFAULT '';`},
 }
 
 const schemaMigrationsDDL = `
