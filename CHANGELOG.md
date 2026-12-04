@@ -37,33 +37,80 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - 总览实时面板不再按定时器重画队列，请求很多时控制台也不会卡住。
 - 一次轮询如果没有请求换槽，只更新并发走势。槽位飞入、扫光和光晕保持原样。
 
-## 0.8.2 - 2026-12-02
+## 0.8.2 - 2026-12-04
 
 ### English
 
-- An aggregation member that names several accounts, or a model with a provider prefix, keeps each checked account and the bare model instead of widening the route to the whole provider.
-- An API key limited to aggregation models still lists those logical models. A logical model that can fail over across regions advertises only the capabilities every region can meet, and priority fallback still reaches later seats.
-- Command system text keeps its block newline when a blank block is present, and WorkBuddy drops expired quota-cache entries.
-- CodeArts accounts now have an explicit graduation-cap action for claiming the current year's monthly student benefit; automatic daily check-in remains unchanged and one-time student verification rewards are never claimed by this action.
-- The console receives live account, quota, and check-in updates. A read-only check-in status sync updates the card and does not open the check-in result banner.
-- Kiro usage on `/v1/messages` reports the input Kiro measured and the output it produced. Estimated prompt-cache reads and writes are no longer included, so a billing client is not charged a cache-write price for a number Kiro did not send.
-- MiniMax Code reads the live model catalog, forwards the client's output limit, and keeps images inside tool results. The account card shows its reasoning levels, credits, and credit-package expiry.
-- The dispatch group editor selects reasoning levels explicitly. Leaving them empty still advertises only the levels every member shares.
-- The dispatch group editor keeps Save on screen. The attempt order follows the draft, including a keyword or fallback path. The preview button is what asks the classifier.
-- Added an experimental in-process OpenCode provider. Paste an API key and choose Go or Zen. Requests follow the official model routing for Responses, Anthropic Messages, or Chat Completions. A Go account shows the official 5-hour, weekly, and monthly usage on its card. Zen has no public usage endpoint, so its card says usage is unavailable.
+- Account check-in records and models modals now declare their data-loader effect dependencies explicitly via `useCallback`, eliminating stale-closure risk when the loader later gains inputs. Pagination size stays stable across account switches, with no duplicate refetch on page-size change.
+- Doubao Work now uses the account credit balance for availability. An exhausted gift allowance no longer prevents requests while subscription credits remain.
+- Add a dedicated gateway quality model that separates TTFT, head wait, end-to-end latency, full/decode output throughput, and TPOT instead of conflating them in one latency number.
+- Derive a delivery completeness verdict from upstream and downstream terminal facts, keeping client cancellations distinct from truncated or lost deliveries.
+- Extend request statistics with TTFT P50/P95, an incompletion/delivery-loss rate, and average output throughput, all computed from persisted terminal facts.
+- Add a pure SLO gate evaluator over an in-memory outcome sample; breaker and cooldown policy remains owned by the executor.
+- Kiro no longer garbles the end of a very long tool description or name that contains Chinese or other multi-byte text when it has to be shortened.
+- OpenAI-compatible error responses now report the correct `error.type` (`invalid_request_error`, `authentication_error`, `permission_error`, `rate_limit_error`, `insufficient_quota`, `model_not_found`, or `api_error`) instead of a generic `api_error`, so clients that branch on error type classify quota, auth, and rate-limit failures correctly.
+- Reserve an account and update rotation together. Full accounts do not consume an upstream attempt, and failover cannot leave the provider or region allowed by the request and API key.
+- Use the selected account and concrete model for dispatch, cooldowns, and stream feedback, including native Responses and older workers. API-key concurrency is checked before any aggregation classifier can send an upstream request.
+- Priority aggregations rotate among available targets in the best tier. `max_attempts` now caps dispatches of the requested model across all tiers, not the attempts per tier.
+- Named dispatch groups preserve member order when a Responses request can use either protocol, and honor explicit no-failover errors. Early stream heartbeats do not announce a provisional account.
+- Keep nested group listings and previews in sync with configured members. Quota checks use the resolved model, and late successes do not restore models that were explicitly rejected.
+- Keep the public model list consistent with API-key grants and routing, including namespaced models and group names that shadow account aliases. Canceled streams no longer cool down healthy accounts, and stale session affinity cannot block a healthy fallback.
+- Move the SQLite `busy_timeout` setting into the connection DSN so it is applied on every connection opened after an idle recycle or connection-level error, instead of only on the first pooled connection. Lock contention now waits up to 5 seconds before returning `SQLITE_BUSY`, matching the existing `foreign_keys` DSN fix.
+- Record the upstream terminal state and the downstream terminal write separately, so a failed end-of-stream write is no longer logged as a successful delivery.
+- Classify connect, write, read, and first-frame timeouts by the actual transport stage; a request that may already be on the wire is not replayed on another account.
+- Return only generic or redacted text for public HTTP and SSE errors, sanitize native Responses failure frames, and preserve `Retry-After` from direct provider responses and expose it through CORS.
+- Bound and reclaim the per-request attempt buffer, assign a stable attempt sequence and kind, and log entry rejections with the request ID.
+- Propagate downstream flush failures through every stream relay instead of reporting a successfully delivered terminal frame.
+- Add a provider-neutral tool-call contract shared by Chat Completions, Anthropic Messages, and Responses. Tool declarations, `tool_choice`, parallel limits, argument parsing, call identity, terminal state, and finish reasons are validated once instead of per adapter.
+- Reject malformed, truncated, or undeclared tool calls before any success frame or buffered assistant message is written. A partial argument buffer, a violated `required`/`named`/`none` choice, or a missing terminal frame now becomes a structured error.
+- Route tool requests only to providers that can enforce the requested choice, strict schema, and `parallel_tool_calls: false`. Plain and aggregation routing share the same gate, so an incapable member is skipped before an account is reserved.
+- A model whose live catalog entry declares `supports_tool_use: false` is excluded from tool routing even when its provider family supports tools.
+- Buffer native Responses tool events until the terminal response passes validation. Validate every buffered tool frame, not only the terminal snapshot: a completed frame with missing arguments is rejected even when the terminal repairs it, and an incomplete turn never releases a tool call.
+- Build one immutable native Responses delivery plan from the visible stream and terminal snapshot. Call identity, tool type, name, completed arguments, output position, `tool_choice`, parallel limits, `required`/`named`/`none`, and call caps must reconcile before any buffered tool suffix is written; stream-only calls, terminal-only calls beyond a streamed set, identity changes, and strict JSON argument defects reject the whole suffix.
+- Render non-stream Chat Completions from the canonical turn, so a truncated turn keeps its text and `finish_reason: length` but never exposes `tool_calls`.
+- Validate buffered Chat and native Responses tool results before recording a dispatch as successful, so an upstream that ignores `tool_choice` becomes a 502 `invalid_upstream_tool_call` attempt error instead of an `ok` record.
+- Write at most one downstream failure terminal for compatibility Messages and Responses streams; when the relay has already written the structured error, the handler no longer appends a second one.
+- Non-stream Messages and Responses now build their text and tool-call items through `RenderMessagesBlocks` / `RenderResponsesItems`, so a successful response is rendered from the canonical turn rather than an independent gateway merger.
+- Fix provider dialects: stable call IDs in WorkBuddy/Trae, native Devin `tool_choice`, Qoder error and same-frame text preservation, MiniMaxCode block-index arguments, Codex/Meta failure and tool terminal mapping, Zhipu/Kimi/OpenCode terminal checks, and OpenCode choice mapping across Chat, Messages, and Responses.
+
+- Reconcile native Responses terminal events with the response body: an SSE event that disagrees with `response.status` is rejected in both streaming and non-streaming paths; failed terminals are rebuilt as a minimal error frame that never carries `response.output` tool calls. Argument delta/done and added-item snapshots must agree, and every argument-bearing frame is checked against `MaxArgumentBytes`.
+- Add browser hardening headers to the operator console and its static assets: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. The public OpenAI/Anthropic gateway endpoints keep their protocol-only response surface unchanged.
 
 ### 中文
 
-- 聚合成员写了多个账号，或模型名带供应商前缀时，会保留每个勾选的账号和去掉前缀的模型，不再把路线放宽到整个供应商。
-- 只能调用聚合模型的 API 密钥仍然能列出这些逻辑模型。可以跨地区切换的逻辑模型只公布每个地区都能满足的能力，优先级回退也会继续尝试后面的座位。
-- Command 的系统文本在出现空白块时仍按块保留换行，WorkBuddy 会丢掉过期的配额缓存。
-- 码道账号卡新增博士帽按钮，可手动领取当前年份的每月学生专属福利；每日自动签到保持不变，该按钮不会领取一次性学生认证奖励。
-- 控制台会实时收到账号、额度和签到变化。只读的签到状态同步会更新卡片，不会弹出签到结果。
-- Kiro 在 `/v1/messages` 上报的用量只包含 Kiro 测到的输入和它产出的输出。不再附带本地估算的提示缓存读写，计费方不会把 Kiro 没返回的缓存写入按写入价计费。
-- MiniMax Code 读取实时模型目录，转发客户端给出的输出上限，并保留工具结果里的图片。账号卡会显示思考档位、积分和积分包到期时间。
-- 调度组编辑器改为显式勾选思考档位。留空时，对外仍只声明所有成员共有的档位。
-- 调度组编辑页的保存按钮保持在屏幕上。尝试顺序跟着草稿变，关键字和兜底路径会先反映出来。只有按下预览按钮才会去问分类模型。
-- 新增实验性的进程内 OpenCode 供应商。粘贴 API Key 并选择 Go 或 Zen。请求按官方模型路由走 Responses、Anthropic Messages 或 Chat Completions。Go 账号的卡片显示官方的 5 小时、每周和每月用量。Zen 没有公开用量接口，卡片显示额度不可用。
+- 打卡记录与账号模型弹窗的数据加载 effect 现在通过 `useCallback` 显式声明依赖，避免加载函数后续新增入参时产生陈旧闭包；切换账号时分页尺寸保持稳定，调整分页尺寸时不会重复拉取。
+- 豆包工作按账户积分余额判断额度是否耗尽。活动赠送额度用完后，只要订阅仍有余额，账号就可以继续接收请求。
+- 新增独立的网关质量模型，把 TTFT、首字节等待、端到端延迟、全量/解码输出吞吐与 TPOT 分开定义，不再混在单一延迟数值里。
+- 基于上、下游终态事实推导交付完整性判定，把客户端主动断开与截断、丢失的交付区分开。
+- 请求统计补充 TTFT P50/P95、不完整/交付丢失率与平均输出吞吐，均由已落库的终态事实计算。
+- 新增基于内存样本的纯函数 SLO 门控评估器；熔断与冷却策略仍由 executor 负责。
+- Kiro 在截短过长的工具描述或工具名时，不再把含中文等多字节字符的结尾截成乱码。
+- OpenAI 兼容接口的错误响应现在返回正确的 `error.type`（`invalid_request_error`、`authentication_error`、`permission_error`、`rate_limit_error`、`insufficient_quota`、`model_not_found`、`api_error`），不再统一写成泛化的 `api_error`，客户端可按错误类型正确区分额度不足、鉴权失败和限流。
+- 账号选择、占槽和轮转一起提交。满载账号不消耗上游尝试次数，失败回退不会越过请求和 API Key 允许的提供商或区域。
+- 派发、冷却和流式反馈使用实际选中的账号和模型，覆盖原生 Responses 和旧 worker。聚合分类请求发往上游前也会先取得 API Key 并发槽。
+- 优先级聚合在最高可用档内轮转。`max_attempts` 现在限制请求模型在所有档位的总派发次数，而不是每个档位各自计数。
+- 兼容两种协议的 Responses 请求按调度组顺序派发，并遵守明确禁止切换的错误。流式早期心跳不再公布尚未确定的账号。
+- 嵌套调度组列表和预览使用当前成员配置；额度按实际模型检查，旧请求晚到的成功不会恢复已明确拒绝的模型。
+- 公开模型列表与 API Key 授权和实际派发保持一致，正确处理带命名空间的模型及被调度组占用的账号别名。取消流式请求不会误冷却健康账号，失效的会话粘性也不会挡住健康备选。
+- 将 SQLite `busy_timeout` 设置下沉到连接 DSN，使其在空闲连接回收或连接级错误后新开的每一条连接上都生效，而不再只作用于首个池内连接。锁竞争时会先等待最多 5 秒再返回 `SQLITE_BUSY`，与既有的 `foreign_keys` DSN 修复保持一致。
+- 分别记录上游终态与下游终帧写入结果，终帧写失败不再记成成功交付。
+- 按实际传输阶段区分连接、写入、读取与首帧超时；可能已发出的请求不再换号重放。
+- 公开 HTTP 与 SSE 错误只返回通用或脱敏文案，原生 Responses 失败帧同样脱敏，并保留直连上游的 `Retry-After`、通过 CORS 暴露该响应头。
+- 为每个请求的 attempt 缓冲增加上限与回收，写入稳定的 attempt 序号和类型，并按请求 ID 记录入口拒绝。
+- 四条流式转发都传播下游 flush 失败，不再把未送达的终帧记为成功交付。
+- 新增统一于 Chat Completions、Anthropic Messages 和 Responses 的供应商无关工具调用契约。工具声明、`tool_choice`、并行限制、参数解析、调用身份、终态和结束原因只校验一次，不再由各适配器各自实现。
+- 在写出任何成功帧或缓冲的成功消息之前拒绝非法、截断或未声明的工具调用。参数只写了一半、`required`/`named`/`none` 选择未满足、缺少终止帧，都会变成结构化错误。
+- 只有能兑现所选 choice、严格 schema 和 `parallel_tool_calls: false` 的供应商才会被普通路由和聚合路由选中，能力不足的成员在占槽之前即被跳过。
+- 实时目录声明 `supports_tool_use: false` 的模型，即使所属供应商家族支持工具，也不会进入工具路由。
+- 原生 Responses 的工具事件会缓冲到终态校验通过再下发，并校验每一批缓冲帧而不只是终态快照：已完成帧缺少参数时，即使终态补齐也会被拒绝；未完成回合绝不放出工具调用。
+- 原生 Responses 在落盘前生成唯一不可变的交付计划，把流中可见调用和终态快照逐一对一：身份、工具类型、名称、完成参数、输出位置、`tool_choice`、并行限制、`required`/`named`/`none` 与调用上限全部对齐后才写出工具后缀；流中多调用、终态多调用、身份改写和严格 JSON 参数缺陷都会拒绝整段后缀。
+- 非流式 Chat Completions 从 canonical 回合渲染，截断回合保留文本和 `finish_reason: length`，但不再暴露 `tool_calls`。
+- 缓冲的 Chat 与原生 Responses 工具结果先校验再记录派发成功。假上游忽略 `tool_choice` 时返回 502 `invalid_upstream_tool_call` 并记为该次尝试失败，而不是 `ok`。
+- 兼容 Messages 与 Responses 流最多写一次下游失败终态；转发层已经写出结构化错误时，handler 不再追加第二条。
+- 非流式 Messages 与 Responses 的文本和工具项统一由 `RenderMessagesBlocks` / `RenderResponsesItems` 生成，成功响应来自 canonical 回合，而不是网关独立拼装。
+- 修正供应商方言：WorkBuddy/Trae 的稳定调用 ID、Devin 原生 `tool_choice`、Qoder 错误帧与同帧文本、MiniMaxCode 按块索引绑定参数、Codex/Meta 失败与工具终态映射、Zhipu/Kimi/OpenCode 终止帧校验，以及 OpenCode 在三种协议下的 choice 映射。
+- 原生 Responses 的 SSE 终态事件与响应体必须一致：`response.completed`/`response.incomplete` 与 `response.status` 冲突时，流式与非流式都拒绝；失败终态重建为最小错误帧，绝不再携带 `response.output` 中的工具调用。参数增量、`arguments.done` 与 `output_item` 快照必须一致，所有含参数的帧都会检查 `MaxArgumentBytes` 上限。
+- 为运维控制台及其静态资源增加浏览器加固响应头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。对外的 OpenAI / Anthropic 网关端点保持原有协议响应面不变。
 
 ## 0.8.1 - 2026-11-30
 
