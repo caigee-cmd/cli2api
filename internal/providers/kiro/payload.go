@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -568,7 +569,7 @@ func toolDescription(desc, name string) string {
 		return "Tool: " + name
 	}
 	if len(desc) > maxToolDescLen {
-		return desc[:maxToolDescLen] + "..."
+		return cutAtRune(desc, maxToolDescLen) + "..."
 	}
 	return desc
 }
@@ -658,7 +659,19 @@ func shortenToolName(name string) string {
 			}
 		}
 	}
-	return name[:maxToolNameLen]
+	return cutAtRune(name, maxToolNameLen)
+}
+
+// cutAtRune keeps at most n bytes of s without splitting a multi-byte
+// character, which would leave invalid UTF-8 in the payload.
+func cutAtRune(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func uniqueToolName(name string, used map[string]bool) string {
