@@ -86,6 +86,7 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) {
 		}
 		m.pool.MergeModelsWithPricing(item.ID, qoder.CatalogIDsFromInfos(models), qoder.FreeCatalogIDsFromInfos(models))
 		m.pool.MergeNativeModels(item.ID, qoder.NativeCatalogIDsFromInfos(models))
+		m.pool.MergeModelToolSupport(item.ID, noToolModelIDs(models))
 		return
 	}
 	client := qoder.WorkerClient{
@@ -142,4 +143,19 @@ func (m *Manager) fetchProviderModels(ctx context.Context, item Item) {
 		ids = append(ids, model.PublicModel, model.NativeModel, model.DisplayName)
 	}
 	m.pool.MergeModels(item.ID, ids)
+	m.pool.MergeModelToolSupport(item.ID, noToolModelIDs(models))
+}
+
+// noToolModelIDs returns every catalog spelling for models whose entry does
+// not advertise Tools. Providers build ModelInfo from their live catalog, so
+// `Tools: false` is treated as an explicit negative fact rather than unknown.
+func noToolModelIDs(models []providers.ModelInfo) []string {
+	noTools := make([]string, 0, len(models))
+	for _, model := range models {
+		if model.Capabilities.Tools {
+			continue
+		}
+		noTools = append(noTools, model.PublicModel, model.NativeModel, model.DisplayName)
+	}
+	return noTools
 }

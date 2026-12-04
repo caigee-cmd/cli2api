@@ -12,6 +12,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -30,19 +31,23 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	body := decodeRequestBody(w, r, maxChatRequestBytes, maxChatRequestBytes)
 	defer body.Close()
 	if body.err != nil {
+		h.recordEntryRejection(r, "", accounts.KindInvalidRequest, "invalid_request", body.err.Error())
 		writeRequestBodyError(w, body.err)
 		return
 	}
 	rawBody, readErr := readConversationBody(body, maxChatRequestBytes)
 	if readErr != nil {
 		if isRequestBodyTooLarge(readErr) {
+			h.recordEntryRejection(r, "", accounts.KindInvalidRequest, "request_too_large", readErr.Error())
 			writeRequestBodyError(w, readErr)
 			return
 		}
+		h.recordEntryRejection(r, "", accounts.KindInvalidRequest, "invalid_request", readErr.Error())
 		writeErr(w, http.StatusBadRequest, "invalid_request", readErr.Error())
 		return
 	}
 	if err := json.Unmarshal(rawBody, &req); err != nil {
+		h.recordEntryRejection(r, "", accounts.KindInvalidRequest, "invalid_request", err.Error())
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -50,27 +55,25 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		r = r.WithContext(WithConversationID(r.Context(), id))
 	}
 	if len(req.Messages) == 0 {
+		h.recordEntryRejection(r, req.Model, accounts.KindInvalidRequest, "invalid_request", "messages required")
 		writeErr(w, http.StatusBadRequest, "invalid_request", "messages required")
 		return
 	}
 	if err := translate.ValidateChatRequest(&req); err != nil {
+		h.recordEntryRejection(r, req.Model, accounts.KindInvalidRequest, "invalid_request", err.Error())
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	execution, err := h.PrepareChatExecution(r, req)
+	reserveKey, releaseKey := h.keySlotHooks(r)
+	defer releaseKey()
+	execution, err := h.prepareExecution(r, req, nil, reserveKey)
 	if err != nil {
+		h.recordPrepareRejection(r, req.Model, err)
 		writeChatHTTPError(w, err)
 		return
 	}
-	releaseKey, ok := h.reserveKeySlot(r)
-	if !ok {
-		writeKeyConcurrencyLimited(w)
-		return
-	}
-	defer releaseKey()
 	req = execution.Request
 	publicModel := execution.PublicModel
-	prefer := execution.Prefer
 	providerFilter := execution.ProviderFilter
 	requestID := execution.RequestID
 	started := execution.Started
@@ -88,20 +91,14 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 
-		// The heartbeat may commit SSE headers while ChatStreamProxy is still
-		// waiting for the upstream head. Account/provider are known as soon as
-		// the executor picks a route, so the timer reads them from this hint
-		// and includes them in the first flush.
-		routeHint := &executor.StreamRouteHint{}
-		ctx = executor.WithStreamRouteHint(ctx, routeHint)
-
+		// The heartbeat can commit before an upstream stream is accepted.
+		// The selected account and provider can still change on failover, so
+		// only the handler may add identity headers from the accepted result.
 		setStreamHeaders := func() {
 			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("Connection", "keep-alive")
 			w.Header().Set("X-Accel-Buffering", "no")
-			accountID, provider := routeHint.Get()
-			applyStreamIdentityHeaders(accountID, firstNonEmpty(provider, providerFilter))
 		}
 
 		// Start heartbeating before blocking on the upstream head. Silence
@@ -111,7 +108,8 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		heartbeat := newStreamHeartbeat(w)
 		heartbeat.Arm(setStreamHeaders)
 
-		upstream, err := h.Executor.ChatStreamProxy(ctx, req, prefer, providerFilter)
+		upstream, err := h.Executor.ChatStreamProxyPrepared(ctx, req, nil, execution.Route)
+		defer h.refreshQuotaAfterUse(upstream.PoolAccountID, upstream.CooldownModel, upstream.AggregateFEFO)
 		if err != nil {
 			if heartbeat.Abandon() {
 				// The headers are already on the wire, so the only channel left
@@ -123,12 +121,18 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 					err = context.Canceled
 				}
 				h.finishRequestLog(requestID, started, req, publicModel, upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter), upstream.Routing, status, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
+				if requestID != "" && h.Recorder != nil {
+					h.Recorder.Finalize(requestID)
+				}
 				if status != accounts.RequestStatusCanceled {
 					writeStructuredStreamError(w, err)
 				}
 				return
 			}
 			h.finishRequestLog(requestID, started, req, publicModel, upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter), upstream.Routing, accounts.RequestStatusError, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
+			if requestID != "" && h.Recorder != nil {
+				h.Recorder.Finalize(requestID)
+			}
 			WriteClassifiedErr(w, err)
 			return
 		}
@@ -137,10 +141,13 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		if heartbeat.clientGone() != nil || r.Context().Err() != nil {
 			// The client left during the heartbeat wait. Do not record this
 			// as a normal stream open; the headers may already be on the
-			// wire, but no upstream tokens were relayed. CommitSession stays
-			// uncalled: it binds only a stream that finished without a client
-			// error, and this one ended because the client left.
+			// wire, but no upstream tokens were relayed. There is no stream
+			// outcome to apply to account health; only cancel the attempt.
+			h.Executor.FinishStream(ctx, upstream, context.Canceled)
 			h.finishRequestLog(requestID, started, req, publicModel, upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter), upstream.Routing, accounts.RequestStatusCanceled, upstream.TTFBMs, nil, context.Canceled, upstream.AttemptCount, upstream.ReasoningLevel)
+			if requestID != "" && h.Recorder != nil {
+				h.Recorder.Finalize(requestID)
+			}
 			return
 		}
 		h.finishRequestLog(requestID, started, req, publicModel, upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter), upstream.Routing, accounts.RequestStatusStreaming, upstream.TTFBMs, nil, nil, upstream.AttemptCount, upstream.ReasoningLevel)
@@ -148,12 +155,20 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			setStreamHeaders()
 			applyStreamIdentityHeaders(upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter))
 			w.WriteHeader(http.StatusOK)
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
+			if flushErr := flushResponse(w); flushErr != nil {
+				// Headers were committed but even the empty stream preamble could
+				// not be flushed: the client is gone, not the upstream.
+				h.Executor.FinishStream(ctx, upstream, executor.ClientDisconnectError(flushErr))
+				h.finishRequestLog(requestID, started, req, publicModel, upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter), upstream.Routing, accounts.RequestStatusCanceled, upstream.TTFBMs, &StreamRelayStats{DownstreamTerminal: "error", FlushState: "error"}, flushErr, upstream.AttemptCount, upstream.ReasoningLevel)
+				if requestID != "" && h.Recorder != nil {
+					h.Recorder.Finalize(requestID)
+				}
+				return
 			}
 		}
-		stats, relayErr := RelayOpenAIStream(w, upstream.Response.Body)
-		status := streamLogStatus(relayErr, stats.SawDone, r.Context().Err() != nil)
+		stats, relayErr := RelayOpenAIStream(w, upstream.Response.Body, execution.Route.Tooling)
+		stats.RequestState = upstream.RequestState
+		status := streamLogStatus(relayErr, stats, r.Context().Err() != nil)
 		h.recordStreamDiagnostic(requestID, upstream.Response, started, stats, relayErr, r.Context().Err())
 		ttfb := upstream.TTFBMs
 		if stats.FirstTokenAt != nil {
@@ -170,26 +185,15 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			logErr = nil
 		}
 		h.finishRequestLog(requestID, started, req, publicModel, upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter), upstream.Routing, status, ttfb, &stats, logErr, upstream.AttemptCount, upstream.ReasoningLevel)
-		if relayErr == nil {
-			h.Executor.CommitSession(ctx, req, upstream.Routing, firstNonEmpty(upstream.PoolAccountID, upstream.AccountID))
-		}
+		h.finishRelayedStream(ctx, upstream, relayErr)
 		if relayErr != nil {
-			// The upstream answered 200 and failed inside the stream, so the
-			// executor's attempt loop never saw it. Feed the classified state
-			// back into the pool so the next request can route around a
-			// quota-exhausted account. Use req.Model (prefix-stripped by
-			// resolveProviderFilter) so the cooldown key matches the key
-			// PickRoute uses; publicModel may still carry "qoder/" and would
-			// write a cooldown that routing never hits.
-			if r.Context().Err() == nil && !errors.Is(relayErr, context.Canceled) && !errors.Is(relayErr, context.DeadlineExceeded) && !IsStreamClientDisconnect(relayErr) {
-				h.Executor.ObserveStreamFailure(firstNonEmpty(upstream.PoolAccountID, upstream.AccountID), relayErr, req.Model)
-			}
 			panic(http.ErrAbortHandler)
 		}
 		return
 	}
 
-	res, err := h.Executor.ChatNonStream(ctx, req, prefer, providerFilter)
+	res, err := h.Executor.ChatNonStreamPrepared(ctx, req, execution.Route)
+	defer h.refreshQuotaAfterUse(res.PoolAccountID, res.CooldownModel, res.AggregateFEFO)
 	if err != nil {
 		h.finishRequestLog(requestID, started, req, publicModel, res.AccountID, firstNonEmpty(res.Provider, providerFilter), res.Routing, accounts.RequestStatusError, 0, nil, err, res.AttemptCount, res.ReasoningLevel)
 		WriteClassifiedErr(w, err)
@@ -198,33 +202,34 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	if publicModel != "" {
 		res.Model = publicModel
 	}
-	h.finishRequestLog(requestID, started, req, publicModel, res.AccountID, firstNonEmpty(res.Provider, providerFilter), res.Routing, accounts.RequestStatusOK, 0, &StreamRelayStats{
+	turn, canonicalErr := canonicalNonStreamTurn(execution.Route.Tooling, res)
+	if canonicalErr != nil {
+		h.finishRequestLog(requestID, started, req, publicModel, res.AccountID, firstNonEmpty(res.Provider, providerFilter), res.Routing, accounts.RequestStatusError, 0, nil, canonicalErr, res.AttemptCount, res.ReasoningLevel)
+		writeToolCallResultError(w, canonicalErr)
+		return
+	}
+	stats := &StreamRelayStats{
 		PromptTokens: ptrInt(res.PromptTokens), CompletionTokens: ptrInt(res.CompletionTokens),
 		CacheReadTokens: res.CacheReadTokens, CacheWriteTokens: res.CacheWriteTokens,
 		CachedTokens: res.CachedTokens, UsageSource: res.UsageSource, Credits: res.Credits,
 		ConsumedCredits: res.ConsumedCredits, Model: res.Model,
-	}, nil, res.AttemptCount, res.ReasoningLevel)
+		UpstreamTerminal: "done", RequestState: "sent",
+	}
+	rendered := toolcall.RenderChat(turn)
 	message := map[string]any{
 		"role":    "assistant",
-		"content": res.Content,
+		"content": rendered.Text,
 	}
-	if res.Reasoning != "" {
-		message["reasoning_content"] = res.Reasoning
+	if rendered.Reasoning != "" {
+		message["reasoning_content"] = rendered.Reasoning
 	}
-	if len(res.ToolCalls) > 0 && string(res.ToolCalls) != "null" {
-		message["tool_calls"] = json.RawMessage(res.ToolCalls)
-		if res.Content == "" {
+	if len(rendered.Calls) > 0 {
+		message["tool_calls"] = canonicalChatToolCalls(rendered.Calls)
+		if rendered.Text == "" {
 			message["content"] = nil
 		}
 	}
-	finishReason := res.FinishReason
-	if finishReason == "" {
-		if len(res.ToolCalls) > 0 && string(res.ToolCalls) != "null" {
-			finishReason = "tool_calls"
-		} else {
-			finishReason = "stop"
-		}
-	}
+	finishReason := rendered.FinishReason
 	if res.AccountID != "" {
 		w.Header().Set("X-Qoder-Account", res.AccountID)
 		w.Header().Set("X-CLI2API-Account", res.AccountID)
@@ -232,7 +237,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	if provider := firstNonEmpty(res.Provider, providerFilter); provider != "" {
 		w.Header().Set("X-CLI2API-Provider", provider)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	if writeErr := writeJSONResult(w, http.StatusOK, map[string]any{
 		"id":      "chatcmpl-" + requestID,
 		"object":  "chat.completion",
 		"created": time.Now().Unix(),
@@ -243,13 +248,16 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			"finish_reason": finishReason,
 		}},
 		"usage": BuildChatUsage(res),
-	})
+	}); writeErr != nil {
+		stats.DownstreamTerminal, stats.FlushState = "error", "error"
+		h.finishRequestLog(requestID, started, req, publicModel, res.AccountID, firstNonEmpty(res.Provider, providerFilter), res.Routing, accounts.RequestStatusCanceled, 0, stats, writeErr, res.AttemptCount, res.ReasoningLevel)
+		return
+	}
+	stats.DownstreamTerminal, stats.FlushState = "done", "ok"
+	h.finishRequestLog(requestID, started, req, publicModel, res.AccountID, firstNonEmpty(res.Provider, providerFilter), res.Routing, accounts.RequestStatusOK, 0, stats, nil, res.AttemptCount, res.ReasoningLevel)
 }
 
 func (h *Handler) finishRequestLog(requestID string, started time.Time, req translate.ChatRequest, publicModel, accountID, provider, routing, status string, ttfb int, stats *StreamRelayStats, err error, attemptCount int, resolvedReasoning string) {
-	if accountID != "" && h.AfterAccountUse != nil && status != accounts.RequestStatusStarted && status != accounts.RequestStatusStreaming {
-		h.AfterAccountUse(accountID, firstNonEmpty(req.Model, publicModel))
-	}
 	if h.Recorder == nil || requestID == "" {
 		return
 	}
@@ -278,6 +286,10 @@ func (h *Handler) finishRequestLog(requestID string, started time.Time, req tran
 		entry.TTFBMs = entry.LatencyMs
 	}
 	if stats != nil {
+		entry.UpstreamTerminal = stats.UpstreamTerminal
+		entry.DownstreamTerminal = stats.DownstreamTerminal
+		entry.FlushState = stats.FlushState
+		entry.RequestState = stats.RequestState
 		entry.PromptTokens = stats.PromptTokens
 		entry.CompletionTokens = stats.CompletionTokens
 		entry.CacheReadTokens = stats.CacheReadTokens
@@ -292,13 +304,25 @@ func (h *Handler) finishRequestLog(requestID string, started time.Time, req tran
 			entry.MappedModel = stats.Model
 		}
 	}
+	deriveRelayQuality(started, stats)
 	if err != nil {
 		classified := ClassifyAPIError(err)
 		entry.ErrorKind = classified.Kind
 		entry.ErrorCode = classified.Code
 		entry.ErrorMessage = classified.Message
+		if entry.RequestState == "" {
+			entry.RequestState = classified.RequestState
+		}
+	} else if entry.RequestState == "" && status == accounts.RequestStatusOK {
+		// A buffered response proves the upstream request was sent; it does not
+		// prove the downstream JSON write succeeded. Delivery remains a separate
+		// fact and is not inferred from status.
+		entry.RequestState = executor.RequestStateSent
 	}
 	h.Recorder.Finish(entry)
+	if !req.Stream && requestID != "" {
+		h.Recorder.Finalize(requestID)
+	}
 	logCacheDiagnostics(entry, routing)
 	if stats != nil && entry.Credits != nil {
 		h.Recorder.UsageDetail(accounts.RequestUsageDetail{

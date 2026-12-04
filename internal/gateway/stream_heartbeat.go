@@ -69,15 +69,10 @@ func resolveMillisEnv(name string, fallback, floor time.Duration) time.Duration 
 
 // streamHeartbeat owns the early-commit decision and the comment-frame pump.
 //
-// Three goroutines can touch the ResponseWriter over the life of a request: the
-// handler itself, the heartbeat timer, and the pump. net/http does not make
-// ResponseWriter safe for concurrent use, so every write goes through writeMu:
-//
-//   - the pump writes comment frames under writeMu;
-//   - handoff closes stop and then waits for pumpDone, so it returns only after
-//     the in-flight heartbeat write finished and no further one can start;
-//   - after handoff the handler owns the writer exclusively, and the pump has
-//     provably stopped.
+// The timer callback and the handler arbitrate ownership under mu. The timer
+// owns the writer only if it starts before handoff retires it. The callback
+// serially commits the headers and writes heartbeats, and handoff waits for
+// it to finish before returning the writer to the handler.
 //
 // A nil *streamHeartbeat is a valid no-op value, which is what a writer that
 // cannot flush gets.
@@ -87,27 +82,13 @@ type streamHeartbeat struct {
 	after    time.Duration
 	interval time.Duration
 
-	// writeMu serialises writes to w between the timer's commit and the pump.
-	writeMu sync.Mutex
-
-	mu        sync.Mutex
-	state     heartbeatState
-	timer     *time.Timer
-	stop      chan struct{}
-	pumpDone  chan struct{}
-	committed chan struct{}
-	writeErr  error
+	mu       sync.Mutex
+	retired  bool
+	timer    *time.Timer
+	stop     chan struct{}
+	done     chan struct{} // non-nil once the callback claims the writer
+	writeErr error
 }
-
-type heartbeatState int
-
-const (
-	heartbeatIdle heartbeatState = iota
-	heartbeatCommitting
-	heartbeatCommitted
-	heartbeatAdopted
-	heartbeatAbandoned
-)
 
 // newStreamHeartbeat returns nil when the writer cannot flush, which leaves the
 // original behaviour untouched.
@@ -129,11 +110,10 @@ func newStreamHeartbeatWith(w http.ResponseWriter, after, interval time.Duration
 		interval = defaultHeartbeatInterval
 	}
 	return &streamHeartbeat{
-		w:         w,
-		flusher:   flusher,
-		after:     after,
-		interval:  interval,
-		committed: make(chan struct{}),
+		w:        w,
+		flusher:  flusher,
+		after:    after,
+		interval: interval,
 	}
 }
 
@@ -145,108 +125,65 @@ func (h *streamHeartbeat) Arm(setHeaders func()) {
 		return
 	}
 	h.mu.Lock()
-	if h.state != heartbeatIdle {
-		h.mu.Unlock()
+	defer h.mu.Unlock()
+	if h.retired || h.timer != nil {
 		return
 	}
 	h.timer = time.AfterFunc(h.after, func() {
 		h.mu.Lock()
-		if h.state != heartbeatIdle {
+		if h.retired {
 			h.mu.Unlock()
 			return
 		}
-		h.state = heartbeatCommitting
 		h.stop = make(chan struct{})
-		h.pumpDone = make(chan struct{})
+		h.done = make(chan struct{})
 		h.mu.Unlock()
+		defer close(h.done)
 
-		h.writeMu.Lock()
 		setHeaders()
 		h.w.WriteHeader(http.StatusOK)
 		h.flusher.Flush()
-		h.writeMu.Unlock()
-
-		h.mu.Lock()
-		h.state = heartbeatCommitted
-		h.mu.Unlock()
-		close(h.committed)
-
 		h.pump()
-		close(h.pumpDone)
 	})
-	h.mu.Unlock()
 }
 
 // Adopt hands the response to the real relay. It reports whether the timer had
 // already committed the headers, in which case the caller must not set headers
 // or call WriteHeader again.
 func (h *streamHeartbeat) Adopt() bool {
-	return h.handoff(heartbeatAdopted)
+	return h.handoff()
 }
 
 // Abandon retires the heartbeat on the error path and reports whether the
 // headers were already committed. When they were, the failure can only be
 // reported as an in-stream error event.
 func (h *streamHeartbeat) Abandon() bool {
-	return h.handoff(heartbeatAbandoned)
+	return h.handoff()
 }
 
-// handoff retires the heartbeat. When the headers were committed it blocks
-// until the pump has exited, so the caller owns the writer exclusively.
-func (h *streamHeartbeat) handoff(next heartbeatState) bool {
+// handoff retires the timer and checks ownership in the same critical section;
+// otherwise the timer could claim the writer between the check and retirement.
+func (h *streamHeartbeat) handoff() bool {
 	if h == nil {
 		return false
 	}
 	h.mu.Lock()
-	state := h.state
-	stop := h.stop
-	committed := h.committed
-	pumpDone := h.pumpDone
+	done := h.done
+	if !h.retired {
+		h.retired = true
+		if done != nil {
+			close(h.stop)
+		} else if h.timer != nil {
+			h.timer.Stop()
+		}
+	}
 	h.mu.Unlock()
 
-	switch state {
-	case heartbeatIdle:
-		// The timer never fired. Flip the state first: a late callback
-		// re-checks it under the same mutex and bails out before writing.
-		h.mu.Lock()
-		if h.state == heartbeatIdle {
-			h.state = next
-		}
-		h.mu.Unlock()
-		if h.timer != nil {
-			h.timer.Stop()
-		}
-		return false
-	case heartbeatCommitting, heartbeatCommitted:
-		if stop != nil {
-			select {
-			case <-stop:
-			default:
-				close(stop)
-			}
-		}
-		// committed is closed once the headers are on the wire; pumpDone once
-		// the pump has stopped writing. Waiting on pumpDone is what makes the
-		// handoff race-free. Both are created by the timer callback before it
-		// publishes heartbeatCommitting, so they are non-nil whenever this
-		// branch runs.
-		if committed != nil {
-			<-committed
-		}
-		if pumpDone != nil {
-			<-pumpDone
-		}
-		h.mu.Lock()
-		h.state = next
-		h.mu.Unlock()
-		if h.timer != nil {
-			h.timer.Stop()
-		}
-		return true
-	default:
-		// Already adopted or abandoned: the timer never committed headers.
-		return false
+	if done != nil {
+		// This includes any in-progress initial commit, not just the pump.
+		<-done
 	}
+	return done != nil
 }
 
 // pump emits comment frames until handoff closes stop.
@@ -258,12 +195,13 @@ func (h *streamHeartbeat) pump() {
 		case <-h.stop:
 			return
 		case <-ticker.C:
-			h.writeMu.Lock()
-			_, err := io.WriteString(h.w, ": keepalive\n\n")
+			n, err := h.w.Write([]byte(": keepalive\n\n"))
+			if err == nil && n < len(": keepalive\n\n") {
+				err = io.ErrShortWrite
+			}
 			if err == nil {
 				h.flusher.Flush()
 			}
-			h.writeMu.Unlock()
 			if err != nil {
 				h.mu.Lock()
 				if h.writeErr == nil {

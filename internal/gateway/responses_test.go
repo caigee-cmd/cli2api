@@ -4,12 +4,46 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/executor"
+	applogs "github.com/caigee-cmd/cli2api/internal/logs"
 )
+
+func TestUnsupportedResponsesRequestFinishesLogAndReleasesKey(t *testing.T) {
+	store := &recordingRequestStore{}
+	recorder := applogs.NewRequestRecorder(store)
+	t.Cleanup(recorder.Close)
+	pool := executor.NewPool(nil, nil)
+	pool.Upsert(executor.Item{ID: "chat-only", Provider: "qoder", Region: "global", Models: []string{"mock"}})
+	h := &Handler{Executor: executor.NewChatExecutor(pool, ""), Pool: pool, Recorder: recorder, KeyLimits: &KeyInFlight{}}
+	id := auth.Identity{Kind: auth.KindKey, KeyID: "limited", MaxInFlight: 1}
+	response := callGateway(h.HandleResponses, "/v1/responses", `{"model":"qoder/mock","stream":true,"input":[{"type":"input_file","file_id":"fixture"}]}`, id)
+	requestID := response.Header().Get("X-Request-Id")
+	if response.Code != http.StatusBadRequest || requestID == "" || response.Header().Get("Content-Type") != "application/json" || !strings.Contains(response.Body.String(), `"code":"unsupported_request"`) {
+		t.Fatalf("unsupported request response: %d %v %s", response.Code, response.Header(), response.Body.String())
+	}
+	if !h.KeyLimits.acquire(id) {
+		t.Fatal("unsupported request did not release the Key slot")
+	}
+	h.KeyLimits.release(id)
+	recorder.Close() // Wait for queued Start/Finish writes.
+	if len(store.updates) != 2 {
+		t.Fatalf("want one Start and one Finish, got %+v", store.updates)
+	}
+	started, finished := store.updates[0], store.updates[1]
+	if started.ID != requestID || started.Status != accounts.RequestStatusStarted || started.APIKeyID != id.KeyID {
+		t.Fatalf("unexpected Start: %+v", started)
+	}
+	if finished.ID != requestID || finished.Status != accounts.RequestStatusError || finished.FinishedAt == nil || finished.ErrorKind != accounts.KindInvalidRequest || finished.ErrorCode != "unsupported_request" || finished.AccountID != "" || finished.AttemptCount != 0 {
+		t.Fatalf("unexpected Finish: %+v", finished)
+	}
+}
 
 func TestRelayOpenAIStreamDoneSurvivesUsageReplacement(t *testing.T) {
 	body := strings.Join([]string{
@@ -31,19 +65,19 @@ func TestRelayOpenAIStreamDoneSurvivesUsageReplacement(t *testing.T) {
 
 func TestStreamLogStatusKeepsCompletedDisconnectSuccessful(t *testing.T) {
 	disconnect := &StreamRelayWriteError{err: errors.New("client closed")}
-	if got := streamLogStatus(disconnect, true, true); got != accounts.RequestStatusOK {
+	if got := streamLogStatus(disconnect, StreamRelayStats{DownstreamDone: true}, true); got != accounts.RequestStatusOK {
 		t.Fatalf("completed disconnect status=%s", got)
 	}
-	if got := streamLogStatus(context.Canceled, true, false); got != accounts.RequestStatusOK {
+	if got := streamLogStatus(context.Canceled, StreamRelayStats{DownstreamDone: true}, false); got != accounts.RequestStatusOK {
 		t.Fatalf("completed context cancel status=%s", got)
 	}
-	if got := streamLogStatus(context.Canceled, false, true); got != accounts.RequestStatusCanceled {
+	if got := streamLogStatus(context.Canceled, StreamRelayStats{}, true); got != accounts.RequestStatusCanceled {
 		t.Fatalf("mid-stream cancel status=%s", got)
 	}
-	if got := streamLogStatus(errors.New("upstream reset"), true, false); got != accounts.RequestStatusError {
+	if got := streamLogStatus(errors.New("upstream reset"), StreamRelayStats{DownstreamDone: true}, false); got != accounts.RequestStatusError {
 		t.Fatalf("upstream failure status=%s", got)
 	}
-	if got := streamLogStatus(nil, false, false); got != accounts.RequestStatusOK {
+	if got := streamLogStatus(nil, StreamRelayStats{}, false); got != accounts.RequestStatusOK {
 		t.Fatalf("clean stream status=%s", got)
 	}
 }
@@ -208,23 +242,7 @@ func TestParseStreamUsageLineCacheReadFallback(t *testing.T) {
 	}
 }
 
-func TestDecodeOpenAIToolCallsNormalizesInvalidArguments(t *testing.T) {
-	calls := decodeOpenAIToolCalls(json.RawMessage(`[
-		{"id":"call_bad","function":{"name":"mcp__fastctx__read","arguments":"{\"path\":\"x\",\"error_retry:: 240}"}},
-		{"id":"call_good","function":{"name":"mcp__fastctx__grep","arguments":"{\"pattern\":\"x\"}"}}
-	]`))
-	if len(calls) != 2 {
-		t.Fatalf("calls=%#v", calls)
-	}
-	if calls[0].ID != "call_bad" || calls[0].Arguments != `{"path":"x"}` {
-		t.Fatalf("bad call was not normalized: %#v", calls[0])
-	}
-	if calls[1].Arguments != `{"pattern":"x"}` {
-		t.Fatalf("good call changed: %#v", calls[1])
-	}
-}
-
-func TestRelayResponsesStreamNormalizesInvalidToolArguments(t *testing.T) {
+func TestRelayResponsesStreamRejectsInvalidToolArguments(t *testing.T) {
 	upstream := strings.NewReader(
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_bad","function":{"name":"mcp__fastctx__read","arguments":"{\"path\":\"x\",\"error_retry:: 240}"}}]}}]}` + "\n\n" +
 			`data: {"choices":[{"finish_reason":"tool_calls"}]}` + "\n\n" +
@@ -232,23 +250,20 @@ func TestRelayResponsesStreamNormalizesInvalidToolArguments(t *testing.T) {
 	)
 	var output strings.Builder
 	stats, err := RelayResponsesStream(&output, upstream, "req", "model", nil)
-	if err != nil {
-		t.Fatalf("error=%v", err)
+	if err == nil {
+		t.Fatal("expected invalid tool arguments to fail the turn")
+	}
+	if stats.DownstreamDone {
+		t.Fatalf("a failed tool turn must not report downstream success: %+v", stats)
 	}
 	body := output.String()
-	for _, event := range []string{
-		"event: response.function_call_arguments.done",
-		"event: response.output_item.done",
-		"event: response.completed",
-	} {
-		if !strings.Contains(body, event) {
-			t.Fatalf("missing %q in:\n%s", event, body)
-		}
+	if !strings.Contains(body, "event: error") {
+		t.Fatalf("missing error event in:\n%s", body)
 	}
-	if strings.Contains(body, "error_retry") {
-		t.Fatalf("garbage arguments leaked into the stream:\n%s", body)
+	if strings.Contains(body, "event: response.completed") {
+		t.Fatalf("a failed tool turn must not synthesize response.completed:\n%s", body)
 	}
-	if stats.FinishReason != "tool_calls" {
-		t.Fatalf("finish reason=%q", stats.FinishReason)
+	if strings.Contains(body, "error_retry") || strings.Contains(body, `"path"`) {
+		t.Fatalf("invalid arguments leaked into the stream:\n%s", body)
 	}
 }

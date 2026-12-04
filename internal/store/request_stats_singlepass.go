@@ -127,9 +127,11 @@ func (s *Store) summarizeRequestLogsSinglePass(ctx context.Context, opts account
 	statusCounts := make(map[string]int)
 	errorCounts := make(map[string]int)
 	var totalLatencies []int
+	var totalTTFB []int
 	seriesLatencies := make([][]int, len(plan.points))
 	var latencySum, ttfbSum int64
 	var latencyCount, ttfbCount int
+	var lossyRows, completionTokens, latencySeconds int64
 	var creditSum kahanSum
 
 	rows, err := s.db.QueryContext(ctx, `
@@ -142,6 +144,7 @@ SELECT created_at,
        stream,
        latency_ms, ttfb_ms,
        prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
+       upstream_terminal, downstream_terminal, flush_state,
        `+creditExprNullable+`
 FROM request_logs`+where, args...)
 	if err != nil {
@@ -158,11 +161,13 @@ FROM request_logs`+where, args...)
 			latency, ttfb              sql.NullInt64
 			prompt, completion         sql.NullInt64
 			cacheRead, cacheWrite      sql.NullInt64
+			upTerm, downTerm, flush    string
 			credit                     sql.NullFloat64
 		)
 		if err := rows.Scan(
 			&created, &status, &errorKind, &modelKey, &accountKey, &prov, &stream,
-			&latency, &ttfb, &prompt, &completion, &cacheRead, &cacheWrite, &credit,
+			&latency, &ttfb, &prompt, &completion, &cacheRead, &cacheWrite,
+			&upTerm, &downTerm, &flush, &credit,
 		); err != nil {
 			return accounts.RequestStats{}, fmt.Errorf("scan request stats row: %w", err)
 		}
@@ -196,6 +201,20 @@ FROM request_logs`+where, args...)
 		if ttfb.Valid {
 			ttfbSum += ttfb.Int64
 			ttfbCount++
+			totalTTFB = append(totalTTFB, int(ttfb.Int64))
+		}
+		// App-layer loss: the upstream ended without its terminal frame, the
+		// downstream terminal frame could not be delivered, or the final flush
+		// failed. Client cancellations are excluded by the gateway classifier.
+		if status == accounts.RequestStatusIncomplete || status == accounts.RequestStatusError ||
+			upTerm == "eof" || downTerm == "error" || flush == "error" {
+			lossyRows++
+		}
+		if completion.Valid {
+			completionTokens += completion.Int64
+		}
+		if latency.Valid {
+			latencySeconds += latency.Int64
 		}
 
 		statusCounts[status]++
@@ -245,6 +264,24 @@ FROM request_logs`+where, args...)
 		sort.Ints(totalLatencies)
 		stats.Latency.P50Ms = roundedInt(percentileNearestRank(totalLatencies, 50))
 		stats.Latency.P95Ms = roundedInt(percentileNearestRank(totalLatencies, 95))
+	}
+	if len(totalTTFB) > 0 {
+		sort.Ints(totalTTFB)
+		stats.Latency.TTFTP50Ms = roundedInt(percentileNearestRank(totalTTFB, 50))
+		stats.Latency.TTFTP95Ms = roundedInt(percentileNearestRank(totalTTFB, 95))
+	}
+
+	stats.Quality.Requests = stats.Totals.Requests
+	stats.Quality.OK = stats.Totals.OK
+	stats.Quality.Errored = stats.Totals.Error
+	stats.Quality.Lost = int(lossyRows)
+	if stats.Totals.Requests > 0 {
+		stats.Quality.SuccessRate = float64(stats.Totals.OK) / float64(stats.Totals.Requests)
+		stats.Quality.ErrorRate = float64(stats.Totals.Error) / float64(stats.Totals.Requests)
+		stats.Quality.LossRate = float64(lossyRows) / float64(stats.Totals.Requests)
+	}
+	if latencySeconds > 0 {
+		stats.Quality.AvgOutputTPS = float64(completionTokens) / (float64(latencySeconds) / 1000.0)
 	}
 	stats.Status = statsBucketsFromCounts(statusCounts, 0)
 	stats.Errors = statsBucketsFromCounts(errorCounts, 8)

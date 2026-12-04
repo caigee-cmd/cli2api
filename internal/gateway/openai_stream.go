@@ -5,28 +5,52 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 )
 
 const maxSSELineSize = 16 * 1024 * 1024
 
 type StreamFlushWriter struct {
-	W http.ResponseWriter
-	F http.Flusher
+	W  http.ResponseWriter
+	RC *http.ResponseController
+}
+
+func newStreamFlushWriter(w http.ResponseWriter) (StreamFlushWriter, bool) {
+	if _, ok := w.(http.Flusher); ok {
+		return StreamFlushWriter{W: w, RC: http.NewResponseController(w)}, true
+	}
+	// Since Go 1.20 ResponseController also recognizes a FlushError method even
+	// when the writer does not expose the legacy error-less Flusher interface.
+	if _, ok := w.(interface{ FlushError() error }); ok {
+		return StreamFlushWriter{W: w, RC: http.NewResponseController(w)}, true
+	}
+	return StreamFlushWriter{}, false
 }
 
 func (w StreamFlushWriter) Write(data []byte) (int, error) {
 	n, err := w.W.Write(data)
-	if n > 0 {
-		w.F.Flush()
+	if err != nil {
+		return n, err
+	}
+	if n > 0 && w.RC != nil {
+		if flushErr := w.RC.Flush(); flushErr != nil {
+			return n, &StreamRelayWriteError{err: flushErr}
+		}
 	}
 	return n, err
+}
+
+func flushResponse(w http.ResponseWriter) error {
+	if w == nil {
+		return nil
+	}
+	return http.NewResponseController(w).Flush()
 }
 
 type StreamRelayStats struct {
@@ -46,6 +70,31 @@ type StreamRelayStats struct {
 	BytesRead        int64
 	LastEvent        string
 	SawDone          bool
+	// UpstreamTerminal is done, error, eof, or none. It records what the
+	// upstream sent, not whether the client received it.
+	UpstreamTerminal string
+	// DownstreamDone is true only after the terminal frame for this protocol
+	// was written and flushed successfully.
+	DownstreamDone bool
+	// DownstreamTerminal is done/error/none: what the relay wrote as the final
+	// frame for this protocol. DownstreamDone carries the successful-write bit.
+	DownstreamTerminal string
+	// FlushState is ok/error for the final downstream flush. A write that
+	// returned success but could not flush did not deliver the frame.
+	FlushState string
+	// RequestState mirrors the executor's send fact for the accepted attempt.
+	RequestState string
+	// RelayEndAt is when the relay loop finished; it anchors the decode-window
+	// throughput and TPOT calculations.
+	RelayEndAt time.Time
+	// OutputTPS is the full-request output rate (completion tokens / E2E).
+	OutputTPS float64
+	// DecodeTPS is the decode-only output rate over the generation window.
+	DecodeTPS float64
+	// TPOT is the decode-window time per output token, seconds/token.
+	TPOT float64
+	// Completeness is the delivery verdict derived from terminal facts.
+	Completeness string
 }
 
 type countingReader struct {
@@ -77,20 +126,25 @@ func (e *StreamRelayWriteError) Unwrap() error {
 	return e.err
 }
 
-func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelayStats, returnErr error) {
+func RelayOpenAIStream(w http.ResponseWriter, body io.Reader, requests ...toolcall.Request) (stats StreamRelayStats, returnErr error) {
+	body, stopFirstFrame := guardFirstFrame(body)
+	defer stopFirstFrame()
 	countedBody := &countingReader{reader: body}
 	defer func() { stats.BytesRead = countedBody.bytes }()
 	var writer io.Writer = w
-	if flusher, ok := w.(http.Flusher); ok {
-		writer = StreamFlushWriter{W: w, F: flusher}
+	if flushWriter, ok := newStreamFlushWriter(w); ok {
+		writer = flushWriter
 	}
 
 	scanner := bufio.NewScanner(countedBody)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
-	sawDone := false
 	var frame []string
-	var streamErr error
-	normalizer := newOpenAIToolNormalizer()
+	normalizer := newOpenAIToolNormalizer(requests...)
+	defer func() {
+		if normalizer.canonical != nil && normalizer.canonicalErr == nil {
+			stats.FinishReason = normalizer.canonicalFinishReason()
+		}
+	}()
 	argsFlushed := false
 
 	flushToolArguments := func() error {
@@ -99,19 +153,20 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 		}
 		argsFlushed = true
 		frames := normalizer.flushFrames()
+		if normalizer.canonicalErr != nil {
+			_ = writeStructuredStreamError(writer, normalizer.canonicalErr)
+			return normalizer.canonicalErr
+		}
 		if len(frames) == 0 {
 			return nil
-		}
-		if normalizer.changed {
-			log.Printf("tool call arguments normalized stream=chat_completion calls=%d finish_reason=%q", len(frames), normalizer.finish)
 		}
 		for _, payload := range frames {
 			encoded, err := json.Marshal(payload)
 			if err != nil {
 				continue
 			}
-			if _, err := io.WriteString(writer, "data: "+string(encoded)+"\n\n"); err != nil {
-				return &StreamRelayWriteError{err: err}
+			if err := writeSSEString(writer, "data: "+string(encoded)+"\n\n"); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -125,19 +180,19 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 		stats.SSEEventCount++
 		stats.LastEvent = eventName
 		if classifiedErr := classifyStreamSSEError(eventName, data); classifiedErr != nil {
-			if streamErr == nil {
-				streamErr = classifiedErr
-			}
 			if err := writeStructuredStreamError(writer, classifiedErr); err != nil {
 				return err
 			}
-			frame = nil
-			return nil
+			stats.UpstreamTerminal = "error"
+			// A structured error is terminal, even if the upstream does not
+			// close the socket or follows it with a synthetic [DONE].
+			return classifiedErr
 		}
 		// Each data line is handled on its own: upstreams differ on whether they
 		// put one JSON payload per line, and a frame may bundle content, usage and
 		// [DONE] together. Tool-call fragments are absorbed and withheld here so
 		// a damaged buffer never reaches the client as fragments.
+		frameDone := false
 		lines := make([]string, 0, len(frame))
 		for _, rawLine := range frame {
 			line := strings.TrimSuffix(rawLine, "\r")
@@ -153,10 +208,9 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 				if err := flushToolArguments(); err != nil {
 					return err
 				}
-				sawDone = true
-				stats.SawDone = true
+				frameDone = true
 				lines = append(lines, line)
-				continue
+				break
 			}
 			if payload != "" {
 				var decoded map[string]any
@@ -174,6 +228,9 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 						if normalizer.finish != "" {
 							if err := flushToolArguments(); err != nil {
 								return err
+							}
+							if normalizer.canonical != nil {
+								stats.FinishReason = normalizer.canonicalFinishReason()
 							}
 						}
 					}
@@ -195,8 +252,15 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 				stats = usage
 			}
 		}
-		if _, err := io.WriteString(writer, strings.Join(lines, "\n")+"\n\n"); err != nil {
-			return &StreamRelayWriteError{err: err}
+		if err := writeSSEString(writer, strings.Join(lines, "\n")+"\n\n"); err != nil {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
+			return err
+		}
+		stats.SawDone = frameDone
+		if frameDone {
+			stats.UpstreamTerminal = "done"
+			stats.DownstreamDone = true
+			stats.DownstreamTerminal, stats.FlushState = "done", "ok"
 		}
 		frame = nil
 		return nil
@@ -208,43 +272,54 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 			if err := flushFrame(); err != nil {
 				return stats, err
 			}
+			if stats.SawDone {
+				return stats, nil
+			}
 			continue
 		}
 		frame = append(frame, line)
 	}
 	if err := scanner.Err(); err != nil {
-		if streamErr != nil {
-			return stats, streamErr
-		}
+		stats.UpstreamTerminal = "eof"
 		streamErr := executor.StreamReadError(err)
 		if writeErr := writeStructuredStreamError(writer, streamErr); writeErr != nil {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
 			return stats, writeErr
 		}
+		stats.DownstreamTerminal, stats.FlushState = "error", "ok"
 		return stats, streamErr
 	}
 	if err := flushFrame(); err != nil {
 		return stats, err
 	}
-	if streamErr != nil {
-		return stats, streamErr
-	}
-	if !sawDone {
+	if !stats.SawDone {
 		if stats.FinishReason != "" && (stats.FirstTokenAt != nil || stats.SSEEventCount > 0) {
-			sawDone = true
 			stats.SawDone = true
+			stats.UpstreamTerminal = "done"
 			if err := flushToolArguments(); err != nil {
 				return stats, err
 			}
-			if _, err := io.WriteString(writer, "data: [DONE]\n\n"); err != nil {
-				return stats, &StreamRelayWriteError{err: err}
+			if err := writeSSEString(writer, "data: [DONE]\n\n"); err != nil {
+				stats.DownstreamTerminal, stats.FlushState = "error", "error"
+				return stats, err
 			}
+			stats.DownstreamDone = true
+			stats.DownstreamTerminal, stats.FlushState = "done", "ok"
 			return stats, nil
 		}
+		stats.UpstreamTerminal = "eof"
 		streamErr := executor.StreamIncompleteError()
 		if writeErr := writeStructuredStreamError(writer, streamErr); writeErr != nil {
+			stats.DownstreamTerminal, stats.FlushState = "error", "error"
 			return stats, writeErr
 		}
+		stats.DownstreamTerminal, stats.FlushState = "error", "ok"
 		return stats, streamErr
+	}
+	if stats.SawDone && !stats.DownstreamDone {
+		// The upstream terminal frame was seen but its write failed; the
+		// caller must not record success.
+		return stats, &StreamRelayWriteError{err: errors.New("terminal frame was not delivered")}
 	}
 	return stats, nil
 }
@@ -259,8 +334,11 @@ func writeStructuredStreamError(writer io.Writer, err error) error {
 		status = http.StatusBadGateway
 	}
 	code := firstNonEmpty(classified.Code, "upstream_error")
-	typ := firstNonEmpty(classified.Type, "api_error")
-	message := firstNonEmpty(classified.Message, code)
+	typ := openaiErrorType(classified)
+	message := executor.PublicErrorMessage(classified)
+	if message == "" {
+		message = code
+	}
 	errorPayload := map[string]any{
 		"message":  message,
 		"type":     typ,
@@ -283,8 +361,8 @@ func writeStructuredStreamError(writer io.Writer, err error) error {
 	if marshalErr != nil {
 		return marshalErr
 	}
-	if _, writeErr := io.WriteString(writer, "data: "+string(payload)+"\n\n"); writeErr != nil {
-		return &StreamRelayWriteError{err: writeErr}
+	if writeErr := writeSSEString(writer, "data: "+string(payload)+"\n\n"); writeErr != nil {
+		return writeErr
 	}
 	return nil
 }
@@ -313,121 +391,7 @@ func parseSSEFrame(lines []string) (eventName, data string) {
 }
 
 func classifyStreamSSEError(eventName, data string) error {
-	force := strings.EqualFold(strings.TrimSpace(eventName), "error")
-	if !force && !streamJSONLooksLikeError(data) {
-		return nil
-	}
-	status := streamErrorStatus(data)
-	body := strings.TrimSpace(data)
-	if inner := streamErrorBody(data); inner != "" {
-		body = inner
-	}
-	return executor.ClassifyUpstreamBody(status, body)
-}
-
-func streamJSONLooksLikeError(raw string) bool {
-	var value any
-	if json.Unmarshal([]byte(strings.TrimSpace(raw)), &value) != nil {
-		return false
-	}
-	return streamValueLooksLikeError(value)
-}
-
-func streamValueLooksLikeError(value any) bool {
-	object, ok := value.(map[string]any)
-	if !ok {
-		if nested, ok := value.(string); ok {
-			var parsed any
-			return json.Unmarshal([]byte(strings.TrimSpace(nested)), &parsed) == nil && streamValueLooksLikeError(parsed)
-		}
-		return false
-	}
-	if _, ok := object["choices"]; ok {
-		return false
-	}
-	if _, ok := object["error"]; ok {
-		return true
-	}
-	if nested, ok := object["body"]; ok {
-		if streamValueLooksLikeError(nested) {
-			return true
-		}
-	}
-	if status, ok := object["status"].(float64); ok && status >= 400 {
-		return true
-	}
-	for _, key := range []string{"code", "msgCode", "kind"} {
-		if _, ok := object[key]; ok {
-			return true
-		}
-	}
-	if message, ok := object["message"].(string); ok && strings.TrimSpace(message) != "" {
-		return true
-	}
-	return false
-}
-
-func streamErrorBody(raw string) string {
-	var value any
-	if json.Unmarshal([]byte(strings.TrimSpace(raw)), &value) != nil {
-		return ""
-	}
-	for {
-		switch current := value.(type) {
-		case string:
-			var nested any
-			if json.Unmarshal([]byte(strings.TrimSpace(current)), &nested) != nil {
-				return current
-			}
-			value = nested
-		case map[string]any:
-			nested, ok := current["body"]
-			if !ok {
-				encoded, err := json.Marshal(current)
-				if err != nil {
-					return raw
-				}
-				return string(encoded)
-			}
-			value = nested
-		default:
-			return raw
-		}
-	}
-}
-
-func streamErrorStatus(raw string) int {
-	var value any
-	if json.Unmarshal([]byte(strings.TrimSpace(raw)), &value) != nil {
-		return 0
-	}
-	for {
-		switch current := value.(type) {
-		case map[string]any:
-			for _, key := range []string{"status", "statusCode", "statusCodeValue"} {
-				if status, ok := current[key].(float64); ok && int(status) >= 400 {
-					return int(status)
-				}
-			}
-			if nested, ok := current["body"]; ok {
-				value = nested
-				continue
-			}
-			if nested, ok := current["error"]; ok {
-				value = nested
-				continue
-			}
-			return 0
-		case string:
-			var nested any
-			if json.Unmarshal([]byte(strings.TrimSpace(current)), &nested) != nil {
-				return 0
-			}
-			value = nested
-		default:
-			return 0
-		}
-	}
+	return executor.ClassifyStreamEvent(eventName, data)
 }
 
 func IsStreamClientDisconnect(err error) bool {

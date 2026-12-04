@@ -59,5 +59,5 @@ func WriteClassifiedErr(w http.ResponseWriter, err error) {
 	} else {
 		w.Header().Set("X-Qoder-Failover", "0")
 	}
-	writeErr(w, classified.Status, classified.Code, classified.Message)
+	writeTypedErr(w, classified.Status, openaiErrorType(classified), classified.Code, executor.PublicErrorMessage(classified))
 }

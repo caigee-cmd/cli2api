@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 )
+
+// ErrMultipleJSONValues rejects a body that carries more than one top-level
+// JSON value. Handlers must not silently drop a trailing object.
+var ErrMultipleJSONValues = errors.New("request body must contain exactly one JSON value")
 
 type conversationContextKey struct{}
 
@@ -105,15 +110,30 @@ func cleanID(value string) string {
 // handlers can both decode JSON and derive the conversation id. It is only used
 // for the request body, never the upstream response stream.
 //
-// Decoding goes through json.Decoder, not json.Unmarshal, so a truncated body
-// such as "{" reports "unexpected EOF" — the same error json.Decoder.Decode
-// produced before the body was buffered for conversation-id extraction.
+// The body must contain exactly one JSON value followed by EOF. A decoder that
+// stops after the first object would accept `{"a":1}{"b":2}` and ignore the
+// trailing value; a client typo must be a 400, not a silently different request.
 func readConversationBody(reader io.Reader, limit int64) ([]byte, error) {
 	var buf bytes.Buffer
-	dec := json.NewDecoder(io.TeeReader(io.LimitReader(reader, limit), &buf))
+	limited := io.LimitReader(reader, limit+1)
+	dec := json.NewDecoder(io.TeeReader(limited, &buf))
 	var raw json.RawMessage
 	if err := dec.Decode(&raw); err != nil {
+		if int64(buf.Len()) > limit {
+			return nil, &http.MaxBytesError{Limit: limit}
+		}
 		return nil, err
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != nil {
+		if !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+	} else {
+		return nil, ErrMultipleJSONValues
+	}
+	if int64(buf.Len()) > limit {
+		return nil, &http.MaxBytesError{Limit: limit}
 	}
 	return buf.Bytes(), nil
 }

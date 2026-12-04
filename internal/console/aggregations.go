@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -71,25 +72,25 @@ func (h *Handler) HandleAggregationPreview(w http.ResponseWriter, r *http.Reques
 		}
 		catalog = loaded
 	}
-	labels := map[string]string{}
-	if h.Executor != nil && strings.TrimSpace(input.Message) != "" {
-		targets, err := accounts.ClassifierTargets(agg.ID, agg.Document, catalog)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-		labels = h.Executor.ClassifyIntent(r.Context(), targets, input.Message)
+	var plan *executor.AggregatePlan
+	var path string
+	var err error
+	if h.Executor != nil {
+		plan, path, err = h.Executor.CompileAggregationPreview(r.Context(), agg, catalog, input.Message)
+	} else {
+		plan, path, err = executor.CompileAggregatePreview(agg, catalog, input.Message, nil)
 	}
-	compiled, seats, path, err := accounts.CompilePipeline(agg, catalog, input.Message, labels, nil)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	plan := executor.NewAggregatePlan(compiled)
-	plan.Seats = seats
+	attempts := make([]executor.AggregatePreviewCandidate, 0, 1)
+	if candidate, ok := h.Pool.PreviewAggregate(plan, executor.RouteQuery{PublicModel: plan.ID}); ok {
+		attempts = append(attempts, candidate)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"path":     path,
-		"attempts": executor.ExplainSeats(h.Pool, plan),
+		"attempts": attempts,
 	})
 }
 
@@ -154,7 +155,11 @@ func (h *Handler) HandleAggregations(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) HandleAggregationByID(w http.ResponseWriter, r *http.Request) {
-	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/aggregations/"), "/")
+	id, err := aggregationIDFromRequestPath(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid aggregation id path")
+		return
+	}
 	if id == "" {
 		writeErr(w, http.StatusNotFound, "aggregation_not_found", "aggregation id required")
 		return
@@ -221,4 +226,25 @@ func (h *Handler) HandleAggregationByID(w http.ResponseWriter, r *http.Request) 
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET, PATCH, or DELETE only")
 	}
+}
+
+// aggregationIDFromRequestPath preserves encoded slashes in IDs. Historically,
+// unencoded leading/trailing slashes around the path suffix were trimmed, so keep
+// that convenience while requiring encodeURIComponent-style escaping when a
+// stored ID itself begins or ends with '/'.
+func aggregationIDFromRequestPath(r *http.Request) (string, error) {
+	const prefix = "/api/aggregations/"
+	if r == nil || r.URL == nil {
+		return "", errors.New("aggregation request path is missing")
+	}
+	escapedPath := r.URL.EscapedPath()
+	if !strings.HasPrefix(escapedPath, prefix) {
+		return "", errors.New("aggregation request path has an invalid prefix")
+	}
+	rawID := strings.Trim(strings.TrimPrefix(escapedPath, prefix), "/")
+	id, err := url.PathUnescape(rawID)
+	if err != nil {
+		return "", err
+	}
+	return id, nil
 }

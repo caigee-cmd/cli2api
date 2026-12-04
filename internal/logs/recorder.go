@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -117,6 +118,22 @@ type RequestStore interface {
 	RequestQuery
 }
 
+type attemptBuffer struct {
+	declared bool
+	started  bool
+	touched  time.Time
+	pending  []accounts.RequestAttempt
+}
+
+// attemptBufferTTL bounds the in-memory attempt buffer. It is deliberately
+// longer than any normal request: an entry must survive until the parent row
+// exists (classifier before Prepare) or until a late terminal attempt arrives.
+// After that the request can no longer produce child rows, so retaining the id
+// only leaks memory in a long-running process.
+// attemptBufferTTL bounds the in-memory attempt buffer. It is a variable so
+// tests can exercise expiry without sleeping for the production window.
+var attemptBufferTTL = 30 * time.Minute
+
 type statsCacheEntry struct {
 	stats     accounts.RequestStats
 	expiresAt time.Time
@@ -190,6 +207,16 @@ type RequestRecorder struct {
 	recent       []RecentCompletion
 	openMu       sync.Mutex
 	open         map[string]*OpenRequest
+	// Attempts can be produced by an aggregation classifier before Prepare
+	// starts the parent request log. SQLite enforces the request_attempts ->
+	// request_logs foreign key, so those attempts are buffered per request id
+	// and inserted immediately after the parent row. Entries are expiry-based:
+	// Finish cannot delete them because a stream may write its last attempt
+	// after the main log row. A request whose Prepare never starts never
+	// reaches Finish either, so pending entries need the same sweep.
+	attemptMu      sync.Mutex
+	attemptBuffers map[string]*attemptBuffer
+	attemptSeq     int64
 }
 
 func NewRequestRecorder(store RequestPersister) *RequestRecorder {
@@ -241,11 +268,118 @@ func (r *RequestRecorder) Close() {
 func (r *RequestRecorder) Start(log accounts.RequestLog) {
 	r.rateCounter().Add()
 	r.noteOpen(log)
+	r.markDeclared(log.ID)
 	r.enqueue(func() {
 		if err := r.store.InsertRequestLog(context.Background(), log); err != nil {
 			logf("insert request log: %v", err)
+			// The parent row never exists, so buffered child rows can never
+			// satisfy the foreign key. Dropping them here is the only correct
+			// outcome; a later retry of the request gets a fresh id.
+			r.dropAttemptBuffer(log.ID)
+			return
 		}
+		r.flushPendingAttempts(log.ID)
 	})
+}
+
+func (r *RequestRecorder) markDeclared(requestID string) {
+	if r == nil || requestID == "" {
+		return
+	}
+	r.attemptMu.Lock()
+	defer r.attemptMu.Unlock()
+	r.pruneAttemptBuffersLocked(time.Now())
+	if r.attemptBuffers == nil {
+		r.attemptBuffers = map[string]*attemptBuffer{}
+	}
+	entry := r.attemptBuffers[requestID]
+	if entry == nil {
+		entry = &attemptBuffer{}
+		r.attemptBuffers[requestID] = entry
+	}
+	entry.declared = true
+	entry.touched = time.Now()
+}
+
+// WasDeclared reports whether a request log row was requested for this id.
+// Entry-level rejections use it to avoid writing a second row for a request
+// that already reached Prepare.
+func (r *RequestRecorder) WasDeclared(requestID string) bool {
+	if r == nil || requestID == "" {
+		return false
+	}
+	r.attemptMu.Lock()
+	defer r.attemptMu.Unlock()
+	r.pruneAttemptBuffersLocked(time.Now())
+	entry := r.attemptBuffers[requestID]
+	return entry != nil && entry.declared
+}
+
+func (r *RequestRecorder) dropAttemptBuffer(requestID string) {
+	if r == nil || requestID == "" {
+		return
+	}
+	r.attemptMu.Lock()
+	delete(r.attemptBuffers, requestID)
+	r.attemptMu.Unlock()
+}
+
+// Finalize releases the per-request buffer once the handler has enqueued both
+// the main log update and the final attempt. It runs on the same FIFO queue,
+// so it cannot overtake an attempt recorded after Finish. TTL remains as the
+// fallback for a request whose handler dies before Finalize (for example a
+// classifier dispatched for a Prepare that never starts).
+func (r *RequestRecorder) Finalize(requestID string) {
+	if r == nil || requestID == "" {
+		return
+	}
+	r.enqueue(func() { r.dropAttemptBuffer(requestID) })
+}
+
+// flushPendingAttempts marks the parent log durable and inserts any attempts
+// that were recorded before it (for example classifier sub-calls that ran
+// during aggregation resolution).
+func (r *RequestRecorder) flushPendingAttempts(requestID string) {
+	r.attemptMu.Lock()
+	r.pruneAttemptBuffersLocked(time.Now())
+	if r.attemptBuffers == nil {
+		r.attemptBuffers = map[string]*attemptBuffer{}
+	}
+	entry := r.attemptBuffers[requestID]
+	if entry == nil {
+		entry = &attemptBuffer{declared: true}
+		r.attemptBuffers[requestID] = entry
+	}
+	entry.started = true
+	entry.touched = time.Now()
+	pending := entry.pending
+	entry.pending = nil
+	r.attemptMu.Unlock()
+	for _, attempt := range pending {
+		if err := r.store.InsertRequestAttempt(context.Background(), attempt); err != nil {
+			logf("insert request attempt: %v", err)
+		}
+	}
+}
+
+func (r *RequestRecorder) pruneAttemptBuffersLocked(now time.Time) {
+	for id, entry := range r.attemptBuffers {
+		if entry == nil || now.Sub(entry.touched) > attemptBufferTTL {
+			delete(r.attemptBuffers, id)
+		}
+	}
+}
+
+// attemptBufferSize exposes the number of retained request ids for tests in
+// this package. It is not part of the operational surface.
+func (r *RequestRecorder) attemptBufferSize() int {
+	if r == nil {
+		return 0
+	}
+	r.attemptMu.Lock()
+	defer r.attemptMu.Unlock()
+	r.pruneAttemptBuffersLocked(time.Now())
+	return len(r.attemptBuffers)
 }
 
 func (r *RequestRecorder) rateCounter() *RateCounter {
@@ -517,7 +651,37 @@ func (r *RequestRecorder) trimOpenLocked() {
 }
 
 func (r *RequestRecorder) Attempt(attempt accounts.RequestAttempt) {
+	if r == nil {
+		return
+	}
+	// Sequence is assigned at record time, before the async queue, so classifier
+	// sub-calls and the main route keep a stable total order even when both
+	// carry AttemptIndex 0.
+	if attempt.Sequence <= 0 {
+		attempt.Sequence = atomic.AddInt64(&r.attemptSeq, 1)
+	}
 	r.enqueue(func() {
+		requestID := attempt.RequestID
+		if requestID != "" {
+			r.attemptMu.Lock()
+			r.pruneAttemptBuffersLocked(time.Now())
+			if r.attemptBuffers == nil {
+				r.attemptBuffers = map[string]*attemptBuffer{}
+			}
+			entry := r.attemptBuffers[requestID]
+			if entry == nil {
+				entry = &attemptBuffer{}
+				r.attemptBuffers[requestID] = entry
+			}
+			if !entry.started {
+				entry.pending = append(entry.pending, attempt)
+				entry.touched = time.Now()
+				r.attemptMu.Unlock()
+				return
+			}
+			entry.touched = time.Now()
+			r.attemptMu.Unlock()
+		}
 		if err := r.store.InsertRequestAttempt(context.Background(), attempt); err != nil {
 			logf("insert request attempt: %v", err)
 		}

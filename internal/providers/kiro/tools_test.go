@@ -14,6 +14,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/gateway"
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/toolcall"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -68,7 +69,11 @@ func TestCreateResponseToolStreamMatchesAnthropicMessages(t *testing.T) {
 	}
 
 	var anthropic strings.Builder
-	if _, err := gateway.RelayAnthropicStream(&anthropic, strings.NewReader(string(openai)), "req1", "claude-sonnet-4.5"); err != nil {
+	request, err := toolcall.ParseRequest(toolcall.ProtocolMessages, json.RawMessage(`[{"name":"Read","input_schema":{"type":"object"}},{"name":"Grep","input_schema":{"type":"object"}}]`), nil, nil, toolcall.RepairSafe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gateway.RelayAnthropicStream(&anthropic, strings.NewReader(string(openai)), "req1", "claude-sonnet-4.5", request); err != nil {
 		t.Fatal(err)
 	}
 	events := parseSSE(t, anthropic.String())

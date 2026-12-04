@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"net/http"
-	"sort"
 
 	"github.com/caigee-cmd/cli2api/internal/control"
 )
@@ -21,37 +20,9 @@ func (a *App) aggregationKeyModels(ctx context.Context, r *http.Request, models 
 	if !identity.ModelAggregation {
 		return models
 	}
-	aliases := control.AggregateModelEntries(models, identity, a.accountModelAllows())
 	var lister control.AggregationLister
-	if a.Control != nil {
+	if a.Control != nil && a.Control.Aggregations != nil {
 		lister = a.Control.Aggregations
 	}
-	merged := control.MergeAggregationModels(ctx, lister, models)
-	out := make([]map[string]any, 0, len(merged)+len(aliases))
-	seen := make(map[string]bool, len(merged)+len(aliases))
-	for _, model := range merged {
-		if provider, _ := model["provider"].(string); provider != "aggregation" {
-			continue
-		}
-		id, _ := model["id"].(string)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, model)
-	}
-	for _, model := range aliases {
-		id, _ := model["id"].(string)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, model)
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		left, _ := out[i]["id"].(string)
-		right, _ := out[j]["id"].(string)
-		return left < right
-	})
-	return out
+	return control.AggregationKeyModelEntries(ctx, lister, models, identity, a.accountModelAllows())
 }

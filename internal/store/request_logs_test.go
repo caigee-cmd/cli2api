@@ -237,6 +237,27 @@ func TestForeignKeyPragmaSurvivesConnectionRecycle(t *testing.T) {
 	}
 }
 
+// TestBusyTimeoutPragmaSurvivesConnectionRecycle pins the DSN fix: a connection
+// database/sql opens after dropping the original one must still wait on
+// locked databases instead of failing immediately with SQLITE_BUSY.
+func TestBusyTimeoutPragmaSurvivesConnectionRecycle(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	store.DB().SetMaxIdleConns(0)
+	var timeout int
+	if err := store.DB().QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&timeout); err != nil {
+		t.Fatal(err)
+	}
+	if timeout != 5000 {
+		t.Fatalf("busy_timeout = %d ms on a recycled connection, want 5000", timeout)
+	}
+}
+
 func TestUsageDetailBackfillUsesProviderThenAccountFallback(t *testing.T) {
 	ctx := context.Background()
 	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))

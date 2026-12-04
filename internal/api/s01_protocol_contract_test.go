@@ -80,7 +80,7 @@ func TestOpenAINonStreamContractThroughHandler(t *testing.T) {
 	server.Auth = auth.NewVerifier("secret", store)
 	server.RebuildHTTP()
 
-	req := httptest.NewRequest(http.MethodPost, endpoint.ChatCompletionsPath, strings.NewReader(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+	req := httptest.NewRequest(http.MethodPost, endpoint.ChatCompletionsPath, strings.NewReader(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`))
 	req.Header.Set("Authorization", "Bearer secret")
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -147,7 +147,7 @@ func TestOpenAIStreamAndConsoleChatShareHandler(t *testing.T) {
 	server.RebuildHTTP()
 
 	for _, path := range []string{endpoint.ChatCompletionsPath, "/api/chat"} {
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"qoder/glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"qoder/glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`))
 		req.Header.Set("Authorization", "Bearer secret")
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -247,7 +247,7 @@ func TestPinnedMissingAccountFallsBackToPool(t *testing.T) {
 		_, _ = io.WriteString(w, openaiNonStreamBody())
 	})
 	defer closeServer()
-	req := httptest.NewRequest(http.MethodPost, endpoint.ChatCompletionsPath, strings.NewReader(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+	req := httptest.NewRequest(http.MethodPost, endpoint.ChatCompletionsPath, strings.NewReader(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}`))
 	req.Header.Set("X-Qoder-Account", "missing")
 	rec := httptest.NewRecorder()
 	server.handleChatCompletions(rec, req)
@@ -312,7 +312,7 @@ func (chat *canceledStreamChat) ChatStream(context.Context, string, translate.Ch
 	}, providers.ResolvedChat{}, nil
 }
 
-func TestStreamBodyCancellationKeepsAccountHealthyAcrossEndpoints(test *testing.T) {
+func TestStreamBodyUpstreamTimeoutRecordsAccountFailure(test *testing.T) {
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
 		for _, path := range []string{endpoint.ChatCompletionsPath, "/api/chat", endpoint.MessagesPath, endpoint.ResponsesPath} {
 			test.Run(cause.Error()+path, func(test *testing.T) {
@@ -344,12 +344,14 @@ func TestStreamBodyCancellationKeepsAccountHealthyAcrossEndpoints(test *testing.
 					test.Fatalf("context=%v status=%d calls=%d body=%s", request.Context().Err(), response.Code, chat.calls.Load(), response.Body.String())
 				}
 				item, _ := server.Pool.ByID(account.ID)
-				if item.LastKind != "" || !item.DownUntil.IsZero() || len(item.ModelDownUntil) != 0 {
-					test.Fatalf("canceled stream polluted account state: %+v", item)
+				if item.LastKind != accounts.KindUnavailable || len(item.ModelDownUntil) != 0 {
+					// A stream timeout is recorded as upstream evidence but carries
+					// no cooldown: the account may be perfectly healthy next time.
+					test.Fatalf("live upstream stream failure was not recorded: %+v", item)
 				}
-				entry := waitForRequestLog(test, server.Recorder.Store(), response.Header().Get("X-Request-Id"), accounts.RequestStatusCanceled)
-				if entry.ErrorKind != accounts.KindCanceled {
-					test.Fatalf("canceled stream log=%+v", entry)
+				entry := waitForRequestLog(test, server.Recorder.Store(), response.Header().Get("X-Request-Id"), accounts.RequestStatusError)
+				if entry.ErrorKind != accounts.KindUnavailable {
+					test.Fatalf("stream timeout log=%+v", entry)
 				}
 			})
 		}

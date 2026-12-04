@@ -17,71 +17,59 @@ import (
 	applogs "github.com/caigee-cmd/cli2api/internal/logs"
 )
 
-// When the heartbeat commits before the upstream head arrives, the client must
-// still see the account and provider headers on the response.
-func TestHeartbeatCommitsAccountHeadersOnLiveStream(t *testing.T) {
+// A direct provider request also omits unconfirmed identity after an early
+// commit, but the heartbeat still keeps the connection alive for the answer.
+func TestHeartbeatKeepsSlowStreamWithoutUnconfirmedIdentity(t *testing.T) {
+	allowUpstream := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(3 * time.Second)
+		select {
+		case <-allowUpstream:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		flusher := w.(http.Flusher)
-		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}` + "\n\n"))
-		flusher.Flush()
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-		flusher.Flush()
+		_, _ = io.WriteString(w, `data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}`+"\n\ndata: [DONE]\n\n")
 	}))
 	defer upstream.Close()
 
-	t.Setenv(heartbeatEnvAfter, "150")
-	t.Setenv(heartbeatEnvInterval, "100")
+	t.Setenv(heartbeatEnvAfter, "1000")
+	t.Setenv(heartbeatEnvInterval, "1000")
 
 	handler, closeAll := newHeartbeatFollowupHandler(t, upstream.URL, nil)
 	defer closeAll()
 
 	gateway := httptest.NewServer(handler)
 	defer gateway.Close()
+	allow := sync.OnceFunc(func() { close(allowUpstream) })
+	defer allow()
 
-	resp, err := http.Post(gateway.URL+"/v1/chat/completions", "application/json",
+	client := gateway.Client()
+	client.Timeout = 8 * time.Second
+	resp, err := client.Post(gateway.URL+"/v1/chat/completions", "application/json",
 		strings.NewReader(`{"model":"qoder/mock","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("status = %d, headers = %v", resp.StatusCode, resp.Header)
 	}
-	if got := resp.Header.Get("X-CLI2API-Account"); got != "acct" {
-		t.Fatalf("X-CLI2API-Account = %q, want acct", got)
-	}
-	if got := resp.Header.Get("X-Qoder-Account"); got != "acct" {
-		t.Fatalf("X-Qoder-Account = %q, want acct", got)
-	}
-	if got := resp.Header.Get("X-CLI2API-Provider"); got != "qoder" {
-		t.Fatalf("X-CLI2API-Provider = %q, want qoder", got)
+	// The upstream has not returned, so the final routed account is not yet
+	// known; keep the early heartbeat identity-free to remain correct on retry.
+	for _, key := range []string{"X-CLI2API-Account", "X-Qoder-Account", "X-CLI2API-Provider"} {
+		if got := resp.Header.Values(key); len(got) != 0 {
+			t.Errorf("early heartbeat sent unconfirmed %s header values: %v", key, got)
+		}
 	}
 
-	sawKeepalive, sawDone := false, false
 	reader := bufio.NewReader(resp.Body)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		line, err := reader.ReadString('\n')
-		if strings.HasPrefix(line, ": keepalive") {
-			sawKeepalive = true
-		}
-		if strings.HasPrefix(line, "data: [DONE]") {
-			sawDone = true
-			break
-		}
-		if err != nil {
-			break
-		}
+	if line, err := reader.ReadString('\n'); err != nil || line != ": keepalive\n" {
+		t.Fatalf("expected a heartbeat before releasing the upstream, got %q (%v)", line, err)
 	}
-	if !sawKeepalive {
-		t.Fatal("expected a heartbeat frame before the upstream body, otherwise this did not test the early-commit path")
-	}
-	if !sawDone {
-		t.Fatal("stream did not complete")
+	allow()
+	body, err := io.ReadAll(reader)
+	if err != nil || !strings.Contains(string(body), `"content":"ok"`) || !strings.Contains(string(body), "data: [DONE]") {
+		t.Fatalf("stream did not complete: %s (%v)", body, err)
 	}
 }
 
