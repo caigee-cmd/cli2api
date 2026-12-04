@@ -2,7 +2,10 @@ package executor
 
 import (
 	"log"
+	"maps"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +53,10 @@ type Item struct {
 	// spelling so Trae config_name case is preserved.
 	Models   []string
 	ModelsAt time.Time
+	// NoToolsModels lists catalog IDs whose provider entry explicitly declares
+	// that the model cannot call tools. Matching is canonical; nil means the
+	// account has no negative catalog fact, so routing fails open.
+	NoToolsModels []string
 	// NativeModels maps a canonical public model ID onto the provider-native
 	// key its own catalog uses for that model. Qoder's catalog carries a
 	// distinct mapped_key ("qfmodel") behind a friendly public ID, and its
@@ -82,6 +89,11 @@ type Item struct {
 	// model-A look like a repeat. The account-wide LastKind covers
 	// non-model-scoped failures.
 	ModelLastKind map[string]string
+	// modelFeedback is short-lived, process-local model availability state. It
+	// keeps explicit model rejections scoped to one canonical model and records
+	// a per-model revision so a request selected before rejection cannot report
+	// stale success after a catalog refresh. It is deliberately not persisted.
+	modelFeedback map[string]modelFeedbackState
 	// BackoffLevel climbs on repeated failures of the same kind and resets
 	// on success, so a persistently failing account backs off instead of
 	// being retried at a fixed interval.
@@ -106,7 +118,7 @@ type Item struct {
 }
 
 // RouteQuery selects candidates for one public model request. Empty fields are
-// not filtered; excluded account IDs are honored before anything else.
+// not filtered; exclusions may target an entire account or one of its models.
 type RouteQuery struct {
 	PublicModel      string
 	PreferAccount    string
@@ -114,9 +126,14 @@ type RouteQuery struct {
 	RegionFilter     string
 	AllowedProviders []string
 	Excluded         map[string]struct{}
+	ExcludedModels   map[routeModelKey]struct{}
+	// preferAffinity is a soft session hint. An unsupported model on this
+	// account must not block other candidates in the same route scope.
+	preferAffinity bool
 	// Eligible, when set, admits only items that can serve the request's
 	// protocol (for example native Responses input the chat form cannot
-	// carry). Nil admits every item.
+	// carry). Nil admits every item. Like ModelResolver, it must be a pure
+	// function and may not call back into the pool.
 	Eligible func(Item) bool
 	// ModelResolver, when set, maps an item to the concrete model it should
 	// serve for this request (used by aggregated/virtual model IDs). It MUST be
@@ -134,10 +151,39 @@ type RouteQuery struct {
 	// fefoNow is set only by a FEFO pool. Other strategies keep the historical
 	// quota gate, even when a cached package has since expired.
 	fefoNow time.Time
-	// creditFloorDefault is the global floor, filled in by PickRoute from the
-	// pool. An account's Item.CreditFloor override wins when non-nil.
+	// creditFloorDefault is the global floor, filled in by the pool from the
+	// current configuration. An account's CreditFloor override wins when non-nil.
 	creditFloorDefault  float64
 	percentFloorDefault float64
+}
+
+type routeModelKey struct{ AccountID, Model string }
+
+type modelFeedbackState struct {
+	version       uint64
+	rejectedUntil time.Time
+	updatedAt     time.Time
+}
+
+const (
+	modelRejectionTTL       = 5 * time.Minute
+	maxModelFeedbackPerItem = 512
+)
+
+func accountRouteModelKey(item Item, model string) routeModelKey {
+	key := cooldownModel(item, model)
+	if key == "" {
+		key = "auto"
+	}
+	return routeModelKey{AccountID: item.ID, Model: key}
+}
+
+func routeModelExcluded(item Item, model string, q RouteQuery) bool {
+	if len(q.ExcludedModels) == 0 {
+		return false
+	}
+	_, excluded := q.ExcludedModels[accountRouteModelKey(item, model)]
+	return excluded
 }
 
 // effectiveModel returns the concrete model to match/cooldown for an item.
@@ -188,6 +234,61 @@ func itemHasProvenModel(item Item, want string) bool {
 	return false
 }
 
+func modelRejected(item Item, model string, now time.Time) bool {
+	key := routeModel(model)
+	if key == "" {
+		return false
+	}
+	state, ok := item.modelFeedback[key]
+	return ok && now.Before(state.rejectedUntil)
+}
+
+func modelFeedbackVersion(item Item, model string) uint64 {
+	return item.modelFeedback[routeModel(model)].version
+}
+
+func recordModelRejection(item *Item, model string, version uint64, now time.Time) {
+	if item == nil {
+		return
+	}
+	if item.modelFeedback == nil {
+		item.modelFeedback = make(map[string]modelFeedbackState)
+	}
+	if _, exists := item.modelFeedback[model]; !exists && len(item.modelFeedback) >= maxModelFeedbackPerItem {
+		// Keep the map bounded. Prefer evicting a recovered/expired entry; if
+		// every entry is still actively rejected, evict the oldest rejection.
+		// The cap is per account and far above a normal provider catalog.
+		oldestKey := ""
+		oldestActive := false
+		var oldest time.Time
+		for key, state := range item.modelFeedback {
+			active := now.Before(state.rejectedUntil)
+			if oldestKey == "" || (oldestActive && !active) || (oldestActive == active && state.updatedAt.Before(oldest)) ||
+				(oldestActive == active && state.updatedAt.Equal(oldest) && key < oldestKey) {
+				oldestKey, oldestActive, oldest = key, active, state.updatedAt
+			}
+		}
+		delete(item.modelFeedback, oldestKey)
+	}
+	item.modelFeedback[model] = modelFeedbackState{
+		version: version, rejectedUntil: now.Add(modelRejectionTTL), updatedAt: now,
+	}
+}
+
+func clearModelRejection(item *Item, model string, now time.Time) {
+	key := routeModel(model)
+	if item == nil || key == "" {
+		return
+	}
+	state, ok := item.modelFeedback[key]
+	if !ok || state.rejectedUntil.IsZero() {
+		return
+	}
+	state.rejectedUntil = time.Time{}
+	state.updatedAt = now
+	item.modelFeedback[key] = state
+}
+
 func rememberProvenModel(item *Item, model string) {
 	if item == nil {
 		return
@@ -234,6 +335,9 @@ func itemCouldServeModel(item Item, publicModel string) bool {
 	}
 	if target := item.ModelAliases[want]; target != "" {
 		want = routeModel(target)
+	}
+	if modelRejected(item, want, time.Now()) {
+		return false
 	}
 	if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) {
 		return true
@@ -295,6 +399,9 @@ func itemHasModel(item Item, publicModel string) bool {
 	}
 	if target := item.ModelAliases[want]; target != "" {
 		want = routeModel(target)
+	}
+	if modelRejected(item, want, time.Now()) {
+		return false
 	}
 	if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) {
 		return true
@@ -415,14 +522,7 @@ func routeReadyAndScoped(item Item, q RouteQuery) bool {
 // that its quota is exceeded. Free-model accounts are never quota-blocked:
 // they spend no credits, so an exhausted account can still serve them.
 func routeBlockedByQuota(item Item, q RouteQuery) bool {
-	if !routeQuotaExceeded(item, q) {
-		return false
-	}
-	resolved, ok := routeResolvedModel(item, q)
-	if !ok {
-		return false
-	}
-	return routeReadyAndScoped(item, q) && itemCouldServeModel(item, resolved)
+	return routeQuotaExceeded(item, q) && routeHasModelCandidate(item, q)
 }
 
 // routeResolvedModel returns the concrete model this item serves for the
@@ -446,20 +546,36 @@ func routeMatches(item Item, q RouteQuery) bool {
 		return false
 	}
 	resolved, ok := routeResolvedModel(item, q)
-	return ok && itemHasModel(item, resolved)
+	return ok && !routeModelExcluded(item, resolved, q) && itemHasModel(item, resolved)
 }
 
 func routeHintMatches(item Item, q RouteQuery) bool {
-	if !routeBaseMatches(item, q) {
+	return !routeQuotaExceeded(item, q) && routeHasModelCandidate(item, q)
+}
+
+func routeHasModelCandidate(item Item, q RouteQuery) bool {
+	if !routeReadyAndScoped(item, q) {
 		return false
 	}
 	resolved, ok := routeResolvedModel(item, q)
-	return ok && itemCouldServeModel(item, resolved)
+	return ok && !routeModelExcluded(item, resolved, q) && itemCouldServeModel(item, resolved)
+}
+
+func routeDispatchable(item Item, q RouteQuery, now time.Time) bool {
+	return !itemSaturated(item) && routeMatchesNow(item, q, now)
+}
+
+func routeMatchesNow(item Item, q RouteQuery, now time.Time) bool {
+	return !itemDown(item, now) && routeMatches(item, q) && !itemModelDown(item, q, now)
 }
 
 type Pool struct {
 	mu    sync.Mutex
 	items []Item
+	// Removed accounts can be reinserted by a runtime restart before old
+	// requests release their slots. Keep those reservations by logical ID
+	// until their last release or until Upsert makes the account live again.
+	detachedSlots map[string]inFlightSlots
 	// lastPicked tracks the rotation cursor per route, keyed by
 	// provider|region|model, as the *ID* of the previous pick.
 	//
@@ -483,12 +599,17 @@ type Pool struct {
 	// have no per-account override. Zero disables the floor. Guarded by mu.
 	defaultCreditFloor  float64
 	defaultPercentFloor float64
-	// stateCounter is the monotonic source for Item.StateVersion. Bumped
-	// under p.mu on every persistable mutation, so the version stamped onto
-	// a snapshot reflects its true production order even though the observer
-	// runs after the lock is released.
+	// stateCounter allocates monotonic versions for Item.StateVersion and
+	// per-model feedback. Persistable mutations stamp Item.StateVersion under
+	// p.mu so observer snapshots keep production order; a model rejection can
+	// consume a version without invalidating unrelated models account-wide.
 	stateCounter uint64
 	observer     PoolObserver
+}
+
+type inFlightSlots struct {
+	count int
+	since time.Time
 }
 
 // PoolObserver receives a cloned Item after a persistable mutation
@@ -527,6 +648,18 @@ func (p *Pool) effectiveRoutingStrategy(q RouteQuery) string {
 		}
 	}
 	return strategy
+}
+
+// configureRouteLocked takes the routing configuration for a decision made
+// under p.mu. Quota and strategy must be evaluated from the same snapshot.
+func (p *Pool) configureRouteLocked(q RouteQuery, now time.Time) (RouteQuery, string) {
+	strategy := p.effectiveRoutingStrategy(q)
+	if strategy == RoutingStrategyFEFO {
+		q.fefoNow = now
+	}
+	q.creditFloorDefault = p.defaultCreditFloor
+	q.percentFloorDefault = p.defaultPercentFloor
+	return q, strategy
 }
 
 func NewPool(urls []string, ids []string) *Pool {
@@ -576,7 +709,7 @@ func (p *Pool) SetCreditFloor(id string, floor *float64) {
 	defer p.mu.Unlock()
 	for i := range p.items {
 		if p.items[i].ID == id {
-			p.items[i].CreditFloor = floor
+			p.items[i].CreditFloor = clonePoolValue(floor)
 			return
 		}
 	}
@@ -591,7 +724,7 @@ func (p *Pool) SetPercentFloor(id string, floor *float64) {
 	defer p.mu.Unlock()
 	for i := range p.items {
 		if p.items[i].ID == id {
-			p.items[i].PercentFloor = floor
+			p.items[i].PercentFloor = clonePoolValue(floor)
 			return
 		}
 	}
@@ -636,8 +769,6 @@ func (p *Pool) Len() int {
 	return p.LenRoute(RouteQuery{})
 }
 
-// LenRoute counts the candidate set for one route query, so retry attempts
-// match the current pool instead of every registered account.
 // ReadyItems returns ready accounts for a route without moving a cursor.
 func (p *Pool) ReadyItems(q RouteQuery) []Item {
 	if p == nil {
@@ -646,15 +777,11 @@ func (p *Pool) ReadyItems(q RouteQuery) []Item {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
-		q.fefoNow = now
-	}
-	q.creditFloorDefault = p.defaultCreditFloor
-	q.percentFloorDefault = p.defaultPercentFloor
+	q, _ = p.configureRouteLocked(q, now)
 	out := make([]Item, 0)
 	for _, item := range p.items {
-		if routeMatches(item, q) && !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
-			out = append(out, item)
+		if routeDispatchable(item, q, now) {
+			out = append(out, item.clone())
 		}
 	}
 	return out
@@ -669,21 +796,12 @@ func (p *Pool) RotateIDs(key string, ids []string, advance bool) []string {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.ensureRotationKey(key)
 	start := 0
 	if last, ok := p.lastPicked[key]; ok {
-		for i, id := range ids {
-			if id == last {
-				if advance {
-					start = (i + 1) % len(ids)
-				} else {
-					start = i
-				}
-				break
-			}
-		}
+		start = rotationStart(ids, last, advance)
 	}
 	if advance {
+		p.ensureRotationKey(key)
 		p.lastPicked[key] = ids[start]
 	}
 	out := make([]string, 0, len(ids))
@@ -692,17 +810,30 @@ func (p *Pool) RotateIDs(key string, ids []string, advance bool) []string {
 	return out
 }
 
+// rotationStart reads an already ordered list without moving its cursor. A
+// composite route can scan from here and commit the winning seat only after
+// reserving a slot while still holding p.mu.
+func rotationStart(ids []string, last string, after bool) int {
+	for i, id := range ids {
+		if id == last {
+			if after {
+				return (i + 1) % len(ids)
+			}
+			return i
+		}
+	}
+	return 0
+}
+
+// LenRoute counts the candidate set for one route query, so retry attempts
+// match the current pool instead of every registered account.
 func (p *Pool) LenRoute(q RouteQuery) int {
 	if p == nil {
 		return 0
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
-		q.fefoNow = time.Now()
-	}
-	q.creditFloorDefault = p.defaultCreditFloor
-	q.percentFloorDefault = p.defaultPercentFloor
+	q, _ = p.configureRouteLocked(q, time.Now())
 	count := 0
 	for _, item := range p.items {
 		if routeMatches(item, q) {
@@ -723,13 +854,26 @@ func (p *Pool) HasCapacity(q RouteQuery) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
-		q.fefoNow = now
-	}
-	q.creditFloorDefault = p.defaultCreditFloor
-	q.percentFloorDefault = p.defaultPercentFloor
+	q, _ = p.configureRouteLocked(q, now)
 	for _, item := range p.items {
-		if routeMatches(item, q) && !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
+		if routeDispatchable(item, q, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasRoute reports whether a ready, in-scope account belongs to the route,
+// regardless of quota, cooldown, or slot capacity. Protocol probes use it
+// without changing the scheduler or mistaking temporary load for no route.
+func (p *Pool) HasRoute(q RouteQuery) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, item := range p.items {
+		if routeHasModelCandidate(item, q) {
 			return true
 		}
 	}
@@ -746,26 +890,25 @@ func (p *Pool) QuotaBlockedForModel(q RouteQuery) (Item, bool) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
-		q.fefoNow = time.Now()
-	}
-	q.creditFloorDefault = p.defaultCreditFloor
-	q.percentFloorDefault = p.defaultPercentFloor
+	q, _ = p.configureRouteLocked(q, time.Now())
 	for _, item := range p.items {
 		if routeBlockedByQuota(item, q) {
-			return item, true
+			return item.clone(), true
 		}
 	}
 	return Item{}, false
 }
 
 func (p *Pool) First() (Item, bool) {
-	if p == nil || len(p.items) == 0 {
+	if p == nil {
 		return Item{}, false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.items[0], true
+	if len(p.items) == 0 {
+		return Item{}, false
+	}
+	return p.items[0].clone(), true
 }
 
 func (p *Pool) ByID(id string) (Item, bool) {
@@ -776,7 +919,7 @@ func (p *Pool) ByID(id string) (Item, bool) {
 	defer p.mu.Unlock()
 	for _, item := range p.items {
 		if item.ID == id {
-			return item, true
+			return item.clone(), true
 		}
 	}
 	return Item{}, false
@@ -790,44 +933,86 @@ func (p *Pool) Pick(prefer string, excluded map[string]struct{}) (Item, bool) {
 // round-robin are applied in that order. The fallback path returns the item
 // with the earliest cooldown so callers can surface a classified error.
 func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
-	if p == nil || len(p.items) == 0 {
-		return Item{}, false
+	pick := p.selectRoute(q, false, nil)
+	return pick.item, pick.found
+}
+
+// ReserveRoute selects and reserves a dispatchable account under the same lock.
+// Only reserved=true owns a slot and requires Release(item.ID). When found is
+// true but reserved is false, item is a cooldown hint, never a dispatch target.
+func (p *Pool) ReserveRoute(q RouteQuery) (item Item, found, reserved bool) {
+	item, found, reserved, _ = p.reserveRoute(q)
+	return item, found, reserved
+}
+
+// reserveRoute also reports whether an otherwise dispatchable account was
+// at capacity when there was neither a reservation nor a cooldown hint.
+func (p *Pool) reserveRoute(q RouteQuery) (item Item, found, reserved, saturated bool) {
+	pick := p.selectRoute(q, true, nil)
+	return pick.item, pick.found, pick.reserved, pick.saturated
+}
+
+type routeSelection struct {
+	item               Item
+	found              bool
+	reserved           bool
+	saturated          bool
+	staleAffinityModel bool
+	widened            bool
+}
+
+func (p *Pool) selectRoute(q RouteQuery, reserve bool, hardScope *RouteQuery) routeSelection {
+	if p == nil {
+		return routeSelection{}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	strategy := p.effectiveRoutingStrategy(q)
-	if strategy == RoutingStrategyFEFO {
-		q.fefoNow = now
-	}
-	q.creditFloorDefault = p.defaultCreditFloor
-	q.percentFloorDefault = p.defaultPercentFloor
-	eligible := make([]int, 0, len(p.items))
-	for i, item := range p.items {
-		if routeMatches(item, q) {
-			eligible = append(eligible, i)
+	pick := p.selectRouteLocked(q, reserve, now)
+	// Only a proven model miss on the soft preference permits this wider
+	// search. Neither a miss nor a cooldown hint has reserved or rotated.
+	if reserve && hardScope != nil && !pick.reserved && pick.staleAffinityModel {
+		if wide := p.selectRouteLocked(*hardScope, true, now); wide.reserved {
+			wide.staleAffinityModel, wide.widened = true, true
+			return wide
 		}
 	}
+	return pick
+}
+
+func (p *Pool) selectRouteLocked(q RouteQuery, reserve bool, now time.Time) routeSelection {
+	q, strategy := p.configureRouteLocked(q, now)
+	var staleAffinityModel bool
 	if q.PreferAccount != "" {
-		var pinned *Item
 		for i := range p.items {
-			if p.items[i].ID != q.PreferAccount {
+			pinned := &p.items[i]
+			if pinned.ID != q.PreferAccount {
 				continue
 			}
-			copy := p.items[i]
-			pinned = &copy
-			break
-		}
-		if pinned != nil {
-			if _, skip := q.Excluded[pinned.ID]; !skip {
-				if routeModel(q.PublicModel) != "" && !itemCouldServeModel(*pinned, effectiveModel(*pinned, q)) {
-					return Item{}, false
-				}
-				if routeMatches(*pinned, q) && !itemDown(*pinned, now) &&
-					!itemModelDown(*pinned, q, now) && !itemSaturated(*pinned) {
-					return *pinned, true
-				}
+			if _, skip := q.Excluded[pinned.ID]; skip {
+				break
 			}
+			model := effectiveModel(*pinned, q)
+			if routeModelExcluded(*pinned, model, q) {
+				break
+			}
+			if q.preferAffinity {
+				// Repeat the model and alias/protocol eligibility checks from
+				// routeScope against the current item under the pool lock.
+				if !stickyAccountCanServeModel(*pinned, model) || (q.Eligible != nil && !q.Eligible(*pinned)) {
+					staleAffinityModel = true
+					break
+				}
+			} else if routeModel(q.PublicModel) != "" && !itemCouldServeModel(*pinned, model) {
+				return routeSelection{}
+			}
+			if routeDispatchable(*pinned, q, now) {
+				if reserve {
+					acquireItemLocked(pinned, now)
+				}
+				return routeSelection{item: pinned.clone(), found: true, reserved: reserve}
+			}
+			break
 		}
 		// Historical Qoder clients may pin an unknown account label; fall back
 		// to normal scheduling like the pre-provider pool did. A cooling pin
@@ -835,12 +1020,17 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 	}
 	// Candidates that are ready right now. Sorted by ID so the rotation
 	// cursor can resume from the previous pick even as the set changes.
-	available := make([]Item, 0, len(eligible))
-	for _, i := range eligible {
-		item := p.items[i]
-		if !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
-			available = append(available, item)
+	available := make([]Item, 0, len(p.items))
+	saturated := false
+	for _, item := range p.items {
+		if !routeMatchesNow(item, q, now) {
+			continue
 		}
+		if itemSaturated(item) {
+			saturated = true
+			continue
+		}
+		available = append(available, item)
 	}
 	if len(available) == 0 {
 		// Nothing is ready right now. Distinguish the two failure modes so
@@ -851,28 +1041,30 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 		// If any account is cooling, surface the one that frees up soonest so
 		// the caller can report a classified retry-after error.
 		var best Item
-		found := false
-		for i := range p.items {
-			item := p.items[i]
-			if !routeHintMatches(item, q) {
+		var bestAt time.Time
+		for _, item := range p.items {
+			until := resumeAt(item, q)
+			if !now.Before(until) || !routeHintMatches(item, q) {
 				continue
 			}
-			if !itemDown(item, now) && !itemModelDown(item, q, now) {
-				// Saturated only — skip; not a candidate for the retry hint.
-				continue
-			}
-			if !found || resumeAt(item, q).Before(resumeAt(best, q)) {
-				best = item
-				found = true
+			if bestAt.IsZero() || until.Before(bestAt) {
+				best, bestAt = item, until
 			}
 		}
-		return best, found
+		found := !bestAt.IsZero()
+		return routeSelection{item: best.clone(), found: found, saturated: !found && saturated, staleAffinityModel: staleAffinityModel}
 	}
-	// Priority strategy: order candidates by the aggregation member's
-	// configured priority (lower first), then ID for a stable tie-break. The
-	// existing failover loop excludes the picked account on error, which
-	// naturally falls through to the next priority.
-	if strategy == AggregationStrategyPriority && q.PriorityResolver != nil {
+	key := rotationKey(q)
+	priorityReserve := reserve && strategy == AggregationStrategyPriority
+	if priorityReserve {
+		// Each usable priority tier has its own ID cursor. An interlude in
+		// a fallback tier cannot perturb ordering in the preferred tier.
+		var tier int
+		available, tier = lowestPriorityItems(available, q.PriorityResolver)
+		key += "|priority|" + strconv.Itoa(tier)
+	}
+	if strategy == AggregationStrategyPriority && q.PriorityResolver != nil && !priorityReserve {
+		// Compatibility: non-reserving priority picks used a fixed ID tie-break.
 		sort.SliceStable(available, func(i, j int) bool {
 			pi, pj := q.PriorityResolver(available[i]), q.PriorityResolver(available[j])
 			if pi != pj {
@@ -883,8 +1075,14 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 	} else {
 		sort.Slice(available, func(i, j int) bool { return available[i].ID < available[j].ID })
 	}
-	key := rotationKey(q)
-	p.ensureRotationKey(key)
+	lastID, seen := p.lastPicked[key]
+	lastRegion := p.lastRegion[key]
+	weightCounters := p.weightCounter[key]
+	if !seen && len(p.lastPicked) >= rotationLimit {
+		// A successful pick here will reset the cursor maps. Rank as if the
+		// reset has happened, without mutating them before the reservation.
+		lastRegion, weightCounters = "", nil
+	}
 	// When the caller has not pinned a region, keep serving the region this
 	// route used last (if it still has a candidate). Request handlers pin the
 	// region from the first account picked, so an unpinned pick decides the
@@ -899,70 +1097,73 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 	// or an aggregated model whose members carry their own provider/region)
 	// must rank every member; latching one region would silently pin the whole
 	// route to that region's provider and strand the other members.
-	if q.RegionFilter == "" && q.ModelResolver == nil && !crossProviderCandidates(available) && !isQuotaRoutingStrategy(strategy) {
-		if previous, ok := p.lastRegion[key]; ok {
-			// The latch is a hint, not a commitment: the pool can change
-			// underneath it. Keep the remembered region only while it still
-			// carries a fair share of the route; a latch left far behind by
-			// a bulk pool change is dropped so the route re-seats below.
-			if subset := inRegion(available, previous); len(subset) > 0 && !regionLatchStale(len(subset), available) {
-				available = subset
-			} else {
-				delete(p.lastRegion, key)
-			}
+	if !priorityReserve && q.RegionFilter == "" && q.ModelResolver == nil && !crossProviderCandidates(available) && !isQuotaRoutingStrategy(strategy) {
+		if subset := inRegion(available, lastRegion); len(subset) > 0 && !regionLatchStale(len(subset), available) {
+			available = subset
+		} else if preferred := largestRegion(available); preferred != "" {
+			available = inRegion(available, preferred)
 		}
-		if _, ok := p.lastRegion[key]; !ok {
-			if preferred := largestRegion(available); preferred != "" {
-				p.lastRegion[key] = preferred
-				if subset := inRegion(available, preferred); len(subset) > 0 {
-					available = subset
-				}
-			}
-		}
-	} else {
-		p.lastRegion[key] = itemRegion(available[0])
 	}
 	if strategy == RoutingStrategyFEFO {
 		available = fefoCandidates(available, q.PublicModel, now, q.ModelResolver)
 	}
-	// Priority order always uses the highest-priority available member; on
-	// failure the route loop excludes it and the next retry takes the next one.
-	if strategy == AggregationStrategyPriority {
-		picked := available[0]
-		p.lastPicked[key] = picked.ID
-		p.lastRegion[key] = itemRegion(picked)
-		return picked, true
-	}
-	if strategy == RoutingStrategyLeastQuotaFirst || strategy == RoutingStrategyMostQuotaFirst {
-		picked := pickQuotaStrategy(available, strategy == RoutingStrategyMostQuotaFirst, p.lastPicked[key])
-		p.lastPicked[key] = picked.ID
-		p.lastRegion[key] = itemRegion(picked)
-		return picked, true
-	}
-	if strategy == RoutingStrategyFillFirst {
-		picked := pickFillFirstWithWeight(available, q)
-		p.lastPicked[key] = picked.ID
-		p.lastRegion[key] = itemRegion(picked)
-		return picked, true
-	}
-	if strategy == RoutingStrategyWeightedRoundRobin {
-		weighted, ok := p.pickWeighted(available, key, q)
-		if !ok {
-			picked := available[successorIndex(available, p.lastPicked[key])]
-			p.lastPicked[key] = picked.ID
-			p.lastRegion[key] = itemRegion(picked)
-			return picked, true
+	var picked Item
+	var totalWeight int64
+	switch strategy {
+	case AggregationStrategyPriority:
+		if priorityReserve {
+			picked = available[successorIndex(available, lastID)]
+		} else {
+			picked = available[0]
 		}
-		// Differentiated weights: smooth weighted round-robin keeps the load
-		// proportional without bursting one high-weight account first.
-		p.lastPicked[key] = weighted.ID
-		p.lastRegion[key] = itemRegion(weighted)
-		return weighted, true
+	case RoutingStrategyLeastQuotaFirst, RoutingStrategyMostQuotaFirst:
+		picked = pickQuotaStrategy(available, strategy == RoutingStrategyMostQuotaFirst, lastID)
+	case RoutingStrategyFillFirst:
+		picked = pickFillFirstWithWeight(available, q)
+	case RoutingStrategyWeightedRoundRobin:
+		picked, totalWeight = pickWeighted(available, weightCounters, q)
+		if totalWeight == 0 {
+			picked = available[successorIndex(available, lastID)]
+		}
+	default:
+		picked = available[successorIndex(available, lastID)]
 	}
-	picked := available[successorIndex(available, p.lastPicked[key])]
+	if reserve {
+		// The candidate set and p.items cannot change between selection and
+		// this write. If a legacy pool was supplied duplicate IDs, keep the
+		// first-ID ownership rule used by Acquire and Release.
+		i := p.itemIndexLocked(picked.ID)
+		if i < 0 || !routeDispatchable(p.items[i], q, now) {
+			return routeSelection{saturated: saturated || (i >= 0 && itemSaturated(p.items[i])), staleAffinityModel: staleAffinityModel}
+		}
+		acquireItemLocked(&p.items[i], now)
+		picked = p.items[i]
+	}
+	p.ensureRotationKey(key)
+	if totalWeight != 0 {
+		p.commitWeighted(available, key, q, picked.ID, totalWeight)
+	}
 	p.lastPicked[key] = picked.ID
 	p.lastRegion[key] = itemRegion(picked)
-	return picked, true
+	return routeSelection{item: picked.clone(), found: true, reserved: reserve, staleAffinityModel: staleAffinityModel}
+}
+
+func lowestPriorityItems(items []Item, priority func(Item) int) ([]Item, int) {
+	if priority == nil {
+		return items, 0
+	}
+	tier := priority(items[0])
+	best := items[:1]
+	for _, item := range items[1:] {
+		rank := priority(item)
+		if rank < tier {
+			tier, best = rank, best[:0]
+		}
+		if rank == tier {
+			best = append(best, item)
+		}
+	}
+	return best, tier
 }
 
 func pickFillFirst(available []Item) Item {
@@ -1053,49 +1254,47 @@ func pickQuotaStrategy(available []Item, most bool, lastID string) Item {
 	return best[successorIndex(best, lastID)]
 }
 
-// pickWeighted runs smooth weighted round-robin when candidates have differing
-// weights. It reports false when every candidate shares one weight, which
-// leaves plain round-robin in charge: with a uniform pool the two are
-// equivalent, and the ID cursor is what keeps rotation stable across a
-// changing candidate set.
-func (p *Pool) pickWeighted(available []Item, key string, q RouteQuery) (Item, bool) {
+// pickWeighted ranks a smooth WRR turn without changing its counters. A zero
+// total means weights are uniform (or invalid), so the caller uses the plain
+// ID cursor, which is stable even as candidates enter or leave the set.
+func pickWeighted(available []Item, counters map[string]int64, q RouteQuery) (Item, int64) {
 	total := int64(0)
 	uniform := true
 	first := routeItemWeight(available[0], q)
-	for _, item := range available {
+	best := available[0]
+	var bestCurrent int64
+	for i, item := range available {
 		weight := int64(routeItemWeight(item, q))
 		total += weight
 		if weight != int64(first) {
 			uniform = false
 		}
+		if current := counters[item.ID] + weight; i == 0 || current > bestCurrent {
+			best, bestCurrent = item, current
+		}
 	}
 	if uniform || total <= 0 {
-		return Item{}, false
+		return Item{}, 0
 	}
+	return best, total
+}
+
+// commitWeighted applies the winning WRR turn under p.mu. Give each current
+// candidate its weight, then debit the total from the winner; this spreads
+// picks in proportion to their weights without a burst at the start.
+func (p *Pool) commitWeighted(available []Item, key string, q RouteQuery, winner string, total int64) {
 	if p.weightCounter == nil {
 		p.weightCounter = map[string]map[string]int64{}
 	}
-	if p.weightCounter[key] == nil {
-		p.weightCounter[key] = map[string]int64{}
+	counters := p.weightCounter[key]
+	if counters == nil {
+		counters = map[string]int64{}
+		p.weightCounter[key] = counters
 	}
-	// Smooth WRR: add each candidate's weight to its running counter and take
-	// the largest, then subtract the total from the winner. This spreads picks
-	// evenly across a window instead of front-loading the heaviest candidate.
-	best := -1
-	var bestCurrent int64
-	for i := range available {
-		current := p.weightCounter[key][available[i].ID] + int64(routeItemWeight(available[i], q))
-		p.weightCounter[key][available[i].ID] = current
-		if best < 0 || current > bestCurrent {
-			best = i
-			bestCurrent = current
-		}
+	for _, item := range available {
+		counters[item.ID] += int64(routeItemWeight(item, q))
 	}
-	if best < 0 {
-		return Item{}, false
-	}
-	p.weightCounter[key][available[best].ID] -= total
-	return available[best], true
+	counters[winner] -= total
 }
 
 // successorIndex returns the position of the first candidate ordered after
@@ -1200,8 +1399,8 @@ func inRegion(items []Item, region string) []Item {
 }
 
 // itemSaturated reports whether the account already serves its configured
-// concurrency limit. InFlight is owned by Acquire/Release on the request
-// path; PickRoute uses this to skip accounts already at capacity.
+// concurrency limit. Only request-path reservations and releases change the
+// live count; selection skips accounts already at capacity.
 func itemSaturated(item Item) bool {
 	if item.MaxInFlight <= 0 {
 		return false
@@ -1428,6 +1627,20 @@ func (p *Pool) ClearAccountQuotaCooldown(id string) {
 // model is empty the account is treated as fully healthy: account-wide
 // cooldown, backoff, and all model-scoped state are cleared.
 func (p *Pool) MarkOK(id, model string) {
+	p.markOK(id, model, nil)
+}
+
+// markRouteOK records a completed dispatch against its concrete cooldown
+// key. Unlike the administrative reset, auto is not evidence that all the
+// account's models recovered. A late success must not overwrite state that
+// changed after the account was selected.
+func (p *Pool) markRouteOK(item Item, model string) {
+	if routeModel(model) != "" {
+		p.markOK(item.ID, model, &item)
+	}
+}
+
+func (p *Pool) markOK(id, model string, selected *Item) {
 	if p == nil || id == "" {
 		return
 	}
@@ -1438,6 +1651,12 @@ func (p *Pool) MarkOK(id, model string) {
 			continue
 		}
 		scoped := routeModel(model)
+		if selected != nil && (p.items[i].StateVersion != selected.StateVersion ||
+			!p.items[i].DownUntil.Equal(selected.DownUntil) ||
+			!p.items[i].ModelDownUntil[scoped].Equal(selected.ModelDownUntil[scoped]) ||
+			modelFeedbackVersion(p.items[i], scoped) != modelFeedbackVersion(*selected, scoped)) {
+			break
+		}
 		if scoped != "" {
 			wasCooling := false
 			if until, ok := p.items[i].ModelDownUntil[scoped]; ok && time.Now().Before(until) {
@@ -1473,6 +1692,7 @@ func (p *Pool) MarkOK(id, model string) {
 				p.items[i].LastKind = ""
 				p.items[i].BackoffLevel = 0
 			}
+			clearModelRejection(&p.items[i], scoped, time.Now())
 			rememberProvenModel(&p.items[i], model)
 		} else {
 			// Account-wide success: the account proved it can serve traffic.
@@ -1497,9 +1717,7 @@ func (p *Pool) MarkOK(id, model string) {
 	}
 }
 
-// SetDropSystemPrompt updates only the request-sanitization flag on a live
-// item. Routing and runtime state stay untouched so the change applies to the
-// next request without disturbing cooldowns or health.
+// SetModelRouting replaces the aliases and allowed-model settings for an account.
 func (p *Pool) SetModelRouting(id string, aliases map[string]string, enabled []string, restricted bool) {
 	if p == nil || id == "" {
 		return
@@ -1513,7 +1731,7 @@ func (p *Pool) SetModelRouting(id string, aliases map[string]string, enabled []s
 		if len(aliases) == 0 {
 			p.items[i].ModelAliases = nil
 		} else {
-			p.items[i].ModelAliases = aliases
+			p.items[i].ModelAliases = maps.Clone(aliases)
 		}
 		if len(enabled) == 0 {
 			p.items[i].EnabledModels = nil
@@ -1525,6 +1743,8 @@ func (p *Pool) SetModelRouting(id string, aliases map[string]string, enabled []s
 	}
 }
 
+// SetDropSystemPrompt updates the request-sanitization flag without changing
+// the account's routing or health state.
 func (p *Pool) SetDropSystemPrompt(id string, drop bool) {
 	if p == nil || id == "" {
 		return
@@ -1593,41 +1813,57 @@ func (p *Pool) Acquire(id string) bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
-		if p.items[i].MaxInFlight > 0 && p.items[i].InFlight >= p.items[i].MaxInFlight {
-			return false
-		}
-		if p.items[i].InFlight == 0 {
-			p.items[i].InFlightSince = time.Now()
-		}
-		p.items[i].InFlight++
-		return true
+	i := p.itemIndexLocked(id)
+	if i < 0 || itemSaturated(p.items[i]) {
+		return false
 	}
-	return false
+	acquireItemLocked(&p.items[i], time.Now())
+	return true
 }
 
-// Release frees one in-flight slot. Unknown ids are a no-op; the counter
-// never goes below zero.
+// acquireItemLocked is shared by all selectors. The caller holds p.mu and
+// has already established that the item has room.
+func acquireItemLocked(item *Item, now time.Time) {
+	if item.InFlight == 0 {
+		item.InFlightSince = now
+	}
+	item.InFlight++
+}
+
+func (p *Pool) itemIndexLocked(id string) int {
+	for i := range p.items {
+		if p.items[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// Release frees one in-flight slot. A removed account may still own slots;
+// unknown IDs and already-idle accounts are a no-op.
 func (p *Pool) Release(id string) {
 	if p == nil || id == "" {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
-		if p.items[i].InFlight > 0 {
-			p.items[i].InFlight--
-			if p.items[i].InFlight == 0 {
-				p.items[i].InFlightSince = time.Time{}
+	if i := p.itemIndexLocked(id); i >= 0 {
+		item := &p.items[i]
+		if item.InFlight > 0 {
+			item.InFlight--
+			if item.InFlight == 0 {
+				item.InFlightSince = time.Time{}
 			}
 		}
 		return
+	}
+	if slots, ok := p.detachedSlots[id]; ok {
+		if slots.count == 1 {
+			delete(p.detachedSlots, id)
+		} else {
+			slots.count--
+			p.detachedSlots[id] = slots
+		}
 	}
 }
 
@@ -1702,6 +1938,41 @@ func (p *Pool) MergeNativeModels(id string, nativeModels map[string]string) {
 // of those models the provider prices at zero. A nil free list means the
 // provider reported no pricing, which is treated as "nothing known is free"
 // rather than "everything is free".
+// MergeModelToolSupport replaces the account's negative tool-capability list
+// from a successful catalog refresh. Only models whose catalog entry explicitly
+// says tools are unsupported belong here; a nil list means "no negative fact"
+// and routing stays fail-open.
+func (p *Pool) MergeModelToolSupport(id string, noToolsModels []string) {
+	if p == nil || id == "" {
+		return
+	}
+	copied := make([]string, 0, len(noToolsModels))
+	seen := map[string]struct{}{}
+	for _, model := range noToolsModels {
+		native := strings.TrimSpace(model)
+		canonical := CanonicalModelID(native)
+		if canonical == "" || canonical == "auto" || native == "" {
+			continue
+		}
+		if _, ok := seen[canonical]; ok {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		copied = append(copied, native)
+	}
+	if len(copied) == 0 {
+		copied = nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.items {
+		if p.items[i].ID == id {
+			p.items[i].NoToolsModels = copied
+			return
+		}
+	}
+}
+
 func (p *Pool) MergeModelsWithPricing(id string, models, freeModels []string) {
 	if p == nil || id == "" {
 		return
@@ -1734,20 +2005,25 @@ func (p *Pool) MergeModelsWithPricing(id string, models, freeModels []string) {
 		freeSeen[canonical] = struct{}{}
 		free = append(free, native)
 	}
+	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := range p.items {
 		if p.items[i].ID == id {
 			p.items[i].Models = copied
 			p.items[i].FreeModels = free
-			p.items[i].ModelsAt = time.Now()
+			p.items[i].ModelsAt = now
+			for model := range seen {
+				clearModelRejection(&p.items[i], model, now)
+			}
 			return
 		}
 	}
 }
 
-// RemoveModel drops one public ID from a cached catalog so a stale snapshot
-// cannot keep sending traffic to an account that no longer serves the model.
+// RemoveModel drops one public ID from a cached catalog and temporarily marks
+// that canonical account/model route unavailable. Unknown catalogs would
+// otherwise fail open and immediately reselect the explicitly rejected model.
 func (p *Pool) RemoveModel(id, model string) {
 	want := routeModel(model)
 	if p == nil || id == "" || want == "" {
@@ -1784,6 +2060,8 @@ func (p *Pool) RemoveModel(id, model string) {
 		// Force the manager to refresh this account's catalog on the next
 		// request instead of trusting the now-mutated snapshot for the TTL.
 		p.items[i].ModelsAt = time.Time{}
+		p.stateCounter++
+		recordModelRejection(&p.items[i], want, p.stateCounter, time.Now())
 		return
 	}
 }
@@ -1796,7 +2074,7 @@ func (p *Pool) MergeQuota(id string, quota *QuotaSnapshot) {
 	defer p.mu.Unlock()
 	for i := range p.items {
 		if p.items[i].ID == id {
-			p.items[i].Quota = quota
+			p.items[i].Quota = clonePoolQuota(quota)
 			return
 		}
 	}
@@ -1852,40 +2130,45 @@ func itemDown(item Item, now time.Time) bool {
 	return !item.DownUntil.IsZero() && now.Before(item.DownUntil)
 }
 
-// clone returns a copy of item whose mutable reference fields no longer
-// alias the live pool entry. The persistence observer hands the snapshot
-// to an async drainer that reads ModelDownUntil/ModelBackoff/Models/Quota
-// off the pool lock; without a deep copy those maps and slices race
-// against MarkClassified/MergeModels mutations.
+// clone makes a detached snapshot for readers and the persistence observer.
+// In particular, cooldown maps and model slices can be changed in place
+// under p.mu after the snapshot is returned. Nil catalogs mean unknown; a
+// known empty catalog must stay non-nil while copying it.
 func (item Item) clone() Item {
 	out := item
-	if item.ModelDownUntil != nil {
-		out.ModelDownUntil = make(map[string]time.Time, len(item.ModelDownUntil))
-		for k, v := range item.ModelDownUntil {
-			out.ModelDownUntil[k] = v
-		}
+	out.Ready = clonePoolValue(item.Ready)
+	out.Hot = clonePoolValue(item.Hot)
+	out.CreditFloor = clonePoolValue(item.CreditFloor)
+	out.PercentFloor = clonePoolValue(item.PercentFloor)
+	out.Quota = clonePoolQuota(item.Quota)
+	out.Models = slices.Clone(item.Models)
+	out.NativeModels = maps.Clone(item.NativeModels)
+	out.FreeModels = slices.Clone(item.FreeModels)
+	out.ProvenModels = slices.Clone(item.ProvenModels)
+	out.ModelDownUntil = maps.Clone(item.ModelDownUntil)
+	out.ModelBackoff = maps.Clone(item.ModelBackoff)
+	out.ModelLastKind = maps.Clone(item.ModelLastKind)
+	out.modelFeedback = maps.Clone(item.modelFeedback)
+	out.ModelAliases = maps.Clone(item.ModelAliases)
+	out.EnabledModels = slices.Clone(item.EnabledModels)
+	return out
+}
+
+func clonePoolValue[T any](value *T) *T {
+	if value == nil {
+		return nil
 	}
-	if item.ModelBackoff != nil {
-		out.ModelBackoff = make(map[string]int, len(item.ModelBackoff))
-		for k, v := range item.ModelBackoff {
-			out.ModelBackoff[k] = v
-		}
-	}
-	if item.ModelLastKind != nil {
-		out.ModelLastKind = make(map[string]string, len(item.ModelLastKind))
-		for k, v := range item.ModelLastKind {
-			out.ModelLastKind[k] = v
-		}
-	}
-	if item.Models != nil {
-		out.Models = append([]string(nil), item.Models...)
-	}
-	if item.ProvenModels != nil {
-		out.ProvenModels = append([]string(nil), item.ProvenModels...)
-	}
-	if item.Quota != nil {
-		q := *item.Quota
-		out.Quota = &q
+	out := *value
+	return &out
+}
+
+func clonePoolQuota(quota *QuotaSnapshot) *QuotaSnapshot {
+	out := clonePoolValue(quota)
+	if out != nil {
+		out.Windows = slices.Clone(quota.Windows)
+		out.Packages = slices.Clone(quota.Packages)
+		out.AddOnAvailable = clonePoolValue(quota.AddOnAvailable)
+		out.ResourcePackageAvailable = clonePoolValue(quota.ResourcePackageAvailable)
 	}
 	return out
 }
@@ -1926,6 +2209,7 @@ func (p *Pool) Upsert(item Item) {
 	}
 	item.Provider = NormalizeProviderFamily(item.Provider)
 	item.Region = NormalizeRegion(item.Region)
+	item = item.clone()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := range p.items {
@@ -1955,6 +2239,9 @@ func (p *Pool) Upsert(item Item) {
 			if len(item.ModelLastKind) == 0 && len(p.items[i].ModelLastKind) > 0 {
 				item.ModelLastKind = p.items[i].ModelLastKind
 			}
+			if len(item.modelFeedback) == 0 && len(p.items[i].modelFeedback) > 0 {
+				item.modelFeedback = maps.Clone(p.items[i].modelFeedback)
+			}
 			if item.StateVersion == 0 {
 				item.StateVersion = p.items[i].StateVersion
 			}
@@ -1979,10 +2266,10 @@ func (p *Pool) Upsert(item Item) {
 			if item.Hot == nil {
 				item.Hot = p.items[i].Hot
 			}
-			// InFlight is owned by Acquire/Release on the request path.
-			// Runtime Upserts never carry a live counter, so always keep the
-			// existing value instead of wiping concurrent requests to zero.
+			// In-flight state belongs to the request path, not the runtime
+			// snapshot being upserted.
 			item.InFlight = p.items[i].InFlight
+			item.InFlightSince = p.items[i].InFlightSince
 			if item.Quota == nil {
 				item.Quota = p.items[i].Quota
 			}
@@ -2019,6 +2306,10 @@ func (p *Pool) Upsert(item Item) {
 			return
 		}
 	}
+	if slots, ok := p.detachedSlots[item.ID]; ok {
+		item.InFlight, item.InFlightSince = slots.count, slots.since
+		delete(p.detachedSlots, item.ID)
+	}
 	p.items = append(p.items, item)
 }
 
@@ -2032,10 +2323,16 @@ func (p *Pool) Remove(id string) {
 		if p.items[i].ID != id {
 			continue
 		}
+		if item := p.items[i]; item.InFlight > 0 {
+			if p.detachedSlots == nil {
+				p.detachedSlots = make(map[string]inFlightSlots)
+			}
+			p.detachedSlots[id] = inFlightSlots{count: item.InFlight, since: item.InFlightSince}
+		}
 		// The rotation cursor stores the previous pick's ID, so a removed
 		// account is skipped naturally; only a cursor pointing at it needs
 		// clearing.
-		p.items = append(p.items[:i], p.items[i+1:]...)
+		p.items = slices.Delete(p.items, i, i+1)
 		p.dropRotationCursor(id)
 		return
 	}

@@ -53,6 +53,7 @@ func resolveSessionKey(ctx context.Context, req translate.ChatRequest) string {
 type sessionBinding struct {
 	key       string
 	accountID string
+	version   uint64
 	expiresAt time.Time
 }
 
@@ -78,6 +79,7 @@ type SessionAffinity struct {
 	capacity         int
 	entries          map[string]*list.Element
 	lru              *list.List
+	version          uint64
 	hits             uint64
 	misses           uint64
 	escapes          uint64
@@ -100,6 +102,32 @@ func NewSessionAffinity(ttl time.Duration, capacity int) *SessionAffinity {
 		entries:  make(map[string]*list.Element, capacity),
 		lru:      list.New(),
 	}
+}
+
+// Peek reads a live binding without changing the LRU, statistics or entries.
+// In particular, a capability probe does not delete an expired binding.
+func (a *SessionAffinity) Peek(key string) (string, bool) {
+	accountID, _, ok := a.peekVersion(key)
+	return accountID, ok
+}
+
+// peekVersion returns the token for the exact binding observed by a route.
+func (a *SessionAffinity) peekVersion(key string) (string, uint64, bool) {
+	key = strings.TrimSpace(key)
+	if a == nil || key == "" {
+		return "", 0, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	element, ok := a.entries[key]
+	if !ok {
+		return "", 0, false
+	}
+	binding := element.Value.(sessionBinding)
+	if !binding.expiresAt.After(time.Now()) {
+		return "", 0, false
+	}
+	return binding.accountID, binding.version, true
 }
 
 func (a *SessionAffinity) Get(key string) (string, bool) {
@@ -131,30 +159,60 @@ func (a *SessionAffinity) Get(key string) (string, bool) {
 }
 
 func (a *SessionAffinity) Bind(key, accountID string) {
-	if a == nil {
-		return
-	}
-	key = strings.TrimSpace(key)
-	accountID = strings.TrimSpace(accountID)
-	if key == "" || accountID == "" {
-		return
+	a.bindVersion(key, accountID)
+}
+
+// bindVersion identifies this write, even if the account has not changed.
+func (a *SessionAffinity) bindVersion(key, accountID string) uint64 {
+	key, accountID = strings.TrimSpace(key), strings.TrimSpace(accountID)
+	if a == nil || key == "" || accountID == "" {
+		return 0
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.version++
+	if a.version == 0 { // Reserve zero for a missing binding.
+		a.version++
+	}
+	binding := sessionBinding{key: key, accountID: accountID, version: a.version, expiresAt: time.Now().Add(a.ttl)}
 	if element, ok := a.entries[key]; ok {
 		previous := element.Value.(sessionBinding)
 		if previous.accountID != accountID {
 			a.rebindings++
 		}
-		element.Value = sessionBinding{key: key, accountID: accountID, expiresAt: time.Now().Add(a.ttl)}
+		element.Value = binding
 		a.lru.MoveToFront(element)
-		return
+		return binding.version
 	}
-	element := a.lru.PushFront(sessionBinding{key: key, accountID: accountID, expiresAt: time.Now().Add(a.ttl)})
+	element := a.lru.PushFront(binding)
 	a.entries[key] = element
 	for a.lru.Len() > a.capacity {
 		a.remove(a.lru.Back())
 	}
+	return binding.version
+}
+
+// touchVersion extends only a live, unchanged binding.
+func (a *SessionAffinity) touchVersion(key string, version uint64) bool {
+	key = strings.TrimSpace(key)
+	if a == nil || key == "" || version == 0 {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	element, ok := a.entries[key]
+	if !ok {
+		return false
+	}
+	binding := element.Value.(sessionBinding)
+	now := time.Now()
+	if binding.version != version || !binding.expiresAt.After(now) {
+		return false
+	}
+	binding.expiresAt = now.Add(a.ttl)
+	element.Value = binding
+	a.lru.MoveToFront(element)
+	return true
 }
 
 func (a *SessionAffinity) RecordEscape(reason string) {
@@ -200,6 +258,22 @@ func (a *SessionAffinity) Forget(key string) {
 	if element, ok := a.entries[key]; ok {
 		a.remove(element)
 	}
+}
+
+// forgetVersion cannot remove a newer binding, even on the same account.
+func (a *SessionAffinity) forgetVersion(key string, version uint64) bool {
+	key = strings.TrimSpace(key)
+	if a == nil || key == "" || version == 0 {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	element, ok := a.entries[key]
+	if !ok || element.Value.(sessionBinding).version != version {
+		return false
+	}
+	a.remove(element)
+	return true
 }
 
 func (a *SessionAffinity) remove(element *list.Element) {

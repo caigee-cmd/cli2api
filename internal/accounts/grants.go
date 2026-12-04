@@ -121,7 +121,7 @@ func IsAggregationOnly(allowed []string) bool {
 		return false
 	}
 	for _, entry := range allowed {
-		grant, err := ParseProviderGrant(strings.TrimSpace(entry))
+		grant, err := ParseProviderGrant(entry)
 		if err != nil || grant.Provider != AggregationProvider {
 			return false
 		}

@@ -52,6 +52,105 @@ func TestSessionAffinityStatsTrackRoutingEvents(t *testing.T) {
 	}
 }
 
+func TestSessionAffinityPeekDoesNotMutateCache(t *testing.T) {
+	affinity := NewSessionAffinity(time.Minute, 2)
+	affinity.Bind("one", "a")
+	affinity.Bind("two", "b")
+	before := affinity.Stats()
+	if id, ok := affinity.Peek(" one "); !ok || id != "a" {
+		t.Fatalf("peek hit = %q, %v", id, ok)
+	}
+	if id, ok := affinity.Peek("missing"); ok || id != "" {
+		t.Fatalf("peek miss = %q, %v", id, ok)
+	}
+	if after := affinity.Stats(); before != after {
+		t.Fatalf("peeks changed stats: before=%+v after=%+v", before, after)
+	}
+	affinity.Bind("three", "c")
+	if _, ok := affinity.Peek("one"); ok {
+		t.Fatal("peek changed LRU order")
+	}
+
+	setAffinityExpiry(affinity, "two", time.Now().Add(-time.Minute))
+	before = affinity.Stats()
+	if id, ok := affinity.Peek("two"); ok || id != "" {
+		t.Fatalf("peek expired = %q, %v", id, ok)
+	}
+	if after := affinity.Stats(); before != after {
+		t.Fatalf("expired peek changed cache: before=%+v after=%+v", before, after)
+	}
+	if _, ok := affinity.Get("two"); ok || affinity.Stats().LastMissReason != "expired" {
+		t.Fatal("real lookup must still observe and remove the expired entry")
+	}
+}
+
+func TestSessionAffinityVersionDistinguishesSameAccountRebind(t *testing.T) {
+	affinity := NewSessionAffinity(time.Hour, 2)
+	old := affinity.bindVersion("session", "account")
+	// A newer request can legitimately choose the same account. Its binding
+	// is independent of the older stream's eventual success or failure.
+	affinity.Bind("session", "account")
+	id, current, ok := affinity.peekVersion("session")
+	if !ok || id != "account" || old == 0 || current == 0 || current == old {
+		t.Fatalf("same-account rebind: id=%q old=%d current=%d ok=%v", id, old, current, ok)
+	}
+	before := affinity.Stats()
+	if affinity.touchVersion("session", old) || affinity.forgetVersion("session", old) || affinity.touchVersion("missing", current) {
+		t.Fatal("late feedback changed a newer binding to the same account")
+	}
+	if _, version, ok := affinity.peekVersion("session"); !ok || version != current || affinity.Stats() != before {
+		t.Fatalf("new binding or statistics changed: version=%d ok=%v stats=%+v", version, ok, affinity.Stats())
+	}
+	expires := time.Now().Add(time.Minute)
+	setAffinityExpiry(affinity, "session", expires)
+	affinity.Bind("other", "account")
+	if !affinity.touchVersion("session", current) {
+		t.Fatal("current binding was not renewed")
+	}
+	affinity.mu.Lock()
+	renewed := affinity.entries["session"].Value.(sessionBinding).expiresAt
+	affinity.mu.Unlock()
+	if !renewed.After(expires) {
+		t.Fatalf("touch did not extend TTL: before=%v after=%v", expires, renewed)
+	}
+	if _, version, ok := affinity.peekVersion("session"); !ok || version != current {
+		t.Fatalf("renewal replaced version: %d ok=%v", version, ok)
+	}
+	affinity.Bind("new", "account")
+	if _, _, ok := affinity.peekVersion("other"); ok {
+		t.Fatal("versioned touch did not update LRU")
+	}
+	if !affinity.forgetVersion("session", current) || affinity.forgetVersion("session", current) {
+		t.Fatal("current version should be removed exactly once")
+	}
+}
+
+func TestSessionAffinityVersionIsNotReusedAfterEviction(t *testing.T) {
+	affinity := NewSessionAffinity(time.Hour, 1)
+	old := affinity.bindVersion("session", "account")
+	affinity.Bind("evicts-session", "account")
+	current := affinity.bindVersion("session", "account")
+	if current == old || affinity.touchVersion("session", old) || affinity.forgetVersion("session", old) {
+		t.Fatal("recreated binding used an old version")
+	}
+	setAffinityExpiry(affinity, "session", time.Now().Add(-time.Minute))
+	if affinity.touchVersion("session", current) {
+		t.Fatal("touch revived an expired binding")
+	}
+	if _, version, ok := affinity.peekVersion("session"); ok || version != 0 {
+		t.Fatalf("expired binding still visible: version=%d ok=%v", version, ok)
+	}
+}
+
+func setAffinityExpiry(affinity *SessionAffinity, key string, expiry time.Time) {
+	affinity.mu.Lock()
+	defer affinity.mu.Unlock()
+	element := affinity.entries[key]
+	binding := element.Value.(sessionBinding)
+	binding.expiresAt = expiry
+	element.Value = binding
+}
+
 // Cache affinity is account/session scoped, not a global region latch. A
 // bound conversation must stay on its account even when the route spans
 // providers and ordinary round-robin would pick another one first.

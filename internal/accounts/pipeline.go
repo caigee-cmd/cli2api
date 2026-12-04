@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 const (
@@ -83,11 +85,12 @@ func CollectPipeline(id, document string, catalog map[string]Aggregation) (strin
 		return "", nil, err
 	}
 	var seq int
-	members, err := collectSteps(id, doc.Steps, 0, map[string]bool{id: true}, catalog, &seq)
+	id = strings.ToLower(strings.TrimSpace(id))
+	members, err := collectSteps(id, doc.Steps, 0, map[string]bool{id: true}, catalog, &seq, collectSubmitted)
 	if err != nil {
 		return "", nil, err
 	}
-	members, err = normalizeAggregationMembers(members)
+	members, err = normalizeAggregationMembers(members, false)
 	if err != nil {
 		return "", nil, err
 	}
@@ -98,10 +101,56 @@ func CollectPipeline(id, document string, catalog map[string]Aggregation) (strin
 	return string(raw), members, nil
 }
 
+// PipelineCatalogMembers enumerates the members reachable through the current
+// group snapshot. Unlike saving or compiling a request, it neither rewrites
+// the document nor chooses or dispatches a classifier. Broken alternatives
+// do not mask other valid intent paths, but a broken required step does.
+func PipelineCatalogMembers(agg Aggregation, catalog map[string]Aggregation) ([]AggregationMember, error) {
+	if strings.TrimSpace(agg.Document) == "" {
+		return agg.Members, nil
+	}
+	doc, err := parsePipeline(agg.Document)
+	if err != nil {
+		return nil, err
+	}
+	var seq int
+	id := strings.ToLower(strings.TrimSpace(agg.ID))
+	return collectSteps(id, doc.Steps, 0, map[string]bool{id: true}, catalog, &seq, collectCatalog)
+}
+
 // CompilePipeline selects one path and builds the seats for a single request.
 // labels maps ClassifierTarget.Key to the label a classifier returned. An
 // empty label falls through to keywords and then the fallback path.
 func CompilePipeline(agg Aggregation, catalog map[string]Aggregation, text string, labels map[string]string, allowed map[string]bool) (Aggregation, []RouteSeat, string, error) {
+	return compilePipeline(agg, catalog, text, allowed, func(c *pipelineClassifier) (string, error) {
+		return labels[c.target().Key()], nil
+	})
+}
+
+// CompilePipelineWithClassifier resolves labels only for branch steps reached
+// on the selected path, including branches in selected groups. The callback
+// is synchronous and called once per distinct target in this compile. An
+// empty result keeps the same keyword and fallback rules as CompilePipeline.
+func CompilePipelineWithClassifier(agg Aggregation, catalog map[string]Aggregation, text string, allowed map[string]bool, classify func(ClassifierTarget) string) (Aggregation, []RouteSeat, string, error) {
+	labels := make(map[string]string)
+	return compilePipeline(agg, catalog, text, allowed, func(c *pipelineClassifier) (string, error) {
+		if classify == nil {
+			return "", nil
+		}
+		target := c.target()
+		key := target.Key()
+		label, ok := labels[key]
+		if !ok {
+			label = classify(target)
+			labels[key] = label
+		}
+		return label, nil
+	})
+}
+
+type pipelineClassifierLookup func(*pipelineClassifier) (string, error)
+
+func compilePipeline(agg Aggregation, catalog map[string]Aggregation, text string, allowed map[string]bool, lookup pipelineClassifierLookup) (Aggregation, []RouteSeat, string, error) {
 	if strings.TrimSpace(agg.Document) == "" {
 		return agg, nil, "", nil
 	}
@@ -109,9 +158,10 @@ func CompilePipeline(agg Aggregation, catalog map[string]Aggregation, text strin
 	if err != nil {
 		return Aggregation{}, nil, "", err
 	}
-	chosen, path := selectSteps(doc.Steps, text, labels)
+	var path string
 	var seq int
-	seats, members, err := seatSteps(agg.ID, chosen, 0, map[string]bool{agg.ID: true}, catalog, text, labels, &seq)
+	id := strings.ToLower(strings.TrimSpace(agg.ID))
+	seats, members, err := seatSteps(id, doc.Steps, 0, map[string]bool{id: true}, catalog, text, lookup, &seq, &path)
 	if err != nil {
 		return Aggregation{}, nil, "", err
 	}
@@ -139,6 +189,7 @@ func ClassifierTargets(id, document string, catalog map[string]Aggregation) ([]C
 	}
 	var out []ClassifierTarget
 	seen := map[string]bool{}
+	id = strings.ToLower(strings.TrimSpace(id))
 	if err := walkClassifiers(id, doc.Steps, 0, map[string]bool{id: true}, catalog, seen, &out); err != nil {
 		return nil, err
 	}
@@ -163,40 +214,17 @@ func parsePipeline(document string) (pipelineDoc, error) {
 	return doc, nil
 }
 
-// normalizePipelineSteps makes the stored document and the live compiler
-// agree on provider, region, and model spelling, and turns a multi-account
-// member into one seat per checked account. A hand-written document can
-// otherwise carry "Qoder" or "qoder/glm" and compile to a seat no account
-// can serve, or keep only the first checked account and widen the rest of
-// the route to the whole provider.
+// normalizePipelineSteps expands a multi-account member into one seat per
+// checked account. Model selectors are normalized when each leaf is reached,
+// so a stored invalid leaf on an unselected branch does not block routing.
 func normalizePipelineSteps(steps []pipelineStep) []pipelineStep {
 	steps = expandMemberAccounts(steps)
 	for i := range steps {
 		step := &steps[i]
 		switch step.Kind {
-		case "member":
-			rawProvider := strings.ToLower(strings.TrimSpace(step.Provider))
-			if rawProvider != "" {
-				step.Provider = NormalizeProviderFamily(rawProvider)
-			}
-			step.Region = strings.ToLower(strings.TrimSpace(step.Region))
-			if strings.TrimSpace(step.Model) != "" {
-				step.Model = normalizeAggregationModel(rawProvider, step.Region, step.Model)
-			}
-			step.AccountID = strings.TrimSpace(step.AccountID)
 		case "group":
 			step.AggregationID = strings.ToLower(strings.TrimSpace(step.AggregationID))
 		case "branch":
-			if step.Classifier != nil {
-				rawProvider := strings.ToLower(strings.TrimSpace(step.Classifier.Provider))
-				if rawProvider != "" {
-					step.Classifier.Provider = NormalizeProviderFamily(rawProvider)
-				}
-				step.Classifier.Region = strings.ToLower(strings.TrimSpace(step.Classifier.Region))
-				if strings.TrimSpace(step.Classifier.Model) != "" {
-					step.Classifier.Model = normalizeAggregationModel(rawProvider, step.Classifier.Region, step.Classifier.Model)
-				}
-			}
 			for j := range step.Paths {
 				step.Paths[j].Steps = normalizePipelineSteps(step.Paths[j].Steps)
 			}
@@ -266,18 +294,28 @@ func selectedAccountIDs(step pipelineStep) []string {
 	return ids
 }
 
-func collectSteps(self string, steps []pipelineStep, depth int, stack map[string]bool, catalog map[string]Aggregation, seq *int) ([]AggregationMember, error) {
+type pipelineCollectMode uint8
+
+const (
+	collectSubmitted pipelineCollectMode = iota
+	collectStored
+	collectCatalog
+)
+
+func collectSteps(self string, steps []pipelineStep, depth int, stack map[string]bool, catalog map[string]Aggregation, seq *int, mode pipelineCollectMode) ([]AggregationMember, error) {
 	var out []AggregationMember
-	for _, step := range steps {
+	for i := range steps {
+		step := &steps[i]
 		switch step.Kind {
 		case "member":
-			member, err := leafMember(step, seq)
+			member, err := leafMember(*step, seq)
 			if err != nil {
 				return nil, err
 			}
+			step.Provider, step.Region, step.Model, step.AccountID = member.Provider, member.Region, member.Model, member.AccountID
 			out = append(out, member)
 		case "group":
-			nested, err := openGroup(self, step, depth, stack, catalog)
+			nested, err := openGroup(self, *step, depth, stack, catalog)
 			if err != nil {
 				return nil, err
 			}
@@ -294,7 +332,13 @@ func collectSteps(self string, steps []pipelineStep, depth int, stack map[string
 				return nil, err
 			}
 			stack[nested.ID] = true
-			inner, err := collectSteps(nested.ID, doc.Steps, depth+1, stack, catalog, seq)
+			// Only the submitted document is rewritten. A referenced legacy
+			// child retains the same first-default semantics as live compile.
+			nestedMode := mode
+			if nestedMode == collectSubmitted {
+				nestedMode = collectStored
+			}
+			inner, err := collectSteps(nested.ID, doc.Steps, depth+1, stack, catalog, seq, nestedMode)
 			delete(stack, nested.ID)
 			if err != nil {
 				return nil, err
@@ -304,19 +348,27 @@ func collectSteps(self string, steps []pipelineStep, depth int, stack map[string
 			if err := validateClassifier(step.Classifier, catalog); err != nil {
 				return nil, err
 			}
-			paths := step.Paths
-			if len(step.Fallback) > 0 {
-				paths = append(paths, pipelinePath{ID: step.ID + "-fallback", Label: "Default", Fallback: true, Steps: step.Fallback})
+			paths, err := pipelinePaths(*step, mode == collectSubmitted)
+			if err != nil {
+				return nil, err
 			}
 			if len(paths) == 0 {
 				return nil, fmt.Errorf("branch %s has no paths", step.ID)
 			}
+			validPath := false
 			for _, path := range paths {
-				inner, err := collectSteps(self, path.Steps, depth, stack, catalog, seq)
+				inner, err := collectSteps(self, path.Steps, depth, stack, catalog, seq, mode)
 				if err != nil {
+					if mode == collectCatalog {
+						continue
+					}
 					return nil, err
 				}
+				validPath = true
 				out = append(out, inner...)
+			}
+			if !validPath {
+				return nil, fmt.Errorf("branch %s has no valid path", step.ID)
 			}
 		default:
 			return nil, fmt.Errorf("unknown pipeline step %q", step.Kind)
@@ -325,7 +377,7 @@ func collectSteps(self string, steps []pipelineStep, depth int, stack map[string
 	return out, nil
 }
 
-func seatSteps(self string, steps []pipelineStep, depth int, stack map[string]bool, catalog map[string]Aggregation, text string, labels map[string]string, seq *int) ([]RouteSeat, []AggregationMember, error) {
+func seatSteps(self string, steps []pipelineStep, depth int, stack map[string]bool, catalog map[string]Aggregation, text string, lookup pipelineClassifierLookup, seq *int, path *string) ([]RouteSeat, []AggregationMember, error) {
 	var seats []RouteSeat
 	var members []AggregationMember
 	for _, step := range steps {
@@ -345,9 +397,11 @@ func seatSteps(self string, steps []pipelineStep, depth int, stack map[string]bo
 			seat := RouteSeat{ID: step.ID, Kind: "group", Priority: *seq, Weight: weightOf(step.Weight), GroupID: nested.ID, GroupStrategy: nested.Strategy}
 			if strings.TrimSpace(nested.Document) == "" {
 				for _, member := range nested.Members {
+					// Keep the child's configured tier for group scheduling. Only
+					// the compatibility member list uses the parent traversal order.
+					seat.GroupMembers = append(seat.GroupMembers, member)
 					member.Priority = *seq
 					*seq++
-					seat.GroupMembers = append(seat.GroupMembers, member)
 					members = append(members, member)
 				}
 			} else {
@@ -355,9 +409,8 @@ func seatSteps(self string, steps []pipelineStep, depth int, stack map[string]bo
 				if err != nil {
 					return nil, nil, err
 				}
-				chosen, _ := selectSteps(doc.Steps, text, labels)
 				stack[nested.ID] = true
-				innerSeats, innerMembers, err := seatSteps(nested.ID, chosen, depth+1, stack, catalog, text, labels, seq)
+				innerSeats, innerMembers, err := seatSteps(nested.ID, doc.Steps, depth+1, stack, catalog, text, lookup, seq, nil)
 				delete(stack, nested.ID)
 				if err != nil {
 					return nil, nil, err
@@ -374,8 +427,22 @@ func seatSteps(self string, steps []pipelineStep, depth int, stack map[string]bo
 			}
 			seats = append(seats, seat)
 		case "branch":
-			chosen, _ := selectSteps([]pipelineStep{step}, text, labels)
-			innerSeats, innerMembers, err := seatSteps(self, chosen, depth, stack, catalog, text, labels, seq)
+			var label string
+			if step.Classifier != nil {
+				if err := validateClassifier(step.Classifier, catalog); err != nil {
+					return nil, nil, err
+				}
+				var err error
+				label, err = lookup(step.Classifier)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+			chosen, pathLabel := choosePath(step, text, label)
+			if path != nil && *path == "" {
+				*path = pathLabel
+			}
+			innerSeats, innerMembers, err := seatSteps(self, chosen, depth, stack, catalog, text, lookup, seq, nil)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -388,37 +455,42 @@ func seatSteps(self string, steps []pipelineStep, depth int, stack map[string]bo
 	return seats, members, nil
 }
 
-func selectSteps(steps []pipelineStep, text string, labels map[string]string) ([]pipelineStep, string) {
-	var out []pipelineStep
-	path := ""
-	for _, step := range steps {
-		if step.Kind != "branch" {
-			out = append(out, step)
-			continue
+// pipelinePaths uses the first explicit default for legacy documents, just
+// as routing always has. Reject duplicate defaults only in new writes.
+func pipelinePaths(step pipelineStep, validateDefaults bool) ([]pipelinePath, error) {
+	paths := make([]pipelinePath, 0, len(step.Paths)+1)
+	seenDefault := false
+	for _, path := range step.Paths {
+		if path.Fallback {
+			if seenDefault {
+				if validateDefaults {
+					return nil, fmt.Errorf("branch %s has more than one fallback path", step.ID)
+				}
+				continue
+			}
+			seenDefault = true
 		}
-		chosen, label := choosePath(step, text, labels)
-		if path == "" {
-			path = label
-		}
-		out = append(out, chosen...)
+		paths = append(paths, path)
 	}
-	return out, path
+	if len(step.Fallback) > 0 {
+		if !seenDefault {
+			paths = append(paths, pipelinePath{Label: "Default", Fallback: true, Steps: step.Fallback})
+		} else if validateDefaults {
+			return nil, fmt.Errorf("branch %s has more than one fallback path", step.ID)
+		}
+	}
+	return paths, nil
 }
 
-func choosePath(step pipelineStep, text string, labels map[string]string) ([]pipelineStep, string) {
-	paths := step.Paths
-	if len(step.Fallback) > 0 {
-		paths = append(paths, pipelinePath{Label: "Default", Fallback: true, Steps: step.Fallback})
-	}
-	if step.Classifier != nil && labels != nil {
-		if label := strings.TrimSpace(labels[classifierKey(*step.Classifier)]); label != "" {
-			for _, path := range paths {
-				if path.Fallback {
-					continue
-				}
-				if strings.EqualFold(path.Intent, label) || strings.EqualFold(path.Label, label) {
-					return path.Steps, path.Label
-				}
+func choosePath(step pipelineStep, text, classifierLabel string) ([]pipelineStep, string) {
+	paths, _ := pipelinePaths(step, false)
+	if label := strings.TrimSpace(classifierLabel); label != "" {
+		for _, path := range paths {
+			if path.Fallback {
+				continue
+			}
+			if strings.EqualFold(path.Intent, label) || strings.EqualFold(path.Label, label) {
+				return path.Steps, path.Label
 			}
 		}
 	}
@@ -470,11 +542,14 @@ func leafMember(step pipelineStep, seq *int) (AggregationMember, error) {
 	if rawProvider == "" || model == "" {
 		return AggregationMember{}, fmt.Errorf("member step %s needs a provider and a model", step.ID)
 	}
-	region := strings.ToLower(strings.TrimSpace(step.Region))
+	model, region, err := normalizeAggregationTarget(rawProvider, step.Region, model)
+	if err != nil {
+		return AggregationMember{}, fmt.Errorf("member step %s: %w", step.ID, err)
+	}
 	member := AggregationMember{
 		Provider:  NormalizeProviderFamily(rawProvider),
 		Region:    region,
-		Model:     normalizeAggregationModel(rawProvider, region, model),
+		Model:     model,
 		AccountID: strings.TrimSpace(step.AccountID),
 		Priority:  *seq,
 		Weight:    weightOf(step.Weight),
@@ -500,24 +575,28 @@ func validateClassifier(c *pipelineClassifier, catalog map[string]Aggregation) e
 		return fmt.Errorf("classifier needs a provider and a model")
 	}
 	provider := NormalizeProviderFamily(rawProvider)
-	if provider == AggregationProvider || rawProvider == AggregationProvider {
+	if provider == AggregationProvider {
 		return fmt.Errorf("classifier must be a concrete model")
 	}
-	if _, ok := catalog[rawProvider]; ok {
-		return fmt.Errorf("classifier must be a concrete model")
+	// A registered provider denotes a direct target even if a logical
+	// aggregation happens to share its name.
+	if _, registered := providers.Get(provider); !registered {
+		if _, logical := catalog[provider]; logical {
+			return fmt.Errorf("classifier must be a concrete model")
+		}
 	}
-	if _, ok := catalog[provider]; ok {
-		return fmt.Errorf("classifier must be a concrete model")
+	model, region, err := normalizeAggregationTarget(rawProvider, c.Region, model)
+	if err != nil {
+		return fmt.Errorf("classifier: %w", err)
 	}
-	region := strings.ToLower(strings.TrimSpace(c.Region))
 	c.Provider = provider
-	c.Model = normalizeAggregationModel(rawProvider, region, model)
+	c.Model = model
 	c.Region = region
 	return nil
 }
 
-func classifierKey(c pipelineClassifier) string {
-	return ClassifierTarget{Provider: c.Provider, Region: c.Region, Model: c.Model}.Key()
+func (c pipelineClassifier) target() ClassifierTarget {
+	return ClassifierTarget{Provider: c.Provider, Region: c.Region, Model: c.Model}
 }
 
 func walkClassifiers(self string, steps []pipelineStep, depth int, stack map[string]bool, catalog map[string]Aggregation, seen map[string]bool, out *[]ClassifierTarget) error {
@@ -528,19 +607,17 @@ func walkClassifiers(self string, steps []pipelineStep, depth int, stack map[str
 				return err
 			}
 			if step.Classifier != nil {
-				target := ClassifierTarget{Provider: step.Classifier.Provider, Region: step.Classifier.Region, Model: step.Classifier.Model}
+				target := step.Classifier.target()
 				if !seen[target.Key()] {
 					seen[target.Key()] = true
 					*out = append(*out, target)
 				}
 			}
-			for _, path := range step.Paths {
+			paths, _ := pipelinePaths(step, false)
+			for _, path := range paths {
 				if err := walkClassifiers(self, path.Steps, depth, stack, catalog, seen, out); err != nil {
 					return err
 				}
-			}
-			if err := walkClassifiers(self, step.Fallback, depth, stack, catalog, seen, out); err != nil {
-				return err
 			}
 		case "group":
 			nested, err := openGroup(self, step, depth, stack, catalog)

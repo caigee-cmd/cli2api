@@ -222,7 +222,6 @@ func TestAggregateMemberHonorsAccountAliasAfterPick(t *testing.T) {
 		accounts.AggregationMember{Provider: "qoder", Model: "model-b", Priority: 0},
 		accounts.AggregationMember{Provider: "workbuddy", Model: "model-b", Priority: 1},
 	)
-	loop := routeLoop{resolver: plan.resolver()}
 	q1 := Item{
 		ID: "q1", Provider: "qoder", Models: []string{"model-a"},
 		ModelAliases: map[string]string{"model-b": "model-a"},
@@ -246,7 +245,8 @@ func TestAggregateMemberHonorsAccountAliasAfterPick(t *testing.T) {
 		{w1, "model-b"},
 	} {
 		req := translate.ChatRequest{Model: "logical-model-b"}
-		got := sanitizeForItem(tc.item, loop.dispatchRequest(tc.item, req))
+		member, _ := plan.matchMember(tc.item)
+		got := targetFor(tc.item, member.Model).request(req)
 		if got.Model != tc.want {
 			t.Fatalf("%s aggregate model = %q want %q", tc.item.ID, got.Model, tc.want)
 		}
