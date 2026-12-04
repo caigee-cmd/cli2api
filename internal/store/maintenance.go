@@ -29,7 +29,8 @@ FROM account_maintenance WHERE account_id = ?`, state.AccountID).
 }
 
 // ListMaintenance returns every stored maintenance row. The console task view
-// merges this with the account list; runtime uses GetMaintenance per account.
+// and the runtime sweeps merge this with the account list in one query instead
+// of calling GetMaintenance per account.
 func (s *Store) ListMaintenance(ctx context.Context) ([]accounts.MaintenanceState, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT account_id, last_refresh_at, refresh_failures, last_probe_at, probe_failures, quota_refresh_minutes

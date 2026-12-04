@@ -21,3 +21,6 @@ web/
 deploy/docker-compose.override.yml
 .zcode/
 .learnings/
+qoder*.db
+qoder.db-*
+qoder.snapshot.db-*

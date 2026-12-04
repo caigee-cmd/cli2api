@@ -237,6 +237,12 @@ func (m *Manager) maintenanceSnapshot(ctx context.Context, accountID string) *Ma
 	if err != nil {
 		return nil
 	}
+	return snapshotFromState(state)
+}
+
+// snapshotFromState hides an empty maintenance row so the console does not
+// render a "maintenance" badge for an account that has never been maintained.
+func snapshotFromState(state MaintenanceState) *MaintenanceState {
 	if state.LastRefreshAt == "" && state.LastProbeAt == "" && state.RefreshFailures == 0 && state.ProbeFailures == 0 && state.QuotaRefreshMins == 0 {
 		return nil
 	}
@@ -248,6 +254,7 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 	if err != nil {
 		return nil, err
 	}
+	states := m.maintenanceStateMap(ctx)
 	views := make([]AccountView, 0, len(stored))
 	for _, account := range stored {
 		view := AccountView{Account: account, Quota: account.Quota, ProxyURL: proxyutil.Redact(account.ProxyURL)}
@@ -280,7 +287,7 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 		}
 		m.markOverageWritable(ctx, &view)
 		reconcileExpiredCooldown(&view, time.Now())
-		view.Maintenance = m.maintenanceSnapshot(ctx, account.ID)
+		view.Maintenance = snapshotFromState(states[account.ID])
 		views = append(views, view)
 	}
 	return views, nil

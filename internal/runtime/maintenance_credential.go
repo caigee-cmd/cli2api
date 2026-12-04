@@ -96,19 +96,50 @@ func (m *Manager) MaintenanceCredentialRefreshEnabled(ctx context.Context) bool 
 // account: account override, then provider policy, then the global default.
 // Zero means the sweep must not touch this account.
 func (m *Manager) MaintenanceQuotaMinutes(ctx context.Context, account Account, state accounts.MaintenanceState) int {
+	return m.quotaMinutesFor(ctx, account, state, nil)
+}
+
+// quotaMinutesFor resolves the same precedence with an optional per-sweep
+// cache. The policy read is keyed by provider+region and repeats for every
+// account of that family, so one sweep shares the answer.
+func (m *Manager) quotaMinutesFor(ctx context.Context, account Account, state accounts.MaintenanceState, cache map[string]int) int {
 	if state.QuotaRefreshMins > 0 {
 		return state.QuotaRefreshMins
 	}
-	if policy, ok, err := m.store.GetProviderPolicy(ctx, account.Provider, account.ProviderRegion); err == nil && ok && policy.QuotaRefreshMinutes != nil {
-		return *policy.QuotaRefreshMinutes
-	}
-	raw, ok, err := m.store.GetSecret(ctx, accounts.MaintenanceQuotaMinutesSecret)
-	if err == nil && ok {
-		if minutes, parseErr := strconv.Atoi(strings.TrimSpace(raw)); parseErr == nil && minutes >= 0 {
+	key := account.Provider + "|" + account.ProviderRegion
+	if cache != nil {
+		if minutes, ok := cache[key]; ok {
 			return minutes
 		}
 	}
-	return defaultQuotaRefreshMinutes
+	minutes := defaultQuotaRefreshMinutes
+	if policy, ok, err := m.store.GetProviderPolicy(ctx, account.Provider, account.ProviderRegion); err == nil && ok && policy.QuotaRefreshMinutes != nil {
+		minutes = *policy.QuotaRefreshMinutes
+	} else if raw, ok, err := m.store.GetSecret(ctx, accounts.MaintenanceQuotaMinutesSecret); err == nil && ok {
+		if parsed, parseErr := strconv.Atoi(strings.TrimSpace(raw)); parseErr == nil && parsed >= 0 {
+			minutes = parsed
+		}
+	}
+	if cache != nil {
+		cache[key] = minutes
+	}
+	return minutes
+}
+
+// maintenanceStateMap loads every maintenance row in one query. Each sweep
+// needs the state of every account; a per-account GetMaintenance would turn one
+// sweep into N queries (and the accounts list into N+1).
+func (m *Manager) maintenanceStateMap(ctx context.Context) map[string]accounts.MaintenanceState {
+	states, err := m.store.ListMaintenance(ctx)
+	if err != nil {
+		log.Printf("maintenance state list: %v", err)
+		return nil
+	}
+	out := make(map[string]accounts.MaintenanceState, len(states))
+	for _, state := range states {
+		out[state.AccountID] = state
+	}
+	return out
 }
 
 // refreshDueCredentials renews credentials that are at or past their lead
@@ -123,12 +154,9 @@ func (m *Manager) refreshDueCredentials(ctx context.Context) {
 		log.Printf("maintenance credential list: %v", err)
 		return
 	}
+	states := m.maintenanceStateMap(ctx)
 	now := time.Now()
-	type candidate struct {
-		account Account
-		due     bool
-	}
-	var due []candidate
+	var due []Account
 	for _, account := range items {
 		if ctx.Err() != nil {
 			return
@@ -140,11 +168,7 @@ func (m *Manager) refreshDueCredentials(ctx context.Context) {
 		if !ok || adapter.Refresher == nil {
 			continue
 		}
-		state, stateErr := m.store.GetMaintenance(ctx, account.ID)
-		if stateErr != nil {
-			log.Printf("maintenance state account=%s: %v", account.ID, stateErr)
-			continue
-		}
+		state := states[account.ID]
 		if !m.refreshDue(now, account) {
 			continue
 		}
@@ -161,19 +185,19 @@ func (m *Manager) refreshDueCredentials(ctx context.Context) {
 		if !expiryDriven && !dailyDriven {
 			continue
 		}
-		due = append(due, candidate{account: account, due: true})
+		due = append(due, account)
 	}
 	if len(due) > maintenanceAccountsPerTick {
 		due = due[:maintenanceAccountsPerTick]
 	}
-	for i, candidate := range due {
+	for i, account := range due {
 		if ctx.Err() != nil {
 			return
 		}
-		if i > 0 && !sleepMaintenanceGap(ctx, candidate.account.ID, maintenanceAccountGap) {
+		if i > 0 && !sleepMaintenanceGap(ctx, account.ID, maintenanceAccountGap) {
 			return
 		}
-		m.renewOneCredential(ctx, candidate.account)
+		m.renewOneCredential(ctx, account)
 	}
 }
 
@@ -216,8 +240,9 @@ func (m *Manager) renewOneCredential(ctx context.Context, account Account) {
 		if saveErr := m.store.SaveMaintenanceRefresh(ctx, account.ID, time.Now().UTC(), 0); saveErr != nil {
 			log.Printf("maintenance refresh save account=%s: %v", account.ID, saveErr)
 		}
-		m.events.Publish(events.TypeRefresh, account.ID, "", nil) // A renewal is the cheapest moment to refresh credits: the account is
-		// known to have just talked to the provider.
+		m.events.Publish(events.TypeRefresh, account.ID, "", nil)
+		// A renewal is the cheapest moment to refresh credits: the account has
+		// just talked to the provider.
 		if item, ok := m.pool.ByID(account.ID); ok {
 			quotaCtx, quotaCancel := context.WithTimeout(ctx, 10*time.Second)
 			m.refreshQuotaOnly(quotaCtx, item)
@@ -261,6 +286,7 @@ func (m *Manager) probeDueAccounts(ctx context.Context) {
 		return
 	}
 	now := time.Now()
+	states := m.maintenanceStateMap(ctx)
 	type candidate struct {
 		account Account
 		adapter providers.Adapter
@@ -277,11 +303,7 @@ func (m *Manager) probeDueAccounts(ctx context.Context) {
 		if !ok || (adapter.Keepaliver == nil && adapter.Prober == nil) {
 			continue
 		}
-		state, stateErr := m.store.GetMaintenance(ctx, account.ID)
-		if stateErr != nil {
-			log.Printf("maintenance probe state account=%s: %v", account.ID, stateErr)
-			continue
-		}
+		state := states[account.ID]
 		if state.LastProbeAt != "" {
 			if parsed, parseErr := time.Parse(time.RFC3339, state.LastProbeAt); parseErr == nil && now.Sub(parsed) < interval {
 				continue
@@ -352,6 +374,17 @@ func (m *Manager) refreshQuotaByPolicy(ctx context.Context) {
 	if m == nil || m.pool == nil {
 		return
 	}
+	accountsList, err := m.store.List(ctx)
+	if err != nil {
+		log.Printf("maintenance quota list: %v", err)
+		return
+	}
+	accountByID := make(map[string]Account, len(accountsList))
+	for _, account := range accountsList {
+		accountByID[account.ID] = account
+	}
+	states := m.maintenanceStateMap(ctx)
+	policyCache := map[string]int{}
 	now := time.Now()
 	count := 0
 	for _, item := range m.pool.Items() {
@@ -367,18 +400,11 @@ func (m *Manager) refreshQuotaByPolicy(ctx context.Context) {
 		if item.Quota != nil && item.Quota.Exceeded {
 			continue
 		}
-		account, err := m.store.Get(ctx, item.ID)
-		if err != nil {
+		account, ok := accountByID[item.ID]
+		if !ok || !account.Enabled {
 			continue
 		}
-		if !account.Enabled {
-			continue
-		}
-		state, stateErr := m.store.GetMaintenance(ctx, account.ID)
-		if stateErr != nil {
-			continue
-		}
-		minutes := m.MaintenanceQuotaMinutes(ctx, account, state)
+		minutes := m.quotaMinutesFor(ctx, account, states[account.ID], policyCache)
 		if minutes <= 0 {
 			continue
 		}
