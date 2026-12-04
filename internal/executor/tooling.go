@@ -67,7 +67,11 @@ func validateNativeToolResult(request toolcall.Request, result NativeResponseRes
 	if len(result.Response) == 0 {
 		return nil
 	}
-	return toolcall.ValidateNativeResponsesOutput(result.Response, request)
+	// The SSE terminal event's finish reason is authoritative: a body that
+	// claims status:"completed" inside response.incomplete (or vice versa) must
+	// not be accepted by the non-stream path just because it has no visible
+	// stream to reconcile against.
+	return toolcall.ValidateNativeResponsesTurn(result.Response, request, result.FinishReason)
 }
 
 func upstreamToolValidationError(err error) (Classified, error) {

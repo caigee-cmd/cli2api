@@ -94,7 +94,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		}
 		h.finishCompatibility(execution, "", "", "", accounts.RequestStatusError, 0, nil, executor.NewExecutionError(classified, nil), 0, "")
 		h.finalizeExecution(execution)
-		writeErr(w, classified.Status, classified.Code, classified.Message)
+		writeTypedErr(w, classified.Status, openaiErrorType(classified), classified.Code, classified.Message)
 		return
 	}
 	if execution.Request.Stream {
@@ -114,7 +114,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if nativeResult.CompatResult == nil && execution.Route.Tooling.HasTools() {
-			if validateErr := validateNativeResponsesToolOutput(nativeResult.Response, execution.Route.Tooling); validateErr != nil {
+			if validateErr := validateNativeResponsesToolOutput(nativeResult.Response, execution.Route.Tooling, nativeResult.FinishReason); validateErr != nil {
 				h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, validateErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
 				h.finalizeExecution(execution)
 				writeToolCallResultError(w, validateErr)

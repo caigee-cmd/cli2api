@@ -165,6 +165,37 @@ func TestNativeResponsesToolViolationIsRecordedAsErrorNotSuccess(t *testing.T) {
 	}
 }
 
+func TestNativeNonStreamRejectsTerminalEventBodyDisagreement(t *testing.T) {
+	pool := executor.NewPool(nil, nil)
+	pool.Upsert(executor.Item{ID: "codex", Provider: "codex", Region: "global", Runtime: "in_process", Models: []string{"model"}, MaxInFlight: 1})
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "codex", NativeResponses: nativeRouteAdapter(func(string, *translate.NativeResponsesRequest, providers.RequestOptions) (*http.Response, providers.ResolvedChat, error) {
+		// SSE terminal claims completion, embedded body claims incomplete and carries a tool call.
+		body := `data: {"type":"response.completed","response":{"status":"incomplete","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"README.md\"}"}]}}` + "\n\n"
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, providers.ResolvedChat{}, nil
+	})})
+	ex := executor.NewChatExecutor(pool, "")
+	ex.Providers = registry
+	var attempts []accounts.RequestAttempt
+	ex.OnAttempt = func(a accounts.RequestAttempt) { attempts = append(attempts, a) }
+	h := &Handler{Executor: ex, Pool: pool}
+	identity := auth.Identity{Kind: auth.KindKey, KeyID: "nonstream-disagreement", AllowedProviders: []string{"codex"}}
+	body := `{"model":"codex/model","input":"hi","tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}],"tool_choice":"required"}`
+	response := callGateway(h.HandleResponses, "/v1/responses", body, identity)
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("terminal/body disagreement was accepted: status=%d body=%s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "function_call") || strings.Contains(response.Body.String(), "call_1") {
+		t.Fatalf("tool call leaked in rejection: %s", response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "invalid_upstream_tool_call") {
+		t.Fatalf("rejection did not come from canonical tool validation: %s", response.Body.String())
+	}
+	if len(attempts) != 1 || attempts[0].Status != accounts.AttemptStatusError {
+		t.Fatalf("rejected turn was recorded as success: %+v", attempts)
+	}
+}
+
 func TestNativeResponsesStreamToolViolationDoesNotCoolAccount(t *testing.T) {
 	pool := executor.NewPool(nil, nil)
 	pool.Upsert(executor.Item{ID: "codex", Provider: "codex", Region: "global", Runtime: "in_process", Models: []string{"model"}, MaxInFlight: 1})

@@ -25,9 +25,14 @@ func canonicalNonStreamTurn(request toolcall.Request, result executor.ChatResult
 
 // validateNativeResponsesToolOutput delegates to the shared canonical
 // validator so the gateway and the executor cannot disagree about a native
-// Responses body.
-func validateNativeResponsesToolOutput(raw json.RawMessage, request toolcall.Request) error {
-	return toolcall.ValidateNativeResponsesOutput(raw, request)
+// Responses body. When the SSE terminal finish is known it is passed through,
+// so event/body disagreement cannot be reintroduced at the HTTP layer.
+func validateNativeResponsesToolOutput(raw json.RawMessage, request toolcall.Request, eventFinish ...string) error {
+	finish := ""
+	if len(eventFinish) > 0 {
+		finish = eventFinish[0]
+	}
+	return toolcall.ValidateNativeResponsesTurn(raw, request, finish)
 }
 
 func writeToolCallResultError(w http.ResponseWriter, err error) {

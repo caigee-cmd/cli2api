@@ -84,6 +84,17 @@ type StreamRelayStats struct {
 	FlushState string
 	// RequestState mirrors the executor's send fact for the accepted attempt.
 	RequestState string
+	// RelayEndAt is when the relay loop finished; it anchors the decode-window
+	// throughput and TPOT calculations.
+	RelayEndAt time.Time
+	// OutputTPS is the full-request output rate (completion tokens / E2E).
+	OutputTPS float64
+	// DecodeTPS is the decode-only output rate over the generation window.
+	DecodeTPS float64
+	// TPOT is the decode-window time per output token, seconds/token.
+	TPOT float64
+	// Completeness is the delivery verdict derived from terminal facts.
+	Completeness string
 }
 
 type countingReader struct {
@@ -323,7 +334,7 @@ func writeStructuredStreamError(writer io.Writer, err error) error {
 		status = http.StatusBadGateway
 	}
 	code := firstNonEmpty(classified.Code, "upstream_error")
-	typ := firstNonEmpty(classified.Type, "api_error")
+	typ := openaiErrorType(classified)
 	message := executor.PublicErrorMessage(classified)
 	if message == "" {
 		message = code

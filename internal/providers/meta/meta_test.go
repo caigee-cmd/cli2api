@@ -346,7 +346,6 @@ func TestMuseAliasResolves(t *testing.T) {
 	}
 }
 
-
 func TestAccountProxyOverridesGlobal(t *testing.T) {
 	store := newFakeStore()
 	store.addAccount("a1")

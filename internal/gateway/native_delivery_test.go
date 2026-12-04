@@ -266,10 +266,9 @@ func TestNativeFailureWritesOneCompleteSSEEvent(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		body string
-		tail string
 	}{
-		{"failed", "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"secret upstream\"}}}\n\n", "response.failed"},
-		{"error", "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"secret upstream\"}}\n\n", "error"},
+		{"failed_with_tool_output", "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r1\",\"status\":\"failed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"secret_tool\",\"arguments\":\"{}\"}],\"error\":{\"message\":\"secret upstream\"}}}\n\n"},
+		{"error", "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"secret upstream\"}}\n\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
@@ -284,15 +283,17 @@ func TestNativeFailureWritesOneCompleteSSEEvent(t *testing.T) {
 			if len(frames) != 1 {
 				t.Fatalf("client received %d complete frames, want 1: %q", len(frames), out.String())
 			}
-			if frames[0].Event != tc.tail {
-				t.Fatalf("event = %q, want %q", frames[0].Event, tc.tail)
+			if frames[0].Event != "error" {
+				t.Fatalf("event = %q, want a minimal error terminal", frames[0].Event)
 			}
 			var payload map[string]any
 			if err := json.Unmarshal([]byte(frames[0].Data), &payload); err != nil {
 				t.Fatalf("client error payload is not JSON: %v (%q)", err, frames[0].Data)
 			}
-			if strings.Contains(frames[0].Data, "secret upstream") {
-				t.Fatalf("upstream failure message leaked: %s", frames[0].Data)
+			for _, forbidden := range []string{"secret upstream", "function_call", "secret_tool", "call_id", "response"} {
+				if strings.Contains(frames[0].Data, forbidden) {
+					t.Fatalf("failure terminal leaked %q: %s", forbidden, frames[0].Data)
+				}
 			}
 		})
 	}
@@ -460,5 +461,85 @@ func TestNativeDeliveryAcceptsAddedCallCompletedByTerminal(t *testing.T) {
 	}
 	if !strings.Contains(got, "response.completed") {
 		t.Fatalf("valid terminal was not delivered: %s", got)
+	}
+}
+
+func TestNativeDeliveryRejectsDoneThatRewritesDelta(t *testing.T) {
+	request := nativeDeliveryRequest(t,
+		`[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}]`, "", nil)
+	upstream := nativeDeliveryStream(
+		`event: response.function_call_arguments.delta`,
+		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","call_id":"call_1","delta":"{\"q\":\"old\"}"}`,
+		``,
+		`event: response.function_call_arguments.done`,
+		`data: {"type":"response.function_call_arguments.done","item_id":"fc_1","call_id":"call_1","arguments":"{\"q\":\"new\"}"}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":\"new\"}"}]}}`,
+		``,
+	)
+	assertNativeDeliveryFailure(t, upstream, request, "old", "new", "function_call", "response.completed")
+}
+
+func TestNativeDeliveryRejectsOversizedAddedArguments(t *testing.T) {
+	request := nativeDeliveryRequest(t,
+		`[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`, "", nil)
+	limits := toolcall.DefaultNativeLimits()
+	limits.MaxArgumentBytes = 3
+	upstream := nativeDeliveryStream(
+		`event: response.output_item.added`,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":\"large\"}"}}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}]}}`,
+		``,
+	)
+	var out bytes.Buffer
+	stats, err := relayNativeResponsesStream(&out, strings.NewReader(upstream), nil, limits, request)
+	if err == nil || stats.DownstreamTerminal != "error" || strings.Contains(out.String(), "large") {
+		t.Fatalf("oversized item arguments were delivered: err=%v stats=%+v", err, stats)
+	}
+}
+
+func TestNativeDeliveryRejectsCompletedEventWithIncompleteBody(t *testing.T) {
+	request := nativeDeliveryRequest(t,
+		`[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`, "", nil)
+	upstream := nativeDeliveryStream(
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"incomplete","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}]}}`,
+		``,
+	)
+	assertNativeDeliveryFailure(t, upstream, request, "function_call", "response.completed")
+}
+
+func TestNativeDeliveryAcceptsLateCallIDBinding(t *testing.T) {
+	request := nativeDeliveryRequest(t,
+		`[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`, "", nil)
+	upstream := nativeDeliveryStream(
+		`event: response.function_call_arguments.delta`,
+		`data: {"type":"response.function_call_arguments.delta","call_id":"call_1","name":"lookup","delta":"{}"}`,
+		``,
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}]}}`,
+		``,
+	)
+	var out bytes.Buffer
+	if _, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), nil, request); err != nil {
+		t.Fatalf("legal late call_id binding was rejected: %v\n%s", err, out.String())
+	}
+}
+
+func TestNativeDeliveryRejectsBufferedToolFramesAtEOF(t *testing.T) {
+	request := nativeDeliveryRequest(t,
+		`[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`, "", nil)
+	upstream := "event: response.output_item.done\n" +
+		"data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{}\"}}"
+	var out bytes.Buffer
+	stats, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), nil, request)
+	if err == nil || stats.DownstreamTerminal == "done" || strings.Contains(out.String(), "function_call") {
+		t.Fatalf("buffered tool frames were released at EOF: err=%v stats=%+v out=%s", err, stats, out.String())
 	}
 }

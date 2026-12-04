@@ -174,7 +174,7 @@ func relayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 			// Native Responses frames are otherwise relayed verbatim, but an
 			// upstream failure frame is an error exit: its message must never
 			// carry an upstream body or credential to the client.
-			output = sanitizeNativeFailureFrame(eventName, data, executor.ClassifyError(failure))
+			output = sanitizeNativeFailureFrame(executor.ClassifyError(failure))
 		}
 		if failure != nil {
 			pending = nil
@@ -275,6 +275,24 @@ func relayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		stats.UpstreamTerminal = "eof"
 		return stats, executor.StreamReadError(err)
 	}
+	// A trailing frame without its terminating blank line is only rejected when
+	// it is not a complete terminal event. Tool suffixes that never received a
+	// terminal must not be flushed as success; a trailing terminal frame is
+	// still handed to flush(), which validates the buffered tools before any
+	// bytes are written.
+	if len(frame) > 0 {
+		_, data := parseSSEFrame(frame)
+		event, ok := translate.ParseResponsesEvent(data)
+		if !ok || !event.Terminal {
+			pending = nil
+			pendingBytes = 0
+			pendingClientTool = false
+			buffering = false
+			frame = nil
+			stats.UpstreamTerminal = "eof"
+			return stats, executor.StreamIncompleteError()
+		}
+	}
 	if err := flush(); err != nil || stats.SawDone {
 		return stats, err
 	}
@@ -287,38 +305,17 @@ func relayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 // this is the one place where an upstream error body must be rewritten rather
 // than passed through. The event shape is preserved where possible; malformed
 // or unexpected payloads fall back to a protocol-shaped error event.
-func sanitizeNativeFailureFrame(eventName, data string, classified executor.Classified) string {
+func sanitizeNativeFailureFrame(classified executor.Classified) string {
 	message := executor.PublicErrorMessage(classified)
 	code := publicNativeErrorCode(classified.Code)
-	payload := strings.TrimSpace(data)
-	var object map[string]any
-	if json.Unmarshal([]byte(payload), &object) == nil {
-		eventType, _ := object["type"].(string)
-		if strings.EqualFold(strings.TrimSpace(eventName), "response.failed") || eventType == "response.failed" {
-			response, _ := object["response"].(map[string]any)
-			if response == nil {
-				response = map[string]any{}
-				object["response"] = response
-			}
-			response["status"] = "failed"
-			errorObject, _ := response["error"].(map[string]any)
-			if errorObject == nil {
-				errorObject = map[string]any{}
-				response["error"] = errorObject
-			}
-			errorObject["message"] = message
-			errorObject["code"] = code
-			object["type"] = "response.failed"
-			encoded, err := json.Marshal(object)
-			if err == nil {
-				return "event: response.failed\ndata: " + string(encoded) + "\n\n"
-			}
-		}
-	}
 	errorType := strings.TrimSpace(classified.Type)
 	if errorType == "" {
 		errorType = "api_error"
 	}
+	// A failed terminal must never carry the upstream response object: it can
+	// contain unvalidated function_call items, tool arguments, or credentials.
+	// Rebuild a minimal failure envelope instead of editing the original in
+	// place, so response.output and any unknown fields are dropped wholesale.
 	encoded, _ := json.Marshal(map[string]any{
 		"type": "error",
 		"error": map[string]any{
@@ -327,7 +324,7 @@ func sanitizeNativeFailureFrame(eventName, data string, classified executor.Clas
 			"message": message,
 		},
 	})
-	return "event: error\ndata: " + string(encoded) + "\n\n"
+	return "event: error" + "\n" + "data: " + string(encoded) + "\n\n"
 }
 
 func publicNativeErrorCode(code string) string {

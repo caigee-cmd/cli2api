@@ -65,6 +65,26 @@ func isOpenAIEndpoint(path string) bool {
 	}
 }
 
+// setUISecurityHeaders applies browser-facing hardening to the authenticated
+// operator console and its static assets only. These headers are deliberately
+// NOT set on the OpenAI/Anthropic gateway endpoints, where client SDKs parse
+// the protocol body and the public surface is the API itself.
+func setUISecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+}
+
+// withUISecurityHeaders wraps a console UI handler so every HTML/asset response
+// carries the same browser hardening headers.
+func withUISecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setUISecurityHeaders(w)
+		next.ServeHTTP(w, r)
+	})
+}
+
 func setOpenAICORSHeaders(w http.ResponseWriter, r *http.Request) {
 	header := w.Header()
 	header.Set("Access-Control-Allow-Origin", "*")

@@ -304,6 +304,7 @@ func (h *Handler) finishRequestLog(requestID string, started time.Time, req tran
 			entry.MappedModel = stats.Model
 		}
 	}
+	deriveRelayQuality(started, stats)
 	if err != nil {
 		classified := ClassifyAPIError(err)
 		entry.ErrorKind = classified.Kind

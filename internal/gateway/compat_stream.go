@@ -146,7 +146,7 @@ func writeAnthropicStreamError(writer io.Writer, err error) error {
 
 func writeResponsesStreamError(writer io.Writer, err error) error {
 	classified := ClassifyAPIError(err)
-	return writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]any{"type": classified.Type, "code": classified.Code, "message": executor.PublicErrorMessage(classified)}})
+	return writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]any{"type": openaiErrorType(classified), "code": classified.Code, "message": executor.PublicErrorMessage(classified)}})
 }
 
 type streamedChatOutput struct {

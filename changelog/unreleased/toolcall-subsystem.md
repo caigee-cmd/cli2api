@@ -12,6 +12,8 @@
 - Non-stream Messages and Responses now build their text and tool-call items through `RenderMessagesBlocks` / `RenderResponsesItems`, so a successful response is rendered from the canonical turn rather than an independent gateway merger.
 - Fix provider dialects: stable call IDs in WorkBuddy/Trae, native Devin `tool_choice`, Qoder error and same-frame text preservation, MiniMaxCode block-index arguments, Codex/Meta failure and tool terminal mapping, Zhipu/Kimi/OpenCode terminal checks, and OpenCode choice mapping across Chat, Messages, and Responses.
 
+- Reconcile native Responses terminal events with the response body: an SSE event that disagrees with `response.status` is rejected in both streaming and non-streaming paths; failed terminals are rebuilt as a minimal error frame that never carries `response.output` tool calls. Argument delta/done and added-item snapshots must agree, and every argument-bearing frame is checked against `MaxArgumentBytes`.
+
 ### 中文
 
 - 新增统一于 Chat Completions、Anthropic Messages 和 Responses 的供应商无关工具调用契约。工具声明、`tool_choice`、并行限制、参数解析、调用身份、终态和结束原因只校验一次，不再由各适配器各自实现。
@@ -25,3 +27,4 @@
 - 兼容 Messages 与 Responses 流最多写一次下游失败终态；转发层已经写出结构化错误时，handler 不再追加第二条。
 - 非流式 Messages 与 Responses 的文本和工具项统一由 `RenderMessagesBlocks` / `RenderResponsesItems` 生成，成功响应来自 canonical 回合，而不是网关独立拼装。
 - 修正供应商方言：WorkBuddy/Trae 的稳定调用 ID、Devin 原生 `tool_choice`、Qoder 错误帧与同帧文本、MiniMaxCode 按块索引绑定参数、Codex/Meta 失败与工具终态映射、Zhipu/Kimi/OpenCode 终止帧校验，以及 OpenCode 在三种协议下的 choice 映射。
+- 原生 Responses 的 SSE 终态事件与响应体必须一致：`response.completed`/`response.incomplete` 与 `response.status` 冲突时，流式与非流式都拒绝；失败终态重建为最小错误帧，绝不再携带 `response.output` 中的工具调用。参数增量、`arguments.done` 与 `output_item` 快照必须一致，所有含参数的帧都会检查 `MaxArgumentBytes` 上限。

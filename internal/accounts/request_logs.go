@@ -169,6 +169,7 @@ type RequestStats struct {
 	Accounts  []RequestStatsNamed  `json:"accounts"`
 	Providers []RequestStatsNamed  `json:"providers"`
 	Series    []RequestStatsPoint  `json:"series"`
+	Quality   RequestStatsQuality  `json:"quality"`
 }
 
 type RequestStatsWindow struct {
@@ -193,6 +194,22 @@ type RequestStatsLatency struct {
 	P50Ms     *int `json:"p50_ms,omitempty"`
 	P95Ms     *int `json:"p95_ms,omitempty"`
 	TTFBAvgMs *int `json:"ttfb_avg_ms,omitempty"`
+	TTFTP50Ms *int `json:"ttft_p50_ms,omitempty"`
+	TTFTP95Ms *int `json:"ttft_p95_ms,omitempty"`
+}
+
+// RequestStatsQuality is the availability / loss / throughput view derived
+// from persisted terminal facts. Loss counts truncated, upstream-EOF, and
+// delivery-lost outcomes; client cancellations are excluded.
+type RequestStatsQuality struct {
+	Requests     int     `json:"requests"`
+	OK           int     `json:"ok"`
+	Errored      int     `json:"errored"`
+	Lost         int     `json:"lost"`
+	SuccessRate  float64 `json:"success_rate"`
+	ErrorRate    float64 `json:"error_rate"`
+	LossRate     float64 `json:"loss_rate"`
+	AvgOutputTPS float64 `json:"avg_output_tps"`
 }
 
 type RequestStatsTokens struct {

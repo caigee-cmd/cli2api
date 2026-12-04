@@ -251,6 +251,8 @@ export function OverviewPage() {
 
   useEffect(() => {
     loadStats(false)
+    // Invalidate the in-flight request when this effect tears down; ref version is intentionally bumped here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     return () => { statsRequestRef.current++ }
   }, [loadStats])
 

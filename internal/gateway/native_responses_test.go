@@ -308,10 +308,10 @@ func TestRelayNativeResponsesStreamFailedIsTerminalError(t *testing.T) {
 		t.Fatalf("finish %q", stats.FinishReason)
 	}
 	got := out.String()
-	if !strings.Contains(got, "response.failed") {
-		t.Fatalf("failure event was not relayed: %s", got)
+	if !strings.Contains(got, "event: error") {
+		t.Fatalf("minimal error terminal was not relayed: %s", got)
 	}
-	if strings.Contains(got, "SENSITIVE_MARKER") || strings.Contains(got, "Bearer") {
+	if strings.Contains(got, "SENSITIVE_MARKER") || strings.Contains(got, "Bearer") || strings.Contains(got, "response.failed") || strings.Contains(got, "\"response\"") {
 		t.Fatalf("native failure frame leaked upstream body: %s", got)
 	}
 	if !strings.Contains(got, "upstream ") {

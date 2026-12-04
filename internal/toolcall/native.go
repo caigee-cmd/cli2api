@@ -64,6 +64,13 @@ type nativeCall struct {
 	completed   bool
 	done        map[string]nativeSnapshot
 	terminal    *nativeTerminalCall
+	// deltaArgs / deltaInput are the exact concatenation of argument/input
+	// delta frames seen so far. A completion frame (arguments.done,
+	// output_item.done) must agree with this accumulated value; it may not
+	// silently replace the bytes the client was already going to receive.
+	deltaArgs  string
+	deltaInput string
+	sawDelta   bool
 }
 
 type nativeSnapshot struct {
@@ -338,6 +345,19 @@ func (t *NativeTurn) observeItem(item nativeItem, outputIndex *int, completed bo
 	if err != nil {
 		return err
 	}
+	// Check argument/input size and the accumulated delta on every item frame,
+	// not only on delta/done events. An oversized or contradictory item frame is
+	// permanently fatal for this call: a later same-identity frame with smaller
+	// valid arguments must not be allowed to rewrite it into a successful turn.
+	if len([]byte(arguments)) > t.limits.MaxArgumentBytes || len([]byte(input)) > t.limits.MaxArgumentBytes {
+		return fmt.Errorf("native tool call %q arguments exceed the limit", call.name)
+	}
+	if hasArguments && call.sawDelta && call.deltaArgs != arguments {
+		return fmt.Errorf("native tool call %q item arguments differ from the accumulated deltas", call.name)
+	}
+	if hasInput && call.sawDelta && call.deltaInput != input {
+		return fmt.Errorf("native tool call %q item input differs from the accumulated deltas", call.name)
+	}
 	if completed {
 		if item.Type == "function_call" {
 			if !hasArguments {
@@ -378,23 +398,27 @@ func (t *NativeTurn) observeArgumentsDelta(itemID, callID string, outputIndex *i
 		return fmt.Errorf("native tool call %q arguments exceed the limit", call.name)
 	}
 	if custom {
-		if len([]byte(call.input))+len([]byte(delta)) > t.limits.MaxArgumentBytes {
+		if len([]byte(delta)) > t.limits.MaxArgumentBytes || len([]byte(call.deltaInput))+len([]byte(delta)) > t.limits.MaxArgumentBytes {
 			return fmt.Errorf("native custom tool call %q input exceeds the limit", call.name)
 		}
 		if call.itemType != "" && call.itemType != "custom_tool_call" {
 			return fmt.Errorf("native tool call %q changed type from %q to custom_tool_call", call.name, call.itemType)
 		}
 		call.itemType = "custom_tool_call"
+		call.sawDelta = true
+		call.deltaInput += delta
 		call.input += delta
 		return nil
 	}
-	if len([]byte(call.arguments))+len([]byte(delta)) > t.limits.MaxArgumentBytes {
+	if len([]byte(delta)) > t.limits.MaxArgumentBytes || len([]byte(call.deltaArgs))+len([]byte(delta)) > t.limits.MaxArgumentBytes {
 		return fmt.Errorf("native tool call %q arguments exceed the limit", call.name)
 	}
 	if call.itemType != "" && call.itemType != "function_call" {
 		return fmt.Errorf("native tool call %q changed type from %q to function_call", call.name, call.itemType)
 	}
 	call.itemType = "function_call"
+	call.sawDelta = true
+	call.deltaArgs += delta
 	call.arguments += delta
 	return nil
 }
@@ -429,6 +453,9 @@ func (t *NativeTurn) observeArgumentsDone(itemID, callID string, outputIndex *in
 		if len([]byte(input)) > t.limits.MaxArgumentBytes {
 			return fmt.Errorf("native custom tool call %q input exceeds the limit", call.name)
 		}
+		if call.sawDelta && call.deltaInput != input {
+			return fmt.Errorf("native custom tool call %q completion input differs from the accumulated deltas", call.name)
+		}
 		if err := t.validateSnapshotValues(call, itemType, "", input, false); err != nil {
 			return err
 		}
@@ -443,6 +470,9 @@ func (t *NativeTurn) observeArgumentsDone(itemID, callID string, outputIndex *in
 	}
 	if len([]byte(text)) > t.limits.MaxArgumentBytes {
 		return fmt.Errorf("native tool call %q arguments exceed the limit", call.name)
+	}
+	if call.sawDelta && !semanticJSONEqual(call.deltaArgs, text) {
+		return fmt.Errorf("native tool call %q completion arguments differ from the accumulated deltas", call.name)
 	}
 	if err := t.validateSnapshotValues(call, itemType, text, "", true); err != nil {
 		return err
@@ -965,11 +995,13 @@ func (t *NativeTurn) ValidateTerminal(responseRaw []byte, finish string) (*Nativ
 			finish = "stop"
 		}
 	}
-	switch {
-	case finish == "stop" && response.Status == "incomplete":
-		return nil, fmt.Errorf("native terminal event claims completion while the response is incomplete")
-	case finish == "length" && response.Status == "completed":
-		return nil, fmt.Errorf("native terminal event claims an incomplete turn while the response is completed")
+	// A terminal SSE event and the response object it carries must agree. An
+	// event claiming completion cannot smuggle status:"incomplete" (which would
+	// otherwise be treated as a usable turn), and an incomplete/errored event
+	// cannot be reclassified by a forged status:"completed" body. Empty or
+	// in_progress status is left to the existing finish/body checks below.
+	if err := validateNativeTerminalAgreement(finish, response.Status); err != nil {
+		return nil, err
 	}
 	terminal, err := t.parseTerminalCalls(response)
 	if err != nil {
@@ -1260,6 +1292,31 @@ func appendUniqueIndex(values []int, value int) []int {
 	return append(values, value)
 }
 
+// validateNativeTerminalAgreement rejects a mismatch between the SSE terminal
+// event's finish and the status inside the response object. The event is the
+// authority; a disagreeing body is a malformed or forged terminal.
+func validateNativeTerminalAgreement(finish, status string) error {
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status == "" {
+		return nil
+	}
+	switch finish {
+	case "stop":
+		if status == "incomplete" || status == "failed" || status == "error" || status == "in_progress" {
+			return fmt.Errorf("native terminal event claims completion but response status is %q", status)
+		}
+	case "length":
+		if status == "completed" || status == "failed" || status == "error" {
+			return fmt.Errorf("native terminal event claims an incomplete turn but response status is %q", status)
+		}
+	case "error":
+		if status == "completed" {
+			return fmt.Errorf("native terminal event claims failure but response status is %q", status)
+		}
+	}
+	return nil
+}
+
 func validateNativeRoundConstraints(request Request, calls []nativeTerminalCall) error {
 	if len(calls) == 0 {
 		if request.Choice.Mode == ChoiceRequired || request.Choice.Mode == ChoiceNamed {
@@ -1310,18 +1367,30 @@ func nativeDeliveryFromTerminal(calls []nativeTerminalCall) *NativeDelivery {
 }
 
 // ValidateNativeResponsesOutput validates a terminal response body without a
-// visible stream. It uses the same strict arguments, identity, and round
-// constraints as the streaming path.
+// visible stream, inferring the finish reason from the response object. Prefer
+// ValidateNativeResponsesTurn when the SSE terminal event is available: the
+// event type is authoritative and cannot be spoofed by a disagreeing body.
 func ValidateNativeResponsesOutput(raw json.RawMessage, request Request) error {
+	return ValidateNativeResponsesTurn(raw, request, "")
+}
+
+// ValidateNativeResponsesTurn validates a terminal response body using the SSE
+// terminal event's finish reason as the authoritative outcome. A response that
+// claims status:"completed" while the event is response.incomplete (or vice
+// versa) is rejected, so a non-stream collector cannot accept a truncated or
+// forged turn that the streaming relay already refuses.
+func ValidateNativeResponsesTurn(raw json.RawMessage, request Request, eventFinish string) error {
 	turn := NewNativeTurn(request)
-	finish := ""
-	var response nativeResponse
-	if json.Unmarshal(raw, &response) == nil {
-		switch response.Status {
-		case "incomplete":
-			finish = "length"
-		case "failed", "error":
-			finish = "error"
+	finish := strings.TrimSpace(eventFinish)
+	if finish == "" {
+		var response nativeResponse
+		if json.Unmarshal(raw, &response) == nil {
+			switch response.Status {
+			case "incomplete":
+				finish = "length"
+			case "failed", "error":
+				finish = "error"
+			}
 		}
 	}
 	_, err := turn.Finish(raw, finish)

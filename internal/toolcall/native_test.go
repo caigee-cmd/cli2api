@@ -23,6 +23,32 @@ func nativeTerminalResponse(output string) json.RawMessage {
 	return json.RawMessage(`{"id":"resp_1","status":"completed","output":` + output + `}`)
 }
 
+func TestNativeTerminalRejectsEventBodyDisagreement(t *testing.T) {
+	request := nativeTestRequest(t, `[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`, "", nil)
+	output := `[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}]`
+	cases := []struct {
+		name, status, finish string
+		wantErr              bool
+	}{
+		{"completed event with completed body", "completed", "stop", false},
+		{"completed event with incomplete body", "incomplete", "stop", true},
+		{"incomplete event with completed body", "completed", "length", true},
+		{"failed event with completed body", "completed", "error", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := json.RawMessage(`{"id":"resp_1","status":"` + tc.status + `","output":` + output + `}`)
+			err := ValidateNativeResponsesTurn(body, request, tc.finish)
+			if tc.wantErr && err == nil {
+				t.Fatal("event/body disagreement must be rejected")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("consistent terminal was rejected: %v", err)
+			}
+		})
+	}
+}
+
 func TestNativeTerminalArgumentsAreStrictAndNeverRepaired(t *testing.T) {
 	request := nativeTestRequest(t, `[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}]`, "", nil)
 	cases := []string{
