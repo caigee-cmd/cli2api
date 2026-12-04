@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/gateway"
@@ -521,5 +522,25 @@ func assertJSON(t *testing.T, name, raw string, want map[string]any) {
 		if got[key] != value {
 			t.Fatalf("%s %s = %#v, want %#v (%s)", name, key, got[key], value, raw)
 		}
+	}
+}
+
+// A cut inside a multi-byte character would leave invalid UTF-8 that the
+// JSON encoder turns into U+FFFD in the tool description Kiro receives.
+func TestToolDescriptionCutKeepsValidUTF8(t *testing.T) {
+	desc := "ab" + strings.Repeat("工", maxToolDescLen)
+	got := toolDescription(desc, "tool")
+	if !utf8.ValidString(got) {
+		t.Fatalf("cut description is not valid UTF-8: %q", got[len(got)-12:])
+	}
+	if !strings.HasSuffix(got, "...") || len(got) > maxToolDescLen+len("...") {
+		t.Fatalf("description cut to %d bytes, want at most %d ending in ...", len(got), maxToolDescLen+3)
+	}
+}
+
+func TestToolNameCutKeepsValidUTF8(t *testing.T) {
+	got := shortenToolName(strings.Repeat("工", maxToolNameLen))
+	if !utf8.ValidString(got) || len(got) > maxToolNameLen {
+		t.Fatalf("shortened name = %q (%d bytes)", got, len(got))
 	}
 }
