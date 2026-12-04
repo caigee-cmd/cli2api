@@ -41,3 +41,10 @@ func (c *tokenCounter) total() int {
 	estimated := int(math.Ceil(float64(c.ascii)/4.5 + float64(c.digits)/2 + float64(c.symbols)/1.5 + float64(c.other)/1.5))
 	return max(1, estimated)
 }
+
+// estimateTokens is the same estimate for one piece of text.
+func estimateTokens(text string) int {
+	var counter tokenCounter
+	counter.add(text)
+	return counter.total()
+}

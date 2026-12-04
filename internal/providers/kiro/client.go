@@ -44,10 +44,14 @@ type Client struct {
 	mu     sync.Mutex
 	models map[string][]providers.ModelInfo
 	logins map[string]*loginState
+
+	// cache estimates prompt-cache reads and writes Kiro does not report.
+	// A nil cache (tests build Client directly) estimates nothing.
+	cache *promptCache
 }
 
 func NewClient(store Store) *Client {
-	return &Client{store: store, http: &http.Client{}}
+	return &Client{store: store, http: &http.Client{}, cache: newPromptCache()}
 }
 
 func (c *Client) Adapter() providers.Adapter {
@@ -285,21 +289,22 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 		return nil, providers.ResolvedChat{}, err
 	}
 	resolved := providers.ResolvedChat{ReasoningLevel: payload.Level}
+	cache := c.cache.begin(accountID, payload)
 	if c.useResponses(ctx, accountID, cred) {
 		body, err := c.postResponses(ctx, client, cred, payload)
 		if err != nil {
 			return nil, providers.ResolvedChat{}, err
 		}
-		return writeOpenAIStream(body, model, payload.clientNames(), armMarkupFilter(payload.Tools)), resolved, nil
+		return writeOpenAIStream(body, model, payload.clientNames(), armMarkupFilter(payload.Tools), cache), resolved, nil
 	}
 	body, kind, err := c.postLegacy(ctx, client, accountID, cred, payload)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	if kind == streamResponses {
-		return writeOpenAIStream(body, model, payload.clientNames(), armMarkupFilter(payload.Tools)), resolved, nil
+		return writeOpenAIStream(body, model, payload.clientNames(), armMarkupFilter(payload.Tools), cache), resolved, nil
 	}
-	return writeEventStream(body, model, payload.clientNames(), armMarkupFilter(payload.Tools)), resolved, nil
+	return writeEventStream(body, model, payload.clientNames(), armMarkupFilter(payload.Tools), cache), resolved, nil
 }
 
 func (c *Client) postResponses(ctx context.Context, client *http.Client, cred Credential, payload conversation) (io.ReadCloser, error) {
@@ -466,12 +471,12 @@ func applyLegacyHeaders(req *http.Request, cred Credential, endpoint legacyEndpo
 
 // writeEventStream reads a generateAssistantResponse body and writes the same
 // OpenAI chunks CreateResponse produces.
-func writeEventStream(body io.ReadCloser, model string, names map[string]string, filter *markupFilter) *http.Response {
+func writeEventStream(body io.ReadCloser, model string, names map[string]string, filter *markupFilter, cache *cacheTurn) *http.Response {
 	pr, pw := io.Pipe()
 	go func() {
 		defer body.Close()
 		defer pw.Close()
-		writeConsumed(pw, model, eventStreamSource(body), names, filter)
+		writeConsumed(pw, model, eventStreamSource(body), names, filter, cache)
 	}()
 	return &http.Response{
 		StatusCode: http.StatusOK,
