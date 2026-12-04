@@ -37,13 +37,15 @@ type QuotaPackage struct {
 // A zero value means "unknown". Exceeded gates quota routing; explicitly
 // scoped package expiry may additionally guide opt-in FEFO scheduling.
 type QuotaSnapshot struct {
-	Used       float64       `json:"used"`
-	Total      float64       `json:"total"`
-	Remaining  float64       `json:"remaining"`
-	Percentage float64       `json:"percentage"`
-	Unit       string        `json:"unit"`
-	Exceeded   bool          `json:"exceeded"`
-	Windows    []QuotaWindow `json:"windows,omitempty"`
+	PeriodEndDate       string        `json:"period_end_date,omitempty"`
+	ExpiringSoonCredits *float64      `json:"expiring_soon_credits,omitempty"`
+	Used                float64       `json:"used"`
+	Total               float64       `json:"total"`
+	Remaining           float64       `json:"remaining"`
+	Percentage          float64       `json:"percentage"`
+	Unit                string        `json:"unit"`
+	Exceeded            bool          `json:"exceeded"`
+	Windows             []QuotaWindow `json:"windows,omitempty"`
 	// ExpiresAt is the soonest package expiry (Unix seconds); 0 means the
 	// provider did not report one. ExpiringRemain is the remaining amount that
 	// expires at that time.
