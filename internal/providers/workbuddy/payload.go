@@ -63,7 +63,12 @@ func normalizeTools(body map[string]any) {
 	}
 	if len(normalized) == 0 {
 		delete(body, "tools")
-		delete(body, "tool_choice")
+		// Only an orphan auto degrades safely. A required/named selector must
+		// stay on the wire so upstream rejects it instead of silently answering
+		// with plain text.
+		if choice, ok := body["tool_choice"].(string); ok && strings.EqualFold(strings.TrimSpace(choice), "auto") {
+			delete(body, "tool_choice")
+		}
 		return
 	}
 	var tools []any
@@ -450,7 +455,9 @@ func dropEmptyTools(body map[string]any) {
 	list, ok := raw.([]any)
 	if ok && len(list) == 0 {
 		delete(body, "tools")
-		delete(body, "tool_choice")
+		if choice, ok := body["tool_choice"].(string); ok && strings.EqualFold(strings.TrimSpace(choice), "auto") {
+			delete(body, "tool_choice")
+		}
 	}
 }
 

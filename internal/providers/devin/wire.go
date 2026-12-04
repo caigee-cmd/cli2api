@@ -224,6 +224,7 @@ func BuildGetChatMessageRequest(
 	systemPrompt string,
 	prompts []Prompt,
 	tools []Tool,
+	toolChoice *chatpb.ChatToolChoice,
 	temperature *float64,
 	maxTokens int,
 	sessionID string,
@@ -251,6 +252,9 @@ func BuildGetChatMessageRequest(
 		CascadeId:    cascadeID,
 		PlannerMode:  commonpb.ConversationalPlannerMode_CONVERSATIONAL_PLANNER_MODE_DEFAULT,
 		ChatModelUid: chatModelUID,
+	}
+	if toolChoice != nil {
+		req.ToolChoice = toolChoice
 	}
 	if strings.TrimSpace(systemPrompt) != "" {
 		req.Prompt = systemPrompt

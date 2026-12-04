@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -128,16 +129,25 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	sawDone, sawFinish := false, false
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			sawDone = true
 			continue
 		}
 		var chunk struct {
+			Error *struct {
+				Message string `json:"message"`
+				Code    any    `json:"code"`
+			} `json:"error"`
 			Choices []struct {
 				Delta struct {
 					Content          string `json:"content"`
@@ -158,6 +168,13 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 		if json.Unmarshal([]byte(data), &chunk) != nil {
 			continue
 		}
+		if chunk.Error != nil {
+			message := strings.TrimSpace(chunk.Error.Message)
+			if message == "" {
+				message = fmt.Sprintf("zhipu stream error (code %v)", chunk.Error.Code)
+			}
+			return providers.ChatOutcome{}, fmt.Errorf("zhipu stream: %s", message)
+		}
 		if chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 {
 			agg.usage = chunk.Usage
 		}
@@ -166,6 +183,7 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 			agg.reasoning.WriteString(choice.Delta.ReasoningContent)
 			if choice.FinishReason != "" {
 				agg.finish = choice.FinishReason
+				sawFinish = true
 			}
 			for _, call := range choice.Delta.ToolCalls {
 				state := agg.tools[call.Index]
@@ -183,6 +201,9 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 				state.args.WriteString(call.Function.Arguments)
 			}
 		}
+	}
+	if !sawDone && !sawFinish {
+		return providers.ChatOutcome{}, fmt.Errorf("zhipu stream ended without a terminal frame")
 	}
 	outcome := providers.ChatOutcome{
 		Model:            model,

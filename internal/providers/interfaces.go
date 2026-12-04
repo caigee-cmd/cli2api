@@ -123,6 +123,8 @@ type ChatOutcome struct {
 	// ReasoningLevel is the clamped reasoning level actually sent upstream,
 	// empty when the provider did not include one in the payload.
 	ReasoningLevel string
+	// InternalRetries counts same-account replays the adapter performed.
+	InternalRetries int
 }
 
 // ResolvedChat carries provider-side metadata for a stream request that the
@@ -131,6 +133,9 @@ type ResolvedChat struct {
 	// ReasoningLevel is the clamped reasoning level actually sent upstream,
 	// empty when the provider did not include one in the payload.
 	ReasoningLevel string
+	// InternalRetries counts same-account replays the adapter performed
+	// before opening this stream.
+	InternalRetries int
 }
 
 // ProviderChat executes chat for one account. Stream implementations return
@@ -341,6 +346,10 @@ type Error struct {
 	Code       string
 	Type       string
 	RetryAfter time.Duration
+	// InternalRetries counts upstream requests the adapter already replayed
+	// before returning this failure. The executor adds it to the route attempt
+	// so one route attempt does not hide several wire requests.
+	InternalRetries int
 }
 
 func (e *Error) Error() string {

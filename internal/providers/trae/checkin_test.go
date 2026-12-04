@@ -117,6 +117,9 @@ func TestCheckinAlreadyByBusinessMessage(t *testing.T) {
 }
 
 func TestCheckinClaimAlreadyRace(t *testing.T) {
+	oldNow := checkinNow
+	checkinNow = func() time.Time { return time.Date(2026, 1, 2, 12, 0, 0, 0, time.Local) }
+	defer func() { checkinNow = oldNow }()
 	client, store := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {

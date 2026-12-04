@@ -150,32 +150,32 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	return &client, nil
 }
 
-func (c *Client) do(ctx context.Context, accountID, method, rawURL string, body []byte, setHeaders func(http.Header)) ([]byte, int, error) {
+func (c *Client) do(ctx context.Context, accountID, method, rawURL string, body []byte, setHeaders func(http.Header)) ([]byte, int, http.Header, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, rawURL, reader)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	if setHeaders != nil {
 		setHeaders(req.Header)
 	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	defer resp.Body.Close()
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, resp.StatusCode, err
+		return nil, resp.StatusCode, resp.Header, err
 	}
-	return payload, resp.StatusCode, nil
+	return payload, resp.StatusCode, resp.Header, nil
 }
 
 func (c *Client) StartLogin(ctx context.Context, accountID string) (providers.LoginSession, error) {
@@ -714,12 +714,12 @@ func (c *Client) ExchangeToken(ctx context.Context, accountID string, credential
 	if err != nil {
 		return credential, err
 	}
-	payload, status, err := c.do(ctx, accountID, http.MethodPost, credential.AuthBase()+pathExchange, body, SetOAuthHeaders)
+	payload, status, headers, err := c.do(ctx, accountID, http.MethodPost, credential.AuthBase()+pathExchange, body, SetOAuthHeaders)
 	if err != nil {
 		return credential, err
 	}
 	if status >= 300 {
-		return credential, classifiedError(status, payload)
+		return credential, classifiedError(status, payload, headers)
 	}
 	return decodeExchangeCredential(credential, payload)
 }
@@ -772,7 +772,7 @@ func (c *Client) exchangeDeviceBound(ctx context.Context, accountID string, cred
 	if err != nil {
 		return credential, err
 	}
-	payload, status, err := c.do(ctx, accountID, http.MethodPost, UgHost+pathExchangeCode, body, func(h http.Header) {
+	payload, status, headers, err := c.do(ctx, accountID, http.MethodPost, UgHost+pathExchangeCode, body, func(h http.Header) {
 		SetOAuthHeaders(h)
 		if credential.AccessToken != "" {
 			h.Set("Authorization", "Cloud-IDE-JWT "+credential.AccessToken)
@@ -785,7 +785,7 @@ func (c *Client) exchangeDeviceBound(ctx context.Context, accountID string, cred
 	if status >= 300 {
 		// Log the verdict, never the payload: it carries token material.
 		log.Printf("trae: bound exchange rejected account=%s status=%d code=%s", accountID, status, firstNonEmpty(extractMetadataCode(payload), extractCode(string(payload))))
-		return credential, classifiedError(status, payload)
+		return credential, classifiedError(status, payload, headers)
 	}
 	log.Printf("trae: bound exchange accepted account=%s", accountID)
 	return decodeExchangeCredential(credential, payload)
@@ -866,8 +866,9 @@ func (c *Client) ExchangeAuthCode(ctx context.Context, accountID string, credent
 	}
 	var payload []byte
 	var status int
+	var headers http.Header
 	for i, host := range hosts {
-		payload, status, err = c.do(ctx, accountID, http.MethodPost, host+pathExchangeCode, body, SetOAuthHeaders)
+		payload, status, headers, err = c.do(ctx, accountID, http.MethodPost, host+pathExchangeCode, body, SetOAuthHeaders)
 		if err != nil {
 			log.Printf("trae: ExchangeAuthCode request failed account=%s host=%s: %v", accountID, host, err)
 			return credential, err
@@ -878,11 +879,11 @@ func (c *Client) ExchangeAuthCode(ctx context.Context, accountID string, credent
 		// Log status and the extracted error code only — never the raw payload.
 		log.Printf("trae: ExchangeAuthCode upstream error account=%s host=%s status=%d code=%s", accountID, host, status, firstNonEmpty(extractMetadataCode(payload), extractCode(string(payload))))
 		if i == len(hosts)-1 || !isInvalidParameter(status, payload) {
-			return credential, classifiedError(status, payload)
+			return credential, classifiedError(status, payload, headers)
 		}
 	}
 	if status >= 300 {
-		return credential, classifiedError(status, payload)
+		return credential, classifiedError(status, payload, headers)
 	}
 	credential, err = decodeExchangeCredential(credential, payload)
 	if err != nil {
@@ -905,7 +906,7 @@ func (c *Client) GetUserInfo(ctx context.Context, accountID string, credential C
 	if err != nil {
 		return userInfo{}, err
 	}
-	payload, status, err := c.do(ctx, accountID, http.MethodPost, credential.AuthBase()+pathUserInfo, body, func(h http.Header) {
+	payload, status, headers, err := c.do(ctx, accountID, http.MethodPost, credential.AuthBase()+pathUserInfo, body, func(h http.Header) {
 		SetOAuthHeaders(h)
 		if credential.AccessToken != "" {
 			h.Set("X-Cloudide-Token", credential.AccessToken)
@@ -915,7 +916,7 @@ func (c *Client) GetUserInfo(ctx context.Context, accountID string, credential C
 		return userInfo{}, err
 	}
 	if status >= 300 {
-		return userInfo{}, classifiedError(status, payload)
+		return userInfo{}, classifiedError(status, payload, headers)
 	}
 	var env struct {
 		Result struct {
@@ -1012,13 +1013,13 @@ func (c *Client) fetchCatalogScene(ctx context.Context, accountID string, creden
 	if err != nil {
 		return nil, err
 	}
-	payload, status, err := c.do(ctx, accountID, http.MethodPost, credential.ChatBase()+pathModels, body,
+	payload, status, headers, err := c.do(ctx, accountID, http.MethodPost, credential.ChatBase()+pathModels, body,
 		func(h http.Header) { SetCatalogHeaders(h, credential) })
 	if err != nil {
 		return nil, err
 	}
 	if status >= 300 {
-		return nil, classifiedError(status, payload)
+		return nil, classifiedError(status, payload, headers)
 	}
 	out, err := parseCatalogModels(payload, function)
 	if err != nil {
@@ -1084,6 +1085,9 @@ func (c *Client) chatRequest(ctx context.Context, credential Credential, req tra
 		"temperature": req.Temperature,
 		"tools":       req.Tools,
 		"tool_choice": req.ToolChoice,
+	}
+	if req.ParallelToolCalls != nil {
+		body["parallel_tool_calls"] = *req.ParallelToolCalls
 	}
 	if len(req.ResponseFormat) > 0 && string(req.ResponseFormat) != "null" {
 		body["response_format"] = json.RawMessage(req.ResponseFormat)
@@ -1162,7 +1166,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode >= 300 {
-		return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
+		return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body, resp.Header)
 	}
 	aggregate, err := Aggregate(bytes.NewReader(body))
 	if err != nil {
@@ -1197,7 +1201,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
-		return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
+		return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body, resp.Header)
 	}
 	streamResp, err := rewriteSoloStream(resp.Body, req.Model)
 	if err != nil {
@@ -1260,8 +1264,14 @@ func outcomeFromAggregate(aggregate map[string]any, fallbackModel string) (provi
 	return out, nil
 }
 
-func classifiedError(status int, body []byte) error {
-	return wrapClassified(Classify(status, string(body)), extractCode(string(body)))
+func classifiedError(status int, body []byte, headers ...http.Header) error {
+	out := wrapClassified(Classify(status, string(body)), extractCode(string(body)))
+	if pe, ok := out.(*providers.Error); ok && len(headers) > 0 {
+		if hint := providers.ParseRetryAfterHeader(headers[0].Get("Retry-After")); hint > 0 {
+			pe.RetryAfter = hint
+		}
+	}
+	return out
 }
 
 // isInvalidParameter reports the upstream's "无效参数" rejection (code 10101).
@@ -1430,13 +1440,13 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 }
 
 func (c *Client) UserEntUsage(ctx context.Context, accountID string, credential Credential) (general, work entitlementBucket, err error) {
-	body, status, err := c.do(ctx, accountID, http.MethodPost, credential.BillingBase()+pathEntUsage, []byte("{}"),
+	body, status, headers, err := c.do(ctx, accountID, http.MethodPost, credential.BillingBase()+pathEntUsage, []byte("{}"),
 		func(h http.Header) { SetUgHeaders(h, credential) })
 	if err != nil {
 		return entitlementBucket{}, entitlementBucket{}, err
 	}
 	if status >= 300 {
-		return entitlementBucket{}, entitlementBucket{}, classifiedError(status, body)
+		return entitlementBucket{}, entitlementBucket{}, classifiedError(status, body, headers)
 	}
 	general, work = parseEntitlementBuckets(body)
 	if general.total == 0 && general.remain == 0 && general.used == 0 && work.total == 0 && work.remain == 0 && work.used == 0 {
@@ -1567,25 +1577,25 @@ func int64FromAny(value any) int64 {
 }
 
 func (c *Client) checkinStatusBody(ctx context.Context, accountID string, credential Credential) ([]byte, error) {
-	body, status, err := c.do(ctx, accountID, http.MethodPost, credential.BillingBase()+pathCheckinStatus, checkinReqSourceBody(credential),
+	body, status, headers, err := c.do(ctx, accountID, http.MethodPost, credential.BillingBase()+pathCheckinStatus, checkinReqSourceBody(credential),
 		func(h http.Header) { SetUgHeaders(h, credential) })
 	if err != nil {
 		return nil, err
 	}
 	if status >= 300 {
-		return nil, classifiedError(status, body)
+		return nil, classifiedError(status, body, headers)
 	}
 	return body, nil
 }
 
 func (c *Client) CheckinClaim(ctx context.Context, accountID string, credential Credential) ([]byte, error) {
-	body, status, err := c.do(ctx, accountID, http.MethodPost, credential.BillingBase()+pathCheckinClaim, checkinReqSourceBody(credential),
+	body, status, headers, err := c.do(ctx, accountID, http.MethodPost, credential.BillingBase()+pathCheckinClaim, checkinReqSourceBody(credential),
 		func(h http.Header) { SetUgHeaders(h, credential) })
 	if err != nil {
 		return nil, err
 	}
 	if status >= 300 {
-		return nil, classifiedError(status, body)
+		return nil, classifiedError(status, body, headers)
 	}
 	return body, nil
 }

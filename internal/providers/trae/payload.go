@@ -145,7 +145,9 @@ func normalizeTools(obj map[string]any) {
 	normalized, err := translate.NormalizeOpenAITools(encoded)
 	if err != nil || len(normalized) == 0 {
 		delete(obj, "tools")
-		delete(obj, "tool_choice")
+		if choice, ok := obj["tool_choice"].(string); ok && strings.EqualFold(strings.TrimSpace(choice), "auto") {
+			delete(obj, "tool_choice")
+		}
 		return
 	}
 	var list []any
