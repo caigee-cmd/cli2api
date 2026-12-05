@@ -32,9 +32,9 @@ func snapshotFromUsage(usage usageLimits, at time.Time) providers.OverageSnapsho
 		snap.Capability = strings.TrimSpace(usage.SubscriptionInfo.OverageCapability)
 	}
 	if credit := creditBreakdown(usage.UsageBreakdownList); credit != nil && overageFigures(*credit) {
-		snap.Cap = credit.OverageCap
+		snap.Cap = credit.overageCap()
 		snap.Rate = credit.OverageRate
-		snap.Current = credit.CurrentOverages
+		snap.Current = credit.currentOverages()
 		return snap
 	}
 	for i := range usage.UsageBreakdownList {
@@ -42,16 +42,16 @@ func snapshotFromUsage(usage usageLimits, at time.Time) providers.OverageSnapsho
 		if !overageFigures(*item) {
 			continue
 		}
-		snap.Cap = item.OverageCap
+		snap.Cap = item.overageCap()
 		snap.Rate = item.OverageRate
-		snap.Current = item.CurrentOverages
+		snap.Current = item.currentOverages()
 		break
 	}
 	return snap
 }
 
 func overageFigures(item usageBreakdown) bool {
-	return item.OverageCap > 0 || item.OverageRate > 0 || item.CurrentOverages > 0
+	return item.overageCap() > 0 || item.OverageRate > 0 || item.currentOverages() > 0
 }
 
 // FetchOverage reads the user-level overage switch from AWS Q getUsageLimits.

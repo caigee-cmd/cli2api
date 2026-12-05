@@ -233,3 +233,24 @@ func TestQuotaSnapshotCarriesOverageSwitch(t *testing.T) {
 		t.Fatalf("overage = %+v", quota.Overage)
 	}
 }
+
+func TestSnapshotReadsPrecisionOnlyOverageFigures(t *testing.T) {
+	raw := `{
+		"overageConfiguration": {"overageStatus": "ENABLED"},
+		"subscriptionInfo": {"overageCapability": "OVERAGE_CAPABLE"},
+		"usageBreakdownList": [{
+			"resourceType": "CREDIT",
+			"overageRate": 0.04,
+			"overageCapWithPrecision": 200,
+			"currentOveragesWithPrecision": 80.5
+		}]
+	}`
+	var usage usageLimits
+	if err := json.Unmarshal([]byte(raw), &usage); err != nil {
+		t.Fatal(err)
+	}
+	snap := snapshotFromUsage(usage, time.Now())
+	if snap.Cap != 200 || snap.Rate != 0.04 || snap.Current != 80.5 {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+}
