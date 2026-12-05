@@ -1,0 +1,242 @@
+package custom
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/translate"
+)
+
+// ChatStream sends the request to the account's endpoint and returns an
+// OpenAI chat-completions SSE body. Anthropic and Responses upstreams are
+// translated on the fly, so one gateway dialect reaches every client.
+func (c *Client) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	upstream, protocol, model, err := c.doChat(ctx, accountID, req)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	if protocol == translate.UpstreamOpenAI {
+		normalized, err := ensureChatSSE(upstream, model)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		return normalized, providers.ResolvedChat{}, nil
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		defer upstream.Body.Close()
+		defer pw.Close()
+		if err := translate.RelayUpstreamStream(pw, upstream.Body, protocol, model); err != nil {
+			_ = pw.CloseWithError(err)
+		}
+	}()
+	return &http.Response{
+		StatusCode:    http.StatusOK,
+		Status:        "200 OK",
+		Header:        http.Header{"Content-Type": []string{"text/event-stream"}, "Cache-Control": []string{"no-cache"}},
+		Body:          pr,
+		ContentLength: -1,
+		Request:       upstream.Request,
+	}, providers.ResolvedChat{}, nil
+}
+
+// ChatNonStream forces a stream and collects it, so usage and tool-call
+// assembly share one path across all three upstream protocols.
+func (c *Client) ChatNonStream(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
+	upstream, protocol, model, err := c.doChat(ctx, accountID, req)
+	if err != nil {
+		return providers.ChatOutcome{}, err
+	}
+	var reader io.Reader
+	if protocol == translate.UpstreamOpenAI {
+		normalized, err := ensureChatSSE(upstream, model)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		defer normalized.Body.Close()
+		reader = normalized.Body
+	} else {
+		defer upstream.Body.Close()
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			if err := translate.RelayUpstreamStream(pw, upstream.Body, protocol, model); err != nil {
+				_ = pw.CloseWithError(err)
+			}
+		}()
+		defer pr.Close()
+		reader = pr
+	}
+	outcome, err := collectChatSSE(reader, model)
+	if err != nil {
+		return providers.ChatOutcome{}, err
+	}
+	outcome.UsageSource = "upstream"
+	return outcome, nil
+}
+
+func (c *Client) doChat(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, translate.UpstreamProtocol, string, error) {
+	credential, err := c.credential(ctx, accountID)
+	if err != nil {
+		return nil, "", "", err
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		if known, ok := c.onlyModel(accountID); ok {
+			model = known
+		}
+	}
+	if model == "" {
+		return nil, "", "", newProviderError(400, "custom model is required")
+	}
+	protocol, upstreamModel, err := resolveRoute(credential, model)
+	if err != nil {
+		return nil, "", "", err
+	}
+	payload, err := translate.BuildUpstreamBody(protocol, req, upstreamModel)
+	if err != nil {
+		return nil, "", "", err
+	}
+	base, err := credential.BaseURLValue()
+	if err != nil {
+		return nil, "", "", err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, joinEndpoint(base, endpointPath(protocol)), bytes.NewReader(payload))
+	if err != nil {
+		return nil, "", "", err
+	}
+	applyAuthHeaders(httpReq.Header, credential, protocol)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream, application/json")
+	httpReq.Header.Set("User-Agent", UserAgent)
+	client, err := c.httpClient(ctx, accountID)
+	if err != nil {
+		return nil, "", "", err
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, "", "", &providers.Error{Kind: accounts.KindUnavailable, Status: http.StatusBadGateway, Message: err.Error()}
+	}
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		return nil, "", "", newProviderError(resp.StatusCode, string(body))
+	}
+	return resp, protocol, upstreamModel, nil
+}
+
+// onlyModel keeps a chat working when the caller sent no model, but only
+// when a manual catalog names exactly one.
+func (c *Client) onlyModel(accountID string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.catalogs[accountID]
+	if !ok || len(entry.models) != 1 {
+		return "", false
+	}
+	return entry.models[0].NativeModel, true
+}
+
+func endpointPath(protocol translate.UpstreamProtocol) string {
+	switch protocol {
+	case translate.UpstreamAnthropic:
+		return pathMessages
+	case translate.UpstreamResponses:
+		return pathResponses
+	default:
+		return pathChat
+	}
+}
+
+// resolveRoute returns the wire and the upstream model id. An explicit
+// protocol forwards the id untouched. In auto mode a prefix
+// (anthropic/, responses/, openai/) picks the wire and is stripped, so one
+// endpoint can mix dialects.
+func resolveRoute(credential Credential, model string) (translate.UpstreamProtocol, string, error) {
+	id := stripProviderPrefix(model)
+	protocol, err := NormalizeProtocol(credential.Protocol)
+	if err != nil {
+		return "", "", err
+	}
+	if protocol == ProtocolAuto {
+		lower := strings.ToLower(id)
+		protocol = ProtocolOpenAI
+		for _, prefix := range []string{ProtocolAnthropic, ProtocolResponses, ProtocolOpenAI} {
+			if strings.HasPrefix(lower, prefix+"/") {
+				protocol = prefix
+				id = strings.TrimSpace(id[len(prefix)+1:])
+				break
+			}
+		}
+	}
+	if strings.TrimSpace(id) == "" {
+		return "", "", newProviderError(400, "custom model is required")
+	}
+	switch protocol {
+	case ProtocolAnthropic:
+		return translate.UpstreamAnthropic, id, nil
+	case ProtocolResponses:
+		return translate.UpstreamResponses, id, nil
+	default:
+		return translate.UpstreamOpenAI, id, nil
+	}
+}
+
+func stripProviderPrefix(model string) string {
+	trimmed := strings.TrimSpace(model)
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{"custom/", "custom-api/", "custom/auto/"} {
+		if strings.HasPrefix(lower, prefix) {
+			return strings.TrimSpace(trimmed[len(prefix):])
+		}
+	}
+	return trimmed
+}
+
+func applyAuthHeaders(header http.Header, credential Credential, protocol translate.UpstreamProtocol) {
+	key := strings.TrimSpace(credential.APIKey)
+	if key == "" {
+		return
+	}
+	header.Set("Authorization", "Bearer "+key)
+	if protocol == translate.UpstreamAnthropic {
+		header.Set(headerAPIKey, key)
+		header.Set(headerAnthropicVersion, anthropicVersion)
+	}
+}
+
+// ensureChatSSE turns a non-streaming Chat Completions JSON body into the SSE
+// dialect the gateway relays. An upstream event stream is returned as-is.
+func ensureChatSSE(resp *http.Response, model string) (*http.Response, error) {
+	if resp == nil {
+		return nil, newProviderError(502, "custom upstream returned no response")
+	}
+	ctype := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ctype, "text/event-stream") {
+		return resp, nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(trimmed, "data:") {
+		resp.Body = io.NopCloser(strings.NewReader(trimmed + "\n"))
+		resp.Header.Set("Content-Type", "text/event-stream")
+		return resp, nil
+	}
+	sse, err := jsonCompletionToSSE(raw, model)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(sse))
+	resp.Header.Set("Content-Type", "text/event-stream")
+	resp.ContentLength = -1
+	return resp, nil
+}
