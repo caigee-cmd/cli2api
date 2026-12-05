@@ -25,6 +25,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providers/codearts"
 	"github.com/caigee-cmd/cli2api/internal/providers/codex"
 	"github.com/caigee-cmd/cli2api/internal/providers/command"
+	"github.com/caigee-cmd/cli2api/internal/providers/custom"
 	"github.com/caigee-cmd/cli2api/internal/providers/devin"
 	"github.com/caigee-cmd/cli2api/internal/providers/doubaowork"
 	"github.com/caigee-cmd/cli2api/internal/providers/kimi"
@@ -145,6 +146,7 @@ func New(cfg config.Config) *App {
 	providerReg.Register(meta.NewClient(store).Adapter())
 	providerReg.Register(doubaowork.NewClient(store).Adapter())
 	providerReg.Register(opencode.NewClient(store).Adapter())
+	providerReg.Register(custom.NewClient(store).Adapter())
 	qoderClient := qoder.NewClient()
 	qoderClient.Bind(manager.AccountURL, manager.ProxyAPIKey)
 	qoderClient.SetDirect(qoder.NewDirect(store, func(ctx context.Context, accountID string) (string, error) {
