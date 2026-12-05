@@ -37,18 +37,36 @@ type usageLimits struct {
 }
 
 type usageBreakdown struct {
-	ResourceType              string         `json:"resourceType"`
-	CurrentUsage              float64        `json:"currentUsage"`
-	CurrentUsageWithPrecision *float64       `json:"currentUsageWithPrecision"`
-	UsageLimit                float64        `json:"usageLimit"`
-	UsageLimitWithPrecision   *float64       `json:"usageLimitWithPrecision"`
-	Currency                  string         `json:"currency"`
-	Unit                      string         `json:"unit"`
-	OverageCap                float64        `json:"overageCap"`
-	OverageRate               float64        `json:"overageRate"`
-	CurrentOverages           float64        `json:"currentOverages"`
-	FreeTrialInfo             *freeTrialInfo `json:"freeTrialInfo"`
-	Bonuses                   []bonusInfo    `json:"bonuses"`
+	ResourceType              string   `json:"resourceType"`
+	CurrentUsage              float64  `json:"currentUsage"`
+	CurrentUsageWithPrecision *float64 `json:"currentUsageWithPrecision"`
+	UsageLimit                float64  `json:"usageLimit"`
+	UsageLimitWithPrecision   *float64 `json:"usageLimitWithPrecision"`
+	Currency                  string   `json:"currency"`
+	Unit                      string   `json:"unit"`
+	OverageCap                float64  `json:"overageCap"`
+	OverageRate               float64  `json:"overageRate"`
+	CurrentOverages           float64  `json:"currentOverages"`
+	// Kiro can state the overage figures only as *WithPrecision, with no plain
+	// key at all. Reading just the plain keys leaves the billed amount at 0.
+	OverageCapWithPrecision      *float64       `json:"overageCapWithPrecision"`
+	CurrentOveragesWithPrecision *float64       `json:"currentOveragesWithPrecision"`
+	FreeTrialInfo                *freeTrialInfo `json:"freeTrialInfo"`
+	Bonuses                      []bonusInfo    `json:"bonuses"`
+}
+
+func (b usageBreakdown) overageCap() float64 {
+	if b.OverageCapWithPrecision != nil {
+		return *b.OverageCapWithPrecision
+	}
+	return b.OverageCap
+}
+
+func (b usageBreakdown) currentOverages() float64 {
+	if b.CurrentOveragesWithPrecision != nil {
+		return *b.CurrentOveragesWithPrecision
+	}
+	return b.CurrentOverages
 }
 
 func (b usageBreakdown) used() float64 {
