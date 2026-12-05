@@ -239,7 +239,7 @@ export function ProviderSettingsModal({
                     )}
                   </div>
                 </FormRow>
-                <FormRow label={t('proxyUrl')} hint={t('proxyUrlHint')}>
+                <FormRow label={t('proxyUrl')} hint={t('providerProxyUrlHint')}>
                   <Input
                     value={proxyUrl}
                     onChange={(event) => setProxyUrl(event.target.value)}

@@ -13,13 +13,14 @@ type Props = {
   busy: boolean
   t: Translate
   onClose: () => void
-  onSave: (input: { name: string; max_inflight: number; priority: number }) => Promise<void>
+  onSave: (input: { name: string; max_inflight: number; priority: number; proxy_url: string }) => Promise<void>
 }
 
 export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
   const [name, setName] = useState(account?.name || '')
   const [maxInFlight, setMaxInFlight] = useState<number>(account?.max_inflight ?? 4)
   const [priority, setPriority] = useState<number>(account?.priority ?? 50)
+  const [proxyUrl, setProxyUrl] = useState(account?.proxy_url || '')
   const [error, setError] = useState('')
 
   const title = t('editAccountTitle', { name: account?.name || account?.id || '' })
@@ -42,7 +43,7 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
     }
     setError('')
     try {
-      await onSave({ name: trimmed, max_inflight: maxInFlight, priority })
+      await onSave({ name: trimmed, max_inflight: maxInFlight, priority, proxy_url: proxyUrl.trim() })
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -109,6 +110,15 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
                       <NumberField.IncrementButton />
                     </NumberField.Group>
                   </NumberField>
+                </FormRow>
+                <FormRow label={t('proxyUrl')} hint={t('accountProxyUrlHint')}>
+                  <Input
+                    value={proxyUrl}
+                    onChange={(event) => setProxyUrl(event.target.value)}
+                    placeholder={account?.inherited_proxy_url || t('proxyUrlPlaceholder')}
+                    aria-label={t('proxyUrl')}
+                    disabled={busy}
+                  />
                 </FormRow>
                 <FormRow label={t('priority')} hint={t('priorityHint')}>
                   <NumberField

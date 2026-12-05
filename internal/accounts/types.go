@@ -54,7 +54,14 @@ type Account struct {
 	WorkBuddyCheckinTime string `json:"workbuddy_checkin_time"`
 	AutoCheckin          bool   `json:"auto_checkin"`
 	CheckinTime          string `json:"checkin_time"`
-	ProxyURL             string `json:"-"`
+	// ProxyURL is the effective egress after a provider policy overlay. An
+	// empty stored value inherits the provider proxy. Callers of Get and List
+	// see that effective value; it is not written back to the row.
+	ProxyURL string `json:"-"`
+	// StoredProxyURL is the account's own proxy column. Empty means inherit.
+	// ApplyProviderPolicy does not change it, so the console can edit the
+	// override without pinning the inherited provider proxy.
+	StoredProxyURL string `json:"-"`
 	// LastCheckin* are display-only WorkBuddy ops results.
 	LastCheckinAt     string `json:"last_checkin_at,omitempty"`
 	LastCheckinMsg    string `json:"last_checkin_msg,omitempty"`
@@ -184,8 +191,12 @@ type AccountView struct {
 	// OverageWritable is set for Kiro. False means this login cannot name a
 	// profile, so the console keeps the switch disabled. Nil means the
 	// provider has no overage switch.
-	OverageWritable *bool  `json:"overage_writable,omitempty"`
-	ProxyURL        string `json:"proxy_url,omitempty"`
+	OverageWritable *bool `json:"overage_writable,omitempty"`
+	// ProxyURL is this account's saved override, redacted. Empty inherits.
+	ProxyURL string `json:"proxy_url,omitempty"`
+	// InheritedProxyURL is the provider proxy used when ProxyURL is empty,
+	// redacted. Empty means the next fallback is the global proxy.
+	InheritedProxyURL string `json:"inherited_proxy_url,omitempty"`
 }
 
 type ProviderModelSetting struct {

@@ -40,7 +40,10 @@ func (h *Handler) HandleModelsAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := h.decorateModels(r.Context(), h.filterModels(r, models))
-	if h.crossProviderPoolOn() && h.Control != nil {
+	// keep_members is the dispatch-group editor. The public list hides every
+	// provider row whose id is already an aggregation member, so a seat could
+	// not pick that same id on a different provider. The editor still needs it.
+	if h.crossProviderPoolOn() && h.Control != nil && r.URL.Query().Get("keep_members") != "1" {
 		data = control.MergeAggregationModels(r.Context(), h.Control.Aggregations, data)
 	}
 	if !h.crossProviderPoolOn() {

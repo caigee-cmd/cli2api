@@ -5,11 +5,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
+
+// fillAccountProxyView publishes the saved override separately from the
+// provider proxy it inherits. The edit form must not display the inherited
+// value as if the account had saved it.
+func fillAccountProxyView(view *AccountView, account Account) {
+	view.ProxyURL = proxyutil.Redact(account.StoredProxyURL)
+	if strings.TrimSpace(account.StoredProxyURL) == "" {
+		view.InheritedProxyURL = proxyutil.Redact(account.ProxyURL)
+	}
+}
 
 // Process start/stop/sync helpers used by control.Accounts. Persistence and
 // enable/import order live in control; these methods only mutate processes and
@@ -196,7 +207,8 @@ func (m *Manager) AccountView(ctx context.Context, id string) (AccountView, erro
 	if err != nil {
 		return AccountView{}, err
 	}
-	view := AccountView{Account: account, Quota: account.Quota, ProxyURL: proxyutil.Redact(account.ProxyURL)}
+	view := AccountView{Account: account, Quota: account.Quota}
+	fillAccountProxyView(&view, account)
 	if item, ok := m.pool.ByID(account.ID); ok {
 		view.Ready = item.Ready == nil || *item.Ready
 		view.Hot = item.Hot != nil && *item.Hot
@@ -236,7 +248,8 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 	}
 	views := make([]AccountView, 0, len(stored))
 	for _, account := range stored {
-		view := AccountView{Account: account, Quota: account.Quota, ProxyURL: proxyutil.Redact(account.ProxyURL)}
+		view := AccountView{Account: account, Quota: account.Quota}
+		fillAccountProxyView(&view, account)
 		if item, ok := m.pool.ByID(account.ID); ok {
 			view.Ready = item.Ready == nil || *item.Ready
 			view.Hot = item.Hot != nil && *item.Hot

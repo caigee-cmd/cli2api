@@ -136,7 +136,7 @@ export function ModelPoolEditorPage() {
         const [aggResult, providerResult, modelResult, accountResult] = await Promise.all([
           fetchAggregations(),
           fetchProviders(),
-          fetchModels(undefined, false, 'regional'),
+          fetchModels(undefined, false, 'regional', { keepMembers: true }),
           fetchAccounts(),
         ])
         if (cancelled) return

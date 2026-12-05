@@ -118,9 +118,9 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 		return accounts.Account{}, err
 	}
 	if hasPolicy {
-		// Provider policy owns these fields. Leave the account row at its
-		// account-scoped defaults; Get/List overlay the policy at read time.
-		input.ProxyURL = ""
+		// Provider policy owns these fields. A proxy on the create payload is
+		// the account override and stays on the row; Get/List fill an empty
+		// proxy from the policy without writing that fallback back.
 		input.CreditFloor = nil
 		input.PercentFloor = nil
 		input.DropSystemPrompt = nil
@@ -190,6 +190,7 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 		CheckinTime:          override,
 		CheckinAutoTime:      checkinAutoTime,
 		ProxyURL:             strings.TrimSpace(input.ProxyURL),
+		StoredProxyURL:       strings.TrimSpace(input.ProxyURL),
 		Status:               "offline",
 		CreatedAt:            now,
 		UpdatedAt:            now,
@@ -276,6 +277,8 @@ func scanAccount(row rowScanner) (accounts.Account, error) {
 	if err != nil {
 		return accounts.Account{}, err
 	}
+	account.ProxyURL = strings.TrimSpace(account.ProxyURL)
+	account.StoredProxyURL = account.ProxyURL
 	if creditFloor.Valid {
 		value := creditFloor.Float64
 		account.CreditFloor = &value
@@ -480,12 +483,12 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 	account.UpdatedAt = time.Now().UTC()
 	var result sql.Result
 	if hasPolicy {
-		// Never touch provider-owned columns when the provider policy owns them.
-		// The raw values may be legacy materialized data; leave them inert.
+		// Leave provider-owned columns inert, except proxy_url. That column is
+		// the account override; an empty value inherits the policy at read time.
 		result, err = s.db.ExecContext(ctx, `
-	UPDATE accounts SET name = ?, enabled = ?, max_inflight = ?, priority = ?, workbuddy_auto_checkin = ?, updated_at = ?, auto_checkin = ?
+	UPDATE accounts SET name = ?, enabled = ?, max_inflight = ?, priority = ?, workbuddy_auto_checkin = ?, proxy_url = ?, updated_at = ?, auto_checkin = ?
 	WHERE id = ?`, account.Name, account.Enabled, account.MaxInFlight, account.Priority,
-			account.WorkBuddyAutoCheckin, formatTime(account.UpdatedAt), account.AutoCheckin, account.ID)
+			account.WorkBuddyAutoCheckin, account.ProxyURL, formatTime(account.UpdatedAt), account.AutoCheckin, account.ID)
 	} else {
 		result, err = s.db.ExecContext(ctx, `
 	UPDATE accounts SET name = ?, enabled = ?, max_inflight = ?, priority = ?, credit_floor = ?, percent_floor = ?, drop_system_prompt = ?,

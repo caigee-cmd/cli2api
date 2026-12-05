@@ -53,6 +53,12 @@ var quotaMarkers = []string{
 	"insufficient balance",
 	"余额不足",
 	"积分不足",
+	// TM.00001050 is the credit-exhausted business error ("您的积分已耗尽").
+	// It is often an HTTP 400, which would otherwise look like a bad request
+	// and leave the account in rotation. TM.00001041 stays a rate limit.
+	"tm.00001050",
+	"积分已耗尽",
+	"积分耗尽",
 }
 
 var rateLimitMarkers = []string{
