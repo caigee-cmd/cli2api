@@ -26,7 +26,7 @@ func rewriteStream(upstream *http.Response, model string) *http.Response {
 			toolIndex:  map[string]int{},
 			deltasSeen: map[string]bool{},
 		}
-		err := streamEvents(upstream.Body, writer.handle)
+		err := streamEventsObserved(upstream.Body, &writer.stats, writer.handle)
 		if err != nil {
 			_ = pw.CloseWithError(err)
 			return
@@ -60,6 +60,7 @@ type sseWriter struct {
 	toolIndex        map[string]int
 	deltasSeen       map[string]bool
 	usage            map[string]any
+	stats            streamStats
 }
 
 func (w *sseWriter) handle(event generateEvent) error {
@@ -207,7 +208,11 @@ func (w *sseWriter) writeChunk(delta map[string]any, finish string, usage any) e
 
 func (w *sseWriter) finish() error {
 	if !w.sawTerminalEvent {
-		return newProviderError(502, "command code stream ended before a terminal event")
+		// Nothing else on this stream says the answer completed, and the bytes
+		// already relayed cannot be recalled. Report the cut instead of
+		// synthesizing a normal stop, which strict clients would read as a
+		// finished answer.
+		return newStreamTruncatedError(w.stats.describe())
 	}
 	if !w.roleSent {
 		w.roleSent = true

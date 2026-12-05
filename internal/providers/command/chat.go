@@ -140,6 +140,7 @@ type aggregate struct {
 	finishReason     string
 	sawTerminalEvent bool
 	sawError         error
+	stats            streamStats
 }
 
 func newAggregate() *aggregate {
@@ -227,7 +228,7 @@ func (a *aggregate) toolCalls() []map[string]any {
 
 func aggregateResponse(body io.Reader, model string) (providers.ChatOutcome, error) {
 	agg := newAggregate()
-	if err := streamEvents(body, func(event generateEvent) error {
+	if err := streamEventsObserved(body, &agg.stats, func(event generateEvent) error {
 		agg.apply(event)
 		return nil
 	}); err != nil {
@@ -237,7 +238,7 @@ func aggregateResponse(body io.Reader, model string) (providers.ChatOutcome, err
 		return providers.ChatOutcome{}, agg.sawError
 	}
 	if !agg.sawTerminalEvent {
-		return providers.ChatOutcome{}, newProviderError(502, "command code stream ended before a terminal event")
+		return providers.ChatOutcome{}, newStreamTruncatedError(agg.stats.describe())
 	}
 	return outcomeFromAggregate(agg, model), nil
 }
