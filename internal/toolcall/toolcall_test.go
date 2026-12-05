@@ -145,8 +145,14 @@ func TestReducerRequiredChoiceViolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := reducer.Finish("done")
-	if err == nil || result.Status != TurnInvalid {
-		t.Fatalf("result=%+v err=%v", result, err)
+	if err != nil {
+		t.Fatalf("required-choice gap must stay deliverable: %v", err)
+	}
+	if result.Status != TurnCompleted {
+		t.Fatalf("status = %v", result.Status)
+	}
+	if len(result.Diagnostics) == 0 || !strings.Contains(result.Diagnostics[0], "required") {
+		t.Fatalf("diagnostics = %+v", result.Diagnostics)
 	}
 }
 
@@ -157,8 +163,14 @@ func TestReducerNoneChoiceViolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := reducer.Finish("done")
-	if err == nil || result.Status != TurnInvalid {
-		t.Fatalf("result=%+v err=%v", result, err)
+	if err != nil {
+		t.Fatalf("none-choice violation must stay deliverable: %v", err)
+	}
+	if result.Status != TurnToolCalls || len(result.Calls) != 1 {
+		t.Fatalf("result = %+v", result)
+	}
+	if len(result.Diagnostics) == 0 || !strings.Contains(strings.Join(result.Diagnostics, " "), "none") {
+		t.Fatalf("diagnostics = %+v", result.Diagnostics)
 	}
 }
 
@@ -185,18 +197,54 @@ func TestReducerRejectsLengthFinishEvenWhenArgumentsParse(t *testing.T) {
 	}
 }
 
-func TestReducerRejectsUnsolicitedCallsWhenRequestDeclaresNoTools(t *testing.T) {
+func TestReducerDeliversUnsolicitedCallWhenRequestDeclaresNoTools(t *testing.T) {
 	reducer := NewReducer(Request{})
 	if _, err := reducer.Absorb(ChatDelta{ToolCalls: []ChatToolDelta{{ID: "call_1", Name: "read_file", Arguments: `{"path":"a"}`}}, FinishReason: "tool_calls"}); err != nil {
 		t.Fatal(err)
 	}
 	result, err := reducer.Finish("done")
-	if err == nil || result.Status != TurnInvalid {
-		t.Fatalf("result=%+v err=%v", result, err)
+	if err != nil {
+		t.Fatalf("undeclared call must stay deliverable: %v", err)
+	}
+	if len(result.Calls) != 1 || result.Calls[0].Note == "" {
+		t.Fatalf("result = %+v", result)
 	}
 	out := RenderChat(result)
-	if out.FinishReason != "error" || len(out.Calls) != 0 {
-		t.Fatalf("undeclared call rendered: %+v", out)
+	if len(out.Calls) != 1 || out.Calls[0].Name != "read_file" {
+		t.Fatalf("rendered = %+v", out)
+	}
+}
+
+func TestReducerDeliversUndeclaredToolWithNote(t *testing.T) {
+	request, _ := ParseRequest(ProtocolChat, json.RawMessage(`[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]`), nil, nil, RepairSafe)
+	reducer := NewReducer(request)
+	if _, err := reducer.Absorb(ChatDelta{ToolCalls: []ChatToolDelta{{ID: "call_1", Name: "send_message", Arguments: `{"to":"x"}`}}, FinishReason: "tool_calls"}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := reducer.Finish("done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Calls) != 1 || !strings.Contains(result.Calls[0].Note, "not declared") {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestReducerDeliversSchemaMismatchWithNote(t *testing.T) {
+	request, _ := ParseRequest(ProtocolChat, json.RawMessage(`[{"type":"function","function":{"name":"run_code","parameters":{"type":"object","properties":{"description":{"type":"string"}},"required":["description"]}}}]`), nil, nil, RepairSafe)
+	reducer := NewReducer(request)
+	if _, err := reducer.Absorb(ChatDelta{ToolCalls: []ChatToolDelta{{ID: "call_1", Name: "run_code", Arguments: `{"code":"ls"}`}}, FinishReason: "tool_calls"}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := reducer.Finish("done")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Calls) != 1 || !strings.Contains(result.Calls[0].Note, "schema") {
+		t.Fatalf("result = %+v", result)
+	}
+	if string(result.Calls[0].Arguments) != `{"code":"ls"}` {
+		t.Fatalf("args = %s", result.Calls[0].Arguments)
 	}
 }
 

@@ -86,19 +86,31 @@ func TestNativeTerminalHonorsChoiceAndParallelConstraints(t *testing.T) {
 	parallel := false
 	request := nativeTestRequest(t, `[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`, "", &parallel)
 	two := `[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},{"id":"fc_2","type":"function_call","call_id":"call_2","name":"lookup","arguments":"{}"}]`
-	if err := ValidateNativeResponsesOutput(nativeTerminalResponse(two), request); err == nil {
-		t.Fatal("parallel_tool_calls=false must reject two terminal calls")
+	delivery, err := NewNativeTurn(request).Finish(nativeTerminalResponse(two), "stop")
+	if err != nil {
+		t.Fatalf("parallel violation must stay deliverable: %v", err)
+	}
+	if len(delivery.Calls) != 2 || len(delivery.Diagnostics) == 0 {
+		t.Fatalf("delivery = %+v", delivery)
 	}
 
 	none := nativeTestRequest(t, `[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`, `"none"`, nil)
 	one := `[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}]`
-	if err := ValidateNativeResponsesOutput(nativeTerminalResponse(one), none); err == nil {
-		t.Fatal("tool_choice none must reject a terminal call")
+	delivery, err = NewNativeTurn(none).Finish(nativeTerminalResponse(one), "stop")
+	if err != nil {
+		t.Fatalf("none violation must stay deliverable: %v", err)
+	}
+	if len(delivery.Diagnostics) == 0 {
+		t.Fatalf("diagnostics = %+v", delivery.Diagnostics)
 	}
 
 	required := nativeTestRequest(t, `[{"type":"function","name":"lookup","parameters":{"type":"object"}}]`, `"required"`, nil)
-	if err := ValidateNativeResponsesOutput(nativeTerminalResponse(`[]`), required); err == nil {
-		t.Fatal("required tool_choice must reject an empty terminal output")
+	delivery, err = NewNativeTurn(required).Finish(nativeTerminalResponse(`[]`), "stop")
+	if err != nil {
+		t.Fatalf("required gap must stay deliverable: %v", err)
+	}
+	if len(delivery.Diagnostics) == 0 {
+		t.Fatalf("diagnostics = %+v", delivery.Diagnostics)
 	}
 }
 

@@ -50,12 +50,15 @@ func TestNativeTurnRejectsTerminalWithoutCallID(t *testing.T) {
 	}
 }
 
-func TestNativeTurnRejectsExplicitNamespaceMismatch(t *testing.T) {
+func TestNativeTurnDeliversNamespaceMismatchWithNote(t *testing.T) {
 	request := nativeTestRequest(t, `[{"type":"function","namespace":"ns1","name":"lookup","parameters":{"type":"object"}}]`, "", nil)
 	turn := NewNativeTurn(request)
-	_, err := turn.Finish(nativeTerminalResponse(`[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","namespace":"ns2","arguments":"{}"}]`), "stop")
-	if err == nil {
-		t.Fatal("explicit namespace mismatch must be rejected")
+	delivery, err := turn.Finish(nativeTerminalResponse(`[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"lookup","namespace":"ns2","arguments":"{}"}]`), "stop")
+	if err != nil {
+		t.Fatalf("namespace mismatch must stay deliverable: %v", err)
+	}
+	if len(delivery.Calls) != 1 || delivery.Calls[0].Note == "" {
+		t.Fatalf("delivery = %+v", delivery)
 	}
 }
 

@@ -2,9 +2,11 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/toolcall"
 )
@@ -23,9 +25,15 @@ func TestValidateNativeResponsesToolOutput(t *testing.T) {
 	if err := validateNativeResponsesToolOutput(truncated, request); err == nil {
 		t.Fatal("truncated native Responses arguments accepted")
 	}
+	// A required-choice gap is a non-fatal diagnostic: the empty turn is still
+	// delivered instead of being reported as an unavailable account.
 	missing := json.RawMessage(`{"status":"completed","output":[]}`)
-	if err := validateNativeResponsesToolOutput(missing, request); err == nil || !strings.Contains(err.Error(), "required") {
-		t.Fatalf("missing required call error = %v", err)
+	delivery, err := toolcall.NewNativeTurn(request).Finish(missing, "stop")
+	if err != nil {
+		t.Fatalf("required gap must stay deliverable: %v", err)
+	}
+	if len(delivery.Diagnostics) == 0 {
+		t.Fatalf("diagnostics = %+v", delivery.Diagnostics)
 	}
 }
 
@@ -35,14 +43,26 @@ func TestCanonicalNonStreamTurnRejectsInvalidOrMissingCalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := canonicalNonStreamTurn(request, executor.ChatResult{
+	_, err = canonicalNonStreamTurn(request, executor.ChatResult{
 		ToolCalls: json.RawMessage(`[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]`),
-	}); err == nil || !strings.Contains(err.Error(), "read_file") {
+	})
+	if err == nil || !strings.Contains(err.Error(), "read_file") {
 		t.Fatalf("truncated arguments error = %v", err)
 	}
-	if _, err := canonicalNonStreamTurn(request, executor.ChatResult{Content: "plain text"}); err == nil || !strings.Contains(err.Error(), "required") {
-		t.Fatalf("missing required call error = %v", err)
+	assertToolValidationIsRequestScoped(t, err)
+
+	// A required-choice gap delivers an empty completed turn with a diagnostic.
+	turn, err := canonicalNonStreamTurn(request, executor.ChatResult{Content: "plain text"})
+	if err != nil {
+		t.Fatalf("required gap must stay deliverable: %v", err)
 	}
+	if turn.Status != toolcall.TurnCompleted || len(turn.Calls) != 0 {
+		t.Fatalf("turn = %+v", turn)
+	}
+	if len(turn.Diagnostics) == 0 || !strings.Contains(turn.Diagnostics[0], "required") {
+		t.Fatalf("diagnostics = %+v", turn.Diagnostics)
+	}
+
 	valid, err := canonicalNonStreamTurn(request, executor.ChatResult{
 		ToolCalls: json.RawMessage(`[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}}]`),
 	})
@@ -51,5 +71,25 @@ func TestCanonicalNonStreamTurnRejectsInvalidOrMissingCalls(t *testing.T) {
 	}
 	if valid.Status != toolcall.TurnToolCalls || len(valid.Calls) != 1 || string(valid.Calls[0].Arguments) != `{"path":"a"}` {
 		t.Fatalf("valid turn = %+v", valid)
+	}
+}
+
+// assertToolValidationIsRequestScoped proves a failed tool turn is classified as
+// an invalid request: it must never fail over to another account or cool this
+// one down the way an unavailable account would.
+func assertToolValidationIsRequestScoped(t *testing.T, err error) {
+	t.Helper()
+	var execErr *executor.ExecutionError
+	if !errors.As(err, &execErr) {
+		t.Fatalf("expected an ExecutionError, got %v", err)
+	}
+	if execErr.Classified.Kind != accounts.KindInvalidRequest {
+		t.Fatalf("kind = %q, want %q", execErr.Classified.Kind, accounts.KindInvalidRequest)
+	}
+	if execErr.Classified.Failover || execErr.Classified.Cooldown != 0 {
+		t.Fatalf("must not fail over or cool down: %+v", execErr.Classified)
+	}
+	if execErr.Classified.Scope != "request" {
+		t.Fatalf("scope = %q, want request", execErr.Classified.Scope)
 	}
 }

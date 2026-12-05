@@ -216,8 +216,9 @@ func (o *streamedChatOutput) finalize(terminal string) error {
 	result, err := o.canonical.Finish(terminal)
 	o.canonicalResult = result
 	if err != nil {
-		o.canonicalErr = err
-		return err
+		wrapped := gatewayToolValidationError(err)
+		o.canonicalErr = wrapped
+		return wrapped
 	}
 	return nil
 }

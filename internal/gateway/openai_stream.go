@@ -154,8 +154,10 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader, requests ...toolca
 		argsFlushed = true
 		frames := normalizer.flushFrames()
 		if normalizer.canonicalErr != nil {
-			_ = writeStructuredStreamError(writer, normalizer.canonicalErr)
-			return normalizer.canonicalErr
+			wrapped := gatewayToolValidationError(normalizer.canonicalErr)
+			normalizer.canonicalErr = wrapped
+			_ = writeStructuredStreamError(writer, wrapped)
+			return wrapped
 		}
 		if len(frames) == 0 {
 			return nil

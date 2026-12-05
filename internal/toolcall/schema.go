@@ -171,8 +171,24 @@ func validateTypeName(name string) error {
 }
 
 // ValidateArguments validates one call's argument bytes against its spec. It
-// repairs only when the request policy explicitly allows safe repair.
+// repairs only when the request policy explicitly allows safe repair. This is
+// the strict combined check; the relaxed turn reducer uses decodeArguments and
+// MatchSpecSchema separately so a schema mismatch becomes a diagnostic.
 func ValidateArguments(spec Spec, raw string, mode RepairMode) (json.RawMessage, bool, error) {
+	normalized, value, repaired, err := decodeArguments(raw, mode)
+	if err != nil {
+		return nil, false, fmt.Errorf("tool %q %w", spec.Name, err)
+	}
+	if err := MatchSpecSchema(spec, value); err != nil {
+		return nil, false, fmt.Errorf("tool %q arguments do not match schema: %w", spec.Name, err)
+	}
+	return normalized, repaired, nil
+}
+
+// decodeArguments repairs and normalizes raw argument bytes without enforcing
+// the declared schema. It returns the encoded value, the decoded value, and
+// whether safe repair was applied.
+func decodeArguments(raw string, mode RepairMode) (json.RawMessage, any, bool, error) {
 	text := strings.TrimSpace(raw)
 	repaired := false
 	if text == "" {
@@ -184,35 +200,37 @@ func ValidateArguments(spec Spec, raw string, mode RepairMode) (json.RawMessage,
 		case RepairSafe:
 			fixed, ok := RepairArguments(text)
 			if !ok {
-				return nil, false, fmt.Errorf("tool %q arguments are not valid JSON", spec.Name)
+				return nil, nil, false, fmt.Errorf("arguments are not valid JSON")
 			}
 			text, repaired = fixed, true
-		case RepairPreserve:
-			return nil, false, fmt.Errorf("tool %q arguments are not valid JSON", spec.Name)
 		default:
-			return nil, false, fmt.Errorf("tool %q arguments are not valid JSON", spec.Name)
+			return nil, nil, false, fmt.Errorf("arguments are not valid JSON")
 		}
 	}
 	var value any
 	decoder := json.NewDecoder(bytes.NewReader([]byte(text)))
 	decoder.UseNumber()
 	if err := decoder.Decode(&value); err != nil {
-		return nil, false, fmt.Errorf("tool %q arguments are not valid JSON: %w", spec.Name, err)
-	}
-	if len(spec.Parameters) > 0 && string(spec.Parameters) != "null" {
-		var schema any
-		if err := json.Unmarshal(spec.Parameters, &schema); err != nil {
-			return nil, false, fmt.Errorf("tool %q schema is invalid: %w", spec.Name, err)
-		}
-		if err := validateValue(schema, schema, value, 0); err != nil {
-			return nil, false, fmt.Errorf("tool %q arguments do not match schema: %w", spec.Name, err)
-		}
+		return nil, nil, false, fmt.Errorf("arguments are not valid JSON: %w", err)
 	}
 	normalized, err := json.Marshal(value)
 	if err != nil {
-		return nil, false, fmt.Errorf("tool %q arguments cannot be encoded: %w", spec.Name, err)
+		return nil, nil, false, fmt.Errorf("arguments cannot be encoded: %w", err)
 	}
-	return normalized, repaired, nil
+	return normalized, value, repaired, nil
+}
+
+// MatchSpecSchema validates the decoded value against the spec schema. A spec
+// without parameters imposes no schema constraint.
+func MatchSpecSchema(spec Spec, value any) error {
+	if len(spec.Parameters) == 0 || string(spec.Parameters) == "null" {
+		return nil
+	}
+	var schema any
+	if err := json.Unmarshal(spec.Parameters, &schema); err != nil {
+		return fmt.Errorf("tool %q schema is invalid: %w", spec.Name, err)
+	}
+	return validateValue(schema, schema, value, 0)
 }
 
 func validateValue(root, schema, value any, depth int) error {

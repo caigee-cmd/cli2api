@@ -149,6 +149,7 @@ func TestRelayOpenAIStreamRejectsTruncatedToolArguments(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected a truncated tool argument to fail the turn")
 	}
+	assertToolValidationIsRequestScoped(t, err)
 	if stats.DownstreamDone {
 		t.Fatalf("a failed tool turn must not report downstream success: %+v", stats)
 	}

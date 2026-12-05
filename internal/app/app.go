@@ -100,6 +100,11 @@ func New(cfg config.Config) *App {
 	if _, err := EnsureCheckinDisabledAccounts(context.Background(), store); err != nil {
 		panic(err)
 	}
+	if abandoned, err := store.ReconcileAbandonedRequests(context.Background()); err != nil {
+		log.Printf("[requests] reconcile abandoned requests: %v", err)
+	} else if abandoned > 0 {
+		log.Printf("[requests] reconciled %d abandoned request(s) left by the previous process", abandoned)
+	}
 	cfg.ProxyAPIKey = proxyAPIKey
 	runtimeDir := cfg.RuntimeDir
 	if runtimeDir == "" {

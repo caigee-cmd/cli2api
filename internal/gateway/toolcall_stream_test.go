@@ -67,19 +67,19 @@ func TestRelayOpenAIStreamCanonicalKeepsSameIndexCallsSeparate(t *testing.T) {
 	}
 }
 
-func TestRelayOpenAIStreamCanonicalRequiredWithoutCallFailsWithoutDone(t *testing.T) {
+func TestRelayOpenAIStreamCanonicalRequiredWithoutCallDeliversCompletedTurn(t *testing.T) {
 	request := canonicalRequest(t, `[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]`, `"required"`)
 	body := "data: {\"choices\":[{\"delta\":{\"content\":\"no tool\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 	recorder := httptest.NewRecorder()
 	stats, err := RelayOpenAIStream(recorder, strings.NewReader(body), request)
-	if err == nil {
-		t.Fatalf("expected required-choice violation; body=%s", recorder.Body.String())
+	if err != nil {
+		t.Fatalf("required-choice gap must stay deliverable: %v", err)
 	}
-	if strings.Contains(recorder.Body.String(), "data: [DONE]") {
-		t.Fatalf("failure must not synthesize [DONE]: %s", recorder.Body.String())
-	}
-	if stats.DownstreamDone {
+	if !stats.DownstreamDone {
 		t.Fatalf("stats = %+v", stats)
+	}
+	if !strings.Contains(recorder.Body.String(), "data: [DONE]") {
+		t.Fatalf("body=%s", recorder.Body.String())
 	}
 }
 
@@ -153,18 +153,18 @@ func TestRelayResponsesStreamCanonicalKeepsCallIDAndArguments(t *testing.T) {
 	}
 }
 
-func TestRelayAnthropicStreamCanonicalChoiceNoneViolation(t *testing.T) {
+func TestRelayAnthropicStreamCanonicalChoiceNoneViolationDeliversCall(t *testing.T) {
 	request := canonicalRequest(t, `[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]`, `"none"`)
 	body := "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
 	recorder := httptest.NewRecorder()
 	stats, err := RelayAnthropicStream(recorder, strings.NewReader(body), "req", "model", request)
-	if err == nil {
-		t.Fatal("expected none-choice violation")
+	if err != nil {
+		t.Fatalf("none-choice violation must stay deliverable: %v", err)
 	}
-	if stats.DownstreamDone {
+	if !stats.DownstreamDone {
 		t.Fatalf("stats = %+v", stats)
 	}
-	if !strings.Contains(recorder.Body.String(), "event: error") {
-		t.Fatalf("missing error event: %s", recorder.Body.String())
+	if strings.Contains(recorder.Body.String(), "event: error") {
+		t.Fatalf("unexpected error event: %s", recorder.Body.String())
 	}
 }

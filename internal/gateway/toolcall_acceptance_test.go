@@ -87,7 +87,7 @@ func (c *violatingToolChat) ChatStream(context.Context, string, translate.ChatRe
 	return nil, providers.ResolvedChat{}, fmt.Errorf("unexpected stream")
 }
 
-func TestToolChoiceViolationIsRecordedAsErrorNotSuccess(t *testing.T) {
+func TestToolChoiceGapDeliversCompletedTurnWithoutCoolingAccount(t *testing.T) {
 	pool := executor.NewPool(nil, nil)
 	pool.Upsert(executor.Item{ID: "workbuddy", Provider: "workbuddy", Region: "global", Runtime: "in_process", Models: []string{"model"}, MaxInFlight: 1})
 	chat := &violatingToolChat{}
@@ -101,21 +101,21 @@ func TestToolChoiceViolationIsRecordedAsErrorNotSuccess(t *testing.T) {
 	identity := auth.Identity{Kind: auth.KindKey, KeyID: "violating", AllowedProviders: []string{"workbuddy"}}
 	body := `{"model":"workbuddy/model","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],"tool_choice":"required"}`
 	response := callGateway(h.HandleChatCompletions, "/v1/chat/completions", body, identity)
-	if response.Code != http.StatusBadGateway {
+	if response.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
-	if !strings.Contains(response.Body.String(), `"code":"invalid_upstream_tool_call"`) {
-		t.Fatalf("missing tool failure code: %s", response.Body.String())
+	if !strings.Contains(response.Body.String(), "no tool") {
+		t.Fatalf("completed turn lost the model text: %s", response.Body.String())
 	}
 	if len(attempts) != 1 {
 		t.Fatalf("attempts=%+v", attempts)
 	}
-	if attempts[0].Status != accounts.AttemptStatusError || attempts[0].ErrorKind != accounts.KindInvalidRequest {
-		t.Fatalf("violating dispatch was not recorded as error: %+v", attempts[0])
+	if attempts[0].Status != accounts.AttemptStatusOK || attempts[0].ErrorKind != "" {
+		t.Fatalf("delivered turn was recorded as failure: %+v", attempts[0])
 	}
 	item, _ := pool.ByID("workbuddy")
 	if item.LastKind != "" || !item.DownUntil.IsZero() || len(item.ModelDownUntil) != 0 {
-		t.Fatalf("client-side contract violation changed account health: %+v", item)
+		t.Fatalf("client-side contract gap changed account health: %+v", item)
 	}
 }
 
@@ -138,7 +138,7 @@ func (c *noCallStreamChat) ChatStream(context.Context, string, translate.ChatReq
 	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, providers.ResolvedChat{}, nil
 }
 
-func TestNativeResponsesToolViolationIsRecordedAsErrorNotSuccess(t *testing.T) {
+func TestNativeResponsesToolGapDeliversCompletedTurnWithoutFailure(t *testing.T) {
 	pool := executor.NewPool(nil, nil)
 	pool.Upsert(executor.Item{ID: "codex", Provider: "codex", Region: "global", Runtime: "in_process", Models: []string{"model"}, MaxInFlight: 1})
 	registry := providers.NewRegistry()
@@ -154,14 +154,14 @@ func TestNativeResponsesToolViolationIsRecordedAsErrorNotSuccess(t *testing.T) {
 	identity := auth.Identity{Kind: auth.KindKey, KeyID: "native-violating", AllowedProviders: []string{"codex"}}
 	body := `{"model":"codex/model","input":"hi","tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}],"tool_choice":"required"}`
 	response := callGateway(h.HandleResponses, "/v1/responses", body, identity)
-	if response.Code != http.StatusBadGateway {
+	if response.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
-	if !strings.Contains(response.Body.String(), `"code":"invalid_upstream_tool_call"`) {
-		t.Fatalf("missing tool failure code: %s", response.Body.String())
+	if strings.Contains(response.Body.String(), "invalid_upstream_tool_call") {
+		t.Fatalf("tool gap leaked an error code: %s", response.Body.String())
 	}
-	if len(attempts) != 1 || attempts[0].Status != accounts.AttemptStatusError || attempts[0].ErrorKind != accounts.KindInvalidRequest {
-		t.Fatalf("native violating dispatch was recorded as success: %+v", attempts)
+	if len(attempts) != 1 || attempts[0].Status != accounts.AttemptStatusOK || attempts[0].ErrorKind != "" {
+		t.Fatalf("native delivered turn was recorded as failure: %+v", attempts)
 	}
 }
 
@@ -196,7 +196,7 @@ func TestNativeNonStreamRejectsTerminalEventBodyDisagreement(t *testing.T) {
 	}
 }
 
-func TestNativeResponsesStreamToolViolationDoesNotCoolAccount(t *testing.T) {
+func TestNativeResponsesStreamToolGapDoesNotCoolAccount(t *testing.T) {
 	pool := executor.NewPool(nil, nil)
 	pool.Upsert(executor.Item{ID: "codex", Provider: "codex", Region: "global", Runtime: "in_process", Models: []string{"model"}, MaxInFlight: 1})
 	registry := providers.NewRegistry()
@@ -216,30 +216,24 @@ func TestNativeResponsesStreamToolViolationDoesNotCoolAccount(t *testing.T) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
 	frames := parseClientSSE(response.Body.String())
-	if len(frames) != 1 || frames[0].Event != "error" {
-		t.Fatalf("stream failure wrote %d frames: %s", len(frames), response.Body.String())
+	for _, frame := range frames {
+		if frame.Event == "error" {
+			t.Fatalf("tool gap wrote an error frame: %s", response.Body.String())
+		}
 	}
-	var payload struct {
-		Error struct {
-			Code string `json:"code"`
-		} `json:"error"`
+	if !strings.Contains(response.Body.String(), "response.completed") {
+		t.Fatalf("success terminal missing: %s", response.Body.String())
 	}
-	if err := json.Unmarshal([]byte(frames[0].Data), &payload); err != nil {
-		t.Fatalf("stream error payload: %v (%q)", err, frames[0].Data)
-	}
-	if payload.Error.Code != "invalid_upstream_tool_call" {
-		t.Fatalf("code=%q body=%s", payload.Error.Code, response.Body.String())
-	}
-	if len(attempts) != 1 || attempts[0].Status != accounts.AttemptStatusError || attempts[0].ErrorKind != accounts.KindInvalidRequest {
-		t.Fatalf("stream violation attempts=%+v", attempts)
+	if len(attempts) != 1 || attempts[0].Status != accounts.AttemptStatusOK || attempts[0].ErrorKind != "" {
+		t.Fatalf("stream gap attempts=%+v", attempts)
 	}
 	item, _ := pool.ByID("codex")
 	if item.LastKind != "" || !item.DownUntil.IsZero() || len(item.ModelDownUntil) != 0 {
-		t.Fatalf("stream tool violation changed account health: %+v", item)
+		t.Fatalf("stream tool gap changed account health: %+v", item)
 	}
 }
 
-func TestCompatibilityStreamsWriteToolFailureTerminalOnce(t *testing.T) {
+func TestCompatibilityStreamsDeliverTextTurnOnToolGap(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		path    string
@@ -274,8 +268,8 @@ func TestCompatibilityStreamsWriteToolFailureTerminalOnce(t *testing.T) {
 			if chat.calls != 1 {
 				t.Fatalf("adapter calls=%d", chat.calls)
 			}
-			if count := strings.Count(response.Body.String(), "event: error\n"); count != 1 {
-				t.Fatalf("failure terminal written %d times: %s", count, response.Body.String())
+			if count := strings.Count(response.Body.String(), "event: error\n"); count != 0 {
+				t.Fatalf("tool gap wrote %d error terminals: %s", count, response.Body.String())
 			}
 		})
 	}

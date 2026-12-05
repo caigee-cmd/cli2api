@@ -911,3 +911,56 @@ func TestSummarizeModelCostsUsesServedModel(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileAbandonedRequests(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	rows := []accounts.RequestLog{
+		{ID: "req-started", CreatedAt: time.Now().UTC(), Status: accounts.RequestStatusStarted, RequestedModel: "m"},
+		{ID: "req-streaming", CreatedAt: time.Now().UTC(), Status: accounts.RequestStatusStreaming, RequestedModel: "m"},
+		{ID: "req-ok", CreatedAt: time.Now().UTC(), Status: accounts.RequestStatusOK, RequestedModel: "m"},
+		{ID: "req-incomplete", CreatedAt: time.Now().UTC(), Status: accounts.RequestStatusIncomplete, RequestedModel: "m"},
+	}
+	for _, row := range rows {
+		if err := store.InsertRequestLog(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reconciled, err := store.ReconcileAbandonedRequests(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reconciled != 2 {
+		t.Fatalf("reconciled = %d, want 2", reconciled)
+	}
+
+	want := map[string]string{
+		"req-started":    accounts.RequestStatusIncomplete,
+		"req-streaming":  accounts.RequestStatusIncomplete,
+		"req-ok":         accounts.RequestStatusOK,
+		"req-incomplete": accounts.RequestStatusIncomplete,
+	}
+	for id, status := range want {
+		row, err := store.GetRequestLog(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.Status != status {
+			t.Fatalf("request %s status = %q, want %q", id, row.Status, status)
+		}
+	}
+
+	reconciled, err = store.ReconcileAbandonedRequests(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reconciled != 0 {
+		t.Fatalf("second reconcile = %d, want 0", reconciled)
+	}
+}

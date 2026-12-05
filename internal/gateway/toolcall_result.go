@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -15,10 +16,10 @@ import (
 func canonicalNonStreamTurn(request toolcall.Request, result executor.ChatResult) (toolcall.TurnResult, error) {
 	turn, err := toolcall.ReduceChatCompletion(request, result.Content, result.Reasoning, result.FinishReason, result.ToolCalls)
 	if err != nil {
-		return turn, err
+		return turn, gatewayToolValidationError(err)
 	}
 	if err := turn.Validate(); err != nil {
-		return turn, err
+		return turn, gatewayToolValidationError(err)
 	}
 	return turn, nil
 }
@@ -32,17 +33,37 @@ func validateNativeResponsesToolOutput(raw json.RawMessage, request toolcall.Req
 	if len(eventFinish) > 0 {
 		finish = eventFinish[0]
 	}
-	return toolcall.ValidateNativeResponsesTurn(raw, request, finish)
+	if err := toolcall.ValidateNativeResponsesTurn(raw, request, finish); err != nil {
+		return gatewayToolValidationError(err)
+	}
+	return nil
 }
 
-func writeToolCallResultError(w http.ResponseWriter, err error) {
-	WriteClassifiedErr(w, executor.NewExecutionError(executor.Classified{
-		Kind:    accounts.KindUnavailable,
+// gatewayToolValidationError keeps a tool-contract turn failure out of the
+// account-health path. A model's bad tool call is a failed request, not an
+// unavailable account: it must not fail over or cool down the account. It
+// mirrors executor.upstreamToolValidationError for the gateway relay paths, so
+// a bare validation error cannot fall through to the unavailable default branch.
+func gatewayToolValidationError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var execution *executor.ExecutionError
+	if errors.As(err, &execution) {
+		return err
+	}
+	return executor.NewExecutionError(executor.Classified{
+		Kind:    accounts.KindInvalidRequest,
 		Status:  http.StatusBadGateway,
 		Code:    "invalid_upstream_tool_call",
 		Type:    "api_error",
 		Message: err.Error(),
-	}, nil))
+		Scope:   "request",
+	}, err)
+}
+
+func writeToolCallResultError(w http.ResponseWriter, err error) {
+	WriteClassifiedErr(w, gatewayToolValidationError(err))
 }
 
 func canonicalChatToolCalls(calls []toolcall.Call) []any {

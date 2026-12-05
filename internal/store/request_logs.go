@@ -626,6 +626,30 @@ func (s *Store) ClearRequestLogs(ctx context.Context) (int64, error) {
 	return changed, nil
 }
 
+// ReconcileAbandonedRequests marks request rows left in a non-terminal state
+// by an earlier process (started/streaming) as incomplete. A restart discards
+// the in-memory relay state, so those requests can never reach their original
+// terminal frame; leaving them non-terminal keeps the live projection and
+// traffic stats counting requests that are no longer in flight. Returns how
+// many rows were reconciled.
+func (s *Store) ReconcileAbandonedRequests(ctx context.Context) (int64, error) {
+	result, err := s.db.ExecContext(ctx, `
+	UPDATE request_logs SET
+	  status = ?,
+	  finished_at = ?,
+	  error_code = ?,
+	  error_message = ?
+	WHERE status IN (?, ?)`,
+		accounts.RequestStatusIncomplete, formatTime(time.Now().UTC()),
+		"restart", "request abandoned by process restart",
+		accounts.RequestStatusStarted, accounts.RequestStatusStreaming)
+	if err != nil {
+		return 0, fmt.Errorf("reconcile abandoned requests: %w", err)
+	}
+	changed, _ := result.RowsAffected()
+	return changed, nil
+}
+
 // requestLogChildTables are the tables that hang off request_logs with an
 // ON DELETE CASCADE. The cascades are declared in the schema, but relying on
 // them alone is fragile: foreign_keys is a per-connection PRAGMA and any

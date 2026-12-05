@@ -169,7 +169,12 @@ type Call struct {
 	Status       CallStatus      `json:"status"`
 	Repaired     bool            `json:"repaired,omitempty"`
 	Error        string          `json:"error,omitempty"`
-	Sealed       bool            `json:"sealed,omitempty"`
+	// Note carries a non-fatal contract diagnostic for an otherwise deliverable
+	// call: an undeclared tool name, a schema mismatch, or a declaration/type
+	// disagreement. It never invalidates the turn; the client owns the tool
+	// executor and returns the recoverable tool_result itself.
+	Note   string `json:"note,omitempty"`
+	Sealed bool   `json:"sealed,omitempty"`
 }
 
 // EventKind is one canonical stream event.
@@ -217,6 +222,9 @@ type TurnResult struct {
 	Error               string     `json:"error,omitempty"`
 	UpstreamTerminal    string     `json:"upstream_terminal,omitempty"`
 	DownstreamDelivered bool       `json:"downstream_delivered,omitempty"`
+	// Diagnostics collects non-fatal contract observations (choice, parallel,
+	// max-call, undeclared-name or schema mismatches). They do not fail the turn.
+	Diagnostics []string `json:"diagnostics,omitempty"`
 }
 
 func (r TurnResult) HasCalls() bool { return len(r.Calls) > 0 }

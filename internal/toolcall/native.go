@@ -43,12 +43,16 @@ type NativeCall struct {
 	Arguments   string
 	Input       string
 	Custom      bool
+	// Note carries a non-fatal contract diagnostic for an otherwise deliverable
+	// call (undeclared name, schema or declaration/type mismatch).
+	Note string
 }
 
 // NativeDelivery is the immutable plan a native relay may write. It exists
 // only after the stream calls and terminal snapshot have been reconciled.
 type NativeDelivery struct {
-	Calls []NativeCall
+	Calls       []NativeCall
+	Diagnostics []string
 }
 
 type nativeCall struct {
@@ -71,6 +75,7 @@ type nativeCall struct {
 	deltaArgs  string
 	deltaInput string
 	sawDelta   bool
+	note       string
 }
 
 type nativeSnapshot struct {
@@ -120,6 +125,7 @@ type nativeTerminalCall struct {
 	arguments   string
 	input       string
 	spec        Spec
+	note        string
 }
 
 // NativeTurn is the single native Responses tool-round validator. It keeps
@@ -523,23 +529,28 @@ func (t *NativeTurn) validateSnapshotValues(call *nativeCall, itemType, argument
 		return nil
 	}
 	if len(bytes.TrimSpace([]byte(call.name))) > 0 {
-		spec, err := resolveNativeSpec(t.request, call.name, call.namespace, itemType)
+		spec, note, err := resolveNativeSpec(t.request, call.name, call.namespace, itemType)
 		if err != nil {
 			return err
 		}
+		if note != "" {
+			call.note = firstNote(call.note, note)
+		}
 		if function {
-			if spec.Custom {
-				return fmt.Errorf("native tool call %q is declared as custom but arrived as function_call", call.name)
+			if spec.Name != "" && spec.Custom {
+				call.note = firstNote(call.note, fmt.Sprintf("native tool call %q is declared as custom but arrived as function_call", call.name))
 			}
 			value, err := parseStrictJSONObject(arguments, t.limits.MaxJSONDepth)
 			if err != nil {
 				return err
 			}
-			if err := validateNativeSpecValue(spec, value); err != nil {
-				return err
+			if spec.Name != "" {
+				if schemaErr := validateNativeSpecValue(spec, value); schemaErr != nil {
+					call.note = firstNote(call.note, schemaErr.Error())
+				}
 			}
-		} else if !spec.Custom {
-			return fmt.Errorf("native tool call %q is declared as function but arrived as custom_tool_call", call.name)
+		} else if spec.Name != "" && !spec.Custom {
+			call.note = firstNote(call.note, fmt.Sprintf("native tool call %q is declared as function but arrived as custom_tool_call", call.name))
 		}
 	}
 	return nil
@@ -649,11 +660,6 @@ func (t *NativeTurn) mergeEventName(call *nativeCall, name, namespace string, cu
 		if call.namespace != "" && call.namespace != namespace {
 			return fmt.Errorf("native tool call changed namespace from %q to %q", call.namespace, namespace)
 		}
-		if call.name != "" {
-			if _, err := resolveNativeSpec(t.request, call.name, namespace, itemType); err != nil {
-				return err
-			}
-		}
 		call.namespace = namespace
 	}
 	if name == "" {
@@ -666,12 +672,19 @@ func (t *NativeTurn) mergeEventName(call *nativeCall, name, namespace string, cu
 	if call.name == name {
 		return nil
 	}
-	streamSpec, streamErr := resolveNativeSpec(t.request, call.name, call.namespace, itemType)
-	eventSpec, eventErr := resolveNativeSpec(t.request, name, namespace, itemType)
-	if streamErr != nil || eventErr != nil || streamSpec.Name != eventSpec.Name {
+	streamSpec, streamNote, streamErr := resolveNativeSpec(t.request, call.name, call.namespace, itemType)
+	eventSpec, eventNote, eventErr := resolveNativeSpec(t.request, name, namespace, itemType)
+	if streamErr != nil || eventErr != nil {
+		return nil
+	}
+	if streamSpec.Name != "" && eventSpec.Name != "" && streamSpec.Name != eventSpec.Name {
 		return fmt.Errorf("native tool call changed name from %q to %q", call.name, name)
 	}
-	call.name = streamSpec.Name
+	if streamSpec.Name != "" {
+		call.name = streamSpec.Name
+	} else {
+		call.note = firstNote(call.note, firstNote(streamNote, eventNote))
+	}
 	return nil
 }
 
@@ -784,13 +797,17 @@ func validateNativeSpecValue(spec Spec, value map[string]any) error {
 	return nil
 }
 
-func resolveNativeSpec(request Request, name, namespace, itemType string) (Spec, error) {
+// resolveNativeSpec matches a terminal or stream call against the request
+// declarations. Only an empty name is fatal; an undeclared, ambiguous, or
+// type-mismatched call still returns a spec (zero when unresolved) plus a
+// diagnostic note instead of aborting the turn.
+func resolveNativeSpec(request Request, name, namespace, itemType string) (Spec, string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return Spec{}, fmt.Errorf("native tool call has no name")
+		return Spec{}, "", fmt.Errorf("native tool call has no name")
 	}
 	if len(request.Specs) == 0 {
-		return Spec{}, fmt.Errorf("native response delivered tool call %q without a declared tool", name)
+		return Spec{}, fmt.Sprintf("native response delivered tool call %q without a declared tool", name), nil
 	}
 	var candidates []Spec
 	for _, spec := range request.Specs {
@@ -817,17 +834,30 @@ func resolveNativeSpec(request Request, name, namespace, itemType string) (Spec,
 		}
 	}
 	if len(candidates) == 0 {
-		return Spec{}, fmt.Errorf("native response delivered undeclared tool call %q", name)
+		for _, spec := range request.Specs {
+			if spec.Name == name && spec.Namespace != namespace {
+				return Spec{}, fmt.Sprintf("native tool call %q namespace %q does not match declaration namespace %q", name, namespace, spec.Namespace), nil
+			}
+		}
+		return Spec{}, fmt.Sprintf("native response delivered undeclared tool call %q", name), nil
 	}
 	if len(candidates) > 1 {
-		return Spec{}, fmt.Errorf("native tool name %q is ambiguous across declarations", name)
+		return Spec{}, fmt.Sprintf("native tool name %q is ambiguous across declarations", name), nil
 	}
 	spec := candidates[0]
 	custom := itemType == "custom_tool_call"
 	if spec.Custom != custom {
-		return Spec{}, fmt.Errorf("native tool call %q has the wrong tool type for its declaration", name)
+		return spec, fmt.Sprintf("native tool call %q has the wrong tool type for its declaration", name), nil
 	}
-	return spec, nil
+	return spec, "", nil
+}
+
+func firstNote(existing, next string) string {
+	next = strings.TrimSpace(next)
+	if existing != "" {
+		return existing
+	}
+	return next
 }
 
 func validateStrictJSONObject(text string, maxDepth int) error {
@@ -1020,10 +1050,9 @@ func (t *NativeTurn) ValidateTerminal(responseRaw []byte, finish string) (*Nativ
 		return nil, fmt.Errorf("failed native response cannot deliver a tool call")
 	}
 	if len(t.order) == 0 {
-		if err := validateNativeRoundConstraints(t.request, terminal); err != nil {
-			return nil, err
-		}
-		return nativeDeliveryFromTerminal(terminal), nil
+		delivery := nativeDeliveryFromTerminal(terminal)
+		delivery.Diagnostics = validateNativeRoundConstraints(t.request, terminal)
+		return delivery, nil
 	}
 	if len(terminal) == 0 {
 		return nil, fmt.Errorf("native terminal response omitted visible tool calls")
@@ -1032,15 +1061,12 @@ func (t *NativeTurn) ValidateTerminal(responseRaw []byte, finish string) (*Nativ
 	if err != nil {
 		return nil, err
 	}
-	if err := validateNativeRoundConstraints(t.request, calls); err != nil {
-		return nil, err
-	}
 	delivery := &NativeDelivery{Calls: make([]NativeCall, 0, len(calls))}
 	for _, call := range calls {
 		callCopy := NativeCall{
 			ItemID: call.itemID, CallID: call.callID, Type: call.itemType,
 			Name: call.name, Namespace: call.namespace, Arguments: call.arguments,
-			Input: call.input, Custom: call.itemType == "custom_tool_call",
+			Input: call.input, Custom: call.itemType == "custom_tool_call", Note: call.note,
 		}
 		if call.outputIndex >= 0 {
 			index := call.outputIndex
@@ -1048,6 +1074,7 @@ func (t *NativeTurn) ValidateTerminal(responseRaw []byte, finish string) (*Nativ
 		}
 		delivery.Calls = append(delivery.Calls, callCopy)
 	}
+	delivery.Diagnostics = validateNativeRoundConstraints(t.request, calls)
 	return delivery, nil
 }
 
@@ -1083,7 +1110,7 @@ func (t *NativeTurn) parseTerminalCalls(response nativeResponse) ([]nativeTermin
 			return nil, fmt.Errorf("native terminal output reuses output position %d for calls %d and %d", index, previous, len(calls))
 		}
 		byIndex[index] = len(calls)
-		spec, err := resolveNativeSpec(t.request, item.Name, item.Namespace, item.Type)
+		spec, note, err := resolveNativeSpec(t.request, item.Name, item.Namespace, item.Type)
 		if err != nil {
 			return nil, err
 		}
@@ -1102,8 +1129,10 @@ func (t *NativeTurn) parseTerminalCalls(response nativeResponse) ([]nativeTermin
 			if err != nil {
 				return nil, fmt.Errorf("native tool call %q arguments are invalid: %w", item.Name, err)
 			}
-			if err := validateNativeSpecValue(spec, value); err != nil {
-				return nil, err
+			if spec.Name != "" {
+				if schemaErr := validateNativeSpecValue(spec, value); schemaErr != nil {
+					note = firstNote(note, schemaErr.Error())
+				}
 			}
 		} else {
 			input, hasInput, err = nativeRawInput(item.Input)
@@ -1120,7 +1149,7 @@ func (t *NativeTurn) parseTerminalCalls(response nativeResponse) ([]nativeTermin
 		calls = append(calls, nativeTerminalCall{
 			itemID: item.ID, callID: item.CallID, outputIndex: index,
 			itemType: item.Type, name: item.Name, namespace: item.Namespace,
-			arguments: arguments, input: input, spec: spec,
+			arguments: arguments, input: input, spec: spec, note: note,
 		})
 	}
 	return calls, nil
@@ -1173,7 +1202,7 @@ func (t *NativeTurn) reconcile(terminal []nativeTerminalCall) ([]nativeTerminalC
 		if len(candidates) == 0 && call.name != "" {
 			candidates = byName[call.name]
 			if len(candidates) == 0 {
-				if spec, err := resolveNativeSpec(t.request, call.name, call.namespace, call.itemType); err == nil {
+				if spec, _, err := resolveNativeSpec(t.request, call.name, call.namespace, call.itemType); err == nil && spec.Name != "" {
 					candidates = byName[spec.Name]
 				}
 			}
@@ -1189,6 +1218,7 @@ func (t *NativeTurn) reconcile(terminal []nativeTerminalCall) ([]nativeTerminalC
 		if err := t.reconcileNativeCall(call, terminal[index]); err != nil {
 			return nil, err
 		}
+		terminal[index].note = firstNote(terminal[index].note, call.note)
 		call.terminal = &terminal[index]
 	}
 	if len(matched) != len(terminal) {
@@ -1226,10 +1256,16 @@ func (t *NativeTurn) reconcileNativeCall(call *nativeCall, terminal nativeTermin
 		call.name = terminal.name
 	}
 	if terminal.name != "" && call.name != terminal.name {
-		streamSpec, streamErr := resolveNativeSpec(t.request, call.name, call.namespace, call.itemType)
-		terminalSpec, terminalErr := resolveNativeSpec(t.request, terminal.name, terminal.namespace, terminal.itemType)
-		if streamErr != nil || terminalErr != nil || streamSpec.Name != terminalSpec.Name {
+		streamSpec, _, streamErr := resolveNativeSpec(t.request, call.name, call.namespace, call.itemType)
+		terminalSpec, _, terminalErr := resolveNativeSpec(t.request, terminal.name, terminal.namespace, terminal.itemType)
+		bothDeclared := streamErr == nil && terminalErr == nil && streamSpec.Name != "" && terminalSpec.Name != ""
+		if bothDeclared && streamSpec.Name != terminalSpec.Name {
 			return fmt.Errorf("native tool call name changed from %q to %q", call.name, terminal.name)
+		}
+		if streamSpec.Name != "" {
+			call.name = streamSpec.Name
+		} else {
+			call.name = terminal.name
 		}
 	}
 	if call.namespace != "" && terminal.namespace != "" && call.namespace != terminal.namespace {
@@ -1317,39 +1353,40 @@ func validateNativeTerminalAgreement(finish, status string) error {
 	return nil
 }
 
-func validateNativeRoundConstraints(request Request, calls []nativeTerminalCall) error {
+// validateNativeRoundConstraints records choice, parallelism and call-limit
+// contract observations as non-fatal diagnostics. The client executor owns
+// recovering from a contract mismatch; the proxy forwards the turn rather than
+// aborting it or cooling the account.
+func validateNativeRoundConstraints(request Request, calls []nativeTerminalCall) []string {
+	var notes []string
 	if len(calls) == 0 {
 		if request.Choice.Mode == ChoiceRequired || request.Choice.Mode == ChoiceNamed {
-			return fmt.Errorf("native response did not deliver the required tool call")
+			notes = append(notes, "native response did not deliver the required tool call")
 		}
-		return nil
+		return notes
 	}
 	if !request.HasTools() {
-		return fmt.Errorf("native response delivered tool calls without any declared tool")
+		notes = append(notes, fmt.Sprintf("native response delivered %d tool call(s) without any declared tool", len(calls)))
 	}
 	switch request.Choice.Mode {
 	case ChoiceNone:
-		return fmt.Errorf("native response delivered a tool call while tool_choice is none")
-	case ChoiceRequired:
-		if len(calls) == 0 {
-			return fmt.Errorf("native response did not deliver the required tool call")
-		}
+		notes = append(notes, "native response delivered a tool call while tool_choice is none")
 	case ChoiceNamed:
 		if len(calls) != 1 {
-			return fmt.Errorf("native named tool_choice requires exactly one call, got %d", len(calls))
+			notes = append(notes, fmt.Sprintf("native named tool_choice requires exactly one call, got %d", len(calls)))
 		}
 		named := calls[0]
 		if request.Choice.Name != named.name && request.Choice.Name != named.spec.Name && request.Choice.Name != named.spec.OriginalName {
-			return fmt.Errorf("native response delivered %q while tool_choice names %q", named.name, request.Choice.Name)
+			notes = append(notes, fmt.Sprintf("native response delivered %q while tool_choice names %q", named.name, request.Choice.Name))
 		}
 	}
 	if request.Policy.Parallel != nil && !*request.Policy.Parallel && len(calls) > 1 {
-		return fmt.Errorf("native response delivered %d calls while parallel_tool_calls is false", len(calls))
+		notes = append(notes, fmt.Sprintf("native response delivered %d calls while parallel_tool_calls is false", len(calls)))
 	}
 	if request.Policy.MaxCalls > 0 && len(calls) > request.Policy.MaxCalls {
-		return fmt.Errorf("native response delivered %d calls, exceeding max_calls %d", len(calls), request.Policy.MaxCalls)
+		notes = append(notes, fmt.Sprintf("native response delivered %d calls, exceeding max_calls %d", len(calls), request.Policy.MaxCalls))
 	}
-	return nil
+	return notes
 }
 
 func nativeDeliveryFromTerminal(calls []nativeTerminalCall) *NativeDelivery {
@@ -1360,7 +1397,7 @@ func nativeDeliveryFromTerminal(calls []nativeTerminalCall) *NativeDelivery {
 			OutputIndex: &index, ItemID: call.itemID, CallID: call.callID,
 			Type: call.itemType, Name: call.name, Namespace: call.namespace,
 			Arguments: call.arguments, Input: call.input,
-			Custom: call.itemType == "custom_tool_call",
+			Custom: call.itemType == "custom_tool_call", Note: call.note,
 		})
 	}
 	return delivery

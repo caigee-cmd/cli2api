@@ -90,11 +90,6 @@ func (r *Reducer) Absorb(delta ChatDelta) ([]Event, error) {
 			snapshot := *call
 			events = append(events, Event{Kind: EventCallStarted, Call: &snapshot})
 		}
-		if fragment.Name != "" && len(r.request.Specs) > 0 {
-			if _, ok := r.request.SpecByName(fragment.Name); !ok {
-				r.invalidate(call, fmt.Sprintf("tool %q is not declared", fragment.Name))
-			}
-		}
 		if fragment.ID != "" {
 			call.ProviderID = fragment.ID
 			call.InternalID = fragment.ID
@@ -186,11 +181,7 @@ func (r *Reducer) Finish(terminal string) (TurnResult, error) {
 		result.Error = "upstream ended without a terminal frame"
 		return result, fmt.Errorf("%s", result.Error)
 	}
-	if err := r.checkChoice(result); err != nil {
-		result.Status = TurnInvalid
-		result.Error = err.Error()
-		return result, err
-	}
+	result.Diagnostics = append(append([]string(nil), r.request.Diagnostics...), r.choiceDiagnostics(result)...)
 	if strings.EqualFold(strings.TrimSpace(r.finishReason), "tool_calls") && len(result.Calls) == 0 {
 		result.Status = TurnInvalid
 		result.Error = "finish_reason tool_calls without a tool call"
@@ -204,34 +195,39 @@ func (r *Reducer) Finish(terminal string) (TurnResult, error) {
 	return result, nil
 }
 
-func (r *Reducer) checkChoice(result TurnResult) error {
+// choiceDiagnostics records request-contract violations the upstream turn
+// produced. They are non-fatal: the client owns the tool executor and can
+// return a recoverable tool_result, so the proxy forwards the turn instead of
+// aborting it or cooling the account.
+func (r *Reducer) choiceDiagnostics(result TurnResult) []string {
+	var notes []string
 	choice := r.request.Choice
 	switch choice.Mode {
 	case ChoiceNone:
 		if len(result.Calls) > 0 {
-			return fmt.Errorf("tool_choice none was violated: model called %d tool(s)", len(result.Calls))
+			notes = append(notes, fmt.Sprintf("tool_choice none was violated: model called %d tool(s)", len(result.Calls)))
 		}
 	case ChoiceRequired:
 		if len(result.Calls) == 0 {
-			return fmt.Errorf("tool_choice required was violated: model returned no tool call")
+			notes = append(notes, "tool_choice required was violated: model returned no tool call")
 		}
 	case ChoiceNamed:
 		if len(result.Calls) == 0 {
-			return fmt.Errorf("tool_choice %q was violated: model returned no tool call", choice.Name)
+			notes = append(notes, fmt.Sprintf("tool_choice %q was violated: model returned no tool call", choice.Name))
 		}
 		for _, call := range result.Calls {
 			if call.Name != choice.Name {
-				return fmt.Errorf("tool_choice %q was violated: model called %q", choice.Name, call.Name)
+				notes = append(notes, fmt.Sprintf("tool_choice %q was violated: model called %q", choice.Name, call.Name))
 			}
 		}
 	}
 	if r.request.Policy.MaxCalls > 0 && len(result.Calls) > r.request.Policy.MaxCalls {
-		return fmt.Errorf("tool call limit exceeded: %d > %d", len(result.Calls), r.request.Policy.MaxCalls)
+		notes = append(notes, fmt.Sprintf("tool call limit exceeded: %d > %d", len(result.Calls), r.request.Policy.MaxCalls))
 	}
 	if r.request.Policy.Parallel != nil && !*r.request.Policy.Parallel && len(result.Calls) > 1 {
-		return fmt.Errorf("parallel tool calls disabled: model returned %d calls", len(result.Calls))
+		notes = append(notes, fmt.Sprintf("parallel tool calls disabled: model returned %d calls", len(result.Calls)))
 	}
-	return nil
+	return notes
 }
 
 func (r *Reducer) resolveCall(fragment ChatToolDelta, position int) (*Call, bool, error) {
@@ -357,27 +353,29 @@ func (r *Reducer) seal(call *Call) error {
 		call.Error = fmt.Sprintf("tool call %q has no name", call.InternalID)
 		return fmt.Errorf("%s", call.Error)
 	}
-	spec, ok := r.request.SpecByName(call.Name)
-	if len(r.request.Specs) == 0 {
-		call.Status = CallInvalid
-		call.Error = fmt.Sprintf("tool %q was returned without being declared", call.Name)
-		return fmt.Errorf("%s", call.Error)
+	spec, resolved := r.request.SpecByName(call.Name)
+	switch {
+	case len(r.request.Specs) == 0:
+		call.Note = fmt.Sprintf("tool %q was returned without a declared tool", call.Name)
+	case !resolved:
+		call.Note = fmt.Sprintf("tool %q is not declared", call.Name)
+	default:
+		call.Namespace = spec.Namespace
+		call.OriginalName = spec.OriginalName
 	}
-	if !ok {
-		call.Status = CallInvalid
-		call.Error = fmt.Sprintf("tool %q is not declared", call.Name)
-		return fmt.Errorf("%s", call.Error)
-	}
-	call.Namespace = spec.Namespace
-	call.OriginalName = spec.OriginalName
-	arguments, repaired, err := ValidateArguments(spec, call.ArgumentsRaw, r.request.Policy.Repair)
+	normalized, value, repaired, err := decodeArguments(call.ArgumentsRaw, r.request.Policy.Repair)
 	if err != nil {
 		call.Status = CallInvalid
-		call.Error = err.Error()
+		call.Error = fmt.Sprintf("tool %q %s", call.Name, err.Error())
 		return err
 	}
-	call.Arguments = arguments
+	call.Arguments = normalized
 	call.Repaired = repaired
+	if resolved {
+		if schemaErr := MatchSpecSchema(spec, value); schemaErr != nil {
+			call.Note = fmt.Sprintf("tool %q arguments do not match schema: %s", call.Name, schemaErr)
+		}
+	}
 	call.Status = CallCompleted
 	return nil
 }
