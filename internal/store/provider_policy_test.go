@@ -41,7 +41,8 @@ func TestStoreNewAccountReadsProviderPolicy(t *testing.T) {
 		Enabled:     false,
 		MaxInFlight: 3,
 		Priority:    60,
-		// The provider policy must win over stale create payload values.
+		// Floors and prompt handling stay on the provider policy. ProxyURL is an
+		// account override and must be stored.
 		CreditFloor:      floatPtr(99),
 		PercentFloor:     floatPtr(99),
 		ProxyURL:         "http://127.0.0.1:9",
@@ -56,8 +57,8 @@ func TestStoreNewAccountReadsProviderPolicy(t *testing.T) {
 	if account.PercentFloor == nil || *account.PercentFloor != percent {
 		t.Fatalf("percent floor = %v, want %v", account.PercentFloor, percent)
 	}
-	if account.ProxyURL != "direct" {
-		t.Fatalf("proxy = %q, want direct", account.ProxyURL)
+	if account.ProxyURL != "http://127.0.0.1:9" {
+		t.Fatalf("proxy = %q, want the account override", account.ProxyURL)
 	}
 	if account.DropSystemPrompt {
 		t.Fatal("drop system prompt should inherit the provider policy")
@@ -76,7 +77,10 @@ func TestStoreNewAccountReadsProviderPolicy(t *testing.T) {
 		t.Fatalf("raw accounts = %d, want 1", len(raw))
 	}
 	stored := raw[0]
-	if stored.CreditFloor != nil || stored.PercentFloor != nil || stored.ProxyURL != "" ||
+	if stored.ProxyURL != "http://127.0.0.1:9" || stored.StoredProxyURL != "http://127.0.0.1:9" {
+		t.Fatalf("account proxy override was not stored: %#v", stored)
+	}
+	if stored.CreditFloor != nil || stored.PercentFloor != nil ||
 		len(stored.ModelAliases) != 0 || len(stored.EnabledModels) != 0 || stored.ModelsRestricted || stored.CheckinTime != "" {
 		t.Fatalf("provider-owned fields were persisted on the account: %#v", stored)
 	}
@@ -158,7 +162,7 @@ func TestStoreUpdateCannotWriteProviderOwnedFields(t *testing.T) {
 	}
 	if raw.CreditFloor == nil || *raw.CreditFloor != 1 ||
 		raw.PercentFloor == nil || *raw.PercentFloor != 2 ||
-		raw.ProxyURL != "http://account.example:8080" ||
+		raw.ProxyURL != "http://patch.example:9090" ||
 		!raw.DropSystemPrompt ||
 		raw.ModelAliases["account"] != "account-model" ||
 		len(raw.EnabledModels) != 1 || raw.EnabledModels[0] != "account-model" ||
@@ -173,7 +177,7 @@ func TestStoreUpdateCannotWriteProviderOwnedFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	if effective.CreditFloor == nil || *effective.CreditFloor != 7 ||
-		effective.ProxyURL != "direct" || effective.DropSystemPrompt ||
+		effective.ProxyURL != "http://patch.example:9090" || effective.DropSystemPrompt ||
 		effective.ModelAliases["provider"] != "provider-model" {
 		t.Fatalf("effective account did not use provider policy: %#v", effective)
 	}

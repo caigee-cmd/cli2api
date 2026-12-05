@@ -96,7 +96,10 @@ func TestStripProviderOwnedSettingsKeepsIdentityFields(t *testing.T) {
 	if got.Name != "kept" || got.Enabled == nil || !*got.Enabled || got.MaxInFlight == nil || *got.MaxInFlight != 7 {
 		t.Fatalf("identity fields changed: %#v", got)
 	}
-	if got.CreditFloor != nil || got.ProxyURL != nil || got.DropSystemPrompt != nil || got.SetModelRouting || got.ModelAliases != nil || got.EnabledModels != nil {
+	if got.ProxyURL == nil || *got.ProxyURL != proxyURL {
+		t.Fatalf("proxy override stripped: %#v", got.ProxyURL)
+	}
+	if got.CreditFloor != nil || got.DropSystemPrompt != nil || got.SetModelRouting || got.ModelAliases != nil || got.EnabledModels != nil {
 		t.Fatalf("provider-owned fields not stripped: %#v", got)
 	}
 	if got.CheckinTime != nil {

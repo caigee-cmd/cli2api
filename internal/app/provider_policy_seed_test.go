@@ -11,7 +11,7 @@ import (
 	sqlstore "github.com/caigee-cmd/cli2api/internal/store"
 )
 
-func TestAppSeedsProviderPolicyForExistingAccountWithoutRewritingIt(t *testing.T) {
+func TestAppStartupRestoresDistinctAccountProxies(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	store, err := sqlstore.OpenStore(filepath.Join(dataDir, "qoder.db"))
@@ -21,6 +21,14 @@ func TestAppSeedsProviderPolicyForExistingAccountWithoutRewritingIt(t *testing.T
 	account, err := store.Create(ctx, accounts.CreateAccount{
 		Name: "existing", Provider: "trae", Region: "cn", Enabled: false,
 		ProxyURL: "http://user:secret@example.test:8080",
+	})
+	if err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	other, err := store.Create(ctx, accounts.CreateAccount{
+		Name: "other", Provider: "trae", Region: "cn", Enabled: false,
+		ProxyURL: "http://other.example:9090",
 	})
 	if err != nil {
 		_ = store.Close()
@@ -45,8 +53,21 @@ func TestAppSeedsProviderPolicyForExistingAccountWithoutRewritingIt(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) != 1 || raw[0].ID != account.ID || raw[0].ProxyURL != "http://user:secret@example.test:8080" {
-		t.Fatalf("startup seed rewrote account row: %#v", raw)
+	if len(raw) != 2 {
+		t.Fatalf("raw accounts = %d, want 2", len(raw))
+	}
+	rawByID := map[string]accounts.Account{}
+	for _, item := range raw {
+		rawByID[item.ID] = item
+	}
+	// The seeded policy copied this account's proxy, so startup clears the
+	// duplicate and the account inherits. The other account's proxy differed
+	// and stays as an override.
+	if rawByID[account.ID].ProxyURL != "" {
+		t.Fatalf("duplicate account proxy was kept: %#v", rawByID[account.ID])
+	}
+	if rawByID[other.ID].ProxyURL != "http://other.example:9090" {
+		t.Fatalf("distinct account proxy was cleared: %#v", rawByID[other.ID])
 	}
 
 	effective, err := a.Manager.Store().Get(ctx, account.ID)
@@ -55,5 +76,12 @@ func TestAppSeedsProviderPolicyForExistingAccountWithoutRewritingIt(t *testing.T
 	}
 	if effective.ProxyURL != "http://user:secret@example.test:8080" {
 		t.Fatalf("effective account proxy = %q", effective.ProxyURL)
+	}
+	otherEffective, err := a.Manager.Store().Get(ctx, other.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherEffective.ProxyURL != "http://other.example:9090" {
+		t.Fatalf("effective override proxy = %q", otherEffective.ProxyURL)
 	}
 }

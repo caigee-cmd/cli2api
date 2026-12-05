@@ -13,9 +13,10 @@ import (
 )
 
 // ProviderSettings keeps the console's provider-wide routing and limit
-// settings. The JSON secret is the single source of truth; account rows keep
-// only identity/scheduling fields, and Store.Get/List overlay this policy for
-// runtime, catalog, check-in, and account views.
+// settings. The JSON secret is the source of truth for floors, prompt
+// handling, aliases, enabled models, and check-in time. Account rows keep
+// identity, scheduling, and an optional proxy override. Store.Get/List overlay
+// the policy, leaving a non-empty account proxy in place.
 type ProviderSettings struct {
 	runtime Runtime
 }
@@ -117,6 +118,50 @@ func (p *ProviderSettings) SeedMissing(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+const accountProxyReconcileSecret = "account_proxy_overrides_reconciled_v1"
+
+// ReconcileAccountProxyOverrides runs once, after SeedMissing. Account rows
+// still hold the proxy saved before provider policies existed. A value equal
+// to the current provider proxy is cleared so the account keeps inheriting
+// and a later provider change still applies. A different value stays on the
+// row and becomes that account's override again.
+func (p *ProviderSettings) ReconcileAccountProxyOverrides(ctx context.Context) error {
+	store := p.store()
+	if store == nil {
+		return nil
+	}
+	if _, found, err := store.GetSecret(ctx, accountProxyReconcileSecret); err != nil || found {
+		return err
+	}
+	raw, err := store.ListRaw(ctx)
+	if err != nil {
+		return err
+	}
+	policies, err := store.ListProviderPolicies(ctx)
+	if err != nil {
+		return err
+	}
+	policyProxy := make(map[string]string, len(policies))
+	for _, policy := range policies {
+		policyProxy[accounts.ProviderPolicyKey(policy.Provider, policy.Region)] = strings.TrimSpace(policy.ProxyURL)
+	}
+	for _, account := range raw {
+		stored := strings.TrimSpace(account.ProxyURL)
+		if stored == "" {
+			continue
+		}
+		current, ok := policyProxy[accounts.ProviderPolicyKey(account.Provider, account.ProviderRegion)]
+		if !ok || stored != current {
+			continue
+		}
+		cleared := ""
+		if err := store.Update(ctx, account.ID, accounts.UpdateAccount{ProxyURL: &cleared}); err != nil {
+			return err
+		}
+	}
+	return store.SetSecret(ctx, accountProxyReconcileSecret, "1")
 }
 
 func providerPolicySeed(provider, region string, group []accounts.Account) accounts.ProviderPolicy {

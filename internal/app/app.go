@@ -115,8 +115,12 @@ func New(cfg config.Config) *App {
 	}, store, nil)
 	// Existing provider-region groups migrate to provider policies before the
 	// runtime starts, so workers see the same unified values on first boot.
-	if err := appsvc.NewProviderSettings(manager).SeedMissing(context.Background()); err != nil {
+	providerSettings := appsvc.NewProviderSettings(manager)
+	if err := providerSettings.SeedMissing(context.Background()); err != nil {
 		log.Printf("[provider-settings] seed existing groups: %v", err)
+	}
+	if err := providerSettings.ReconcileAccountProxyOverrides(context.Background()); err != nil {
+		log.Printf("[provider-settings] reconcile account proxies: %v", err)
 	}
 	if err := manager.Start(context.Background()); err != nil {
 		panic(err)

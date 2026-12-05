@@ -16,7 +16,7 @@ func TestBundleRoundTrip(t *testing.T) {
 		ID: "acc-old", Name: "Primary", Provider: "qoder", ProviderRegion: "global",
 		AuthType: "pat", Enabled: true, MaxInFlight: 4, Priority: 60,
 		DropSystemPrompt: true, AutoCheckin: false, CheckinTime: "",
-		ProxyURL: "http://127.0.0.1:7890",
+		ProxyURL: "http://127.0.0.1:7890", StoredProxyURL: "http://127.0.0.1:7890",
 	}
 	store.accounts[original.ID] = original
 	store.payloads[original.ID] = []byte(`{"pat":"secret"}`)

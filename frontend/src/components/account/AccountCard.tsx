@@ -279,6 +279,11 @@ export function AccountCard({
               <Card.Description className="mono truncate text-caption leading-4 text-foreground/60" title={`${account.id}${account.remote_uid ? ` · UID ${account.remote_uid}` : ''}`}>
                 {shortIdentity}
               </Card.Description>
+              {account.proxy_url ? (
+                <p className="mono truncate text-caption leading-4 text-muted" title={account.proxy_url}>
+                  {t('accountProxyOverride', { proxy: account.proxy_url })}
+                </p>
+              ) : null}
               <Button
                 isIconOnly
                 size="sm"

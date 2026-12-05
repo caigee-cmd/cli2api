@@ -155,6 +155,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   const [name, setName] = useState('')
   const [maxInFlight, setMaxInFlight] = useState(4)
   const [priority, setPriority] = useState(50)
+  const [proxyUrl, setProxyUrl] = useState('')
   const [pat, setPat] = useState('')
   const [json, setJson] = useState('')
   const [zhipuMode, setZhipuMode] = useState<'payg' | 'coding'>('payg')
@@ -249,6 +250,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
     return {
       max_inflight: parsedMaxInFlight(),
       priority: parsedPriority(),
+      ...(proxyUrl.trim() ? { proxy_url: proxyUrl.trim() } : {}),
     }
   }
 
@@ -262,6 +264,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
     setName('')
     setMaxInFlight(4)
     setPriority(50)
+    setProxyUrl('')
     setPat('')
     setJson('')
     setZhipuMode('payg')
@@ -733,6 +736,17 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                             </NumberField>
                             <Description className="text-caption leading-5 text-muted">{t('priorityHint')}</Description>
                           </div>
+                        </div>
+                        <div className="space-y-1.5">
+                          <Label className="text-body font-medium text-muted">{t('proxyUrl')}</Label>
+                          <Input
+                            value={proxyUrl}
+                            onChange={(event) => setProxyUrl(event.target.value)}
+                            placeholder={t('proxyUrlPlaceholder')}
+                            aria-label={t('proxyUrl')}
+                            disabled={settingsLocked}
+                          />
+                          <Description className="text-caption leading-5 text-muted">{t('accountProxyUrlHint')}</Description>
                         </div>
                       </div>
                     ) : null}
