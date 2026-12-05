@@ -96,6 +96,10 @@ func TestResolveRoute(t *testing.T) {
 	if err != nil || protocol != translate.UpstreamOpenAI || model != "llama3.2" {
 		t.Fatalf("auto default: %v %q %v", protocol, model, err)
 	}
+	protocol, model, err = resolveRoute(credential, "custom/auto/anthropic/claude-sonnet-4")
+	if err != nil || protocol != translate.UpstreamAnthropic || model != "claude-sonnet-4" {
+		t.Fatalf("nested auto prefix: %v %q %v", protocol, model, err)
+	}
 	explicit := Credential{BaseURL: "https://api.example.com", Protocol: ProtocolOpenAI}
 	_, model, _ = resolveRoute(explicit, "openai/gpt-4o")
 	if model != "openai/gpt-4o" {
@@ -144,7 +148,7 @@ func TestChatNonStreamOpenAI(t *testing.T) {
 	if path != "/v1/chat/completions" || auth != "Bearer sk-test" {
 		t.Fatalf("unexpected request: %s %s", path, auth)
 	}
-	if !strings.Contains(body, `"model":"gpt-4o"`) || !strings.Contains(body, `"stream":true`) {
+	if !strings.Contains(body, `"model":"gpt-4o"`) || !strings.Contains(body, `"stream":true`) || !strings.Contains(body, `"include_usage":true`) {
 		t.Fatalf("unexpected body: %s", body)
 	}
 	if outcome.Content != "Hello" || outcome.PromptTokens != 3 || outcome.CompletionTokens != 2 || outcome.FinishReason != "stop" {
@@ -237,19 +241,58 @@ func TestChatNonStreamResponsesCollectsToolCalls(t *testing.T) {
 	}
 }
 
-func TestProbeManualCatalogWithoutModelsRoute(t *testing.T) {
+func TestChatNonStreamFallsBackToSingleManualModel(t *testing.T) {
+	const completion = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+	var body string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
+		raw, _ := io.ReadAll(r.Body)
+		body = string(raw)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, completion)
 	}))
 	defer server.Close()
-	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Models: []string{"m1"}})
-	health, err := client.Probe(context.Background(), accountID)
-	if err != nil || !health.Ready {
-		t.Fatalf("probe: %+v %v", health, err)
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Models: []string{"only-one"}, Protocol: ProtocolOpenAI})
+	if _, err := client.ChatNonStream(context.Background(), accountID, chatRequest("")); err != nil {
+		t.Fatalf("chat: %v", err)
 	}
+	if !strings.Contains(body, `"model":"only-one"`) {
+		t.Fatalf("a single manual model must fill a missing request model: %s", body)
+	}
+}
+
+func TestProbeManualCatalogWithoutModelsRoute(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnauthorized, http.StatusForbidden} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+		}))
+		client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Models: []string{"m1"}})
+		health, err := client.Probe(context.Background(), accountID)
+		server.Close()
+		if err != nil || !health.Ready {
+			t.Fatalf("a %d on /models must not fail a manual-catalog account: %+v %v", status, health, err)
+		}
+	}
+}
+
+func TestCatalogUsesAnthropicAuthHeaders(t *testing.T) {
+	var apiKey, version string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		apiKey, version = r.Header.Get("x-api-key"), r.Header.Get("anthropic-version")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[{"id":"claude-sonnet-4"}]}`)
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "sk-ant", BaseURL: server.URL + "/v1", Protocol: ProtocolAnthropic})
 	models, err := client.Models(context.Background(), accountID)
-	if err != nil || len(models) != 1 || models[0].NativeModel != "m1" {
-		t.Fatalf("manual catalog: %+v %v", models, err)
+	if err != nil || len(models) != 1 {
+		t.Fatalf("catalog: %+v %v", models, err)
+	}
+	if apiKey != "sk-ant" || version != anthropicVersion {
+		t.Fatalf("unexpected auth headers: key=%q version=%q", apiKey, version)
 	}
 }
 
@@ -265,6 +308,18 @@ func TestClassify(t *testing.T) {
 	}
 	if got := Classify(400, "tool schema invalid"); got.Kind != accounts.KindInvalidRequest {
 		t.Fatalf("400 kind: %+v", got)
+	}
+	if got := Classify(400, "insufficient max_tokens for this prompt"); got.Kind != accounts.KindInvalidRequest {
+		t.Fatalf("a 400 about max_tokens is the request, not the balance: %+v", got)
+	}
+	if got := Classify(400, "authentication header format is invalid"); got.Kind != accounts.KindInvalidRequest {
+		t.Fatalf("a 400 about header format is the request, not the credential: %+v", got)
+	}
+	if got := Classify(403, "quota exceeded"); got.Kind != accounts.KindQuota {
+		t.Fatalf("403 with a quota body: %+v", got)
+	}
+	if got := Classify(502, "账户余额不足"); got.Kind != accounts.KindQuota {
+		t.Fatalf("a 5xx relayed as an empty balance: %+v", got)
 	}
 }
 

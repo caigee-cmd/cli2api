@@ -87,7 +87,12 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	}
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
-		if known, ok := c.onlyModel(accountID); ok {
+		// The manual list is authoritative and never lands in c.catalogs, so a
+		// single manual model is the real fallback; a fetched single-model
+		// catalog covers the other path.
+		if manual := NormalizeModels(credential.Models); len(manual) == 1 {
+			model = manual[0]
+		} else if known, ok := c.onlyModel(accountID); ok {
 			model = known
 		}
 	}
@@ -130,8 +135,9 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	return resp, protocol, upstreamModel, nil
 }
 
-// onlyModel keeps a chat working when the caller sent no model, but only
-// when a manual catalog names exactly one.
+// onlyModel covers a fetched catalog that holds exactly one model. Manual
+// lists are handled in doChat from the credential, because Models() returns
+// them without touching the cache.
 func (c *Client) onlyModel(accountID string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -190,7 +196,9 @@ func resolveRoute(credential Credential, model string) (translate.UpstreamProtoc
 func stripProviderPrefix(model string) string {
 	trimmed := strings.TrimSpace(model)
 	lower := strings.ToLower(trimmed)
-	for _, prefix := range []string{"custom/", "custom-api/", "custom/auto/"} {
+	// Longer prefixes must be tested first: "custom/" would otherwise swallow
+	// "custom/auto/" before it is ever reached.
+	for _, prefix := range []string{"custom/auto/", "custom-api/", "custom/"} {
 		if strings.HasPrefix(lower, prefix) {
 			return strings.TrimSpace(trimmed[len(prefix):])
 		}

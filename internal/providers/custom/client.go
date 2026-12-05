@@ -118,16 +118,16 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	return cred, nil
 }
 
-// Probe checks that the endpoint answers. Endpoints without a /models route
-// are still ready when the operator supplied a manual catalog: a 404/405 on
-// that display-only route is not evidence the endpoint is down.
+// Probe checks that the endpoint answers. A manual catalog makes the account
+// independent of /models: a 401/403 there (many gateways protect only the
+// model list), or a 404/405, is not evidence that chat is down.
 func (c *Client) Probe(ctx context.Context, accountID string) (providers.AccountHealth, error) {
 	credential, err := c.credential(ctx, accountID)
 	if err != nil {
 		return providers.AccountHealth{LastError: err.Error()}, nil
 	}
 	if _, err := c.fetchCatalog(ctx, accountID, credential); err != nil {
-		if len(NormalizeModels(credential.Models)) > 0 && catalogMissing(err) {
+		if len(NormalizeModels(credential.Models)) > 0 && catalogUnusable(err) {
 			_ = c.store.Observe(ctx, accountID, "", "ready", "", "")
 			return providers.AccountHealth{Ready: true, Hot: true}, nil
 		}
@@ -140,12 +140,20 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 	return providers.AccountHealth{Ready: true, Hot: true}, nil
 }
 
-func catalogMissing(err error) bool {
+// catalogUnusable reports that /models is unusable while chat may still work:
+// the operator already supplied the model list, so a protected or missing
+// model route says nothing about the account's health.
+func catalogUnusable(err error) bool {
 	providerErr, ok := err.(*providers.Error)
 	if !ok {
 		return false
 	}
-	return providerErr.Status == http.StatusNotFound || providerErr.Status == http.StatusMethodNotAllowed
+	switch providerErr.Status {
+	case http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusNotFound, http.StatusMethodNotAllowed:
+		return true
+	}
+	return false
 }
 
 // Adapter wires the capability surface. Login is absent: the only auth is a

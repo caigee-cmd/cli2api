@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 // CatalogEntry is one model from GET {base}/models. OpenAI, Anthropic, and most
@@ -91,6 +92,17 @@ func manualModels(credential Credential) []providers.ModelInfo {
 	return models
 }
 
+// catalogWire picks the auth dialect for GET /models. Anthropic's route expects
+// x-api-key and anthropic-version, not a Bearer token, so a protocol-explicit
+// account must not be probed with OpenAI headers. Auto stays OpenAI: it is a
+// per-model routing mode and the catalog endpoint is shared.
+func catalogWire(credential Credential) translate.UpstreamProtocol {
+	if protocol, err := NormalizeProtocol(credential.Protocol); err == nil && protocol == ProtocolAnthropic {
+		return translate.UpstreamAnthropic
+	}
+	return translate.UpstreamOpenAI
+}
+
 func (c *Client) fetchCatalog(ctx context.Context, accountID string, credential Credential) ([]providers.ModelInfo, error) {
 	base, err := credential.BaseURLValue()
 	if err != nil {
@@ -109,7 +121,7 @@ func (c *Client) fetchCatalog(ctx context.Context, accountID string, credential 
 	if err != nil {
 		return nil, err
 	}
-	applyAuthHeaders(req.Header, credential, ProtocolOpenAI)
+	applyAuthHeaders(req.Header, credential, catalogWire(credential))
 	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -166,25 +178,6 @@ func (c *Client) rememberModels(accountID string, models []providers.ModelInfo, 
 		c.catalogs = map[string]catalogCache{}
 	}
 	c.catalogs[accountID] = catalogCache{models: cloneModels(models), at: at}
-}
-
-func (c *Client) lookupModel(accountID, model string) (providers.ModelInfo, bool) {
-	want := strings.ToLower(strings.TrimSpace(model))
-	if want == "" {
-		return providers.ModelInfo{}, false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.catalogs[accountID]
-	if !ok {
-		return providers.ModelInfo{}, false
-	}
-	for _, info := range entry.models {
-		if strings.ToLower(info.NativeModel) == want || strings.ToLower(info.PublicModel) == want {
-			return info, true
-		}
-	}
-	return providers.ModelInfo{}, false
 }
 
 func cloneModels(in []providers.ModelInfo) []providers.ModelInfo {

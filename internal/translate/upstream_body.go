@@ -52,6 +52,8 @@ func buildOpenAIChatBody(req ChatRequest, model string) ([]byte, error) {
 	}
 	obj["model"] = model
 	obj["stream"] = true
+	// A streamed response only carries usage when it is asked for explicitly.
+	obj["stream_options"] = map[string]any{"include_usage": true}
 	for _, key := range []string{
 		"is_reasoning", "enable_thinking", "enable_reasoning", "thinking",
 		"reasoning_budget_tokens", "context_length", "max_input_tokens", "is_max_mode",
@@ -309,11 +311,14 @@ func upstreamForwardedEffort(req ChatRequest) string {
 }
 
 func applyUpstreamSampling(body map[string]any, req ChatRequest, anthropic bool) {
-	if value, ok := upstreamJSONNumber(req.Temperature); ok {
-		body["temperature"] = value
+	temperature, hasTemperature := upstreamJSONNumber(req.Temperature)
+	if hasTemperature {
+		body["temperature"] = temperature
 	}
-	if value, ok := upstreamJSONNumber(req.TopP); ok {
-		body["top_p"] = value
+	// Several recent Claude models reject temperature and top_p together, so
+	// Anthropic keeps temperature when both are present.
+	if topP, ok := upstreamJSONNumber(req.TopP); ok && !(anthropic && hasTemperature) {
+		body["top_p"] = topP
 	}
 	if stops := upstreamJSONStrings(req.Stop); len(stops) > 0 {
 		if anthropic {

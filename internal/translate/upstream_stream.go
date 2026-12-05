@@ -19,6 +19,9 @@ func RelayUpstreamStream(dst io.Writer, src io.Reader, protocol UpstreamProtocol
 	case UpstreamResponses:
 		return writeOpenAIChatStream(dst, src, model, decodeUpstreamResponses)
 	default:
+		// Custom API handles OpenAI upstreams in its own chat path, so this
+		// branch is unused there; it stays as a pass-through for callers that
+		// already hold an OpenAI-shaped stream.
 		_, err := io.Copy(dst, src)
 		return err
 	}
