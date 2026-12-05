@@ -154,11 +154,12 @@ func newProviderError(status int, body string) error {
 }
 
 // newStreamTruncatedError reports an upstream stream that ended without any
-// terminal event (`finish-step` / `finish` / `error`). The account is healthy:
-// the upstream answered, delivered events, and then closed. The distinct code
-// lets the executor keep the account routable instead of cooling it down, which
-// otherwise turns a single cut stream into a frozen pool (see
-// executor.ClassifyError).
+// terminal event (`finish-step` / `finish` / `error`) — whether it had already
+// delivered content or closed after only envelope events. The account is
+// healthy either way: the upstream answered 200 and then closed the stream on
+// its side. The distinct code lets the executor keep the account routable
+// instead of cooling it down, which otherwise turns a single cut stream into a
+// frozen pool (see executor.ClassifyError).
 //
 // detail carries the observed stream shape (event count, bytes, last event type,
 // whether real content arrived). It never carries prompt or completion text, so

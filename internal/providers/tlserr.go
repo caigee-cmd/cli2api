@@ -59,8 +59,9 @@ const CodeClientVersionTooLow = "client_version_too_low"
 // (Qoder hub v1.8.0). Same-account bounded retry only; no account rotation.
 const CodeUpstreamImageConversionTimeout = "upstream_image_conversion_timeout"
 
-// CodeStreamTruncated marks an upstream stream that delivered content and then
-// ended without any protocol terminal event. The account is healthy — the
-// upstream or the transport cut the connection — so the executor never cools it
-// down; cooling it turns one cut stream into a frozen account pool.
+// CodeStreamTruncated marks an upstream stream that ended without any protocol
+// terminal event (`finish-step` / `finish` / `error`) — content delivered or
+// not. The account is healthy: the upstream or the transport closed the
+// connection on its side, so the executor never cools it down; cooling it turns
+// one cut stream into a frozen account pool.
 const CodeStreamTruncated = "upstream_stream_truncated"

@@ -90,8 +90,9 @@ func (e generateEvent) usage() *eventUsage {
 // streamStats is what the reader saw on the wire. A stream that ends without a
 // terminal event is otherwise indistinguishable from a clean close, and the only
 // trace an operator gets is a constant error string; recording the shape lets a
-// later report say whether the upstream cut the answer mid-sentence or aborted
-// before producing anything.
+// later report say whether the upstream cut the answer mid-sentence, aborted
+// before producing anything, or never sent a single event. It applies to every
+// stream that closes without a terminal event, content or not.
 type streamStats struct {
 	events      int
 	lastType    string
@@ -119,6 +120,25 @@ func (s *streamStats) observe(event generateEvent) {
 	}
 }
 
+// countingReader counts raw bytes the stream reader consumed, so describe()
+// can report how much the upstream actually sent before it cut the stream.
+type countingReader struct {
+	r       io.Reader
+	n       int64
+	onBytes func(int64)
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.n += int64(n)
+		if c.onBytes != nil {
+			c.onBytes(c.n)
+		}
+	}
+	return n, err
+}
+
 // describe renders the observed shape for the truncation error. It never
 // includes prompt or completion content, only counters and event type names.
 func (s *streamStats) describe() string {
@@ -130,15 +150,16 @@ func (s *streamStats) describe() string {
 		s.events, s.bytesRead, last, s.contentSeen)
 }
 
-// streamEvents parses the NDJSON body line by line. Blank lines are skipped;
-// malformed lines are tolerated (a stray keep-alive must not kill the stream).
-func streamEvents(r io.Reader, onEvent func(generateEvent) error) error {
-	return streamEventsObserved(r, nil, onEvent)
-}
-
-// streamEventsObserved is streamEvents with wire accounting for streamStats.
+// streamEventsObserved parses the NDJSON body line by line. Blank lines are
+// skipped; malformed lines are tolerated (a stray keep-alive must not kill the
+// stream). Every well-formed event is recorded in stats so a later truncation
+// error can describe the observed stream shape.
 func streamEventsObserved(r io.Reader, stats *streamStats, onEvent func(generateEvent) error) error {
-	reader := bufio.NewReaderSize(r, 64*1024)
+	source := r
+	if stats != nil {
+		source = &countingReader{r: r, onBytes: func(n int64) { stats.bytesRead = int(n) }}
+	}
+	reader := bufio.NewReaderSize(source, 64*1024)
 	for {
 		line, err := readLine(reader)
 		if len(line) > 0 {
@@ -147,11 +168,7 @@ func streamEventsObserved(r io.Reader, stats *streamStats, onEvent func(generate
 				var event generateEvent
 				if json.Unmarshal([]byte(trimmed), &event) == nil && event.Type != "" {
 					if stats != nil {
-						stats.events++
-						stats.lastType = event.Type
-						if contentEventTypes[event.Type] {
-							stats.contentSeen = true
-						}
+						stats.observe(event)
 					}
 					if cbErr := onEvent(event); cbErr != nil {
 						return cbErr

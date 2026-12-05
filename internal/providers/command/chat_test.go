@@ -166,9 +166,15 @@ func TestChatNonStreamTruncationReportsObservedShape(t *testing.T) {
 			t.Errorf("truncation detail missing %q in %q", want, message)
 		}
 	}
-	// The account is healthy; the report must not carry the prompt wording.
-	if strings.Contains(message, "partial") {
+	// The streamed text must never be echoed back in the error, even as a
+	// fragment: the message carries counters and event type names only.
+	if strings.Contains(message, "Hel") {
 		t.Errorf("error must not echo streamed content: %q", message)
+	}
+	// Byte accounting must reflect what the reader consumed on the wire; a
+	// zero here means the counting reader was never wired in.
+	if !strings.Contains(message, " bytes, ") || strings.Contains(message, "0 bytes") {
+		t.Errorf("bytesRead must be non-zero after reading events: %q", message)
 	}
 }
 

@@ -352,6 +352,8 @@ func TestObserveStreamFailureIgnoresCancellation(test *testing.T) {
 }
 
 func TestClassifyErrorUpstreamEmptyNoCooldown(t *testing.T) {
+	// A heartbeat-only empty upstream stream says nothing about the account's
+	// health: fail over, but never cool the account down.
 	err := ClassifyError(&providers.Error{
 		Kind:    accounts.KindUnavailable,
 		Status:  http.StatusBadGateway,
