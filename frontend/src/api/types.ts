@@ -93,7 +93,17 @@ export type CheckinRecord = {
   account_id: string
   status: string
   message?: string
+  source?: string
   created_at: string
+}
+
+export type AccountMaintenance = {
+  account_id: string
+  last_refresh_at?: string
+  refresh_failures?: number
+  last_probe_at?: string
+  probe_failures?: number
+  quota_refresh_minutes?: number
 }
 
 export type Overview = {
@@ -192,6 +202,7 @@ export type Overview = {
     checkin_auto_time?: string
     quota?: AccountQuota
     overage_writable?: boolean
+    maintenance?: AccountMaintenance
     created_at?: string
     updated_at?: string
   }>

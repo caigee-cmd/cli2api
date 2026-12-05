@@ -115,6 +115,9 @@ func TestPublishedMigrationsKeepOrderedFilenameAndSQLDigest(t *testing.T) {
 		{"033_account_checkin_status.sql", "0e4b4466a23d58eb9e7e370053ad7b52bc3285ea9461a8b99cac2bae88bba49d"},
 		{"034_aggregation_capabilities.sql", "9a280f0afde18d33a6a278fe2577668c315abd88591d6aa1eebdfd3cf18ab74d"},
 		{"035_aggregation_document.sql", "50fde5d314590553cf82caf1b593d807c92a569eaec54bd552caabdbc9be3f39"},
+		{"036_request_outcome_facts.sql", "ca75ffd6f4bf2319abfe9b0366014ee639f774745d2e63a5d2ee13ee4e5f0b90"},
+		{"037_account_maintenance_state.sql", "1aae349ad6f47ec6688bb00efc34c3c0565befc0f2bf3347ed8680d2c3c707df"},
+		{"038_checkin_record_source.sql", "02b2db96848286ff89536b7b09ce353def069a285bdd534e02500789fcc0b565"},
 	}
 	if len(sqliteMigrations) != len(want) {
 		t.Fatalf("migration count = %d, want %d", len(sqliteMigrations), len(want))
@@ -333,3 +336,4 @@ func TestStoreOpensDatabaseWithRetabbedProviderModelSettingsChecksum(t *testing.
 	}
 	reopened.Close()
 }
+

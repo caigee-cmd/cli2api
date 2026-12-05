@@ -69,6 +69,24 @@ cmd/server
 | `server` | 路由和 web UI | 业务策略、store、runtime Manager |
 | `app` | 组装依赖和启动关闭 | 领域业务规则 |
 
+## 维护任务注册表
+
+`runtime.Manager.RunMaintenanceLoop` 只做调度：任务名、周期、首跑延迟和单次超时集中声明在 [`internal/runtime/manager_tasks.go`](../internal/runtime/manager_tasks.go)，循环按注册表执行。新增一个后台维护动作应在这里注册，不要往 tick 本体加 if 块。
+
+| 任务 | 周期 | 契约 |
+|---|---|---|
+| `checkin-status-sync` | 15min | 只读对账上游签到状态，不写签到成功 |
+| `scheduled-checkins` | 30s tick | 每拍最多 2 个账号、2s+抖动、02:05/12:05/21:00 补跑 |
+| `workbuddy-daily` | 30s tick，22:00 后 | 每天每账号至少一轮真实保活 |
+| `resources` | 30s | 服务端与 worker 采样 |
+| `worker-liveness` | 30s | 仅旧 `qoder-native-v1` worker 的 `/health` 看护 |
+| `stale-quota` | 5min 扫描 | 已耗尽账号按 5m→24h 梯子重探 |
+| `credential-refresh` | 5min 扫描 | 到期前 10min 续期；退避 1m/5m/30m/2h；连续 3 次 auth 拒绝才 `login_required` |
+| `liveness-probe` | 5min 扫描，账号级默认 6h | 优先 provider `Keepaliver`，否则 `Prober`；连续 3 次失败才改状态 |
+| `quota-policy-refresh` | 5min 扫描 | 账号级 → 供应商策略 → 全局（默认 30min，0 关闭） |
+
+维护状态写在新表 `account_maintenance`，不往 `accounts` 加列。Provider 能力通过 `providers.Adapter` 的可选 `Refresher` / `Keepaliver` 暴露；实现方必须带账号锁并落盘，网络错误不得写成 `login_required`。
+
 ## Provider 边界
 
 - Qoder Global 和 Qoder CN 是同一个 `provider=qoder`，通过 `region` 区分，不创建新的 provider family。

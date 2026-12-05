@@ -296,6 +296,32 @@ ALTER TABLE aggregation_models ADD COLUMN reasoning_options TEXT NOT NULL DEFAUL
 ALTER TABLE aggregation_models ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT '';`},
 	{filename: "035_aggregation_document.sql", sql: `
 ALTER TABLE aggregation_models ADD COLUMN document TEXT NOT NULL DEFAULT '';`},
+	{filename: "036_request_outcome_facts.sql", sql: `
+ALTER TABLE request_attempts ADD COLUMN error_code TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_attempts ADD COLUMN route_model TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_attempts ADD COLUMN phase TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_attempts ADD COLUMN request_sent INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE request_attempts ADD COLUMN cooldown_scope TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_attempts ADD COLUMN stop_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_attempts ADD COLUMN internal_retries INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE request_attempts ADD COLUMN request_state TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_attempts ADD COLUMN sequence INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE request_attempts ADD COLUMN attempt_kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_logs ADD COLUMN upstream_terminal TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_logs ADD COLUMN downstream_terminal TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_logs ADD COLUMN flush_state TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_logs ADD COLUMN request_state TEXT NOT NULL DEFAULT '';`},
+	{filename: "037_account_maintenance_state.sql", sql: `
+CREATE TABLE IF NOT EXISTS account_maintenance (
+  account_id TEXT PRIMARY KEY,
+  last_refresh_at TEXT NOT NULL DEFAULT '',
+  refresh_failures INTEGER NOT NULL DEFAULT 0,
+  last_probe_at TEXT NOT NULL DEFAULT '',
+  probe_failures INTEGER NOT NULL DEFAULT 0,
+  quota_refresh_minutes INTEGER NOT NULL DEFAULT 0
+);`},
+	{filename: "038_checkin_record_source.sql", sql: `
+ALTER TABLE checkin_records ADD COLUMN source TEXT NOT NULL DEFAULT '';`},
 }
 
 const schemaMigrationsDDL = `
@@ -365,3 +391,4 @@ func migrationChecksum(sqlText string) string {
 	sum := sha256.Sum256([]byte(sqlText))
 	return hex.EncodeToString(sum[:])
 }
+

@@ -172,6 +172,18 @@ func (s *fakeStore) SaveQuota(context.Context, string, *accounts.QuotaSnapshot) 
 func (s *fakeStore) RecordCheckin(context.Context, string, string, string, time.Time) error {
 	return nil
 }
+func (s *fakeStore) RecordCheckinSource(context.Context, string, string, string, string, time.Time) error {
+	return nil
+}
+func (s *fakeStore) GetMaintenance(context.Context, string) (accounts.MaintenanceState, error) {
+	return accounts.MaintenanceState{}, nil
+}
+func (s *fakeStore) ListMaintenance(context.Context) ([]accounts.MaintenanceState, error) {
+	return nil, nil
+}
+func (s *fakeStore) SaveMaintenanceRefresh(context.Context, string, time.Time, int) error { return nil }
+func (s *fakeStore) SaveMaintenanceProbe(context.Context, string, time.Time, int) error   { return nil }
+func (s *fakeStore) SetMaintenanceQuotaMinutes(context.Context, string, int) error        { return nil }
 func (s *fakeStore) RecordCheckinStatus(context.Context, string, accounts.CheckinStatusUpdate) error {
 	return nil
 }

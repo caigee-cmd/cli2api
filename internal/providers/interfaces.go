@@ -34,6 +34,15 @@ var ErrFirstByteTimeout = errors.New("first byte timeout")
 // session is usable, and it must not clear login_required.
 var ErrProbeIncomplete = errors.New("probe did not finish")
 
+// ErrCredentialRejected marks a refresh (or keepalive) that upstream
+// definitively refused: invalid_grant, an expired refresh token, or a 401 on
+// the token endpoint. Transient transport, timeout, and 5xx failures must not
+// wrap it, because those are retried instead of flipping the account to
+// login_required. Providers that already observe their own auth taxonomy do not
+// need to wrap; the maintenance loop treats a login_required observation as
+// equivalent evidence.
+var ErrCredentialRejected = errors.New("credential rejected by upstream")
+
 // ReasoningWire describes the provider's outbound field shape for a resolved
 // reasoning level. It is provider-local capability metadata; gateway code and
 // routing decisions must not depend on it.
@@ -332,6 +341,32 @@ type AccountProber interface {
 	Quota(ctx context.Context, accountID string) (*QuotaInfo, error)
 }
 
+// AccountCredentialRefresher is the background renewal capability. The
+// maintenance loop calls it before an access token expires so an idle account
+// does not wake up dead. Implementations must:
+//   - serialize with the request path (single-use refresh tokens must not be
+//     consumed twice),
+//   - persist the rotated credential before returning success,
+//   - return ErrCredentialRejected only for a definitive upstream refusal.
+type AccountCredentialRefresher interface {
+	// CredentialExpiry reports the current access-token expiry without calling
+	// upstream. refreshable is false when the stored material cannot mint a new
+	// token (expired refresh token, API key, pasted cookie). A zero expiry with
+	// a nil error means "unknown"; the loop then relies on the daily floor.
+	CredentialExpiry(ctx context.Context, accountID string) (expiry time.Time, refreshable bool, err error)
+	// RefreshCredential renews and persists. It is a no-op when the token is
+	// still comfortably valid, so callers may invoke it unconditionally.
+	RefreshCredential(ctx context.Context, accountID string) error
+}
+
+// AccountKeepaliver is the liveness capability for credentials without a
+// refresh token or whose Prober is a pure local check. It performs one cheap,
+// real upstream request and reports health without changing routing state on
+// transient failures.
+type AccountKeepaliver interface {
+	Keepalive(ctx context.Context, accountID string) (AccountHealth, error)
+}
+
 // Error is the in-process adapter error the executor classifies for
 // cooldown and failover. Kind must be an accounts taxonomy value.
 type Error struct {
@@ -368,6 +403,8 @@ type Adapter struct {
 	CheckinStatus AccountCheckinStatusReader
 	StudentCredit AccountStudentCreditClaimer
 	Overage       AccountOverageController
+	Refresher     AccountCredentialRefresher
+	Keepaliver    AccountKeepaliver
 	// StreamFormat declares the SSE dialect ChatStream returns (see
 	// StreamFormat* constants). Empty means chat-completions deltas.
 	StreamFormat string
@@ -400,6 +437,10 @@ func (a Adapter) Supports(capability string) bool {
 		return a.StudentCredit != nil
 	case "overage":
 		return a.Overage != nil
+	case "credential_refresher":
+		return a.Refresher != nil
+	case "keepaliver":
+		return a.Keepaliver != nil
 	case "native_responses":
 		return a.NativeResponses != nil
 	default:

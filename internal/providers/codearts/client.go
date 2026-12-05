@@ -306,6 +306,7 @@ func (c *Client) Adapter() providers.Adapter {
 		Checkin:       c,
 		CheckinStatus: c,
 		StudentCredit: c,
+		Refresher:     c,
 	}
 }
 

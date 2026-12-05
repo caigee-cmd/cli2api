@@ -67,6 +67,9 @@ export type SystemSettings = {
   workbuddy_checkin_time: string
   checkin_times: Record<string, string>
   timezone: string
+  maintenance_probe_hours: number
+  maintenance_credential_refresh: boolean
+  maintenance_quota_minutes: number
   session_affinity?: {
     ttl_seconds?: number
     capacity?: number
@@ -99,7 +102,7 @@ export function fetchSystemSettings() {
   return api<SystemSettings>('/api/system/settings')
 }
 
-export function updateSystemSettings(input: { cross_provider_model_pool?: boolean; checkin_disabled_accounts?: boolean; routing_strategy?: SystemSettings['routing_strategy']; proxy_url?: string; workbuddy_checkin_time?: string; checkin_times?: Record<string, string> }) {
+export function updateSystemSettings(input: { cross_provider_model_pool?: boolean; checkin_disabled_accounts?: boolean; routing_strategy?: SystemSettings['routing_strategy']; proxy_url?: string; workbuddy_checkin_time?: string; checkin_times?: Record<string, string>; maintenance_probe_hours?: number; maintenance_credential_refresh?: boolean; maintenance_quota_minutes?: number }) {
   return api<SystemSettings>('/api/system/settings', {
     method: 'PATCH',
     body: JSON.stringify(input),

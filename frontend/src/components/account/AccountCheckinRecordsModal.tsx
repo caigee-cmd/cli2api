@@ -87,6 +87,11 @@ export function AccountCheckinRecordsModal({ account, t, onClose }: Props) {
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <Chip size="sm" variant="soft" color={status.color}>{status.label}</Chip>
+                            {record.source ? (
+                              <Chip size="sm" variant="soft" color="default">
+                                {record.source === 'scheduled' ? t('checkinSourceScheduled') : record.source === 'retry' ? t('checkinSourceRetry') : t('checkinSourceManual')}
+                              </Chip>
+                            ) : null}
                             <span className="mono text-caption text-muted">{formatRecordTime(record.created_at)}</span>
                           </div>
                           <p className="mt-1 break-words text-caption leading-5 text-foreground/75">{record.message || '—'}</p>

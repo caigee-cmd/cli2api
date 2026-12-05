@@ -15,6 +15,13 @@ var ErrAggregationNotFound = errors.New("aggregation not found")
 const (
 	DefaultWorkBuddyCheckinTime = "09:00"
 	WorkBuddyCheckinTimeSecret  = "workbuddy_checkin_time"
+
+	// Maintenance settings secrets. The console writes them; runtime reads
+	// them on every sweep so a change applies without a restart.
+	MaintenanceProbeHoursSecret        = "maintenance_probe_hours"
+	MaintenanceCredentialRefreshSecret = "maintenance_credential_refresh"
+	MaintenanceQuotaMinutesSecret      = "maintenance_quota_minutes"
+	DefaultMaintenanceProbeHours       = 6
 )
 
 type Account struct {
@@ -186,6 +193,9 @@ type AccountView struct {
 	// provider has no overage switch.
 	OverageWritable *bool  `json:"overage_writable,omitempty"`
 	ProxyURL        string `json:"proxy_url,omitempty"`
+	// Maintenance is the background renewal/liveness bookkeeping. Nil means
+	// the account has no maintenance history yet.
+	Maintenance *MaintenanceState `json:"maintenance,omitempty"`
 }
 
 type ProviderModelSetting struct {
@@ -198,7 +208,20 @@ type CheckinRecord struct {
 	AccountID string    `json:"account_id"`
 	Status    string    `json:"status"`
 	Message   string    `json:"message"`
+	Source    string    `json:"source,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// MaintenanceState is the background maintenance bookkeeping for one account.
+// It is deliberately separate from Account: no routing or display field is
+// derived from it, and the account row must not grow maintenance columns.
+type MaintenanceState struct {
+	AccountID        string `json:"account_id"`
+	LastRefreshAt    string `json:"last_refresh_at,omitempty"`
+	RefreshFailures  int    `json:"refresh_failures"`
+	LastProbeAt      string `json:"last_probe_at,omitempty"`
+	ProbeFailures    int    `json:"probe_failures"`
+	QuotaRefreshMins int    `json:"quota_refresh_minutes,omitempty"`
 }
 
 // CooldownRow is one persisted cooldown: account-wide when Model is empty,
