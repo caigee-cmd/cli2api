@@ -43,20 +43,35 @@ function extraQuotaLines(quota: AccountQuota, remainingLabel: string, addOnLabel
   return [addOn, resourcePackage, expiry].filter(Boolean)
 }
 
+// windowAmountLine renders "Remaining 450 · Used 50 / 500 credits" for a
+// window that reports absolute amounts. Returns '' when it has no total.
+function windowAmountLine(window: AccountQuotaWindow, usedLabel: string, remainingLabel: string) {
+  const total = window.total ?? 0
+  if (!Number.isFinite(total) || total <= 0) return ''
+  const used = window.used ?? 0
+  const remaining = window.remaining ?? Math.max(0, total - used)
+  const unit = window.unit || 'credits'
+  return `${remainingLabel} ${formatQuotaAmount(remaining)} · ${usedLabel} ${formatQuotaAmount(used)} / ${formatQuotaAmount(total)} ${unit}`
+}
+
 function WindowMeter({
   window,
   t,
   extra,
+  amountLine,
+  resetAt,
 }: {
   window: AccountQuotaWindow
   t: Translate
   extra?: string[]
+  amountLine?: string
+  resetAt?: string
 }) {
   const percent = Math.round(window.percentage ?? 0)
   const label = quotaWindowLabel(window, t)
   const usedText = t('quotaUsedPercent', { n: percent })
-  const reset = quotaResetLabel(window.reset_at, t)
-  const valueLabel = `${label} · ${usedText}${reset ? ` · ${reset}` : ''}`
+  const reset = quotaResetLabel(resetAt, t)
+  const valueLabel = `${label} · ${usedText}${amountLine ? ` · ${amountLine}` : ''}${reset ? ` · ${reset}` : ''}`
   const ratio = quotaUsedRatio(window)
   const tone = quotaTone(window)
   const color = tone === 'danger' ? 'danger' : tone === 'warn' ? 'warning' : 'success'
@@ -83,6 +98,7 @@ function WindowMeter({
               <Meter.Fill />
             </Meter.Track>
           </Meter>
+          {amountLine ? <div className="mono mt-1 truncate text-caption leading-4 text-foreground/70 tabular-nums">{amountLine}</div> : null}
           {reset ? <div className="mt-1 text-caption leading-4 text-muted">{reset}</div> : null}
         </div>
       </Tooltip.Trigger>
@@ -106,6 +122,11 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
   const remaining = `${formatQuotaAmount(quota.remaining)}`
   const extra = extraQuotaLines(quota, remainingLabel, addOnLabel, resourcePackageLabel, t, provider)
   const windows = quotaWindows(quota)
+  const isCodeArts = provider === 'codearts'
+  // Older snapshots copied the same calendar date onto every CodeArts window.
+  const periodEndDate = quota.period_end_date || (isCodeArts
+    ? windows.find(w => /^\d{4}-\d{2}-\d{2}$/.test(w.reset_at ?? ''))?.reset_at
+    : undefined)
   const [showAllWindows, setShowAllWindows] = useState(false)
   const visibleWindows = showAllWindows ? windows : windows.slice(0, COLLAPSED_WINDOW_COUNT)
   const hiddenWindowCount = Math.max(0, windows.length - COLLAPSED_WINDOW_COUNT)
@@ -120,6 +141,14 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
   if (windows.length > 0) {
     return (
       <div ref={rootRef} className="account-quota-windows flex w-full min-w-0 flex-col gap-3">
+        {isCodeArts && (periodEndDate || quota.expiring_soon_credits != null) && (
+          <div className="text-caption text-muted">
+            {periodEndDate && <div>{t('quotaPeriodEndDate', { date: periodEndDate })}</div>}
+            {quota.expiring_soon_credits != null && (
+              <div className="tabular-nums">{t('quotaExpiringSoonCredits', { amount: quota.expiring_soon_credits })}</div>
+            )}
+          </div>
+        )}
         {plan ? (
           <div className="flex items-center justify-between gap-3 text-caption">
             <span className="text-muted">{t('quotaPlan')}</span>
@@ -131,7 +160,9 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
             <WindowMeter
               window={window}
               t={t}
+              resetAt={isCodeArts ? undefined : window.reset_at}
               extra={index === 0 ? extra : undefined}
+              amountLine={provider === 'kiro' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
             />
           </div>
         ))}

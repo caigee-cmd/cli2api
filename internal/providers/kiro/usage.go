@@ -64,18 +64,20 @@ func resolveUsage(model string, input, output int, contextPct float64, produced 
 }
 
 // streamUsage is the usage object on the final OpenAI chunk. It is empty only
-// when Kiro sent nothing at all to count. The counts are the tokens Kiro
-// measured: a stated total when it sent one, otherwise the context-window
-// share for input and the produced text for output. Kiro does not report
-// cache reads or writes, so those fields are left off. A billing client
-// prices a reported cache write above a normal input, and an estimated one
-// would overcharge.
-func streamUsage(model string, input, output int, contextPct float64, produced int, credits float64, sawCredits bool) map[string]any {
+// when Kiro sent nothing at all to count. prompt_tokens keeps OpenAI meaning:
+// it includes the cache read and creation shares estimated in cache.
+func streamUsage(model string, input, output int, contextPct float64, produced int, credits float64, sawCredits bool, cache *promptCacheUsage) map[string]any {
 	input, output, estimated := resolveUsage(model, input, output, contextPct, produced)
 	if input <= 0 && output <= 0 && !sawCredits {
 		return map[string]any{}
 	}
 	usage := map[string]any{"prompt_tokens": input, "completion_tokens": output, "total_tokens": input + output}
+	if cache != nil && input > 0 {
+		read, write := cache.scaled(input)
+		usage["cache_read_tokens"] = read
+		usage["cache_write_tokens"] = write
+		usage["prompt_tokens_details"] = map[string]any{"cached_tokens": read}
+	}
 	if sawCredits {
 		usage["credits"] = credits
 	}

@@ -224,6 +224,7 @@ func (m *Manager) AccountView(ctx context.Context, id string) (AccountView, erro
 			view.LastErrorKind = item.LastKind
 		}
 	}
+	m.markOverageWritable(ctx, &view)
 	reconcileExpiredCooldown(&view, time.Now())
 	return view, nil
 }
@@ -263,10 +264,25 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 				view.LastErrorKind = item.LastKind
 			}
 		}
+		m.markOverageWritable(ctx, &view)
 		reconcileExpiredCooldown(&view, time.Now())
 		views = append(views, view)
 	}
 	return views, nil
+}
+
+// markOverageWritable tells the console whether the Kiro switch can be
+// written. The check reads the stored credential only.
+func (m *Manager) markOverageWritable(ctx context.Context, view *AccountView) {
+	if m == nil || view == nil || view.Provider != "kiro" || m.providers == nil {
+		return
+	}
+	adapter, ok := m.providers.Get(view.Provider)
+	if !ok || adapter.Overage == nil {
+		return
+	}
+	writable := adapter.Overage.CanSetOverage(ctx, view.ID)
+	view.OverageWritable = &writable
 }
 
 // reconcileExpiredCooldown keeps the console projection honest when a

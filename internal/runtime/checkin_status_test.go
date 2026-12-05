@@ -190,8 +190,13 @@ func TestSyncCheckinStatusUnknownKeepsRealLocalSuccess(t *testing.T) {
 		// A provisional rollover answer: the provider cannot yet confirm today.
 		return providers.CheckinResult{Status: "unknown", Message: "上游日界尚未确认，稍后复核", EarliestCheckin: "00:00"}, nil
 	}))
-	old := time.Now().UTC().Add(-2 * time.Hour)
-	if err := manager.store.RecordCheckin(context.Background(), account.ID, "success", "claimed earlier", old); err != nil {
+	loc := time.FixedZone("UTC+8", 8*3600)
+	nowLocal := time.Now().In(loc)
+	claimed := nowLocal.Add(-2 * time.Hour)
+	if claimed.Format("2006-01-02") != nowLocal.Format("2006-01-02") {
+		claimed = time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 1, 0, 0, loc)
+	}
+	if err := manager.store.RecordCheckin(context.Background(), account.ID, "success", "claimed earlier", claimed.UTC()); err != nil {
 		t.Fatal(err)
 	}
 	manager.SyncCheckinStatuses(context.Background())

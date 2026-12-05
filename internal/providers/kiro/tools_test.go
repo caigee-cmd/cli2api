@@ -2,12 +2,18 @@ package kiro
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/gateway"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -51,7 +57,7 @@ func TestCreateResponseToolStreamMatchesAnthropicMessages(t *testing.T) {
 		"response": map[string]any{"usage": map[string]any{"input_tokens": 11, "output_tokens": 7}},
 	}))
 
-	resp := writeOpenAIStream(io.NopCloser(strings.NewReader(raw.String())), "claude-sonnet-4.5", nil, nil)
+	resp := writeOpenAIStream(io.NopCloser(strings.NewReader(raw.String())), "claude-sonnet-4.5", nil, nil, nil)
 	defer resp.Body.Close()
 	openai, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -123,7 +129,7 @@ func TestIncompleteToolCallIsNotEmitted(t *testing.T) {
 	raw.WriteString(sseLine(t, map[string]any{"type": "response.output_item.done", "item": map[string]any{"type": "function_call", "id": "fc_bad", "status": "incomplete"}}))
 	raw.WriteString(sseLine(t, map[string]any{"type": "response.completed"}))
 
-	resp := writeOpenAIStream(io.NopCloser(strings.NewReader(raw.String())), "claude-sonnet-4.5", nil, nil)
+	resp := writeOpenAIStream(io.NopCloser(strings.NewReader(raw.String())), "claude-sonnet-4.5", nil, nil, nil)
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if strings.Contains(string(body), "Write") || strings.Contains(string(body), "call_bad") {
@@ -313,6 +319,79 @@ func TestAnthropicServerWebSearchIsMarkedForProvider(t *testing.T) {
 	}
 }
 
+func TestAnthropicWebSearchIsOmittedAndTheRequestContinues(t *testing.T) {
+	translated, err := translate.TranslateAnthropicMessages(translate.AnthropicMessagesRequest{
+		Model:      "kiro/auto",
+		Messages:   []translate.AnthropicMessage{{Role: "user", Content: json.RawMessage(`"read the file"`)}},
+		ToolChoice: json.RawMessage(`{"type":"tool","name":"web_search"}`),
+		Tools: json.RawMessage(`[
+			{"type":"web_search_20250305","name":"web_search","max_uses":3},
+			{"name":"Read","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}
+		]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := omitUnsupportedServerTools(translated)
+	if len(req.AnthropicServerTools) != 0 {
+		t.Fatalf("server tools = %#v", req.AnthropicServerTools)
+	}
+	if len(req.ToolChoice) != 0 {
+		t.Fatalf("tool_choice = %s", req.ToolChoice)
+	}
+	conv, err := buildConversation(req, Credential{}, "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conv.Tools) != 1 {
+		t.Fatalf("tools = %#v", conv.Tools)
+	}
+	tool := conv.Tools[0]
+	if tool.Name == webSearchUpstreamName || tool.ClientName == webSearchClientName || tool.Name == webSearchClientName {
+		t.Fatalf("web search survived: %#v", tool)
+	}
+}
+
+func TestAnthropicWebSearchOnlyRequestDropsTheEmptyToolChoice(t *testing.T) {
+	translated, err := translate.TranslateAnthropicMessages(translate.AnthropicMessagesRequest{
+		Model:      "kiro/auto",
+		Messages:   []translate.AnthropicMessage{{Role: "user", Content: json.RawMessage(`"hello"`)}},
+		ToolChoice: json.RawMessage(`{"type":"any"}`),
+		Tools:      json.RawMessage(`[{"type":"web_search_20250305","name":"web_search"}]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := omitUnsupportedServerTools(translated)
+	conv, err := buildConversation(req, Credential{}, "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(conv.Tools) != 0 || conv.ToolChoice == "any" || conv.ToolChoice == "tool" {
+		t.Fatalf("tools=%#v choice=%q", conv.Tools, conv.ToolChoice)
+	}
+}
+
+func TestChatStreamRejectsOtherServerToolsAsInvalidRequest(t *testing.T) {
+	_, _, err := (&Client{}).ChatStream(context.Background(), "acc", translate.ChatRequest{
+		Protocol:             "anthropic_messages",
+		Model:                "auto",
+		AnthropicServerTools: []string{"web_search_20250305", "computer_20250124"},
+		Tools:                json.RawMessage(`[{"type":"function","function":{"name":"web_search"}},{"type":"function","function":{"name":"computer"}}]`),
+		Messages:             []translate.ChatMessage{{Role: "user", Content: "go"}},
+	})
+	var providerErr *providers.Error
+	if !errors.As(err, &providerErr) {
+		t.Fatalf("err = %v", err)
+	}
+	if providerErr.Kind != accounts.KindInvalidRequest || providerErr.Status != http.StatusBadRequest {
+		t.Fatalf("err = %#v", providerErr)
+	}
+	if !strings.Contains(providerErr.Message, "computer_20250124") || strings.Contains(providerErr.Message, "web_search_") {
+		t.Fatalf("message = %q", providerErr.Message)
+	}
+}
+
 func TestAnthropicErrorToolResultAndImagePlaceholder(t *testing.T) {
 	translated, err := translate.TranslateAnthropicMessages(translate.AnthropicMessagesRequest{
 		Model: "kiro/auto",
@@ -380,7 +459,7 @@ func TestMarkupRescueBecomesToolCall(t *testing.T) {
 	raw.WriteString(sseLine(t, map[string]any{"type": "response.output_text.delta", "delta": "calling "}))
 	raw.WriteString(sseLine(t, map[string]any{"type": "response.output_text.delta", "delta": `<function_calls><invoke name="Read"><parameter name="path">/tmp/a</parameter></invoke></function_calls>`}))
 	raw.WriteString(sseLine(t, map[string]any{"type": "response.completed", "response": map[string]any{"usage": map[string]any{"input_tokens": 1, "output_tokens": 1}}}))
-	resp := writeOpenAIStream(io.NopCloser(strings.NewReader(raw.String())), "claude-sonnet-4.5", nil, filter)
+	resp := writeOpenAIStream(io.NopCloser(strings.NewReader(raw.String())), "claude-sonnet-4.5", nil, filter, nil)
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -443,5 +522,36 @@ func assertJSON(t *testing.T, name, raw string, want map[string]any) {
 		if got[key] != value {
 			t.Fatalf("%s %s = %#v, want %#v (%s)", name, key, got[key], value, raw)
 		}
+	}
+}
+
+// A cut inside a multi-byte character would leave invalid UTF-8 that the
+// JSON encoder turns into U+FFFD in the tool description Kiro receives.
+func TestToolDescriptionCutKeepsValidUTF8(t *testing.T) {
+	desc := "ab" + strings.Repeat("工", maxToolDescLen)
+	got := toolDescription(desc, "tool")
+	if !utf8.ValidString(got) {
+		t.Fatalf("cut description is not valid UTF-8: %q", got[len(got)-12:])
+	}
+	if !strings.HasSuffix(got, "...") || len(got) > maxToolDescLen+len("...") {
+		t.Fatalf("description cut to %d bytes, want at most %d ending in ...", len(got), maxToolDescLen+3)
+	}
+}
+
+func TestToolNameCutKeepsValidUTF8(t *testing.T) {
+	got := shortenToolName(strings.Repeat("工", maxToolNameLen))
+	if !utf8.ValidString(got) || len(got) > maxToolNameLen {
+		t.Fatalf("shortened name = %q (%d bytes)", got, len(got))
+	}
+}
+
+// A duplicate name near the limit is cut before the numeric suffix; that cut
+// must not split a multi-byte character either.
+func TestUniqueToolNameCutKeepsValidUTF8(t *testing.T) {
+	name := "a" + strings.Repeat("工", (maxToolNameLen-1)/3)
+	used := map[string]bool{name: true}
+	got := uniqueToolName(name, used)
+	if !utf8.ValidString(got) || len(got) > maxToolNameLen || !strings.HasSuffix(got, "2") {
+		t.Fatalf("unique name = %q (%d bytes)", got, len(got))
 	}
 }

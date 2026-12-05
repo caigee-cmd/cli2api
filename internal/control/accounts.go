@@ -24,6 +24,9 @@ type Runtime interface {
 	CheckinAccount(ctx context.Context, accountID string) (accounts.Account, error)
 	CheckinAll(ctx context.Context, force, includeDisabled bool) ([]accounts.CheckinAllResult, error)
 	ClaimStudentCredit(ctx context.Context, accountID string) (providers.CheckinResult, error)
+	// SyncOverage reads the upstream overage switch when enabled is nil, and
+	// sets it otherwise. The returned view includes the stored quota.
+	SyncOverage(ctx context.Context, accountID string, enabled *bool) (accounts.AccountView, error)
 	ReloadProxyURL(ctx context.Context, value string) error
 	ReplaceProxyAPIKey(ctx context.Context, key string) error
 	WorkerAdmin(ctx context.Context, input providers.AdminRequest) (providers.AdminResponse, error)
@@ -195,6 +198,13 @@ func (a *Accounts) CheckinAll(ctx context.Context, force, includeDisabled bool) 
 		return nil, operationError("checkin_all_failed", err.Error())
 	}
 	return results, nil
+}
+
+func (a *Accounts) SyncOverage(ctx context.Context, id string, enabled *bool) (accounts.AccountView, error) {
+	if a == nil || a.runtime == nil {
+		return accounts.AccountView{}, operationError("not_ready", "account service unavailable")
+	}
+	return a.runtime.SyncOverage(ctx, id, enabled)
 }
 
 func (a *Accounts) ClaimStudentCredit(ctx context.Context, id string) (providers.CheckinResult, error) {

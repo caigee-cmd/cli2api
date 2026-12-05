@@ -50,7 +50,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc(endpoint.MessagesPath, s.withAPIKey(s.gatewayHandler().HandleAnthropicMessages))
 	s.mux.HandleFunc(endpoint.ResponsesPath, s.withAPIKey(s.gatewayHandler().HandleResponses))
 
-	ui := webui.Handler()
+	ui := withUISecurityHeaders(webui.Handler())
 	s.mux.Handle("/assets/", ui)
 	s.mux.Handle("/favicon.svg", ui)
 	s.mux.Handle("/favicon-dark.svg", ui)
@@ -77,6 +77,7 @@ func (s *Server) routes() {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		setUISecurityHeaders(w)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(data)
 	})

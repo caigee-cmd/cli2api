@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 // seedCheckinCredential stores a long-lived Trae credential so Checkin does
@@ -133,8 +136,14 @@ func TestCheckinClaimAlreadyRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Status != "already" {
-		t.Fatalf("result=%+v", result)
+	// The claim endpoint can still replay yesterday's "already" before 02:00
+	// Beijing, so that window reports unknown instead of a false today-hit.
+	want := "already"
+	if providers.CheckinClaimProvisional(time.Now()) {
+		want = "unknown"
+	}
+	if result.Status != want {
+		t.Fatalf("result=%+v want %s", result, want)
 	}
 }
 

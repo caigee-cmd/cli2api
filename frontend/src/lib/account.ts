@@ -142,7 +142,18 @@ export function quotaWindowLabel(window: AccountQuotaWindow, t: (key: string) =>
   if (window.id === 'fiveHour') return t('quotaFiveHour')
   if (window.id === 'weeklyLimit') return t('quotaWeeklyLimit')
   if (window.id === 'monthlyLimit') return t('quotaMonthlyLimit')
+  if (window.id === 'overage') return t('quotaOverageWindow')
   return window.label || t('quota')
+}
+
+// quotaHasMeter is false for a snapshot that only carries an overage switch
+// and no usage reading. The card then keeps the loading placeholder instead
+// of drawing a 0/0 meter.
+export function quotaHasMeter(quota: AccountQuota | undefined) {
+  if (!quota) return false
+  if ((quota.windows ?? []).some((window) => window.id)) return true
+  if ((quota.total ?? 0) > 0 || (quota.used ?? 0) > 0 || (quota.percentage ?? 0) > 0) return true
+  return Boolean(quota.has_add_on || quota.has_resource_package)
 }
 
 export function quotaResetLabel(resetAt: string | undefined, t: (key: string, vars?: Record<string, string | number>) => string) {

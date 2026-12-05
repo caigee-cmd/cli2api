@@ -3,6 +3,72 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.6 - 2026-12-04
+
+### English
+
+- Account check-in records and models modals now declare their data-loader effect dependencies explicitly via `useCallback`, eliminating stale-closure risk when the loader later gains inputs. Pagination size stays stable across account switches, with no duplicate refetch on page-size change.
+- Kiro usage again reports estimated prompt-cache reads and writes. Kiro still does not send cache figures, so the gateway tracks prompt prefixes per account for five minutes and reports the repeated part as a cache read.
+- Move the SQLite `busy_timeout` setting into the connection DSN so it is applied on every connection opened after an idle recycle or connection-level error, instead of only on the first pooled connection. Lock contention now waits up to 5 seconds before returning `SQLITE_BUSY`, matching the existing `foreign_keys` DSN fix.
+- Add browser hardening headers to the operator console and its static assets: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. The public OpenAI/Anthropic gateway endpoints keep their protocol-only response surface unchanged.
+
+### 中文
+
+- 打卡记录与账号模型弹窗的数据加载 effect 现在通过 `useCallback` 显式声明依赖，避免加载函数后续新增入参时产生陈旧闭包；切换账号时分页尺寸保持稳定，调整分页尺寸时不会重复拉取。
+- Kiro 用量再次附带估算的提示缓存读写。Kiro 本身仍不返回缓存数字，网关按账号把 prompt 前缀记五分钟，把重复部分报成缓存读取。
+- 将 SQLite `busy_timeout` 设置下沉到连接 DSN，使其在空闲连接回收或连接级错误后新开的每一条连接上都生效，而不再只作用于首个池内连接。锁竞争时会先等待最多 5 秒再返回 `SQLITE_BUSY`，与既有的 `foreign_keys` DSN 修复保持一致。
+- 为运维控制台及其静态资源增加浏览器加固响应头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。对外的 OpenAI / Anthropic 网关端点保持原有协议响应面不变。
+
+## 0.8.5 - 2026-12-04
+
+### English
+
+- CodeArts account cards show the plan period end date once and the amount of credit that expires within seven days. Individual quota windows no longer show a countdown based on the plan date.
+- Doubao Work now uses the account credit balance for availability. An exhausted gift allowance no longer prevents requests while subscription credits remain.
+- Kiro no longer garbles the end of a very long tool description or name that contains Chinese or other multi-byte text when it has to be shortened.
+- Kiro no longer garbles a long duplicate tool name that contains Chinese or other multi-byte text when it adds a number to keep the name unique.
+
+### 中文
+
+- 码道账号卡片分别显示套餐周期截止日和华为云报告的 7 天内到期积分。各额度窗口不再使用套餐日期显示重置倒计时。
+- 豆包工作按账户积分余额判断额度是否耗尽。活动赠送额度用完后，只要订阅仍有余额，账号就可以继续接收请求。
+- Kiro 在截短过长的工具描述或工具名时，不再把含中文等多字节字符的结尾截成乱码。
+- Kiro 在给重名的长工具名追加数字后缀时，不再把含中文等多字节字符的名字截成乱码。
+
+## 0.8.4 - 2026-12-03
+
+### English
+
+- Kiro drops Anthropic server web search (`web_search_20250305`) and continues the request, so a Claude Code session no longer takes the Kiro pool offline.
+- Any other unsupported Anthropic server tool is rejected as an invalid request. The account stays routable.
+- Kiro account cards can pull the AWS overage switch and turn it on or off. Turning it on lets that account keep serving after its plan credits run out, billed at the upstream overage rate.
+- A Kiro API key account can show the overage state, but the switch stays off because that login has no AWS profile to change.
+
+### 中文
+
+- Kiro 会去掉 Anthropic 服务端网页搜索（`web_search_20250305`）并继续处理这次请求，Claude Code 会话不再把 Kiro 账号池打离线。
+- 其它不支持的 Anthropic 服务端工具按无效请求拒绝，账号仍可被调度。
+- Kiro 账号卡片可以从 AWS 拉取超额调用开关，并打开或关闭它。打开后，该账号在套餐额度用尽后会按上游超额单价继续服务。
+- 使用 API Key 的 Kiro 账号可以查看超额状态，但开关保持关闭，因为这种登录没有可改写的 AWS profile。
+
+## 0.8.3 - 2026-12-03
+
+### English
+
+- Account cards show the first four quota rows by default. Expand the list to see the remaining rows, then collapse it again.
+- Doubao Work account cards read the daily task from the desktop campaign to show today's check-in status and streak even when the launch response omits the campaign group.
+- Kiro account cards show remaining and used credits under each quota bar, next to the used percentage.
+- The overview live panel no longer rebuilds its queue on a timer, so the console stays responsive while many requests are in flight.
+- A live poll that does not move a request updates the concurrency trace only. Slot flights, the sweep, and the glow stay as they are.
+
+### 中文
+
+- 账号卡片默认展示前四条额度。可以展开其余额度，也可以再次收起。
+- 豆包工作账号卡现在从电脑版活动的每日任务读取签到状态和连续天数，启动接口缺少活动编号时也能显示今天是否已签到。
+- Kiro 账号卡片在每条额度进度条下方显示剩余积分和已用积分，与已用百分比一起展示。
+- 总览实时面板不再按定时器重画队列，请求很多时控制台也不会卡住。
+- 一次轮询如果没有请求换槽，只更新并发走势。槽位飞入、扫光和光晕保持原样。
+
 ## 0.8.2 - 2026-12-02
 
 ### English

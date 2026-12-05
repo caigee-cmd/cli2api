@@ -39,7 +39,11 @@ func (m *Manager) fetchProviderQuota(ctx context.Context, accountID string, prob
 		// makes the account card render 0/0 and hides a later real reading.
 		return
 	}
-	m.persistQuota(ctx, accountID, quotaSnapshotFromInfo(info))
+	quota := quotaSnapshotFromInfo(info)
+	if info.ProviderID == "kiro" {
+		m.preserveStoredOverage(ctx, accountID, quota)
+	}
+	m.persistQuota(ctx, accountID, quota)
 	m.clearRecoveredDevinQuota(ctx, accountID, info)
 }
 
@@ -48,24 +52,48 @@ func (m *Manager) fetchProviderQuota(ctx context.Context, accountID string, prob
 // report that the number could not be refreshed. A quota outage still never
 // flips readiness in persistQuota.
 func (m *Manager) fetchProviderQuotaErr(ctx context.Context, accountID string, prober providers.AccountProber) error {
+	_, err := m.fetchProviderQuotaSnapshot(ctx, accountID, prober, true)
+	return err
+}
+
+// fetchProviderQuotaSnapshot probes credits. publish stores that snapshot
+// and, for Kiro, keeps a confirmed switch the payload omitted. SyncOverage
+// passes publish false: it already holds the switch it just read and writes
+// the quota once, so this probe cannot flash the previous status.
+func (m *Manager) fetchProviderQuotaSnapshot(ctx context.Context, accountID string, prober providers.AccountProber, publish bool) (*QuotaSnapshot, error) {
 	if prober == nil {
-		return nil
+		return nil, nil
 	}
 	release, ok := m.acquireQuotaFetch(ctx, accountID)
 	if !ok {
-		return &QuotaRefreshError{Err: ctx.Err()}
+		return nil, &QuotaRefreshError{Err: ctx.Err()}
 	}
 	defer release()
 	info, err := prober.Quota(ctx, accountID)
 	if err != nil {
-		return &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: %w", accountID, err)}
+		return nil, &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: %w", accountID, err)}
 	}
 	if info == nil || !quotaInfoHasWindows(info) {
-		return &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: empty response", accountID)}
+		return nil, &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: empty response", accountID)}
 	}
-	m.persistQuota(ctx, accountID, quotaSnapshotFromInfo(info))
-	m.clearRecoveredDevinQuota(ctx, accountID, info)
-	return nil
+	quota := quotaSnapshotFromInfo(info)
+	if publish && info.ProviderID == "kiro" {
+		m.preserveStoredOverage(ctx, accountID, quota)
+	}
+	if publish {
+		m.persistQuota(ctx, accountID, quota)
+		m.clearRecoveredDevinQuota(ctx, accountID, info)
+	}
+	return quota, nil
+}
+
+// preserveStoredOverage keeps a confirmed Kiro switch on a credit refresh
+// that did not report one. A billed amount already on that refresh stays.
+func (m *Manager) preserveStoredOverage(ctx context.Context, accountID string, quota *QuotaSnapshot) {
+	if m == nil {
+		return
+	}
+	keepStoredOverage(m.quotaFor(ctx, accountID), quota)
 }
 
 // quotaSnapshotFromInfo maps a provider QuotaInfo onto the persisted snapshot,
@@ -85,6 +113,10 @@ func quotaSnapshotFromInfo(info *providers.QuotaInfo) *QuotaSnapshot {
 		Exceeded:   info.Exceeded,
 		FetchedAt:  info.FetchedAt,
 		Windows:    quotaWindowsFromInfo(info.Windows),
+	}
+	if info.ProviderID == "codearts" {
+		quota.PeriodEndDate = info.PeriodEndDate
+		quota.ExpiringSoonCredits = info.ExpiringSoonCredits
 	}
 	// Qoder reports a plan/add-on/organization-package breakdown that the
 	// browser/worker path persists; carry it through so a token account's card
@@ -116,6 +148,13 @@ func quotaSnapshotFromInfo(info *providers.QuotaInfo) *QuotaSnapshot {
 	// shows.
 	if info.ProviderID == "codex" || info.ProviderID == "kiro" || info.ProviderID == "minimaxcode" {
 		quota.Plan = strings.TrimSpace(info.Plan)
+	}
+	if info.ProviderID == "kiro" && info.Overage != nil {
+		quota.OverageStatus = info.Overage.Status
+		quota.OverageCapability = info.Overage.Capability
+		quota.OverageCap = info.Overage.Cap
+		quota.OverageRate = info.Overage.Rate
+		quota.OverageCurrent = info.Overage.Current
 	}
 	return quota
 }

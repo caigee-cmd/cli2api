@@ -99,6 +99,68 @@ func TestQuotaAggregatesSources(t *testing.T) {
 	}
 }
 
+func TestQuotaExhaustedGiftWithPaidBalance(t *testing.T) {
+	base := quotaCheckinHandler(&requestLog{})
+	client := newChatClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/alice/commerce/sale/subscription/quota/summary/" {
+			base.ServeHTTP(w, r)
+			return
+		}
+		section := func(percent int) map[string]any {
+			return map[string]any{"window_limit_groups": []any{map[string]any{
+				"window_limits": []any{map[string]any{"used_percent": percent}},
+			}}}
+		}
+		writeEnvelope(w, map[string]any{
+			"quota_remaining_amount": "10,368",
+			"quota_blance_usage": []any{
+				map[string]any{"total_amount": "16,200", "used_amount": "5,832"},
+				map[string]any{"total_amount": "13,750", "used_amount": "13,750"},
+			},
+			"window_limit_section": section(36), "incentive_quota_section": section(100),
+		})
+	}))
+	info, err := client.Quota(context.Background(), "acc1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Exceeded || info.Remaining != 10368 || info.Total != 29950 || info.Used != 19582 || info.Percentage != 19582.0/29950*100 {
+		t.Fatalf("account quota = %+v", info)
+	}
+	if len(info.Windows) < 2 || info.Windows[0].Percentage != 36 || info.Windows[1].Percentage != 100 {
+		t.Fatalf("quota windows = %+v", info.Windows)
+	}
+}
+
+func TestAccountQuotaBalanceEvidence(t *testing.T) {
+	full := map[string]any{"total_amount": 50, "used_amount": 50}
+	open := map[string]any{"total_amount": 20, "used_amount": 15}
+	for _, tc := range []struct {
+		name      string
+		balance   any
+		rows      []any
+		remaining float64
+		exceeded  bool
+	}{
+		{"explicit zero wins", "0", []any{open}, 0, true},
+		{"positive balance without breakdown", "1", nil, 1, false},
+		{"explicit zero without breakdown", 0, nil, 0, true},
+		{"gift covers spent subscription", nil, []any{full, open}, 5, false},
+		{"all categories spent", nil, []any{full, full}, 0, true},
+		{"partial breakdown with balance", 7, []any{full, nil}, 7, false},
+		{"partial breakdown without balance", nil, []any{full, nil}, 0, false},
+		{"missing account data", nil, nil, 0, false},
+		{"invalid balance falls back", "Inf", []any{open}, 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := accountQuota(map[string]any{"quota_remaining_amount": tc.balance, "quota_blance_usage": tc.rows})
+			if info.Remaining != tc.remaining || info.Exceeded != tc.exceeded {
+				t.Fatalf("quota = %+v", info)
+			}
+		})
+	}
+}
+
 func TestQuotaDegradesWhenSummaryMissing(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/passport/account/info/v2/", func(w http.ResponseWriter, _ *http.Request) {
