@@ -36,6 +36,7 @@ import { FilterToggle } from '@/components/ui/FilterToggle'
 import { ListPager, type PageSize } from '@/components/ui/ListPager'
 import { PageAlert } from '@/components/ui/PageAlert'
 import { LogsPageSkeleton, LogsRequestListSkeleton, LogsRuntimeListSkeleton, SkeletonBlock } from '@/components/ui/PageSkeletons'
+import { RequestTimeline } from '@/components/logview/RequestTimeline'
 import { LatencyStats } from '@/components/ui/LatencyStats'
 import { computeOutputTokensPerSecond, formatBytes, formatLatency, formatTokensPerSecond } from '@/lib/format'
 import { SearchBar } from '@/components/ui/SearchBar'
@@ -1095,6 +1096,13 @@ export function LogsPage() {
                       title={t('logsAttempts')}
                       aside={selected.attempts?.length ? <span className="mono text-caption text-muted">{selected.attempts.length}</span> : null}
                     >
+                      {selected.attempts?.length ? (
+                        <RequestTimeline
+                          log={selected}
+                          t={t}
+                          nameOf={(accountId) => (accountId ? (accountNameById.get(accountId) || accountId) : '—')}
+                        />
+                      ) : null}
                       {selected.attempts?.length ? (
                         <div className="divide-y divide-separator overflow-hidden rounded-lg bg-surface-secondary">
                           {selected.attempts.map((attempt) => (
