@@ -1,12 +1,14 @@
 package console
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/control"
 )
 
@@ -112,6 +114,82 @@ func TestHandleModelsAPIDefaultRemainsUnpaginated(t *testing.T) {
 		t.Fatalf("unexpected pagination = %#v", body)
 	}
 }
+
+func TestHandleModelsAPIKeepMembersRetainsOtherProviders(t *testing.T) {
+	models := []map[string]any{
+		{"id": "glm-5.3-flash", "provider": "workbuddy", "region": "cn"},
+		{"id": "glm-5.3-flash", "provider": "opencode", "region": "go"},
+		{"id": "hy3", "provider": "opencode", "region": "go"},
+	}
+	pool := &atomic.Bool{}
+	pool.Store(true)
+	h := &Handler{
+		CrossProviderPool: pool,
+		Control: &control.Services{Aggregations: control.NewAggregations(memberHideStore{list: []accounts.Aggregation{{
+			ID: "glm-53-flash", Name: "glm-53-flash", Enabled: true,
+			Members: []accounts.AggregationMember{{Provider: "workbuddy", Model: "glm-5.3-flash"}},
+		}}})},
+		FetchDisplayModels: func(bool, string, control.CatalogMode) ([]map[string]any, error) {
+			return models, nil
+		},
+	}
+	hidden := modelIDs(t, h, "/api/models?view=regional")
+	if containsModel(hidden, "opencode", "glm-5.3-flash") || containsModel(hidden, "workbuddy", "glm-5.3-flash") {
+		t.Fatalf("public list hid neither provider row: %#v", hidden)
+	}
+	if !containsModel(hidden, "opencode", "hy3") {
+		t.Fatalf("unrelated model missing: %#v", hidden)
+	}
+	kept := modelIDs(t, h, "/api/models?view=regional&keep_members=1")
+	if !containsModel(kept, "opencode", "glm-5.3-flash") || !containsModel(kept, "workbuddy", "glm-5.3-flash") || !containsModel(kept, "opencode", "hy3") {
+		t.Fatalf("editor list = %#v", kept)
+	}
+}
+
+func modelIDs(t *testing.T, h *Handler, path string) []map[string]any {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.HandleModelsAPI(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	return body.Data
+}
+
+func containsModel(models []map[string]any, provider, id string) bool {
+	for _, model := range models {
+		gotID, _ := model["id"].(string)
+		gotProvider, _ := model["provider"].(string)
+		if gotID == id && gotProvider == provider {
+			return true
+		}
+	}
+	return false
+}
+
+type memberHideStore struct {
+	list []accounts.Aggregation
+}
+
+func (s memberHideStore) ListAggregations(context.Context) ([]accounts.Aggregation, error) {
+	return s.list, nil
+}
+func (s memberHideStore) InsertAggregation(context.Context, accounts.Aggregation) (accounts.Aggregation, error) {
+	return accounts.Aggregation{}, nil
+}
+func (s memberHideStore) SaveAggregation(context.Context, accounts.Aggregation) (accounts.Aggregation, error) {
+	return accounts.Aggregation{}, nil
+}
+func (s memberHideStore) GetAggregation(context.Context, string) (accounts.Aggregation, error) {
+	return accounts.Aggregation{}, accounts.ErrAggregationNotFound
+}
+func (s memberHideStore) DeleteAggregation(context.Context, string) error { return nil }
 
 func TestHandleModelsAPIRejectsInvalidPagination(t *testing.T) {
 	h := &Handler{FetchDisplayModels: func(bool, string, control.CatalogMode) ([]map[string]any, error) {

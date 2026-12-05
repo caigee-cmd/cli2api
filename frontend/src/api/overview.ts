@@ -60,6 +60,8 @@ export type ModelsResponse = {
 type ModelFetchOptions = {
   page?: number
   pageSize?: number
+  /** Keep provider rows whose id is already an aggregation member. */
+  keepMembers?: boolean
 }
 
 type ModelsMemoryEntry = {
@@ -82,6 +84,7 @@ export function fetchModels(accountId?: string, refresh = false, view?: 'regiona
   if (view) q.set('view', view)
   if (options?.page != null) q.set('page', String(options.page))
   if (options?.pageSize != null) q.set('page_size', String(options.pageSize))
+  if (options?.keepMembers) q.set('keep_members', '1')
   const query = q.toString()
   return api<ModelsResponse>(`/api/models${query ? `?${query}` : ''}`)
 }
