@@ -1010,6 +1010,36 @@ func TestClassifyEmbeddedBadRequestCodeIsInvalidRequest(t *testing.T) {
 	}
 }
 
+// TM.00001050 is Huawei's credit-exhausted business error ("您的积分已耗尽").
+// It arrives as an HTTP 400 body or as the first SSE data frame. Either form
+// must be quota, so the account cools down and the route fails over.
+func TestClassifyCreditsExhaustedIsQuota(t *testing.T) {
+	body := `{"text":"[DONE]","error_code":"TM.00001050","error_msg":"您的积分已耗尽，请关注活动积分领取活动或者升级套餐。"}`
+	for _, status := range []int{http.StatusBadRequest, http.StatusBadGateway, http.StatusOK} {
+		got := Classify(status, body)
+		if got.Kind != accounts.KindQuota || got.Status != http.StatusPaymentRequired {
+			t.Fatalf("status %d = %+v", status, got)
+		}
+	}
+	wrapped := (&upstreamError{Code: "TM.00001050", Msg: "您的积分已耗尽"}).Error()
+	if got := Classify(http.StatusBadGateway, wrapped); got.Kind != accounts.KindQuota {
+		t.Fatalf("wrapped = %+v", got)
+	}
+	codeOnly := `{"error_code":"TM.00001050","error_msg":"request failed"}`
+	if got := Classify(http.StatusBadRequest, codeOnly); got.Kind != accounts.KindQuota {
+		t.Fatalf("code only = %+v", got)
+	}
+}
+
+func TestPreflightSSECreditsExhaustedIsQuota(t *testing.T) {
+	frame := "data:{\"text\":\"[DONE]\",\"error_code\":\"TM.00001050\",\"error_msg\":\"您的积分已耗尽\"}\n"
+	_, err := preflightSSE(io.NopCloser(strings.NewReader(frame)))
+	var providerErr *providers.Error
+	if !errors.As(err, &providerErr) || providerErr.Kind != accounts.KindQuota || providerErr.Status != http.StatusPaymentRequired {
+		t.Fatalf("preflight err = %#v", err)
+	}
+}
+
 func TestPreflightSSEEmbeddedImageRejectionIsInvalidRequest(t *testing.T) {
 	frame := "data:{\"text\":\"[DONE]\",\"error_code\":\"InferHub.ModelArts.81001.400\",\"error_msg\":\"the content of image_url.url field is unsafe\"}\n"
 	_, err := preflightSSE(io.NopCloser(strings.NewReader(frame)))
