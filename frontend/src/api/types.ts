@@ -167,6 +167,7 @@ export type Overview = {
     auto_checkin?: boolean
     checkin_time?: string
     proxy_url?: string
+    inherited_proxy_url?: string
     status?: string
     cooldown_until?: string | null
     url?: string

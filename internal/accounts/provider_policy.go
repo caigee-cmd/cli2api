@@ -80,15 +80,20 @@ func NormalizeProviderPolicy(policy ProviderPolicy) (ProviderPolicy, error) {
 
 // ApplyProviderPolicy overlays an account with its provider-scoped settings in
 // memory. The account keeps its own name, concurrency, priority, credential,
-// and enabled state; only fields owned by the provider policy change. This is
-// never written back to SQLite: the provider policy stays the source of truth.
+// enabled state, and a non-empty proxy. An empty proxy inherits the provider
+// proxy. Nothing here is written back to SQLite.
 func ApplyProviderPolicy(account *Account, policy ProviderPolicy) {
 	if account == nil {
 		return
 	}
 	account.CreditFloor = cloneFloat(policy.CreditFloor)
 	account.PercentFloor = cloneFloat(policy.PercentFloor)
-	account.ProxyURL = strings.TrimSpace(policy.ProxyURL)
+	// A saved account proxy is an override. Blank inherits the provider proxy,
+	// and a blank provider proxy leaves the effective value empty so callers
+	// fall through to the global proxy.
+	if strings.TrimSpace(account.ProxyURL) == "" {
+		account.ProxyURL = strings.TrimSpace(policy.ProxyURL)
+	}
 	account.DropSystemPrompt = DefaultDropSystemPrompt(account.Provider, policy.DropSystemPrompt)
 	account.ModelAliases = cloneAliases(policy.ModelAliases)
 	account.EnabledModels = cloneStrings(policy.EnabledModels)
@@ -109,14 +114,13 @@ func ApplyProviderPolicy(account *Account, policy ProviderPolicy) {
 }
 
 // StripProviderOwnedSettings removes fields owned by a provider policy from an
-// account PATCH. Identity, concurrency, priority, enabled state, and automatic
-// check-in opt-in stay account-scoped.
+// account PATCH. Identity, concurrency, priority, enabled state, the proxy
+// override, and automatic check-in opt-in stay account-scoped.
 func StripProviderOwnedSettings(input UpdateAccount) UpdateAccount {
 	input.CreditFloor = nil
 	input.SetCreditFloor = false
 	input.PercentFloor = nil
 	input.SetPercentFloor = false
-	input.ProxyURL = nil
 	input.DropSystemPrompt = nil
 	input.ModelAliases = nil
 	input.EnabledModels = nil

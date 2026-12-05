@@ -87,7 +87,9 @@ func (a *Accounts) ExportBundle(ctx context.Context) (AccountBundle, error) {
 			CheckinTime:          account.CheckinTime,
 			WorkBuddyAutoCheckin: account.WorkBuddyAutoCheckin,
 			WorkBuddyCheckinTime: account.WorkBuddyCheckinTime,
-			ProxyURL:             account.ProxyURL,
+			// Export the saved override only. The effective proxy may be the
+			// provider policy, and writing that back would pin every account.
+			ProxyURL: account.StoredProxyURL,
 		}
 		drop := account.DropSystemPrompt
 		entry.DropSystemPrompt = &drop

@@ -172,7 +172,7 @@ func TestProviderSettingsPolicyIsEffectiveWithoutAccountWriteback(t *testing.T) 
 		t.Fatalf("list raw after second create: %v", err)
 	}
 	secondRaw := findAccount(secondRawList, second.ID)
-	if secondRaw.ProxyURL != "" || secondRaw.CreditFloor != nil || secondRaw.CheckinTime != "" ||
+	if secondRaw.ProxyURL != "direct" || secondRaw.CreditFloor != nil || secondRaw.CheckinTime != "" ||
 		len(secondRaw.ModelAliases) != 0 || len(secondRaw.EnabledModels) != 0 {
 		t.Fatalf("new account persisted provider-owned fields: %#v", secondRaw)
 	}
@@ -180,8 +180,8 @@ func TestProviderSettingsPolicyIsEffectiveWithoutAccountWriteback(t *testing.T) 
 	if err != nil {
 		t.Fatalf("get second: %v", err)
 	}
-	if secondAfter.ProxyURL != firstAfter.ProxyURL || secondAfter.CreditFloor == nil || *secondAfter.CreditFloor != 12 {
-		t.Fatalf("second account did not inherit effective provider policy: %#v", secondAfter)
+	if secondAfter.ProxyURL != "direct" || secondAfter.CreditFloor == nil || *secondAfter.CreditFloor != 12 {
+		t.Fatalf("second account did not keep its proxy override: %#v", secondAfter)
 	}
 	if secondAfter.CheckinTime != "10:30" {
 		t.Fatalf("second account check-in time not effective: %q", secondAfter.CheckinTime)
@@ -260,6 +260,86 @@ func TestProviderSettingsSeedMissingMigratesExistingGroup(t *testing.T) {
 		effective.ProxyURL != "http://user:secret@example.test:8080" ||
 		effective.ModelAliases["fast"] != "trae-fast" {
 		t.Fatalf("account did not read seeded provider policy: %#v", effective)
+	}
+}
+
+func TestReconcileAccountProxyOverridesRunsOnce(t *testing.T) {
+	st, err := store.OpenStore(filepath.Join(t.TempDir(), "proxy-reconcile.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	matched, err := st.Create(ctx, accounts.CreateAccount{
+		Name: "matched", Provider: "trae", Region: "cn", Enabled: false,
+		ProxyURL: "http://shared.example:8080",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	distinct, err := st.Create(ctx, accounts.CreateAccount{
+		Name: "distinct", Provider: "trae", Region: "cn", Enabled: false,
+		ProxyURL: "http://distinct.example:9090",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherited, err := st.Create(ctx, accounts.CreateAccount{
+		Name: "inherited", Provider: "trae", Region: "cn", Enabled: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := NewProviderSettings(&providerTestRuntime{store: st})
+	if err := settings.SeedMissing(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.ReconcileAccountProxyOverrides(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := st.ListRaw(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if findAccount(raw, matched.ID).ProxyURL != "" {
+		t.Fatalf("proxy equal to the provider policy was kept: %#v", findAccount(raw, matched.ID))
+	}
+	if findAccount(raw, distinct.ID).ProxyURL != "http://distinct.example:9090" {
+		t.Fatalf("distinct proxy was cleared: %#v", findAccount(raw, distinct.ID))
+	}
+	if findAccount(raw, inherited.ID).ProxyURL != "" {
+		t.Fatalf("empty proxy was filled: %#v", findAccount(raw, inherited.ID))
+	}
+	effective, err := st.Get(ctx, matched.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if effective.ProxyURL != "http://shared.example:8080" {
+		t.Fatalf("matched account effective proxy = %q", effective.ProxyURL)
+	}
+	inheritedEffective, err := st.Get(ctx, inherited.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inheritedEffective.ProxyURL != "http://shared.example:8080" {
+		t.Fatalf("empty account did not inherit provider proxy: %q", inheritedEffective.ProxyURL)
+	}
+
+	// A later explicit override that matches the policy must survive a second boot.
+	again := "http://shared.example:8080"
+	if err := st.Update(ctx, distinct.ID, accounts.UpdateAccount{ProxyURL: &again}); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.ReconcileAccountProxyOverrides(ctx); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = st.ListRaw(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if findAccount(raw, distinct.ID).ProxyURL != again {
+		t.Fatalf("second reconcile cleared an explicit override: %#v", findAccount(raw, distinct.ID))
 	}
 }
 
