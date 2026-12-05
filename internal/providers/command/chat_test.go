@@ -139,6 +139,74 @@ func TestChatNonStreamNoTerminalEvent(t *testing.T) {
 	if !asProviderError(err, &providerErr) || providerErr.Kind != accounts.KindUnavailable {
 		t.Fatalf("truncated stream must classify as unavailable, got %v", err)
 	}
+	// The distinct code is what keeps the executor from cooling the account
+	// down for a cut the account had nothing to do with.
+	if providerErr.Code != providers.CodeStreamTruncated {
+		t.Errorf("code = %q, want %q", providerErr.Code, providers.CodeStreamTruncated)
+	}
+}
+
+// TestChatNonStreamTruncationReportsObservedShape covers the operator-facing
+// half of the fix: the error says what the stream looked like, so a cut answer
+// can be told apart from an upstream that aborted before producing anything.
+func TestChatNonStreamTruncationReportsObservedShape(t *testing.T) {
+	body := ndjson(
+		`{"type":"start"}`,
+		`{"type":"text-delta","id":"t0","text":"Hel"}`,
+	)
+	srv, _, _ := generateServer(t, 0, body)
+	client, _ := newTestClient(t, srv)
+	_, err := client.ChatNonStream(t.Context(), "acc-1", chatReq())
+	if err == nil {
+		t.Fatal("truncated stream must error")
+	}
+	message := err.Error()
+	for _, want := range []string{"2 events", "content=true", `last type "text-delta"`} {
+		if !strings.Contains(message, want) {
+			t.Errorf("truncation detail missing %q in %q", want, message)
+		}
+	}
+	// The streamed text must never be echoed back in the error, even as a
+	// fragment: the message carries counters and event type names only.
+	if strings.Contains(message, "Hel") {
+		t.Errorf("error must not echo streamed content: %q", message)
+	}
+	// Byte accounting must reflect what the reader consumed on the wire; a
+	// zero here means the counting reader was never wired in.
+	if !strings.Contains(message, " bytes, ") || strings.Contains(message, "0 bytes") {
+		t.Errorf("bytesRead must be non-zero after reading events: %q", message)
+	}
+}
+
+// TestChatStreamTruncationSurfacesCode covers the streaming path: the gateway
+// relay reads the pipe error, and StreamReadError must preserve the code so the
+// executor keeps the account routable.
+func TestChatStreamTruncationSurfacesCode(t *testing.T) {
+	body := ndjson(
+		`{"type":"text-delta","id":"t0","text":"Hel"}`,
+		`{"type":"text-delta","id":"t0","text":"lo"}`,
+	)
+	srv, _, _ := generateServer(t, 0, body)
+	client, _ := newTestClient(t, srv)
+	resp, _, err := client.ChatStream(t.Context(), "acc-1", chatReq())
+	if err != nil {
+		t.Fatalf("ChatStream: %v", err)
+	}
+	defer resp.Body.Close()
+
+	raw, readErr := io.ReadAll(resp.Body)
+	if readErr == nil {
+		t.Fatal("truncated stream must surface a read error")
+	}
+	// The partial answer was already on the wire before the cut; that is the
+	// case this fix is about (a pre-content failure can still fail over).
+	if !strings.Contains(string(raw), `"content":"Hel"`) {
+		t.Errorf("partial content must still reach the client: %q", raw)
+	}
+	var providerErr *providers.Error
+	if !asProviderError(readErr, &providerErr) || providerErr.Code != providers.CodeStreamTruncated {
+		t.Fatalf("stream truncation must carry %q, got %v", providers.CodeStreamTruncated, readErr)
+	}
 }
 
 func TestChatNonStreamErrorEvent(t *testing.T) {
