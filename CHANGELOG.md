@@ -3,6 +3,22 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.9 - 2026-12-05
+
+### English
+
+- Codex requests present the official stable CLI identity, `codex_cli_rs/0.174.0`.
+- A Command Code stream that the upstream ends without a terminal event (`finish-step` / `finish` / `error`) — whether content was already delivered or not — no longer cools the account down. The cut is reported as `upstream_stream_truncated` and the account stays routable, so one truncated answer no longer turns into a burst of `all accounts are cooling down` failures on a single-account route.
+- The Command Code truncation error now reports the shape of the stream it saw (event count, bytes, last event type, whether real content arrived) instead of a constant string, so a cut answer can be told apart from an upstream that aborted before producing anything. Prompt and completion text are never included.
+- Kiro overage: read the billed amount and cap from `currentOveragesWithPrecision` / `overageCapWithPrecision` when Kiro sends only those keys, so the account card no longer shows $0 used.
+
+### 中文
+
+- Codex 请求使用官方稳定版 CLI 身份 `codex_cli_rs/0.174.0`。
+- 上游未见终态事件（`finish-step` / `finish` / `error`）就结束的 Command Code 流——无论是否已下发内容——不再冷却账号。该类中断以 `upstream_stream_truncated` 上报，账号保持可路由，单账号路由上的一次截断不会再演变成一串 `all accounts are cooling down` 失败。
+- Command Code 的截断错误现在会带上实际观测到的流形态（事件数、字节数、最后一个事件类型、是否出现过真实内容），而不是固定文案，因此可以把「答到一半被切」和「上游什么都没产出就中断」区分开。提示词与生成内容不会写入该信息。
+- Kiro 超额：当 Kiro 只返回 `currentOveragesWithPrecision` / `overageCapWithPrecision` 时也能读到已用金额和上限，账户卡片不再一直显示已用 $0。
+
 ## 0.8.8 - 2026-12-05
 
 ### English
