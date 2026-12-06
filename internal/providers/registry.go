@@ -492,6 +492,27 @@ var OpenCode = ProviderDescriptor{
 	DefaultRegion: "go",
 }
 
+// Custom descriptor. One account is one endpoint: the base URL and key live in
+// the credential, so the single "api" region carries no fixed host. The wire is
+// pinned per endpoint (openai, anthropic, responses) or selected per model in
+// auto mode; there is no child process and no reverse proxy.
+var Custom = ProviderDescriptor{
+	ID:                "custom",
+	Label:             "Custom API",
+	Runtime:           RuntimeInProcess,
+	AuthTypes:         []AuthType{AuthPAT},
+	CredentialFormats: []string{"custom-api-v1"},
+	Capabilities: ProviderCapabilities{
+		Chat: true, Stream: true, Tools: true, Images: true, Reasoning: false,
+		ModelCatalog: true, Usage: false, Login: false, BrowserLogin: false,
+		PATLogin: true, ImportExport: true,
+	},
+	Regions: []RegionDescriptor{
+		{ID: "api", Label: "API"},
+	},
+	DefaultRegion: "api",
+}
+
 // FreeMilk is the experimental hosted-model adapter. Chat is OpenAI
 // compatible at ai.milq.ai; login is Google sign-in exchanged at api.milq.ai.
 var FreeMilk = ProviderDescriptor{
@@ -531,6 +552,7 @@ var registry = map[string]ProviderDescriptor{
 	DoubaoWork.ID:  DoubaoWork,
 	MiniMaxCode.ID: MiniMaxCode,
 	OpenCode.ID:    OpenCode,
+	Custom.ID:      Custom,
 	FreeMilk.ID:    FreeMilk,
 }
 
@@ -544,7 +566,7 @@ func Get(id string) (ProviderDescriptor, bool) {
 }
 
 func List() []ProviderDescriptor {
-	return []ProviderDescriptor{Qoder, WorkBuddy, Trae, Devin, Command, Codex, Zhipu, QwenWork, Kimi, CodeArts, Kiro, Meta, DoubaoWork, MiniMaxCode, OpenCode, FreeMilk}
+	return []ProviderDescriptor{Qoder, WorkBuddy, Trae, Devin, Command, Codex, Zhipu, QwenWork, Kimi, CodeArts, Kiro, Meta, DoubaoWork, MiniMaxCode, OpenCode, Custom, FreeMilk}
 }
 
 // Resolve validates a provider/region pair. Empty values fall back to the
