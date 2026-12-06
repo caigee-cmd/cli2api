@@ -7,13 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -145,12 +144,22 @@ func (c *Client) ensureCallback() error {
 		return fmt.Errorf("freemilk callback listen: %w", err)
 	}
 	c.listener = listener
-	mux := http.NewServeMux()
-	mux.HandleFunc("/oauth2callback", c.oauthCallback)
-	mux.HandleFunc("/launch", c.launchLogin)
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = server.Serve(listener) }()
+	auth.ServeSchemeBridge(listener, auth.SchemeBridge{
+		Authorize: c.authorizeState,
+		Callback:  c.acceptCallback,
+	})
 	return nil
+}
+
+func (c *Client) authorizeState(state string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, pending := range c.pending {
+		if pending.state == state && !pending.done && !pending.failed {
+			return googleAuthURL(pending.state, codeChallenge(pending.verifier)), nil
+		}
+	}
+	return "", fmt.Errorf("login not started")
 }
 
 func (c *Client) callbackPort() (int, error) {
@@ -161,33 +170,6 @@ func (c *Client) callbackPort() (int, error) {
 		return 0, fmt.Errorf("freemilk callback is not listening")
 	}
 	return addr.Port, nil
-}
-
-func (c *Client) launchLogin(w http.ResponseWriter, r *http.Request) {
-	state := r.URL.Query().Get("state")
-	c.mu.Lock()
-	var pending *loginPending
-	for _, candidate := range c.pending {
-		if candidate.state == state && !candidate.done && !candidate.failed {
-			pending = candidate
-			break
-		}
-	}
-	c.mu.Unlock()
-	if pending == nil {
-		http.Error(w, "login not started", http.StatusNotFound)
-		return
-	}
-	http.Redirect(w, r, googleAuthURL(pending.state, codeChallenge(pending.verifier)), http.StatusFound)
-}
-
-func (c *Client) oauthCallback(w http.ResponseWriter, r *http.Request) {
-	if err := c.acceptCallback(r.Context(), r.URL.String()); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, `<!doctype html><meta charset="utf-8"><title>FreeMilk login</title><p>Login complete. You can close this tab.</p>`)
 }
 
 func (c *Client) acceptCallback(ctx context.Context, rawURL string) error {
