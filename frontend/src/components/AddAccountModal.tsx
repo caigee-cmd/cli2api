@@ -76,6 +76,7 @@ const labelKeys: Record<string, string> = {
   'minimaxcode-global': 'accountTypeMiniMaxCodeGlobal',
   'opencode-go': 'accountTypeOpenCode',
   'opencode-zen': 'accountTypeOpenCode',
+  'freemilk-global': 'accountTypeFreeMilk',
 }
 
 const hintKeys: Record<string, string> = {
@@ -100,6 +101,7 @@ const hintKeys: Record<string, string> = {
   'minimaxcode-global': 'accountTypeMiniMaxCodeGlobalHint',
   'opencode-go': 'accountTypeOpenCodeGoHint',
   'opencode-zen': 'accountTypeOpenCodeZenHint',
+  'freemilk-global': 'accountTypeFreeMilkHint',
 }
 
 async function loadProviderOptions(): Promise<ProviderOption[]> {
@@ -217,7 +219,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   // Command Code has no browser login (a pasted user_… key is the only auth),
   // so the wizard opens on the PAT tab instead of the browser tab.
   const hasBrowserLogin = activeOption?.descriptor.capabilities?.browser_login !== false
-  const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts'
+  const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts' || activeOption?.provider === 'freemilk'
   const busy = phase === 'busy' || phase === 'polling'
   const settingsLocked = Boolean(createdId.current) || busy
   const isDone = phase === 'done'
