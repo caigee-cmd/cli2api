@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -112,8 +113,19 @@ func TestGoogleExchangeStoresRefreshableSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(session.AuthURL, "127.0.0.1") || !strings.Contains(session.AuthURL, "/launch") {
+	authURL, err := url.Parse(session.AuthURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := authURL.Query()
+	if authURL.Host != "accounts.google.com" || query.Get("redirect_uri") != GoogleRedirectURI || query.Get("state") != session.State || query.Get("code_challenge_method") != "S256" {
 		t.Fatalf("auth url %s", session.AuthURL)
+	}
+	if done, _, err := client.PollLogin(context.Background(), "acc"); done || err != nil {
+		t.Fatalf("poll done %v err %v", done, err)
+	}
+	if err := client.CompleteLogin(context.Background(), "acc", GoogleRedirectURI+"?code=auth-code&state=other"); err == nil {
+		t.Fatal("state mismatch accepted")
 	}
 	callback := GoogleRedirectURI + "?code=auth-code&state=" + session.State
 	if err := client.CompleteLogin(context.Background(), "acc", callback); err != nil {

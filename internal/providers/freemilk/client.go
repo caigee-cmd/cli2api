@@ -3,7 +3,6 @@ package freemilk
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -27,15 +26,13 @@ type SecretReader interface {
 	GetSecret(context.Context, string) (string, bool, error)
 }
 
-// Client is one FreeMilk adapter. The loopback listener is shared by every
-// login that is in progress.
+// Client is one FreeMilk adapter. Pending logins are keyed by account id.
 type Client struct {
 	store      Store
 	http       *http.Client
 	apiBase    string
 	chatBase   string
 	pending    map[string]*loginPending
-	listener   net.Listener
 	mu         sync.Mutex
 	catalogs   catalogCache
 	transports proxyutil.TransportCache

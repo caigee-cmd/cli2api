@@ -46,26 +46,3 @@ func loopbackHandler(title string, callback func(context.Context, string) error)
 		_, _ = io.WriteString(w, fmt.Sprintf(`<!doctype html><meta charset="utf-8"><title>%s login</title><p>Login complete. You can close this tab.</p>`, html.EscapeString(title)))
 	}
 }
-
-// SchemeBridge redirects a browser from a loopback page to a custom-scheme
-// authorization URL, then accepts the scheme callback forwarded back as a
-// normal query. Provider code never sees the response writer.
-type SchemeBridge struct {
-	Authorize func(state string) (string, error)
-	Callback  func(context.Context, string) error
-}
-
-func ServeSchemeBridge(ln net.Listener, bridge SchemeBridge) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/launch", func(w http.ResponseWriter, r *http.Request) {
-		target, err := bridge.Authorize(r.URL.Query().Get("state"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusNotFound)
-			return
-		}
-		http.Redirect(w, r, target, http.StatusFound)
-	})
-	mux.HandleFunc("/oauth2callback", loopbackHandler("FreeMilk", bridge.Callback))
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = server.Serve(ln) }()
-}

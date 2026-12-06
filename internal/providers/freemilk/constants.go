@@ -16,8 +16,8 @@ const (
 	// token's audience must be this client or /auth/google rejects it.
 	GoogleClientID = "311745113120-qptt8h4kcsb3p2tbd8bpg3n9etvjf3km.apps.googleusercontent.com"
 	// GoogleRedirectURI is the redirect registered for that client. It is the
-	// app's own URL scheme, not a loopback port, so the browser hands the
-	// authorization code back through a local forwarder.
+	// app's own URL scheme, not a loopback port, so the operator pastes the
+	// redirect URL back into the console.
 	GoogleRedirectURI = "com.googleusercontent.apps.311745113120-qptt8h4kcsb3p2tbd8bpg3n9etvjf3km:/oauth2callback"
 
 	// UserAgent matches the signed-in Mac app (build 1179). The account API
