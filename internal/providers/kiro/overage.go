@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -62,10 +63,12 @@ func (c *Client) FetchOverage(ctx context.Context, accountID string) (providers.
 	if err != nil {
 		return providers.OverageSnapshot{}, err
 	}
-	usage, err := c.fetchUsageFrom(ctx, client, cred, restBase(cred))
+	base := restBase(cred)
+	body, usage, err := c.fetchUsageRaw(ctx, client, cred, base)
 	if err != nil {
 		return providers.OverageSnapshot{}, err
 	}
+	log.Printf("[kiro-overage] account=%s getUsageLimits %s", accountID, overageShapeLine(base, body))
 	c.rememberIdentity(ctx, accountID, cred, usage)
 	return snapshotFromUsage(usage, time.Now()), nil
 }
