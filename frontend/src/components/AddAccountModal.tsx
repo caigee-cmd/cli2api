@@ -226,6 +226,8 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   // so the wizard opens on the PAT tab instead of the browser tab.
   const hasBrowserLogin = activeOption?.descriptor.capabilities?.browser_login !== false
   const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts' || activeOption?.provider === 'freemilk'
+  const callbackLeadKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackLead' : 'wizardCallbackLead'
+  const callbackPhKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackPh' : 'wizardCallbackPh'
   const busy = phase === 'busy' || phase === 'polling'
   const settingsLocked = Boolean(createdId.current) || busy
   const isDone = phase === 'done'
@@ -398,7 +400,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   async function runCallback() {
     const pasted = callbackUrl.trim()
     if (!pasted) {
-      setMessage(t('wizardCallbackPh'))
+      setMessage(t(callbackPhKey))
       return
     }
     try {
@@ -970,13 +972,13 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                         ) : null}
                         {showCallbackPaste ? (
                           <div className="space-y-2">
-                            <p className="text-caption leading-4 text-muted">{t('wizardCallbackLead')}</p>
+                            <p className="text-caption leading-4 text-muted">{t(callbackLeadKey)}</p>
                             <TextArea
                               className="h-28 w-full resize-none font-mono text-caption leading-5"
                               value={callbackUrl}
                               onChange={(event) => setCallbackUrl(event.target.value)}
-                              placeholder={t('wizardCallbackPh')}
-                              aria-label={t('wizardCallbackPh')}
+                              placeholder={t(callbackPhKey)}
+                              aria-label={t(callbackPhKey)}
                               disabled={isDone}
                             />
                             <Button size="sm" variant="secondary" isPending={phase === 'busy' && Boolean(callbackUrl.trim())} onPress={() => void runCallback()} isDisabled={isDone}>
