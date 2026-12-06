@@ -3,6 +3,26 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.11 - 2026-12-06
+
+### English
+
+- Add a Custom API provider: one account is one endpoint (base URL + key), with OpenAI Chat Completions, Anthropic Messages, or Responses as the upstream wire and no reverse proxy.
+- Custom endpoints get their catalog from `/models` or a manual model list, and their models are routed as `custom/<model>`.
+- Console: "Add account" offers a Custom API form — base URL, key, the upstream protocol (OpenAI, Anthropic, or Responses), and an optional model list.
+- FreeMilk sign-in follows the app: Google returns an authorization code to the registered redirect, and that code is exchanged before the account login.
+- Add an experimental FreeMilk provider. Sign in with Google; the model list comes from the account, and chat uses the hosted free models.
+- Kiro overage pull now writes a redacted `[kiro-overage]` log line listing the response keys and overage figures, to diagnose a billed amount that stays at $0.
+
+### 中文
+
+- 新增「自定义 API」供应商：一个账号就是一个端点（Base URL + 密钥），上游协议可选 OpenAI Chat Completions、Anthropic Messages 或 Responses，直连不走反代。
+- 自定义端点按 `/models` 或手填列表生成 catalog，模型按 `custom/<model>` 路由。
+- 控制台：「添加账号」新增「自定义 API」表单 —— Base URL、密钥、上游协议（OpenAI、Anthropic、Responses）以及可选的模型列表。
+- FreeMilk 登录与应用一致：Google 把授权码回到已登记的回调地址，再用这个授权码完成账号登录。
+- 新增实验性 FreeMilk 供应商。使用 Google 登录，模型列表从账号获取，聊天走托管的免费模型。
+- Kiro 超额"拉取"现在会输出一行脱敏的 `[kiro-overage]` 日志，列出响应字段和超额数值，用于排查已用金额一直为 $0 的问题。
+
 ## 0.8.9 - 2026-12-05
 
 ### English
