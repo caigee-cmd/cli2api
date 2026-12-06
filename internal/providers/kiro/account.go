@@ -308,17 +308,24 @@ func (c *Client) fetchUsage(ctx context.Context, client *http.Client, cred Crede
 }
 
 func (c *Client) fetchUsageFrom(ctx context.Context, client *http.Client, cred Credential, base string) (usageLimits, error) {
+	_, parsed, err := c.fetchUsageRaw(ctx, client, cred, base)
+	return parsed, err
+}
+
+// fetchUsageRaw is fetchUsageFrom that also returns the response body, for
+// callers that log the redacted shape of the payload.
+func (c *Client) fetchUsageRaw(ctx context.Context, client *http.Client, cred Credential, base string) ([]byte, usageLimits, error) {
 	endpoint := strings.TrimRight(base, "/") + "/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true"
 	endpoint = withProfileQuery(endpoint, cred.requestProfileArn())
 	body, err := c.getJSON(ctx, client, cred, endpoint)
 	if err != nil {
-		return usageLimits{}, err
+		return nil, usageLimits{}, err
 	}
 	var parsed usageLimits
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return usageLimits{}, err
+		return nil, usageLimits{}, err
 	}
-	return parsed, nil
+	return body, parsed, nil
 }
 
 func (c *Client) getJSON(ctx context.Context, client *http.Client, cred Credential, endpoint string) ([]byte, error) {
