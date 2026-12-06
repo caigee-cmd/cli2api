@@ -513,6 +513,29 @@ var Custom = ProviderDescriptor{
 	DefaultRegion: "api",
 }
 
+// FreeMilk is the experimental hosted-model adapter. Chat is OpenAI
+// compatible at ai.milq.ai; login is Google sign-in exchanged at api.milq.ai.
+var FreeMilk = ProviderDescriptor{
+	ID:                "freemilk",
+	Label:             "FreeMilk",
+	Runtime:           RuntimeInProcess,
+	AuthTypes:         []AuthType{AuthOAuth},
+	CredentialFormats: []string{"freemilk-oauth-v1"},
+	Capabilities: ProviderCapabilities{
+		Chat: true, Stream: true, Tools: true, Images: true, Reasoning: true,
+		ModelCatalog: true, Usage: true, Login: true, BrowserLogin: true,
+		PATLogin: false, ImportExport: true,
+	},
+	Regions: []RegionDescriptor{
+		{
+			ID: "global", Label: "Global", ChatBase: "https://ai.milq.ai",
+			BillingBase: "https://api.milq.ai", AuthBase: "https://api.milq.ai",
+			DefaultDomain: "milq.ai",
+		},
+	},
+	DefaultRegion: "global",
+}
+
 var registry = map[string]ProviderDescriptor{
 	Qoder.ID:       Qoder,
 	WorkBuddy.ID:   WorkBuddy,
@@ -530,6 +553,7 @@ var registry = map[string]ProviderDescriptor{
 	MiniMaxCode.ID: MiniMaxCode,
 	OpenCode.ID:    OpenCode,
 	Custom.ID:      Custom,
+	FreeMilk.ID:    FreeMilk,
 }
 
 func Get(id string) (ProviderDescriptor, bool) {
@@ -542,7 +566,7 @@ func Get(id string) (ProviderDescriptor, bool) {
 }
 
 func List() []ProviderDescriptor {
-	return []ProviderDescriptor{Qoder, WorkBuddy, Trae, Devin, Command, Codex, Zhipu, QwenWork, Kimi, CodeArts, Kiro, Meta, DoubaoWork, MiniMaxCode, OpenCode, Custom}
+	return []ProviderDescriptor{Qoder, WorkBuddy, Trae, Devin, Command, Codex, Zhipu, QwenWork, Kimi, CodeArts, Kiro, Meta, DoubaoWork, MiniMaxCode, OpenCode, Custom, FreeMilk}
 }
 
 // Resolve validates a provider/region pair. Empty values fall back to the
