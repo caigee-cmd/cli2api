@@ -17,23 +17,22 @@ import (
 )
 
 type loginPending struct {
-	state       string
-	verifier    string
-	deviceID    string
-	callbackURL string
-	createdAt   time.Time
-	done        bool
-	failed      bool
-	message     string
-	credential  Credential
+	state      string
+	verifier   string
+	deviceID   string
+	createdAt  time.Time
+	done       bool
+	failed     bool
+	message    string
+	credential Credential
 }
 
-// StartLogin opens Google's sign-in page. The browser comes back to the
-// loopback listener with an identity token, which is exchanged for a FreeMilk
-// session on the next poll.
+// StartLogin opens the same Google authorization request the FreeMilk app
+// opens: an authorization code with S256 PKCE, sent back to the redirect URI
+// registered for the app's Google client.
 func (c *Client) StartLogin(ctx context.Context, accountID string) (providers.LoginSession, error) {
 	_ = ctx
-	verifier, challenge, err := codeVerifier()
+	verifier, _, err := codeVerifier()
 	if err != nil {
 		return providers.LoginSession{}, err
 	}
@@ -41,25 +40,27 @@ func (c *Client) StartLogin(ctx context.Context, accountID string) (providers.Lo
 	if err != nil {
 		return providers.LoginSession{}, err
 	}
-	deviceID, err := randomToken(16)
+	deviceID, err := newDeviceID()
 	if err != nil {
 		return providers.LoginSession{}, err
 	}
-	deviceID = deviceID[:8] + "-" + deviceID[8:12] + "-4" + deviceID[13:16] + "-a" + deviceID[17:20] + "-" + deviceID[20:32]
-	callbackURL, err := c.ensureCallback()
-	if err != nil {
+	if err := c.ensureCallback(); err != nil {
 		return providers.LoginSession{}, err
 	}
 	c.mu.Lock()
 	c.pending[accountID] = &loginPending{
-		state:       state,
-		verifier:    verifier,
-		deviceID:    deviceID,
-		callbackURL: callbackURL,
-		createdAt:   time.Now(),
+		state:     state,
+		verifier:  verifier,
+		deviceID:  deviceID,
+		createdAt: time.Now(),
 	}
 	c.mu.Unlock()
-	return providers.LoginSession{AuthURL: googleAuthURL(callbackURL, state, challenge), State: state}, nil
+	port, err := c.callbackPort()
+	if err != nil {
+		return providers.LoginSession{}, err
+	}
+	authURL := fmt.Sprintf("http://127.0.0.1:%d/launch?state=%s", port, url.QueryEscape(state))
+	return providers.LoginSession{AuthURL: authURL, State: state}, nil
 }
 
 func (c *Client) PollLogin(ctx context.Context, accountID string) (bool, string, error) {
@@ -96,10 +97,10 @@ func (c *Client) PollLogin(ctx context.Context, accountID string) (bool, string,
 	return true, "login complete", nil
 }
 
-// CompleteLogin accepts a callback URL pasted from the browser when the
-// loopback redirect cannot reach this process.
+// CompleteLogin accepts the callback URL copied from the browser when the
+// custom-scheme redirect did not reach the local forwarder.
 func (c *Client) CompleteLogin(ctx context.Context, accountID, callbackURL string) error {
-	identityToken, state, err := parseCallback(callbackURL)
+	code, state, err := parseCallback(callbackURL)
 	if err != nil {
 		return err
 	}
@@ -116,7 +117,7 @@ func (c *Client) CompleteLogin(ctx context.Context, accountID, callbackURL strin
 	if err != nil {
 		return err
 	}
-	credential, err := c.exchangeGoogle(ctx, client, identityToken, pending.deviceID)
+	credential, err := c.exchangeGoogle(ctx, client, code, pending.verifier, pending.deviceID)
 	if err != nil {
 		return err
 	}
@@ -129,26 +130,50 @@ func (c *Client) CompleteLogin(ctx context.Context, accountID, callbackURL strin
 	return nil
 }
 
-func (c *Client) ensureCallback() (string, error) {
+// ensureCallback serves the custom-scheme redirect on 127.0.0.1. The browser
+// is sent there with a redirect to the registered app URI, and the page hands
+// the authorization code back to this process.
+func (c *Client) ensureCallback() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.listener != nil {
-		if addr, ok := c.listener.Addr().(*net.TCPAddr); ok {
-			return fmt.Sprintf("http://127.0.0.1:%d/callback", addr.Port), nil
-		}
+		return nil
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return "", fmt.Errorf("freemilk callback listen: %w", err)
+		return fmt.Errorf("freemilk callback listen: %w", err)
 	}
 	c.listener = listener
-	auth.ServeLoopback(listener, "/callback", "FreeMilk", c.acceptCallback)
-	addr := listener.Addr().(*net.TCPAddr)
-	return fmt.Sprintf("http://127.0.0.1:%d/callback", addr.Port), nil
+	auth.ServeSchemeBridge(listener, auth.SchemeBridge{
+		Authorize: c.authorizeState,
+		Callback:  c.acceptCallback,
+	})
+	return nil
+}
+
+func (c *Client) authorizeState(state string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, pending := range c.pending {
+		if pending.state == state && !pending.done && !pending.failed {
+			return googleAuthURL(pending.state, codeChallenge(pending.verifier)), nil
+		}
+	}
+	return "", fmt.Errorf("login not started")
+}
+
+func (c *Client) callbackPort() (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	addr, ok := c.listener.Addr().(*net.TCPAddr)
+	if !ok || addr == nil {
+		return 0, fmt.Errorf("freemilk callback is not listening")
+	}
+	return addr.Port, nil
 }
 
 func (c *Client) acceptCallback(ctx context.Context, rawURL string) error {
-	identityToken, state, err := parseCallback(rawURL)
+	code, state, err := parseCallback(rawURL)
 	if err != nil {
 		c.failPending(err.Error())
 		return err
@@ -166,6 +191,12 @@ func (c *Client) acceptCallback(ctx context.Context, rawURL string) error {
 		pending.message = "authorization received"
 		break
 	}
+	verifier := ""
+	deviceID := ""
+	if pending != nil {
+		verifier = pending.verifier
+		deviceID = pending.deviceID
+	}
 	c.mu.Unlock()
 	if pending == nil {
 		return fmt.Errorf("no freemilk login is waiting")
@@ -175,7 +206,7 @@ func (c *Client) acceptCallback(ctx context.Context, rawURL string) error {
 		c.failPending(err.Error())
 		return err
 	}
-	credential, err := c.exchangeGoogle(ctx, client, identityToken, pending.deviceID)
+	credential, err := c.exchangeGoogle(ctx, client, code, verifier, deviceID)
 	if err != nil {
 		c.failPending(err.Error())
 		return err
@@ -201,27 +232,28 @@ func (c *Client) failPending(message string) {
 	}
 }
 
-func googleAuthURL(callbackURL, state, challenge string) string {
+func googleAuthURL(state, challenge string) string {
 	query := url.Values{}
 	query.Set("client_id", GoogleClientID)
-	query.Set("redirect_uri", callbackURL)
-	query.Set("response_type", "id_token")
+	query.Set("redirect_uri", GoogleRedirectURI)
+	query.Set("response_type", "code")
 	query.Set("scope", "openid email profile")
 	query.Set("state", state)
-	query.Set("nonce", challenge)
+	query.Set("code_challenge", challenge)
+	query.Set("code_challenge_method", "S256")
+	query.Set("access_type", "offline")
 	query.Set("prompt", "select_account")
 	return "https://accounts.google.com/o/oauth2/v2/auth?" + query.Encode()
 }
 
-func parseCallback(raw string) (identityToken, state string, err error) {
+func parseCallback(raw string) (code, state string, err error) {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return "", "", fmt.Errorf("freemilk callback url is invalid")
 	}
 	values := parsed.Query()
 	if parsed.Fragment != "" {
-		fragment, fragmentErr := url.ParseQuery(parsed.Fragment)
-		if fragmentErr == nil {
+		if fragment, fragmentErr := url.ParseQuery(parsed.Fragment); fragmentErr == nil {
 			for key, list := range fragment {
 				if _, exists := values[key]; !exists {
 					values[key] = list
@@ -232,21 +264,33 @@ func parseCallback(raw string) (identityToken, state string, err error) {
 	if failure := values.Get("error"); failure != "" {
 		return "", "", fmt.Errorf("freemilk login %s", failure)
 	}
-	identityToken = strings.TrimSpace(values.Get("id_token"))
-	if identityToken == "" {
-		return "", "", fmt.Errorf("freemilk callback has no identity token")
+	code = strings.TrimSpace(values.Get("code"))
+	if code == "" {
+		return "", "", fmt.Errorf("freemilk callback has no authorization code")
 	}
-	return identityToken, values.Get("state"), nil
+	return code, values.Get("state"), nil
 }
 
 func codeVerifier() (verifier, challenge string, err error) {
-	verifier, err = randomToken(32)
-	if err != nil {
+	raw := make([]byte, 32)
+	if _, err = rand.Read(raw); err != nil {
 		return "", "", err
 	}
+	verifier = base64.RawURLEncoding.EncodeToString(raw)
+	return verifier, codeChallenge(verifier), nil
+}
+
+func codeChallenge(verifier string) string {
 	sum := sha256.Sum256([]byte(verifier))
-	challenge = base64.RawURLEncoding.EncodeToString(sum[:])
-	return verifier, challenge, nil
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func newDeviceID() (string, error) {
+	token, err := randomToken(16)
+	if err != nil {
+		return "", err
+	}
+	return token[:8] + "-" + token[8:12] + "-4" + token[13:16] + "-a" + token[17:20] + "-" + token[20:32], nil
 }
 
 func randomToken(size int) (string, error) {
