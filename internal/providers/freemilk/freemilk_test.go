@@ -2,6 +2,7 @@ package freemilk
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -55,13 +56,13 @@ func (s *memoryStore) GetSecret(_ context.Context, key string) (string, bool, er
 	return value, ok, nil
 }
 
-func TestCallbackKeepsIdentityTokenFromFragment(t *testing.T) {
-	token, state, err := parseCallback("http://127.0.0.1:1234/callback#id_token=abc.def&state=xyz")
+func TestCallbackReadsAuthorizationCode(t *testing.T) {
+	code, state, err := parseCallback("com.googleusercontent.apps.example:/oauth2callback?code=abc&state=xyz")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if token != "abc.def" || state != "xyz" {
-		t.Fatalf("token %q state %q", token, state)
+	if code != "abc" || state != "xyz" {
+		t.Fatalf("code %q state %q", code, state)
 	}
 }
 
@@ -69,6 +70,10 @@ func TestGoogleExchangeStoresRefreshableSession(t *testing.T) {
 	var gotHeader, gotBody string
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/token") {
+			_ = json.NewEncoder(w).Encode(map[string]string{"id_token": testIdentityToken("a@example.com", "Ada")})
+			return
+		}
 		if r.URL.Path != "/auth/google" && r.URL.Path != "/auth/me" {
 			return
 		}
@@ -99,19 +104,22 @@ func TestGoogleExchangeStoresRefreshableSession(t *testing.T) {
 	client := NewClient(store)
 	client.apiBase = server.URL
 	client.http = server.Client()
+	savedTokenURL := GoogleTokenURL
+	GoogleTokenURL = server.URL + "/token"
+	t.Cleanup(func() { GoogleTokenURL = savedTokenURL })
 
 	session, err := client.StartLogin(context.Background(), "acc")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(session.AuthURL, "accounts.google.com") || !strings.Contains(session.AuthURL, "id_token") {
+	if !strings.Contains(session.AuthURL, "127.0.0.1") || !strings.Contains(session.AuthURL, "/launch") {
 		t.Fatalf("auth url %s", session.AuthURL)
 	}
-	callback := "http://127.0.0.1/callback#id_token=google-token&state=" + session.State
+	callback := GoogleRedirectURI + "?code=auth-code&state=" + session.State
 	if err := client.CompleteLogin(context.Background(), "acc", callback); err != nil {
 		t.Fatal(err)
 	}
-	if gotHeader != ClientType || !strings.Contains(gotBody, "identity_token") {
+	if gotHeader != ClientType || !strings.Contains(gotBody, "identity_token") || !strings.Contains(gotBody, "user_info") {
 		t.Fatalf("header %q body %s", gotHeader, gotBody)
 	}
 	credential, err := DecodeCredential(store.credentials["acc"])
@@ -224,4 +232,9 @@ func TestClassifyAllowanceAsQuota(t *testing.T) {
 	if auth.Kind != accounts.KindAuth || strings.Contains(auth.Message, "refresh token value") {
 		t.Fatalf("auth %+v", auth)
 	}
+}
+
+func testIdentityToken(email, name string) string {
+	payload, _ := json.Marshal(map[string]string{"email": email, "name": name})
+	return "header." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
 }

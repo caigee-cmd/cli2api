@@ -15,6 +15,10 @@ const (
 	// Google client id is the one embedded in FreeMilk 2.4.0. The identity
 	// token's audience must be this client or /auth/google rejects it.
 	GoogleClientID = "311745113120-qptt8h4kcsb3p2tbd8bpg3n9etvjf3km.apps.googleusercontent.com"
+	// GoogleRedirectURI is the redirect registered for that client. It is the
+	// app's own URL scheme, not a loopback port, so the browser hands the
+	// authorization code back through a local forwarder.
+	GoogleRedirectURI = "com.googleusercontent.apps.311745113120-qptt8h4kcsb3p2tbd8bpg3n9etvjf3km:/oauth2callback"
 
 	// UserAgent matches the signed-in Mac app (build 1179). The account API
 	// rejects other clients before it looks at the token.
@@ -40,3 +44,6 @@ type hostedModel struct {
 	Premium       bool
 	Reasoning     bool
 }
+
+// GoogleTokenURL is the authorization-code token endpoint. Tests replace it.
+var GoogleTokenURL = "https://oauth2.googleapis.com/token"

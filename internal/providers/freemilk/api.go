@@ -3,10 +3,12 @@ package freemilk
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -40,13 +42,105 @@ type limitRow struct {
 	Used float64
 }
 
-func (c *Client) exchangeGoogle(ctx context.Context, client *http.Client, identityToken, deviceID string) (Credential, error) {
-	body := map[string]string{"identity_token": identityToken}
+type googleUserInfo struct {
+	Email string `json:"email,omitempty"`
+	Name  string `json:"name,omitempty"`
+}
+
+type googleTokenResponse struct {
+	IDToken      string `json:"id_token"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int    `json:"expires_in"`
+	Error        string `json:"error"`
+	ErrorDesc    string `json:"error_description"`
+}
+
+// exchangeGoogle repeats the app's two calls: the authorization code becomes a
+// Google identity token, then that token is posted to /auth/google. DeviceCheck
+// is omitted; the account API accepts the request without it.
+func (c *Client) exchangeGoogle(ctx context.Context, client *http.Client, code, verifier, deviceID string) (Credential, error) {
+	identity, err := c.googleIdentityToken(ctx, client, code, verifier)
+	if err != nil {
+		return Credential{}, err
+	}
+	body := map[string]any{"identity_token": identity.IDToken}
+	if identity.Email != "" || identity.Name != "" {
+		body["user_info"] = googleUserInfo{Email: identity.Email, Name: identity.Name}
+	}
 	var token tokenResponse
 	if err := c.postJSON(ctx, client, deviceID, "", "/auth/google", body, &token); err != nil {
 		return Credential{}, err
 	}
-	return credentialFromToken(token, deviceID), nil
+	credential := credentialFromToken(token, deviceID)
+	if credential.Email == "" {
+		credential.Email = identity.Email
+	}
+	if credential.Name == "" {
+		credential.Name = identity.Name
+	}
+	return credential, nil
+}
+
+type googleIdentity struct {
+	IDToken string
+	Email   string
+	Name    string
+}
+
+func (c *Client) googleIdentityToken(ctx context.Context, client *http.Client, code, verifier string) (googleIdentity, error) {
+	form := url.Values{}
+	form.Set("client_id", GoogleClientID)
+	form.Set("code", code)
+	form.Set("code_verifier", verifier)
+	form.Set("grant_type", "authorization_code")
+	form.Set("redirect_uri", GoogleRedirectURI)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, GoogleTokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return googleIdentity{}, err
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("Accept", "*/*")
+	request.Header.Set("User-Agent", UserAgent)
+	request.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	response, err := client.Do(request)
+	if err != nil {
+		return googleIdentity{}, err
+	}
+	defer response.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return googleIdentity{}, err
+	}
+	var token googleTokenResponse
+	if err := json.Unmarshal(payload, &token); err != nil {
+		return googleIdentity{}, fmt.Errorf("google token response is not json")
+	}
+	if response.StatusCode >= 300 || token.IDToken == "" {
+		message := firstNonEmpty(token.ErrorDesc, token.Error, errorMessage(string(payload)))
+		return googleIdentity{}, fmt.Errorf("google token exchange failed: %s", firstNonEmpty(message, "no identity token"))
+	}
+	email, name := identityClaims(token.IDToken)
+	return googleIdentity{IDToken: token.IDToken, Email: email, Name: name}, nil
+}
+
+func identityClaims(idToken string) (email, name string) {
+	parts := strings.Split(idToken, ".")
+	if len(parts) < 2 {
+		return "", ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", ""
+	}
+	var claims struct {
+		Email string `json:"email"`
+		Name  string `json:"name"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(claims.Email), strings.TrimSpace(claims.Name)
 }
 
 func (c *Client) refresh(ctx context.Context, client *http.Client, credential Credential) (Credential, error) {
