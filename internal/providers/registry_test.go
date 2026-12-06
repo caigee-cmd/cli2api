@@ -69,6 +69,25 @@ func TestOpenCodeDescriptorRegistered(t *testing.T) {
 	}
 }
 
+func TestFreeMilkDescriptorRegistered(t *testing.T) {
+	descriptor, ok := Get("freemilk")
+	if !ok {
+		t.Fatal("freemilk descriptor missing")
+	}
+	if descriptor.Runtime != RuntimeInProcess || descriptor.DefaultRegion != "global" {
+		t.Fatalf("unexpected freemilk descriptor: %+v", descriptor)
+	}
+	if !descriptor.Capabilities.BrowserLogin || !descriptor.Capabilities.Login || !descriptor.Capabilities.Reasoning {
+		t.Fatal("freemilk must advertise browser login and reasoning")
+	}
+	if !descriptor.SupportsCredentialFormat("freemilk-oauth-v1") || !descriptor.SupportsAuthType(AuthOAuth) {
+		t.Fatal("freemilk must accept the oauth credential")
+	}
+	if _, region, err := Resolve("freemilk", ""); err != nil || region.ChatBase != "https://ai.milq.ai" || region.AuthBase != "https://api.milq.ai" {
+		t.Fatalf("resolve freemilk: %+v, %v", region, err)
+	}
+}
+
 func TestDoubaoWorkDescriptorRegistered(t *testing.T) {
 	descriptor, ok := Get("doubaowork")
 	if !ok {

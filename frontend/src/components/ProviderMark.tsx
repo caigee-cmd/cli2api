@@ -2,6 +2,7 @@ import { CommandMark } from '@/components/CommandMark'
 import { CodeArtsMark } from '@/components/CodeArtsMark'
 import { CodexMark } from '@/components/CodexMark'
 import { DevinMark } from '@/components/DevinMark'
+import { FreeMilkMark } from '@/components/FreeMilkMark'
 import { DoubaoworkMark } from '@/components/DoubaoworkMark'
 import { KiroMark } from '@/components/KiroMark'
 import { KimiMark } from '@/components/KimiMark'
@@ -64,6 +65,9 @@ export function ProviderMark({ provider, size = 16, className = '' }: Props) {
   }
   if (id === 'opencode') {
     return <OpenCodeMark size={size} className={className} />
+  }
+  if (id === 'freemilk') {
+    return <FreeMilkMark size={size} className={className} />
   }
   return <QoderMark size={size} className={className} />
 }
