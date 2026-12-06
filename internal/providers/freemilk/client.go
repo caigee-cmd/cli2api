@@ -37,6 +37,7 @@ type Client struct {
 	pending    map[string]*loginPending
 	listener   net.Listener
 	mu         sync.Mutex
+	catalogs   catalogCache
 	transports proxyutil.TransportCache
 }
 

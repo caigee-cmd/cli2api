@@ -40,21 +40,3 @@ type hostedModel struct {
 	Premium       bool
 	Reasoning     bool
 }
-
-// hostedModels is the catalog observed from FreeMilk 2.4.0. api_format tells
-// the app which wire to use; this adapter only speaks chat_completions, so
-// responses and anthropic_messages models stay out of the public catalog.
-var hostedModels = []hostedModel{
-	{ID: "glm-5.3-flash", Name: "GLM 5.3 Flash", Mode: "m2", Format: "chat_completions", ContextWindow: 983040, Images: true, Free: true},
-	{ID: "deepseek-v4.1-flash", Name: "DeepSeek V4.1 Flash", Mode: "m10", Format: "chat_completions", ContextWindow: 983040, Images: true, Free: true, Reasoning: true},
-	{ID: "kimi-k3.1-pro", Name: "Kimi K3.1 Pro", Mode: "m19", Format: "chat_completions", ContextWindow: 1000000, Images: true, Free: true, Reasoning: true},
-}
-
-func modelByID(id string) (hostedModel, bool) {
-	for _, model := range hostedModels {
-		if model.ID == id {
-			return model, true
-		}
-	}
-	return hostedModel{}, false
-}

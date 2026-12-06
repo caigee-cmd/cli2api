@@ -132,6 +132,13 @@ func TestGoogleExchangeStoresRefreshableSession(t *testing.T) {
 func TestChatSendsModeHeader(t *testing.T) {
 	var mode, model string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{{
+				"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash", "mode": "m10",
+				"api_format": "chat_completions", "tier": "free", "context_window": 983040, "accepts_images": true,
+			}}})
+			return
+		}
 		mode = r.Header.Get("x-milq-mode")
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -148,6 +155,7 @@ func TestChatSendsModeHeader(t *testing.T) {
 	}
 	client := NewClient(store)
 	client.chatBase = server.URL
+	client.apiBase = server.URL
 	client.http = server.Client()
 
 	response, resolved, err := client.ChatStream(context.Background(), "acc", translate.ChatRequest{

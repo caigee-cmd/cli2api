@@ -168,3 +168,47 @@ func (e *upstreamError) Error() string {
 	}
 	return message
 }
+
+type hostedModelResponse struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Mode          string `json:"mode"`
+	APIFormat     string `json:"api_format"`
+	Tier          string `json:"tier"`
+	ContextWindow int    `json:"context_window"`
+	AcceptsImages bool   `json:"accepts_images"`
+	IsDefault     bool   `json:"is_default"`
+	Limit         string `json:"limit"`
+}
+
+type hostedCatalogResponse struct {
+	Models []hostedModelResponse `json:"models"`
+}
+
+func (c *Client) hostedCatalog(ctx context.Context, client *http.Client, credential Credential) ([]hostedModel, error) {
+	var catalog hostedCatalogResponse
+	if err := c.getJSON(ctx, client, credential, "/auth/models", &catalog); err != nil {
+		return nil, err
+	}
+	out := make([]hostedModel, 0, len(catalog.Models))
+	for _, model := range catalog.Models {
+		if strings.TrimSpace(model.ID) == "" || strings.TrimSpace(model.Mode) == "" {
+			continue
+		}
+		out = append(out, hostedModel{
+			ID:            model.ID,
+			Name:          firstNonEmpty(model.Name, model.ID),
+			Mode:          model.Mode,
+			Format:        model.APIFormat,
+			ContextWindow: model.ContextWindow,
+			Images:        model.AcceptsImages,
+			Free:          model.Tier != "premium",
+			Premium:       model.Tier == "premium",
+			Reasoning:     model.APIFormat == "chat_completions",
+		})
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("freemilk model catalog is empty")
+	}
+	return out, nil
+}

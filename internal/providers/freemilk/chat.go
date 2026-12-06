@@ -45,7 +45,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	mode, ok := modeFor(req.Model)
+	mode, ok := c.modeForAccount(ctx, accountID, req.Model)
 	if !ok {
 		return nil, providers.ResolvedChat{}, fmt.Errorf("freemilk has no chat mode for model %q", req.Model)
 	}
@@ -54,7 +54,8 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 		return nil, providers.ResolvedChat{}, err
 	}
 	client.Timeout = 0
-	body, level, err := buildChatBody(req)
+	hosted, _ := c.cachedModel(req.Model)
+	body, level, err := buildChatBody(req, hosted.Reasoning)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -89,7 +90,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	return response, providers.ResolvedChat{ReasoningLevel: level}, nil
 }
 
-func buildChatBody(req translate.ChatRequest) (chatBody, string, error) {
+func buildChatBody(req translate.ChatRequest, reasoning bool) (chatBody, string, error) {
 	messages, err := json.Marshal(req.Messages)
 	if err != nil {
 		return chatBody{}, "", err
@@ -109,16 +110,15 @@ func buildChatBody(req translate.ChatRequest) (chatBody, string, error) {
 	if len(req.ToolChoice) > 0 && string(req.ToolChoice) != "null" {
 		body.ToolChoice = req.ToolChoice
 	}
-	level := reasoningLevel(req)
+	level := reasoningLevel(req, reasoning)
 	if level != "" {
 		body.ReasoningEffort = level
 	}
 	return body, level, nil
 }
 
-func reasoningLevel(req translate.ChatRequest) string {
-	hosted, ok := modelByID(req.Model)
-	if !ok || !hosted.Reasoning {
+func reasoningLevel(req translate.ChatRequest, reasoning bool) string {
+	if !reasoning {
 		return ""
 	}
 	raw := strings.Trim(string(req.ReasoningEffort), `"`)
