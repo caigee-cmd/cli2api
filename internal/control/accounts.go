@@ -23,6 +23,9 @@ type Runtime interface {
 	RefreshAll(ctx context.Context, forceQuota bool) error
 	CheckinAccount(ctx context.Context, accountID string) (accounts.Account, error)
 	CheckinAll(ctx context.Context, force, includeDisabled bool) ([]accounts.CheckinAllResult, error)
+	// ClearCooldown drops the live cooldown for one account; an empty model
+	// clears the account-wide cooldown and every model cooldown.
+	ClearCooldown(ctx context.Context, accountID, model string) error
 	ClaimStudentCredit(ctx context.Context, accountID string) (providers.CheckinResult, error)
 	// SyncOverage reads the upstream overage switch when enabled is nil, and
 	// sets it otherwise. The returned view includes the stored quota.
@@ -190,6 +193,19 @@ func (a *Accounts) Checkin(ctx context.Context, id string) (accounts.Account, er
 		return accounts.Account{}, operationError("provider_unsupported", "check-in is not available for this provider and region")
 	}
 	return a.runtime.CheckinAccount(ctx, id)
+}
+
+// ClearCooldown resets the account's cooldown (and, with an empty model, every
+// model cooldown) so the next request can try it again, then returns the
+// refreshed view.
+func (a *Accounts) ClearCooldown(ctx context.Context, id, model string) (accounts.AccountView, error) {
+	if _, err := a.GetStored(ctx, id); err != nil {
+		return accounts.AccountView{}, err
+	}
+	if err := a.runtime.ClearCooldown(ctx, id, model); err != nil {
+		return accounts.AccountView{}, operationError("account_not_running", err.Error())
+	}
+	return a.runtime.AccountView(ctx, id)
 }
 
 func (a *Accounts) CheckinAll(ctx context.Context, force, includeDisabled bool) ([]accounts.CheckinAllResult, error) {

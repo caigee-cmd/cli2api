@@ -923,48 +923,106 @@ func TestModelsParsesQworkKey(t *testing.T) {
 	}
 }
 
-func TestQuotaMapsAccountContext(t *testing.T) {
+func TestQuotaReadsBalanceAndWallets(t *testing.T) {
 	payload, _ := readyCredential().Encode()
-	store := &memStore{region: "global", items: map[string][]byte{"acc1": payload}}
+	store := &memStore{region: "cn", items: map[string][]byte{"acc1": payload}}
+	now := time.Now()
+	daily := nextShanghaiMidnight(now).Format(time.RFC3339)
+	longterm := now.Add(30 * 24 * time.Hour).UTC().Format(time.RFC3339)
 	client := newTestClient(t, store, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != pathAccountContextPath {
-			t.Fatalf("path=%s", r.URL.Path)
-		}
 		if r.Header.Get("Authorization") != "Bearer at" {
-			t.Fatalf("auth=%s", r.Header.Get("Authorization"))
+			t.Errorf("auth=%s", r.Header.Get("Authorization"))
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"code": "ok",
-			"data": map[string]any{
-				"user":  map[string]any{"name": "Tester", "email": "t@example.com"},
-				"plan":  map[string]any{"name": "Pro", "user_type": "personal", "is_personal_version": true},
-				"quota": map[string]any{"total": 100, "used": 25, "remaining": 75, "exceeded": false},
-			},
-		})
+		switch r.URL.Path {
+		case pathAccountContextPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": "ok",
+				"data": map[string]any{
+					"plan":  map[string]any{"name": "Pro"},
+					"quota": map[string]any{"remaining": 9999},
+				},
+			})
+		case pathBalance:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "ok", "data": map[string]any{
+				"balance": 180, "freeze_credit": 20,
+			}})
+		case pathWallets:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "ok", "data": map[string]any{
+				"active_wallets": map[string]any{"wallets": []map[string]any{
+					{"balance": 80, "valid_to": daily, "wallet_type": "daily"},
+					{"balance": 100, "valid_to": longterm, "wallet_type": "monthly"},
+					{"balance": 0, "valid_to": longterm},
+				}},
+			}})
+		default:
+			t.Fatalf("path=%s", r.URL.Path)
+		}
 	}))
 	quota, err := client.Quota(context.Background(), "acc1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if quota.ProviderID != "qwenwork" || quota.Used != 25 || quota.Total != 100 ||
-		quota.Remaining != 75 || quota.Percentage != 25 || quota.Plan != "Pro" || quota.Exceeded {
+	if quota.ProviderID != "qwenwork" || quota.Plan != "Pro" || quota.Remaining != 180 ||
+		quota.Used != 0 || quota.Total != 0 || quota.Percentage != 0 || quota.Exceeded {
 		t.Fatalf("quota=%+v", quota)
 	}
-	if quota.FetchedAt == "" {
-		t.Fatal("fetched_at missing")
+	if len(quota.Windows) != 2 || quota.Windows[0].ID != quotaWindowDaily || quota.Windows[0].Remaining != 80 ||
+		quota.Windows[1].ID != quotaWindowLongterm || quota.Windows[1].Remaining != 100 {
+		t.Fatalf("windows=%+v", quota.Windows)
+	}
+	if len(quota.Packages) != 2 || quota.ExpiresAt == 0 || quota.ExpiringRemain != 80 {
+		t.Fatalf("packages=%+v expires=%d remain=%v", quota.Packages, quota.ExpiresAt, quota.ExpiringRemain)
 	}
 }
 
-func TestQuotaAbsentFieldsError(t *testing.T) {
+func TestQuotaDoesNotInventUsedFromRemaining(t *testing.T) {
 	payload, _ := readyCredential().Encode()
 	store := &memStore{region: "global", items: map[string][]byte{"acc1": payload}}
 	client := newTestClient(t, store, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"code": "ok", "data": map[string]any{}})
+		switch r.URL.Path {
+		case pathAccountContextPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "ok", "data": map[string]any{
+				"quota": map[string]any{"remaining": 700},
+			}})
+		case pathBalance:
+			w.WriteHeader(http.StatusNotFound)
+		case pathWallets:
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			t.Fatalf("path=%s", r.URL.Path)
+		}
 	}))
 	if _, err := client.Quota(context.Background(), "acc1"); err == nil {
-		t.Fatal("missing quota must be an error, not fake zeros")
+		t.Fatal("account-context remaining must not become a used/total meter")
+	}
+}
+
+func TestQuotaSumsWalletsWhenBalanceIsAbsent(t *testing.T) {
+	payload, _ := readyCredential().Encode()
+	store := &memStore{region: "global", items: map[string][]byte{"acc1": payload}}
+	client := newTestClient(t, store, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case pathAccountContextPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "ok", "data": map[string]any{}})
+		case pathBalance:
+			w.WriteHeader(http.StatusNotFound)
+		case pathWallets:
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"wallets": []map[string]any{{"balance": 40}, {"balance": 60, "validTo": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)}},
+			}})
+		default:
+			t.Fatalf("path=%s", r.URL.Path)
+		}
+	}))
+	quota, err := client.Quota(context.Background(), "acc1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if quota.Remaining != 40 || quota.Exceeded || len(quota.Windows) != 1 || quota.Windows[0].Remaining != 40 {
+		t.Fatalf("quota=%+v windows=%+v", quota, quota.Windows)
 	}
 }
 

@@ -135,11 +135,10 @@ func quotaSnapshotFromInfo(info *providers.QuotaInfo) *QuotaSnapshot {
 		quota.ResourcePackageUnit = info.ResourcePackageUnit
 		quota.ResourcePackageAvailable = info.ResourcePackageAvailable
 	}
-	// Package-expiry detail is currently produced by WorkBuddy's
-	// get-user-resource packs and MiniMax Code's credit detail endpoint. Keep
-	// other providers from leaking a stale or fabricated expiry into the
-	// snapshot.
-	if info.ProviderID == "workbuddy" || info.ProviderID == "minimaxcode" {
+	// Package-expiry detail comes from WorkBuddy packs, MiniMax Code credit
+	// detail, and QwenWork active wallets. Keep other providers from leaking a
+	// stale or fabricated expiry into the snapshot.
+	if info.ProviderID == "workbuddy" || info.ProviderID == "minimaxcode" || info.ProviderID == "qwenwork" {
 		quota.ExpiresAt = info.ExpiresAt
 		quota.ExpiringRemain = info.ExpiringRemain
 		quota.Packages = quotaPackagesFromInfo(info.Packages)

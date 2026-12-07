@@ -12,12 +12,12 @@ import (
 )
 
 // Daily reward paths. The current desktop bundles (both editions 2.1.0) call
-// the growth-card endpoints below; production gateways may answer 404 while the
-// campaign is closed, so Checkin falls back to the daily-grant probe.
+// the growth-card endpoints below. Production gateways answer 404 while the
+// campaign is closed; Checkin then says today's grant cannot be confirmed
+// instead of inferring it from a wallet balance.
 const (
 	pathDailyCheckinStatus = "/sash/api/v1/me/daily-check-in/status"
 	pathDailyCheckinClaim  = "/sash/api/v1/me/daily-check-in/claim"
-	pathWallets            = "/api/v1/adapter/user/wallets"
 )
 
 // dailyCheckinStatuses mirrors the desktop value set: CLAIMABLE, CLAIMED_TODAY,
@@ -71,29 +71,12 @@ type dailyClaimDocument struct {
 	} `json:"data"`
 }
 
-// walletsDocument is the CN wallet summary. daily_credits holds the credits
-// granted for the current day; the desktop notice renders the same number as
-// "今日已获得 N 免费积分".
-type walletsDocument struct {
-	Code string `json:"code"`
-	Data struct {
-		DailyCredits struct {
-			TotalBalance *float64 `json:"total_balance"`
-		} `json:"daily_credits"`
-		LongtermCredits struct {
-			TotalBalance *float64 `json:"total_balance"`
-		} `json:"longterm_credits"`
-	} `json:"data"`
-}
-
 // Checkin confirms the account's daily free credits.
 //
 // The QwenWork desktop client ships a growth-card check-in (status + claim)
 // gated by the remote `operations/announcement:credits-growth-card` config. The
-// production gateways do not route that prefix, so the claim path is tried
-// first and, when the route is absent, the daily grant is confirmed from the
-// region's own data: CN exposes the daily wallet balance; global exposes only
-// the account-context total.
+// production gateways do not route that prefix. A missing route is reported
+// as unconfirmed: wallet balances do not say whether today's grant arrived.
 func (c *Client) Checkin(ctx context.Context, accountID string) (providers.CheckinResult, error) {
 	credential, st, err := c.resolvedCredential(ctx, accountID)
 	if err != nil {
@@ -228,91 +211,15 @@ func (c *Client) claimCampaign(ctx context.Context, accountID string, st site, c
 	}
 }
 
-// confirmDailyGrant verifies the server-side daily free credits when the claim
-// prefix is not deployed. CN exposes a per-day wallet; global exposes only the
-// account total, so it reports the upstream gap instead of claiming success.
-func (c *Client) confirmDailyGrant(ctx context.Context, accountID string, st site, credential Credential) (providers.CheckinResult, error) {
-	if st.Region == "cn" {
-		return c.confirmCNWallet(ctx, accountID, st, credential)
-	}
-	remaining, ok := c.dailyQuotaRemaining(ctx, accountID, st, credential)
-	if !ok {
-		return providers.CheckinResult{
-			Status:  "skipped",
-			Message: "签到接口未开放（上游 404）；每日登录奖励由服务端自动发放",
-		}, nil
-	}
+// confirmDailyGrant reports that today's grant cannot be confirmed once the
+// growth-card route is absent. A wallet balance, including zero, does not
+// say whether today's free credits arrived, were spent, or were never
+// offered. The spendable balance stays on the account card.
+func (c *Client) confirmDailyGrant(context.Context, string, site, Credential) (providers.CheckinResult, error) {
 	return providers.CheckinResult{
 		Status:  "skipped",
-		Message: fmt.Sprintf("签到接口未开放（上游 404）；每日登录奖励由服务端自动发放，当前剩余额度 %g", remaining),
+		Message: "签到接口未开放，无法确认今日是否发放",
 	}, nil
-}
-
-// confirmCNWallet reads the CN daily wallet. A positive daily balance means
-// today's free credits were granted (the client copy says they refresh at
-// 00:00); a zero balance can mean not granted yet or already spent, so it is
-// reported as skipped rather than a failure.
-func (c *Client) confirmCNWallet(ctx context.Context, accountID string, st site, credential Credential) (providers.CheckinResult, error) {
-	body, status, err := c.do(ctx, accountID, http.MethodGet, st.Gateway+pathWallets, nil,
-		func(h http.Header) { setGrowthCardHeaders(h, st, credential.AccessToken) })
-	if err != nil {
-		return providers.CheckinResult{}, fmt.Errorf("qwenwork check-in: wallet request: %w", err)
-	}
-	if status == http.StatusUnauthorized || status == http.StatusForbidden {
-		return providers.CheckinResult{}, fmt.Errorf("qwenwork check-in: authentication failed (HTTP %d)", status)
-	}
-	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
-		return providers.CheckinResult{
-			Status:  "skipped",
-			Message: "签到接口未开放（上游 404）；钱包接口不可用",
-		}, nil
-	}
-	if status >= 300 {
-		return providers.CheckinResult{}, fmt.Errorf("qwenwork check-in: wallet HTTP %d: %s", status, truncateBody(body))
-	}
-	var document walletsDocument
-	if err := json.Unmarshal(body, &document); err != nil {
-		return providers.CheckinResult{}, fmt.Errorf("qwenwork check-in: invalid wallet document")
-	}
-	if document.Code != "" && document.Code != checkOK {
-		return providers.CheckinResult{}, fmt.Errorf("qwenwork check-in: wallet code=%s", document.Code)
-	}
-	daily := 0.0
-	if document.Data.DailyCredits.TotalBalance != nil {
-		daily = *document.Data.DailyCredits.TotalBalance
-	}
-	if daily <= 0 {
-		return providers.CheckinResult{
-			Status:  "skipped",
-			Message: "今日每日免费积分尚未到账（每日 0 点刷新）",
-		}, nil
-	}
-	return providers.CheckinResult{
-		Status:        "already",
-		Message:       fmt.Sprintf("每日免费积分已到账 +%g（每日 0 点刷新）", daily),
-		RewardCredits: daily,
-	}, nil
-}
-
-// dailyQuotaRemaining reads the account-context quota for the global region,
-// where no per-day wallet is exposed.
-func (c *Client) dailyQuotaRemaining(ctx context.Context, accountID string, st site, credential Credential) (float64, bool) {
-	body, status, err := c.do(ctx, accountID, http.MethodGet, st.Gateway+pathAccountContext, nil,
-		func(h http.Header) { setPlainHeaders(h, st, credential.AccessToken) })
-	if err != nil || status >= 300 {
-		return 0, false
-	}
-	var envelope struct {
-		Data struct {
-			Quota struct {
-				Remaining *float64 `json:"remaining"`
-			} `json:"quota"`
-		} `json:"data"`
-	}
-	if json.Unmarshal(body, &envelope) != nil || envelope.Data.Quota.Remaining == nil {
-		return 0, false
-	}
-	return *envelope.Data.Quota.Remaining, true
 }
 
 func nextClaimMillis(document dailyCheckinDocument) int64 {

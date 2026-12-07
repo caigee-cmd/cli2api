@@ -819,3 +819,63 @@ func TestPickQuotaStrategyRotatesTies(t *testing.T) {
 		t.Fatalf("quota strategy pinned one account: %v", counts)
 	}
 }
+
+func TestClearCooldownWithoutModelClearsEverything(t *testing.T) {
+	p := NewPool([]string{"http://a:3020"}, []string{"a"})
+	var versions []uint64
+	p.SetObserver(func(item Item) { versions = append(versions, item.StateVersion) })
+	p.MarkClassified("a", Classified{Kind: KindQuota, Cooldown: time.Hour, Message: "quota"})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Model: "swe-2", Cooldown: time.Hour, Message: "capacity"})
+	if !p.ClearCooldown("a", "") {
+		t.Fatal("ClearCooldown reported missing account")
+	}
+	item, _ := p.ByID("a")
+	if !item.DownUntil.IsZero() || len(item.ModelDownUntil) != 0 || len(item.ModelBackoff) != 0 || len(item.ModelLastKind) != 0 {
+		t.Fatalf("cooldown state not cleared: %+v", item)
+	}
+	if item.LastError != "" || item.LastKind != "" || item.BackoffLevel != 0 {
+		t.Fatalf("failure state not cleared: %+v", item)
+	}
+	if len(versions) < 3 || versions[len(versions)-1] <= versions[len(versions)-2] {
+		t.Fatalf("StateVersion must advance on clear, got %v", versions)
+	}
+}
+
+func TestClearCooldownOneModelKeepsOthers(t *testing.T) {
+	p := NewPool([]string{"http://a:3020"}, []string{"a"})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Model: "swe-2", Cooldown: time.Hour, Message: "capacity"})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Model: "glm-5", Cooldown: time.Hour, Message: "capacity"})
+	p.ClearCooldown("a", "swe-2")
+	item, _ := p.ByID("a")
+	if _, ok := item.ModelDownUntil["swe-2"]; ok {
+		t.Fatalf("swe-2 cooldown should be gone: %+v", item.ModelDownUntil)
+	}
+	if _, ok := item.ModelDownUntil["glm-5"]; !ok {
+		t.Fatalf("glm-5 cooldown must remain: %+v", item.ModelDownUntil)
+	}
+	if item.LastError == "" {
+		t.Fatal("LastError must stay while another model is still cooling")
+	}
+	p.ClearCooldown("a", "glm-5")
+	item, _ = p.ByID("a")
+	if item.LastError != "" || item.LastKind != "" || len(item.ModelDownUntil) != 0 {
+		t.Fatalf("last model cleared, failure state should reset: %+v", item)
+	}
+}
+
+func TestClearCooldownDoesNotRememberProvenModel(t *testing.T) {
+	p := NewPool([]string{"http://a:3020"}, []string{"a"})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Model: "swe-2", Cooldown: time.Hour, Message: "capacity"})
+	p.ClearCooldown("a", "swe-2")
+	item, _ := p.ByID("a")
+	if len(item.ProvenModels) != 0 {
+		t.Fatalf("manual clear must not mark a model proven: %v", item.ProvenModels)
+	}
+}
+
+func TestClearCooldownUnknownAccount(t *testing.T) {
+	p := NewPool([]string{"http://a:3020"}, []string{"a"})
+	if p.ClearCooldown("missing", "") {
+		t.Fatal("unknown account must report false")
+	}
+}

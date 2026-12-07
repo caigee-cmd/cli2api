@@ -261,7 +261,7 @@ func TestFetchProviderQuotaPreservesPackageScopeOnlyForDeclaredProviders(t *test
 	}
 	manager := &Manager{pool: NewPool(nil, nil), store: store}
 	manager.pool.Upsert(Item{ID: account.ID, Provider: "workbuddy", Runtime: "in_process"})
-	for _, providerID := range []string{"workbuddy", "minimaxcode", "trae", ""} {
+	for _, providerID := range []string{"workbuddy", "minimaxcode", "qwenwork", "trae", ""} {
 		t.Run(providerID, func(t *testing.T) {
 			info := &providers.QuotaInfo{
 				ProviderID: providerID, Remaining: 10, Total: 10, FetchedAt: "2026-10-24T00:00:00Z",
@@ -282,7 +282,7 @@ func TestFetchProviderQuotaPreservesPackageScopeOnlyForDeclaredProviders(t *test
 				if quota == nil {
 					t.Fatal("missing quota snapshot")
 				}
-				allowsPackages := providerID == "workbuddy" || providerID == "minimaxcode"
+				allowsPackages := providerID == "workbuddy" || providerID == "minimaxcode" || providerID == "qwenwork"
 				if !allowsPackages {
 					if len(quota.Packages) != 0 || quota.ExpiresAt != 0 || quota.ExpiringRemain != 0 {
 						t.Fatalf("non-package provider metadata leaked through gate: %+v", quota)

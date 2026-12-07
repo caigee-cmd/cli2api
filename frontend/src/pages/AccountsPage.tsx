@@ -29,6 +29,7 @@ import type { AccountStateEvent, CheckinStateEvent, CheckinStatusStateEvent, Quo
 import {
   checkinAccount,
   checkinAll,
+  clearAccountCooldown,
   claimStudentCredit,
   deleteAccount,
   exportAccount,
@@ -789,6 +790,15 @@ export function AccountsPage() {
     })
   }
 
+  async function onClearCooldown(id: string, model?: string) {
+    await run(id, 'clear-cooldown', async () => {
+      await clearAccountCooldown(id, model)
+      toast({ type: 'success', title: t(model ? 'cooldownModelCleared' : 'cooldownCleared') })
+      // The SSE account event carries no model_cooldowns, so reload the list.
+      await reloadAccounts(false).catch(() => undefined)
+    })
+  }
+
   async function onClaimStudentCredit(id: string) {
     await run(id, 'student-credit', async () => {
       const result = await claimStudentCredit(id)
@@ -1059,6 +1069,7 @@ export function AccountsPage() {
             onEdit={() => setEditId(account.id)}
             onToggleAuthPanel={() => setAuthPanelId((current) => current === account.id ? null : account.id)}
             onViewModels={() => setModelsId(account.id)}
+            onClearCooldown={(model) => void onClearCooldown(account.id, model)}
             onPullOverage={account.provider === 'kiro' ? () => void onPullOverage(account.id) : undefined}
             onToggleOverage={account.provider === 'kiro' ? (enabled) => void onToggleOverage(account.id, enabled) : undefined}
             overageWritable={account.overage_writable !== false}

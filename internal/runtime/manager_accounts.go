@@ -284,6 +284,19 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 	return views, nil
 }
 
+// ClearCooldown resets the live pool cooldown for one account. An empty model
+// clears the account-wide cooldown and every model cooldown. The pool observer
+// persists the change and publishes the account event.
+func (m *Manager) ClearCooldown(_ context.Context, id, model string) error {
+	if m == nil || m.pool == nil {
+		return fmt.Errorf("account manager not ready")
+	}
+	if !m.pool.ClearCooldown(id, model) {
+		return fmt.Errorf("account %s is not running", id)
+	}
+	return nil
+}
+
 // markOverageWritable tells the console whether the Kiro switch can be
 // written. The check reads the stored credential only.
 func (m *Manager) markOverageWritable(ctx context.Context, view *AccountView) {
