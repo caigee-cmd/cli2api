@@ -3,6 +3,22 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.13 - 2026-12-07
+
+### English
+
+- Account cards can now clear a cooldown by hand. The "More" menu has a "Clear cooldown" item that resets the account-wide cooldown and every model cooldown, and the model cooldown panel can clear a single model.
+- QwenWork account cards show the spendable balance and each wallet's expiry instead of the subscription remaining figure. A missing used or total amount is no longer filled in as zero usage.
+- A missing QwenWork check-in route no longer reports whether today's free credits arrived.
+- WorkBuddy no longer rejects Codex requests that keep the caller system prompt. The Codex CLI identity sentence is rewritten before it is sent; the rest of the prompt stays.
+
+### 中文
+
+- 账号卡片支持手动清除冷却。"更多"菜单新增"清除冷却",一键清除账号级冷却和所有模型冷却;模型冷却面板也可以单独清除某个模型。
+- QwenWork 账号卡片改为显示可消费余额和各钱包到期时间，不再用订阅剩余额度代替。缺少已用或总额时，不再补成已用 0。
+- QwenWork 签到接口不存在时，不再判断今日免费积分是否到账。
+- WorkBuddy 不再拒绝保留调用方系统提示词的 Codex 请求。发送前会改写 Codex CLI 的身份句，其余提示词保持不变。
+
 ## 0.8.12 - 2026-12-06
 
 ### English
