@@ -499,6 +499,16 @@ var (
 	wafBrandRe          = regexp.MustCompile(`(?i)DeepSeek[ \t]+Harness`)
 	wafBrandReplacement = "DeepSeek"
 
+	// Codex CLI base instructions open with "You are a coding agent running
+	// in the Codex CLI…" (hub #743). Upstream matches that identity sentence
+	// in system / developer / assistant text and answers 400 / 11128. The
+	// attribution-verb rule above does not reach it: the sentence has no
+	// "powered by" / "built by". Rewrite the whole sentence, including the
+	// "CLI tool" spelling an older rule used to inject, and leave the rest
+	// of the prompt alone. After the rewrite the sentence no longer matches,
+	// so the replacement is idempotent.
+	wafCodexIntroRe = regexp.MustCompile(`(?i)You are a coding agent running in the Codex CLI(?: tool)?[^.\n]*\.`)
+
 	// Claude Code 2.1.37+ injects a billing attribution header as the first
 	// system text block (hub #855 / v2.0.8). Upstream treats both spellings
 	// as reserved keywords and answers 400 / 11128 if they appear as-is.
@@ -611,6 +621,7 @@ func sanitizeFingerprintText(text string, identity bool) string {
 	}
 	if identity {
 		text = rewriteIdentitySentences(text)
+		text = wafCodexIntroRe.ReplaceAllString(text, wafIdentityReplacement)
 		text = wafDSHGUIRe.ReplaceAllString(text, wafDSHGUIReplacement)
 		text = wafDSHFilerefRe.ReplaceAllString(text, wafDSHFilerefReplacement)
 		text = wafBrandRe.ReplaceAllString(text, wafBrandReplacement)
@@ -730,7 +741,7 @@ func wafTextMayNeedRewrite(text string) bool {
 	lower := strings.ToLower(text)
 	for _, needle := range []string{
 		"main branch", "powered by", "built on", "built by", "created by", "developed by", "made by", "trained by",
-		"deepseek", "x-anthropic-billing", "cc_", "tokens prefixed with @",
+		"deepseek", "x-anthropic-billing", "cc_", "tokens prefixed with @", "codex cli",
 	} {
 		if strings.Contains(lower, needle) {
 			return true
