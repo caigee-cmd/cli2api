@@ -533,6 +533,15 @@ export function checkinAccount(accountId: string) {
   )
 }
 
+// Clears the live cooldown. Without a model it drops the account-wide
+// cooldown and every model cooldown; with one it drops only that model's.
+export function clearAccountCooldown(accountId: string, model?: string) {
+  return api<unknown>(`/api/accounts/${encodeURIComponent(accountId)}/clear-cooldown`, {
+    method: 'POST',
+    body: JSON.stringify(model ? { model } : {}),
+  })
+}
+
 export type StudentCreditResult = {
   status: string
   message: string
