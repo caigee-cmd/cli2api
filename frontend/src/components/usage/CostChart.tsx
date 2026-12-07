@@ -13,10 +13,12 @@ import { formatCNY, formatCompact, formatCredits } from '@/lib/format'
 
 export type CostChartMetric = 'credits' | 'tokens' | 'cost'
 
-// Stacked bands need distinct, sober hues. Row 1 uses the console accent ink
-// (charcoal / snow); deeper rows fall back to muted steel and the two status
-// hues so the stack stays readable without inventing a second palette.
-const SERIES_COLORS = ['var(--accent)', 'var(--muted)', 'var(--success)', 'var(--warning)']
+// Stacked bands need distinct, sober hues. The chart tokens give eight
+// theme-aware slots so provider stacks do not wrap onto the same colour.
+const SERIES_COLORS = [
+  'var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)',
+  'var(--chart-5)', 'var(--chart-6)', 'var(--chart-7)', 'var(--chart-8)',
+]
 
 function bucketLabel(value: string, daily: boolean, lang: 'en' | 'zh') {
   const date = new Date(value)
@@ -26,8 +28,8 @@ function bucketLabel(value: string, daily: boolean, lang: 'en' | 'zh') {
     : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(date)
 }
 
-function seriesValues(point: CostSeriesPoint, metric: CostChartMetric): Record<string, number> {
-  if (metric === 'credits') return point.per_model_credits ?? {}
+function seriesValues(point: CostSeriesPoint, metric: CostChartMetric, byProvider: boolean): Record<string, number> {
+  if (metric === 'credits') return byProvider ? (point.per_provider_credits ?? {}) : (point.per_model_credits ?? {})
   if (metric === 'tokens') return point.per_model_tokens ?? {}
   return point.per_model ?? {}
 }
@@ -52,21 +54,24 @@ function CostTooltip({
   label,
   daily,
   lang,
-  models,
+  ordered,
+  labels,
   totalLabel,
   metric,
+  showTotal = true,
 }: {
   active?: boolean
   payload?: Array<{ dataKey: string; value: number }>
   label?: string
   daily: boolean
   lang: 'en' | 'zh'
-  models: ModelCost[]
+  ordered: string[]
+  labels: Record<string, string>
   totalLabel: string
   metric: CostChartMetric
+  showTotal?: boolean
 }) {
   if (!active || !payload?.length) return null
-  const labelById = new Map(models.map((model) => [model.id, model.label]))
   const rows = payload.filter((item) => (item.value ?? 0) > 0).sort((a, b) => b.value - a.value)
   const total = payload.reduce((sum, item) => sum + (item.value ?? 0), 0)
   return (
@@ -76,16 +81,18 @@ function CostTooltip({
         {rows.map((item) => (
           <div key={item.dataKey} className="flex items-center justify-between gap-6">
             <span className="inline-flex items-center gap-1.5">
-              <span className="size-1.5 rounded-full" style={{ background: SERIES_COLORS[models.findIndex((m) => m.id === item.dataKey) % SERIES_COLORS.length] }} />
-              {labelById.get(item.dataKey) || item.dataKey}
+              <span className="size-1.5 rounded-full" style={{ background: SERIES_COLORS[ordered.indexOf(item.dataKey) % SERIES_COLORS.length] }} />
+              {labels[item.dataKey] || item.dataKey}
             </span>
             <span className="mono font-medium">{formatMetric(item.value, metric)}</span>
           </div>
         ))}
-        <div className="flex items-center justify-between gap-6 border-t border-separator pt-1">
-          <span className="text-muted">{totalLabel}</span>
-          <span className="mono font-medium">{formatMetric(total, metric)}</span>
-        </div>
+        {showTotal ? (
+          <div className="flex items-center justify-between gap-6 border-t border-separator pt-1">
+            <span className="text-muted">{totalLabel}</span>
+            <span className="mono font-medium">{formatMetric(total, metric)}</span>
+          </div>
+        ) : null}
       </div>
     </div>
   )
@@ -94,6 +101,7 @@ function CostTooltip({
 export function CostChart({
   series,
   models,
+  providers = [],
   lang,
   emptyLabel,
   totalLabel,
@@ -101,21 +109,36 @@ export function CostChart({
 }: {
   series: CostSeriesPoint[]
   models: ModelCost[]
+  /** Serving providers, used to stack credits by provider instead of model. */
+  providers?: Array<{ id: string; label: string }>
   lang: 'en' | 'zh'
   emptyLabel: string
   totalLabel: string
   metric?: CostChartMetric
 }) {
-  const ordered = useMemo(() => models.map((model) => model.id), [models])
+  const byProvider = metric === 'credits' && providers.length > 0
+  const ordered = useMemo(
+    () => (byProvider ? providers.map((provider) => provider.id) : models.map((model) => model.id)),
+    [byProvider, providers, models],
+  )
+  const labels = useMemo(() => {
+    const map: Record<string, string> = {}
+    if (byProvider) {
+      for (const provider of providers) map[provider.id] = provider.label
+    } else {
+      for (const model of models) map[model.id] = model.label
+    }
+    return map
+  }, [byProvider, providers, models])
   const data = useMemo<ChartRow[]>(() => series.map((point) => {
-    const values = seriesValues(point, metric)
+    const values = seriesValues(point, metric, byProvider)
     const row: ChartRow = { at: point.at }
     for (const id of ordered) {
       const raw = Number(values[id] ?? 0)
       row[id] = metric === 'tokens' ? raw : Number(raw.toFixed(4))
     }
     return row
-  }), [series, ordered, metric])
+  }), [series, ordered, metric, byProvider])
   const peak = Math.max(0, ...data.map((row) => ordered.reduce((sum, id) => sum + Number(row[id] ?? 0), 0)))
   const hasValues = peak > 0
   const span = data.length > 1 ? Date.parse(data[data.length - 1].at) - Date.parse(data[0].at) : 0
@@ -135,12 +158,15 @@ export function CostChart({
         <ResponsiveContainer width="100%" height="100%">
           <AreaChart data={data} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
             <defs>
-              {ordered.map((id, index) => (
-                <linearGradient key={id} id={`cost-${metric}-${id}`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={SERIES_COLORS[index % SERIES_COLORS.length]} stopOpacity={0.32} />
-                  <stop offset="100%" stopColor={SERIES_COLORS[index % SERIES_COLORS.length]} stopOpacity={0.04} />
-                </linearGradient>
-              ))}
+              {ordered.map((id, index) => {
+                const gradientID = `cost-${metric}-${id.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+                return (
+                  <linearGradient key={id} id={gradientID} x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={SERIES_COLORS[index % SERIES_COLORS.length]} stopOpacity={0.32} />
+                    <stop offset="100%" stopColor={SERIES_COLORS[index % SERIES_COLORS.length]} stopOpacity={0.04} />
+                  </linearGradient>
+                )
+              })}
             </defs>
             <CartesianGrid vertical={false} stroke="var(--separator)" strokeDasharray="3 6" />
             <XAxis
@@ -160,7 +186,15 @@ export function CostChart({
             />
             <Tooltip
               cursor={{ stroke: 'var(--border)', strokeDasharray: '3 3' }}
-              content={<CostTooltip daily={daily} lang={lang} models={models} totalLabel={totalLabel} metric={metric} />}
+              content={<CostTooltip
+                daily={daily}
+                lang={lang}
+                ordered={ordered}
+                labels={labels}
+                totalLabel={totalLabel}
+                metric={metric}
+                showTotal={!(byProvider && providers.length > 1)}
+              />}
             />
             {ordered.map((id, index) => (
               <Area
@@ -170,7 +204,7 @@ export function CostChart({
                 stackId="usage"
                 stroke={SERIES_COLORS[index % SERIES_COLORS.length]}
                 strokeWidth={1.5}
-                fill={`url(#cost-${metric}-${id})`}
+                fill={`url(#cost-${metric}-${id.replace(/[^a-zA-Z0-9_-]/g, '_')})`}
                 isAnimationActive={false}
                 dot={false}
                 activeDot={{ r: 3, strokeWidth: 1.2 }}
@@ -180,10 +214,10 @@ export function CostChart({
         </ResponsiveContainer>
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-muted">
-        {models.map((model, index) => (
-          <span key={model.id} className="inline-flex items-center gap-1.5">
+        {ordered.map((id, index) => (
+          <span key={id} className="inline-flex items-center gap-1.5">
             <span className="size-1.5 rounded-full" style={{ background: SERIES_COLORS[index % SERIES_COLORS.length] }} />
-            {model.label}
+            {labels[id] || id}
           </span>
         ))}
       </div>

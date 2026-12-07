@@ -140,7 +140,13 @@ type RequestStats struct {
 	Models    []RequestStatsNamed  `json:"models"`
 	Accounts  []RequestStatsNamed  `json:"accounts"`
 	Providers []RequestStatsNamed  `json:"providers"`
-	Series    []RequestStatsPoint  `json:"series"`
+	// ModelProviders splits each model's traffic by the provider that served
+	// it. Credits are provider-scoped: the same model id can be served by
+	// several providers whose credit/token rates differ, so a single model
+	// credit total is not additive. Present only when the model dimension is
+	// computed; keyed by the same model key as Models.
+	ModelProviders map[string][]RequestStatsNamed `json:"model_providers,omitempty"`
+	Series         []RequestStatsPoint            `json:"series"`
 }
 
 type RequestStatsWindow struct {

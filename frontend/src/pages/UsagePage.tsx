@@ -18,10 +18,11 @@ import { SkeletonBlock } from '@/components/ui/PageSkeletons'
 import type { DateRangeValue } from '@/components/ui/TimeRangePicker'
 import { useI18n } from '@/hooks/useI18n'
 import { useApiKeyOptions } from '@/hooks/useApiKeyOptions'
-import { formatCompact, formatLatency, formatPercent } from '@/lib/format'
+import { formatCompact, formatCredits, formatLatency, formatPercent } from '@/lib/format'
 import { logsHref } from '@/lib/logsLink'
 import { accountProviderFamilyLabel } from '@/lib/provider'
 import { UsageCostPanel } from '@/components/usage/UsageCostPanel'
+import { ProviderCreditsModal, type ProviderCreditRow } from '@/components/usage/ProviderCreditsModal'
 
 /** Rows per dimension; the server caps limit at 500. */
 const USAGE_LIMIT = 500
@@ -44,11 +45,13 @@ type UsageRow = {
   cache_read: number
   /** Logs filter for a drill-down, when the key is a real value. */
   filter?: Record<string, string>
+  /** Model rows only: the same model split by serving provider. */
+  providerCredits?: ProviderCreditRow[]
 }
 
 const DIM_FILTER: Record<RequestStatsDim, string> = { model: 'model', account: 'account', provider: 'provider' }
 
-function toUsageRow(item: RequestStatsNamed, dim: RequestStatsDim, label: string): UsageRow {
+function toUsageRow(item: RequestStatsNamed, dim: RequestStatsDim, label: string, providerCredits?: ProviderCreditRow[]): UsageRow {
   const prompt = item.prompt_tokens ?? 0
   const completion = item.completion_tokens ?? 0
   const placeholder = item.key === '(unknown)' || item.key === '(unassigned)' || !item.key
@@ -65,7 +68,17 @@ function toUsageRow(item: RequestStatsNamed, dim: RequestStatsDim, label: string
     cache_write: item.cache_write_tokens ?? 0,
     cache_read: item.cache_read_tokens ?? 0,
     filter: placeholder ? undefined : { [DIM_FILTER[dim]]: item.key },
+    providerCredits,
   }
+}
+
+/** Model credit total is only meaningful with a single provider; otherwise
+ *  the UI must open the provider split instead of summing incomparable units. */
+function modelCreditValue(row: UsageRow) {
+  const providers = row.providerCredits ?? []
+  if (providers.length === 1) return providers[0].credits
+  if (providers.length === 0) return row.credits
+  return null
 }
 
 /** Stable sort; missing p95 always sorts last. */
@@ -82,12 +95,6 @@ function sortUsageRows(rows: UsageRow[], key: UsageSortKey, direction: TableSort
   })
 }
 
-function formatCredits(value: number) {
-  if (!value) return '0'
-  if (value >= 1000) return formatCompact(value)
-  return String(Math.round(value * 100) / 100)
-}
-
 export function UsagePage() {
   const { t } = useI18n()
   const navigate = useNavigate()
@@ -101,6 +108,7 @@ export function UsagePage() {
   const [frameKey, setFrameKey] = useState('loading')
   const [shownDim, setShownDim] = useState<RequestStatsDim>('model')
   const [shareActive, setShareActive] = useState<string | null>(null)
+  const [providerBreakdown, setProviderBreakdown] = useState<{ modelLabel: string; rows: ProviderCreditRow[] } | null>(null)
   const [error, setError] = useState('')
   const [accounts, setAccounts] = useState<NonNullable<Overview['accounts']>>([])
   const [sortKey, setSortKey] = useState<UsageSortKey>('count')
@@ -169,10 +177,23 @@ export function UsagePage() {
           : dim === 'account' ? names.get(item.key) || item.key
             : dim === 'provider' ? accountProviderFamilyLabel(item.key, t)
               : item.key
-      return toUsageRow(item, dim, label)
+      const providerCredits = dim === 'model'
+        ? (stats?.model_providers?.[item.key] ?? []).map((provider) => ({
+          provider: provider.key,
+          requests: provider.count,
+          tokens: (provider.prompt_tokens ?? 0) + (provider.completion_tokens ?? 0),
+          credits: provider.credits ?? 0,
+        }))
+        : undefined
+      return toUsageRow(item, dim, label, providerCredits)
     })
     return sortUsageRows(mapped, sortKey, sortDirection)
   }, [stats, dim, accounts, sortKey, sortDirection, t])
+
+  function openProviderCredits(row: UsageRow) {
+    if (!row.providerCredits?.length) return
+    setProviderBreakdown({ modelLabel: row.label, rows: row.providerCredits })
+  }
 
   const totals = stats?.totals
   const tokens = stats?.tokens
@@ -220,7 +241,7 @@ export function UsagePage() {
           { label: t('usageColSuccess'), text: totals ? formatPercent(totals.success_rate) : '—', detail: totals ? `${totals.ok} / ${totals.requests}` : '', roll: totals ? { value: totals.success_rate, kind: 'percent' as const } : null },
           { label: t('usageColTokens'), text: tokens ? formatCompact(tokens.total) : '—', detail: tokens ? `${formatCompact(tokens.prompt)} / ${formatCompact(tokens.completion)}` : '', roll: tokens ? { value: tokens.total, kind: 'compact' as const } : null },
           { label: t('usageColCacheWrite'), text: tokens ? formatCompact(tokens.cache_write ?? 0) : '—', detail: tokens ? `${t('chartCacheRead')} ${formatCompact(tokens.cache_read)}` : '', roll: tokens ? { value: tokens.cache_write ?? 0, kind: 'compact' as const } : null },
-          { label: t('usageColCredits'), text: totals ? formatCredits(totals.credits ?? 0) : '—', detail: '', roll: null },
+          { label: t('usageColCredits'), text: totals ? formatCredits(totals.credits ?? 0) : '—', detail: t('usageCreditsHint'), roll: null },
         ]).map((item) => (
           <Card key={item.label} className="gap-0 p-4">
             <div className="text-body text-muted">{item.label}</div>
@@ -297,13 +318,18 @@ export function UsagePage() {
             <div className="divide-y divide-separator md:hidden">
               {rows.map((row) => {
                 const clickable = Boolean(row.filter && stats)
-                const metrics = [
+                const creditNeedsBreakdown = dim === 'model' && (row.providerCredits?.length ?? 0) > 1
+                const metrics: Array<{ label: string; value: string; tone?: string; sub?: string; creditAction?: boolean }> = [
                   { label: t('usageColRequests'), value: String(row.count) },
                   { label: t('usageColSuccess'), value: formatPercent(row.success), tone: row.success < 0.9 ? 'text-warning' : undefined },
                   { label: t('statsLatencyP95'), value: formatLatency(row.p95) },
                   { label: t('usageColTokens'), value: formatCompact(row.tokens), sub: `${formatCompact(row.prompt)} / ${formatCompact(row.completion)}` },
                   { label: t('usageColCacheWrite'), value: formatCompact(row.cache_write) },
-                  { label: t('usageColCredits'), value: formatCredits(row.credits) },
+                  {
+                    label: t('usageColCredits'),
+                    value: creditNeedsBreakdown ? '' : formatCredits(modelCreditValue(row)),
+                    creditAction: creditNeedsBreakdown,
+                  },
                 ]
                 return (
                   <article
@@ -328,7 +354,21 @@ export function UsagePage() {
                       {metrics.map((metric) => (
                         <div key={metric.label} className="min-w-0 space-y-1">
                           <div className="text-caption text-muted">{metric.label}</div>
-                          <div className={`mono text-body ${metric.tone ?? 'text-foreground'}`}>{metric.value}</div>
+                          {metric.creditAction ? (
+                            <button
+                              type="button"
+                              className="text-left text-body font-medium text-accent hover:underline"
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                openProviderCredits(row)
+                              }}
+                              onKeyDown={(event) => event.stopPropagation()}
+                            >
+                              {t('usageProviderCreditsView', { n: row.providerCredits?.length ?? 0 })}
+                            </button>
+                          ) : (
+                            <div className={`mono text-body ${metric.tone ?? 'text-foreground'}`}>{metric.value}</div>
+                          )}
                           {'sub' in metric && metric.sub ? <div className="mono text-caption text-muted">{metric.sub}</div> : null}
                         </div>
                       ))}
@@ -384,7 +424,23 @@ export function UsagePage() {
                           <div className="mono text-caption text-muted">{formatCompact(row.prompt)} / {formatCompact(row.completion)}</div>
                         </Table.Cell>
                         <Table.Cell className="mono text-right text-body">{formatCompact(row.cache_write)}</Table.Cell>
-                        <Table.Cell className="mono text-right text-body">{formatCredits(row.credits)}</Table.Cell>
+                        <Table.Cell className="text-right">
+                          {dim === 'model' && (row.providerCredits?.length ?? 0) > 1 ? (
+                            <button
+                              type="button"
+                              className="text-right text-body font-medium text-accent hover:underline"
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                openProviderCredits(row)
+                              }}
+                              onKeyDown={(event) => event.stopPropagation()}
+                            >
+                              {t('usageProviderCreditsView', { n: row.providerCredits?.length ?? 0 })}
+                            </button>
+                          ) : (
+                            <span className="mono text-body">{formatCredits(modelCreditValue(row))}</span>
+                          )}
+                        </Table.Cell>
                       </Table.Row>
                     ))}
                   </Table.Body>
@@ -394,6 +450,14 @@ export function UsagePage() {
           </>
         )}
       </Card>
+
+      <ProviderCreditsModal
+        isOpen={providerBreakdown !== null}
+        onClose={() => setProviderBreakdown(null)}
+        modelLabel={providerBreakdown?.modelLabel ?? ''}
+        rows={providerBreakdown?.rows ?? []}
+        t={t}
+      />
 
       <ExpiryDistribution accounts={accounts} t={t} />
     </>

@@ -114,8 +114,10 @@ func (s *Store) summarizeRequestLogsSinglePass(ctx context.Context, opts account
 	}
 
 	var models, accountRows, providers map[string]*statsNamedAgg
+	var modelProviders map[string]map[string]*statsNamedAgg
 	if opts.WantsDim(accounts.RequestStatsDimModel) {
 		models = make(map[string]*statsNamedAgg)
+		modelProviders = make(map[string]map[string]*statsNamedAgg)
 	}
 	if opts.WantsDim(accounts.RequestStatsDimAccount) {
 		accountRows = make(map[string]*statsNamedAgg)
@@ -204,6 +206,12 @@ FROM request_logs`+where, args...)
 		}
 		if models != nil {
 			addNamed(models, modelKey, status, latency, prompt, completion, cacheRead, cacheWrite, credit)
+			providersForModel := modelProviders[modelKey]
+			if providersForModel == nil {
+				providersForModel = make(map[string]*statsNamedAgg)
+				modelProviders[modelKey] = providersForModel
+			}
+			addNamed(providersForModel, prov, status, latency, prompt, completion, cacheRead, cacheWrite, credit)
 		}
 		if accountRows != nil {
 			addNamed(accountRows, accountKey, status, latency, prompt, completion, cacheRead, cacheWrite, credit)
@@ -249,6 +257,20 @@ FROM request_logs`+where, args...)
 	stats.Status = statsBucketsFromCounts(statusCounts, 0)
 	stats.Errors = statsBucketsFromCounts(errorCounts, 8)
 	stats.Models = statsNamedFromAggs(models, limit)
+	if len(modelProviders) > 0 {
+		// Only the model rows that made the ranking need their provider split;
+		// an unbounded overview response must not carry every long-tail model.
+		stats.ModelProviders = make(map[string][]accounts.RequestStatsNamed, len(stats.Models))
+		for _, model := range stats.Models {
+			providerRows, ok := modelProviders[model.Key]
+			if !ok {
+				continue
+			}
+			// No per-model cap: a model is usually served by a handful of
+			// providers, and the drill-down must list every contributor.
+			stats.ModelProviders[model.Key] = statsNamedFromAggsByCredits(providerRows, 0)
+		}
+	}
 	stats.Accounts = statsNamedFromAggs(accountRows, limit)
 	stats.Providers = statsNamedFromAggs(providers, limit)
 	for i := range stats.Series {
@@ -292,6 +314,17 @@ func statsBucketsFromCounts(counts map[string]int, limit int) []accounts.Request
 }
 
 func statsNamedFromAggs(rows map[string]*statsNamedAgg, limit int) []accounts.RequestStatsNamed {
+	return statsNamedFromAggsOrder(rows, limit, false)
+}
+
+// statsNamedFromAggsByCredits ranks a model's provider split by quota consumed,
+// because credits are only comparable inside one provider and traffic count can
+// be dominated by cheap models on one of them.
+func statsNamedFromAggsByCredits(rows map[string]*statsNamedAgg, limit int) []accounts.RequestStatsNamed {
+	return statsNamedFromAggsOrder(rows, limit, true)
+}
+
+func statsNamedFromAggsOrder(rows map[string]*statsNamedAgg, limit int, byCredits bool) []accounts.RequestStatsNamed {
 	out := make([]accounts.RequestStatsNamed, 0, len(rows))
 	for key, agg := range rows {
 		out = append(out, accounts.RequestStatsNamed{
@@ -308,6 +341,9 @@ func statsNamedFromAggs(rows map[string]*statsNamedAgg, limit int) []accounts.Re
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if byCredits && out[i].Credits != out[j].Credits {
+			return out[i].Credits > out[j].Credits
+		}
 		if out[i].Count != out[j].Count {
 			return out[i].Count > out[j].Count
 		}

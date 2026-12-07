@@ -126,6 +126,45 @@ func TestBuildCostBreakdownSplitsPeakAndOffPeak(t *testing.T) {
 	}
 }
 
+func TestBuildCostBreakdownSplitsCreditsByProvider(t *testing.T) {
+	// One model id, two serving providers with different credit/token rates.
+	// The model row keeps the provider split so the console never presents a
+	// cross-provider credit total as if it were additive.
+	hour := time.Date(2026, 10, 12, 2, 0, 0, 0, time.UTC)
+	rows := []CostUsageRow{
+		{Model: "deepseek-v4.1-flash", Provider: "qoder", HourStart: hour, Requests: 2,
+			Usage: TokenUsage{CacheHit: 1_000_000, Output: 1_000_000}, Credits: 0.6},
+		{Model: "deepseek-v4.1-flash", Provider: "workbuddy", HourStart: hour, Requests: 5,
+			Usage: TokenUsage{CacheMiss: 2_000_000, Output: 3_000_000}, Credits: 7.4},
+	}
+	from := time.Date(2026, 10, 10, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 10, 16, 0, 0, 0, 0, time.UTC)
+	got := BuildCostBreakdown(rows, from, to, true)
+
+	if len(got.Models) != 1 {
+		t.Fatalf("models = %+v, want one", got.Models)
+	}
+	m := got.Models[0]
+	if m.Credits != 8.0 {
+		t.Fatalf("model credits = %v, want 8", m.Credits)
+	}
+	if len(m.Providers) != 2 {
+		t.Fatalf("providers = %+v, want 2", m.Providers)
+	}
+	if m.Providers[0].Provider != "workbuddy" || m.Providers[0].Credits != 7.4 || m.Providers[0].Requests != 5 {
+		t.Fatalf("top provider = %+v, want workbuddy 7.4", m.Providers[0])
+	}
+	if m.Providers[1].Provider != "qoder" || m.Providers[1].Credits != 0.6 || m.Providers[1].Requests != 2 {
+		t.Fatalf("second provider = %+v, want qoder 0.6", m.Providers[1])
+	}
+	if len(got.Series) != 1 {
+		t.Fatalf("series = %+v, want one point", got.Series)
+	}
+	if got.Series[0].PerProviderCredits["workbuddy"] != 7.4 || got.Series[0].PerProviderCredits["qoder"] != 0.6 {
+		t.Fatalf("per_provider_credits = %+v", got.Series[0].PerProviderCredits)
+	}
+}
+
 func TestBuildCostBreakdownReportsCreditsForUnpricedModels(t *testing.T) {
 	// Subscription accounts consume quota even for models with no official list
 	// price, so those rows must still surface tokens and credits with zero cost.

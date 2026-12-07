@@ -175,6 +175,12 @@ export type RequestStats = {
   models: RequestStatsNamed[]
   accounts: RequestStatsNamed[]
   providers: RequestStatsNamed[]
+  /**
+   * Per-model provider split. Credits are scoped to a provider, so a model
+   * served by more than one provider must not show an additive credit total.
+   * Keyed by the same model key as `models`.
+   */
+  model_providers?: Record<string, RequestStatsNamed[]>
   series: RequestStatsPoint[]
 }
 
