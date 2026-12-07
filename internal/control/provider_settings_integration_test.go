@@ -41,6 +41,7 @@ func (r *providerTestRuntime) CheckinAccount(context.Context, string) (accounts.
 func (r *providerTestRuntime) CheckinAll(context.Context, bool, bool) ([]accounts.CheckinAllResult, error) {
 	return nil, nil
 }
+func (r *providerTestRuntime) ClearCooldown(context.Context, string, string) error { return nil }
 func (r *providerTestRuntime) ClaimStudentCredit(context.Context, string) (providers.CheckinResult, error) {
 	return providers.CheckinResult{Status: "success"}, nil
 }

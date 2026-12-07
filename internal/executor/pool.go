@@ -1421,6 +1421,82 @@ func (p *Pool) ClearAccountQuotaCooldown(id string) {
 	}
 }
 
+// ClearCooldown is the operator-driven reset behind the console button. With
+// an empty model it drops the account-wide cooldown and every model-scoped
+// one, together with the backoff ladders and last-failure state. With a model
+// it drops only that model's cooldown and ladder, and clears the account-level
+// failure state once no cooldown of any scope remains.
+//
+// Unlike MarkOK it does not call rememberProvenModel: clearing by hand is not
+// evidence that the model works. It reports whether the account exists.
+func (p *Pool) ClearCooldown(id, model string) bool {
+	if p == nil || id == "" {
+		return false
+	}
+	var changed *Item
+	p.mu.Lock()
+	for i := range p.items {
+		if p.items[i].ID != id {
+			continue
+		}
+		if scoped := routeModel(model); scoped != "" {
+			delete(p.items[i].ModelDownUntil, scoped)
+			if len(p.items[i].ModelDownUntil) == 0 {
+				p.items[i].ModelDownUntil = nil
+			}
+			delete(p.items[i].ModelBackoff, scoped)
+			if len(p.items[i].ModelBackoff) == 0 {
+				p.items[i].ModelBackoff = nil
+			}
+			delete(p.items[i].ModelLastKind, scoped)
+			if len(p.items[i].ModelLastKind) == 0 {
+				p.items[i].ModelLastKind = nil
+			}
+			if !time.Now().Before(p.items[i].DownUntil) && !hasActiveModelCooldown(p.items[i].ModelDownUntil) {
+				p.items[i].LastError = ""
+				p.items[i].LastKind = ""
+				p.items[i].BackoffLevel = 0
+			}
+		} else {
+			p.items[i].DownUntil = time.Time{}
+			p.items[i].LastError = ""
+			p.items[i].LastKind = ""
+			p.items[i].BackoffLevel = 0
+			p.items[i].ModelDownUntil = nil
+			p.items[i].ModelBackoff = nil
+			p.items[i].ModelLastKind = nil
+		}
+		log.Printf("pool cooldown cleared by operator account=%s model=%s", id, model)
+		p.stateCounter++
+		p.items[i].StateVersion = p.stateCounter
+		snapshot := p.items[i].clone()
+		changed = &snapshot
+		break
+	}
+	observer := p.observer
+	p.mu.Unlock()
+	if changed == nil {
+		return false
+	}
+	if observer != nil {
+		observer(*changed)
+	}
+	return true
+}
+
+// hasActiveModelCooldown reports whether any model-scoped cooldown is still in
+// the future. Expired entries linger in the map until the next write, so a bare
+// length check would overcount.
+func hasActiveModelCooldown(cooldowns map[string]time.Time) bool {
+	now := time.Now()
+	for _, until := range cooldowns {
+		if now.Before(until) {
+			return true
+		}
+	}
+	return false
+}
+
 // MarkOK records a success. When model is non-empty, only that model's
 // cooldown and backoff ladder are cleared: a success on model-B must not
 // un-cool a still-rate-limited model-A, and a streaming 200 (headers only)
