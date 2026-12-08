@@ -141,5 +141,8 @@ func (m *Manager) fetchProviderModels(ctx context.Context, item Item) {
 	for _, model := range models {
 		ids = append(ids, model.PublicModel, model.NativeModel, model.DisplayName)
 	}
-	m.pool.MergeModels(item.ID, ids)
+	// Carry zero-price models into the pool so an account whose paid quota is
+	// exhausted still routes the free models it can serve. Unknown pricing stays
+	// filtered: adapters only set Free when the provider states a zero price.
+	m.pool.MergeModelsWithPricing(item.ID, ids, providers.FreeCatalogIDs(models))
 }
