@@ -89,6 +89,9 @@ type Item struct {
 	// DropSystemPrompt mirrors the stored account flag so the executor can
 	// sanitize requests per account without a store lookup per chat.
 	DropSystemPrompt bool
+	// NoCooldown is pool mode: MarkClassified records the failure but does not
+	// write a cooldown for transient kinds, so the account stays in rotation.
+	NoCooldown bool
 	// ModelAliases maps a client-facing name to this account's real catalog
 	// model. The public request stays unchanged until this account is picked.
 	ModelAliases map[string]string
@@ -1314,7 +1317,7 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 				p.items[i].LastKind = c.Kind
 			}
 		}
-		if c.Cooldown > 0 {
+		if c.Cooldown > 0 && !(p.items[i].NoCooldown && poolModeSkipsCooldown(c.Kind)) {
 			// Repeated failures of the same kind back off exponentially so a
 			// persistently broken account stops consuming attempts at a fixed
 			// interval. A new failure kind starts the ladder over. Backoff is
@@ -1598,6 +1601,38 @@ func (p *Pool) SetModelRouting(id string, aliases map[string]string, enabled []s
 		}
 		p.items[i].ModelsRestricted = restricted
 		return
+	}
+}
+
+// poolModeSkipsCooldown reports whether a failure kind is transient enough
+// that a pool-mode account stays in rotation. Auth failures are excluded: a
+// revoked credential fails every request, so it still cools down.
+func poolModeSkipsCooldown(kind string) bool {
+	switch kind {
+	case KindRateLimit, KindUnavailable, KindNotReady, KindQuota:
+		return true
+	}
+	return false
+}
+
+// SetNoCooldown toggles pool mode on a live item. Enabling it also clears any
+// cooldown already recorded, so the account returns to rotation immediately.
+func (p *Pool) SetNoCooldown(id string, noCooldown bool) {
+	if p == nil || id == "" {
+		return
+	}
+	found := false
+	p.mu.Lock()
+	for i := range p.items {
+		if p.items[i].ID == id {
+			p.items[i].NoCooldown = noCooldown
+			found = true
+			break
+		}
+	}
+	p.mu.Unlock()
+	if found && noCooldown {
+		p.ClearCooldown(id, "")
 	}
 }
 

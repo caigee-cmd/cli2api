@@ -115,6 +115,7 @@ func TestPublishedMigrationsKeepOrderedFilenameAndSQLDigest(t *testing.T) {
 		{"033_account_checkin_status.sql", "0e4b4466a23d58eb9e7e370053ad7b52bc3285ea9461a8b99cac2bae88bba49d"},
 		{"034_aggregation_capabilities.sql", "9a280f0afde18d33a6a278fe2577668c315abd88591d6aa1eebdfd3cf18ab74d"},
 		{"035_aggregation_document.sql", "50fde5d314590553cf82caf1b593d807c92a569eaec54bd552caabdbc9be3f39"},
+		{"036_account_no_cooldown.sql", "a5264b3fb42bf194fbd9c86983658dec113f064b01b86cf3f9a53528ab81894e"},
 	}
 	if len(sqliteMigrations) != len(want) {
 		t.Fatalf("migration count = %d, want %d", len(sqliteMigrations), len(want))

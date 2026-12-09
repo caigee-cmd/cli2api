@@ -3,6 +3,7 @@ import { Alert, Button, Chip, Form, Input, Modal, NumberField } from '@heroui/re
 import { X } from '@phosphor-icons/react'
 import { ProviderMark } from '@/components/ProviderMark'
 import { FormRow } from '@/components/ui/FormRow'
+import { CompactSwitch } from '@/components/ui/CompactSwitch'
 import type { AccountRow } from '@/lib/account'
 import { accountProviderLabel } from '@/lib/provider'
 
@@ -13,7 +14,7 @@ type Props = {
   busy: boolean
   t: Translate
   onClose: () => void
-  onSave: (input: { name: string; max_inflight: number; priority: number; proxy_url: string }) => Promise<void>
+  onSave: (input: { name: string; max_inflight: number; priority: number; proxy_url: string; no_cooldown: boolean }) => Promise<void>
 }
 
 export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
@@ -21,6 +22,7 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
   const [maxInFlight, setMaxInFlight] = useState<number>(account?.max_inflight ?? 4)
   const [priority, setPriority] = useState<number>(account?.priority ?? 50)
   const [proxyUrl, setProxyUrl] = useState(account?.proxy_url || '')
+  const [noCooldown, setNoCooldown] = useState(Boolean(account?.no_cooldown))
   const [error, setError] = useState('')
 
   const title = t('editAccountTitle', { name: account?.name || account?.id || '' })
@@ -43,7 +45,7 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
     }
     setError('')
     try {
-      await onSave({ name: trimmed, max_inflight: maxInFlight, priority, proxy_url: proxyUrl.trim() })
+      await onSave({ name: trimmed, max_inflight: maxInFlight, priority, proxy_url: proxyUrl.trim(), no_cooldown: noCooldown })
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -135,6 +137,14 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
                       <NumberField.IncrementButton />
                     </NumberField.Group>
                   </NumberField>
+                </FormRow>
+                <FormRow label={t('noCooldown')} hint={t('noCooldownHint')}>
+                  <CompactSwitch
+                    isSelected={noCooldown}
+                    isDisabled={busy}
+                    ariaLabel={t('noCooldown')}
+                    onChange={setNoCooldown}
+                  />
                 </FormRow>
               </Form>
             </Modal.Body>
