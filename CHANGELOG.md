@@ -3,6 +3,18 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.14 - 2026-12-09
+
+### English
+
+- Add a per-account "Pool mode (no cooldown)" switch in the account settings. When on, rate-limit, temporary-unavailable, not-ready and quota errors no longer take the account out of rotation; the request still fails over to another account. Auth failures still cool down, and credit/percent floors still apply. Turning it on clears any cooldown the account already has.
+- Route zero-price OpenCode models on accounts whose paid quota is exhausted: the catalog now parses `cost.text.input/output.price` and marks a model free only when both are explicitly `0`, and every provider's free models are carried into the routing pool.
+
+### 中文
+
+- 账号设置新增“池模式（不进入冷却）”开关。开启后，限流、临时不可用、未就绪和配额类错误不再把该账号摘出轮询，请求仍会转到其他账号重试；鉴权失败仍会冷却，积分和百分比保底阈值仍然生效。开启时会同时清掉该账号已有的冷却。
+- 付费额度耗尽的 OpenCode 账号现在仍可路由零价模型：目录会解析 `cost.text.input/output.price`，仅在输入、输出价格都明确为 `0` 时才标记为免费，并且所有厂商的免费模型都会被写入路由池。
+
 ## 0.8.13 - 2026-12-07
 
 ### English
