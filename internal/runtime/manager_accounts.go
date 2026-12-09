@@ -57,6 +57,9 @@ func (m *Manager) SyncAccount(ctx context.Context, before, after Account) error 
 	if before.DropSystemPrompt != after.DropSystemPrompt {
 		m.pool.SetDropSystemPrompt(after.ID, after.DropSystemPrompt)
 	}
+	if before.NoCooldown != after.NoCooldown {
+		m.pool.SetNoCooldown(after.ID, after.NoCooldown)
+	}
 	if before.Priority != after.Priority {
 		m.pool.SetWeight(after.ID, after.Priority)
 	}
@@ -169,7 +172,7 @@ func (m *Manager) Import(ctx context.Context, input ImportAccount) (Account, err
 	account, err := m.store.Create(ctx, CreateAccount{
 		AutoCheckin: input.AutoCheckin, CheckinTime: input.CheckinTime,
 		Name: input.Name, Provider: input.Provider, Region: input.Region, Enabled: false,
-		MaxInFlight: input.MaxInFlight, Priority: input.Priority, CreditFloor: input.CreditFloor, PercentFloor: input.PercentFloor, DropSystemPrompt: input.DropSystemPrompt,
+		MaxInFlight: input.MaxInFlight, Priority: input.Priority, CreditFloor: input.CreditFloor, PercentFloor: input.PercentFloor, DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown,
 		WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
 		WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
 	})

@@ -20,6 +20,7 @@ type AccountImportInput struct {
 	MaxInFlight          int             `json:"max_inflight"`
 	Priority             int             `json:"priority"`
 	DropSystemPrompt     *bool           `json:"drop_system_prompt"`
+	NoCooldown           *bool           `json:"no_cooldown"`
 	WorkBuddyAutoCheckin *bool           `json:"workbuddy_auto_checkin"`
 	WorkBuddyCheckinTime string          `json:"workbuddy_checkin_time"`
 	AutoCheckin          *bool           `json:"auto_checkin"`
@@ -74,7 +75,7 @@ func (a *Accounts) ImportAll(ctx context.Context, input AccountImportInput, raw 
 		account, err := a.ImportNative(ctx, accounts.ImportAccount{
 			AutoCheckin: input.AutoCheckin, CheckinTime: input.CheckinTime,
 			Name: input.Name, Provider: input.Provider, Region: input.Region, Enabled: input.Enabled,
-			MaxInFlight: input.MaxInFlight, Priority: input.Priority, DropSystemPrompt: input.DropSystemPrompt,
+			MaxInFlight: input.MaxInFlight, Priority: input.Priority, DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown,
 			WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin, WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
 			Credential: accounts.NativeCredential{UserBlob: blob, MachineID: input.MachineID},
 		})
@@ -125,7 +126,7 @@ func (a *Accounts) ImportAll(ctx context.Context, input AccountImportInput, raw 
 			account, err := a.ImportCredentialPayload(ctx, accounts.CreateAccount{
 				AutoCheckin: input.AutoCheckin, CheckinTime: input.CheckinTime,
 				Name: name, Provider: descriptor.ID, Region: region,
-				MaxInFlight: input.MaxInFlight, Priority: input.Priority, DropSystemPrompt: input.DropSystemPrompt,
+				MaxInFlight: input.MaxInFlight, Priority: input.Priority, DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown,
 				WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin, WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
 			}, storeFormat, prepared.Payload, prepared.Ready && input.Enabled)
 			if err != nil {
