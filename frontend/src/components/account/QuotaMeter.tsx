@@ -37,22 +37,26 @@ function extraQuotaLines(quota: AccountQuota, remainingLabel: string, addOnLabel
   const resourcePackage = quota.has_resource_package && quota.resource_package_available !== false
     ? `${resourcePackageLabel} ${remainingLabel} ${formatQuotaAmount(quota.resource_package_remaining)} ${quota.resource_package_unit || 'credits'}`
     : ''
-  // Package-expiry is a WorkBuddy-only surface; never render it for other
-  // providers even if a stale snapshot happens to carry the fields.
-  const expiry = provider === 'workbuddy' ? quotaExpiryLabel(quota, t) : ''
+	  // Package expiry is shown for providers that report real pack deadlines.
+	  // A stale snapshot from another provider must not grow an expiry line.
+	  const expiry = provider === 'workbuddy' || provider === 'qwenwork' ? quotaExpiryLabel(quota, t) : ''
   return [addOn, resourcePackage, expiry].filter(Boolean)
 }
 
 // windowAmountLine renders "Remaining 450 · Used 50 / 500 credits" for a
 // window that reports absolute amounts. Returns '' when it has no total.
-function windowAmountLine(window: AccountQuotaWindow, usedLabel: string, remainingLabel: string) {
-  const total = window.total ?? 0
-  if (!Number.isFinite(total) || total <= 0) return ''
-  const used = window.used ?? 0
-  const remaining = window.remaining ?? Math.max(0, total - used)
-  const unit = window.unit || 'credits'
-  return `${remainingLabel} ${formatQuotaAmount(remaining)} · ${usedLabel} ${formatQuotaAmount(used)} / ${formatQuotaAmount(total)} ${unit}`
-}
+	function windowAmountLine(window: AccountQuotaWindow, usedLabel: string, remainingLabel: string) {
+	  const total = window.total ?? 0
+	  const remaining = window.remaining ?? 0
+	  const unit = window.unit || 'credits'
+	  if (!Number.isFinite(total) || total <= 0) {
+	    if (!Number.isFinite(remaining) || remaining <= 0) return ''
+	    return `${remainingLabel} ${formatQuotaAmount(remaining)} ${unit}`
+	  }
+	  const used = window.used ?? 0
+	  const left = window.remaining ?? Math.max(0, total - used)
+	  return `${remainingLabel} ${formatQuotaAmount(left)} · ${usedLabel} ${formatQuotaAmount(used)} / ${formatQuotaAmount(total)} ${unit}`
+	}
 
 function WindowMeter({
   window,
@@ -67,39 +71,42 @@ function WindowMeter({
   amountLine?: string
   resetAt?: string
 }) {
-  const percent = Math.round(window.percentage ?? 0)
-  const label = quotaWindowLabel(window, t)
-  const usedText = t('quotaUsedPercent', { n: percent })
-  const reset = quotaResetLabel(resetAt, t)
-  const valueLabel = `${label} · ${usedText}${amountLine ? ` · ${amountLine}` : ''}${reset ? ` · ${reset}` : ''}`
-  const ratio = quotaUsedRatio(window)
-  const tone = quotaTone(window)
-  const color = tone === 'danger' ? 'danger' : tone === 'warn' ? 'warning' : 'success'
+	  const percent = Math.round(window.percentage ?? 0)
+	  const label = quotaWindowLabel(window, t)
+	  const usedText = t('quotaUsedPercent', { n: percent })
+	  const reset = quotaResetLabel(resetAt, t)
+	  const balanceOnly = (window.total ?? 0) <= 0 && (window.used ?? 0) <= 0 && (window.percentage ?? 0) <= 0
+	  const valueLabel = `${label}${balanceOnly ? '' : ` · ${usedText}`}${amountLine ? ` · ${amountLine}` : ''}${reset ? ` · ${reset}` : ''}`
+	  const ratio = quotaUsedRatio(window)
+	  const tone = quotaTone(window)
+	  const color = tone === 'danger' ? 'danger' : tone === 'warn' ? 'warning' : 'success'
 
-  return (
-    <Tooltip>
-      <Tooltip.Trigger className="block w-full min-w-0">
-        <div className="w-full min-w-0 cursor-help">
-          <Meter
-            className="account-meter account-meter--window w-full"
-            color={color}
-            size="md"
-            minValue={0}
-            maxValue={100}
-            value={Math.round(ratio * 100)}
-            aria-label={label}
-            valueLabel={valueLabel}
-          >
-            <Meter.Output className="flex w-full items-baseline justify-between gap-3 text-caption">
-              <span className="min-w-0 truncate font-medium text-foreground">{label}</span>
-              <span className="mono shrink-0 text-foreground/70">{usedText}</span>
-            </Meter.Output>
-            <Meter.Track>
-              <Meter.Fill />
-            </Meter.Track>
-          </Meter>
-          {amountLine ? <div className="mono mt-1 truncate text-caption leading-4 text-foreground/70 tabular-nums">{amountLine}</div> : null}
-          {reset ? <div className="mt-1 text-caption leading-4 text-muted">{reset}</div> : null}
+	  return (
+	    <Tooltip>
+	      <Tooltip.Trigger className="block w-full min-w-0">
+	        <div className="w-full min-w-0 cursor-help">
+	          <Meter
+	            className="account-meter account-meter--window w-full"
+	            color={color}
+	            size="md"
+	            minValue={0}
+	            maxValue={100}
+	            value={balanceOnly ? 0 : Math.round(ratio * 100)}
+	            aria-label={label}
+	            valueLabel={valueLabel}
+	          >
+	            <Meter.Output className="flex w-full items-baseline justify-between gap-3 text-caption">
+	              <span className="min-w-0 truncate font-medium text-foreground">{label}</span>
+	              <span className="mono shrink-0 text-foreground/70">{balanceOnly ? amountLine || usedText : usedText}</span>
+	            </Meter.Output>
+	            {balanceOnly ? null : (
+	              <Meter.Track>
+	                <Meter.Fill />
+	              </Meter.Track>
+	            )}
+	          </Meter>
+	          {!balanceOnly && amountLine ? <div className="mono mt-1 truncate text-caption leading-4 text-foreground/70 tabular-nums">{amountLine}</div> : null}
+	          {reset ? <div className="mt-1 text-caption leading-4 text-muted">{reset}</div> : null}
         </div>
       </Tooltip.Trigger>
       <Tooltip.Content>
@@ -131,12 +138,15 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
   const visibleWindows = showAllWindows ? windows : windows.slice(0, COLLAPSED_WINDOW_COUNT)
   const hiddenWindowCount = Math.max(0, windows.length - COLLAPSED_WINDOW_COUNT)
   const plan = provider === 'codex' || provider === 'kiro' ? codexPlanLabel(quota.plan) : ''
-  const ratio = quotaUsedRatio(quota)
-  const tone = quotaTone(quota)
-  const color = tone === 'danger' ? 'danger' : tone === 'warn' ? 'warning' : 'success'
-  const rootRef = useRef<HTMLDivElement>(null)
-  useFillReveal(rootRef)
-  const valueLabel = `${usedLabel} ${used} ${unit} · ${remainingLabel} ${remaining} ${unit}${extra.length ? ` · ${extra.join(' · ')}` : ''}`
+	  const ratio = quotaUsedRatio(quota)
+	  const tone = quotaTone(quota)
+	  const color = tone === 'danger' ? 'danger' : tone === 'warn' ? 'warning' : 'success'
+	  const rootRef = useRef<HTMLDivElement>(null)
+	  useFillReveal(rootRef)
+	  const balanceOnly = (quota.total ?? 0) <= 0 && (quota.used ?? 0) <= 0 && (quota.percentage ?? 0) <= 0 && !quota.exceeded
+	  const valueLabel = balanceOnly
+	    ? `${remainingLabel} ${remaining} ${unit}${extra.length ? ` · ${extra.join(' · ')}` : ''}`
+	    : `${usedLabel} ${used} ${unit} · ${remainingLabel} ${remaining} ${unit}${extra.length ? ` · ${extra.join(' · ')}` : ''}`
 
   if (windows.length > 0) {
     return (
@@ -162,7 +172,7 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
               t={t}
               resetAt={isCodeArts ? undefined : window.reset_at}
               extra={index === 0 ? extra : undefined}
-              amountLine={provider === 'kiro' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
+	              amountLine={provider === 'kiro' || provider === 'qwenwork' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
             />
           </div>
         ))}
@@ -192,28 +202,30 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
             size="md"
             minValue={0}
             maxValue={100}
-            value={Math.round(ratio * 100)}
-            aria-label={label}
-            valueLabel={valueLabel}
-          >
-            <Meter.Output className="flex w-full items-baseline justify-between text-caption">
-              <span className="text-body font-semibold leading-5 text-foreground tabular-nums">
-                {quota.exceeded ? <span className="mr-1.5 text-danger">{exceededLabel}</span> : <span className="mr-1.5 text-caption font-normal text-muted">{remainingLabel}</span>}
-                {remaining}
-                <span className="ml-1 text-caption font-normal text-foreground/60">{unit}</span>
-              </span>
-              <span className="mono text-foreground/55">{used} · {Math.round(ratio * 100)}%</span>
-            </Meter.Output>
-            <Meter.Track>
-              <Meter.Fill />
-            </Meter.Track>
-          </Meter>
+	            value={balanceOnly ? 0 : Math.round(ratio * 100)}
+	            aria-label={label}
+	            valueLabel={valueLabel}
+	          >
+	            <Meter.Output className="flex w-full items-baseline justify-between text-caption">
+	              <span className="text-body font-semibold leading-5 text-foreground tabular-nums">
+	                {quota.exceeded ? <span className="mr-1.5 text-danger">{exceededLabel}</span> : <span className="mr-1.5 text-caption font-normal text-muted">{remainingLabel}</span>}
+	                {remaining}
+	                <span className="ml-1 text-caption font-normal text-foreground/60">{unit}</span>
+	              </span>
+	              {balanceOnly ? null : <span className="mono text-foreground/55">{used} · {Math.round(ratio * 100)}%</span>}
+	            </Meter.Output>
+	            {balanceOnly ? null : (
+	              <Meter.Track>
+	                <Meter.Fill />
+	              </Meter.Track>
+	            )}
+	          </Meter>
         </div>
       </Tooltip.Trigger>
       <Tooltip.Content>
         <div className="space-y-0.5">
-          <div>{usedLabel} {used} {unit}</div>
-          <div>{remainingLabel} {remaining} {unit}</div>
+	          {balanceOnly ? null : <div>{usedLabel} {used} {unit}</div>}
+	          <div>{remainingLabel} {remaining} {unit}</div>
           {extra.map((line) => <div key={line}>{line}</div>)}
         </div>
       </Tooltip.Content>

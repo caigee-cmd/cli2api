@@ -273,6 +273,10 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 		h.handleAccountOverage(w, r, accountID)
 		return
 	}
+	if action == "clear-cooldown" {
+		h.handleAccountClearCooldown(w, r, accountID)
+		return
+	}
 	required := map[string]string{
 		"checkins":       http.MethodGet,
 		"checkin":        http.MethodPost,
@@ -375,6 +379,33 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErr(w, http.StatusNotFound, "not_found", "unknown account action")
 	}
+}
+
+// handleAccountClearCooldown resets the account's live cooldown. The optional
+// body {"model": "..."} limits the reset to one model; without it the
+// account-wide cooldown and every model cooldown are cleared.
+func (h *Handler) handleAccountClearCooldown(w http.ResponseWriter, r *http.Request, accountID string) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
+		return
+	}
+	var input struct {
+		Model string `json:"model"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes)).Decode(&input); err != nil && err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if _, err := h.Control.Accounts.GetStored(r.Context(), accountID); err != nil {
+		writeErr(w, http.StatusNotFound, "account_not_found", err.Error())
+		return
+	}
+	view, err := h.Control.Accounts.ClearCooldown(r.Context(), accountID, strings.TrimSpace(input.Model))
+	if err != nil {
+		writeOperationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 func (h *Handler) handleAccountOverage(w http.ResponseWriter, r *http.Request, accountID string) {

@@ -143,81 +143,26 @@ func TestCheckinCampaignClosedStates(t *testing.T) {
 	}
 }
 
-func TestCheckinFallsBackToCNWallet(t *testing.T) {
-	client := newCheckinClient(t, "cn", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case pathDailyCheckinStatus:
-			w.WriteHeader(http.StatusNotFound)
-		case pathWallets:
-			if r.Header.Get("Authorization") != "Bearer at" {
-				t.Errorf("wallet auth=%q", r.Header.Get("Authorization"))
+func TestCheckinClosedCampaignDoesNotInferGrant(t *testing.T) {
+	for _, region := range []string{"cn", "global"} {
+		t.Run(region, func(t *testing.T) {
+			client := newCheckinClient(t, region, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != pathDailyCheckinStatus {
+					t.Fatalf("check-in must not read a balance to decide today's grant, got %s", r.URL.Path)
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			result, err := client.Checkin(context.Background(), "acc1")
+			if err != nil {
+				t.Fatal(err)
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": "ok", "data": map[string]any{
-				"daily_credits": map[string]any{"total_balance": 100},
-			}})
-		default:
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-	}))
-	result, err := client.Checkin(context.Background(), "acc1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Status != "already" || result.RewardCredits != 100 {
-		t.Fatalf("result=%+v", result)
-	}
-	if !strings.Contains(result.Message, "每日免费积分已到账") {
-		t.Fatalf("message=%q", result.Message)
-	}
-}
-
-func TestCheckinCNWalletZeroIsSkipped(t *testing.T) {
-	client := newCheckinClient(t, "cn", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case pathDailyCheckinStatus:
-			w.WriteHeader(http.StatusNotFound)
-		case pathWallets:
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
-				"daily_credits": map[string]any{"total_balance": 0},
-			}})
-		default:
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-	}))
-	result, err := client.Checkin(context.Background(), "acc1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Status != "skipped" || !strings.Contains(result.Message, "尚未到账") {
-		t.Fatalf("result=%+v", result)
-	}
-}
-
-func TestCheckinGlobalReportsClosedCampaignWithQuota(t *testing.T) {
-	client := newCheckinClient(t, "global", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case pathDailyCheckinStatus:
-			w.WriteHeader(http.StatusNotFound)
-		case pathAccountContextPath:
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": "ok", "data": map[string]any{
-				"quota": map[string]any{"remaining": 700},
-			}})
-		default:
-			t.Fatalf("unexpected path %s", r.URL.Path)
-		}
-	}))
-	result, err := client.Checkin(context.Background(), "acc1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Status != "skipped" || !strings.Contains(result.Message, "700") {
-		t.Fatalf("result=%+v", result)
-	}
-	if !strings.Contains(result.Message, "服务端自动发放") {
-		t.Fatalf("message=%q", result.Message)
+			if result.Status != "skipped" || result.RewardCredits != 0 {
+				t.Fatalf("result=%+v", result)
+			}
+			if !strings.Contains(result.Message, "无法确认") {
+				t.Fatalf("message=%q", result.Message)
+			}
+		})
 	}
 }
 
@@ -266,16 +211,18 @@ func TestCheckinRejectsUnknownClaimResult(t *testing.T) {
 	}
 }
 
-func TestCheckinWalletAuthFailure(t *testing.T) {
+func TestCheckinClosedCampaignIgnoresLaterRoutes(t *testing.T) {
 	client := newCheckinClient(t, "cn", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == pathDailyCheckinStatus {
-			w.WriteHeader(http.StatusNotFound)
-			return
+		if r.URL.Path != pathDailyCheckinStatus {
+			t.Fatalf("closed campaign must not continue to %s", r.URL.Path)
 		}
-		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"code":"403"}`))
+		w.WriteHeader(http.StatusNotFound)
 	}))
-	if _, err := client.Checkin(context.Background(), "acc1"); err == nil || !strings.Contains(err.Error(), "authentication failed") {
-		t.Fatalf("err=%v", err)
+	result, err := client.Checkin(context.Background(), "acc1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "skipped" {
+		t.Fatalf("result=%+v", result)
 	}
 }

@@ -1054,6 +1054,76 @@ func TestManagerPersistsSchedulerCooldown(t *testing.T) {
 	}
 }
 
+// An operator clear must reach SQLite (status, cooldown_until, cooldown rows)
+// and must not come back after a restart restores persisted cooldowns.
+func TestManagerClearCooldownPersistsAndSurvivesRestart(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlstore.OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	account, err := store.Create(ctx, accounts.CreateAccount{Name: "Clear", Enabled: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := accountruntime.NewManager(accountruntime.ManagerConfig{DataDir: t.TempDir()}, store, &fakeStarter{})
+	defer manager.Close()
+	manager.Pool().Upsert(executor.Item{ID: account.ID, URL: "http://127.0.0.1:1"})
+	manager.Pool().MarkClassified(account.ID, executor.Classified{Kind: accounts.KindQuota, Message: "quota", Cooldown: time.Hour})
+	manager.Pool().MarkClassified(account.ID, executor.Classified{Kind: accounts.KindRateLimit, Model: "glm-5.3", Message: "429", Cooldown: time.Hour})
+	manager.Flush()
+	cooling, err := store.Get(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cooling.Status != "cooling" || cooling.CooldownUntil == nil {
+		t.Fatalf("precondition: account should be cooling, got %+v", cooling)
+	}
+
+	if err := manager.ClearCooldown(ctx, account.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	manager.Flush()
+
+	cleared, err := store.Get(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleared.Status != "ready" || cleared.CooldownUntil != nil || cleared.LastError != "" || cleared.LastErrorKind != "" {
+		t.Fatalf("clear not persisted: %+v", cleared)
+	}
+	rows, err := store.LoadCooldowns(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("cooldown rows must be deleted, got %+v", rows)
+	}
+
+	restarted := accountruntime.NewManager(accountruntime.ManagerConfig{DataDir: t.TempDir()}, store, &fakeStarter{})
+	defer restarted.Close()
+	restarted.Pool().Upsert(executor.Item{ID: account.ID, URL: "http://127.0.0.1:1"})
+	restarted.TestRestoreCooldowns(ctx)
+	item, _ := restarted.Pool().ByID(account.ID)
+	if !item.DownUntil.IsZero() || len(item.ModelDownUntil) != 0 {
+		t.Fatalf("cleared cooldown came back after restart: %+v", item)
+	}
+}
+
+func TestManagerClearCooldownUnknownAccount(t *testing.T) {
+	store, err := sqlstore.OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	manager := accountruntime.NewManager(accountruntime.ManagerConfig{DataDir: t.TempDir()}, store, &fakeStarter{})
+	defer manager.Close()
+	if err := manager.ClearCooldown(context.Background(), "missing", ""); err == nil {
+		t.Fatal("expected an error for an account that is not in the pool")
+	}
+}
+
 // failingStarter always returns an error, simulating a boot that cannot
 // bring the account's process up.
 type failingStarter struct{}
