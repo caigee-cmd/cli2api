@@ -973,6 +973,7 @@ func (s *Store) SummarizeModelCosts(ctx context.Context, from, to time.Time, api
 	rows, err := s.db.QueryContext(ctx, `
 SELECT
   COALESCE(NULLIF(TRIM(mapped_model), ''), NULLIF(TRIM(requested_model), ''), '') AS model_id,
+  `+providerKeyExpr+` AS provider,
   substr(created_at, 1, 13) AS hour_key,
   COALESCE(SUM(CASE WHEN prompt_tokens IS NOT NULL OR completion_tokens IS NOT NULL THEN 1 ELSE 0 END), 0),
   COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
@@ -980,7 +981,7 @@ SELECT
   COALESCE(SUM(COALESCE(completion_tokens, 0)), 0),
   COALESCE(SUM(`+creditExpr+`), 0)
 FROM request_logs`+where+`
-GROUP BY model_id, hour_key`, args...)
+GROUP BY model_id, provider, hour_key`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("summarize model costs: %w", err)
 	}
@@ -990,6 +991,7 @@ GROUP BY model_id, hour_key`, args...)
 	for rows.Next() {
 		var (
 			model    string
+			provider string
 			hourKey  string
 			requests int64
 			hit      int64
@@ -997,7 +999,7 @@ GROUP BY model_id, hour_key`, args...)
 			output   int64
 			credits  float64
 		)
-		if err := rows.Scan(&model, &hourKey, &requests, &hit, &miss, &output, &credits); err != nil {
+		if err := rows.Scan(&model, &provider, &hourKey, &requests, &hit, &miss, &output, &credits); err != nil {
 			return nil, fmt.Errorf("scan model cost row: %w", err)
 		}
 		hour, err := time.Parse("2006-01-02T15", hourKey)
@@ -1006,6 +1008,7 @@ GROUP BY model_id, hour_key`, args...)
 		}
 		out = append(out, accounts.CostUsageRow{
 			Model:     model,
+			Provider:  provider,
 			HourStart: hour.UTC(),
 			Requests:  requests,
 			Usage:     accounts.TokenUsage{CacheHit: hit, CacheMiss: miss, Output: output},
