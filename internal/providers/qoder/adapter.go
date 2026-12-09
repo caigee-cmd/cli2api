@@ -468,14 +468,7 @@ func NativeCatalogIDsFromInfos(models []providers.ModelInfo) map[string]string {
 // no credits, so the routing pool must know about it to keep serving it from an
 // account whose paid quota is exhausted.
 func FreeCatalogIDsFromInfos(models []providers.ModelInfo) []string {
-	var ids []string
-	for _, model := range models {
-		if !model.Free {
-			continue
-		}
-		ids = append(ids, model.PublicModel, model.NativeModel, model.DisplayName)
-	}
-	return ids
+	return providers.FreeCatalogIDs(models)
 }
 
 func (c *Client) Probe(ctx context.Context, accountID string) (providers.AccountHealth, error) {
