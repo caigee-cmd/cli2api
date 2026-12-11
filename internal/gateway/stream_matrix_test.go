@@ -199,9 +199,15 @@ func FuzzNativeAnthropicRelay(f *testing.F) {
 	f.Add("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"foo.bar\"}}\n\n")
 	f.Fuzz(func(t *testing.T, raw string) {
 		var out strings.Builder
-		_, _ = relayNativeAnthropicStream(&out, strings.NewReader(raw), map[string]string{"foo_bar": "foo.bar"})
-		if out.Len() > len(raw) {
-			t.Fatalf("native relay grew output: %d > %d", out.Len(), len(raw))
+		stats, err := relayNativeAnthropicStream(&out, strings.NewReader(raw), map[string]string{"foo_bar": "foo.bar"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stats.SSEEventCount > 0 && !strings.Contains(out.String(), "data:") {
+			t.Fatalf("events counted but no data line written: %d", stats.SSEEventCount)
+		}
+		if strings.Contains(raw, "message_start") && !strings.Contains(out.String(), "message_start") {
+			t.Fatalf("native relay dropped message_start: %s", out.String())
 		}
 	})
 }
