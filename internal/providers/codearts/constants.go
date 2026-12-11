@@ -49,7 +49,7 @@ const (
 // Client identity reported to the OAuth portal and gateway.
 const (
 	PluginName    = "snap_AIIDE"
-	PluginVersion = "5.2.0"
+	PluginVersion = "26.11.400"
 	OAuthRedirect = "/oauth/callback"
 	Language      = "zh-cn"
 	AppID         = "CodeAgent3.0"

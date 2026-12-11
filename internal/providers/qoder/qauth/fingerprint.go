@@ -12,11 +12,11 @@ import (
 // Qoder: the cosy-version header, the bearer payload's cosyVersion, the chat
 // body's business.version and the OpenAPI User-Agent all derive from it.
 // 1.1.81 introduced catalog-v7 and model_key on the business block; the
-// current official CLI is 1.1.96, whose COSY signing algorithm, headers and
+// current official CLI is 1.1.108, whose COSY signing algorithm, headers and
 // business endpoints are unchanged from 1.1.89. Keep this aligned with the
 // published CLI rather than the older protocol floor. The desktop check-in
 // version stays separate because campaign endpoints use their own identity.
-const CosyVersion = "1.1.96"
+const CosyVersion = "1.1.108"
 
 // DesktopCosyVersion is the Cosy-Version the official desktop app sends on
 // campaign / check-in requests (hub desktop 0.4.8). Distinct from CosyVersion
