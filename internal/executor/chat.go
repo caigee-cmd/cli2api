@@ -38,6 +38,33 @@ type ChatExecutor struct {
 	// open-request tracking (same plane as recent_completions). Optional.
 	OnInFlightAcquire func(requestID, accountID string)
 	OnInFlightRelease func(requestID, accountID string)
+	// CatalogRefresher, when set, synchronously refreshes the model catalog of
+	// the named accounts. The route loop calls it once after an explicit model
+	// miss and re-picks, so a model added upstream within the catalog TTL is not
+	// reported as model_not_available on the first request.
+	CatalogRefresher func(ctx context.Context, accountIDs []string)
+}
+
+// lazyCatalogRefresh coordinates one forced catalog refresh per logical model
+// across concurrent requests. Without the gate a client retrying a typo'd
+// model would make every request probe every account.
+var (
+	lazyCatalogRefreshMu sync.Mutex
+	lazyCatalogRefreshAt = map[string]time.Time{}
+)
+
+const lazyCatalogRefreshInterval = 30 * time.Second
+
+func allowLazyCatalogRefresh(model, provider, region string) bool {
+	key := model + "\x00" + provider + "\x00" + region
+	now := time.Now()
+	lazyCatalogRefreshMu.Lock()
+	defer lazyCatalogRefreshMu.Unlock()
+	if last, ok := lazyCatalogRefreshAt[key]; ok && now.Sub(last) < lazyCatalogRefreshInterval {
+		return false
+	}
+	lazyCatalogRefreshAt[key] = now
+	return true
 }
 
 type ChatResult struct {
@@ -979,6 +1006,11 @@ type routeLoop struct {
 	// excluded.
 	tierAttempts map[int]int
 	tierBudget   int
+	// ctx and refreshed support one lazy catalog refresh after a model miss.
+	// The zero-value routeLoop has no context, and pickNext leaves the refresh
+	// path disabled in that case.
+	ctx       context.Context
+	refreshed bool
 }
 
 func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter string, req translate.ChatRequest) routeLoop {
@@ -1098,6 +1130,7 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 		resolver:       resolver,
 		plan:           aggPlan,
 		attempts:       attempts,
+		ctx:            ctx,
 	}
 	if tierBudget > 0 {
 		loop.tierAttempts = make(map[int]int)
@@ -1109,8 +1142,61 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 	return loop
 }
 
+// tryLazyCatalogRefresh reports whether it forced a catalog refresh for this
+// attempt. It only runs for a model miss, never for an exhausted quota or a
+// saturated pool: those are real routing failures, not stale catalogs.
+func (l *routeLoop) tryLazyCatalogRefresh(e ChatExecutor, publicModel string, pickErr error) bool {
+	if l.refreshed || e.CatalogRefresher == nil || e.Pool == nil || l.ctx == nil {
+		return false
+	}
+	var executionErr *ExecutionError
+	if !errors.As(pickErr, &executionErr) || executionErr.Classified.Kind != accounts.KindModelNotAvailable {
+		return false
+	}
+	if !allowLazyCatalogRefresh(publicModel, l.providerFilter, l.regionFilter) {
+		return false
+	}
+	l.refreshed = true
+	ids := make([]string, 0, 8)
+	for _, item := range e.Pool.Items() {
+		if _, skip := l.excluded[item.ID]; skip {
+			continue
+		}
+		if l.providerFilter != "" && itemProvider(item) != l.providerFilter {
+			continue
+		}
+		if l.regionFilter != "" && accounts.NormalizeRegion(item.Region) != l.regionFilter {
+			continue
+		}
+		if !providerAllowed(itemProvider(item), item.Region, l.allowed) {
+			continue
+		}
+		if l.eligible != nil && !l.eligible(item) {
+			continue
+		}
+		ids = append(ids, item.ID)
+	}
+	if len(ids) == 0 {
+		return false
+	}
+	// The refresh is bound to this attempt but must not outlive the caller's
+	// request. A dead upstream gets 12s; a healthy catalog returns in one
+	// provider round trip.
+	refreshCtx, cancel := context.WithTimeout(l.ctx, 12*time.Second)
+	defer cancel()
+	e.CatalogRefresher(refreshCtx, ids)
+	return true
+}
+
 func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, error) {
 	item, err := e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan)
+	// A model that appeared upstream after the last catalog snapshot looks
+	// exactly like a permanently missing model. Refresh the candidate accounts
+	// once, then re-pick against the new snapshots. The gate keeps a stream of
+	// typo'd requests from probing every account on every attempt.
+	if err != nil && l.tryLazyCatalogRefresh(e, publicModel, err) {
+		item, err = e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan)
+	}
 	if err != nil {
 		// Sticky routing pins the bound provider and region before this pick.
 		// A capacity check made before the pick races the slot: another request
@@ -1557,7 +1643,23 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 		resp, resolved, err = adapter.NativeResponses.ResponsesStream(ctx, item.ID, native, options)
 		nativeResponses = err == nil
 	} else {
-		resp, resolved, err = adapter.Chat.ChatStream(ctx, item.ID, sanitizeForItem(item, req))
+		// The client body is already the OpenAI chat wire. Relaying it avoids
+		// rebuilding messages/tools and losing fields the internal ChatRequest
+		// does not model. Providers that cannot relay this dialect return
+		// ErrUnsupported; that is a capability miss, not a failed attempt, so
+		// fall through to the shared form without burning an account hop.
+		if raw := rawChatBodyFromContext(ctx); len(raw) > 0 && adapter.NativeChat != nil {
+			options := providers.RequestOptions{
+				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
+				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+			}
+			resp, resolved, err = adapter.NativeChat.ChatStreamRaw(ctx, item.ID, raw, req, options)
+			if errors.Is(err, providers.ErrUnsupported) {
+				resp, resolved, err = adapter.Chat.ChatStream(ctx, item.ID, sanitizeForItem(item, req))
+			}
+		} else {
+			resp, resolved, err = adapter.Chat.ChatStream(ctx, item.ID, sanitizeForItem(item, req))
+		}
 	}
 	if err == nil {
 		logResolvedReasoning(ctx, "chat_stream", item, req.Model, resolved.ReasoningLevel)

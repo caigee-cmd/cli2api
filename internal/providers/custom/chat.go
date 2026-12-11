@@ -3,6 +3,7 @@ package custom
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,7 +19,30 @@ import (
 // OpenAI chat-completions SSE body. Anthropic and Responses upstreams are
 // translated on the fly, so one gateway dialect reaches every client.
 func (c *Client) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
-	upstream, protocol, model, err := c.doChat(ctx, accountID, req)
+	return c.chatStreamBody(ctx, accountID, req, nil, "")
+}
+
+// ChatStreamRaw relays the client's original OpenAI chat body when this account
+// speaks the OpenAI wire. It replaces only model/stream, so unknown members and
+// item order survive. Anthropic/Responses accounts return ErrUnsupported and
+// the executor falls back to the shared translation path.
+func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options providers.RequestOptions) (*http.Response, providers.ResolvedChat, error) {
+	credential, err := c.credential(ctx, accountID)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	protocol, _, err := resolveRoute(credential, req.Model)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	if protocol != translate.UpstreamOpenAI {
+		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
+	}
+	return c.chatStreamBody(ctx, accountID, req, raw, options.Model)
+}
+
+func (c *Client) chatStreamBody(ctx context.Context, accountID string, req translate.ChatRequest, raw json.RawMessage, modelOverride string) (*http.Response, providers.ResolvedChat, error) {
+	upstream, protocol, model, err := c.doChat(ctx, accountID, req, raw, modelOverride)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -64,7 +88,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		attemptCtx, cancel = context.WithTimeout(parent, c.nonStreamTimeout)
 	}
 	defer cancel()
-	upstream, protocol, model, err := c.doChat(attemptCtx, accountID, req)
+	upstream, protocol, model, err := c.doChat(attemptCtx, accountID, req, nil, "")
 	if err != nil {
 		if attemptCtx.Err() == context.DeadlineExceeded && (parent == nil || parent.Err() == nil) {
 			return providers.ChatOutcome{}, fmt.Errorf("%w: custom endpoint did not finish within %s", providers.ErrFirstByteTimeout, c.nonStreamTimeout)
@@ -104,7 +128,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	return outcome, nil
 }
 
-func (c *Client) doChat(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, translate.UpstreamProtocol, string, error) {
+func (c *Client) doChat(ctx context.Context, accountID string, req translate.ChatRequest, raw json.RawMessage, modelOverride string) (*http.Response, translate.UpstreamProtocol, string, error) {
 	credential, err := c.credential(ctx, accountID)
 	if err != nil {
 		return nil, "", "", err
@@ -127,7 +151,15 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if err != nil {
 		return nil, "", "", err
 	}
-	payload, err := translate.BuildUpstreamBody(protocol, req, upstreamModel)
+	if strings.TrimSpace(modelOverride) != "" {
+		upstreamModel = modelOverride
+	}
+	var payload []byte
+	if len(raw) > 0 && protocol == translate.UpstreamOpenAI {
+		payload, err = translate.RewriteOpenAIChatBody(raw, upstreamModel, true)
+	} else {
+		payload, err = translate.BuildUpstreamBody(protocol, req, upstreamModel)
+	}
 	if err != nil {
 		return nil, "", "", err
 	}

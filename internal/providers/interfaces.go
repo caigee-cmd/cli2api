@@ -158,6 +158,18 @@ type RequestOptions struct {
 	DropSystemPrompt bool
 }
 
+// NativeChatStreamer is the optional native OpenAI chat-completions capability.
+// An adapter implements it only when its upstream speaks the same wire dialect
+// and can build the upstream request from the client's original chat body, so
+// unknown members, item order, and tool/reasoning replay survive. The returned
+// body is always an OpenAI chat-completions SSE stream. A request that cannot
+// be served natively (for example a custom account whose upstream protocol is
+// Anthropic or Responses) returns ErrUnsupported so the executor falls back to
+// ChatStream.
+type NativeChatStreamer interface {
+	ChatStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options RequestOptions) (*http.Response, ResolvedChat, error)
+}
+
 // NativeResponsesStreamer is the optional native OpenAI Responses capability.
 // An adapter implements it only when its upstream speaks Responses and it can
 // build the upstream request from the client's original Responses body, so
@@ -374,6 +386,10 @@ type Adapter struct {
 	// NativeResponses is the optional native Responses capability. When set,
 	// /v1/responses requests routed to this adapter skip the chat form.
 	NativeResponses NativeResponsesStreamer
+	// NativeChat is the optional native chat-completions capability. When set,
+	// /v1/chat/completions requests whose body can be relayed by this adapter
+	// skip the ChatRequest rebuild.
+	NativeChat NativeChatStreamer
 }
 
 func (a Adapter) Supports(capability string) bool {
@@ -402,6 +418,8 @@ func (a Adapter) Supports(capability string) bool {
 		return a.Overage != nil
 	case "native_responses":
 		return a.NativeResponses != nil
+	case "native_chat":
+		return a.NativeChat != nil
 	default:
 		return false
 	}

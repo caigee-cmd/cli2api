@@ -508,7 +508,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	resp, err := c.sendChat(ctx, accountID, credential, req, httpReq)
+	resp, err := c.sendChat(ctx, accountID, credential, req, httpReq, nil)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
@@ -538,11 +538,96 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	resp, err := c.sendChat(ctx, accountID, credential, req, httpReq)
+	resp, err := c.sendChat(ctx, accountID, credential, req, httpReq, nil)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	return rewriteChatStream(resp), resolved, nil
+}
+
+// ChatStreamRaw relays the client's OpenAI chat body. WorkBuddy speaks the
+// same wire, but its upstream whitelist and WAF require the PrepareBody
+// normalization; that normalization intentionally preserves unknown members,
+// so the raw body survives. Only model/stream and the reasoning field are
+// replaced for this account.
+func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options providers.RequestOptions) (*http.Response, providers.ResolvedChat, error) {
+	credential, err := c.resolvedCredential(ctx, accountID)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	caps := c.capsFor(req.Model)
+	storedLevel := ""
+	if setter, ok := c.store.(ModelSettingReader); ok {
+		if stored, err := setter.GetProviderModelSetting(ctx, "workbuddy", accounts.CanonicalModelID(req.Model)); err == nil {
+			storedLevel = stored.ReasoningEffort
+		}
+	}
+	if (!c.hasCatalogEntry(req.Model) || len(caps.ReasoningOptions) == 0) && accountID != "" {
+		_, _ = c.Models(ctx, accountID)
+		caps = c.capsFor(req.Model)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	if options.DropSystemPrompt {
+		dropRawSystemMessages(body)
+	}
+	model := strings.TrimSpace(options.Model)
+	if model == "" {
+		model = c.upstreamModelID(req.Model)
+	}
+	body["model"] = model
+	body["stream"] = true
+	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, storedLevel, caps)}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	prepared := PrepareBody(payload)
+	httpReq, err := c.newChatHTTPRequest(ctx, credential, prepared)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	refreshBuild := func(fresh Credential) (*http.Request, error) {
+		return c.newChatHTTPRequest(ctx, fresh, prepared)
+	}
+	resp, err := c.sendChat(ctx, accountID, credential, req, httpReq, refreshBuild)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	return rewriteChatStream(resp), resolved, nil
+}
+
+func (c *Client) newChatHTTPRequest(ctx context.Context, credential Credential, payload []byte) (*http.Request, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		credential.ChatBase()+pathChat, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	SetChatHeaders(httpReq.Header, credential, providers.ConversationFromContext(ctx))
+	return httpReq, nil
+}
+
+func dropRawSystemMessages(body map[string]any) {
+	messages, ok := body["messages"].([]any)
+	if !ok {
+		return
+	}
+	kept := make([]any, 0, len(messages))
+	for _, item := range messages {
+		message, ok := item.(map[string]any)
+		if !ok {
+			kept = append(kept, item)
+			continue
+		}
+		role, _ := message["role"].(string)
+		if strings.EqualFold(strings.TrimSpace(role), "system") || strings.EqualFold(strings.TrimSpace(role), "developer") {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	body["messages"] = kept
 }
 
 // sendChat performs one chat round trip and returns a 2xx response with an
@@ -554,7 +639,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 // so the pool applies short cooldown + failover without marking the account
 // login_required. TLS certificate verification failures are deterministic
 // configuration errors and are reported without retry.
-func (c *Client) sendChat(ctx context.Context, accountID string, credential Credential, req translate.ChatRequest, httpReq *http.Request) (*http.Response, error) {
+func (c *Client) sendChat(ctx context.Context, accountID string, credential Credential, req translate.ChatRequest, httpReq *http.Request, rebuild func(Credential) (*http.Request, error)) (*http.Response, error) {
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return nil, err
@@ -600,7 +685,11 @@ func (c *Client) sendChat(ctx context.Context, accountID string, credential Cred
 			}
 		}
 		credential = fresh
-		httpReq, _, err = c.chatRequest(ctx, accountID, credential, req)
+		if rebuild != nil {
+			httpReq, err = rebuild(fresh)
+		} else {
+			httpReq, _, err = c.chatRequest(ctx, accountID, credential, req)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1357,6 +1446,7 @@ func (c *Client) Adapter() providers.Adapter {
 		Classifier: classifier{},
 		Prober:     c,
 		Checkin:    c,
+		NativeChat: c,
 	}
 }
 

@@ -2,6 +2,7 @@ package custom
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -378,6 +379,56 @@ func TestChatNonStreamTotalTimeout(t *testing.T) {
 	_, err := client.ChatNonStream(context.Background(), accountID, chatRequest("gpt-4o"))
 	if !errors.Is(err, providers.ErrFirstByteTimeout) {
 		t.Fatalf("want non-stream timeout, got %v", err)
+	}
+}
+
+func TestChatStreamRawPreservesOpenAIBody(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolOpenAI})
+	raw := []byte(`{
+		"model":"client-model",
+		"stream":false,
+		"stream_options":{"include_usage":true},
+		"metadata":{"trace":"keep-me"},
+		"messages":[
+			{"role":"developer","content":"rules"},
+			{"role":"user","content":[{"type":"text","text":"hi"},{"type":"custom_part","value":{"a":1}}]}
+		]
+	}`)
+	resp, _, err := client.ChatStreamRaw(context.Background(), accountID, raw, chatRequest("client-model"), providers.RequestOptions{Model: "upstream-model"})
+	if err != nil {
+		t.Fatalf("native stream: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	if got["model"] != "upstream-model" || got["stream"] != true {
+		t.Fatalf("model/stream not rewritten: %+v", got)
+	}
+	if _, ok := got["metadata"].(map[string]any); !ok {
+		t.Fatalf("unknown top-level field dropped: %+v", got)
+	}
+	if opts, ok := got["stream_options"].(map[string]any); !ok || opts["include_usage"] != true {
+		t.Fatalf("stream_options dropped: %+v", got)
+	}
+	messages, _ := got["messages"].([]any)
+	if len(messages) != 2 {
+		t.Fatalf("messages changed: %+v", messages)
+	}
+	first, _ := messages[0].(map[string]any)
+	if first["role"] != "system" {
+		t.Fatalf("developer role not normalized: %+v", first)
+	}
+	second, _ := messages[1].(map[string]any)
+	parts, _ := second["content"].([]any)
+	if len(parts) != 2 {
+		t.Fatalf("unknown content part dropped: %+v", second)
 	}
 }
 

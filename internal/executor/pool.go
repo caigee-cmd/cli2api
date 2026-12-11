@@ -827,10 +827,16 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 	}
 	q.creditFloorDefault = p.defaultCreditFloor
 	q.percentFloorDefault = p.defaultPercentFloor
-	eligible := make([]int, 0, len(p.items))
-	for i, item := range p.items {
-		if routeMatches(item, q) {
-			eligible = append(eligible, i)
+	// One pass over the pool: routeMatches is the expensive predicate
+	// (provider/region/model/quota/cooldown), so do not build an index slice
+	// and then walk it again just to test readiness.
+	available := make([]Item, 0, len(p.items))
+	for _, item := range p.items {
+		if !routeMatches(item, q) {
+			continue
+		}
+		if !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
+			available = append(available, item)
 		}
 	}
 	if q.PreferAccount != "" {
@@ -860,13 +866,6 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 	}
 	// Candidates that are ready right now. Sorted by ID so the rotation
 	// cursor can resume from the previous pick even as the set changes.
-	available := make([]Item, 0, len(eligible))
-	for _, i := range eligible {
-		item := p.items[i]
-		if !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
-			available = append(available, item)
-		}
-	}
 	if len(available) == 0 {
 		// Nothing is ready right now. Distinguish the two failure modes so
 		// the caller does not dispatch a request that the worker is

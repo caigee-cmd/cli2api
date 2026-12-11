@@ -75,6 +75,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	requestID := execution.RequestID
 	started := execution.Started
 	ctx := execution.Context
+	ctx = executor.WithRawChatBody(ctx, rawBody)
 	w.Header().Set("X-Request-Id", requestID)
 
 	if req.Stream {

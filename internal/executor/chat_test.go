@@ -348,6 +348,28 @@ func TestRouteFailoverKeepsAttemptBudgetAndCrossesRegion(t *testing.T) {
 	}
 }
 
+func TestRouteLazyCatalogRefreshResolvesNewModel(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", Provider: "workbuddy", Region: "global", Models: []string{"old-model"}})
+	e := ChatExecutor{Pool: p}
+	refreshes := 0
+	e.CatalogRefresher = func(ctx context.Context, ids []string) {
+		refreshes++
+		if len(ids) != 1 || ids[0] != "a" {
+			t.Fatalf("refresher ids=%v", ids)
+		}
+		p.MergeModels("a", []string{"new-model"})
+	}
+	loop := e.newRouteLoop(context.Background(), "", "", translate.ChatRequest{Model: "new-model"})
+	item, _, err := loop.pickNext(e, "new-model")
+	if err != nil {
+		t.Fatalf("pick after refresh: %v", err)
+	}
+	if item.ID != "a" || refreshes != 1 || !loop.refreshed {
+		t.Fatalf("item=%+v refreshes=%d refreshed=%v", item, refreshes, loop.refreshed)
+	}
+}
+
 func TestChatNonStreamPromptLimitDoesNotCoolOrFailover(t *testing.T) {
 	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Qoder-Account", "a")
