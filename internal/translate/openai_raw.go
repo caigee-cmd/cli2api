@@ -13,6 +13,7 @@ import (
 // upstreams (WorkBuddy, CodeArts) whitelist only system/user/assistant/tool.
 // This is an alias conversion, not a content rewrite.
 func RewriteOpenAIChatBody(raw []byte, model string, stream bool) ([]byte, error) {
+	raw, _ = SanitizeOpenAIChatBody(raw)
 	var body map[string]any
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, err

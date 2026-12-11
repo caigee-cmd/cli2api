@@ -61,6 +61,32 @@ func TestSanitizeChatToolNamesCollisionIsStable(t *testing.T) {
 	}
 }
 
+func TestSanitizeChatToolNamesRewritesHistoricalCallsWithoutDeclarations(t *testing.T) {
+	req := ChatRequest{Messages: []ChatMessage{
+		{Role: "user", Content: "run"},
+		{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"call_1","type":"function","function":{"name":"repo.search","arguments":"{}"}}]`)},
+		{Role: "tool", Name: "repo.search", ToolCallID: "call_1", Content: "done"},
+	}}
+	names := SanitizeChatToolNames(&req)
+	if names["repo_search"] != "repo.search" {
+		t.Fatalf("historical name not mapped: %v", names)
+	}
+	var calls []map[string]any
+	if err := json.Unmarshal(req.Messages[1].ToolCalls, &calls); err != nil {
+		t.Fatal(err)
+	}
+	name := calls[0]["function"].(map[string]any)["name"]
+	if name != "repo_search" {
+		t.Fatalf("historical tool call kept invalid name: %s", req.Messages[1].ToolCalls)
+	}
+	if req.Messages[2].Name != "repo_search" {
+		t.Fatalf("tool message name kept invalid name: %q", req.Messages[2].Name)
+	}
+	if got := RestoreToolCallName("repo_search", names); got != "repo.search" {
+		t.Fatalf("restore = %q", got)
+	}
+}
+
 func TestRestoreToolCallNamesKeepsUnknownMembers(t *testing.T) {
 	raw := json.RawMessage(`[{"id":"call_1","type":"function","function":{"name":"foo_bar","arguments":"{}"},"extra":1}]`)
 	got := RestoreToolCallNames(raw, map[string]string{"foo_bar": "foo.bar"})

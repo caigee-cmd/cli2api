@@ -26,11 +26,7 @@ type ResponseToolName struct {
 // and must be applied to the response, never stored or sent upstream. An empty
 // map means every name already fit.
 func SanitizeChatToolNames(req *ChatRequest) map[string]string {
-	if req == nil || emptyJSON(req.Tools) {
-		return nil
-	}
-	var items []json.RawMessage
-	if json.Unmarshal(req.Tools, &items) != nil {
+	if req == nil {
 		return nil
 	}
 	used := map[string]string{}
@@ -46,18 +42,35 @@ func SanitizeChatToolNames(req *ChatRequest) map[string]string {
 		}
 		return safe
 	}
-	out := make([]json.RawMessage, 0, len(items))
-	for _, item := range items {
-		out = append(out, rewriteToolObject(item, rewrite))
+	if !emptyJSON(req.Tools) {
+		var items []json.RawMessage
+		if json.Unmarshal(req.Tools, &items) != nil {
+			return nil
+		}
+		out := make([]json.RawMessage, 0, len(items))
+		for _, item := range items {
+			out = append(out, rewriteToolObject(item, rewrite))
+		}
+		encoded, err := json.Marshal(out)
+		if err != nil {
+			return nil
+		}
+		req.Tools = encoded
 	}
-	encoded, err := json.Marshal(out)
-	if err != nil {
-		return nil
-	}
-	req.Tools = encoded
 	if !emptyJSON(req.ToolChoice) {
 		if rewritten := rewriteToolChoiceValue(req.ToolChoice, rewrite); string(rewritten) != string(req.ToolChoice) {
 			req.ToolChoice = rewritten
+		}
+	}
+	// A resumed conversation can replay historical tool calls without repeating
+	// their declarations. Sanitize those names too, otherwise the upstream can
+	// reject the whole request even though the current tool list is clean.
+	for i := range req.Messages {
+		if len(req.Messages[i].ToolCalls) > 0 {
+			req.Messages[i].ToolCalls = rewriteRawToolCallArray(req.Messages[i].ToolCalls, rewrite)
+		}
+		if strings.EqualFold(strings.TrimSpace(req.Messages[i].Role), "tool") && req.Messages[i].Name != "" {
+			req.Messages[i].Name = rewrite(req.Messages[i].Name)
 		}
 	}
 	if len(reverse) == 0 {

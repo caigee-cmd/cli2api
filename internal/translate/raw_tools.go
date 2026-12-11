@@ -22,7 +22,11 @@ func SanitizeOpenAIChatBody(raw json.RawMessage) (json.RawMessage, map[string]st
 	}
 	tools, _ := body["tools"]
 	choice, _ := body["tool_choice"]
-	probe := ChatRequest{Tools: tools, ToolChoice: choice}
+	var messages []ChatMessage
+	if rawMessages, ok := body["messages"]; ok && len(rawMessages) > 0 {
+		_ = json.Unmarshal(rawMessages, &messages)
+	}
+	probe := ChatRequest{Tools: tools, ToolChoice: choice, Messages: messages}
 	reverse := SanitizeChatToolNames(&probe)
 	if len(reverse) == 0 {
 		return raw, nil
@@ -321,6 +325,11 @@ func rewriteRawToolCallMessages(raw json.RawMessage, rewrite func(string) string
 		if calls, ok := object["tool_calls"]; ok && len(calls) > 0 {
 			object["tool_calls"] = rewriteRawToolCallArray(calls, rewrite)
 		}
+		if role := strings.ToLower(strings.TrimSpace(rawMapString(object, "role"))); role == "tool" || role == "function" {
+			if name := rawMapString(object, "name"); name != "" {
+				object["name"] = mustJSONString(rewrite(name))
+			}
+		}
 		encoded, err := json.Marshal(object)
 		if err != nil {
 			out = append(out, message)
@@ -373,14 +382,6 @@ func rewriteRawToolCallArray(raw json.RawMessage, rewrite func(string) string) j
 }
 
 func sanitizeAnthropicToolNames(body map[string]json.RawMessage) map[string]string {
-	tools, _ := body["tools"]
-	if len(tools) == 0 {
-		return nil
-	}
-	var items []json.RawMessage
-	if json.Unmarshal(tools, &items) != nil {
-		return nil
-	}
 	used := map[string]string{}
 	reverse := map[string]string{}
 	rewrite := func(name string) string {
@@ -394,8 +395,49 @@ func sanitizeAnthropicToolNames(body map[string]json.RawMessage) map[string]stri
 		}
 		return safe
 	}
-	for _, item := range items {
-		rewriteToolObject(item, rewrite)
+	if tools, ok := body["tools"]; ok && len(tools) > 0 {
+		var items []json.RawMessage
+		if json.Unmarshal(tools, &items) == nil {
+			for _, item := range items {
+				rewriteToolObject(item, rewrite)
+			}
+		}
+	}
+	// A resumed Claude conversation can carry tool_use history without the
+	// matching declaration. Those names still have to fit the upstream
+	// alphabet, so collect them even when body["tools"] is absent.
+	if messages, ok := body["messages"]; ok && len(messages) > 0 {
+		var items []json.RawMessage
+		if json.Unmarshal(messages, &items) == nil {
+			for _, item := range items {
+				var message map[string]json.RawMessage
+				if json.Unmarshal(item, &message) != nil {
+					continue
+				}
+				content, ok := message["content"]
+				if !ok || len(content) == 0 {
+					continue
+				}
+				var blocks []json.RawMessage
+				if json.Unmarshal(content, &blocks) != nil {
+					continue
+				}
+				for _, block := range blocks {
+					var object map[string]json.RawMessage
+					if json.Unmarshal(block, &object) != nil {
+						continue
+					}
+					if strings.EqualFold(strings.TrimSpace(rawMapString(object, "type")), "tool_use") {
+						if name := rawMapString(object, "name"); name != "" {
+							rewrite(name)
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(reverse) == 0 {
+		return nil
 	}
 	return reverse
 }

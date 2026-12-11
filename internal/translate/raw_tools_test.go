@@ -46,6 +46,56 @@ func TestSanitizeOpenAIChatBodyRewritesDeclaredToolNames(t *testing.T) {
 	}
 }
 
+func TestSanitizeOpenAIChatBodyRewritesHistoricalNamesWithoutTools(t *testing.T) {
+	raw := json.RawMessage(`{
+		"model":"m",
+		"messages":[
+			{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"repo.search","arguments":"{}"}}]},
+			{"role":"tool","name":"repo.search","tool_call_id":"call_1","content":"done"}
+		]
+	}`)
+	out, reverse := SanitizeOpenAIChatBody(raw)
+	if reverse["repo_search"] != "repo.search" {
+		t.Fatalf("reverse map = %+v", reverse)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatal(err)
+	}
+	messages := body["messages"].([]any)
+	call := messages[0].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	if call["name"] != "repo_search" {
+		t.Fatalf("historical name = %v: %s", call["name"], out)
+	}
+	if messages[1].(map[string]any)["name"] != "repo_search" {
+		t.Fatalf("tool message name = %v: %s", messages[1].(map[string]any)["name"], out)
+	}
+}
+
+func TestRewriteAnthropicMessagesBodyRewritesHistoricalToolUseWithoutTools(t *testing.T) {
+	raw := json.RawMessage(`{
+		"model":"m",
+		"messages":[
+			{"role":"user","content":"run"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"repo.search","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]}
+		]
+	}`)
+	out, reverse, err := RewriteAnthropicMessagesBody(raw, "upstream", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reverse["repo_search"] != "repo.search" {
+		t.Fatalf("reverse map = %+v", reverse)
+	}
+	if strings.Contains(string(out), "repo.search") {
+		t.Fatalf("historical tool_use name not rewritten: %s", out)
+	}
+	if !strings.Contains(string(out), "repo_search") {
+		t.Fatalf("safe name missing: %s", out)
+	}
+}
+
 func TestRewriteAnthropicMessagesBodyPreservesCacheControl(t *testing.T) {
 	raw := json.RawMessage(`{
 		"model":"client",
