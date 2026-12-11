@@ -19,6 +19,7 @@ const (
 )
 
 var calledToolPattern = regexp.MustCompile(`\[Called tool [^\]]*\]`)
+var blankLineRunPattern = regexp.MustCompile(`\n{3,}`)
 
 // attachToolHistory keeps matched historical pairs structured and narrates the
 // rest. The current turn's results stay structured only when they answer the
@@ -268,6 +269,6 @@ func stripCalledTool(content string) string {
 		return content
 	}
 	cleaned := calledToolPattern.ReplaceAllString(content, "")
-	cleaned = regexp.MustCompile(`\n{3,}`).ReplaceAllString(cleaned, "\n\n")
+	cleaned = blankLineRunPattern.ReplaceAllString(cleaned, "\n\n")
 	return strings.TrimSpace(cleaned)
 }

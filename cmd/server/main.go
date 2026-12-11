@@ -21,6 +21,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	tuneDefaultTransport()
 	application := app.New(cfg)
 	defer application.Close()
 	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
@@ -45,4 +46,20 @@ func main() {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		log.Printf("http shutdown failed: %v", err)
 	}
+}
+
+// tuneDefaultTransport raises the idle connection pool for providers that
+// reuse http.DefaultTransport. The stdlib default keeps only two idle
+// connections per host; a gateway that sends many requests to the same
+// upstream then dials (and TLS-handshakes) on nearly every request. The
+// process serves a handful of accounts, so a small per-host pool is enough
+// and still bounds memory.
+func tuneDefaultTransport() {
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return
+	}
+	transport.MaxIdleConns = 200
+	transport.MaxIdleConnsPerHost = 16
+	transport.IdleConnTimeout = 90 * time.Second
 }
