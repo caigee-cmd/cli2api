@@ -2,6 +2,7 @@ package translate
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -51,13 +52,13 @@ func SanitizeOpenAIChatBody(raw json.RawMessage) (json.RawMessage, map[string]st
 // translated path uses, so a native relay cannot reintroduce a name the
 // upstream rejects. It returns the safe-name -> original map for the response
 // relay.
-func RewriteAnthropicMessagesBody(raw json.RawMessage, model string, stream bool) (json.RawMessage, map[string]string) {
+func RewriteAnthropicMessagesBody(raw json.RawMessage, model string, stream bool) (json.RawMessage, map[string]string, error) {
 	if len(raw) == 0 {
-		return raw, nil
+		return nil, nil, fmt.Errorf("anthropic body required")
 	}
 	var body map[string]json.RawMessage
-	if json.Unmarshal(raw, &body) != nil {
-		return raw, nil
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, nil, fmt.Errorf("anthropic body must be a JSON object: %w", err)
 	}
 	if strings.TrimSpace(model) != "" {
 		body["model"] = mustJSONString(strings.TrimSpace(model))
@@ -68,28 +69,212 @@ func RewriteAnthropicMessagesBody(raw json.RawMessage, model string, stream bool
 		body["stream"] = json.RawMessage("false")
 	}
 	reverse := sanitizeAnthropicToolNames(body)
-	if len(reverse) == 0 {
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			return raw, nil
+	if len(reverse) > 0 {
+		rewrite := inverseToolNames(reverse)
+		if tools, ok := body["tools"]; ok && len(tools) > 0 {
+			body["tools"] = rewriteRawToolArray(tools, rewrite)
 		}
-		return encoded, nil
-	}
-	rewrite := inverseToolNames(reverse)
-	if tools, ok := body["tools"]; ok && len(tools) > 0 {
-		body["tools"] = rewriteRawToolArray(tools, rewrite)
-	}
-	if choice, ok := body["tool_choice"]; ok && len(choice) > 0 {
-		body["tool_choice"] = rewriteAnthropicToolChoice(choice, rewrite)
+		if choice, ok := body["tool_choice"]; ok && len(choice) > 0 {
+			body["tool_choice"] = rewriteAnthropicToolChoice(choice, rewrite)
+		}
+		if messages, ok := body["messages"]; ok && len(messages) > 0 {
+			body["messages"] = rewriteAnthropicContentToolNames(messages, rewrite)
+		}
 	}
 	if messages, ok := body["messages"]; ok && len(messages) > 0 {
-		body["messages"] = rewriteAnthropicContentToolNames(messages, rewrite)
+		body["messages"] = normalizeAnthropicRawMessages(messages)
 	}
 	encoded, err := json.Marshal(body)
 	if err != nil {
-		return raw, nil
+		return nil, nil, err
 	}
-	return encoded, reverse
+	return encoded, reverse, nil
+}
+
+func normalizeAnthropicRawMessages(raw json.RawMessage) json.RawMessage {
+	var messages []any
+	if json.Unmarshal(raw, &messages) != nil {
+		return raw
+	}
+	for i := 0; i < len(messages); i++ {
+		message, ok := messages[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := message["role"].(string)
+		role = strings.ToLower(strings.TrimSpace(role))
+		if role != "assistant" {
+			continue
+		}
+		content, _ := message["content"].([]any)
+		callIDs := anthropicToolUseIDs(content)
+		if len(callIDs) == 0 {
+			continue
+		}
+		var nextResults map[string]bool
+		if i+1 < len(messages) {
+			next, _ := messages[i+1].(map[string]any)
+			if next != nil && strings.EqualFold(strings.TrimSpace(asString(next["role"])), "user") {
+				nextContent, _ := next["content"].([]any)
+				nextResults = anthropicToolResultIDs(nextContent)
+			}
+		}
+		if anthropicRoundComplete(callIDs, nextResults) {
+			continue
+		}
+		replaced := make([]any, 0, len(content))
+		for _, rawBlock := range content {
+			block, ok := rawBlock.(map[string]any)
+			if !ok || block["type"] != "tool_use" {
+				replaced = append(replaced, rawBlock)
+				continue
+			}
+			id := asString(block["id"])
+			name := asString(block["name"])
+			replaced = append(replaced, anthropicBlockAsText(block, "[tool call "+name+"("+id+")]"))
+		}
+		message["content"] = replaced
+	}
+	// A user tool_result is only valid immediately after the assistant turn that
+	// declared its tool_use id. Orphaned results (the usual residue of a stopped
+	// stream) become text so the rest of the conversation still reaches the model.
+	for i := 0; i < len(messages); i++ {
+		message, ok := messages[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(asString(message["role"])))
+		if role != "user" {
+			continue
+		}
+		content, _ := message["content"].([]any)
+		if len(content) == 0 {
+			continue
+		}
+		var previousCalls map[string]bool
+		if i > 0 {
+			previous, _ := messages[i-1].(map[string]any)
+			if previous != nil && strings.EqualFold(strings.TrimSpace(asString(previous["role"])), "assistant") {
+				previousContent, _ := previous["content"].([]any)
+				previousCalls = anthropicToolUseIDs(previousContent)
+			}
+		}
+		replaced := make([]any, 0, len(content))
+		for _, rawBlock := range content {
+			block, ok := rawBlock.(map[string]any)
+			if !ok || block["type"] != "tool_result" {
+				replaced = append(replaced, rawBlock)
+				continue
+			}
+			id := asString(block["tool_use_id"])
+			if previousCalls[id] {
+				replaced = append(replaced, rawBlock)
+				continue
+			}
+			replaced = append(replaced, anthropicBlockAsText(block, "[tool result "+id+"]"))
+		}
+		message["content"] = replaced
+	}
+	if len(messages) > 0 {
+		if first, _ := messages[0].(map[string]any); first != nil && strings.EqualFold(strings.TrimSpace(asString(first["role"])), "assistant") {
+			messages = append([]any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "..."}}}}, messages...)
+		}
+	}
+	encoded, err := json.Marshal(messages)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func asString(value any) string {
+	text, _ := value.(string)
+	return text
+}
+
+func anthropicToolUseIDs(content []any) map[string]bool {
+	ids := make(map[string]bool)
+	for _, rawBlock := range content {
+		block, ok := rawBlock.(map[string]any)
+		if !ok || block["type"] != "tool_use" {
+			continue
+		}
+		if id := strings.TrimSpace(asString(block["id"])); id != "" {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
+func anthropicToolResultIDs(content []any) map[string]bool {
+	ids := make(map[string]bool)
+	for _, rawBlock := range content {
+		block, ok := rawBlock.(map[string]any)
+		if !ok || block["type"] != "tool_result" {
+			continue
+		}
+		if id := strings.TrimSpace(asString(block["tool_use_id"])); id != "" {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
+func anthropicRoundComplete(calls, results map[string]bool) bool {
+	if len(calls) == 0 || len(results) != len(calls) {
+		return false
+	}
+	for id := range calls {
+		if !results[id] {
+			return false
+		}
+	}
+	return true
+}
+
+func anthropicBlockAsText(block map[string]any, marker string) map[string]any {
+	text := marker
+	if output := anthropicBlockText(block["content"]); strings.TrimSpace(output) != "" {
+		text += "\n" + output
+	}
+	out := make(map[string]any, len(block))
+	for key, value := range block {
+		out[key] = value
+	}
+	out["type"] = "text"
+	out["text"] = text
+	delete(out, "id")
+	delete(out, "name")
+	delete(out, "input")
+	delete(out, "tool_use_id")
+	delete(out, "content")
+	delete(out, "is_error")
+	return out
+}
+
+func anthropicBlockText(content any) string {
+	switch value := content.(type) {
+	case string:
+		return value
+	case []any:
+		parts := make([]string, 0, len(value))
+		for _, raw := range value {
+			block, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if text, ok := block["text"].(string); ok {
+				parts = append(parts, text)
+				continue
+			}
+			if blockType, _ := block["type"].(string); blockType == "image" || blockType == "document" {
+				parts = append(parts, "["+blockType+"]")
+			}
+		}
+		return strings.Join(parts, "\n")
+	default:
+		return ""
+	}
 }
 
 func inverseToolNames(reverse map[string]string) func(string) string {

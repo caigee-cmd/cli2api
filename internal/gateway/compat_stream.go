@@ -396,7 +396,13 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 		return stats, output, err
 	}
 	if !sawDone {
-		return stats, output, executor.StreamIncompleteError()
+		// Several OpenAI-compatible gateways close the connection after the
+		// finish_reason frame without writing [DONE]. Once a finish reason is
+		// present the turn is structurally complete; treating the missing marker
+		// as a truncated stream turns a successful answer into a retryable error.
+		if output.finishReason == "" {
+			return stats, output, executor.StreamIncompleteError()
+		}
 	}
 	stats.SawDone = true
 	return stats, output, nil

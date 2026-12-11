@@ -148,9 +148,6 @@ func TranslateAnthropicMessages(request AnthropicMessagesRequest) (ChatRequest, 
 		if len(toolCalls) > 0 {
 			return ChatRequest{}, fmt.Errorf("messages[%d]: tool_use is only valid in an assistant message", messageIndex)
 		}
-		if contentPresent(text) {
-			chat.Messages = append(chat.Messages, ChatMessage{Role: role, Content: text})
-		}
 		for _, toolResult := range toolResults {
 			if toolResult.CallID == "" {
 				return ChatRequest{}, fmt.Errorf("messages[%d]: tool_result requires tool_use_id", messageIndex)
@@ -169,6 +166,13 @@ func TranslateAnthropicMessages(request AnthropicMessagesRequest) (ChatRequest, 
 				Role: "tool", Name: name, ToolCallID: toolResult.CallID, Content: content,
 				ToolResultIsError: toolResult.IsError, ToolResultImages: toolResult.Images,
 			})
+		}
+		// A tool result must immediately follow the assistant tool_use for
+		// OpenAI-compatible upstreams. Emit the tool messages before any text
+		// the same Claude turn carried; otherwise an interleaved text part
+		// turns the round into an orphaned result and the next retry fails.
+		if contentPresent(text) {
+			chat.Messages = append(chat.Messages, ChatMessage{Role: role, Content: text})
 		}
 	}
 	if len(chat.Messages) == 0 {

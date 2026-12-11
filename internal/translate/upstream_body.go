@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -26,6 +27,7 @@ const upstreamDefaultMaxTokens = 8192
 // protocol. OpenAI chat keeps the body mostly as-is (the gateway dialect is
 // OpenAI), Anthropic and Responses are rebuilt from the chat form.
 func BuildUpstreamBody(protocol UpstreamProtocol, req ChatRequest, model string) ([]byte, error) {
+	req.Messages = normalizeChatMessages(req.Messages)
 	switch protocol {
 	case UpstreamAnthropic:
 		return buildAnthropicBody(req, model)
@@ -34,6 +36,225 @@ func BuildUpstreamBody(protocol UpstreamProtocol, req ChatRequest, model string)
 	default:
 		return buildOpenAIChatBody(req, model)
 	}
+}
+
+// normalizeChatMessages repairs conversation shapes that every upstream rejects
+// before inference: orphan tool results, incomplete tool rounds and empty
+// assistant turns. Complete rounds are copied unchanged. An incomplete round is
+// degraded to assistant text plus user-visible tool text instead of being sent
+// as an invalid tool role, so a single dropped stream cannot poison the rest of
+// the conversation.
+func normalizeChatMessages(messages []ChatMessage) []ChatMessage {
+	if len(messages) == 0 {
+		return nil
+	}
+	cleaned := make([]ChatMessage, 0, len(messages))
+	for i := 0; i < len(messages); {
+		message := messages[i]
+		role := strings.ToLower(strings.TrimSpace(message.Role))
+		if role == "assistant" && len(message.ToolCalls) > 0 {
+			calls := parseUpstreamToolCalls(message.ToolCalls)
+			j := i + 1
+			results := make([]ChatMessage, 0, len(calls))
+			for j < len(messages) {
+				nextRole := strings.ToLower(strings.TrimSpace(messages[j].Role))
+				if nextRole != "tool" && nextRole != "function" {
+					break
+				}
+				results = append(results, messages[j])
+				j++
+			}
+			if completeToolRound(calls, results) {
+				message.ToolCalls = canonicalUpstreamToolCalls(message.ToolCalls)
+				cleaned = append(cleaned, message)
+				cleaned = append(cleaned, results...)
+			} else {
+				message.ToolCalls = nil
+				if emptyUpstreamMessage(message) && len(calls) > 0 {
+					message.Content = toolCallsAsText(calls)
+				}
+				if !emptyUpstreamMessage(message) {
+					cleaned = append(cleaned, message)
+				}
+				for _, result := range results {
+					cleaned = append(cleaned, toolResultAsUser(result))
+				}
+			}
+			i = j
+			continue
+		}
+		if role == "tool" || role == "function" {
+			cleaned = append(cleaned, toolResultAsUser(message))
+			i++
+			continue
+		}
+		if role == "assistant" && emptyUpstreamMessage(message) {
+			i++
+			continue
+		}
+		cleaned = append(cleaned, message)
+		i++
+	}
+	return cleaned
+}
+
+type upstreamToolCall struct {
+	ID   string
+	Name string
+}
+
+func parseUpstreamToolCalls(raw json.RawMessage) []upstreamToolCall {
+	if len(raw) == 0 {
+		return nil
+	}
+	var calls []map[string]any
+	if json.Unmarshal(raw, &calls) != nil {
+		return nil
+	}
+	out := make([]upstreamToolCall, 0, len(calls))
+	for _, call := range calls {
+		id, _ := call["id"].(string)
+		name := ""
+		if function, ok := call["function"].(map[string]any); ok {
+			name, _ = function["name"].(string)
+		}
+		out = append(out, upstreamToolCall{ID: id, Name: name})
+	}
+	return out
+}
+
+// canonicalUpstreamToolCalls rebuilds only the fields every OpenAI-compatible
+// upstream agrees on. Clients replay tool calls with missing type, missing
+// arguments or arguments that are not valid JSON; those are deterministic 400s
+// even when the tool round itself is complete.
+func canonicalUpstreamToolCalls(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var calls []map[string]any
+	if json.Unmarshal(raw, &calls) != nil {
+		return raw
+	}
+	out := make([]map[string]any, 0, len(calls))
+	for _, call := range calls {
+		id, _ := call["id"].(string)
+		if strings.TrimSpace(id) == "" {
+			id = upstreamNewID("call_")
+		}
+		name := ""
+		arguments := "{}"
+		if function, ok := call["function"].(map[string]any); ok {
+			name, _ = function["name"].(string)
+			switch value := function["arguments"].(type) {
+			case string:
+				if strings.TrimSpace(value) != "" && json.Valid([]byte(value)) {
+					arguments = value
+				}
+			case map[string]any, []any:
+				if encoded, err := json.Marshal(value); err == nil {
+					arguments = string(encoded)
+				}
+			}
+		}
+		if strings.TrimSpace(name) == "" {
+			name = "tool"
+		}
+		out = append(out, map[string]any{
+			"id":   id,
+			"type": "function",
+			"function": map[string]any{
+				"name":      name,
+				"arguments": arguments,
+			},
+		})
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func completeToolRound(calls []upstreamToolCall, results []ChatMessage) bool {
+	if len(calls) == 0 || len(results) != len(calls) {
+		return false
+	}
+	callIDs := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		if call.ID == "" || callIDs[call.ID] {
+			return false
+		}
+		callIDs[call.ID] = true
+	}
+	answered := make(map[string]bool, len(results))
+	for _, result := range results {
+		if result.ToolCallID == "" || !callIDs[result.ToolCallID] || answered[result.ToolCallID] {
+			return false
+		}
+		answered[result.ToolCallID] = true
+	}
+	return len(answered) == len(callIDs)
+}
+
+func emptyUpstreamMessage(message ChatMessage) bool {
+	if len(message.ToolCalls) > 0 || len(message.ToolResultImages) > 0 {
+		return false
+	}
+	if strings.TrimSpace(message.ReasoningContent) != "" {
+		return false
+	}
+	switch content := message.Content.(type) {
+	case []any:
+		return len(content) == 0
+	case string:
+		return strings.TrimSpace(content) == ""
+	default:
+		return content == nil
+	}
+}
+
+func toolCallsAsText(calls []upstreamToolCall) string {
+	parts := make([]string, 0, len(calls))
+	for _, call := range calls {
+		name := strings.TrimSpace(call.Name)
+		if name == "" {
+			name = "tool"
+		}
+		id := strings.TrimSpace(call.ID)
+		if id == "" {
+			parts = append(parts, name)
+			continue
+		}
+		parts = append(parts, name+"("+id+")")
+	}
+	return "[tool calls]\n" + strings.Join(parts, ", ")
+}
+
+func toolResultAsUser(message ChatMessage) ChatMessage {
+	text := strings.TrimSpace(upstreamMessageText(message.Content))
+	if text == "" {
+		if len(message.ToolResultImages) > 0 {
+			text = "[tool returned " + pluralImages(len(message.ToolResultImages)) + "]"
+		} else {
+			text = "(no output)"
+		}
+	}
+	id := strings.TrimSpace(message.ToolCallID)
+	if id == "" {
+		id = strings.TrimSpace(message.Name)
+	}
+	marker := "[tool result]"
+	if id != "" {
+		marker = "[tool result " + id + "]"
+	}
+	return ChatMessage{Role: "user", Content: marker + "\n" + text}
+}
+
+func pluralImages(count int) string {
+	if count == 1 {
+		return "1 image"
+	}
+	return fmt.Sprintf("%d images", count)
 }
 
 // buildOpenAIChatBody serializes the internal chat request for Chat
@@ -70,7 +291,62 @@ func buildOpenAIChatBody(req ChatRequest, model string) ([]byte, error) {
 		delete(obj, "reasoning_effort")
 	}
 	rewriteUpstreamDeveloperRoles(obj)
+	SanitizeOpenAIWireMessages(obj)
 	return json.Marshal(obj)
+}
+
+// NormalizeChatMessages exposes the tool-round repair used by the protocol
+// builders to providers that marshal ChatMessage directly. It is idempotent.
+func NormalizeChatMessages(messages []ChatMessage) []ChatMessage {
+	return normalizeChatMessages(messages)
+}
+
+// SanitizeOpenAIWireMessages removes gateway-only tool metadata from a decoded
+// OpenAI chat body and flattens tool-result images into text. It is shared by
+// direct-marshaling providers so they cannot leak fields the builder would strip.
+func SanitizeOpenAIWireMessages(obj map[string]any) {
+	messages, ok := obj["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, raw := range messages {
+		message, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		delete(message, "tool_result_is_error")
+		images, ok := message["tool_result_images"].([]any)
+		if !ok {
+			continue
+		}
+		delete(message, "tool_result_images")
+		if len(images) == 0 {
+			continue
+		}
+		markers := make([]string, 0, len(images))
+		for _, image := range images {
+			part, _ := image.(map[string]any)
+			url := upstreamImageURLValue(part["image_url"])
+			if url == "" {
+				markers = append(markers, "[tool returned an image]")
+				continue
+			}
+			markers = append(markers, "[tool returned image: "+url+"]")
+		}
+		markerText := strings.Join(markers, "\n")
+		switch content := message["content"].(type) {
+		case string:
+			if strings.TrimSpace(content) == "" {
+				message["content"] = markerText
+			} else {
+				message["content"] = content + "\n" + markerText
+			}
+		case []any:
+			message["content"] = append(content, map[string]any{"type": "text", "text": markerText})
+		default:
+			message["content"] = markerText
+		}
+	}
 }
 
 func rewriteUpstreamDeveloperRoles(obj map[string]any) {
@@ -114,6 +390,15 @@ func buildAnthropicBody(req ChatRequest, model string) ([]byte, error) {
 		default:
 			messages = appendUpstreamTurn(messages, "user", upstreamContentBlocks(msg.Content))
 		}
+	}
+	if len(messages) == 0 {
+		return nil, fmt.Errorf("anthropic messages required")
+	}
+	// Anthropic requires the first message to be user. Agent clients can resume
+	// a truncated conversation at an assistant turn; keep the assistant text but
+	// put a synthetic user turn first rather than sending a shape the API rejects.
+	if first, ok := messages[0].(map[string]any); ok && first["role"] == "assistant" {
+		messages = append([]any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "..."}}}}, messages...)
 	}
 	body := map[string]any{
 		"model":      model,

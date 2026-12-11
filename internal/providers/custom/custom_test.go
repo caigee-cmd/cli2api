@@ -431,7 +431,11 @@ func TestMessagesStreamRawPreservesAnthropicBody(t *testing.T) {
 		"metadata":{"trace":"keep-me"},
 		"system":[{"type":"text","text":"rules","cache_control":{"type":"ephemeral"}}],
 		"tools":[{"name":"foo.bar","description":"x","input_schema":{"type":"object"}}],
-		"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"foo.bar","input":{}}]}]
+		"messages":[
+			{"role":"user","content":"go"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"foo.bar","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]}
+		]
 	}`)
 	resp, _, err := client.MessagesStreamRaw(context.Background(), accountID, raw, translate.ChatRequest{Model: "client-model", Protocol: "anthropic_messages"}, providers.RequestOptions{Model: "upstream-model"})
 	if err != nil {
@@ -454,7 +458,7 @@ func TestMessagesStreamRawPreservesAnthropicBody(t *testing.T) {
 		t.Fatalf("tool name not sanitized: %+v", tool)
 	}
 	messages, _ := got["messages"].([]any)
-	message, _ := messages[0].(map[string]any)
+	message, _ := messages[1].(map[string]any)
 	parts, _ := message["content"].([]any)
 	part, _ := parts[0].(map[string]any)
 	if part["name"] != "foo_bar" {

@@ -33,5 +33,255 @@ func RewriteOpenAIChatBody(raw []byte, model string, stream bool) ([]byte, error
 			}
 		}
 	}
+	normalizeOpenAIWireBody(body)
+	SanitizeOpenAIWireMessages(body)
 	return json.Marshal(body)
+}
+
+// normalizeOpenAIWireBody repairs tool-round shapes while preserving every
+// unknown member on the messages it keeps. The raw relay cannot reuse the
+// struct builder without dropping cache_control, annotations or future fields,
+// so this operates on decoded maps and only edits the tool sequence.
+func normalizeOpenAIWireBody(body map[string]any) {
+	messages, ok := body["messages"].([]any)
+	if !ok || len(messages) == 0 {
+		return
+	}
+	kept := make([]any, 0, len(messages))
+	for i := 0; i < len(messages); {
+		message, ok := messages[i].(map[string]any)
+		if !ok {
+			kept = append(kept, messages[i])
+			i++
+			continue
+		}
+		role := openAIWireRole(message)
+		if role == "assistant" && len(openAIWireCalls(message)) > 0 {
+			calls := openAIWireCalls(message)
+			j := i + 1
+			results := make([]map[string]any, 0, len(calls))
+			for j < len(messages) {
+				next, ok := messages[j].(map[string]any)
+				if !ok || (openAIWireRole(next) != "tool" && openAIWireRole(next) != "function") {
+					break
+				}
+				results = append(results, next)
+				j++
+			}
+			if completeOpenAIWireRound(calls, results) {
+				message["tool_calls"] = canonicalOpenAIWireCalls(calls)
+				kept = append(kept, message)
+				for _, result := range results {
+					kept = append(kept, result)
+				}
+			} else {
+				delete(message, "tool_calls")
+				if openAIWireContentEmpty(message) && len(calls) > 0 {
+					message["content"] = openAIWireCallText(calls)
+				}
+				if !openAIWireContentEmpty(message) {
+					kept = append(kept, message)
+				}
+				for _, result := range results {
+					kept = append(kept, openAIWireToolResult(result))
+				}
+			}
+			i = j
+			continue
+		}
+		if role == "tool" || role == "function" {
+			kept = append(kept, openAIWireToolResult(message))
+			i++
+			continue
+		}
+		if role == "assistant" && openAIWireContentEmpty(message) {
+			i++
+			continue
+		}
+		kept = append(kept, message)
+		i++
+	}
+	body["messages"] = kept
+}
+
+func openAIWireRole(message map[string]any) string {
+	role, _ := message["role"].(string)
+	return strings.ToLower(strings.TrimSpace(role))
+}
+
+func openAIWireCalls(message map[string]any) []map[string]any {
+	raw, ok := message["tool_calls"].([]any)
+	if !ok {
+		return nil
+	}
+	calls := make([]map[string]any, 0, len(raw))
+	for _, item := range raw {
+		if call, ok := item.(map[string]any); ok {
+			calls = append(calls, call)
+		}
+	}
+	return calls
+}
+
+func openAIWireCallID(call map[string]any) string {
+	id, _ := call["id"].(string)
+	if strings.TrimSpace(id) == "" {
+		id, _ = call["tool_call_id"].(string)
+	}
+	return strings.TrimSpace(id)
+}
+
+func completeOpenAIWireRound(calls []map[string]any, results []map[string]any) bool {
+	if len(calls) == 0 || len(results) != len(calls) {
+		return false
+	}
+	callIDs := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		id := openAIWireCallID(call)
+		if id == "" || callIDs[id] {
+			return false
+		}
+		callIDs[id] = true
+	}
+	answered := make(map[string]bool, len(results))
+	for _, result := range results {
+		id, _ := result["tool_call_id"].(string)
+		if id == "" {
+			id, _ = result["tool_call_id"].(string)
+		}
+		if strings.TrimSpace(id) == "" {
+			return false
+		}
+		id = strings.TrimSpace(id)
+		if !callIDs[id] || answered[id] {
+			return false
+		}
+		answered[id] = true
+	}
+	return len(answered) == len(callIDs)
+}
+
+func canonicalOpenAIWireCalls(calls []map[string]any) []any {
+	out := make([]any, 0, len(calls))
+	for _, call := range calls {
+		id := openAIWireCallID(call)
+		if id == "" {
+			id = upstreamNewID("call_")
+		}
+		name := "tool"
+		arguments := "{}"
+		if function, ok := call["function"].(map[string]any); ok {
+			if value, _ := function["name"].(string); strings.TrimSpace(value) != "" {
+				name = value
+			}
+			switch value := function["arguments"].(type) {
+			case string:
+				if strings.TrimSpace(value) != "" && json.Valid([]byte(value)) {
+					arguments = value
+				}
+			case map[string]any, []any:
+				if encoded, err := json.Marshal(value); err == nil {
+					arguments = string(encoded)
+				}
+			}
+		}
+		out = append(out, map[string]any{
+			"id":   id,
+			"type": "function",
+			"function": map[string]any{
+				"name":      name,
+				"arguments": arguments,
+			},
+		})
+	}
+	return out
+}
+
+func openAIWireCallText(calls []map[string]any) string {
+	parts := make([]string, 0, len(calls))
+	for _, call := range calls {
+		name := "tool"
+		if function, ok := call["function"].(map[string]any); ok {
+			if value, _ := function["name"].(string); strings.TrimSpace(value) != "" {
+				name = value
+			}
+		}
+		id := openAIWireCallID(call)
+		if id == "" {
+			parts = append(parts, name)
+			continue
+		}
+		parts = append(parts, name+"("+id+")")
+	}
+	return "[tool calls]\n" + strings.Join(parts, ", ")
+}
+
+func openAIWireContentEmpty(message map[string]any) bool {
+	if _, ok := message["tool_calls"]; ok {
+		return false
+	}
+	if _, ok := message["tool_result_images"]; ok {
+		return false
+	}
+	if reasoning, _ := message["reasoning_content"].(string); strings.TrimSpace(reasoning) != "" {
+		return false
+	}
+	switch content := message["content"].(type) {
+	case []any:
+		return len(content) == 0
+	case string:
+		return strings.TrimSpace(content) == ""
+	default:
+		return content == nil
+	}
+}
+
+func openAIWireText(content any) string {
+	switch value := content.(type) {
+	case string:
+		return value
+	case []any:
+		parts := make([]string, 0, len(value))
+		for _, raw := range value {
+			part, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if text, ok := part["text"].(string); ok {
+				parts = append(parts, text)
+			}
+		}
+		return strings.Join(parts, "\n")
+	default:
+		return ""
+	}
+}
+
+func openAIWireToolResult(message map[string]any) map[string]any {
+	text := strings.TrimSpace(openAIWireText(message["content"]))
+	if text == "" {
+		text = "(no output)"
+	}
+	if images, ok := message["tool_result_images"].([]any); ok && len(images) > 0 {
+		markers := make([]string, 0, len(images))
+		for _, image := range images {
+			part, _ := image.(map[string]any)
+			url := upstreamImageURLValue(part["image_url"])
+			if url == "" {
+				markers = append(markers, "[tool returned an image]")
+			} else {
+				markers = append(markers, "[tool returned image: "+url+"]")
+			}
+		}
+		text += "\n" + strings.Join(markers, "\n")
+	}
+	id, _ := message["tool_call_id"].(string)
+	if strings.TrimSpace(id) == "" {
+		id, _ = message["name"].(string)
+	}
+	marker := "[tool result]"
+	if strings.TrimSpace(id) != "" {
+		marker = "[tool result " + strings.TrimSpace(id) + "]"
+	}
+	return map[string]any{"role": "user", "content": marker + "\n" + text}
 }

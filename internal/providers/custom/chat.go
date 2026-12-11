@@ -110,6 +110,9 @@ func (c *Client) MessagesNonStreamRaw(ctx context.Context, accountID string, raw
 	if strings.HasPrefix(trimmed, "event:") || strings.HasPrefix(trimmed, "data:") {
 		return nil, providers.ResolvedChat{}, fmt.Errorf("custom Anthropic endpoint returned a stream for a non-stream request")
 	}
+	if len(trimmed) == 0 || !json.Valid([]byte(trimmed)) {
+		return nil, providers.ResolvedChat{}, fmt.Errorf("custom Anthropic endpoint returned invalid JSON")
+	}
 	return json.RawMessage(body), providers.ResolvedChat{}, nil
 }
 
@@ -233,7 +236,10 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 			payload, err = translate.RewriteOpenAIChatBody(raw, upstreamModel, true)
 		case translate.UpstreamAnthropic:
 			var rewritten json.RawMessage
-			rewritten, _ = translate.RewriteAnthropicMessagesBody(raw, upstreamModel, stream)
+			rewritten, _, err = translate.RewriteAnthropicMessagesBody(raw, upstreamModel, stream)
+			if err != nil {
+				return nil, "", "", err
+			}
 			payload = []byte(rewritten)
 		default:
 			payload, err = translate.BuildUpstreamBody(protocol, req, upstreamModel)
