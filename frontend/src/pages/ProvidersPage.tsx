@@ -123,6 +123,11 @@ function defaultDropSystemPrompt(provider: string) {
 }
 
 function settingsRegionFor(group: ModelGroup, options: ProviderRegionOption[]) {
+  // Prefer an exact provider+region option so the modal can also resolve the
+  // region's check-in policy. A model can report a region the descriptor does
+  // not carry (or no region at all); fall back to the provider's only region.
+  const exact = options.find((option) => option.provider === group.provider && option.region === group.region)
+  if (exact) return exact.region
   if (group.region && group.region !== 'any') return group.region
   return options.find((option) => option.provider === group.provider)?.region || ''
 }
@@ -933,7 +938,7 @@ export function ProvidersPage() {
           region={settingsTarget.region}
           label={settingsTarget.label}
           policy={settingsPolicy}
-          checkinSupported={Boolean(settingsOption?.checkin)}
+          checkinSupported={Boolean(settingsOption?.checkin) || Boolean(settingsPolicy?.checkin_time)}
           checkinTimezone={settingsOption?.checkinTimezone}
           t={t}
           onClose={() => setSettingsTarget(null)}
