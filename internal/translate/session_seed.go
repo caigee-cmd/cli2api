@@ -261,7 +261,6 @@ func compactSessionJSON(raw json.RawMessage) string {
 	return compact.String()
 }
 
-
 // PrefixSessionSeed is the cache-affine part of ContentSessionSeed: model,
 // tools and the leading system/developer prefix only. It deliberately excludes
 // the first user message so workbuddy2api-hub-style sharding does not scatter

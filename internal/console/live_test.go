@@ -18,15 +18,15 @@ func TestBuildLiveSnapshot(t *testing.T) {
 
 	views := []accounts.AccountView{
 		{
-			Account:        accounts.Account{ID: "a", Name: "wb-a1", Provider: "workbuddy", Enabled: true, MaxInFlight: 4},
-			InFlight:       4,
-			InFlightSince:  now.Add(-12 * time.Second).Format(time.RFC3339),
+			Account:       accounts.Account{ID: "a", Name: "wb-a1", Provider: "workbuddy", Enabled: true, MaxInFlight: 4},
+			InFlight:      4,
+			InFlightSince: now.Add(-12 * time.Second).Format(time.RFC3339),
 		},
 		{
-			Account:         accounts.Account{ID: "b", Name: "wb-a2", Provider: "workbuddy", Enabled: true},
-			InFlight:        1, // default max 4
-			DownUntil:       coolingUntil,
-			ModelCooldowns:  map[string]string{"glm-5": modelUntil, "stale": expiredUntil},
+			Account:        accounts.Account{ID: "b", Name: "wb-a2", Provider: "workbuddy", Enabled: true},
+			InFlight:       1, // default max 4
+			DownUntil:      coolingUntil,
+			ModelCooldowns: map[string]string{"glm-5": modelUntil, "stale": expiredUntil},
 		},
 		{Account: accounts.Account{ID: "c", Enabled: false, MaxInFlight: 8}},
 	}
@@ -92,6 +92,27 @@ func TestBuildLiveSnapshot(t *testing.T) {
 	}
 }
 
+func TestBuildLiveSnapshotModelCooldownDoesNotLimitAccount(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	views := []accounts.AccountView{{
+		Account:        accounts.Account{ID: "a", Name: "wb-a1", Enabled: true},
+		ModelCooldowns: map[string]string{"glm-5": now.Add(time.Minute).Format(time.RFC3339)},
+	}}
+	got := buildLiveSnapshot(views, 0, executor.SessionAffinityStats{}, now)
+	if len(got.Workers) != 1 {
+		t.Fatalf("workers = %+v", got.Workers)
+	}
+	if got.Workers[0].RateLimited {
+		t.Fatal("a model-scoped cooldown must not mark the whole account rate-limited")
+	}
+	if !got.Workers[0].ModelLimited {
+		t.Fatal("model_limited must report the active model cooldown")
+	}
+	if len(got.RateLimits) != 1 || got.RateLimits[0].Model != "glm-5" {
+		t.Fatalf("rate_limits = %+v", got.RateLimits)
+	}
+}
+
 func TestBuildLiveSnapshotEmpty(t *testing.T) {
 	got := buildLiveSnapshot(nil, 0, executor.SessionAffinityStats{}, time.Unix(0, 0).UTC())
 	if got.InFlight != 0 || got.Capacity != 0 || got.Workers == nil || got.RateLimits == nil || got.Accounts == nil {
@@ -116,7 +137,7 @@ func TestBuildLiveSnapshotLastErrorKind(t *testing.T) {
 			Account: accounts.Account{
 				ID: "ok1", Name: "ok-slot", Provider: "qoder", Enabled: true,
 			},
-			InFlight: 1,
+			InFlight:      1,
 			InFlightSince: now.Add(-2 * time.Second).Format(time.RFC3339),
 		},
 	}

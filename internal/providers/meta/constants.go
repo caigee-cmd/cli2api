@@ -15,10 +15,10 @@ const (
 
 // Wire constants aligned with CPA v8.0.40 (internal/auth/meta + meta_executor).
 const (
-	ClientID   = "1031625952748946"
-	AuthHost   = "https://auth.meta.com"
-	ChatBase   = "https://api.meta.ai/v1"
-	MintURL    = "https://api.meta.ai/muse-code/key"
+	ClientID = "1031625952748946"
+	AuthHost = "https://auth.meta.com"
+	ChatBase = "https://api.meta.ai/v1"
+	MintURL  = "https://api.meta.ai/muse-code/key"
 
 	DeviceAuthorizationPath = "/oidc/device/authorization/"
 	TokenPath               = "/oidc/device/token/"
@@ -27,9 +27,9 @@ const (
 	// AuthUserAgent is sent on device/token/mint (CPA muse-code/1.0.2).
 	AuthUserAgent = "muse-code/1.0.2"
 	// ChatUserAgent and ClientIDHeader match CPA meta_executor fingerprints.
-	ChatUserAgent   = "muse-build/1.3.0 (interactive; macos-aarch64; build ac7280f2aca67769d1455a8847bb502b617d50f6)"
-	ClientIDHeader  = "tbh:tui"
-	ResponsesPath   = "/responses"
+	ChatUserAgent  = "muse-build/1.3.0 (interactive; macos-aarch64; build ac7280f2aca67769d1455a8847bb502b617d50f6)"
+	ClientIDHeader = "tbh:tui"
+	ResponsesPath  = "/responses"
 )
 
 const (

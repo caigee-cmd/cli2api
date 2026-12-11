@@ -14,7 +14,7 @@ func TestDrainRecentCompletions(t *testing.T) {
 	r.Finish(accounts.RequestLog{AccountID: "a1", Status: accounts.RequestStatusOK})
 	r.Finish(accounts.RequestLog{AccountID: "a2", Status: accounts.RequestStatusError})
 	r.Finish(accounts.RequestLog{AccountID: "a3", Status: accounts.RequestStatusStreaming}) // ignored
-	r.Finish(accounts.RequestLog{AccountID: "", Status: accounts.RequestStatusError})         // ignored
+	r.Finish(accounts.RequestLog{AccountID: "", Status: accounts.RequestStatusError})       // ignored
 
 	got := r.DrainRecentCompletions()
 	if len(got) != 2 {
