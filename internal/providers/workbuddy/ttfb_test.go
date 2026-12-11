@@ -13,8 +13,11 @@ import (
 
 func TestResolveFirstByteTimeout(t *testing.T) {
 	t.Setenv(workbuddyStreamTTFBEnv, "")
-	if got := resolveFirstByteTimeout(); got != defaultFirstByteTimeout {
-		t.Fatalf("default = %s, want %s", got, defaultFirstByteTimeout)
+	t.Setenv("CLI2API_STREAM_TTFB_MS", "")
+	t.Setenv("QODER_STREAM_TTFB_MS", "")
+	wantDefault := providers.ResolveStreamFirstByteTimeout()
+	if got := resolveFirstByteTimeout(); got != wantDefault {
+		t.Fatalf("default = %s, want %s", got, wantDefault)
 	}
 
 	t.Setenv(workbuddyStreamTTFBEnv, "45000")
@@ -28,11 +31,11 @@ func TestResolveFirstByteTimeout(t *testing.T) {
 		t.Fatalf("floor = %s, want 5s", got)
 	}
 
-	// Invalid values fall back to the default rather than disabling the guard.
+	// Invalid values fall back to the shared policy rather than disabling the guard.
 	for _, bad := range []string{"0", "-1", "soon", "  "} {
 		t.Setenv(workbuddyStreamTTFBEnv, bad)
-		if got := resolveFirstByteTimeout(); got != defaultFirstByteTimeout {
-			t.Fatalf("value %q = %s, want default %s", bad, got, defaultFirstByteTimeout)
+		if got := resolveFirstByteTimeout(); got != wantDefault {
+			t.Fatalf("value %q = %s, want default %s", bad, got, wantDefault)
 		}
 	}
 }
@@ -55,7 +58,7 @@ func TestChatStreamFailsOverWhenHeadNeverArrives(t *testing.T) {
 	}
 
 	start := time.Now()
-	_, err = doWithFirstByteTimeout(server.Client(), req, 150*time.Millisecond)
+	_, err = providers.DoWithFirstByteTimeout(server.Client(), req, 150*time.Millisecond)
 	if err == nil {
 		t.Fatal("expected a first-byte timeout")
 	}
@@ -85,7 +88,7 @@ func TestChatStreamKeepsBodyAliveAfterHead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resp, err := doWithFirstByteTimeout(server.Client(), req, 2*time.Second)
+	resp, err := providers.DoWithFirstByteTimeout(server.Client(), req, 2*time.Second)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

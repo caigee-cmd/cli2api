@@ -41,6 +41,13 @@ type Client struct {
 
 	transports proxyutil.TransportCache
 
+	// The three deadlines are resolved once at construction. They are separate
+	// because a streamed body must not inherit a total timeout, while a
+	// collected body must not be allowed to sit forever after the head.
+	firstByteTimeout  time.Duration
+	streamIdleTimeout time.Duration
+	nonStreamTimeout  time.Duration
+
 	mu       sync.Mutex
 	catalogs map[string]catalogCache
 }
@@ -54,7 +61,10 @@ func NewClient(store Store) *Client {
 				return http.ErrUseLastResponse
 			},
 		},
-		catalogs: map[string]catalogCache{},
+		firstByteTimeout:  providers.ResolveStreamFirstByteTimeoutOverride("CLI2API_CUSTOM_TTFB_MS"),
+		streamIdleTimeout: providers.ResolveStreamIdleTimeoutOverride("CLI2API_CUSTOM_STREAM_IDLE_MS"),
+		nonStreamTimeout:  providers.ResolveNonStreamTimeoutOverride("CLI2API_CUSTOM_NONSTREAM_TIMEOUT_MS"),
+		catalogs:          map[string]catalogCache{},
 	}
 }
 
@@ -160,13 +170,17 @@ func catalogUnusable(err error) bool {
 // pasted base URL and key, exposed through the PAT tab.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           ProviderID,
-		Credential:   credentialCodec{},
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{},
-		Prober:       c,
+		ID:                       ProviderID,
+		Credential:               credentialCodec{},
+		Chat:                     c,
+		Models:                   c,
+		Classifier:               classifier{},
+		ImportExport:             importer{},
+		Prober:                   c,
+		NativeChat:               c,
+		NativeChatNonStream:      c,
+		NativeAnthropic:          c,
+		NativeAnthropicNonStream: c,
 	}
 }
 

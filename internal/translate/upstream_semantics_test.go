@@ -1,0 +1,277 @@
+package translate
+
+import (
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// These tests assert semantic invariants that upstream APIs enforce before the
+// model sees a request. They intentionally use malformed or incomplete
+// conversation shapes that real agent clients produce after a failed tool
+// round, a stopped stream or a retry.
+func TestUpstreamBodySemanticInvariants(t *testing.T) {
+	t.Run("anthropic leading assistant becomes user", func(t *testing.T) {
+		raw, err := BuildUpstreamBody(UpstreamAnthropic, ChatRequest{
+			Model: "m", Messages: []ChatMessage{{Role: "assistant", Content: "answer"}},
+		}, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		messages, _ := body["messages"].([]any)
+		if len(messages) < 2 {
+			t.Fatalf("want synthetic user + assistant, got %s", raw)
+		}
+		first, _ := messages[0].(map[string]any)
+		if first["role"] != "user" {
+			t.Fatalf("first role = %v, want user: %s", first["role"], raw)
+		}
+		second, _ := messages[1].(map[string]any)
+		if second["role"] != "assistant" {
+			t.Fatalf("second role = %v, want assistant: %s", second["role"], raw)
+		}
+	})
+
+	t.Run("empty messages rejected", func(t *testing.T) {
+		_, err := BuildUpstreamBody(UpstreamAnthropic, ChatRequest{
+			Model: "m", Messages: []ChatMessage{{Role: "system", Content: "sys"}},
+		}, "m")
+		if err == nil {
+			t.Fatal("system-only request built an empty Anthropic messages array")
+		}
+	})
+
+	t.Run("complete tool round survives", func(t *testing.T) {
+		req := ChatRequest{Model: "m", Messages: []ChatMessage{
+			{Role: "user", Content: "run"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"t1","type":"function","function":{"name":"inspect","arguments":"{}"}}]`)},
+			{Role: "tool", ToolCallID: "t1", Name: "inspect", Content: "done"},
+			{Role: "user", Content: "next"},
+		}}
+		raw, err := BuildUpstreamBody(UpstreamAnthropic, req, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		messages, _ := body["messages"].([]any)
+		var sawToolUse, sawToolResult bool
+		for _, item := range messages {
+			message, _ := item.(map[string]any)
+			content, _ := message["content"].([]any)
+			for _, rawBlock := range content {
+				block, _ := rawBlock.(map[string]any)
+				if block["type"] == "tool_use" && block["id"] == "t1" {
+					sawToolUse = true
+				}
+				if block["type"] == "tool_result" && block["tool_use_id"] == "t1" {
+					sawToolResult = true
+				}
+			}
+		}
+		if !sawToolUse || !sawToolResult {
+			t.Fatalf("complete tool round was altered: %s", raw)
+		}
+	})
+
+	t.Run("orphan tool result is not sent as tool role", func(t *testing.T) {
+		req := ChatRequest{Model: "m", Messages: []ChatMessage{
+			{Role: "tool", ToolCallID: "missing", Name: "inspect", Content: "old output"},
+			{Role: "user", Content: "continue"},
+		}}
+		raw, err := BuildUpstreamBody(UpstreamOpenAI, req, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		messages, _ := body["messages"].([]any)
+		for _, item := range messages {
+			message, _ := item.(map[string]any)
+			if message["role"] == "tool" {
+				t.Fatalf("orphan tool result stayed a tool role: %s", raw)
+			}
+		}
+	})
+
+	t.Run("incomplete tool round drops calls and preserves output", func(t *testing.T) {
+		req := ChatRequest{Model: "m", Messages: []ChatMessage{
+			{Role: "user", Content: "run two"},
+			{Role: "assistant", Content: "calling", ToolCalls: json.RawMessage(`[{"id":"t1","type":"function","function":{"name":"one","arguments":"{}"}},{"id":"t2","type":"function","function":{"name":"two","arguments":"{}"}}]`)},
+			{Role: "tool", ToolCallID: "t1", Name: "one", Content: "first"},
+			{Role: "user", Content: "where is second?"},
+		}}
+		raw, err := BuildUpstreamBody(UpstreamOpenAI, req, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		messages, _ := body["messages"].([]any)
+		for _, item := range messages {
+			message, _ := item.(map[string]any)
+			if message["role"] == "tool" {
+				t.Fatalf("incomplete tool round kept a tool role: %s", raw)
+			}
+			if message["role"] == "assistant" {
+				if calls, ok := message["tool_calls"].([]any); ok && len(calls) > 0 {
+					t.Fatalf("incomplete tool round kept tool_calls: %s", raw)
+				}
+			}
+		}
+		if !strings.Contains(string(raw), "first") {
+			t.Fatalf("incomplete tool output was lost: %s", raw)
+		}
+	})
+
+	t.Run("anthropic tool result precedes same-turn text", func(t *testing.T) {
+		chat, err := TranslateAnthropicMessages(AnthropicMessagesRequest{
+			Model: "m",
+			Messages: []AnthropicMessage{
+				{Role: "user", Content: json.RawMessage(`"run"`)},
+				{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"t1","name":"inspect","input":{}}]`)},
+				{Role: "user", Content: json.RawMessage(`[{"type":"text","text":"next"},{"type":"tool_result","tool_use_id":"t1","content":"done"}]`)},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var roles []string
+		for _, message := range chat.Messages {
+			roles = append(roles, message.Role)
+		}
+		if len(roles) != 4 || roles[0] != "user" || roles[1] != "assistant" || roles[2] != "tool" || roles[3] != "user" {
+			t.Fatalf("roles = %v, want [user assistant tool user]", roles)
+		}
+		raw, err := BuildUpstreamBody(UpstreamOpenAI, chat, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		messages, _ := body["messages"].([]any)
+		if len(messages) < 4 {
+			t.Fatalf("tool round lost in OpenAI body: %s", raw)
+		}
+		assistant, _ := messages[1].(map[string]any)
+		if calls, ok := assistant["tool_calls"].([]any); !ok || len(calls) != 1 {
+			t.Fatalf("assistant tool_calls missing: %s", raw)
+		}
+		if tool, _ := messages[2].(map[string]any); tool["role"] != "tool" {
+			t.Fatalf("tool result not immediately after assistant: %s", raw)
+		}
+	})
+
+	t.Run("malformed tool call is canonicalized", func(t *testing.T) {
+		req := ChatRequest{Model: "m", Messages: []ChatMessage{
+			{Role: "user", Content: "run"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"t1","function":{"name":"inspect","arguments":"not-json"}}]`)},
+			{Role: "tool", ToolCallID: "t1", Content: "done"},
+		}}
+		raw, err := BuildUpstreamBody(UpstreamOpenAI, req, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		messages, _ := body["messages"].([]any)
+		assistant, _ := messages[1].(map[string]any)
+		calls, _ := assistant["tool_calls"].([]any)
+		call, _ := calls[0].(map[string]any)
+		if call["type"] != "function" {
+			t.Fatalf("tool call type missing: %s", raw)
+		}
+		function, _ := call["function"].(map[string]any)
+		if function["arguments"] != "{}" {
+			t.Fatalf("invalid arguments not repaired: %s", raw)
+		}
+	})
+
+	t.Run("reasoning only assistant survives", func(t *testing.T) {
+		req := ChatRequest{Model: "m", Messages: []ChatMessage{
+			{Role: "user", Content: "think"},
+			{Role: "assistant", ReasoningContent: "hidden plan"},
+		}}
+		raw, err := BuildUpstreamBody(UpstreamOpenAI, req, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), "hidden plan") {
+			t.Fatalf("reasoning-only assistant was dropped: %s", raw)
+		}
+	})
+
+	t.Run("openai body strips gateway-only tool fields", func(t *testing.T) {
+		req := ChatRequest{Model: "m", Messages: []ChatMessage{
+			{Role: "user", Content: "run"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"t1","type":"function","function":{"name":"inspect","arguments":"{}"}}]`)},
+			{Role: "tool", ToolCallID: "t1", Content: "done", ToolResultIsError: true, ToolResultImages: []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}}}},
+		}}
+		raw, err := BuildUpstreamBody(UpstreamOpenAI, req, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "tool_result_is_error") || strings.Contains(string(raw), "tool_result_images") {
+			t.Fatalf("gateway-only fields leaked upstream: %s", raw)
+		}
+		if !strings.Contains(string(raw), "https://example.com/a.png") {
+			t.Fatalf("tool image URL was silently dropped: %s", raw)
+		}
+	})
+
+	t.Run("responses orphan output has no function_call_output", func(t *testing.T) {
+		req := ChatRequest{Model: "m", Messages: []ChatMessage{
+			{Role: "tool", ToolCallID: "missing", Content: "old"},
+			{Role: "user", Content: "go"},
+		}}
+		raw, err := BuildUpstreamBody(UpstreamResponses, req, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		input, _ := body["input"].([]any)
+		for _, item := range input {
+			entry, _ := item.(map[string]any)
+			if entry["type"] == "function_call_output" {
+				t.Fatalf("orphan function_call_output survived: %s", raw)
+			}
+		}
+	})
+}
+
+func TestNormalizeChatMessagesIsIdempotent(t *testing.T) {
+	cases := map[string][]ChatMessage{
+		"complete round": {
+			{Role: "user", Content: "run"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"t1","type":"function","function":{"name":"inspect","arguments":"{}"}}]`)},
+			{Role: "tool", ToolCallID: "t1", Content: "done"},
+		},
+		"orphan result": {
+			{Role: "tool", ToolCallID: "missing", Content: "old"},
+			{Role: "user", Content: "go"},
+		},
+		"incomplete round": {
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"t1","type":"function","function":{"name":"inspect","arguments":"{}"}},{"id":"t2","type":"function","function":{"name":"other","arguments":"{}"}}]`)},
+			{Role: "tool", ToolCallID: "t1", Content: "done"},
+			{Role: "user", Content: "go"},
+		},
+		"empty assistant": {
+			{Role: "user", Content: "hi"},
+			{Role: "assistant", Content: ""},
+			{Role: "assistant", Content: "   "},
+		},
+	}
+	for name, messages := range cases {
+		once := NormalizeChatMessages(messages)
+		twice := NormalizeChatMessages(once)
+		if !reflect.DeepEqual(once, twice) {
+			t.Fatalf("%s: normalization is not idempotent:\nonce=%+v\ntwice=%+v", name, once, twice)
+		}
+	}
+}

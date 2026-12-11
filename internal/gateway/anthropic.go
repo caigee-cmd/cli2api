@@ -66,6 +66,10 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicCompatibilityError(w, err)
 		return
 	}
+	// Keep the exact Messages body (after the optional thinking rectifier) for
+	// same-protocol adapters. A native relay must not rebuild the message list
+	// from ChatRequest, which drops cache_control, metadata, and unknown blocks.
+	execution.Context = executor.WithRawRequest(execution.Context, translate.ClientProtocolAnthropic, rectified)
 	releaseKey, ok := h.reserveKeySlot(r)
 	if !ok {
 		writeAnthropicKeyConcurrencyLimited(w)
@@ -89,7 +93,18 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		CachedTokens: result.CachedTokens, UsageSource: result.UsageSource, Credits: result.Credits,
 		ConsumedCredits: result.ConsumedCredits, Model: result.Model,
 	}, nil, result.AttemptCount, result.ReasoningLevel)
-	writeJSON(w, http.StatusOK, anthropicMessageResponse(execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), result.Content, result.Reasoning, decodeOpenAIToolCalls(result.ToolCalls), result.FinishReason, result.PromptTokens, result.CompletionTokens, result.CacheReadTokens, result.CacheWriteTokens))
+	if len(result.NativeAnthropicJSON) > 0 {
+		body := translate.RestoreAnthropicMessageToolNames(result.NativeAnthropicJSON, execution.ToolNames)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+		return
+	}
+	toolCalls := decodeOpenAIToolCalls(result.ToolCalls)
+	for i := range toolCalls {
+		toolCalls[i].Name = translate.RestoreToolCallName(toolCalls[i].Name, execution.ToolNames)
+	}
+	writeJSON(w, http.StatusOK, anthropicMessageResponse(execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), result.Content, result.Reasoning, toolCalls, result.FinishReason, result.PromptTokens, result.CompletionTokens, result.CacheReadTokens, result.CacheWriteTokens))
 }
 
 func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.Request, execution Execution) {
@@ -107,7 +122,13 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 		flusher.Flush()
 	}
 	writer := compatibilityStreamWriter(w)
-	stats, relayErr := RelayAnthropicStream(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model))
+	stats := StreamRelayStats{}
+	var relayErr error
+	if upstream.NativeAnthropic {
+		stats, relayErr = relayNativeAnthropicStream(writer, upstream.Response.Body, execution.ToolNames)
+	} else {
+		stats, relayErr = RelayAnthropicStreamWithToolNames(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.ToolNames)
+	}
 	status := streamLogStatus(relayErr, stats.SawDone, r.Context().Err() != nil)
 	h.recordStreamDiagnostic(execution.RequestID, upstream.Response, execution.Started, stats, relayErr, r.Context().Err())
 	ttfb := streamTTFB(execution.Started, upstream.TTFBMs, stats)
@@ -229,10 +250,16 @@ func anthropicStopReason(finishReason string, toolCalls []proxyToolCall) string 
 	if len(toolCalls) > 0 || finishReason == "tool_calls" {
 		return "tool_use"
 	}
-	if finishReason == "length" {
+	switch finishReason {
+	case "length":
 		return "max_tokens"
+	case "content_filter":
+		// Anthropic exposes a refusal stop reason; end_turn would make a
+		// filtered response look like a normal completion to clients.
+		return "refusal"
+	default:
+		return "end_turn"
 	}
-	return "end_turn"
 }
 
 // rectifySummary is a bounded, non-sensitive diagnostic header. It never

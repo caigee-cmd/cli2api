@@ -2,11 +2,14 @@ package custom
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -320,6 +323,199 @@ func TestClassify(t *testing.T) {
 	}
 	if got := Classify(502, "账户余额不足"); got.Kind != accounts.KindQuota {
 		t.Fatalf("a 5xx relayed as an empty balance: %+v", got)
+	}
+}
+
+func TestChatStreamFirstByteTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolOpenAI})
+	client.firstByteTimeout = 50 * time.Millisecond
+	_, _, err := client.ChatStream(context.Background(), accountID, chatRequest("gpt-4o"))
+	if !errors.Is(err, providers.ErrFirstByteTimeout) {
+		t.Fatalf("want first-byte timeout, got %v", err)
+	}
+}
+
+func TestChatStreamIdleBodyTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(200 * time.Millisecond)
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolOpenAI})
+	client.streamIdleTimeout = 50 * time.Millisecond
+	resp, _, err := client.ChatStream(context.Background(), accountID, chatRequest("gpt-4o"))
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if _, err := io.ReadAll(resp.Body); !errors.Is(err, providers.ErrFirstByteTimeout) {
+		t.Fatalf("want idle timeout, got %v", err)
+	}
+}
+
+func TestChatNonStreamTotalTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		time.Sleep(200 * time.Millisecond)
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolOpenAI})
+	client.nonStreamTimeout = 50 * time.Millisecond
+	client.streamIdleTimeout = 90 * time.Second
+	_, err := client.ChatNonStream(context.Background(), accountID, chatRequest("gpt-4o"))
+	if !errors.Is(err, providers.ErrNonStreamTimeout) {
+		t.Fatalf("want non-stream timeout, got %v", err)
+	}
+}
+
+func TestMessagesNonStreamRawReturnsAnthropicJSON(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":3}}`)
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolAnthropic})
+	raw := []byte(`{"model":"client-model","stream":false,"metadata":{"trace":"keep-me"},"messages":[{"role":"user","content":"hi"}]}`)
+	body, _, err := client.MessagesNonStreamRaw(context.Background(), accountID, raw, translate.ChatRequest{Model: "client-model", Protocol: "anthropic_messages"}, providers.RequestOptions{Model: "upstream-model"})
+	if err != nil {
+		t.Fatalf("native messages non-stream: %v", err)
+	}
+	if got["model"] != "upstream-model" || got["stream"] != false {
+		t.Fatalf("model/stream not rewritten: %+v", got)
+	}
+	if _, ok := got["metadata"].(map[string]any); !ok {
+		t.Fatalf("unknown top-level field dropped: %+v", got)
+	}
+	var message map[string]any
+	if err := json.Unmarshal(body, &message); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if message["type"] != "message" || message["id"] != "msg_1" {
+		t.Fatalf("response changed: %+v", message)
+	}
+}
+
+func TestMessagesStreamRawPreservesAnthropicBody(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolAnthropic})
+	raw := []byte(`{
+		"model":"client-model",
+		"stream":false,
+		"metadata":{"trace":"keep-me"},
+		"system":[{"type":"text","text":"rules","cache_control":{"type":"ephemeral"}}],
+		"tools":[{"name":"foo.bar","description":"x","input_schema":{"type":"object"}}],
+		"messages":[
+			{"role":"user","content":"go"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"foo.bar","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]}
+		]
+	}`)
+	resp, _, err := client.MessagesStreamRaw(context.Background(), accountID, raw, translate.ChatRequest{Model: "client-model", Protocol: "anthropic_messages"}, providers.RequestOptions{Model: "upstream-model"})
+	if err != nil {
+		t.Fatalf("native messages stream: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	if got["model"] != "upstream-model" || got["stream"] != true {
+		t.Fatalf("model/stream not rewritten: %+v", got)
+	}
+	if _, ok := got["metadata"].(map[string]any); !ok {
+		t.Fatalf("unknown top-level field dropped: %+v", got)
+	}
+	tools, _ := got["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("tools changed: %+v", tools)
+	}
+	tool, _ := tools[0].(map[string]any)
+	if tool["name"] != "foo_bar" {
+		t.Fatalf("tool name not sanitized: %+v", tool)
+	}
+	messages, _ := got["messages"].([]any)
+	message, _ := messages[1].(map[string]any)
+	parts, _ := message["content"].([]any)
+	part, _ := parts[0].(map[string]any)
+	if part["name"] != "foo_bar" {
+		t.Fatalf("historical tool_use name not sanitized: %+v", part)
+	}
+	if system, ok := got["system"].([]any); !ok || len(system) != 1 {
+		t.Fatalf("system cache_control dropped: %+v", got["system"])
+	}
+}
+
+func TestChatStreamRawPreservesOpenAIBody(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolOpenAI})
+	raw := []byte(`{
+		"model":"client-model",
+		"stream":false,
+		"stream_options":{"include_usage":true},
+		"metadata":{"trace":"keep-me"},
+		"messages":[
+			{"role":"developer","content":"rules"},
+			{"role":"user","content":[{"type":"text","text":"hi"},{"type":"custom_part","value":{"a":1}}]}
+		]
+	}`)
+	resp, _, err := client.ChatStreamRaw(context.Background(), accountID, raw, chatRequest("client-model"), providers.RequestOptions{Model: "upstream-model"})
+	if err != nil {
+		t.Fatalf("native stream: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	if got["model"] != "upstream-model" || got["stream"] != true {
+		t.Fatalf("model/stream not rewritten: %+v", got)
+	}
+	if _, ok := got["metadata"].(map[string]any); !ok {
+		t.Fatalf("unknown top-level field dropped: %+v", got)
+	}
+	if opts, ok := got["stream_options"].(map[string]any); !ok || opts["include_usage"] != true {
+		t.Fatalf("stream_options dropped: %+v", got)
+	}
+	messages, _ := got["messages"].([]any)
+	if len(messages) != 2 {
+		t.Fatalf("messages changed: %+v", messages)
+	}
+	first, _ := messages[0].(map[string]any)
+	if first["role"] != "system" {
+		t.Fatalf("developer role not normalized: %+v", first)
+	}
+	second, _ := messages[1].(map[string]any)
+	parts, _ := second["content"].([]any)
+	if len(parts) != 2 {
+		t.Fatalf("unknown content part dropped: %+v", second)
 	}
 }
 

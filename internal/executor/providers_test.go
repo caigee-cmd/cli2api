@@ -60,6 +60,39 @@ func TestInProcessProviderPinnedChatDoesNotTouchWorkers(t *testing.T) {
 	}
 }
 
+func TestInProcessProviderPanicFailsOver(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "p1", Provider: "panicprovider", Runtime: "in_process"})
+	pool.Upsert(Item{ID: "p2", Provider: "panicprovider", Runtime: "in_process"})
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "panicprovider", Chat: &fakePanicChat{}})
+
+	ex := NewChatExecutor(pool, "")
+	ex.Providers = registry
+	result, err := ex.ChatNonStream(context.Background(), translate.ChatRequest{
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "p1", "panicprovider")
+	if err != nil {
+		t.Fatalf("panic should fail over, got %v", err)
+	}
+	if result.Content != "OK" || result.AccountID != "p2" {
+		t.Fatalf("result=%+v, want p2 fallback", result)
+	}
+}
+
+type fakePanicChat struct{}
+
+func (f *fakePanicChat) ChatNonStream(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
+	if accountID == "p1" {
+		panic("adapter exploded")
+	}
+	return providers.ChatOutcome{Model: req.Model, Content: "OK", FinishReason: "stop"}, nil
+}
+
+func (f *fakePanicChat) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	return nil, providers.ResolvedChat{}, errors.New("not used")
+}
+
 func TestInProcessMixedCaseProviderExecutesRegisteredAdapter(t *testing.T) {
 	pool := NewPool(nil, nil)
 	pool.Upsert(Item{ID: "wb1", Provider: "WorkBuddy", Region: "CN", Runtime: "in_process"})

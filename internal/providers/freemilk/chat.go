@@ -91,7 +91,16 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 }
 
 func buildChatBody(req translate.ChatRequest, reasoning bool) (chatBody, string, error) {
-	messages, err := json.Marshal(req.Messages)
+	messages, err := json.Marshal(translate.NormalizeChatMessages(req.Messages))
+	if err != nil {
+		return chatBody{}, "", err
+	}
+	var wireMessages []any
+	if err := json.Unmarshal(messages, &wireMessages); err != nil {
+		return chatBody{}, "", err
+	}
+	translate.SanitizeOpenAIWireMessages(map[string]any{"messages": wireMessages})
+	messages, err = json.Marshal(wireMessages)
 	if err != nil {
 		return chatBody{}, "", err
 	}

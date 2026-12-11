@@ -167,6 +167,15 @@ func routeModel(model string) string {
 	return id
 }
 
+// isAutoModelName distinguishes the real catalog model named "auto" from an
+// empty model request. "auto" is advertised by providers that implement their
+// own selection (WorkBuddy), not a wildcard every account can serve; routing it
+// as a wildcard sent it to accounts whose adapter requires a concrete model and
+// produced errors such as "codearts model is required".
+func isAutoModelName(model string) bool {
+	return NormalizeModelName(model) == "auto"
+}
+
 func itemHasCatalogModel(item Item, want string) bool {
 	if want == "" || item.Models == nil {
 		return false
@@ -236,7 +245,13 @@ func itemCouldServeModel(item Item, publicModel string) bool {
 		return false
 	}
 	if target := item.ModelAliases[want]; target != "" {
-		want = routeModel(target)
+		target = routeModel(target)
+		// A dangling alias must not shadow the native id. If the account's
+		// catalog does not contain the target but does contain the public id,
+		// keep the public id and let the exact match below admit the account.
+		if target != "" && (item.Models == nil || itemHasCatalogModel(item, target) || itemHasProvenModel(item, target)) {
+			want = target
+		}
 	}
 	if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) {
 		return true
@@ -251,8 +266,13 @@ func itemModelAllowed(item Item, want string) bool {
 	if !item.ModelsRestricted {
 		return true
 	}
-	if target := item.ModelAliases[want]; target != "" {
-		want = routeModel(target)
+	if target := strings.TrimSpace(item.ModelAliases[want]); target != "" {
+		targetID := routeModel(target)
+		// A dangling alias must not make an otherwise enabled native model
+		// look disallowed. Follow the target only when it really exists here.
+		if targetID != "" && (item.Models == nil || itemHasCatalogModel(item, targetID) || itemHasProvenModel(item, targetID)) {
+			want = targetID
+		}
 	}
 	for _, model := range item.EnabledModels {
 		if CanonicalModelID(model) == want {
@@ -269,9 +289,40 @@ func AccountModelID(item Item, publicModel string) string {
 	want := routeModel(publicModel)
 	target := strings.TrimSpace(item.ModelAliases[want])
 	if target == "" {
+		if isAutoModelName(publicModel) {
+			return autoAccountModelID(item, publicModel)
+		}
 		return strings.TrimSpace(publicModel)
 	}
-	return target
+	// Only follow an alias whose target this account can actually serve. A
+	// dangling alias must not rewrite a valid native id into a model the
+	// account does not have; keep the client's native name and let the route
+	// fall through to the exact catalog match.
+	nativeTarget := routeModel(target)
+	if nativeTarget != "" && (item.Models == nil || itemHasCatalogModel(item, nativeTarget) || itemHasProvenModel(item, nativeTarget)) {
+		return target
+	}
+	if isAutoModelName(publicModel) {
+		return autoAccountModelID(item, publicModel)
+	}
+	return strings.TrimSpace(publicModel)
+}
+
+// autoAccountModelID keeps the literal "auto" only for accounts that advertise
+// it, and otherwise falls back to the first enabled catalog model. Providers
+// such as CodeArts require a concrete model name; forwarding "auto" to them
+// produced errors like "codearts model is required" while the request had a
+// perfectly valid account behind it.
+func autoAccountModelID(item Item, publicModel string) string {
+	if itemHasCatalogModel(item, "auto") || itemHasProvenModel(item, "auto") {
+		return "auto"
+	}
+	for _, model := range item.Models {
+		if native := strings.TrimSpace(model); native != "" {
+			return native
+		}
+	}
+	return strings.TrimSpace(publicModel)
 }
 
 // ItemHasModel reports whether this account can serve publicModel on a live
@@ -297,7 +348,10 @@ func itemHasModel(item Item, publicModel string) bool {
 		return false
 	}
 	if target := item.ModelAliases[want]; target != "" {
-		want = routeModel(target)
+		target = routeModel(target)
+		if target != "" && (item.Models == nil || itemHasCatalogModel(item, target) || itemHasProvenModel(item, target)) {
+			want = target
+		}
 	}
 	if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) {
 		return true
@@ -805,10 +859,16 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 	}
 	q.creditFloorDefault = p.defaultCreditFloor
 	q.percentFloorDefault = p.defaultPercentFloor
-	eligible := make([]int, 0, len(p.items))
-	for i, item := range p.items {
-		if routeMatches(item, q) {
-			eligible = append(eligible, i)
+	// One pass over the pool: routeMatches is the expensive predicate
+	// (provider/region/model/quota/cooldown), so do not build an index slice
+	// and then walk it again just to test readiness.
+	available := make([]Item, 0, len(p.items))
+	for _, item := range p.items {
+		if !routeMatches(item, q) {
+			continue
+		}
+		if !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
+			available = append(available, item)
 		}
 	}
 	if q.PreferAccount != "" {
@@ -838,13 +898,6 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 	}
 	// Candidates that are ready right now. Sorted by ID so the rotation
 	// cursor can resume from the previous pick even as the set changes.
-	available := make([]Item, 0, len(eligible))
-	for _, i := range eligible {
-		item := p.items[i]
-		if !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
-			available = append(available, item)
-		}
-	}
 	if len(available) == 0 {
 		// Nothing is ready right now. Distinguish the two failure modes so
 		// the caller does not dispatch a request that the worker is
