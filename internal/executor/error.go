@@ -108,16 +108,16 @@ func ClassifyError(err error) Classified {
 		}
 	}
 	if isTransportFailure(err) {
-		// The request never reached the upstream: a dial, TLS handshake, or
-		// reset failure says nothing about this account's credential, quota,
-		// or rate limit. Cooling it with the generic unavailable default (15s)
-		// just parks a healthy account, and in a single-account route one
-		// handshake timeout turns into "all accounts are cooling down" for
-		// every request that follows. Surface the transport failure and let
-		// the client retry; the account stays routable.
+		// The request never reached one upstream: a dial, TLS handshake, or
+		// reset failure says nothing about that account's credential, quota,
+		// or rate limit. Do not cool it down, but do try the remaining
+		// accounts: a per-account egress route or proxy can be broken while
+		// another account still works. The loop stops early only when the
+		// request itself is non-retryable, so an all-account transport outage
+		// still ends with a clean upstream_unreachable response.
 		return Classified{
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
-			Failover: false, Code: "upstream_unreachable", Type: "api_error",
+			Failover: true, Cooldown: 0, Code: "upstream_unreachable", Type: "api_error",
 			Message: err.Error(),
 		}
 	}

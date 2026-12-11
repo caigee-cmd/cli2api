@@ -57,7 +57,7 @@ func (h *Handler) HandleAggregationPreview(w http.ResponseWriter, r *http.Reques
 	}
 	agg := accounts.Aggregation{
 		ID: strings.TrimSpace(input.ID), Strategy: accounts.NormalizeAggregationStrategy(input.Strategy),
-		Document: string(input.Document), Enabled: true, AllowFallbacks: true, MaxAttempts: 3,
+		Document: string(input.Document), Enabled: true, AllowFallbacks: true, MaxAttempts: 0,
 	}
 	if agg.ID == "" {
 		agg.ID = "preview"

@@ -61,6 +61,55 @@ func TestDecodeChatResultFallsBackToPromptCacheHitTokens(t *testing.T) {
 	}
 }
 
+func TestChatNonStreamFailoverTriesEveryEligibleAccount(t *testing.T) {
+	var hits atomic.Int32
+	handlers := make([]*httptest.Server, 0, 6)
+	urls := make([]string, 0, 6)
+	ids := make([]string, 0, 6)
+	for i := 0; i < 6; i++ {
+		index := i
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if index < 5 {
+				w.Header().Set("X-Qoder-Error-Kind", "rate_limit")
+				w.Header().Set("X-Qoder-Failover", "1")
+				http.Error(w, `{"error":{"message":"too many requests","kind":"rate_limit"}}`, http.StatusTooManyRequests)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "qwen3.7-plus",
+				"choices": []map[string]any{{
+					"finish_reason": "stop",
+					"message":       map[string]any{"content": "OK"},
+				}},
+			})
+		}))
+		handlers = append(handlers, server)
+		urls = append(urls, server.URL)
+		ids = append(ids, fmt.Sprintf("a%d", i))
+	}
+	defer func() {
+		for _, server := range handlers {
+			server.Close()
+		}
+	}()
+	pool := NewPool(urls, ids)
+	ex := NewChatExecutor(pool, "")
+	got, err := ex.ChatNonStream(context.Background(), translate.ChatRequest{
+		Model:    "qwen3.7-plus",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Content != "OK" || got.AccountID != "a5" {
+		t.Fatalf("got %+v", got)
+	}
+	if hits.Load() != 6 {
+		t.Fatalf("tried %d accounts, want all 6", hits.Load())
+	}
+}
+
 func TestChatNonStreamFailoversRateLimit(t *testing.T) {
 	var hitsA atomic.Int32
 	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1136,7 +1185,7 @@ func TestAttemptsForHonorsRetryBudget(t *testing.T) {
 		t.Fatalf("attempt budget = %d", got)
 	}
 	ex.MaxAttempts = 0
-	if got := ex.attemptsFor("qoder", "global", "", nil, nil); got != 4 {
-		t.Fatalf("default attempt budget = %d", got)
+	if got := ex.attemptsFor("qoder", "global", "", nil, nil); got != 8 {
+		t.Fatalf("exhaustive attempt budget = %d, want 8", got)
 	}
 }

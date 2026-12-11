@@ -3,14 +3,34 @@ package custom
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
+)
+
+const (
+	// defaultCustomFirstByteTimeout bounds how long a custom endpoint may take
+	// before it sends response headers. Without this a dead relay keeps the
+	// request blocked forever because the adapter deliberately disables the
+	// http.Client total timeout for streaming.
+	defaultCustomFirstByteTimeout = 60 * time.Second
+	// defaultCustomStreamIdleTimeout bounds silence inside a stream. It resets
+	// on every byte received, so a long thinking response is not cut off; only
+	// a body that stops producing data fails over.
+	defaultCustomStreamIdleTimeout = 90 * time.Second
+	// defaultCustomNonStreamTimeout bounds the whole buffered call. ChatNonStream
+	// forces a stream and collects it, so a stuck body needs a separate deadline
+	// from the streaming path.
+	defaultCustomNonStreamTimeout = 15 * time.Minute
 )
 
 // Store is the persistence surface this adapter needs. It never imports
@@ -41,6 +61,13 @@ type Client struct {
 
 	transports proxyutil.TransportCache
 
+	// The three deadlines are resolved once at construction. They are separate
+	// because a streamed body must not inherit a total timeout, while a
+	// collected body must not be allowed to sit forever after the head.
+	firstByteTimeout  time.Duration
+	streamIdleTimeout time.Duration
+	nonStreamTimeout  time.Duration
+
 	mu       sync.Mutex
 	catalogs map[string]catalogCache
 }
@@ -54,8 +81,27 @@ func NewClient(store Store) *Client {
 				return http.ErrUseLastResponse
 			},
 		},
-		catalogs: map[string]catalogCache{},
+		firstByteTimeout:  durationFromEnv("CLI2API_CUSTOM_TTFB_MS", defaultCustomFirstByteTimeout, 5*time.Second),
+		streamIdleTimeout: durationFromEnv("CLI2API_CUSTOM_STREAM_IDLE_MS", defaultCustomStreamIdleTimeout, 10*time.Second),
+		nonStreamTimeout:  durationFromEnv("CLI2API_CUSTOM_NONSTREAM_TIMEOUT_MS", defaultCustomNonStreamTimeout, 30*time.Second),
+		catalogs:          map[string]catalogCache{},
 	}
+}
+
+func durationFromEnv(name string, fallback, floor time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	ms, err := strconv.Atoi(raw)
+	if err != nil || ms <= 0 {
+		return fallback
+	}
+	value := time.Duration(ms) * time.Millisecond
+	if value < floor {
+		return floor
+	}
+	return value
 }
 
 func (c *Client) globalProxy(ctx context.Context) (string, error) {
@@ -178,4 +224,89 @@ type classifier struct{}
 
 func (classifier) Classify(status int, body string) providers.ClassifiedError {
 	return Classify(status, body)
+}
+
+// doWithFirstByteTimeout sends req and returns once response headers arrive.
+// The deadline is cancelled when the head arrives; the body stays under the
+// parent request context. If the parent is cancelled first, the original
+// cancellation is returned so the executor does not cool a healthy account.
+func doWithFirstByteTimeout(client *http.Client, req *http.Request, timeout time.Duration) (*http.Response, error) {
+	if timeout <= 0 {
+		timeout = defaultCustomFirstByteTimeout
+	}
+	parent := req.Context()
+	ttfbCtx, cancelTTFB := context.WithCancel(parent)
+	timer := time.AfterFunc(timeout, cancelTTFB)
+	resp, err := client.Do(req.WithContext(ttfbCtx))
+	if err == nil {
+		timer.Stop()
+		resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancelTTFB}
+		return resp, nil
+	}
+	timer.Stop()
+	timedOut := parent.Err() == nil && ttfbCtx.Err() != nil
+	cancelTTFB()
+	if timedOut {
+		return nil, fmt.Errorf("%w: custom endpoint sent no response head within %s", providers.ErrFirstByteTimeout, timeout)
+	}
+	return nil, err
+}
+
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	if b.cancel != nil {
+		b.cancel()
+		b.cancel = nil
+	}
+	return err
+}
+
+// idleReadCloser turns a body that stops producing bytes into a first-byte
+// timeout. It is deliberately not a whole-stream deadline: a slow model may
+// stream for minutes as long as every read makes progress.
+type idleReadCloser struct {
+	rc       io.ReadCloser
+	timeout  time.Duration
+	timer    *time.Timer
+	timedOut atomic.Bool
+}
+
+func newIdleReadCloser(rc io.ReadCloser, timeout time.Duration) io.ReadCloser {
+	if rc == nil || timeout <= 0 {
+		return rc
+	}
+	body := &idleReadCloser{rc: rc, timeout: timeout}
+	body.timer = time.AfterFunc(timeout, func() {
+		body.timedOut.Store(true)
+		_ = rc.Close()
+	})
+	return body
+}
+
+func (b *idleReadCloser) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if n > 0 && b.timer != nil {
+		b.timer.Reset(b.timeout)
+	}
+	if err != nil {
+		if b.timer != nil {
+			b.timer.Stop()
+		}
+		if b.timedOut.Load() {
+			return n, fmt.Errorf("%w: custom endpoint stream was idle for %s", providers.ErrFirstByteTimeout, b.timeout)
+		}
+	}
+	return n, err
+}
+
+func (b *idleReadCloser) Close() error {
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	return b.rc.Close()
 }

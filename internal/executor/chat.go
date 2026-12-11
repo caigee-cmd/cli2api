@@ -302,9 +302,13 @@ func NewChatExecutor(pool *Pool, workerKey string) ChatExecutor {
 		pool = NewPool(nil, nil)
 	}
 	return ChatExecutor{
-		Pool:            pool,
-		WorkerKey:       strings.TrimSpace(workerKey),
-		MaxAttempts:     4,
+		Pool:      pool,
+		WorkerKey: strings.TrimSpace(workerKey),
+		// Zero means "every eligible account": the attempt loop is bounded by
+		// the candidate set, not by a fixed retry budget. A positive value is an
+		// explicit operator cap. Failover still stops early when the error is
+		// classified as non-retryable (invalid request, client cancellation).
+		MaxAttempts:     0,
 		SessionAffinity: NewSessionAffinity(defaultSessionAffinityTTL, defaultSessionAffinityCapacity),
 		HTTPClient: &http.Client{
 			Timeout: 120 * time.Second,
@@ -583,30 +587,41 @@ func coolingPickError(item Item, publicModel string, retryAfter time.Duration) e
 	}, nil)
 }
 
+// attemptsFor returns the number of distinct accounts this request may try.
+//
+// Zero (the default) means exhaustive failover: every eligible account is a
+// candidate. A positive MaxAttempts is an explicit operator cap. The upper bound
+// only protects the process from a pathological pool; it is not a policy that
+// silently drops healthy accounts in normal deployments.
 func (e ChatExecutor) attemptsFor(providerFilter, regionFilter, publicModel string, allowed []string, predicate func(Item) bool, resolver ...func(Item) string) int {
 	var resolve func(Item) string
 	if len(resolver) > 0 {
 		resolve = resolver[0]
 	}
 	maxAttempts := e.MaxAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = 4
+	if maxAttempts < 0 {
+		maxAttempts = 0
 	}
-	if maxAttempts > 64 {
-		maxAttempts = 64
+	if maxAttempts > maxExhaustiveAttempts {
+		maxAttempts = maxExhaustiveAttempts
 	}
 	if e.Pool != nil {
 		query := e.routeQuery("", providerFilter, regionFilter, publicModel, allowed, nil, predicate)
 		query.ModelResolver = resolve
 		if n := e.Pool.LenRoute(query); n > 0 {
-			if n > maxAttempts {
-				return maxAttempts
+			if maxAttempts <= 0 || n < maxAttempts {
+				return n
 			}
-			return n
+			return maxAttempts
 		}
 	}
 	return 1
 }
+
+// maxExhaustiveAttempts is a safety ceiling for a single request, not a routing
+// budget. Personal deployments are far below it; a pathological pool still
+// cannot turn one request into an unbounded loop.
+const maxExhaustiveAttempts = 256
 
 func pinRegion(current, next string) string {
 	if current != "" {
@@ -1031,11 +1046,24 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 	var tierBudget int
 	if aggPlan != nil {
 		attempts = aggPlan.MaxAttempts
-		if attempts <= 0 {
-			attempts = 1
-		}
 		if !aggPlan.AllowFallbacks {
 			attempts = 1
+		} else if attempts <= 0 {
+			// Zero is the exhaustive policy: try every account that can serve
+			// this logical route. It is the default for new dispatch groups.
+			attempts = 1
+			if e.Pool != nil {
+				query := e.routeQuery("", providerFilter, regionFilter, req.Model, allowed, nil, nil, aggPlan)
+				if n := e.Pool.LenRoute(query); n > 0 {
+					attempts = n
+				}
+			}
+			if aggPlan.Strategy == accounts.AggregationPriority {
+				// Do not exclude sibling accounts inside a tier before the
+				// overall exhaustive budget is spent; the route may still be
+				// refused by every member and only then should it fail.
+				tierBudget = attempts
+			}
 		} else if aggPlan.Strategy == accounts.AggregationPriority {
 			// LiteLLM-style ordered fallback: each order tier gets its own
 			// retry budget before escalating to the next tier. A global budget

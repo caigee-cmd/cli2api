@@ -344,6 +344,10 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 }
 
 func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model string) (StreamRelayStats, error) {
+	return RelayAnthropicStreamWithToolNames(writer, body, requestID, model, nil)
+}
+
+func RelayAnthropicStreamWithToolNames(writer io.Writer, body io.Reader, requestID, model string, toolNames map[string]string) (StreamRelayStats, error) {
 	messageID := "msg_" + requestID
 	if err := writeSSEEvent(writer, "message_start", map[string]any{"type": "message_start", "message": map[string]any{
 		"id": messageID, "type": "message", "role": "assistant", "model": model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil,
@@ -449,7 +453,7 @@ func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model str
 					if callID == "" {
 						callID = fmt.Sprintf("toolu_%s_%d", requestID, index)
 					}
-					if err := writeSSEEvent(writer, "content_block_start", map[string]any{"type": "content_block_start", "index": blockIndex, "content_block": map[string]any{"type": "tool_use", "id": callID, "name": delta.Function.Name, "input": map[string]any{}}}); err != nil {
+					if err := writeSSEEvent(writer, "content_block_start", map[string]any{"type": "content_block_start", "index": blockIndex, "content_block": map[string]any{"type": "tool_use", "id": callID, "name": translate.RestoreToolCallName(delta.Function.Name, toolNames), "input": map[string]any{}}}); err != nil {
 						return err
 					}
 					exists = true

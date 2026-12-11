@@ -85,7 +85,7 @@ export function ModelPoolEditorPage() {
   const [enabledFlag, setEnabledFlag] = useState(true)
   const [strategy, setStrategy] = useState('priority')
   const [allowFallbacks, setAllowFallbacks] = useState(true)
-  const [maxAttempts, setMaxAttempts] = useState(3)
+  const [maxAttempts, setMaxAttempts] = useState(0)
   const [contextLength, setContextLength] = useState(0)
   const [maxOutput, setMaxOutput] = useState(0)
   const [reasoningOptions, setReasoningOptions] = useState<string[]>([])
@@ -112,7 +112,7 @@ export function ModelPoolEditorPage() {
     setEnabledFlag(record?.enabled ?? true)
     setStrategy(record?.strategy || 'priority')
     setAllowFallbacks(record?.allow_fallbacks ?? true)
-    setMaxAttempts(record?.max_attempts || 3)
+    setMaxAttempts(record?.max_attempts ?? 0)
     setContextLength(record?.context_length ?? 0)
     setMaxOutput(record?.max_output_tokens ?? 0)
     setReasoningOptions(record?.reasoning_options ?? [])
@@ -217,7 +217,7 @@ export function ModelPoolEditorPage() {
     if (!name.trim()) return t('modelPoolNameRequired')
     const issue = validatePipeline(doc, selfId)
     if (issue) return t(ISSUE_KEY[issue])
-    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 64) return t('modelPoolAttemptsInvalid')
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 0 || maxAttempts > 64) return t('modelPoolAttemptsInvalid')
     if (!Number.isInteger(contextLength) || contextLength < 0 || (contextLength > 0 && contextLength < 1024)) return t('modelPoolCapabilitiesInvalid')
     if (!Number.isInteger(maxOutput) || maxOutput < 0 || (maxOutput > 0 && maxOutput < 1024) || (contextLength > 0 && maxOutput > contextLength)) {
       return t('modelPoolCapabilitiesInvalid')
@@ -388,7 +388,7 @@ export function ModelPoolEditorPage() {
               strategyTitle={t(`modelPoolStrategy_${strategy}`)}
               strategyLine={t('modelPoolStrategyNote')}
               strategyChips={[
-                { text: allowFallbacks ? t('modelPoolFailoverOn', { count: maxAttempts }) : t('modelPoolFailoverOff'), tone: 'plain' },
+                { text: allowFallbacks ? (maxAttempts > 0 ? t('modelPoolFailoverOn', { count: maxAttempts }) : t('modelPoolFailoverOnAll')) : t('modelPoolFailoverOff'), tone: 'plain' },
                 { text: t('modelPoolSeatCount', { count: doc.steps.length }), tone: 'plain' },
               ]}
               requestTitle={name.trim() || (isNew ? (modelId.trim() || t('modelPoolEntryDetail')) : routeId)}
@@ -476,7 +476,7 @@ export function ModelPoolEditorPage() {
                   <Field label={t('modelPoolFailover')}>
                     <div className="flex flex-wrap items-center gap-3">
                       <CompactSwitch isSelected={allowFallbacks} ariaLabel={t('modelPoolFailover')} onChange={setAllowFallbacks} isDisabled={busy} />
-                      <NumberField value={maxAttempts} onChange={(value) => setMaxAttempts(value ?? 3)} minValue={1} maxValue={64} isDisabled={busy || !allowFallbacks}>
+                      <NumberField value={maxAttempts} onChange={(value) => setMaxAttempts(value ?? 0)} minValue={0} maxValue={64} isDisabled={busy || !allowFallbacks}>
                         <NumberField.Group>
                           <NumberField.DecrementButton />
                           <NumberField.Input aria-label={t('modelPoolMaxAttempts')} />

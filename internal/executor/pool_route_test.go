@@ -124,6 +124,29 @@ func TestCrossProviderRoundRobinDoesNotLatchRegion(t *testing.T) {
 // value is the real model on this account. Mapping A to B means "a request
 // for A is served by real model B"; it does not rename A, and a request for
 // B still reaches the account's real B (or another account that really has B).
+// A dangling alias must not turn a valid native id into "model not found".
+func TestDanglingAliasFallsBackToNativeModel(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{
+		ID: "a1", Provider: "qoder",
+		Models:           []string{"native-real"},
+		ModelsRestricted: true,
+		EnabledModels:    []string{"native-real"},
+		ModelAliases:     map[string]string{"native-real": "missing-target"},
+	})
+	item, ok := p.PickRoute(RouteQuery{PublicModel: "native-real"})
+	if !ok || item.ID != "a1" {
+		t.Fatalf("native model must stay routable when its alias target is missing: %+v ok=%v", item, ok)
+	}
+	if got := AccountModelID(item, "native-real"); got != "native-real" {
+		t.Fatalf("dangling alias rewrite = %q, want the native id", got)
+	}
+	// The alias itself still cannot invent a model the account does not have.
+	if _, ok := p.PickRoute(RouteQuery{PublicModel: "missing-target"}); ok {
+		t.Fatal("a dangling alias must not create a ghost route")
+	}
+}
+
 func TestAccountAliasDirectionIsPublicToReal(t *testing.T) {
 	p := NewPool(nil, nil)
 	p.Upsert(Item{

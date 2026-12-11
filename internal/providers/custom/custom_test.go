@@ -2,11 +2,13 @@ package custom
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -320,6 +322,62 @@ func TestClassify(t *testing.T) {
 	}
 	if got := Classify(502, "账户余额不足"); got.Kind != accounts.KindQuota {
 		t.Fatalf("a 5xx relayed as an empty balance: %+v", got)
+	}
+}
+
+func TestChatStreamFirstByteTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolOpenAI})
+	client.firstByteTimeout = 50 * time.Millisecond
+	_, _, err := client.ChatStream(context.Background(), accountID, chatRequest("gpt-4o"))
+	if !errors.Is(err, providers.ErrFirstByteTimeout) {
+		t.Fatalf("want first-byte timeout, got %v", err)
+	}
+}
+
+func TestChatStreamIdleBodyTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		time.Sleep(200 * time.Millisecond)
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolOpenAI})
+	client.streamIdleTimeout = 50 * time.Millisecond
+	resp, _, err := client.ChatStream(context.Background(), accountID, chatRequest("gpt-4o"))
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if _, err := io.ReadAll(resp.Body); !errors.Is(err, providers.ErrFirstByteTimeout) {
+		t.Fatalf("want idle timeout, got %v", err)
+	}
+}
+
+func TestChatNonStreamTotalTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		time.Sleep(200 * time.Millisecond)
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolOpenAI})
+	client.nonStreamTimeout = 50 * time.Millisecond
+	client.streamIdleTimeout = 50 * time.Millisecond
+	_, err := client.ChatNonStream(context.Background(), accountID, chatRequest("gpt-4o"))
+	if !errors.Is(err, providers.ErrFirstByteTimeout) {
+		t.Fatalf("want non-stream timeout, got %v", err)
 	}
 }
 

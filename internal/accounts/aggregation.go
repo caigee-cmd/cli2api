@@ -226,8 +226,11 @@ func normalizeAggregationMembers(members []AggregationMember) ([]AggregationMemb
 }
 
 func normalizeAggregationMaxAttempts(value int) int {
+	// Zero means "try every candidate". A positive value is an explicit
+	// operator cap; the hard ceiling keeps a malformed value from turning the
+	// request loop unbounded.
 	if value <= 0 {
-		return 3
+		return 0
 	}
 	if value > 64 {
 		return 64

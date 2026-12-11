@@ -1,6 +1,8 @@
 package translate
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -13,6 +15,207 @@ const defaultToolParameters = `{"type":"object","properties":{}}`
 type ResponseToolName struct {
 	Namespace string
 	Name      string
+}
+
+// SanitizeChatToolNames rewrites every declared function name to the portable
+// upstream alphabet: letters, digits, underscore and dash, at most 64 bytes.
+// Some upstreams (CodeArts InferHub, for example) reject a dotted or slashed
+// function name with a 400 before the model ever sees the request.
+//
+// The returned map is safe-name -> client-visible original. It is request-local
+// and must be applied to the response, never stored or sent upstream. An empty
+// map means every name already fit.
+func SanitizeChatToolNames(req *ChatRequest) map[string]string {
+	if req == nil || emptyJSON(req.Tools) {
+		return nil
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(req.Tools, &items) != nil {
+		return nil
+	}
+	used := map[string]string{}
+	reverse := map[string]string{}
+	rewrite := func(name string) string {
+		original := strings.TrimSpace(name)
+		if original == "" {
+			return name
+		}
+		safe := uniqueToolName(original, used)
+		if safe != original {
+			reverse[safe] = original
+		}
+		return safe
+	}
+	out := make([]json.RawMessage, 0, len(items))
+	for _, item := range items {
+		out = append(out, rewriteToolObject(item, rewrite))
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return nil
+	}
+	req.Tools = encoded
+	if !emptyJSON(req.ToolChoice) {
+		if rewritten := rewriteToolObject(req.ToolChoice, rewrite); string(rewritten) != string(req.ToolChoice) {
+			req.ToolChoice = rewritten
+		}
+	}
+	if len(reverse) == 0 {
+		return nil
+	}
+	return reverse
+}
+
+// RestoreToolCallName maps an upstream-safe function name back to the name the
+// client declared. Unknown names pass through unchanged.
+func RestoreToolCallName(name string, names map[string]string) string {
+	if len(names) == 0 {
+		return name
+	}
+	if original, ok := names[name]; ok {
+		return original
+	}
+	return name
+}
+
+// RestoreToolCallNames rewrites function names inside a Chat Completions
+// tool_calls payload. It accepts either the usual array or a single object and
+// preserves every member it does not own.
+func RestoreToolCallNames(raw json.RawMessage, names map[string]string) json.RawMessage {
+	if len(names) == 0 || emptyJSON(raw) {
+		return raw
+	}
+	var array []json.RawMessage
+	if json.Unmarshal(raw, &array) == nil {
+		out := make([]json.RawMessage, 0, len(array))
+		for _, item := range array {
+			out = append(out, restoreToolCallObject(item, names))
+		}
+		encoded, err := json.Marshal(out)
+		if err != nil {
+			return raw
+		}
+		return encoded
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) == nil {
+		return restoreToolCallObject(raw, names)
+	}
+	return raw
+}
+
+func restoreToolCallObject(raw json.RawMessage, names map[string]string) json.RawMessage {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil {
+		return raw
+	}
+	if fnRaw, ok := object["function"]; ok {
+		var function map[string]json.RawMessage
+		if json.Unmarshal(fnRaw, &function) == nil {
+			if name := rawMapString(function, "name"); name != "" {
+				if original, exists := names[name]; exists {
+					function["name"] = mustJSONString(original)
+					if encoded, err := json.Marshal(function); err == nil {
+						object["function"] = encoded
+					}
+				}
+			}
+		}
+	}
+	if name := rawMapString(object, "name"); name != "" {
+		if original, exists := names[name]; exists {
+			object["name"] = mustJSONString(original)
+		}
+	}
+	encoded, err := json.Marshal(object)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func rewriteToolObject(raw json.RawMessage, rewrite func(string) string) json.RawMessage {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil {
+		return raw
+	}
+	typ := strings.ToLower(strings.TrimSpace(rawMapString(object, "type")))
+	if fnRaw, ok := object["function"]; ok {
+		var function map[string]json.RawMessage
+		if json.Unmarshal(fnRaw, &function) == nil {
+			if name := rawMapString(function, "name"); name != "" {
+				function["name"] = mustJSONString(rewrite(name))
+				if encoded, err := json.Marshal(function); err == nil {
+					object["function"] = encoded
+				}
+			}
+		}
+	}
+	if typ == "function" || typ == "custom" || (typ == "" && rawMapString(object, "name") != "") {
+		if name := rawMapString(object, "name"); name != "" {
+			object["name"] = mustJSONString(rewrite(name))
+		}
+	}
+	if nested, ok := object["tools"]; ok {
+		var children []json.RawMessage
+		if json.Unmarshal(nested, &children) == nil {
+			out := make([]json.RawMessage, 0, len(children))
+			for _, child := range children {
+				out = append(out, rewriteToolObject(child, rewrite))
+			}
+			if encoded, err := json.Marshal(out); err == nil {
+				object["tools"] = encoded
+			}
+		}
+	}
+	encoded, err := json.Marshal(object)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func uniqueToolName(original string, used map[string]string) string {
+	safe := safeToolName(original)
+	if previous, ok := used[safe]; !ok || previous == original {
+		used[safe] = original
+		return safe
+	}
+	sum := sha256.Sum256([]byte(original))
+	suffix := "_" + hex.EncodeToString(sum[:6])
+	base := safe
+	if len(base)+len(suffix) > 64 {
+		base = base[:64-len(suffix)]
+	}
+	candidate := base + suffix
+	used[candidate] = original
+	return candidate
+}
+
+func safeToolName(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	safe := b.String()
+	if safe == "" {
+		safe = "tool"
+	}
+	if len(safe) > 64 {
+		sum := sha256.Sum256([]byte(name))
+		safe = safe[:55] + "_" + hex.EncodeToString(sum[:4])
+	}
+	return safe
+}
+
+func mustJSONString(value string) json.RawMessage {
+	encoded, _ := json.Marshal(value)
+	return encoded
 }
 
 // responseToolNames records actual declarations, rather than guessing identity

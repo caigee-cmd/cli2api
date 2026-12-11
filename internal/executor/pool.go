@@ -236,7 +236,13 @@ func itemCouldServeModel(item Item, publicModel string) bool {
 		return false
 	}
 	if target := item.ModelAliases[want]; target != "" {
-		want = routeModel(target)
+		target = routeModel(target)
+		// A dangling alias must not shadow the native id. If the account's
+		// catalog does not contain the target but does contain the public id,
+		// keep the public id and let the exact match below admit the account.
+		if target != "" && (item.Models == nil || itemHasCatalogModel(item, target) || itemHasProvenModel(item, target)) {
+			want = target
+		}
 	}
 	if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) {
 		return true
@@ -251,8 +257,13 @@ func itemModelAllowed(item Item, want string) bool {
 	if !item.ModelsRestricted {
 		return true
 	}
-	if target := item.ModelAliases[want]; target != "" {
-		want = routeModel(target)
+	if target := strings.TrimSpace(item.ModelAliases[want]); target != "" {
+		targetID := routeModel(target)
+		// A dangling alias must not make an otherwise enabled native model
+		// look disallowed. Follow the target only when it really exists here.
+		if targetID != "" && (item.Models == nil || itemHasCatalogModel(item, targetID) || itemHasProvenModel(item, targetID)) {
+			want = targetID
+		}
 	}
 	for _, model := range item.EnabledModels {
 		if CanonicalModelID(model) == want {
@@ -271,7 +282,15 @@ func AccountModelID(item Item, publicModel string) string {
 	if target == "" {
 		return strings.TrimSpace(publicModel)
 	}
-	return target
+	// Only follow an alias whose target this account can actually serve. A
+	// dangling alias must not rewrite a valid native id into a model the
+	// account does not have; keep the client's native name and let the route
+	// fall through to the exact catalog match.
+	nativeTarget := routeModel(target)
+	if nativeTarget != "" && (item.Models == nil || itemHasCatalogModel(item, nativeTarget) || itemHasProvenModel(item, nativeTarget)) {
+		return target
+	}
+	return strings.TrimSpace(publicModel)
 }
 
 // ItemHasModel reports whether this account can serve publicModel on a live
@@ -297,7 +316,10 @@ func itemHasModel(item Item, publicModel string) bool {
 		return false
 	}
 	if target := item.ModelAliases[want]; target != "" {
-		want = routeModel(target)
+		target = routeModel(target)
+		if target != "" && (item.Models == nil || itemHasCatalogModel(item, target) || itemHasProvenModel(item, target)) {
+			want = target
+		}
 	}
 	if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) {
 		return true

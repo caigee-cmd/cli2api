@@ -3,6 +3,8 @@ package custom
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -20,9 +22,13 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	// The head can arrive and the body then stall. Bound silence, not total
+	// duration, so a long but progressing stream is unaffected.
+	upstream.Body = newIdleReadCloser(upstream.Body, c.streamIdleTimeout)
 	if protocol == translate.UpstreamOpenAI {
 		normalized, err := ensureChatSSE(upstream, model)
 		if err != nil {
+			upstream.Body.Close()
 			return nil, providers.ResolvedChat{}, err
 		}
 		return normalized, providers.ResolvedChat{}, nil
@@ -48,14 +54,29 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 // ChatNonStream forces a stream and collects it, so usage and tool-call
 // assembly share one path across all three upstream protocols.
 func (c *Client) ChatNonStream(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
-	upstream, protocol, model, err := c.doChat(ctx, accountID, req)
+	parent := ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	attemptCtx := parent
+	cancel := func() {}
+	if c.nonStreamTimeout > 0 {
+		attemptCtx, cancel = context.WithTimeout(parent, c.nonStreamTimeout)
+	}
+	defer cancel()
+	upstream, protocol, model, err := c.doChat(attemptCtx, accountID, req)
 	if err != nil {
+		if attemptCtx.Err() == context.DeadlineExceeded && (parent == nil || parent.Err() == nil) {
+			return providers.ChatOutcome{}, fmt.Errorf("%w: custom endpoint did not finish within %s", providers.ErrFirstByteTimeout, c.nonStreamTimeout)
+		}
 		return providers.ChatOutcome{}, err
 	}
+	upstream.Body = newIdleReadCloser(upstream.Body, c.streamIdleTimeout)
 	var reader io.Reader
 	if protocol == translate.UpstreamOpenAI {
 		normalized, err := ensureChatSSE(upstream, model)
 		if err != nil {
+			upstream.Body.Close()
 			return providers.ChatOutcome{}, err
 		}
 		defer normalized.Body.Close()
@@ -74,6 +95,9 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	}
 	outcome, err := collectChatSSE(reader, model)
 	if err != nil {
+		if attemptCtx.Err() == context.DeadlineExceeded && (parent == nil || parent.Err() == nil) {
+			return providers.ChatOutcome{}, fmt.Errorf("%w: custom endpoint did not finish within %s", providers.ErrFirstByteTimeout, c.nonStreamTimeout)
+		}
 		return providers.ChatOutcome{}, err
 	}
 	outcome.UsageSource = "upstream"
@@ -123,8 +147,11 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if err != nil {
 		return nil, "", "", err
 	}
-	resp, err := client.Do(httpReq)
+	resp, err := doWithFirstByteTimeout(client, httpReq, c.firstByteTimeout)
 	if err != nil {
+		if errors.Is(err, providers.ErrFirstByteTimeout) {
+			return nil, "", "", err
+		}
 		return nil, "", "", &providers.Error{Kind: accounts.KindUnavailable, Status: http.StatusBadGateway, Message: err.Error()}
 	}
 	if resp.StatusCode >= 300 {

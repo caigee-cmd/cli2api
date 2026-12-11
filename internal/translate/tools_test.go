@@ -8,6 +8,71 @@ import (
 
 const namespaceTestTools = `[{"type":"namespace","name":"mcp__fastctx","tools":[{"type":"function","name":"glob","parameters":{"type":"object"}}]}]`
 
+func TestSanitizeChatToolNamesRewritesInvalidUpstreamNames(t *testing.T) {
+	req := ChatRequest{Tools: json.RawMessage(`[
+		{"type":"function","function":{"name":"foo.bar","parameters":{"type":"object"}}},
+		{"type":"function","function":{"name":"foo/bar","parameters":{"type":"object"}}},
+		{"type":"function","function":{"name":"foo:bar","parameters":{"type":"object"}}},
+		{"type":"function","function":{"name":"ok_name-1","parameters":{"type":"object"}}}
+	]`), ToolChoice: json.RawMessage(`{"type":"function","function":{"name":"foo.bar"}}`)}
+	names := SanitizeChatToolNames(&req)
+	if len(names) != 3 {
+		t.Fatalf("reverse map = %v, want 3 changed names", names)
+	}
+	var tools []struct {
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(req.Tools, &tools); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range tools {
+		for _, r := range tool.Function.Name {
+			if !(r == '_' || r == '-' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+				t.Fatalf("unsafe upstream name %q", tool.Function.Name)
+			}
+		}
+		if len(tool.Function.Name) > 64 {
+			t.Fatalf("name too long: %q", tool.Function.Name)
+		}
+	}
+	if string(req.ToolChoice) == "" || !strings.Contains(string(req.ToolChoice), `"function"`) {
+		t.Fatalf("tool_choice not rewritten: %s", req.ToolChoice)
+	}
+	if got := RestoreToolCallName("foo_bar", names); got != "foo.bar" && got != "foo/bar" && got != "foo:bar" {
+		t.Fatalf("restore = %q", got)
+	}
+}
+
+func TestSanitizeChatToolNamesCollisionIsStable(t *testing.T) {
+	req := ChatRequest{Tools: json.RawMessage(`[
+		{"type":"function","function":{"name":"a.b"}},
+		{"type":"function","function":{"name":"a/b"}}
+	]`)}
+	names := SanitizeChatToolNames(&req)
+	if len(names) != 2 {
+		t.Fatalf("collision must produce two reverse entries: %v", names)
+	}
+	for safe, original := range names {
+		if RestoreToolCallName(safe, names) != original {
+			t.Fatalf("round trip failed for %q", safe)
+		}
+	}
+}
+
+func TestRestoreToolCallNamesKeepsUnknownMembers(t *testing.T) {
+	raw := json.RawMessage(`[{"id":"call_1","type":"function","function":{"name":"foo_bar","arguments":"{}"},"extra":1}]`)
+	got := RestoreToolCallNames(raw, map[string]string{"foo_bar": "foo.bar"})
+	var calls []map[string]any
+	if err := json.Unmarshal(got, &calls); err != nil {
+		t.Fatal(err)
+	}
+	if calls[0]["function"].(map[string]any)["name"] != "foo.bar" || calls[0]["extra"].(float64) != 1 {
+		t.Fatalf("restored = %s", got)
+	}
+}
+
 func TestResponsesNamespaceMappingMatchesNormalization(t *testing.T) {
 	for _, raw := range []string{
 		`[{"type":" NAMESPACE ","name":" mcp__fastctx ","tools":[{"type":" FUNCTION ","function":{"name":"glob"}}]}]`,

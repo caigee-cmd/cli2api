@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
@@ -288,14 +289,22 @@ func ProviderModelEntry(model providers.ModelInfo, provider string) map[string]a
 // contributes every model of its provider and region. Enabled IDs are the
 // canonical form stored by NormalizeAccountRouting.
 type AccountModelAllow struct {
+	AccountID        string
 	Provider         string
 	Region           string
 	ModelsRestricted bool
 	EnabledModels    []string
+	// Models is the last successful account catalog snapshot. Nil means
+	// unknown (fail open); a non-nil empty slice means a known empty catalog.
+	Models   []string
+	ModelsAt time.Time
 	// Aliases maps a client-facing canonical name onto the canonical catalog
 	// model this account rewrites it to. The public list keeps an alias only
 	// when some granted account both defines it and may serve its target.
 	Aliases map[string]string
+	// ProvenModels are models this account has actually served. They stay
+	// discoverable when the provider's next catalog snapshot is incomplete.
+	ProvenModels []string
 }
 
 // ModelServedByAccounts reports whether at least one account the caller can
@@ -351,6 +360,69 @@ func ModelServedByAccounts(entry map[string]any, identity auth.Identity, pool []
 		}
 	}
 	return false
+}
+
+// EnsureProvenModels keeps a model that an account has actually served in the
+// public catalog even when the provider's latest Models snapshot omitted it.
+// The provider catalog is still the primary source; this is the coverage net
+// for the same reason ProvenModels exists in the executor.
+func EnsureProvenModels(models []map[string]any, pool []AccountModelAllow) []map[string]any {
+	if len(pool) == 0 {
+		return models
+	}
+	existing := make(map[string]bool, len(models))
+	global := make(map[string]bool, len(models))
+	for _, model := range models {
+		id, _ := model["id"].(string)
+		key := modelAllowKey(id)
+		if key == "" {
+			continue
+		}
+		provider := modelEntryProvider(model)
+		if provider != "" {
+			existing[provider+"@"+key] = true
+		} else {
+			global[key] = true
+		}
+	}
+	extra := make([]map[string]any, 0)
+	seen := make(map[string]bool)
+	for _, account := range pool {
+		provider := accounts.NormalizeProviderFamily(account.Provider)
+		if provider == "" {
+			continue
+		}
+		for _, model := range account.ProvenModels {
+			key := accounts.CanonicalModelID(model)
+			if key == "" || key == "auto" {
+				continue
+			}
+			if account.ModelsRestricted && !accountServesModel(account, key) {
+				continue
+			}
+			dedupeKey := provider + "@" + key
+			if existing[dedupeKey] || global[key] || seen[dedupeKey] {
+				continue
+			}
+			seen[dedupeKey] = true
+			entry := map[string]any{
+				"id":           key,
+				"display_name": key,
+				"provider":     provider,
+				"owned_by":     provider,
+				"proven":       true,
+			}
+			AddModelRegion(entry, account.Region)
+			extra = append(extra, entry)
+		}
+	}
+	if len(extra) == 0 {
+		return models
+	}
+	out := make([]map[string]any, 0, len(models)+len(extra))
+	out = append(out, models...)
+	out = append(out, extra...)
+	return out
 }
 
 // ExpandModelAliases appends one public entry for every account alias whose
@@ -542,14 +614,46 @@ func accountServesRegion(accountRegion string, entryRegions []string) bool {
 }
 
 func accountServesModel(account AccountModelAllow, modelKey string) bool {
+	target, hasAlias := account.Aliases[modelKey]
+	if hasAlias && strings.TrimSpace(target) != "" {
+		targetID := accounts.CanonicalModelID(target)
+		// Follow an alias only when this account can really serve its target.
+		// A dangling target must not hide the native id the catalog advertises.
+		if accountCanServeID(account, targetID) {
+			modelKey = targetID
+		}
+	}
 	if !account.ModelsRestricted {
 		return true
 	}
-	if target := account.Aliases[modelKey]; target != "" {
-		modelKey = target
+	return accountCanServeID(account, modelKey)
+}
+
+// accountCanServeID is the model-list counterpart of the executor's catalog
+// check. A restricted account is limited by its enabled/proven sets; an
+// unrestricted account with an unknown (nil) snapshot stays fail-open, while a
+// known snapshot has to contain the id or a previous success to prove it.
+func accountCanServeID(account AccountModelAllow, id string) bool {
+	if id == "" {
+		return false
 	}
-	for _, enabled := range account.EnabledModels {
-		if enabled == modelKey {
+	if account.ModelsRestricted {
+		for _, enabled := range account.EnabledModels {
+			if accounts.CanonicalModelID(enabled) == id {
+				return true
+			}
+		}
+	}
+	if account.Models == nil {
+		return !account.ModelsRestricted
+	}
+	for _, model := range account.Models {
+		if accounts.CanonicalModelID(model) == id {
+			return true
+		}
+	}
+	for _, proven := range account.ProvenModels {
+		if accounts.CanonicalModelID(proven) == id {
 			return true
 		}
 	}

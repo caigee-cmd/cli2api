@@ -152,7 +152,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				flusher.Flush()
 			}
 		}
-		stats, relayErr := RelayOpenAIStream(w, upstream.Response.Body)
+		stats, relayErr := RelayOpenAIStreamWithToolNames(w, upstream.Response.Body, execution.ToolNames)
 		status := streamLogStatus(relayErr, stats.SawDone, r.Context().Err() != nil)
 		h.recordStreamDiagnostic(requestID, upstream.Response, started, stats, relayErr, r.Context().Err())
 		ttfb := upstream.TTFBMs
@@ -198,6 +198,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	if publicModel != "" {
 		res.Model = publicModel
 	}
+	res.ToolCalls = translate.RestoreToolCallNames(res.ToolCalls, execution.ToolNames)
 	h.finishRequestLog(requestID, started, req, publicModel, res.AccountID, firstNonEmpty(res.Provider, providerFilter), res.Routing, accounts.RequestStatusOK, 0, &StreamRelayStats{
 		PromptTokens: ptrInt(res.PromptTokens), CompletionTokens: ptrInt(res.CompletionTokens),
 		CacheReadTokens: res.CacheReadTokens, CacheWriteTokens: res.CacheWriteTokens,

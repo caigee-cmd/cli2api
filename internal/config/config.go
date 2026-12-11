@@ -72,14 +72,16 @@ func Load() (Config, error) {
 			workerBasePort = n
 		}
 	}
-	maxRetryAccounts := 4
+	// Zero means exhaustive failover: every account eligible for the model is
+	// tried before the request fails. A positive value is an explicit cap.
+	maxRetryAccounts := 0
 	if v := strings.TrimSpace(os.Getenv("QODER_MAX_RETRY_ACCOUNTS")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			maxRetryAccounts = n
 		}
 	}
-	if maxRetryAccounts > 64 {
-		maxRetryAccounts = 64
+	if maxRetryAccounts > 256 {
+		maxRetryAccounts = 256
 	}
 	dataDir := strings.TrimSpace(os.Getenv("QODER_DATA_DIR"))
 	if dataDir == "" {
