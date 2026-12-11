@@ -8,6 +8,30 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
+func TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "c1", Provider: "codearts", Models: []string{"GLM-5.2"}})
+	p.Upsert(Item{ID: "w1", Provider: "workbuddy", Models: []string{"auto"}})
+	p.Upsert(Item{ID: "unknown", Provider: "workbuddy"})
+
+	// auto remains a wildcard route: a client may use it to let routing pick any
+	// account, but dispatch must not forward the literal to an adapter that
+	// requires a concrete catalog model.
+	q := RouteQuery{PublicModel: "auto"}
+	if got := p.LenRoute(q); got != 3 {
+		t.Fatalf("auto candidates = %d, want 3", got)
+	}
+	if got := AccountModelID(Item{ID: "c1", Models: []string{"GLM-5.2"}}, "auto"); got != "GLM-5.2" {
+		t.Fatalf("codearts auto rewrite = %q", got)
+	}
+	if got := AccountModelID(Item{ID: "w1", Models: []string{"auto"}}, "auto"); got != "auto" {
+		t.Fatalf("workbuddy auto rewrite = %q", got)
+	}
+	if got := AccountModelID(Item{ID: "unknown"}, "auto"); got != "auto" {
+		t.Fatalf("unknown-catalog auto rewrite = %q", got)
+	}
+}
+
 func TestPickRouteRespectsProviderFamilyAndCooldown(t *testing.T) {
 	p := NewPool(nil, nil)
 	p.Upsert(Item{ID: "q1", URL: "http://q1", Provider: "qoder", Runtime: "child_process"})

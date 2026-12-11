@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -75,7 +76,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	requestID := execution.RequestID
 	started := execution.Started
 	ctx := execution.Context
-	ctx = executor.WithRawChatBody(ctx, rawBody)
+	ctx = executor.WithRawRequest(ctx, translate.ClientProtocolChat, rawBody)
 	w.Header().Set("X-Request-Id", requestID)
 
 	if req.Stream {
@@ -185,7 +186,17 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			if r.Context().Err() == nil && !errors.Is(relayErr, context.Canceled) && !errors.Is(relayErr, context.DeadlineExceeded) && !IsStreamClientDisconnect(relayErr) {
 				h.Executor.ObserveStreamFailure(firstNonEmpty(upstream.PoolAccountID, upstream.AccountID), relayErr, req.Model)
 			}
-			panic(http.ErrAbortHandler)
+			// RelayOpenAIStream already wrote a structured SSE error for an
+			// upstream read failure. Close the OpenAI stream with its normal
+			// terminal frame instead of aborting the handler: a dropped chunked
+			// connection is what clients report as a silent hang.
+			if !stats.SawDone && r.Context().Err() == nil && !IsStreamClientDisconnect(relayErr) {
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+			}
+			return
 		}
 		return
 	}
@@ -200,6 +211,31 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		res.Model = publicModel
 	}
 	res.ToolCalls = translate.RestoreToolCallNames(res.ToolCalls, execution.ToolNames)
+	if len(res.NativeChatJSON) > 0 {
+		// The upstream already returned a chat.completion. Re-serialize only the
+		// portable tool names and the public model alias; every unknown member
+		// and nested shape survives.
+		body := translate.RestoreToolCallNames(res.NativeChatJSON, execution.ToolNames)
+		if rewritten, err := translate.RewriteJSONModel(body, publicModel); err == nil {
+			body = rewritten
+		}
+		nativePrompt, nativeCompletion, nativeCached := nativeChatUsage(body)
+		h.finishRequestLog(requestID, started, req, publicModel, res.AccountID, firstNonEmpty(res.Provider, providerFilter), res.Routing, accounts.RequestStatusOK, 0, &StreamRelayStats{
+			PromptTokens: nativePrompt, CompletionTokens: nativeCompletion, CachedTokens: nativeCached,
+			UsageSource: "native", Model: publicModel,
+		}, nil, res.AttemptCount, res.ReasoningLevel)
+		if res.AccountID != "" {
+			w.Header().Set("X-Qoder-Account", res.AccountID)
+			w.Header().Set("X-CLI2API-Account", res.AccountID)
+		}
+		if provider := firstNonEmpty(res.Provider, providerFilter); provider != "" {
+			w.Header().Set("X-CLI2API-Provider", provider)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+		return
+	}
 	h.finishRequestLog(requestID, started, req, publicModel, res.AccountID, firstNonEmpty(res.Provider, providerFilter), res.Routing, accounts.RequestStatusOK, 0, &StreamRelayStats{
 		PromptTokens: ptrInt(res.PromptTokens), CompletionTokens: ptrInt(res.CompletionTokens),
 		CacheReadTokens: res.CacheReadTokens, CacheWriteTokens: res.CacheWriteTokens,
@@ -407,6 +443,30 @@ func optionalInt(value *int) any {
 		return "n/a"
 	}
 	return *value
+}
+
+// nativeChatUsage reads the OpenAI usage object from a buffered
+// chat.completion. A native response is relayed byte-for-byte, so without this
+// the request log would report zero tokens for every non-stream call.
+func nativeChatUsage(raw []byte) (prompt, completion, cached *int) {
+	var body struct {
+		Usage *struct {
+			PromptTokens        *int `json:"prompt_tokens"`
+			CompletionTokens    *int `json:"completion_tokens"`
+			PromptTokensDetails *struct {
+				CachedTokens *int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil || body.Usage == nil {
+		return nil, nil, nil
+	}
+	prompt = body.Usage.PromptTokens
+	completion = body.Usage.CompletionTokens
+	if body.Usage.PromptTokensDetails != nil {
+		cached = body.Usage.PromptTokensDetails.CachedTokens
+	}
+	return prompt, completion, cached
 }
 
 func affinityDebugOn() bool {

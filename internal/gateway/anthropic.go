@@ -69,7 +69,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	// Keep the exact Messages body (after the optional thinking rectifier) for
 	// same-protocol adapters. A native relay must not rebuild the message list
 	// from ChatRequest, which drops cache_control, metadata, and unknown blocks.
-	execution.Context = executor.WithRawAnthropicBody(execution.Context, rectified)
+	execution.Context = executor.WithRawRequest(execution.Context, translate.ClientProtocolAnthropic, rectified)
 	releaseKey, ok := h.reserveKeySlot(r)
 	if !ok {
 		writeAnthropicKeyConcurrencyLimited(w)

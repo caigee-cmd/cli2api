@@ -250,7 +250,7 @@ func TestRewriteOpenAIChatBodyRepairsIncompleteRound(t *testing.T) {
 
 func TestRewriteOpenAIChatBodyKeepsCompleteRoundUnknownFields(t *testing.T) {
 	raw := []byte(`{
-		"model":"client","cache_control":{"type":"ephemeral"},
+		"model":"client","cache_control":{"type":"ephemeral"},"large_seed":9007199254740993,
 		"messages":[
 			{"role":"user","content":"run","future_part":{"keep":true}},
 			{"role":"assistant","content":null,"tool_calls":[{"id":"t1","type":"function","function":{"name":"inspect","arguments":"{\"path\":\"x\"}"}}],"annotations":[{"keep":true}]},
@@ -262,10 +262,52 @@ func TestRewriteOpenAIChatBodyKeepsCompleteRoundUnknownFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(out)
-	for _, want := range []string{"cache_control", "future_part", "annotations", `"t1"`, `{\"path\":\"x\"}`} {
+	for _, want := range []string{"cache_control", "future_part", "annotations", `"t1"`, `{\"path\":\"x\"}`, "9007199254740993"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("complete round lost %q: %s", want, text)
 		}
+	}
+}
+
+func TestRewriteJSONModelPreservesUnknownMembers(t *testing.T) {
+	raw := []byte(`{"id":"chatcmpl_1","model":"upstream-model","choices":[{"message":{"content":"hi"}}],"provider_private":{"keep":1}}`)
+	out, err := RewriteJSONModel(raw, "public-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(out, &object); err != nil {
+		t.Fatal(err)
+	}
+	var model string
+	if err := json.Unmarshal(object["model"], &model); err != nil || model != "public-model" {
+		t.Fatalf("model = %q, err=%v, body=%s", model, err, out)
+	}
+	for _, key := range []string{"id", "choices", "provider_private"} {
+		if _, ok := object[key]; !ok {
+			t.Fatalf("rewrite dropped %q: %s", key, out)
+		}
+	}
+}
+
+func TestRewriteOpenAIChatBodyNonStreamDropsStreamOptions(t *testing.T) {
+	raw := []byte(`{"model":"client","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}],"x_keep":1}`)
+	out, err := RewriteOpenAIChatBody(raw, "upstream", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := body["stream"].(bool); got {
+		t.Fatalf("stream=%v, want false", body["stream"])
+	}
+	if _, ok := body["stream_options"]; ok {
+		t.Fatalf("stream_options survived a non-stream rewrite: %s", out)
+	}
+	if _, ok := body["x_keep"]; !ok {
+		t.Fatalf("unknown member was dropped: %s", out)
 	}
 }
 

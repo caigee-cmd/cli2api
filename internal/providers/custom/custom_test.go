@@ -375,9 +375,9 @@ func TestChatNonStreamTotalTimeout(t *testing.T) {
 	defer server.Close()
 	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolOpenAI})
 	client.nonStreamTimeout = 50 * time.Millisecond
-	client.streamIdleTimeout = 50 * time.Millisecond
+	client.streamIdleTimeout = 90 * time.Second
 	_, err := client.ChatNonStream(context.Background(), accountID, chatRequest("gpt-4o"))
-	if !errors.Is(err, providers.ErrFirstByteTimeout) {
+	if !errors.Is(err, providers.ErrNonStreamTimeout) {
 		t.Fatalf("want non-stream timeout, got %v", err)
 	}
 }

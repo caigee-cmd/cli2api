@@ -34,6 +34,12 @@ type ChatExecutor struct {
 	OnAttempt       AttemptHook
 	MaxAttempts     int
 	SessionAffinity *SessionAffinity
+	// StreamFirstByte and StreamIdle are the cross-provider stream safety
+	// envelope. Zero disables the corresponding guard (tests and embedders),
+	// while NewChatExecutor fills them from the shared provider defaults.
+	StreamFirstByte  time.Duration
+	StreamIdle       time.Duration
+	NonStreamTimeout time.Duration
 	// OnInFlightAcquire/Release mirror Pool.Acquire/Release onto RequestRecorder
 	// open-request tracking (same plane as recent_completions). Optional.
 	OnInFlightAcquire func(requestID, accountID string)
@@ -90,6 +96,9 @@ type ChatResult struct {
 	// NativeAnthropicJSON is the upstream Anthropic message body returned by a
 	// native non-streaming attempt. Empty means the normal ChatOutcome path.
 	NativeAnthropicJSON json.RawMessage
+	// NativeChatJSON is the upstream chat.completion body returned by a native
+	// non-streaming OpenAI attempt. Empty means the normal ChatOutcome path.
+	NativeChatJSON json.RawMessage
 }
 
 type StreamResult struct {
@@ -178,14 +187,14 @@ func regionFilterFromContext(ctx context.Context) string {
 }
 
 func requestContextDone(ctx context.Context, err error) bool {
-	if ctx == nil || ctx.Err() == nil || err == nil {
+	if ctx == nil || err == nil || ctx.Err() == nil {
 		return false
 	}
-	// The caller's request has to be finished, and the error has to be that
-	// context's own sentinel. errors.Is would also match an upstream that
-	// wrapped context.Canceled into its own failure; that is an upstream
-	// problem and must still fail over.
-	return err == context.Canceled || err == context.DeadlineExceeded || errors.Is(err, ctx.Err())
+	// Only the caller's own context can turn an error into a cancellation.
+	// A bare context.DeadlineExceeded may belong to a per-attempt deadline
+	// (head, first event, non-stream total); that is an upstream hang and
+	// must fail over rather than be reported as the client giving up.
+	return errors.Is(err, ctx.Err())
 }
 
 const (
@@ -341,10 +350,13 @@ func NewChatExecutor(pool *Pool, workerKey string) ChatExecutor {
 		// the candidate set, not by a fixed retry budget. A positive value is an
 		// explicit operator cap. Failover still stops early when the error is
 		// classified as non-retryable (invalid request, client cancellation).
-		MaxAttempts:     0,
-		SessionAffinity: NewSessionAffinity(defaultSessionAffinityTTL, defaultSessionAffinityCapacity),
+		MaxAttempts:      0,
+		SessionAffinity:  NewSessionAffinity(defaultSessionAffinityTTL, defaultSessionAffinityCapacity),
+		StreamFirstByte:  providers.ResolveStreamFirstByteTimeout(),
+		StreamIdle:       providers.ResolveStreamIdleTimeout(),
+		NonStreamTimeout: providers.ResolveNonStreamTimeout(),
 		HTTPClient: &http.Client{
-			Timeout: 120 * time.Second,
+			Timeout: 0,
 		},
 	}
 }
@@ -754,7 +766,39 @@ type replayReadCloser struct {
 // so the caller can report KindCanceled instead of treating the account as
 // healthy. A body that merely wraps a context error while the request is still
 // alive is an upstream failure and fails over.
-func probeStreamBody(ctx context.Context, body io.ReadCloser) (io.ReadCloser, Classified, error) {
+func probeStreamBody(ctx context.Context, body io.ReadCloser, timeout time.Duration) (io.ReadCloser, Classified, error) {
+	if timeout <= 0 {
+		return probeStreamBodyInline(ctx, body)
+	}
+	type probeResult struct {
+		reader     io.ReadCloser
+		classified Classified
+		err        error
+	}
+	done := make(chan probeResult, 1)
+	go func() {
+		reader, classified, err := probeStreamBodyInline(ctx, body)
+		done <- probeResult{reader: reader, classified: classified, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case result := <-done:
+		return result.reader, result.classified, result.err
+	case <-ctx.Done():
+		_ = body.Close()
+		return nil, Classified{}, ctx.Err()
+	case <-timer.C:
+		_ = body.Close()
+		err := fmt.Errorf("%w: no first event within %s", providers.ErrFirstByteTimeout, timeout)
+		return nil, ClassifyError(err), err
+	}
+}
+
+// probeStreamBodyInline waits for the first SSE data frame without a wall
+// clock. The caller's probeStreamBody adds the shared attempt deadline so a
+// provider that sends headers and then stalls cannot hold the request forever.
+func probeStreamBodyInline(ctx context.Context, body io.ReadCloser) (io.ReadCloser, Classified, error) {
 	if body == nil {
 		return nil, Classify(0, errEmptyStream.Error(), "", accounts.KindUnavailable, ""), errEmptyStream
 	}
@@ -1455,8 +1499,19 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 			return ChatResult{}, err
 		}
 		started := time.Now()
+		attemptCtx := ctx
+		cancelAttempt := func() {}
+		if e.NonStreamTimeout > 0 {
+			attemptCtx, cancelAttempt = context.WithTimeout(ctx, e.NonStreamTimeout)
+		}
+		httpReq = httpReq.WithContext(attemptCtx)
 		resp, err := e.HTTPClient.Do(httpReq)
+		if err != nil && ctx.Err() == nil && attemptCtx.Err() != nil &&
+			(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			err = fmt.Errorf("%w: worker did not finish within %s", providers.ErrNonStreamTimeout, e.NonStreamTimeout)
+		}
 		if err != nil {
+			cancelAttempt()
 			if requestContextDone(ctx, err) {
 				latency := int(time.Since(started).Milliseconds())
 				e.recordAttempt(ctx, accounts.RequestAttempt{
@@ -1467,6 +1522,9 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
 			}
 			classified := Classify(0, err.Error(), "", accounts.KindUnavailable, "")
+			if errors.Is(err, providers.ErrNonStreamTimeout) {
+				classified = ClassifyError(err)
+			}
 			loop.lastErr = NewExecutionError(classified, fmt.Errorf("worker %s request failed: %w", item.ID, err))
 			e.markClassified(item.ID, classified, loop.attemptModel(item, req))
 			latency := int(time.Since(started).Milliseconds())
@@ -1479,9 +1537,27 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 			continue
 		}
 		// Non-stream worker responses are buffered whole; cap them so a
-		// pathological upstream cannot pin unbounded memory per request.
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxWorkerResponseBytes))
+		// pathological upstream cannot pin unbounded memory per request. The
+		// idle guard also bounds a body that sends headers and then stalls.
+		resp.Body = providers.NewIdleBody(resp.Body, e.StreamIdle)
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxWorkerResponseBytes))
 		resp.Body.Close()
+		cancelAttempt()
+		if readErr != nil {
+			classified := Classify(0, readErr.Error(), "", accounts.KindUnavailable, "")
+			if errors.Is(readErr, providers.ErrStreamIdle) || errors.Is(readErr, providers.ErrNonStreamTimeout) {
+				classified = ClassifyError(readErr)
+			}
+			loop.lastErr = NewExecutionError(classified, fmt.Errorf("worker %s response read failed: %w", item.ID, readErr))
+			e.markClassified(item.ID, classified, loop.attemptModel(item, req))
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
+				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorMessage: truncateErr(readErr.Error()), LatencyMs: ptrInt(int(time.Since(started).Milliseconds())),
+			})
+			release()
+			loop.failover(e, item)
+			continue
+		}
 		finished := time.Now().UTC()
 		latency := int(finished.Sub(started).Milliseconds())
 		if account := resp.Header.Get("X-Qoder-Account"); account != "" {
@@ -1568,32 +1644,74 @@ func sanitizeForItem(item Item, req translate.ChatRequest) translate.ChatRequest
 	return req
 }
 
-func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, attemptIndex int) (ChatResult, Classified, error) {
+func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, attemptIndex int) (out ChatResult, class Classified, returnErr error) {
+	// A provider adapter is third-party-facing code. A panic there must become
+	// one failed account attempt, not a broken HTTP handler that the client
+	// experiences as a silent hang. The route loop can then fail over to the
+	// next account.
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			class = Classified{
+				Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
+				Code: "provider_panic", Type: "api_error",
+				Message:  fmt.Sprintf("provider %s panicked: %v", item.Provider, recovered),
+				Failover: true, Cooldown: 5 * time.Second,
+			}
+			returnErr = NewExecutionError(class, fmt.Errorf("provider %s panic: %v", item.Provider, recovered))
+			out = ChatResult{AccountID: item.ID, Provider: item.Provider}
+		}
+	}()
 	adapter, _ := e.Providers.Get(itemProvider(item))
-	if adapter.Chat == nil && adapter.NativeAnthropicNonStream == nil {
+	if adapter.Chat == nil && adapter.NativeAnthropicNonStream == nil && adapter.NativeChatNonStream == nil {
 		return ChatResult{}, Classified{}, fmt.Errorf("provider %s does not implement chat", item.Provider)
+	}
+	parent := ctx
+	attemptCtx := ctx
+	if e.NonStreamTimeout > 0 {
+		var cancel context.CancelFunc
+		attemptCtx, cancel = context.WithTimeout(parent, e.NonStreamTimeout)
+		defer cancel()
 	}
 	started := time.Now()
 	var outcome providers.ChatOutcome
 	var nativeJSON json.RawMessage
+	var nativeProtocol string
 	var resolved providers.ResolvedChat
 	var err error
-	if req.Protocol == "anthropic_messages" && adapter.NativeAnthropicNonStream != nil {
+	if req.Protocol == translate.ClientProtocolAnthropic && adapter.NativeAnthropicNonStream != nil {
 		if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
 			options := providers.RequestOptions{
 				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
 				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
 			}
-			nativeJSON, resolved, err = adapter.NativeAnthropicNonStream.MessagesNonStreamRaw(ctx, item.ID, raw, req, options)
+			nativeJSON, resolved, err = adapter.NativeAnthropicNonStream.MessagesNonStreamRaw(attemptCtx, item.ID, raw, req, options)
 			if errors.Is(err, providers.ErrUnsupported) {
 				nativeJSON = nil
-				outcome, err = adapter.Chat.ChatNonStream(ctx, item.ID, sanitizeForItem(item, req))
+				outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
+			} else if err == nil {
+				nativeProtocol = translate.ClientProtocolAnthropic
 			}
 		} else {
-			outcome, err = adapter.Chat.ChatNonStream(ctx, item.ID, sanitizeForItem(item, req))
+			outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
+		}
+	} else if raw := rawChatBodyFromContext(ctx); len(raw) > 0 && adapter.NativeChatNonStream != nil {
+		options := providers.RequestOptions{
+			Model:            NativeModelID(item, AccountModelID(item, req.Model)),
+			DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+		}
+		nativeJSON, resolved, err = adapter.NativeChatNonStream.ChatNonStreamRaw(attemptCtx, item.ID, raw, req, options)
+		if errors.Is(err, providers.ErrUnsupported) {
+			nativeJSON = nil
+			outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
+		} else if err == nil {
+			nativeProtocol = translate.ClientProtocolChat
 		}
 	} else {
-		outcome, err = adapter.Chat.ChatNonStream(ctx, item.ID, sanitizeForItem(item, req))
+		outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
+	}
+	if err != nil && parent.Err() == nil && attemptCtx.Err() != nil &&
+		(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		err = fmt.Errorf("%w: upstream did not finish within %s", providers.ErrNonStreamTimeout, e.NonStreamTimeout)
 	}
 	finished := time.Now().UTC()
 	latency := int(finished.Sub(started).Milliseconds())
@@ -1627,10 +1745,16 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 		UsageSource: outcome.UsageSource,
 	})
 	if len(nativeJSON) > 0 {
-		return ChatResult{
-			Model: req.Model, NativeAnthropicJSON: nativeJSON,
-			AccountID: item.ID, Provider: item.Provider, ReasoningLevel: resolved.ReasoningLevel,
-		}, Classified{}, nil
+		result := ChatResult{
+			Model: req.Model, AccountID: item.ID, Provider: item.Provider, ReasoningLevel: resolved.ReasoningLevel,
+		}
+		switch nativeProtocol {
+		case translate.ClientProtocolAnthropic:
+			result.NativeAnthropicJSON = nativeJSON
+		case translate.ClientProtocolChat:
+			result.NativeChatJSON = nativeJSON
+		}
+		return result, Classified{}, nil
 	}
 	return ChatResult{
 		Model:            outcome.Model,
@@ -1651,17 +1775,38 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 	}, Classified{}, nil
 }
 
-func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, native *translate.NativeResponsesRequest, attemptIndex int, preferNativeResponses bool) (StreamResult, Classified, error) {
+func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, native *translate.NativeResponsesRequest, attemptIndex int, preferNativeResponses bool) (out StreamResult, class Classified, returnErr error) {
+	// Keep a provider panic inside one attempt so it is classified and failed
+	// over instead of escaping the handler mid-stream.
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			class = Classified{
+				Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
+				Code: "provider_panic", Type: "api_error",
+				Message:  fmt.Sprintf("provider %s panicked: %v", item.Provider, recovered),
+				Failover: true, Cooldown: 5 * time.Second,
+			}
+			returnErr = NewExecutionError(class, fmt.Errorf("provider %s panic: %v", item.Provider, recovered))
+			if out.Response != nil && out.Response.Body != nil {
+				_ = out.Response.Body.Close()
+			}
+			out = StreamResult{AccountID: item.ID, Provider: item.Provider}
+		}
+	}()
 	adapter, ok := e.Providers.Get(itemProvider(item))
 	if !ok {
 		return StreamResult{}, Classified{}, fmt.Errorf("provider %s is not registered", item.Provider)
 	}
-	if !preferNativeResponses && adapter.Chat == nil {
+	if !preferNativeResponses && adapter.Chat == nil && adapter.NativeAnthropic == nil {
 		return StreamResult{}, Classified{}, fmt.Errorf("provider %s does not implement chat", item.Provider)
 	}
 	if preferNativeResponses && native != nil && adapter.NativeResponses == nil {
 		return StreamResult{}, Classified{}, providers.ErrUnsupported
 	}
+	// One head deadline covers the whole attempt, including a capability miss
+	// and its translated fallback. The same guard maps a timer race to
+	// ErrFirstByteTimeout instead of leaking context.Canceled into routing.
+	headGuard, headCtx := providers.NewHeadDeadline(ctx, e.StreamFirstByte)
 	started := time.Now()
 	var resp *http.Response
 	var resolved providers.ResolvedChat
@@ -1673,23 +1818,23 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 			Model:            NativeModelID(item, AccountModelID(item, req.Model)),
 			DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
 		}
-		resp, resolved, err = adapter.NativeResponses.ResponsesStream(ctx, item.ID, native, options)
+		resp, resolved, err = adapter.NativeResponses.ResponsesStream(headCtx, item.ID, native, options)
 		nativeResponses = err == nil
-	} else if !preferNativeResponses && req.Protocol == "anthropic_messages" &&
+	} else if !preferNativeResponses && req.Protocol == translate.ClientProtocolAnthropic &&
 		adapter.NativeAnthropic != nil {
 		if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
 			options := providers.RequestOptions{
 				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
 				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
 			}
-			resp, resolved, err = adapter.NativeAnthropic.MessagesStreamRaw(ctx, item.ID, raw, req, options)
+			resp, resolved, err = adapter.NativeAnthropic.MessagesStreamRaw(headCtx, item.ID, raw, req, options)
 			if !errors.Is(err, providers.ErrUnsupported) {
 				nativeAnthropic = err == nil
 			} else {
-				resp, resolved, err = adapter.Chat.ChatStream(ctx, item.ID, sanitizeForItem(item, req))
+				resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 			}
 		} else {
-			resp, resolved, err = adapter.Chat.ChatStream(ctx, item.ID, sanitizeForItem(item, req))
+			resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 		}
 	} else {
 		// The client body is already the OpenAI chat wire. Relaying it avoids
@@ -1702,16 +1847,18 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
 				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
 			}
-			resp, resolved, err = adapter.NativeChat.ChatStreamRaw(ctx, item.ID, raw, req, options)
+			resp, resolved, err = adapter.NativeChat.ChatStreamRaw(headCtx, item.ID, raw, req, options)
 			if errors.Is(err, providers.ErrUnsupported) {
-				resp, resolved, err = adapter.Chat.ChatStream(ctx, item.ID, sanitizeForItem(item, req))
+				resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 			}
 		} else {
-			resp, resolved, err = adapter.Chat.ChatStream(ctx, item.ID, sanitizeForItem(item, req))
+			resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 		}
 	}
+	resp, err = headGuard.Complete(resp, err)
 	if err == nil {
 		logResolvedReasoning(ctx, "chat_stream", item, req.Model, resolved.ReasoningLevel)
+		resp.Body = providers.NewIdleBody(resp.Body, e.StreamIdle)
 	}
 	if err != nil {
 		finished := time.Now().UTC()
@@ -1738,7 +1885,7 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 		})
 		return StreamResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, err)
 	}
-	probed, probeClassified, probeErr := probeStreamBody(ctx, resp.Body)
+	probed, probeClassified, probeErr := probeStreamBody(ctx, resp.Body, remainingFirstByte(started, e.StreamFirstByte))
 	if probeErr != nil {
 		finished := time.Now().UTC()
 		latency := int(finished.Sub(started).Milliseconds())
@@ -1775,6 +1922,34 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 }
 
 func (e ChatExecutor) classifyInProcessError(err error) Classified { return ClassifyError(err) }
+
+// remainingFirstByte keeps the head and first-event deadlines inside one
+// attempt budget. A provider-local 60s head timeout should not be followed by
+// another full 90s wait for the first token.
+func remainingFirstByte(started time.Time, budget time.Duration) time.Duration {
+	if budget <= 0 {
+		return 0
+	}
+	remaining := budget - time.Since(started)
+	if remaining < 5*time.Second {
+		return 5 * time.Second
+	}
+	return remaining
+}
+
+func chatStreamFallback(ctx context.Context, adapter providers.Adapter, item Item, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	if adapter.Chat == nil {
+		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
+	}
+	return adapter.Chat.ChatStream(ctx, item.ID, sanitizeForItem(item, req))
+}
+
+func chatNonStreamFallback(ctx context.Context, adapter providers.Adapter, item Item, req translate.ChatRequest) (providers.ChatOutcome, error) {
+	if adapter.Chat == nil {
+		return providers.ChatOutcome{}, providers.ErrUnsupported
+	}
+	return adapter.Chat.ChatNonStream(ctx, item.ID, sanitizeForItem(item, req))
+}
 
 func lastAccountID(excluded map[string]struct{}) string {
 	for id := range excluded {
@@ -2029,7 +2204,13 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			return StreamResult{}, err
 		}
 		started := time.Now()
+		headGuard, headCtx := providers.NewHeadDeadline(ctx, e.StreamFirstByte)
+		httpReq = httpReq.WithContext(headCtx)
 		resp, err := e.streamHTTPClient().Do(httpReq)
+		resp, err = headGuard.Complete(resp, err)
+		if err == nil {
+			resp.Body = providers.NewIdleBody(resp.Body, e.StreamIdle)
+		}
 		if err != nil {
 			if requestContextDone(ctx, err) {
 				latency := int(time.Since(started).Milliseconds())
@@ -2041,6 +2222,9 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 				return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
 			}
 			classified := Classify(0, err.Error(), "", accounts.KindUnavailable, "")
+			if errors.Is(err, providers.ErrFirstByteTimeout) || errors.Is(err, providers.ErrStreamIdle) {
+				classified = ClassifyError(err)
+			}
 			loop.lastErr = NewExecutionError(classified, fmt.Errorf("worker %s stream request failed: %w", item.ID, err))
 			e.markClassified(item.ID, classified, loop.attemptModel(item, req))
 			latency := int(time.Since(started).Milliseconds())
@@ -2090,7 +2274,7 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			release()
 			return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
 		}
-		probed, probeClassified, probeErr := probeStreamBody(ctx, resp.Body)
+		probed, probeClassified, probeErr := probeStreamBody(ctx, resp.Body, remainingFirstByte(started, e.StreamFirstByte))
 		if probeErr != nil {
 			if requestContextDone(ctx, probeErr) {
 				// The client went away before the first event. Record the

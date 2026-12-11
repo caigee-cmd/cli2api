@@ -7,6 +7,16 @@ import (
 	"strings"
 )
 
+// Client-facing protocol names. ChatRequest.Protocol is empty for a normal
+// chat-completions request and carries one of these values when the request
+// arrived through a different public endpoint. Keeping the spelling in one
+// place stops routing and raw-body code from drifting on magic strings.
+const (
+	ClientProtocolChat      = "chat_completions"
+	ClientProtocolAnthropic = "anthropic_messages"
+	ClientProtocolResponses = "responses"
+)
+
 // RestoreResponseToolNames only visits protocol containers, never user content
 // or tool arguments. The same operation serves JSON responses and SSE events.
 func RestoreResponseToolNames(value any, names map[string]ResponseToolName) {
@@ -88,7 +98,7 @@ type compatibilityToolResult struct {
 
 func TranslateAnthropicMessages(request AnthropicMessagesRequest) (ChatRequest, error) {
 	chat := ChatRequest{
-		Protocol:    "anthropic_messages",
+		Protocol:    ClientProtocolAnthropic,
 		Model:       strings.TrimSpace(request.Model),
 		Stream:      request.Stream,
 		MaxTokens:   request.MaxTokens,

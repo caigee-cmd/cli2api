@@ -14,29 +14,54 @@ import (
 // This is an alias conversion, not a content rewrite.
 func RewriteOpenAIChatBody(raw []byte, model string, stream bool) ([]byte, error) {
 	raw, _ = SanitizeOpenAIChatBody(raw)
-	var body map[string]any
-	if err := json.Unmarshal(raw, &body); err != nil {
+	// Keep every top-level member as RawMessage. Decoding the whole envelope
+	// into map[string]any would round-trip large integers and provider-private
+	// numbers through float64 and silently lose precision. Only messages need a
+	// structural repair pass.
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, err
 	}
 	if model != "" {
-		body["model"] = model
+		encoded, err := json.Marshal(model)
+		if err != nil {
+			return nil, err
+		}
+		envelope["model"] = encoded
 	}
-	body["stream"] = stream
-	if messages, ok := body["messages"].([]any); ok {
-		for _, item := range messages {
-			message, ok := item.(map[string]any)
-			if !ok {
-				continue
+	if stream {
+		envelope["stream"] = json.RawMessage("true")
+	} else {
+		// stream_options is only valid on a streaming request; leaving the
+		// client's copy in place makes a native non-stream retry fail schema
+		// validation at providers that enforce the OpenAI contract.
+		envelope["stream"] = json.RawMessage("false")
+		delete(envelope, "stream_options")
+	}
+	if rawMessages, ok := envelope["messages"]; ok && len(rawMessages) > 0 {
+		var messages []any
+		if err := json.Unmarshal(rawMessages, &messages); err == nil {
+			holder := map[string]any{"messages": messages}
+			for _, item := range messages {
+				message, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				role, _ := message["role"].(string)
+				if strings.EqualFold(strings.TrimSpace(role), "developer") {
+					message["role"] = "system"
+				}
 			}
-			role, _ := message["role"].(string)
-			if strings.EqualFold(strings.TrimSpace(role), "developer") {
-				message["role"] = "system"
+			normalizeOpenAIWireBody(holder)
+			SanitizeOpenAIWireMessages(holder)
+			encoded, err := json.Marshal(holder["messages"])
+			if err != nil {
+				return nil, err
 			}
+			envelope["messages"] = encoded
 		}
 	}
-	normalizeOpenAIWireBody(body)
-	SanitizeOpenAIWireMessages(body)
-	return json.Marshal(body)
+	return json.Marshal(envelope)
 }
 
 // normalizeOpenAIWireBody repairs tool-round shapes while preserving every

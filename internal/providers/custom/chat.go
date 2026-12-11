@@ -42,6 +42,44 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	return c.chatStreamBody(ctx, accountID, req, raw, options.Model)
 }
 
+// ChatNonStreamRaw relays the client's original OpenAI chat body with
+// stream=false and returns the upstream chat.completion JSON unchanged. This
+// keeps logprobs, service_tier, provider usage members, and unknown choice
+// fields that ChatOutcome does not model. Anthropic/Responses accounts return
+// ErrUnsupported and fall back to the shared collector.
+func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options providers.RequestOptions) (json.RawMessage, providers.ResolvedChat, error) {
+	credential, err := c.credential(ctx, accountID)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	protocol, _, err := resolveRoute(credential, req.Model)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	if protocol != translate.UpstreamOpenAI {
+		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
+	}
+	raw, _ = translate.SanitizeOpenAIChatBody(raw)
+	upstream, _, _, err := c.doChat(ctx, accountID, req, raw, options.Model, false)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	upstream.Body = providers.NewIdleBody(upstream.Body, c.streamIdleTimeout)
+	defer upstream.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(upstream.Body, 8<<20))
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	trimmed := strings.TrimSpace(string(body))
+	if strings.HasPrefix(trimmed, "event:") || strings.HasPrefix(trimmed, "data:") {
+		return nil, providers.ResolvedChat{}, fmt.Errorf("custom OpenAI endpoint returned a stream for a non-stream request")
+	}
+	if len(trimmed) == 0 || !json.Valid([]byte(trimmed)) {
+		return nil, providers.ResolvedChat{}, fmt.Errorf("custom OpenAI endpoint returned invalid JSON")
+	}
+	return json.RawMessage(body), providers.ResolvedChat{}, nil
+}
+
 // MessagesStreamRaw relays the client's original Anthropic Messages body when
 // this account speaks the Anthropic wire. It preserves cache_control, metadata,
 // server tools, and unknown content blocks; only model/stream and portable tool
@@ -62,7 +100,7 @@ func (c *Client) MessagesStreamRaw(ctx context.Context, accountID string, raw js
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	upstream.Body = newIdleReadCloser(upstream.Body, c.streamIdleTimeout)
+	upstream.Body = providers.NewIdleBody(upstream.Body, c.streamIdleTimeout)
 	ctype := strings.ToLower(upstream.Header.Get("Content-Type"))
 	if !strings.Contains(ctype, "text/event-stream") {
 		body, readErr := io.ReadAll(io.LimitReader(upstream.Body, 8<<20))
@@ -100,7 +138,7 @@ func (c *Client) MessagesNonStreamRaw(ctx context.Context, accountID string, raw
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	upstream.Body = newIdleReadCloser(upstream.Body, c.streamIdleTimeout)
+	upstream.Body = providers.NewIdleBody(upstream.Body, c.streamIdleTimeout)
 	defer upstream.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(upstream.Body, 8<<20))
 	if err != nil {
@@ -123,7 +161,7 @@ func (c *Client) chatStreamBody(ctx context.Context, accountID string, req trans
 	}
 	// The head can arrive and the body then stall. Bound silence, not total
 	// duration, so a long but progressing stream is unaffected.
-	upstream.Body = newIdleReadCloser(upstream.Body, c.streamIdleTimeout)
+	upstream.Body = providers.NewIdleBody(upstream.Body, c.streamIdleTimeout)
 	if protocol == translate.UpstreamOpenAI {
 		normalized, err := ensureChatSSE(upstream, model)
 		if err != nil {
@@ -166,11 +204,11 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	upstream, protocol, model, err := c.doChat(attemptCtx, accountID, req, nil, "", true)
 	if err != nil {
 		if attemptCtx.Err() == context.DeadlineExceeded && (parent == nil || parent.Err() == nil) {
-			return providers.ChatOutcome{}, fmt.Errorf("%w: custom endpoint did not finish within %s", providers.ErrFirstByteTimeout, c.nonStreamTimeout)
+			return providers.ChatOutcome{}, fmt.Errorf("%w: custom endpoint did not finish within %s", providers.ErrNonStreamTimeout, c.nonStreamTimeout)
 		}
 		return providers.ChatOutcome{}, err
 	}
-	upstream.Body = newIdleReadCloser(upstream.Body, c.streamIdleTimeout)
+	upstream.Body = providers.NewIdleBody(upstream.Body, c.streamIdleTimeout)
 	var reader io.Reader
 	if protocol == translate.UpstreamOpenAI {
 		normalized, err := ensureChatSSE(upstream, model)
@@ -195,7 +233,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	outcome, err := collectChatSSE(reader, model)
 	if err != nil {
 		if attemptCtx.Err() == context.DeadlineExceeded && (parent == nil || parent.Err() == nil) {
-			return providers.ChatOutcome{}, fmt.Errorf("%w: custom endpoint did not finish within %s", providers.ErrFirstByteTimeout, c.nonStreamTimeout)
+			return providers.ChatOutcome{}, fmt.Errorf("%w: custom endpoint did not finish within %s", providers.ErrNonStreamTimeout, c.nonStreamTimeout)
 		}
 		return providers.ChatOutcome{}, err
 	}
@@ -233,7 +271,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if len(raw) > 0 {
 		switch protocol {
 		case translate.UpstreamOpenAI:
-			payload, err = translate.RewriteOpenAIChatBody(raw, upstreamModel, true)
+			payload, err = translate.RewriteOpenAIChatBody(raw, upstreamModel, stream)
 		case translate.UpstreamAnthropic:
 			var rewritten json.RawMessage
 			rewritten, _, err = translate.RewriteAnthropicMessagesBody(raw, upstreamModel, stream)
@@ -266,7 +304,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if err != nil {
 		return nil, "", "", err
 	}
-	resp, err := doWithFirstByteTimeout(client, httpReq, c.firstByteTimeout)
+	resp, err := providers.DoWithFirstByteTimeout(client, httpReq, c.firstByteTimeout)
 	if err != nil {
 		if errors.Is(err, providers.ErrFirstByteTimeout) {
 			return nil, "", "", err

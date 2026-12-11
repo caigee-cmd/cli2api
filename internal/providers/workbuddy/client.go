@@ -650,7 +650,7 @@ func (c *Client) sendChat(ctx context.Context, accountID string, credential Cred
 	for {
 		// Fail over when the upstream accepts but never sends a response head
 		// (see ttfb.go). Kept inside sendChat so the 401 refresh loop still runs.
-		resp, err := doWithFirstByteTimeout(client, httpReq, resolveFirstByteTimeout())
+		resp, err := providers.DoWithFirstByteTimeout(client, httpReq, resolveFirstByteTimeout())
 		if err != nil {
 			return nil, wrapTransportError(err)
 		}

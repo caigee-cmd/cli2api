@@ -167,6 +167,15 @@ func routeModel(model string) string {
 	return id
 }
 
+// isAutoModelName distinguishes the real catalog model named "auto" from an
+// empty model request. "auto" is advertised by providers that implement their
+// own selection (WorkBuddy), not a wildcard every account can serve; routing it
+// as a wildcard sent it to accounts whose adapter requires a concrete model and
+// produced errors such as "codearts model is required".
+func isAutoModelName(model string) bool {
+	return NormalizeModelName(model) == "auto"
+}
+
 func itemHasCatalogModel(item Item, want string) bool {
 	if want == "" || item.Models == nil {
 		return false
@@ -280,6 +289,9 @@ func AccountModelID(item Item, publicModel string) string {
 	want := routeModel(publicModel)
 	target := strings.TrimSpace(item.ModelAliases[want])
 	if target == "" {
+		if isAutoModelName(publicModel) {
+			return autoAccountModelID(item, publicModel)
+		}
 		return strings.TrimSpace(publicModel)
 	}
 	// Only follow an alias whose target this account can actually serve. A
@@ -289,6 +301,26 @@ func AccountModelID(item Item, publicModel string) string {
 	nativeTarget := routeModel(target)
 	if nativeTarget != "" && (item.Models == nil || itemHasCatalogModel(item, nativeTarget) || itemHasProvenModel(item, nativeTarget)) {
 		return target
+	}
+	if isAutoModelName(publicModel) {
+		return autoAccountModelID(item, publicModel)
+	}
+	return strings.TrimSpace(publicModel)
+}
+
+// autoAccountModelID keeps the literal "auto" only for accounts that advertise
+// it, and otherwise falls back to the first enabled catalog model. Providers
+// such as CodeArts require a concrete model name; forwarding "auto" to them
+// produced errors like "codearts model is required" while the request had a
+// perfectly valid account behind it.
+func autoAccountModelID(item Item, publicModel string) string {
+	if itemHasCatalogModel(item, "auto") || itemHasProvenModel(item, "auto") {
+		return "auto"
+	}
+	for _, model := range item.Models {
+		if native := strings.TrimSpace(model); native != "" {
+			return native
+		}
 	}
 	return strings.TrimSpace(publicModel)
 }

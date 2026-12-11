@@ -66,6 +66,9 @@ func StreamReadError(err error) error {
 		return err
 	}
 	var providerErr *providers.Error
+	if errors.Is(err, providers.ErrStreamIdle) || errors.Is(err, providers.ErrFirstByteTimeout) {
+		return NewExecutionError(ClassifyError(err), err)
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &providerErr) && providerErr != nil) {
 		return NewExecutionError(ClassifyError(err), err)
 	}
@@ -89,6 +92,23 @@ func ClassifyError(err error) Classified {
 	var execErr *ExecutionError
 	if errors.As(err, &execErr) && execErr != nil {
 		return execErr.Classified
+	}
+	// An idle stream is a different phase from a missing head, but both mean
+	// the upstream stopped answering while the client is still waiting. Keep
+	// distinct codes for diagnosis and fail over for both.
+	if errors.Is(err, providers.ErrStreamIdle) {
+		return Classified{
+			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
+			Failover: true, Cooldown: 5 * time.Second, RetryAfter: 5 * time.Second,
+			Code: "stream_idle_timeout", Message: err.Error(),
+		}
+	}
+	if errors.Is(err, providers.ErrNonStreamTimeout) {
+		return Classified{
+			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
+			Failover: true, Cooldown: 5 * time.Second, RetryAfter: 5 * time.Second,
+			Code: "nonstream_timeout", Message: err.Error(),
+		}
 	}
 	// A streaming first-byte timeout is an upstream hang, not a client cancel:
 	// the parent request is still alive, the upstream just never answered. Cool
