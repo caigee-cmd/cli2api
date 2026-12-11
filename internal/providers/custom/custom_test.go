@@ -100,6 +100,15 @@ func TestResolveRoute(t *testing.T) {
 	if err != nil || protocol != translate.UpstreamAnthropic || model != "claude-sonnet-4" {
 		t.Fatalf("nested auto prefix: %v %q %v", protocol, model, err)
 	}
+	// The executor strips the registered custom/ pin first, leaving the auto token.
+	protocol, model, err = resolveRoute(credential, "auto/anthropic/claude-sonnet-4")
+	if err != nil || protocol != translate.UpstreamAnthropic || model != "claude-sonnet-4" {
+		t.Fatalf("auto token after provider strip: %v %q %v", protocol, model, err)
+	}
+	protocol, model, err = resolveRoute(credential, "auto/gpt-4o")
+	if err != nil || protocol != translate.UpstreamOpenAI || model != "gpt-4o" {
+		t.Fatalf("auto token without a wire prefix: %v %q %v", protocol, model, err)
+	}
 	explicit := Credential{BaseURL: "https://api.example.com", Protocol: ProtocolOpenAI}
 	_, model, _ = resolveRoute(explicit, "openai/gpt-4o")
 	if model != "openai/gpt-4o" {
@@ -324,3 +333,25 @@ func TestClassify(t *testing.T) {
 }
 
 var _ providers.ModelCatalogProvider = (*Client)(nil)
+
+func TestValidateUsageURL(t *testing.T) {
+	cases := []struct {
+		url     string
+		wantErr bool
+	}{
+		{"https://api.example.com/user/balance", false},
+		{"http://localhost:3000/api/user/self", false},
+		{"http://127.0.0.1:3000/api/status", false},
+		{"http://[::1]:3000/api/status", false},
+		{"http://api.example.com/user/balance", true},
+		{"ftp://api.example.com/balance", true},
+		{"https://user:pass@api.example.com/balance", true},
+		{"", true},
+	}
+	for _, tc := range cases {
+		err := validateUsageURL(tc.url)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("validateUsageURL(%q) error = %v, wantErr %v", tc.url, err, tc.wantErr)
+		}
+	}
+}

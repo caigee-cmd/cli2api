@@ -504,7 +504,7 @@ var Custom = ProviderDescriptor{
 	CredentialFormats: []string{"custom-api-v1"},
 	Capabilities: ProviderCapabilities{
 		Chat: true, Stream: true, Tools: true, Images: true, Reasoning: false,
-		ModelCatalog: true, Usage: false, Login: false, BrowserLogin: false,
+		ModelCatalog: true, Usage: true, Login: false, BrowserLogin: false,
 		PATLogin: true, ImportExport: true,
 	},
 	Regions: []RegionDescriptor{
@@ -567,6 +567,39 @@ func Get(id string) (ProviderDescriptor, bool) {
 
 func List() []ProviderDescriptor {
 	return []ProviderDescriptor{Qoder, WorkBuddy, Trae, Devin, Command, Codex, Zhipu, QwenWork, Kimi, CodeArts, Kiro, Meta, DoubaoWork, MiniMaxCode, OpenCode, Custom, FreeMilk}
+}
+
+// routeAliases are client-facing ids that are not registry keys. muse is the
+// display name for meta; Get folds it the same way.
+var routeAliases = []string{"muse"}
+
+// RoutePrefixes returns the "<id>/" segments a client may pin on a model id.
+// Every registered family is included, plus aliases such as muse/. Routing,
+// catalog prefix checks, and the console must share this list: a second
+// handwritten copy is how custom/ was published by /v1/models and then refused.
+func RoutePrefixes() []string {
+	listed := List()
+	out := make([]string, 0, len(listed)+len(routeAliases))
+	seen := map[string]struct{}{}
+	add := func(id string) {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if id == "" {
+			return
+		}
+		prefix := id + "/"
+		if _, ok := seen[prefix]; ok {
+			return
+		}
+		seen[prefix] = struct{}{}
+		out = append(out, prefix)
+	}
+	for _, descriptor := range listed {
+		add(descriptor.ID)
+	}
+	for _, alias := range routeAliases {
+		add(alias)
+	}
+	return out
 }
 
 // Resolve validates a provider/region pair. Empty values fall back to the
