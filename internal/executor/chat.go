@@ -87,6 +87,9 @@ type ChatResult struct {
 	RawNote          string
 	Routing          string
 	ReasoningLevel   string
+	// NativeAnthropicJSON is the upstream Anthropic message body returned by a
+	// native non-streaming attempt. Empty means the normal ChatOutcome path.
+	NativeAnthropicJSON json.RawMessage
 }
 
 type StreamResult struct {
@@ -104,6 +107,9 @@ type StreamResult struct {
 	// NativeResponses marks the body as an upstream OpenAI Responses SSE stream
 	// that /v1/responses can relay verbatim instead of translating.
 	NativeResponses bool
+	// NativeAnthropic marks the body as an upstream Anthropic SSE stream that
+	// /v1/messages can relay verbatim instead of translating through chat.
+	NativeAnthropic bool
 }
 
 type NativeResponseResult struct {
@@ -1564,14 +1570,34 @@ func sanitizeForItem(item Item, req translate.ChatRequest) translate.ChatRequest
 
 func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, attemptIndex int) (ChatResult, Classified, error) {
 	adapter, _ := e.Providers.Get(itemProvider(item))
-	if adapter.Chat == nil {
+	if adapter.Chat == nil && adapter.NativeAnthropicNonStream == nil {
 		return ChatResult{}, Classified{}, fmt.Errorf("provider %s does not implement chat", item.Provider)
 	}
 	started := time.Now()
-	outcome, err := adapter.Chat.ChatNonStream(ctx, item.ID, sanitizeForItem(item, req))
+	var outcome providers.ChatOutcome
+	var nativeJSON json.RawMessage
+	var resolved providers.ResolvedChat
+	var err error
+	if req.Protocol == "anthropic_messages" && adapter.NativeAnthropicNonStream != nil {
+		if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
+			options := providers.RequestOptions{
+				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
+				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+			}
+			nativeJSON, resolved, err = adapter.NativeAnthropicNonStream.MessagesNonStreamRaw(ctx, item.ID, raw, req, options)
+			if errors.Is(err, providers.ErrUnsupported) {
+				nativeJSON = nil
+				outcome, err = adapter.Chat.ChatNonStream(ctx, item.ID, sanitizeForItem(item, req))
+			}
+		} else {
+			outcome, err = adapter.Chat.ChatNonStream(ctx, item.ID, sanitizeForItem(item, req))
+		}
+	} else {
+		outcome, err = adapter.Chat.ChatNonStream(ctx, item.ID, sanitizeForItem(item, req))
+	}
 	finished := time.Now().UTC()
 	latency := int(finished.Sub(started).Milliseconds())
-	if err == nil {
+	if err == nil && len(nativeJSON) == 0 {
 		logResolvedReasoning(ctx, "chat_non_stream", item, req.Model, outcome.ReasoningLevel)
 	}
 	if err != nil {
@@ -1600,6 +1626,12 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 		PromptTokens: ptrInt(outcome.PromptTokens), CompletionTokens: ptrInt(outcome.CompletionTokens),
 		UsageSource: outcome.UsageSource,
 	})
+	if len(nativeJSON) > 0 {
+		return ChatResult{
+			Model: req.Model, NativeAnthropicJSON: nativeJSON,
+			AccountID: item.ID, Provider: item.Provider, ReasoningLevel: resolved.ReasoningLevel,
+		}, Classified{}, nil
+	}
 	return ChatResult{
 		Model:            outcome.Model,
 		Content:          outcome.Content,
@@ -1635,6 +1667,7 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 	var resolved providers.ResolvedChat
 	var err error
 	nativeResponses := false
+	nativeAnthropic := false
 	if preferNativeResponses && native != nil && adapter.NativeResponses != nil {
 		options := providers.RequestOptions{
 			Model:            NativeModelID(item, AccountModelID(item, req.Model)),
@@ -1642,6 +1675,22 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 		}
 		resp, resolved, err = adapter.NativeResponses.ResponsesStream(ctx, item.ID, native, options)
 		nativeResponses = err == nil
+	} else if !preferNativeResponses && req.Protocol == "anthropic_messages" &&
+		adapter.NativeAnthropic != nil {
+		if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
+			options := providers.RequestOptions{
+				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
+				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+			}
+			resp, resolved, err = adapter.NativeAnthropic.MessagesStreamRaw(ctx, item.ID, raw, req, options)
+			if !errors.Is(err, providers.ErrUnsupported) {
+				nativeAnthropic = err == nil
+			} else {
+				resp, resolved, err = adapter.Chat.ChatStream(ctx, item.ID, sanitizeForItem(item, req))
+			}
+		} else {
+			resp, resolved, err = adapter.Chat.ChatStream(ctx, item.ID, sanitizeForItem(item, req))
+		}
 	} else {
 		// The client body is already the OpenAI chat wire. Relaying it avoids
 		// rebuilding messages/tools and losing fields the internal ChatRequest
@@ -1722,7 +1771,7 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 		AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &headerAt,
 		Status: accounts.AttemptStatusOK, HTTPStatus: ptrInt(http.StatusOK), LatencyMs: &ttfb,
 	})
-	return StreamResult{Response: resp, AccountID: item.ID, PoolAccountID: item.ID, Provider: item.Provider, TTFBMs: ttfb, ReasoningLevel: resolved.ReasoningLevel, NativeResponses: nativeResponses}, Classified{}, nil
+	return StreamResult{Response: resp, AccountID: item.ID, PoolAccountID: item.ID, Provider: item.Provider, TTFBMs: ttfb, ReasoningLevel: resolved.ReasoningLevel, NativeResponses: nativeResponses, NativeAnthropic: nativeAnthropic}, Classified{}, nil
 }
 
 func (e ChatExecutor) classifyInProcessError(err error) Classified { return ClassifyError(err) }

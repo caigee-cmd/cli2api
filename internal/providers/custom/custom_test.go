@@ -382,6 +382,89 @@ func TestChatNonStreamTotalTimeout(t *testing.T) {
 	}
 }
 
+func TestMessagesNonStreamRawReturnsAnthropicJSON(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":3}}`)
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolAnthropic})
+	raw := []byte(`{"model":"client-model","stream":false,"metadata":{"trace":"keep-me"},"messages":[{"role":"user","content":"hi"}]}`)
+	body, _, err := client.MessagesNonStreamRaw(context.Background(), accountID, raw, translate.ChatRequest{Model: "client-model", Protocol: "anthropic_messages"}, providers.RequestOptions{Model: "upstream-model"})
+	if err != nil {
+		t.Fatalf("native messages non-stream: %v", err)
+	}
+	if got["model"] != "upstream-model" || got["stream"] != false {
+		t.Fatalf("model/stream not rewritten: %+v", got)
+	}
+	if _, ok := got["metadata"].(map[string]any); !ok {
+		t.Fatalf("unknown top-level field dropped: %+v", got)
+	}
+	var message map[string]any
+	if err := json.Unmarshal(body, &message); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if message["type"] != "message" || message["id"] != "msg_1" {
+		t.Fatalf("response changed: %+v", message)
+	}
+}
+
+func TestMessagesStreamRawPreservesAnthropicBody(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolAnthropic})
+	raw := []byte(`{
+		"model":"client-model",
+		"stream":false,
+		"metadata":{"trace":"keep-me"},
+		"system":[{"type":"text","text":"rules","cache_control":{"type":"ephemeral"}}],
+		"tools":[{"name":"foo.bar","description":"x","input_schema":{"type":"object"}}],
+		"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"foo.bar","input":{}}]}]
+	}`)
+	resp, _, err := client.MessagesStreamRaw(context.Background(), accountID, raw, translate.ChatRequest{Model: "client-model", Protocol: "anthropic_messages"}, providers.RequestOptions{Model: "upstream-model"})
+	if err != nil {
+		t.Fatalf("native messages stream: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	if got["model"] != "upstream-model" || got["stream"] != true {
+		t.Fatalf("model/stream not rewritten: %+v", got)
+	}
+	if _, ok := got["metadata"].(map[string]any); !ok {
+		t.Fatalf("unknown top-level field dropped: %+v", got)
+	}
+	tools, _ := got["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("tools changed: %+v", tools)
+	}
+	tool, _ := tools[0].(map[string]any)
+	if tool["name"] != "foo_bar" {
+		t.Fatalf("tool name not sanitized: %+v", tool)
+	}
+	messages, _ := got["messages"].([]any)
+	message, _ := messages[0].(map[string]any)
+	parts, _ := message["content"].([]any)
+	part, _ := parts[0].(map[string]any)
+	if part["name"] != "foo_bar" {
+		t.Fatalf("historical tool_use name not sanitized: %+v", part)
+	}
+	if system, ok := got["system"].([]any); !ok || len(system) != 1 {
+		t.Fatalf("system cache_control dropped: %+v", got["system"])
+	}
+}
+
 func TestChatStreamRawPreservesOpenAIBody(t *testing.T) {
 	var got map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

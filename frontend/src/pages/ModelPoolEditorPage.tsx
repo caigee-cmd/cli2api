@@ -167,6 +167,7 @@ export function ModelPoolEditorPage() {
   }, [enabled, poolLoading, isNew, routeId, hydrate])
 
   const selfId = isNew ? modelId.trim().toLowerCase() : routeId
+  const logicalModelIDs = useMemo(() => new Set(aggregations.map((item) => item.id)), [aggregations])
   const providerSelectOptions = useMemo(() => providerOptions(descriptors, accounts), [descriptors, accounts])
   const strategyOptions = useMemo<FilterSelectOption[]>(
     () => AGGREGATION_STRATEGIES.map((item) => ({ id: item, label: t(`modelPoolStrategy_${item}`) })),
@@ -497,7 +498,7 @@ export function ModelPoolEditorPage() {
                   showWeight={strategy === 'fill-first'}
                   providers={providerSelectOptions}
                   regions={regionOptions(descriptors, accounts, selectedStep.provider || '')}
-                  models={modelOptions(models, selectedStep.provider || '', selectedStep.region || '', t)}
+                  models={modelOptions(models, selectedStep.provider || '', selectedStep.region || '', t, logicalModelIDs)}
                   accounts={accounts}
                   onChange={(patch) => commitDoc((current) => updateStep(current, selectedStep.id, patch))}
                 />
@@ -556,7 +557,7 @@ export function ModelPoolEditorPage() {
                           classifier: { provider: selectedStep.classifier?.provider || '', region: selectedStep.classifier?.region || '', model: value },
                         }))}
                         ariaLabel={t('modelPoolModel')}
-                        options={modelOptions(models, selectedStep.classifier?.provider || '', selectedStep.classifier?.region || '', t)}
+                        options={modelOptions(models, selectedStep.classifier?.provider || '', selectedStep.classifier?.region || '', t, logicalModelIDs)}
                         className="w-full"
                       />
                     </div>

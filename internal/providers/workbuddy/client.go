@@ -567,6 +567,7 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 		caps = c.capsFor(req.Model)
 	}
 	var body map[string]any
+	raw, _ = translate.SanitizeOpenAIChatBody(raw)
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}

@@ -56,7 +56,7 @@ func SanitizeChatToolNames(req *ChatRequest) map[string]string {
 	}
 	req.Tools = encoded
 	if !emptyJSON(req.ToolChoice) {
-		if rewritten := rewriteToolObject(req.ToolChoice, rewrite); string(rewritten) != string(req.ToolChoice) {
+		if rewritten := rewriteToolChoiceValue(req.ToolChoice, rewrite); string(rewritten) != string(req.ToolChoice) {
 			req.ToolChoice = rewritten
 		}
 	}
@@ -132,6 +132,22 @@ func restoreToolCallObject(raw json.RawMessage, names map[string]string) json.Ra
 		return raw
 	}
 	return encoded
+}
+
+// rewriteToolChoiceValue handles both the object form and the shorthand
+// string form of tool_choice. A string is a declared function name, not a
+// mode token when it is not auto/none/required; rewriting an auto token is a
+// no-op because rewrite has no entry for it.
+func rewriteToolChoiceValue(raw json.RawMessage, rewrite func(string) string) json.RawMessage {
+	var name string
+	if json.Unmarshal(raw, &name) == nil {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			return raw
+		}
+		return mustJSONString(rewrite(trimmed))
+	}
+	return rewriteToolObject(raw, rewrite)
 }
 
 func rewriteToolObject(raw json.RawMessage, rewrite func(string) string) json.RawMessage {

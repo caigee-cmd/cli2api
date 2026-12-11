@@ -45,6 +45,65 @@ func compatibilityStreamWriter(w http.ResponseWriter) io.Writer {
 	return w
 }
 
+// relayNativeAnthropicStream copies an upstream Anthropic SSE stream without
+// translating it back to chat-completions. It only restores request-local tool
+// names in content_block_start events; every other member and block type stays
+// byte-for-byte what the provider sent. The stream is scanned rather than
+// copied blindly so request logs still see message_stop and byte counts.
+func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]string) (StreamRelayStats, error) {
+	stats := StreamRelayStats{UsageSource: "upstream"}
+	scanner := bufio.NewScanner(src)
+	scanner.Buffer(make([]byte, 64*1024), 2<<20)
+	for scanner.Scan() {
+		line := scanner.Text()
+		stats.BytesRead += int64(len(line) + 1)
+		if strings.HasPrefix(line, "data:") {
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if payload != "" && payload != "[DONE]" {
+				stats.SSEEventCount++
+				var event map[string]any
+				if json.Unmarshal([]byte(payload), &event) == nil {
+					if eventType, _ := event["type"].(string); eventType == "message_stop" {
+						stats.SawDone = true
+					}
+					if len(names) > 0 {
+						restoreAnthropicEventNames(event, names)
+						if encoded, err := json.Marshal(event); err == nil {
+							line = "data: " + string(encoded)
+						}
+					}
+				}
+			}
+		}
+		if _, err := io.WriteString(dst, line+"\n"); err != nil {
+			return stats, err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return stats, err
+	}
+	return stats, nil
+}
+
+func restoreAnthropicEventNames(value any, names map[string]string) {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, child := range typed {
+			if key == "name" {
+				if text, ok := child.(string); ok {
+					typed[key] = translate.RestoreToolCallName(text, names)
+					continue
+				}
+			}
+			restoreAnthropicEventNames(child, names)
+		}
+	case []any:
+		for _, child := range typed {
+			restoreAnthropicEventNames(child, names)
+		}
+	}
+}
+
 func streamRequestStatus(err error) string {
 	if err == nil {
 		return accounts.RequestStatusOK

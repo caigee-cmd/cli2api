@@ -34,11 +34,12 @@ export function regionOptions(descriptors: ProviderDescriptor[], accounts: Accou
     .map((region) => ({ id: region.id, label: region.label }))
 }
 
-export function modelOptions(models: ModelInfo[], provider: string, region: string, t: TFunc): FilterSelectOption[] {
+export function modelOptions(models: ModelInfo[], provider: string, region: string, t: TFunc, aggregateIDs?: Set<string>): FilterSelectOption[] {
   const seen = new Set<string>()
   const out: FilterSelectOption[] = []
   const wantedProvider = String(provider || '').trim().toLowerCase()
   const wantedRegion = String(region || '').trim() ? normalizeRegion(region) : ''
+  const logical = aggregateIDs || new Set<string>()
   for (const model of models) {
     const taggedProvider = String(model.provider || model.owned_by || '').trim().toLowerCase()
     if (taggedProvider && taggedProvider !== wantedProvider) continue
@@ -52,7 +53,8 @@ export function modelOptions(models: ModelInfo[], provider: string, region: stri
     if (!id || seen.has(id)) continue
     seen.add(id)
     const label = model.display_name || model.route_display_name || id
-    out.push({ id, label: `${label} (${id})` })
+    const kind = logical.has(id) ? t('modelPoolLogicalModel') : t('modelPoolCatalogModel')
+    out.push({ id, label: `${kind} · ${label} (${id})` })
   }
   if (!out.length) out.push({ id: '', label: t('modelPoolNoModels') })
   return out

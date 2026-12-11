@@ -206,14 +206,16 @@ func catalogUnusable(err error) bool {
 // pasted base URL and key, exposed through the PAT tab.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           ProviderID,
-		Credential:   credentialCodec{},
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{},
-		Prober:       c,
-		NativeChat:   c,
+		ID:                       ProviderID,
+		Credential:               credentialCodec{},
+		Chat:                     c,
+		Models:                   c,
+		Classifier:               classifier{},
+		ImportExport:             importer{},
+		Prober:                   c,
+		NativeChat:               c,
+		NativeAnthropic:          c,
+		NativeAnthropicNonStream: c,
 	}
 }
 
