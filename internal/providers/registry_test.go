@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -143,5 +144,35 @@ func TestMiniMaxCodeAdvertisesDailyCheckin(t *testing.T) {
 	descriptor, ok := Get("minimaxcode")
 	if !ok || !descriptor.SupportsCheckin() {
 		t.Fatal("minimaxcode descriptor must support check-in")
+	}
+}
+
+func TestRoutePrefixesCoverEveryRegisteredFamily(t *testing.T) {
+	prefixes := RoutePrefixes()
+	got := map[string]struct{}{}
+	for i, prefix := range prefixes {
+		if !strings.HasSuffix(prefix, "/") || strings.Contains(strings.TrimSuffix(prefix, "/"), "/") {
+			t.Fatalf("bad route prefix %q", prefix)
+		}
+		if _, dup := got[prefix]; dup {
+			t.Fatalf("duplicate route prefix %q", prefix)
+		}
+		got[prefix] = struct{}{}
+		for _, earlier := range prefixes[:i] {
+			if strings.HasPrefix(prefix, earlier) || strings.HasPrefix(earlier, prefix) {
+				t.Fatalf("route prefix %q shadows %q", prefix, earlier)
+			}
+		}
+	}
+	for _, descriptor := range List() {
+		if _, ok := got[descriptor.ID+"/"]; !ok {
+			t.Fatalf("registered provider %q has no route prefix", descriptor.ID)
+		}
+	}
+	if _, ok := got["muse/"]; !ok {
+		t.Fatal("muse alias prefix missing")
+	}
+	if _, ok := got["custom/"]; !ok {
+		t.Fatal("custom route prefix missing")
 	}
 }

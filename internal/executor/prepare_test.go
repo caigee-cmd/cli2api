@@ -351,10 +351,12 @@ func TestPreparePreservesExplicitContext(t *testing.T) {
 }
 
 func TestResolveProviderFilterCoversAllRegisteredProviderPrefixes(t *testing.T) {
-	for _, prefix := range []string{
-		"qoder", "workbuddy", "trae", "devin", "command", "codex",
-		"zhipu", "qwenwork", "kimi", "codearts", "kiro", "meta", "muse",
-	} {
+	ids := make([]string, 0, len(providers.List())+1)
+	for _, descriptor := range providers.List() {
+		ids = append(ids, descriptor.ID)
+	}
+	ids = append(ids, "muse")
+	for _, prefix := range ids {
 		req := translate.ChatRequest{Model: prefix + "/demo-model"}
 		provider, region := ResolveProviderFilter(&req, false)
 		want := accounts.NormalizeProviderFamily(prefix)
@@ -412,6 +414,8 @@ func TestProviderPrefixRecognizesCommand(t *testing.T) {
 		"kiro/claude-sonnet-4.5":           "kiro",
 		"doubaowork/doubao-auto":           "doubaowork",
 		"opencode/glm-5.3":                 "opencode",
+		"custom/gpt-4o":                    "custom",
+		"custom/anthropic/claude-sonnet-4": "custom",
 		// Region-qualified dash form.
 		"workbuddy-cn/glm-5.3-flash":   "workbuddy",
 		"workbuddy-gl/glm-5.3-flash":   "workbuddy",
@@ -445,6 +449,9 @@ func TestResolveProviderFilterRegionPrefix(t *testing.T) {
 		{"codearts/GLM-5.2", "codearts", "", "GLM-5.2"},
 		{"kiro/claude-sonnet-4.5", "kiro", "", "claude-sonnet-4.5"},
 		{"opencode/glm-5.3", "opencode", "", "glm-5.3"},
+		{"custom/gpt-4o", "custom", "", "gpt-4o"},
+		{"custom/anthropic/claude-sonnet-4", "custom", "", "anthropic/claude-sonnet-4"},
+		{"muse/llama", "meta", "", "llama"},
 	}
 	for _, tc := range cases {
 		req := translate.ChatRequest{Model: tc.model}
@@ -475,6 +482,23 @@ func TestPrepareStripsAutoPrefix(t *testing.T) {
 	}
 	if r := regionFilterFromContext(got.Context); r != "" {
 		t.Errorf("region = %q, want empty (auto selects region in pool)", r)
+	}
+}
+
+func TestPrepareRoutesCustomPrefix(t *testing.T) {
+	ex := NewChatExecutor(NewPool(nil, nil), "")
+	for _, pool := range []bool{false, true} {
+		got, err := ex.Prepare(PrepareInput{
+			Request:           translate.ChatRequest{Model: "custom/gpt-4o", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
+			CrossProviderPool: pool,
+			NewRequestID:      func() string { return "req_custom" },
+		})
+		if err != nil {
+			t.Fatalf("pool=%v: %v", pool, err)
+		}
+		if got.ProviderFilter != "custom" || got.Request.Model != "gpt-4o" || got.PublicModel != "custom/gpt-4o" {
+			t.Fatalf("pool=%v filter=%q model=%q public=%q", pool, got.ProviderFilter, got.Request.Model, got.PublicModel)
+		}
 	}
 }
 

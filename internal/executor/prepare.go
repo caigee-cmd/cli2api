@@ -398,8 +398,12 @@ func latestUserText(req translate.ChatRequest) string {
 // providerPrefixes are the provider segments a client may pin with a leading
 // "<provider>/" model id. Command Code's own model ids are org-namespaced
 // ("deepseek/…", "moonshotai/…"), so its provider prefix sits in front of an
-// already-namespaced id ("command/deepseek/…").
-var providerPrefixes = []string{"qoder/", "workbuddy/", "trae/", "devin/", "command/", "codex/", "zhipu/", "qwenwork/", "kimi/", "codearts/", "kiro/", "meta/", "muse/", "doubaowork/", "minimaxcode/", "opencode/"}
+// already-namespaced id ("command/deepseek/…"). The list is the registry's,
+// not a second copy: PrefixModelEntries publishes "<id>/<model>" for every
+// registered family, and a missing entry makes that id fail closed.
+func providerPrefixes() []string {
+	return providers.RoutePrefixes()
+}
 
 // regionDashSuffixes are the region qualifiers that may be appended to a
 // provider prefix with a dash: "workbuddy-cn/", "workbuddy-gl/",
@@ -423,7 +427,7 @@ func regionTag(suffix string) string {
 
 func ProviderPrefix(model string) string {
 	model = strings.TrimSpace(model)
-	for _, prefix := range providerPrefixes {
+	for _, prefix := range providerPrefixes() {
 		if strings.HasPrefix(model, prefix) {
 			return strings.TrimSuffix(prefix, "/")
 		}
@@ -483,7 +487,7 @@ func ResolveProviderFilter(req *translate.ChatRequest, crossProviderPool bool) (
 	if model == "" {
 		return "", ""
 	}
-	for _, prefix := range providerPrefixes {
+	for _, prefix := range providerPrefixes() {
 		base := strings.TrimSuffix(prefix, "/")
 		// Region-qualified dash form: "workbuddy-cn/model"
 		for _, rs := range regionDashSuffixes {

@@ -7,7 +7,7 @@ COPY frontend/ ./
 RUN npm run build
 
 # ---- go control plane ----
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 ARG APP_VERSION=dev
 ARG APP_COMMIT=unknown
 ARG TARGETOS

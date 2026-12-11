@@ -578,6 +578,26 @@ export function updateAccount(accountId: string, input: Record<string, unknown>)
   return api(`/api/accounts/${encodeURIComponent(accountId)}`, { method: 'PATCH', body: JSON.stringify(input) })
 }
 
+export type UsageQueryView = {
+  enabled: boolean
+  template: string
+  script?: string
+  user_id?: string
+  has_access_token?: boolean
+  timeout_seconds?: number
+}
+
+export function fetchUsageQuery(accountId: string) {
+  return api<UsageQueryView>(`/api/accounts/${encodeURIComponent(accountId)}/usage-query`)
+}
+
+export function saveUsageQuery(accountId: string, input: Record<string, unknown>) {
+  return api<UsageQueryView>(`/api/accounts/${encodeURIComponent(accountId)}/usage-query`, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  })
+}
+
 export function deleteAccount(accountId: string) {
   return api(`/api/accounts/${encodeURIComponent(accountId)}`, { method: 'DELETE' })
 }
