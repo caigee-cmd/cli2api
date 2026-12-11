@@ -57,6 +57,7 @@ func buildOpenAIChatBody(req ChatRequest, model string) ([]byte, error) {
 	for _, key := range []string{
 		"is_reasoning", "enable_thinking", "enable_reasoning", "thinking",
 		"reasoning_budget_tokens", "context_length", "max_input_tokens", "is_max_mode",
+		"top_k",
 	} {
 		delete(obj, key)
 	}
@@ -124,6 +125,15 @@ func buildAnthropicBody(req ChatRequest, model string) ([]byte, error) {
 		body["system"] = strings.Join(systemParts, "\n\n")
 	}
 	applyUpstreamSampling(body, req, true)
+	if topK, ok := upstreamJSONNumber(req.TopK); ok {
+		body["top_k"] = topK
+	}
+	// Anthropic extended thinking is a request-level object, not a sampling
+	// knob. Forward the client's object only for same-protocol upstreams;
+	// OpenAI-body builders strip it because OpenAI rejects the field.
+	if len(req.Thinking) > 0 && string(req.Thinking) != "null" && json.Valid(req.Thinking) {
+		body["thinking"] = json.RawMessage(req.Thinking)
+	}
 	if tools, choice, send := upstreamAnthropicTools(req); send {
 		if len(tools) > 0 {
 			body["tools"] = tools
@@ -198,7 +208,7 @@ func buildResponsesBody(req ChatRequest, model string) ([]byte, error) {
 			input = append(input, map[string]any{
 				"type":    "function_call_output",
 				"call_id": upstreamFirstNonEmpty(msg.ToolCallID, msg.Name, "tool"),
-				"output":  upstreamMessageText(msg.Content),
+				"output":  upstreamResponseToolOutput(msg),
 			})
 		case "assistant":
 			if text := upstreamMessageText(msg.Content); strings.TrimSpace(text) != "" {
@@ -239,6 +249,30 @@ func buildResponsesBody(req ChatRequest, model string) ([]byte, error) {
 		}
 	}
 	return json.Marshal(body)
+}
+
+func upstreamResponseToolOutput(msg ChatMessage) any {
+	text := upstreamMessageText(msg.Content)
+	if len(msg.ToolResultImages) == 0 {
+		return text
+	}
+	parts := make([]any, 0, len(msg.ToolResultImages)+1)
+	if strings.TrimSpace(text) != "" {
+		parts = append(parts, map[string]any{"type": "input_text", "text": text})
+	}
+	for _, raw := range msg.ToolResultImages {
+		part, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if url := upstreamImageURLValue(part["image_url"]); url != "" {
+			parts = append(parts, map[string]any{"type": "input_image", "image_url": url})
+		}
+	}
+	if len(parts) == 0 {
+		return text
+	}
+	return parts
 }
 
 func upstreamResponseFunctionCalls(raw json.RawMessage) []any {
@@ -285,6 +319,14 @@ func upstreamResponseUserContent(content any) []any {
 			}
 			if url := upstreamImageURLValue(part["image_url"]); url != "" {
 				parts = append(parts, map[string]any{"type": "input_image", "image_url": url})
+				continue
+			}
+			if fileData := upstreamFileDataValue(part); fileData != "" {
+				entry := map[string]any{"type": "input_file", "file_data": fileData}
+				if fileName := upstreamFileNameValue(part); fileName != "" {
+					entry["filename"] = fileName
+				}
+				parts = append(parts, entry)
 			}
 		}
 		if len(parts) > 0 {
@@ -514,6 +556,10 @@ func upstreamContentBlocks(content any) []any {
 				blocks = append(blocks, block)
 				continue
 			}
+			if block, ok := upstreamAnthropicDocumentBlock(part); ok {
+				blocks = append(blocks, block)
+				continue
+			}
 			if text, ok := part["text"].(string); ok {
 				blocks = append(blocks, map[string]any{"type": "text", "text": text})
 			}
@@ -528,6 +574,9 @@ func upstreamContentBlocks(content any) []any {
 func upstreamToolResultContent(msg ChatMessage) any {
 	text := upstreamMessageText(msg.Content)
 	if len(msg.ToolResultImages) == 0 {
+		if strings.TrimSpace(text) == "" {
+			return "(no output)"
+		}
 		return text
 	}
 	blocks := make([]any, 0, len(msg.ToolResultImages)+1)
@@ -547,6 +596,45 @@ func upstreamToolResultContent(msg ChatMessage) any {
 		return text
 	}
 	return blocks
+}
+
+func upstreamAnthropicDocumentBlock(part map[string]any) (map[string]any, bool) {
+	blockType, _ := part["type"].(string)
+	if blockType == "document" {
+		if source, ok := part["source"].(map[string]any); ok {
+			block := map[string]any{"type": "document", "source": source}
+			if title, _ := part["title"].(string); title != "" {
+				block["title"] = title
+			}
+			return block, true
+		}
+	}
+	// OpenAI Chat file parts and Responses input_file parts both carry a data
+	// URI. Anthropic document blocks carry the base64 payload directly.
+	fileData := ""
+	fileName := ""
+	switch blockType {
+	case "file":
+		if file, ok := part["file"].(map[string]any); ok {
+			fileData, _ = file["file_data"].(string)
+			fileName, _ = file["filename"].(string)
+		}
+	case "input_file":
+		fileData, _ = part["file_data"].(string)
+		fileName, _ = part["filename"].(string)
+	}
+	mediaType, data, ok := strings.Cut(strings.TrimPrefix(fileData, "data:"), ";base64,")
+	if !ok || mediaType == "" || data == "" || mediaType != "application/pdf" {
+		return nil, false
+	}
+	block := map[string]any{
+		"type":   "document",
+		"source": map[string]any{"type": "base64", "media_type": mediaType, "data": data},
+	}
+	if fileName != "" {
+		block["title"] = fileName
+	}
+	return block, true
 }
 
 func upstreamAnthropicImageBlock(part map[string]any) (map[string]any, bool) {
@@ -569,6 +657,31 @@ func upstreamAnthropicImageBlock(part map[string]any) (map[string]any, bool) {
 		return map[string]any{"type": "image", "source": map[string]any{"type": "url", "url": url}}, true
 	}
 	return nil, false
+}
+
+func upstreamFileDataValue(part map[string]any) string {
+	if blockType, _ := part["type"].(string); blockType != "file" && blockType != "input_file" {
+		return ""
+	}
+	if file, ok := part["file"].(map[string]any); ok {
+		if data, _ := file["file_data"].(string); data != "" {
+			return data
+		}
+	}
+	if data, _ := part["file_data"].(string); data != "" {
+		return data
+	}
+	return ""
+}
+
+func upstreamFileNameValue(part map[string]any) string {
+	if file, ok := part["file"].(map[string]any); ok {
+		if name, _ := file["filename"].(string); name != "" {
+			return name
+		}
+	}
+	name, _ := part["filename"].(string)
+	return name
 }
 
 func upstreamImageURLValue(value any) string {

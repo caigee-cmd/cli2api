@@ -250,10 +250,16 @@ func anthropicStopReason(finishReason string, toolCalls []proxyToolCall) string 
 	if len(toolCalls) > 0 || finishReason == "tool_calls" {
 		return "tool_use"
 	}
-	if finishReason == "length" {
+	switch finishReason {
+	case "length":
 		return "max_tokens"
+	case "content_filter":
+		// Anthropic exposes a refusal stop reason; end_turn would make a
+		// filtered response look like a normal completion to clients.
+		return "refusal"
+	default:
+		return "end_turn"
 	}
-	return "end_turn"
 }
 
 // rectifySummary is a bounded, non-sensitive diagnostic header. It never

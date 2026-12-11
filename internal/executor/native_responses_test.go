@@ -29,7 +29,7 @@ func (s *nativeOnlyStreamer) ResponsesStream(_ context.Context, _ string, req *t
 }
 
 func TestNativeResponsesDispatchDoesNotRequireChatCompatibility(t *testing.T) {
-	native, err := translate.ParseNativeResponses([]byte(`{"model":"m","input":[{"type":"input_file","file_id":"file_1"}]}`))
+	native, err := translate.ParseNativeResponses([]byte(`{"model":"m","input":[{"type":"input_file","file_data":"data:image/png;base64,AAAA"}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}

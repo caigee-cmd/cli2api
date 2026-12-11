@@ -15,6 +15,7 @@ type ChatRequest struct {
 	MaxCompletionTokens   json.RawMessage `json:"max_completion_tokens,omitempty"`
 	Temperature           json.RawMessage `json:"temperature"`
 	TopP                  json.RawMessage `json:"top_p,omitempty"`
+	TopK                  json.RawMessage `json:"top_k,omitempty"`
 	Stop                  json.RawMessage `json:"stop,omitempty"`
 	ParallelToolCalls     *bool           `json:"parallel_tool_calls,omitempty"`
 	ResponseFormat        json.RawMessage `json:"response_format,omitempty"`

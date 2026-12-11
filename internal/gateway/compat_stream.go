@@ -462,6 +462,14 @@ func RelayAnthropicStreamWithToolNames(writer io.Writer, body io.Reader, request
 		}
 		for _, choice := range chunk.Choices {
 			if reasoning := choice.Delta.ReasoningContent; reasoning != "" {
+				// Anthropic streams cannot keep a text block open while a
+				// thinking block starts. Some OpenAI-compatible upstreams emit
+				// late reasoning after text, so close the text block first.
+				if textStarted {
+					if err := closeText(); err != nil {
+						return err
+					}
+				}
 				if !thinkingStarted {
 					thinkingBlockIndex = nextBlock
 					nextBlock++

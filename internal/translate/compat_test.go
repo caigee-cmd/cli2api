@@ -225,6 +225,150 @@ func TestTranslateAnthropicToolReferenceDegradesToText(t *testing.T) {
 	}
 }
 
+func TestTranslateResponsesInputFileBecomesPDFPart(t *testing.T) {
+	chat, err := TranslateResponses(ResponsesRequest{
+		Model: "glm-5.2",
+		Input: json.RawMessage(`[{"type":"input_file","filename":"paper.pdf","file_data":"data:application/pdf;base64,JVBERi0="}]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts, ok := chat.Messages[0].Content.([]any)
+	if !ok || len(parts) != 1 {
+		t.Fatalf("content=%#v", chat.Messages[0].Content)
+	}
+	part, _ := parts[0].(map[string]any)
+	file, _ := part["file"].(map[string]any)
+	if part["type"] != "file" || file["filename"] != "paper.pdf" {
+		t.Fatalf("file part=%#v", parts[0])
+	}
+}
+
+func TestTranslateAnthropicUnknownBlockDegradesWithoutFailing(t *testing.T) {
+	chat, err := TranslateAnthropicMessages(AnthropicMessagesRequest{
+		Model: "glm-5.2",
+		Messages: []AnthropicMessage{{
+			Role:    "user",
+			Content: json.RawMessage(`[{"type":"container_upload","container_id":"c1","filename":"x.bin"}]`),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ContentToString(chat.Messages[0].Content); !strings.Contains(got, "container_upload") {
+		t.Fatalf("unknown block marker=%q", got)
+	}
+}
+
+func TestTranslateAnthropicEmptyToolResultGetsPlaceholder(t *testing.T) {
+	chat, err := TranslateAnthropicMessages(AnthropicMessagesRequest{
+		Model: "glm-5.2",
+		Messages: []AnthropicMessage{
+			{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"toolu_1","name":"noop","input":{}}]`)},
+			{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"toolu_1","content":""}]`)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ContentToString(chat.Messages[1].Content); got != "(no output)" {
+		t.Fatalf("empty tool result = %q, want placeholder", got)
+	}
+}
+
+func TestTranslateResponsesInputTextFileDecodesToText(t *testing.T) {
+	chat, err := TranslateResponses(ResponsesRequest{
+		Model: "glm-5.2",
+		Input: json.RawMessage(`[{"type":"input_file","filename":"notes.txt","file_data":"data:text/plain;base64,aGVsbG8="}]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ContentToString(chat.Messages[0].Content); got != "hello" {
+		t.Fatalf("text file content = %q", got)
+	}
+}
+
+func TestTranslateAnthropicToolResultCarriesToolName(t *testing.T) {
+	chat, err := TranslateAnthropicMessages(AnthropicMessagesRequest{
+		Model: "glm-5.2",
+		Messages: []AnthropicMessage{
+			{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"toolu_1","name":"inspect","input":{}}]`)},
+			{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"toolu_1","content":"done"}]`)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.Messages) != 2 || chat.Messages[1].Role != "tool" {
+		t.Fatalf("messages=%#v", chat.Messages)
+	}
+	if chat.Messages[1].Name != "inspect" {
+		t.Fatalf("tool result name=%q, want inspect", chat.Messages[1].Name)
+	}
+}
+
+func TestTranslateAnthropicTextDocumentBecomesText(t *testing.T) {
+	chat, err := TranslateAnthropicMessages(AnthropicMessagesRequest{
+		Model: "glm-5.2",
+		Messages: []AnthropicMessage{{
+			Role:    "user",
+			Content: json.RawMessage(`[{"type":"document","title":"notes.txt","source":{"type":"text","media_type":"text/plain","data":"hello document"}}]`),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ContentToString(chat.Messages[0].Content)
+	if !strings.Contains(got, "notes.txt") || !strings.Contains(got, "hello document") {
+		t.Fatalf("document text lost: %q", got)
+	}
+}
+
+func TestTranslateAnthropicPDFDocumentBecomesFilePart(t *testing.T) {
+	chat, err := TranslateAnthropicMessages(AnthropicMessagesRequest{
+		Model: "glm-5.2",
+		Messages: []AnthropicMessage{{
+			Role:    "user",
+			Content: json.RawMessage(`[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}}]`),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts, ok := chat.Messages[0].Content.([]any)
+	if !ok || len(parts) != 1 {
+		t.Fatalf("content=%#v", chat.Messages[0].Content)
+	}
+	part, _ := parts[0].(map[string]any)
+	file, _ := part["file"].(map[string]any)
+	if part["type"] != "file" || file["file_data"] != "data:application/pdf;base64,JVBERi0=" {
+		t.Fatalf("file part=%#v", parts[0])
+	}
+}
+
+func TestTranslateAnthropicServerToolBlocksDegradeToText(t *testing.T) {
+	chat, err := TranslateAnthropicMessages(AnthropicMessagesRequest{
+		Model: "glm-5.2",
+		Messages: []AnthropicMessage{
+			{Role: "assistant", Content: json.RawMessage(`[{"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"go"}}]`)},
+			{Role: "user", Content: json.RawMessage(`[{"type":"web_search_tool_result","tool_use_id":"srv_1","content":[{"type":"web_search_result","title":"Go","url":"https://go.dev","snippet":"The Go language"}]}]`)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chat.Messages) != 2 {
+		t.Fatalf("messages=%#v", chat.Messages)
+	}
+	if got := ContentToString(chat.Messages[0].Content); !strings.Contains(got, "web_search") {
+		t.Fatalf("server tool marker=%q", got)
+	}
+	if got := ContentToString(chat.Messages[1].Content); !strings.Contains(got, "go.dev") || !strings.Contains(got, "The Go language") {
+		t.Fatalf("web search result lost: %q", got)
+	}
+}
+
 func TestTranslateAnthropicKeepsInBandSystemMessages(t *testing.T) {
 	chat, err := TranslateAnthropicMessages(AnthropicMessagesRequest{
 		Model:  "glm-5.2",

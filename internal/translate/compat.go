@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -44,6 +45,7 @@ type AnthropicMessagesRequest struct {
 	Thinking      json.RawMessage    `json:"thinking,omitempty"`
 	Temperature   json.RawMessage    `json:"temperature,omitempty"`
 	TopP          json.RawMessage    `json:"top_p,omitempty"`
+	TopK          json.RawMessage    `json:"top_k,omitempty"`
 	StopSequences json.RawMessage    `json:"stop_sequences,omitempty"`
 	OutputConfig  json.RawMessage    `json:"output_config,omitempty"`
 }
@@ -78,6 +80,7 @@ type compatibilityToolCall struct {
 
 type compatibilityToolResult struct {
 	CallID  string
+	Name    string
 	Content string
 	Images  []any
 	IsError bool
@@ -91,6 +94,7 @@ func TranslateAnthropicMessages(request AnthropicMessagesRequest) (ChatRequest, 
 		MaxTokens:   request.MaxTokens,
 		Temperature: request.Temperature,
 		TopP:        request.TopP,
+		TopK:        request.TopK,
 		Stop:        request.StopSequences,
 		Thinking:    request.Thinking,
 	}
@@ -106,6 +110,7 @@ func TranslateAnthropicMessages(request AnthropicMessagesRequest) (ChatRequest, 
 			chat.Messages = append(chat.Messages, ChatMessage{Role: "system", Content: systemText})
 		}
 	}
+	toolNames := make(map[string]string)
 	for messageIndex, message := range request.Messages {
 		role := strings.ToLower(strings.TrimSpace(message.Role))
 		if role != "user" && role != "assistant" && role != "system" {
@@ -114,6 +119,11 @@ func TranslateAnthropicMessages(request AnthropicMessagesRequest) (ChatRequest, 
 		text, toolCalls, toolResults, err := anthropicMessageParts(message.Content)
 		if err != nil {
 			return ChatRequest{}, fmt.Errorf("messages[%d]: %w", messageIndex, err)
+		}
+		for _, call := range toolCalls {
+			if call.ID != "" && call.Name != "" {
+				toolNames[call.ID] = call.Name
+			}
 		}
 		// Claude Code 2.1.293+ interleaves system turns in the message list
 		// instead of keeping them in the top-level system field.
@@ -145,8 +155,18 @@ func TranslateAnthropicMessages(request AnthropicMessagesRequest) (ChatRequest, 
 			if toolResult.CallID == "" {
 				return ChatRequest{}, fmt.Errorf("messages[%d]: tool_result requires tool_use_id", messageIndex)
 			}
+			name := toolResult.Name
+			if name == "" {
+				name = toolNames[toolResult.CallID]
+			}
+			content := toolResult.Content
+			if strings.TrimSpace(content) == "" && len(toolResult.Images) == 0 {
+				// OpenAI Chat tool messages reject empty content on several
+				// upstreams; Anthropic clients do produce empty tool results.
+				content = "(no output)"
+			}
 			chat.Messages = append(chat.Messages, ChatMessage{
-				Role: "tool", ToolCallID: toolResult.CallID, Content: toolResult.Content,
+				Role: "tool", Name: name, ToolCallID: toolResult.CallID, Content: content,
 				ToolResultIsError: toolResult.IsError, ToolResultImages: toolResult.Images,
 			})
 		}
@@ -311,7 +331,8 @@ func anthropicMessageParts(raw json.RawMessage) (any, []compatibilityToolCall, [
 			var isError bool
 			_ = json.Unmarshal(block["is_error"], &isError)
 			toolResults = append(toolResults, compatibilityToolResult{
-				CallID: rawMapString(block, "tool_use_id"), Content: content, Images: images, IsError: isError,
+				CallID: rawMapString(block, "tool_use_id"), Name: rawMapString(block, "name"),
+				Content: content, Images: images, IsError: isError,
 			})
 		case "image":
 			image, err := anthropicImagePart(block)
@@ -319,16 +340,53 @@ func anthropicMessageParts(raw json.RawMessage) (any, []compatibilityToolCall, [
 				return nil, nil, nil, fmt.Errorf("content[%d]: %w", partIndex, err)
 			}
 			contentParts = append(contentParts, image)
+		case "document":
+			textPart, filePart, err := anthropicDocumentPart(block)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("content[%d]: %w", partIndex, err)
+			}
+			if textPart != "" {
+				contentParts = appendContentPart(contentParts, map[string]any{"type": "text", "text": textPart})
+			}
+			if filePart != nil {
+				contentParts = appendContentPart(contentParts, filePart)
+			}
+		case "server_tool_use", "mcp_tool_use":
+			// Server-side tools are executed by the Anthropic upstream and have
+			// no client-side function to replay. Keep a compact text marker so
+			// the turn survives, but never turn it into a fake tool_call that
+			// the next upstream cannot match with a tool_result.
+			name := rawMapString(block, "name")
+			if name == "" {
+				name = "server tool"
+			}
+			contentParts = appendContentPart(contentParts, map[string]any{
+				"type": "text", "text": "[server tool use: " + name + "]",
+			})
+		case "web_search_tool_result", "web_fetch_tool_result", "code_execution_tool_result", "mcp_tool_result":
+			contentParts = appendContentPart(contentParts, map[string]any{
+				"type": "text", "text": anthropicServerToolResultText(block),
+			})
 		default:
-			return "", nil, nil, fmt.Errorf("content[%d] type %q is not supported", partIndex, blockType)
+			// Claude adds block types over time (container uploads, new hosted
+			// tools). A single unknown block must not reject the whole turn:
+			// leave a bounded marker so the model can still follow the
+			// conversation instead of returning a deterministic 400.
+			label := blockType
+			if label == "" {
+				label = "unknown"
+			}
+			contentParts = appendContentPart(contentParts, map[string]any{
+				"type": "text", "text": "[unsupported content block: " + label + "]",
+			})
 		}
 	}
 	if text, ok := compactTextParts(contentParts); ok {
 		return text, toolCalls, toolResults, nil
 	}
-	if len(contentParts) == 1 {
-		return contentParts[0], toolCalls, toolResults, nil
-	}
+	// A single image/file block must stay an array. OpenAI Chat content is
+	// either a string or an array of parts; a bare object is rejected by most
+	// upstreams and is also invisible to providers that switch on []any.
 	return contentParts, toolCalls, toolResults, nil
 }
 
@@ -366,8 +424,30 @@ func anthropicToolResultContent(raw json.RawMessage) (string, []any, error) {
 				return "", nil, err
 			}
 			images = append(images, image)
+		case "document":
+			textPart, filePart, err := anthropicDocumentPart(source)
+			if err != nil {
+				return "", nil, err
+			}
+			if textPart != "" {
+				texts = append(texts, textPart)
+			}
+			if filePart != nil {
+				texts = append(texts, "[PDF document attached]")
+			}
+		case "search_result":
+			title := rawMapString(source, "title")
+			url := rawMapString(source, "source")
+			body := rawMapContentString(source, "content")
+			texts = append(texts, strings.TrimSpace(strings.Join(nonEmptyStrings(title, url, body), "\n")))
 		default:
-			return "", nil, fmt.Errorf("content[%d] type %q is not supported", index, rawMapString(source, "type"))
+			// Unknown tool-result blocks must not fail the whole turn. Keep
+			// their JSON as text so a document or provider-specific result is
+			// visible to the model instead of vanishing from history.
+			encoded, _ := json.Marshal(source)
+			if len(encoded) > 0 && string(encoded) != "{}" {
+				texts = append(texts, string(encoded))
+			}
 		}
 	}
 	return strings.Join(texts, "\n"), images, nil
@@ -388,6 +468,133 @@ func anthropicImagePart(block map[string]json.RawMessage) (map[string]any, error
 		imageURL = "data:" + mediaType + ";base64," + data
 	}
 	return map[string]any{"type": "image_url", "image_url": map[string]string{"url": imageURL}}, nil
+}
+
+// anthropicDocumentPart maps Claude's document block onto Chat Completions.
+// Plain text documents become text; base64 PDFs become a Chat file part. A
+// document URL is kept as text because Chat Completions cannot fetch it.
+func anthropicDocumentPart(block map[string]json.RawMessage) (string, map[string]any, error) {
+	var source map[string]json.RawMessage
+	if json.Unmarshal(rawMapJSON(block, "source"), &source) != nil {
+		return "", nil, fmt.Errorf("document.source must be an object")
+	}
+	title := rawMapString(block, "title")
+	switch rawMapString(source, "type") {
+	case "text":
+		data := rawMapContentString(source, "data")
+		if data == "" {
+			return "", nil, fmt.Errorf("document text source requires data")
+		}
+		if title != "" {
+			data = title + "\n\n" + data
+		}
+		return data, nil, nil
+	case "content":
+		var blocks []json.RawMessage
+		if err := json.Unmarshal(rawMapJSON(source, "content"), &blocks); err != nil {
+			return "", nil, fmt.Errorf("document content source must be an array")
+		}
+		var texts []string
+		for _, item := range blocks {
+			var child map[string]json.RawMessage
+			if json.Unmarshal(item, &child) != nil {
+				continue
+			}
+			if rawMapString(child, "type") == "text" {
+				if text := rawMapContentString(child, "text"); text != "" {
+					texts = append(texts, text)
+				}
+			}
+		}
+		if len(texts) == 0 {
+			return "", nil, fmt.Errorf("document content source has no text blocks")
+		}
+		data := strings.Join(texts, "\n\n")
+		if title != "" {
+			data = title + "\n\n" + data
+		}
+		return data, nil, nil
+	case "base64":
+		mediaType := rawMapString(source, "media_type")
+		data := rawMapString(source, "data")
+		if mediaType != "application/pdf" || data == "" {
+			return "", nil, fmt.Errorf("document base64 source must be application/pdf with data")
+		}
+		fileName := rawMapString(block, "filename")
+		if fileName == "" {
+			fileName = "document.pdf"
+		}
+		file := map[string]any{
+			"filename":  fileName,
+			"file_data": "data:application/pdf;base64," + data,
+		}
+		return "", map[string]any{"type": "file", "file": file}, nil
+	case "url":
+		url := rawMapString(source, "url")
+		if url == "" {
+			return "", nil, fmt.Errorf("document url source requires url")
+		}
+		return "[Document URL: " + url + "]", nil, nil
+	default:
+		return "", nil, fmt.Errorf("document source type %q is not supported", rawMapString(source, "type"))
+	}
+}
+
+func anthropicServerToolResultText(block map[string]json.RawMessage) string {
+	if text := rawMapString(block, "text"); text != "" {
+		return text
+	}
+	raw := rawMapJSON(block, "content")
+	if text, ok := rawJSONString(raw); ok && strings.TrimSpace(text) != "" {
+		return text
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) == nil {
+		parts := make([]string, 0, len(items))
+		for _, item := range items {
+			var source map[string]json.RawMessage
+			if json.Unmarshal(item, &source) != nil {
+				continue
+			}
+			switch rawMapString(source, "type") {
+			case "text":
+				if text := rawMapContentString(source, "text"); text != "" {
+					parts = append(parts, text)
+				}
+			case "web_search_result":
+				title := rawMapString(source, "title")
+				url := rawMapString(source, "url")
+				snippet := firstRawMapString(source, "snippet", "text", "content")
+				line := strings.TrimSpace(strings.Join(nonEmptyStrings(title, url, snippet), " - "))
+				if line != "" {
+					parts = append(parts, line)
+				}
+			default:
+				encoded, _ := json.Marshal(source)
+				if len(encoded) > 0 && string(encoded) != "{}" {
+					parts = append(parts, string(encoded))
+				}
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+	}
+	encoded, _ := json.Marshal(block)
+	if len(encoded) == 0 || string(encoded) == "{}" {
+		return "[server tool result]"
+	}
+	return string(encoded)
+}
+
+func nonEmptyStrings(values ...string) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			out = append(out, strings.TrimSpace(value))
+		}
+	}
+	return out
 }
 
 func translateAnthropicTools(raw json.RawMessage) (json.RawMessage, []string, error) {
@@ -465,6 +672,7 @@ func translateResponsesInput(raw json.RawMessage) ([]ChatMessage, error) {
 	messages := make([]ChatMessage, 0, len(items))
 	pendingReasoning := ""
 	invalidFunctionCallIDs := make(map[string]struct{})
+	toolNames := make(map[string]string)
 	appendAssistant := func(message ChatMessage) {
 		if pendingReasoning != "" {
 			if message.ReasoningContent != "" {
@@ -551,7 +759,7 @@ func translateResponsesInput(raw json.RawMessage) ([]ChatMessage, error) {
 				return nil, fmt.Errorf("input[%d].output: %w", itemIndex, err)
 			}
 			flushPendingReasoning()
-			messages = append(messages, ChatMessage{Role: "tool", ToolCallID: callID, Content: content})
+			messages = append(messages, ChatMessage{Role: "tool", Name: toolNames[callID], ToolCallID: callID, Content: content})
 			if len(images) > 0 {
 				messages = append(messages, ChatMessage{Role: "user", Content: images})
 			}
@@ -565,12 +773,21 @@ func translateResponsesInput(raw json.RawMessage) ([]ChatMessage, error) {
 				return nil, fmt.Errorf("input[%d].output: %w", itemIndex, err)
 			}
 			flushPendingReasoning()
-			messages = append(messages, ChatMessage{Role: "tool", ToolCallID: callID, Content: content})
+			messages = append(messages, ChatMessage{Role: "tool", Name: toolNames[callID], ToolCallID: callID, Content: content})
 			if len(images) > 0 {
 				messages = append(messages, ChatMessage{Role: "user", Content: images})
 			}
 		case "input_file":
-			return nil, fmt.Errorf("input[%d] file inputs are not supported by the Qoder upstream", itemIndex)
+			content, err := responsesInputFileContent(source)
+			if err != nil {
+				return nil, fmt.Errorf("input[%d]: %w", itemIndex, err)
+			}
+			flushPendingReasoning()
+			if text, ok := content.(string); ok {
+				messages = append(messages, ChatMessage{Role: "user", Content: text})
+			} else {
+				messages = append(messages, ChatMessage{Role: "user", Content: []any{content}})
+			}
 		case "function_call":
 			name := rawMapString(source, "name")
 			if namespace := rawMapString(source, "namespace"); namespace != "" {
@@ -580,6 +797,7 @@ func translateResponsesInput(raw json.RawMessage) ([]ChatMessage, error) {
 			if name == "" || callID == "" {
 				return nil, fmt.Errorf("input[%d] function_call requires name and call_id", itemIndex)
 			}
+			toolNames[callID] = name
 			arguments := rawMapJSON(source, "arguments")
 			if value, ok := rawJSONString(arguments); ok {
 				arguments = json.RawMessage(value)
@@ -600,6 +818,7 @@ func translateResponsesInput(raw json.RawMessage) ([]ChatMessage, error) {
 			if name == "" || callID == "" {
 				return nil, fmt.Errorf("input[%d] custom_tool_call requires name and call_id", itemIndex)
 			}
+			toolNames[callID] = EncodeCustomToolName(namespace, name)
 			input := rawMapString(source, "input")
 			arguments, err := json.Marshal(map[string]string{"input": input})
 			if err != nil {
@@ -645,6 +864,48 @@ func responsesReasoningText(source map[string]json.RawMessage) (string, error) {
 		return "", err
 	}
 	return "", nil
+}
+
+func responsesInputFileContent(source map[string]json.RawMessage) (any, error) {
+	fileName := oneOfRawMapString(source, "filename", "name")
+	if fileName == "" {
+		fileName = "file"
+	}
+	fileData := rawMapString(source, "file_data")
+	if fileData == "" {
+		if fileID := rawMapString(source, "file_id"); fileID != "" {
+			return "[File id: " + fileID + "]", nil
+		}
+		if fileURL := rawMapString(source, "file_url"); fileURL != "" {
+			return "[File URL: " + fileURL + "]", nil
+		}
+		return nil, fmt.Errorf("input_file requires file_data or file_id")
+	}
+	mediaType, data, ok := strings.Cut(strings.TrimPrefix(fileData, "data:"), ";base64,")
+	if !ok || mediaType == "" || data == "" {
+		return nil, fmt.Errorf("input_file file_data must be a base64 data URI")
+	}
+	switch {
+	case mediaType == "application/pdf":
+		return map[string]any{"type": "file", "file": map[string]any{"filename": fileName, "file_data": fileData}}, nil
+	case strings.HasPrefix(mediaType, "text/"):
+		decoded, err := base64.StdEncoding.DecodeString(data)
+		if err != nil {
+			return nil, fmt.Errorf("input_file text payload is not valid base64")
+		}
+		return string(decoded), nil
+	default:
+		return nil, fmt.Errorf("input_file media type %q is not supported", mediaType)
+	}
+}
+
+func oneOfRawMapString(source map[string]json.RawMessage, keys ...string) string {
+	for _, key := range keys {
+		if value := rawMapString(source, key); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func responsesFunctionCallOutput(raw json.RawMessage) (string, []any, error) {
