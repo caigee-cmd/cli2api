@@ -23,8 +23,8 @@ func TestUserAgentIsBun(t *testing.T) {
 	if openAPIUserAgentVersion != CosyVersion {
 		t.Fatal("OpenAPI UA version must follow CosyVersion")
 	}
-	if CosyVersion != "1.1.96" {
-		t.Fatalf("CosyVersion=%q want 1.1.96", CosyVersion)
+	if CosyVersion != "1.1.108" {
+		t.Fatalf("CosyVersion=%q want 1.1.108", CosyVersion)
 	}
 	if DesktopCosyVersion != "0.4.8" {
 		t.Fatalf("DesktopCosyVersion=%q want 0.4.8", DesktopCosyVersion)

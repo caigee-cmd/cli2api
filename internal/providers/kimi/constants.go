@@ -36,7 +36,7 @@ const (
 // from the official CLI on the wire.
 const (
 	Platform      = "kimi_code_cli"
-	ClientVersion = "1.1.2"
+	ClientVersion = "2.4.0"
 	UserAgent     = "kimi-code-cli/" + ClientVersion
 )
 
