@@ -1,6 +1,6 @@
 import { api, ApiError } from './client'
 import { readStoredApiKey } from '@/hooks/useApiKey'
-import type { CheckinRecord, Overview } from './types'
+import type { CheckinRecord, ModelCoverageReport, Overview } from './types'
 
 export function fetchOverviewSummary(keyOverride?: string) {
   return api<Overview>('/api/overview/summary', {}, keyOverride)
@@ -10,6 +10,12 @@ export function fetchAccounts(refresh = false) {
   return api<{ object?: string; data?: NonNullable<Overview['accounts']> }>(
     `/api/accounts?refresh=${refresh ? '1' : '0'}`,
   )
+}
+
+// Read-only reconciliation of the public catalog and each account's last
+// catalog snapshot. It never blocks a request; it only makes gaps visible.
+export function fetchModelCoverage() {
+  return api<ModelCoverageReport>('/api/models/coverage')
 }
 
 export function startDeviceLogin(accountId?: string, loginMethod?: string, startURL?: string) {

@@ -70,6 +70,9 @@ export function ProviderSettingsModal({
   const { mounted: pickerMounted, outerRef: pickerOuterRef, innerRef: pickerInnerRef } = useCollapse(restrictModels)
   const [catalog, setCatalog] = useState<string[] | null>(null)
   const [catalogError, setCatalogError] = useState('')
+  const aliasGaps = catalog && catalog.length > 0
+    ? aliases.filter((item) => item.model.trim() && !catalog.includes(item.model.trim()))
+    : []
   const [checkinTime, setCheckinTime] = useState(policy.checkin_time || (provider.toLowerCase() === 'qoder' ? '11:00' : '01:00'))
   const [checkinAuto, setCheckinAuto] = useState(policy.checkin_auto !== false)
   const [saving, setSaving] = useState(false)
@@ -260,6 +263,14 @@ export function ProviderSettingsModal({
                 ) : null}
                 <FormRow align="start" label={t('accountModelAliases')} hint={t('accountModelAliasesHint')}>
                   <div className="space-y-2">
+                    {aliasGaps.length > 0 ? (
+                      <Alert status="warning">
+                        <Alert.Indicator />
+                        <Alert.Content>
+                          <Alert.Title>{t('modelAliasTargetMissing', { models: aliasGaps.map((item) => item.model).join(', ') })}</Alert.Title>
+                        </Alert.Content>
+                      </Alert>
+                    ) : null}
                     {aliases.map((item) => (
                       <div key={item.alias} className="flex items-center justify-between gap-2">
                         <span className="mono min-w-0 truncate text-body">{item.alias} → {item.model}</span>

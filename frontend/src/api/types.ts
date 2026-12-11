@@ -96,6 +96,34 @@ export type CheckinRecord = {
   created_at: string
 }
 
+export type ModelCoverageAccount = {
+  account_id: string
+  provider?: string
+  region?: string
+  catalog_models?: number
+  proven_models?: number
+  enabled_models?: number
+  dangling_aliases?: string[]
+  missing_enabled?: string[]
+  empty_catalog?: boolean
+  unknown_catalog?: boolean
+  stale_catalog?: boolean
+  catalog_updated_at?: string
+}
+
+export type ModelCoverageReport = {
+  generated_at?: string
+  model_count?: number
+  account_count?: number
+  dangling_aliases?: number
+  missing_enabled?: number
+  empty_catalogs?: number
+  unknown_catalogs?: number
+  stale_catalogs?: number
+  accounts?: ModelCoverageAccount[]
+  coverage_complete?: boolean
+}
+
 export type Overview = {
   ok?: boolean
   time?: string
