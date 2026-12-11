@@ -27,6 +27,7 @@ func PrepareBody(src []byte) []byte {
 	mergeAdjacentToolCalls(body)
 	repairToolSequence(body)
 	normalizeEmptyMessageContent(body)
+	normalizeDeveloperRoles(body)
 	ensureLeadingSystem(body)
 	sanitizeWAFKeywords(body)
 	out, err := json.Marshal(body)
@@ -563,6 +564,29 @@ func rewriteIdentitySentences(text string) string {
 // and assistant. A message that becomes empty after sanitization is dropped
 // (empty content is code 11151); ensureLeadingSystem then restores a
 // non-empty leading system prompt if needed.
+// normalizeDeveloperRoles folds OpenAI's developer role into system. WorkBuddy
+// only accepts system/user/assistant/tool, and a developer message is answered
+// with 400 / 11128 ("request illegal") before the model sees it. DSH create
+// mode and Codex-style clients use developer for plugin/agent instructions,
+// which is why the same conversation can work in PTC mode and fail in create
+// mode. The role is an alias, so the content and position stay unchanged.
+func normalizeDeveloperRoles(body map[string]any) {
+	raw, ok := body["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, item := range raw {
+		message, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := message["role"].(string)
+		if strings.EqualFold(strings.TrimSpace(role), "developer") {
+			message["role"] = "system"
+		}
+	}
+}
+
 func sanitizeWAFKeywords(body map[string]any) {
 	if !bodyMayNeedWAFRewrite(body) {
 		return
