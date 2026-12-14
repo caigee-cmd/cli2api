@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CLI2API · 多个 AI 账号，一个本地 API</title>
+<meta name="description" content="CLI2API 是开源的本地 AI 网关，将自己的 Qoder、WorkBuddy 和 Trae 账号接入统一的 OpenAI 兼容接口。">
+<link rel="icon" href="logo.svg"><link rel="stylesheet" href="style.css">
+<script>if(localStorage.theme==='dark')document.documentElement.classList.add('dark')</script>
+<script defer src="site.js"></script>
+</head>
+<body>
+<svg style="display:none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<symbol id="git" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .6a11.7 11.7 0 0 0-3.7 22.8c.6.1.8-.25.8-.56v-2.2c-3.26.71-3.95-1.38-3.95-1.38-.53-1.35-1.3-1.71-1.3-1.71-1.06-.73.08-.72.08-.72 1.18.08 1.8 1.22 1.8 1.22 1.05 1.8 2.75 1.28 3.42.98.1-.76.41-1.28.75-1.57-2.6-.3-5.34-1.3-5.34-5.78 0-1.28.46-2.32 1.21-3.14-.12-.3-.52-1.49.12-3.1 0 0 .99-.31 3.22 1.2a11 11 0 0 1 5.86 0c2.23-1.51 3.22-1.2 3.22-1.2.64 1.61.24 2.8.12 3.1.75.82 1.21 1.86 1.21 3.14 0 4.5-2.74 5.48-5.35 5.77.42.37.8 1.08.8 2.18v3.21c0 .31.2.67.81.56A11.7 11.7 0 0 0 12 .6Z"/></symbol>
+<symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9q0 1 2 1"/></symbol>
+</svg>
+<header><div class="wrap row"><a class="brand" href="#"><img src="logo.svg" alt="">CLI2API</a>
+<nav id="nav"><a href="#features">功能特性</a><a href="#console">控制台</a><a href="#platforms">支持平台</a><a href="#start">快速开始</a><a href="#faq">常见问题</a></nav>
+<div class="tools"><button id="theme" aria-label="切换深浅主题"><svg viewBox="0 0 24 24"><path d="M21 13a9 9 0 1 1-10-10 8 8 0 0 0 10 10Z"/></svg></button><a href="https://github.com/caigee-cmd/cli2api"><svg><use href="#git"/></svg>GitHub ↗</a><button aria-label="导航菜单" aria-expanded="false" id="menu"><svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button></div></div></header>
+<main class="wrap">
+<section class="hero"><div class="intro">
+<h1>多个 AI 账号，<br><span>一个本地 API。</span></h1>
+<p>把你的 Qoder、WorkBuddy 和 Trae 账号接入<br class="wide">同一个 OpenAI 兼容接口。自动调度，额度用完<br class="wide">就切换，喜欢的客户端照常用。</p>
+<div class="actions"><a class="primary" href="#start"><svg viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9-1h7"/></svg>快速开始</a><a href="https://github.com/caigee-cmd/cli2api"><svg><use href="#git"/></svg>查看源码</a></div>
+<small>免费开源 <i>·</i> 自托管 <i>·</i> Docker 部署</small></div>
+<div class="demo" aria-label="CLI2API 控制台示例数据">
+<div class="bar"><div class="dots"></div>CLI2API <span>控制台</span><em>运行中</em></div>
+<div class="inside"><div class="endpoint"><code id="url">http://127.0.0.1:3010/v1</code><button data-copy="url" aria-label="复制本地接口地址"><svg><use href="#copy"/></svg></button></div>
+<div class="labels">已连接账号 <span>剩余额度</span></div>
+<div class="provider"><img src="qoder-mark.png" alt="">Qoder<meter value="82" max="100"></meter>82%</div>
+<div class="provider"><img src="workbuddy-mark.svg" alt="">WorkBuddy<meter value="64" max="100"></meter>64%</div>
+<div class="provider"><img src="trae-mark.png" alt="">Trae<meter value="45" max="100"></meter>45%</div>
+<div class="stats"><div>今日请求<strong>1,284</strong></div><svg viewBox="0 0 300 70" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="fade" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".25"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient><path id="curve" d="M0 55 10 50 17 52 25 41 34 48 44 47 53 53 61 44 68 46 79 28 88 36 96 32 105 47 113 44 121 49 130 39 139 42 148 24 155 30 161 22 171 38 180 35 189 42 199 28 207 31 217 17 226 24 234 20 244 35 252 32 261 36 269 22 277 26 286 10 294 15 300 8"/></defs><path id="area" fill="url(#fade)" stroke="none"/><use href="#curve"/></svg></div></div></div></section>
+<section id="features" class="grid" aria-label="功能特性">
+<article><svg viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6M14 3l-4 18"/></svg><h2>统一 API 接口</h2><p>支持 Chat Completions、Responses 和 Anthropic Messages，兼容流式输出与工具调用。</p></article>
+<article><svg viewBox="0 0 24 24"><path d="M3 6h3c5 0 7 12 12 12h3m-4-4 4 4-4 4M3 18h3q2 0 4-3m4-6q2-3 4-3h3m-4-4 4 4-4 4"/></svg><h2>多账号自动调度</h2><p>按轮询或剩余额度选择账号。同一段对话优先复用原账号，遇到故障自动切换。</p></article>
+<article><svg viewBox="0 0 24 24"><path d="M12 2q4 3 9 4v5q0 7-9 11-9-4-9-11V6q5-1 9-4Z"/><path d="m8 12 3 3 5-6"/></svg><h2>本地自托管</h2><p>网关运行在你的电脑上，直接连接上游服务。账号、密钥和请求日志都在本地管理。</p></article>
+</section>
+<section class="story" id="flow">
+  <div><b class="kicker">工作原理</b><h2>一次请求，<br>从客户端到模型。</h2>
+    <p>客户端把请求发到本机的 3010 端口。CLI2API 根据模型和账号状态选择可用账号，再把上游响应传回客户端。</p>
+    <div class="protocols" aria-label="选择接口演示" role="group">
+      <button aria-pressed="true" data-path="/v1/chat/completions">Chat Completions</button>
+      <button aria-pressed="false" data-path="/v1/responses">Responses</button>
+      <button aria-pressed="false" data-path="/v1/messages">Anthropic Messages</button>
+    </div>
+  </div>
+  <div class="diagram">
+    <code aria-live="polite"><b>POST</b> <span id="path">/v1/chat/completions</span></code>
+    <div class="route">
+      <div><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>客户端</div>
+      <i></i><div><img src="logo.svg" alt="">CLI2API</div><i></i>
+      <div><svg viewBox="0 0 24 24"><path d="M12 2 2 7l10 5 10-5ZM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>上游模型</div>
+    </div>
+    <small>示例请求 · 本机网关 127.0.0.1:3010</small>
+  </div>
+</section>
+<section id="console" class="story reverse">
+  <div><b class="kicker">控制台预览</b><h2>哪些账号可用，<br>还剩多少额度？</h2>
+    <p>在 Accounts 查看每个账号的就绪状态和额度。选好模型后，到 Access 发一次测试请求，确认能用再接入客户端。</p>
+    <a class="textlink" href="console.svg" aria-haspopup="dialog">放大查看控制台示意图</a>
+  </div>
+  <a class="preview" href="console.svg" aria-haspopup="dialog"><img loading="lazy" src="console.svg" width="1200" height="760" alt="放大查看项目 README 中的账号与接入面板示意图"></a>
+  <dialog id="viewer" aria-label="控制台示意图">
+    <form method="dialog"><strong>控制台示意图</strong><button type="button" id="zoom">放大</button><button aria-label="关闭" autofocus>×</button></form>
+    <div tabindex="0"><img src="console.svg" alt="账号状态、剩余额度和客户端接入示例"></div>
+  </dialog>
+</section>
+<section id="platforms" class="split">
+  <div><h2>支持的平台</h2><p>先看看你已有的账号能否接入。</p><a href="https://github.com/caigee-cmd/cli2api#readme">查看接入与验收进度 ↗</a></div>
+  <div class="partners"><b>稳定接入</b>
+    <div class="marks">
+      <div><img src="qoder-mark.png" alt="">Qoder<small>国际版 / 国内版</small></div>
+      <div><img src="workbuddy-mark.svg" alt="">WorkBuddy<small>国际版 / 国内版</small></div>
+      <div><img src="trae-mark.png" alt="">Trae<small>国内版 Work</small></div>
+    </div>
+    <small>其中 Qoder 国内版、WorkBuddy 和 Trae 尚未完成真实账号验收。</small>
+    <details><summary>实验性接入 · 11 个平台</summary><p>Devin、Command Code、Codex、智谱 GLM、QwenWork（国际版 / 国内版）、Kimi Code（中国区）、华为云码道 CodeArts、Kiro、Muse (Meta)、Doubao Work、MiniMax Code（国际版 / 国内版）。</p><p>这些平台仍在适配中，建议先用自己的账号测试。</p></details>
+  </div>
+</section>
+<section class="split" id="scenarios"><h2>日常怎么用？</h2>
+  <div>
+    <details open><summary>编辑器和聊天工具想共用一套模型</summary><p>在两个客户端填相同的本地 Base URL，分别创建客户端密钥。以后增加账号，只需在网关里配置一次。</p></details>
+    <details><summary>有的账号快用完了，有的还没怎么用</summary><p>在「系统 → 账号调度策略」选择「剩余额度最多优先」。新请求优先使用剩余比例较高的账号，同一段对话仍优先复用原账号。</p></details>
+    <details><summary>想知道刚才那次请求为什么没成功</summary><p>先在 Logs 里找到对应的请求记录，再到 Accounts 检查账号状态和额度。请求日志默认不保存提示词和回复正文。</p></details>
+  </div>
+</section>
+<section id="start" class="split"><div><h2>快速开始</h2><p>准备好 Git、Docker 和你自己的账号。</p><a href="https://github.com/caigee-cmd/cli2api/blob/main/deploy/README.md">完整部署文档 ↗</a></div>
+<div class="steps"><div class="terminal"><div class="tabs"><button aria-pressed="true">macOS / Linux</button><button aria-pressed="false">Windows</button><button data-copy="cmd" aria-label="复制部署命令"><svg><use href="#copy"/></svg></button></div><pre id="cmd">git clone https://github.com/caigee-cmd/cli2api.git
+cd cli2api
+./scripts/start.sh</pre></div>
+<ol><li>保存首次启动日志中的管理员密钥，用它登录 <a href="http://127.0.0.1:3010" target="_blank" rel="noopener">本地控制台 ↗</a>。</li><li>在 Accounts 添加账号，在 API keys 创建客户端密钥。</li><li>到 Access 测试模型，再将 Base URL、密钥和模型 ID 填入客户端。</li></ol></div></section>
+<section id="faq" class="split"><h2>常见问题</h2><div>
+<details><summary>使用 CLI2API 需要付费吗？</summary><p>网关免费开源。你需要自己的上游账号，模型费用和可用额度由对应服务商决定。</p></details>
+<details><summary>支持哪些账号？</summary><p>主要支持 Qoder、WorkBuddy 的国际版和国内版，以及 Trae 国内版 Work。其他实验性接入及验收进度见 <a href="https://github.com/caigee-cmd/cli2api#readme">项目说明 ↗</a>。</p></details>
+<details><summary>哪些客户端可以接入？</summary><p>支持自定义 OpenAI Base URL、API Key 和模型 ID 的客户端均可尝试。默认地址为 <code>http://127.0.0.1:3010/v1</code>，可用模型见控制台 Access 页面。</p></details>
+<details><summary>模型也在本地运行吗？</summary><p>本机运行的是网关。它会将请求发给所选账号对应的上游服务，模型推理由上游完成。</p></details></div></section>
+<section class="community">
+  <img src="logo.svg" width="52" alt=""><h2>从你的第一个账号开始。</h2>
+  <p>CLI2API 采用 MIT 许可证开源。欢迎分享使用体验，也欢迎一起改进代码和文档。</p>
+  <div class="actions"><a class="primary" href="#start">开始部署 ↑</a><a href="https://github.com/caigee-cmd/cli2api"><svg><use href="#git"/></svg>Star on GitHub</a></div>
+  <a class="textlink" href="https://github.com/caigee-cmd/cli2api/blob/main/CONTRIBUTING.md">贡献指南 ↗</a><a class="textlink" href="https://t.me/+jCjL8ou_g7Q2MzI1">加入 Telegram ↗</a>
+</section>
+</main><footer class="wrap row"><a class="brand" href="#"><img src="logo.svg" alt="">CLI2API</a><a href="https://github.com/caigee-cmd/cli2api/issues">问题反馈 ↗</a><a href="https://t.me/+jCjL8ou_g7Q2MzI1">Telegram ↗</a></footer><output role="status"></output></body></html>
