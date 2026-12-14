@@ -3,6 +3,68 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.15 - 2026-12-14
+
+### English
+
+- The check-in time now lives only in provider settings; Settings → General no longer repeats the same schedule, so there is one place to set it.
+- The provider clock is always editable: typing a time switches that provider from auto to manual in one step, and the field sits right under the proxy address instead of at the bottom of the dialog.
+- A manual time wins over the automatic window, and saving manual mode without a clock is rejected instead of silently falling back to auto.
+- Codex requests present the official stable CLI identity, `codex_cli_rs/0.177.4`.
+- Custom API balance follows a CC Switch-style usage query: pick a built-in template or write a request-and-extractor script. A wallet balance is shown as a balance, without a credits unit, percentage, or meter. Nothing is queried until the query is enabled.
+- Custom API model ids published as `custom/<model>` now route to that account, including when the cross-provider model pool is off.
+- Cooldowns are now account + model scoped for every model-attributable failure, not only rate limits: a 5xx, timeout, or empty stream on one model no longer parks the whole account for the other models it still serves.
+- A rate limit on the real `auto` catalog model stays model-scoped instead of collapsing into an account-wide cooldown, and a success on `auto` no longer clears every model's cooldown.
+- Auth, quota, and worker-readiness failures remain account-wide. The overview live strip no longer pauses an account slot for a model-only cooldown.
+- A successful request on an already-healthy account no longer enqueues a pool-state write, so the hot path stops doing two SQLite writes per success.
+- Routing snapshots handed to the executor and console are deep copies, so a cooldown written by a concurrent request cannot race a reader of the previous snapshot.
+- The gateway keeps more idle upstream connections, and the lazy catalog-refresh gate is bounded, so repeated requests reuse connections and an invalid model name cannot grow process memory.
+- Account cards now show a catalog coverage chip: catalog size, alias targets missing from the account, enabled models the catalog does not report, and unknown/empty/stale catalog states, with a tooltip listing each gap.
+- The provider alias editor warns when an alias target is absent from the provider catalog, before the alias silently fails to resolve.
+- Failover still tries up to four accounts by default. `QODER_MAX_RETRY_ACCOUNTS=0` means "all candidates", a dial/TLS/reset failure moves to the next account without cooling it, and aggregated pools treat `max_attempts=0` as exhaustive.
+- Added optional native chat-completions and Anthropic Messages relays. An adapter whose upstream speaks the same wire keeps the client's original body (unknown members, item order, tool/reasoning fields, cache_control, documents); cross-protocol requests return `ErrUnsupported` and fall back to the translation path. Native non-stream replies keep unknown top-level and nested fields.
+- Streaming and buffered attempts share one safety layer: response-head deadline, per-read stream idle timer and a separate non-stream total deadline. A relay error after headers no longer tears down the connection, client cancellation is distinguished from an attempt timeout, and an adapter panic becomes one failover-classified attempt.
+- Translation parity: Anthropic document blocks, server-tool blocks, `top_k` and extended thinking survive the chat conversion; tool names are normalized once and restored in replies, including replayed calls without declarations; OpenAI `file` parts, Responses tool images and `content_filter` map to their Anthropic counterparts.
+- Catalog routing: lazy one-shot refresh on an explicit model miss, `/api/models/coverage`, proven models kept in `/v1/models`, and dangling aliases fall back to the native model ID instead of becoming an accidental `auto` alias. The literal `auto` model falls back to the account's first concrete catalog model.
+- Model pool editors keep a multi-account member as one provider card and label logical models separately from catalog models.
+- Custom endpoints gain first-byte (60s), stream-idle (90s) and non-stream total (15m) deadlines.
+- Refreshed the in-process provider identities to the current official builds: Qoder CLI `1.1.108`, Trae CN `3.4.28` (catalog code held at `20260811`), CodeArts Agent `26.11.400`, Devin CLI `3000.16.16`, Command Code `1.96.0`, Kimi Code CLI `2.4.0`, and Kiro IDE `1.6.42`. Fingerprint- or signature-pinned providers (WorkBuddy, QwenWork, Meta, MiniMax, FreeMilk) keep their validated values.
+- The request log detail draws each failover attempt on a shared timeline, so a slow or failed account reads as a bar instead of a row of numbers.
+- Usage: credit expiry now shows the provider (and falls back to a short account id when the imported name is only “Account”), so the panel no longer lists ten identical labels.
+- Usage: when more than six accounts still hold credits, the expiry legend stays in a bounded vertical scroll box instead of stretching the panel.
+- Usage: credits are provider-scoped. A model served by more than one provider hides its aggregate credit total and opens a per-provider split instead; the quota chart stacks by provider.
+- WorkBuddy now folds the OpenAI `developer` role into `system` before dispatch. The upstream whitelist rejects `developer` with `400 / 11128`, which is why DSH create mode (plugin instructions sent as `developer`) failed while PTC mode worked.
+
+### 中文
+
+- 签到时间只在供应商设置里维护，「设置 → 通用」不再重复同一份排期，避免两处各设一套。
+- 供应商的时间框始终可编辑：改动即从自动切换为手动；字段上移到代理地址下方，不用滚到弹窗底部。
+- 手动时间优先于自动窗口；手动模式却没填时间会被拒绝保存，不会悄悄退回自动。
+- Codex 请求使用官方稳定版 CLI 身份 `codex_cli_rs/0.177.4`。
+- 自定义 API 的余额按 CC Switch 的用量查询来取：可选内置模板，也可以自己写请求和提取脚本。钱包余额只显示余额，不用积分单位，也不显示百分比和进度条。未启用查询时不会请求上游。
+- 模型列表给出的 `custom/<model>` 会路由到对应的自定义 API 账号，跨供应商模型池关闭时也一样。
+- 冷却现在按「账号 + 模型」隔离到所有能归属到具体模型的失败，不再只限限流：某个模型的 5xx、超时或空流不会再让同账号的其他模型一起停摆。
+- catalog 里真实存在的 `auto` 模型限流也按模型冷却，不再退化成整号冷却；`auto` 成功一次也不会再清掉所有模型的冷却。
+- 认证、额度、worker 就绪类失败仍然整号冷却。概览实时队列不再因为单个模型冷却而暂停整个账号槽。
+- 已经健康的账号成功一次后不再排队写一次池状态，成功热路径不再每个请求产生两次 SQLite 写入。
+- 交给执行器和控制台的池快照改为深拷贝，并发请求写入的冷却状态不会和上一份快照的读取发生数据竞争。
+- 网关会保留更多上游空闲连接，懒刷新 catalog 的节流表也加了上限，连续请求可以复用连接，错误模型名也不会让进程内存持续增长。
+- 账号卡片新增目录覆盖状态：目录模型数、账号缺失的别名目标、目录未上报的 enabled 模型，以及未知/空/过期目录；tooltip 会逐条列出缺口。
+- 供应商别名编辑器在别名目标不在目录时直接给出警告，不再等到别名静默失效才发现。
+- 故障转移默认仍最多尝试 4 个账号。`QODER_MAX_RETRY_ACCOUNTS=0` 表示全部候选；dial/TLS/连接重置会换下一个账号且不冷却；聚合调度组的 `max_attempts=0` 同样表示穷尽。
+- 新增可选的 chat-completions 与 Anthropic Messages 原生直通：上游同协议时保留客户端原始 body（未知字段、消息顺序、工具/推理字段、cache_control、document）；跨协议请求返回 `ErrUnsupported` 并回退翻译路径。原生非流式回写保留未知的顶层与嵌套字段。
+- 流式与缓冲尝试共用一套安全层：响应头截止时间、按读取重置的流空闲计时器和独立的非流式总时限；已发出响应头后的转发错误不再中断连接，客户端取消与单次尝试超时分开判断，adapter panic 收敛为一次可故障转移的失败。
+- 翻译对齐：Anthropic document 块、服务端工具块、`top_k` 与扩展 thinking 可穿过 chat 转换；工具名统一清洗并在响应中还原，包含没有声明的重放调用；OpenAI `file`、Responses 工具图片和 `content_filter` 映射到对应的 Anthropic 结构。
+- 目录路由：显式模型未命中时做一次性懒刷新，新增 `/api/models/coverage`，`/v1/models` 保留账号实际服务过的模型，悬空别名回退原生 ID 而不再变成指向 `auto` 的幽灵别名；字面 `auto` 在账号未声明时回退到目录首个具体模型。
+- 模型池编辑器把一个多账号成员保持为一张供应商卡片，并把逻辑模型与目录模型分开标注。
+- 自定义端点增加首字节 60s、流空闲 90s、非流式整体 15m 三层超时。
+- 将进程内供应商客户端身份更新到当前官方版本：Qoder CLI `1.1.108`、Trae 国内版 `3.4.28`（模型目录代码仍保留 `20260811`）、CodeArts Agent `26.11.400`、Devin CLI `3000.16.16`、Command Code `1.96.0`、Kimi Code CLI `2.4.0`、Kiro IDE `1.6.42`。WorkBuddy、千问办公、Meta、MiniMax、FreeMilk 等依赖指纹或签名校验的供应商保留已验证的值。
+- 请求日志详情把每一次故障转移画在同一条时间轴上，慢账号和失败账号一眼就能看出来，不再只是一行数字。
+- 用量：积分到期分布补上供应商标记；导入名为「账号」的账号改用短 ID 兜底，不再出现一列同名「账号」。
+- 用量：积分未用完的账号超过 6 个时，到期图例收进固定高度的纵向滚动框，不再把面板撑高。
+- 用量：积分按供应商统计。同一模型由多个供应商提供时，不再显示跨供应商合计，点开可查看各供应商各自的消耗；额度图表也改为按供应商堆叠。
+- WorkBuddy 出站前把 OpenAI 的 `developer` 角色归一为 `system`。上游白名单不接受 `developer`，会直接返回 `400 / 11128`；DSH 创造模式用 `developer` 下发插件指令，因此创造模式失败、PTC 模式正常的问题由此修复。
+
 ## 0.8.14 - 2026-12-09
 
 ### English
