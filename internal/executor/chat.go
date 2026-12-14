@@ -622,7 +622,7 @@ func coolingPickError(item Item, publicModel string, retryAfter time.Duration) e
 			message = "all accounts are on quota cooldown"
 		}
 	} else if strings.TrimSpace(publicModel) != "" {
-		if until, ok := item.ModelDownUntil[accounts.CanonicalModelID(publicModel)]; ok && !until.IsZero() {
+		if until, ok := item.ModelDownUntil[cooldownModel(item, publicModel)]; ok && !until.IsZero() {
 			message = fmt.Sprintf("model %s is cooling down on all available accounts", publicModel)
 		}
 	}
@@ -634,7 +634,7 @@ func coolingPickError(item Item, publicModel string, retryAfter time.Duration) e
 
 // attemptsFor returns the number of distinct accounts this request may try.
 //
-// Zero (the default) means exhaustive failover: every eligible account is a
+// Zero means exhaustive failover: every eligible account is a
 // candidate. A positive MaxAttempts is an explicit operator cap. The upper bound
 // only protects the process from a pathological pool; it is not a policy that
 // silently drops healthy accounts in normal deployments.
@@ -906,13 +906,15 @@ func truncateLogValue(value string, limit int) string {
 }
 
 // markClassified records a classified failure. model scopes the cooldown to
-// the requested public model so one rate-limited model does not take the
-// whole account offline; pass "" for an account-wide cooldown.
+// the requested public model so one broken or rate-limited model does not take
+// the whole account offline; pass "" for an account-wide cooldown. The pool
+// still keeps auth/quota/readiness account-wide regardless of what is attached
+// here.
 func (e ChatExecutor) markClassified(id string, c Classified, model string) {
 	if e.Pool == nil || id == "" {
 		return
 	}
-	if c.Model == "" && c.Kind == accounts.KindRateLimit {
+	if c.Model == "" && modelScopedCooldown(c.Kind) {
 		c.Model = e.cooldownModel(id, model)
 	}
 	e.Pool.MarkClassified(id, c)
@@ -931,14 +933,10 @@ func (e ChatExecutor) markOK(id, model string) {
 // cooldownModel records the account's real catalog model when the client
 // used that account's alias, so the alias and the real name share one cooldown.
 func (e ChatExecutor) cooldownModel(id, model string) string {
-	if e.Pool == nil || id == "" {
+	if e.Pool == nil || id == "" || strings.TrimSpace(model) == "" {
 		return model
 	}
-	item, ok := e.Pool.ByID(id)
-	if !ok {
-		return model
-	}
-	return AccountModelID(item, model)
+	return e.Pool.CooldownModelID(id, model)
 }
 
 func (e ChatExecutor) recordAttempt(ctx context.Context, attempt accounts.RequestAttempt) {

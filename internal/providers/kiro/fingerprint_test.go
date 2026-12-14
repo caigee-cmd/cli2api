@@ -38,7 +38,7 @@ func TestNewerIDEVersionRejectsStaleFeed(t *testing.T) {
 	if newerIDEVersion(IDEVersion, IDEVersion) {
 		t.Fatal("the fallback was treated as newer than itself")
 	}
-	if !newerIDEVersion("1.5.0", IDEVersion) {
+	if !newerIDEVersion("1.7.0", IDEVersion) {
 		t.Fatal("a newer build was rejected")
 	}
 	if newerIDEVersion("not-a-version", IDEVersion) {

@@ -74,7 +74,7 @@ func Load() (Config, error) {
 	}
 	// Zero means exhaustive failover: every account eligible for the model is
 	// tried before the request fails. A positive value is an explicit cap.
-	maxRetryAccounts := 0
+	maxRetryAccounts := 4
 	if v := strings.TrimSpace(os.Getenv("QODER_MAX_RETRY_ACCOUNTS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			maxRetryAccounts = n

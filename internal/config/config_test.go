@@ -61,8 +61,16 @@ func TestLoadRejectsNegativePercentFloor(t *testing.T) {
 }
 
 func TestLoadRetryAccountBudget(t *testing.T) {
-	t.Setenv("QODER_MAX_RETRY_ACCOUNTS", "999")
+	t.Setenv("QODER_MAX_RETRY_ACCOUNTS", "")
 	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxRetryAccounts != 4 {
+		t.Fatalf("default retry budget = %d, want 4", cfg.MaxRetryAccounts)
+	}
+	t.Setenv("QODER_MAX_RETRY_ACCOUNTS", "999")
+	cfg, err = Load()
 	if err != nil {
 		t.Fatal(err)
 	}

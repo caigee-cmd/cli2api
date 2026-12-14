@@ -827,6 +827,9 @@ export function AccountsPage() {
     setBusy({ id, kind: 'settings' })
     try {
       await updateAccount(id, input)
+      if (accounts.some((account) => account.id === id && account.provider === 'custom')) {
+        await refreshAccount(id, { quota: true }).catch(() => undefined)
+      }
       await reloadAccounts(false)
     } catch (error) {
       throw error instanceof Error ? error : new Error(String(error))
