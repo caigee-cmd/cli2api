@@ -10,13 +10,11 @@
 // shape accepts that project's account export.
 //
 // Daily free credits: the current desktop bundles (both editions 2.1.0) call
-// GET /sash/api/v1/me/daily-check-in/status, POST .../claim, and
-// GET /sash/api/v1/me/{invitationRewards,invitationCode} for the growth card,
-// gated by the remote `operations/announcement:credits-growth-card` config.
-// Both production gateways answer 404 for every /sash path, and the config
-// client logs "no remote value" for both accounts, so the campaign is not
-// claimable today; the daily credits are granted server-side instead. CN
-// exposes the grant through /api/v1/adapter/user/wallets (daily_credits,
-// expiring at 00:00 Asia/Shanghai); the global gateway exposes only the
-// account-context quota total.
+// GET /sash/api/v1/me/daily-check-in/status and POST .../claim, gated by the
+// remote `operations/announcement:credits-growth-card` config. Both production
+// gateways answer 404 for that prefix, so check-in reports the grant as
+// unconfirmed. Spendable credits come from GET /api/v1/adapter/user/balance
+// and the active rows of GET /api/v1/adapter/user/wallets. A row expiring at
+// the next 00:00 Asia/Shanghai is the daily grant; other rows are longer packs.
+// account-context quota.remaining is not the balance the desktop shows.
 package qwenwork

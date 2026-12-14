@@ -72,6 +72,24 @@ type ModelCost struct {
 	// Priced reports whether an official list price backs the Cost fields.
 	// Unpriced models still contribute tokens and Credits.
 	Priced bool `json:"priced"`
+	// Providers splits this model's usage by serving provider. Credits are only
+	// comparable inside one provider, so the console hides the model-level
+	// credit total (or expands this split) whenever more than one provider is
+	// present.
+	Providers []ModelProviderCost `json:"providers,omitempty"`
+}
+
+// ModelProviderCost is one provider's share of a model's usage. Cost is
+// omitted: a list price is attached to the model, not to the provider, and
+// subscription providers do not bill by it.
+type ModelProviderCost struct {
+	Provider    string  `json:"provider"`
+	Requests    int64   `json:"requests"`
+	CacheHit    int64   `json:"cache_hit"`
+	CacheMiss   int64   `json:"cache_miss"`
+	Output      int64   `json:"output"`
+	TotalTokens int64   `json:"total_tokens"`
+	Credits     float64 `json:"credits"`
 }
 
 // CostBreakdown is the Usage Cost tab payload: quota and tokens for every
@@ -92,9 +110,13 @@ type CostSeriesPoint struct {
 	At              time.Time          `json:"at"`
 	PerModel        map[string]float64 `json:"per_model"`
 	PerModelCredits map[string]float64 `json:"per_model_credits"`
-	PerModelTokens  map[string]float64 `json:"per_model_tokens"`
-	Tokens          int64              `json:"tokens"`
-	Credits         float64            `json:"credits"`
+	// PerProviderCredits is the additive view of the same credits: quota units
+	// are comparable only inside one provider, so the credits chart stacks by
+	// provider instead of by model.
+	PerProviderCredits map[string]float64 `json:"per_provider_credits,omitempty"`
+	PerModelTokens     map[string]float64 `json:"per_model_tokens"`
+	Tokens             int64              `json:"tokens"`
+	Credits            float64            `json:"credits"`
 }
 
 // chinaLocation is UTC+8 with no DST — DeepSeek's published peak window is
@@ -236,7 +258,11 @@ func (p ModelPrice) Cost(u TokenUsage, peak bool) float64 {
 // one side of DeepSeek's peak boundary (which is set on Beijing whole hours), so
 // the peak/off-peak split stays exact even when callers ask for a daily view.
 type CostUsageRow struct {
-	Model     string
+	Model string
+	// Provider is the provider that served this bucket. Credits are scoped to
+	// it: one model can be served by several providers with different
+	// credit/token rates, so credits must never be summed across providers.
+	Provider  string
 	HourStart time.Time // UTC, truncated to the hour
 	Requests  int64
 	Usage     TokenUsage
@@ -257,6 +283,31 @@ func accumulateUsage(target *ModelCost, row CostUsageRow, cost float64) {
 	target.Cost += cost
 }
 
+// providerCostKey keeps older rows (and hand-built fixtures) visible without
+// inventing a provider name.
+func providerCostKey(provider string) string {
+	if key := strings.TrimSpace(provider); key != "" {
+		return key
+	}
+	return "(unknown)"
+}
+
+// accumulateProvider folds one bucket into a provider's share of a model.
+func accumulateProvider(rows map[string]*ModelProviderCost, row CostUsageRow) {
+	key := providerCostKey(row.Provider)
+	pc := rows[key]
+	if pc == nil {
+		pc = &ModelProviderCost{Provider: key}
+		rows[key] = pc
+	}
+	pc.Requests += row.Requests
+	pc.CacheHit += row.Usage.CacheHit
+	pc.CacheMiss += row.Usage.CacheMiss
+	pc.Output += row.Usage.Output
+	pc.TotalTokens += row.Usage.Total()
+	pc.Credits += row.Credits
+}
+
 // BuildCostBreakdown prices pre-aggregated usage rows into the console payload.
 // When daily is true the series is bucketed by UTC day, otherwise by hour.
 func BuildCostBreakdown(rows []CostUsageRow, from, to time.Time, daily bool) CostBreakdown {
@@ -270,15 +321,20 @@ func BuildCostBreakdown(rows []CostUsageRow, from, to time.Time, daily bool) Cos
 	byModel := map[string]*ModelCost{}
 	order := make([]string, 0, len(rows))
 	seen := map[string]bool{}
+	// providerAccs is keyed by the *presentation* model id (raw id for unpriced
+	// rows, canonical price id for priced ones) so aliases collapse the same way
+	// the model rows do.
+	providerAccs := map[string]map[string]*ModelProviderCost{}
 
 	// Series buckets keyed by ISO-ish string; we keep the bucket start for sort.
 	type seriesAcc struct {
-		at              time.Time
-		perModel        map[string]float64
-		perModelCredits map[string]float64
-		perModelTokens  map[string]float64
-		tokens          int64
-		credits         float64
+		at                 time.Time
+		perModel           map[string]float64
+		perModelCredits    map[string]float64
+		perProviderCredits map[string]float64
+		perModelTokens     map[string]float64
+		tokens             int64
+		credits            float64
 	}
 	series := map[string]*seriesAcc{}
 	seriesOrder := make([]string, 0)
@@ -306,42 +362,46 @@ func BuildCostBreakdown(rows []CostUsageRow, from, to time.Time, daily bool) Cos
 			// No official list price, but the request still consumed quota and
 			// tokens. Keep the row so the usage table and credit totals stay
 			// complete; only the monetary columns stay zero.
+			modelKey := strings.TrimSpace(row.Model)
+			if modelKey == "" {
+				modelKey = "(unknown)"
+			}
 			if row.Requests > 0 || row.Usage.Total() > 0 || row.Credits > 0 {
-				key := strings.TrimSpace(row.Model)
-				if key == "" {
-					key = "(unknown)"
-				}
-				if !unpricedSet[key] {
-					unpricedSet[key] = true
-					unpriced = append(unpriced, key)
+				if !unpricedSet[modelKey] {
+					unpricedSet[modelKey] = true
+					unpriced = append(unpriced, modelKey)
 				}
 			}
-			mc := byModel[row.Model]
+			mc := byModel[modelKey]
 			if mc == nil {
-				label := strings.TrimSpace(row.Model)
-				if label == "" {
-					label = "(unknown)"
-				}
-				mc = &ModelCost{ID: label, Label: label, Currency: ""}
-				byModel[row.Model] = mc
+				mc = &ModelCost{ID: modelKey, Label: modelKey, Currency: ""}
+				byModel[modelKey] = mc
 			}
-			if !seen[row.Model] {
-				seen[row.Model] = true
-				order = append(order, row.Model)
+			if !seen[modelKey] {
+				seen[modelKey] = true
+				order = append(order, modelKey)
 			}
 			accumulateUsage(mc, row, 0)
 			accumulateUsage(&total, row, 0)
-			key, at := bucketKey(row.HourStart)
-			acc := series[key]
+			acc := providerAccs[mc.ID]
 			if acc == nil {
-				acc = &seriesAcc{at: at, perModel: map[string]float64{}, perModelCredits: map[string]float64{}, perModelTokens: map[string]float64{}}
-				series[key] = acc
+				acc = map[string]*ModelProviderCost{}
+				providerAccs[mc.ID] = acc
+			}
+			accumulateProvider(acc, row)
+			key, at := bucketKey(row.HourStart)
+			seriesPoint := series[key]
+			if seriesPoint == nil {
+				seriesPoint = &seriesAcc{at: at, perModel: map[string]float64{}, perModelCredits: map[string]float64{}, perProviderCredits: map[string]float64{}, perModelTokens: map[string]float64{}}
+				series[key] = seriesPoint
 				seriesOrder = append(seriesOrder, key)
 			}
-			acc.tokens += row.Usage.Total()
-			acc.credits += row.Credits
-			acc.perModelCredits[mc.ID] += row.Credits
-			acc.perModelTokens[mc.ID] += float64(row.Usage.Total())
+			providerKey := providerCostKey(row.Provider)
+			seriesPoint.tokens += row.Usage.Total()
+			seriesPoint.credits += row.Credits
+			seriesPoint.perModelCredits[mc.ID] += row.Credits
+			seriesPoint.perProviderCredits[providerKey] += row.Credits
+			seriesPoint.perModelTokens[mc.ID] += float64(row.Usage.Total())
 			continue
 		}
 		mc := byModel[price.ID]
@@ -373,18 +433,26 @@ func BuildCostBreakdown(rows []CostUsageRow, from, to time.Time, daily bool) Cos
 			total.CostOffPeak += cost
 		}
 
+		providerMap := providerAccs[mc.ID]
+		if providerMap == nil {
+			providerMap = map[string]*ModelProviderCost{}
+			providerAccs[mc.ID] = providerMap
+		}
+		accumulateProvider(providerMap, row)
+
 		key, at := bucketKey(row.HourStart)
-		acc := series[key]
-		if acc == nil {
-			acc = &seriesAcc{at: at, perModel: map[string]float64{}, perModelCredits: map[string]float64{}, perModelTokens: map[string]float64{}}
-			series[key] = acc
+		seriesPoint := series[key]
+		if seriesPoint == nil {
+			seriesPoint = &seriesAcc{at: at, perModel: map[string]float64{}, perModelCredits: map[string]float64{}, perProviderCredits: map[string]float64{}, perModelTokens: map[string]float64{}}
+			series[key] = seriesPoint
 			seriesOrder = append(seriesOrder, key)
 		}
-		acc.perModel[price.ID] += cost
-		acc.perModelCredits[price.ID] += row.Credits
-		acc.perModelTokens[price.ID] += float64(row.Usage.Total())
-		acc.tokens += row.Usage.Total()
-		acc.credits += row.Credits
+		seriesPoint.perModel[price.ID] += cost
+		seriesPoint.perModelCredits[price.ID] += row.Credits
+		seriesPoint.perProviderCredits[providerCostKey(row.Provider)] += row.Credits
+		seriesPoint.perModelTokens[price.ID] += float64(row.Usage.Total())
+		seriesPoint.tokens += row.Usage.Total()
+		seriesPoint.credits += row.Credits
 	}
 
 	sort.Slice(order, func(i, j int) bool {
@@ -399,7 +467,28 @@ func BuildCostBreakdown(rows []CostUsageRow, from, to time.Time, daily bool) Cos
 	})
 	models := make([]ModelCost, 0, len(order))
 	for _, id := range order {
-		models = append(models, *byModel[id])
+		mc := byModel[id]
+		if providers := providerAccs[id]; len(providers) > 0 {
+			keys := make([]string, 0, len(providers))
+			for key := range providers {
+				keys = append(keys, key)
+			}
+			sort.Slice(keys, func(i, j int) bool {
+				a, b := providers[keys[i]], providers[keys[j]]
+				if a.Credits != b.Credits {
+					return a.Credits > b.Credits
+				}
+				if a.Requests != b.Requests {
+					return a.Requests > b.Requests
+				}
+				return a.Provider < b.Provider
+			})
+			mc.Providers = make([]ModelProviderCost, 0, len(keys))
+			for _, key := range keys {
+				mc.Providers = append(mc.Providers, *providers[key])
+			}
+		}
+		models = append(models, *mc)
 	}
 
 	sort.Strings(seriesOrder)
@@ -407,12 +496,13 @@ func BuildCostBreakdown(rows []CostUsageRow, from, to time.Time, daily bool) Cos
 	for _, key := range seriesOrder {
 		acc := series[key]
 		points = append(points, CostSeriesPoint{
-			At:              acc.at,
-			PerModel:        acc.perModel,
-			PerModelCredits: acc.perModelCredits,
-			PerModelTokens:  acc.perModelTokens,
-			Tokens:          acc.tokens,
-			Credits:         acc.credits,
+			At:                 acc.at,
+			PerModel:           acc.perModel,
+			PerModelCredits:    acc.perModelCredits,
+			PerProviderCredits: acc.perProviderCredits,
+			PerModelTokens:     acc.perModelTokens,
+			Tokens:             acc.tokens,
+			Credits:            acc.credits,
 		})
 	}
 

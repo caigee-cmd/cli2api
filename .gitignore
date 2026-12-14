@@ -21,3 +21,7 @@ web/
 deploy/docker-compose.override.yml
 .zcode/
 .learnings/
+
+*.db
+*.db-*
+.opencode/images/

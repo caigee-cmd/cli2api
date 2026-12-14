@@ -3,6 +3,64 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.14 - 2026-12-09
+
+### English
+
+- Add a per-account "Pool mode (no cooldown)" switch in the account settings. When on, rate-limit, temporary-unavailable, not-ready and quota errors no longer take the account out of rotation; the request still fails over to another account. Auth failures still cool down, and credit/percent floors still apply. Turning it on clears any cooldown the account already has.
+- Route zero-price OpenCode models on accounts whose paid quota is exhausted: the catalog now parses `cost.text.input/output.price` and marks a model free only when both are explicitly `0`, and every provider's free models are carried into the routing pool.
+
+### 中文
+
+- 账号设置新增“池模式（不进入冷却）”开关。开启后，限流、临时不可用、未就绪和配额类错误不再把该账号摘出轮询，请求仍会转到其他账号重试；鉴权失败仍会冷却，积分和百分比保底阈值仍然生效。开启时会同时清掉该账号已有的冷却。
+- 付费额度耗尽的 OpenCode 账号现在仍可路由零价模型：目录会解析 `cost.text.input/output.price`，仅在输入、输出价格都明确为 `0` 时才标记为免费，并且所有厂商的免费模型都会被写入路由池。
+
+## 0.8.13 - 2026-12-07
+
+### English
+
+- Account cards can now clear a cooldown by hand. The "More" menu has a "Clear cooldown" item that resets the account-wide cooldown and every model cooldown, and the model cooldown panel can clear a single model.
+- QwenWork account cards show the spendable balance and each wallet's expiry instead of the subscription remaining figure. A missing used or total amount is no longer filled in as zero usage.
+- A missing QwenWork check-in route no longer reports whether today's free credits arrived.
+- WorkBuddy no longer rejects Codex requests that keep the caller system prompt. The Codex CLI identity sentence is rewritten before it is sent; the rest of the prompt stays.
+
+### 中文
+
+- 账号卡片支持手动清除冷却。"更多"菜单新增"清除冷却",一键清除账号级冷却和所有模型冷却;模型冷却面板也可以单独清除某个模型。
+- QwenWork 账号卡片改为显示可消费余额和各钱包到期时间，不再用订阅剩余额度代替。缺少已用或总额时，不再补成已用 0。
+- QwenWork 签到接口不存在时，不再判断今日免费积分是否到账。
+- WorkBuddy 不再拒绝保留调用方系统提示词的 Codex 请求。发送前会改写 Codex CLI 的身份句，其余提示词保持不变。
+
+## 0.8.12 - 2026-12-06
+
+### English
+
+- FreeMilk login now opens Google directly and finishes when you paste the `com.googleusercontent.apps…:/oauth2callback?code=…` redirect URL into the wizard. The old 127.0.0.1 forwarder never received the app-scheme redirect and could not be reached from a remote console.
+
+### 中文
+
+- FreeMilk 登录现在直接打开 Google，把 `com.googleusercontent.apps…:/oauth2callback?code=…` 回调地址粘贴进向导即可完成。原来的 127.0.0.1 转发收不到 App scheme 回调，部署在服务器上时浏览器也访问不到。
+
+## 0.8.11 - 2026-12-06
+
+### English
+
+- Add a Custom API provider: one account is one endpoint (base URL + key), with OpenAI Chat Completions, Anthropic Messages, or Responses as the upstream wire and no reverse proxy.
+- Custom endpoints get their catalog from `/models` or a manual model list, and their models are routed as `custom/<model>`.
+- Console: "Add account" offers a Custom API form — base URL, key, the upstream protocol (OpenAI, Anthropic, or Responses), and an optional model list.
+- FreeMilk sign-in follows the app: Google returns an authorization code to the registered redirect, and that code is exchanged before the account login.
+- Add an experimental FreeMilk provider. Sign in with Google; the model list comes from the account, and chat uses the hosted free models.
+- Kiro overage pull now writes a redacted `[kiro-overage]` log line listing the response keys and overage figures, to diagnose a billed amount that stays at $0.
+
+### 中文
+
+- 新增「自定义 API」供应商：一个账号就是一个端点（Base URL + 密钥），上游协议可选 OpenAI Chat Completions、Anthropic Messages 或 Responses，直连不走反代。
+- 自定义端点按 `/models` 或手填列表生成 catalog，模型按 `custom/<model>` 路由。
+- 控制台：「添加账号」新增「自定义 API」表单 —— Base URL、密钥、上游协议（OpenAI、Anthropic、Responses）以及可选的模型列表。
+- FreeMilk 登录与应用一致：Google 把授权码回到已登记的回调地址，再用这个授权码完成账号登录。
+- 新增实验性 FreeMilk 供应商。使用 Google 登录，模型列表从账号获取，聊天走托管的免费模型。
+- Kiro 超额"拉取"现在会输出一行脱敏的 `[kiro-overage]` 日志，列出响应字段和超额数值，用于排查已用金额一直为 $0 的问题。
+
 ## 0.8.9 - 2026-12-05
 
 ### English

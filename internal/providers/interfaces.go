@@ -158,6 +158,27 @@ type RequestOptions struct {
 	DropSystemPrompt bool
 }
 
+// NativeChatStreamer is the optional native OpenAI chat-completions capability.
+// An adapter implements it only when its upstream speaks the same wire dialect
+// and can build the upstream request from the client's original chat body, so
+// unknown members, item order, and tool/reasoning replay survive. The returned
+// body is always an OpenAI chat-completions SSE stream. A request that cannot
+// be served natively (for example a custom account whose upstream protocol is
+// Anthropic or Responses) returns ErrUnsupported so the executor falls back to
+// ChatStream.
+type NativeChatStreamer interface {
+	ChatStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options RequestOptions) (*http.Response, ResolvedChat, error)
+}
+
+// NativeChatNonStreamer is the optional native OpenAI chat-completions
+// non-streaming capability. It returns the upstream's own chat.completion JSON
+// so fields the internal ChatOutcome does not model (logprobs, service_tier,
+// provider-specific usage members, unknown choice members) survive. Adapters
+// without it use ChatNonStream and rebuild the response.
+type NativeChatNonStreamer interface {
+	ChatNonStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options RequestOptions) (json.RawMessage, ResolvedChat, error)
+}
+
 // NativeResponsesStreamer is the optional native OpenAI Responses capability.
 // An adapter implements it only when its upstream speaks Responses and it can
 // build the upstream request from the client's original Responses body, so
@@ -167,6 +188,24 @@ type RequestOptions struct {
 // ChatNonStream and the shared chat form.
 type NativeResponsesStreamer interface {
 	ResponsesStream(ctx context.Context, accountID string, req *translate.NativeResponsesRequest, options RequestOptions) (*http.Response, ResolvedChat, error)
+}
+
+// NativeAnthropicStreamer is the optional native Anthropic Messages capability.
+// An adapter implements it only when its upstream speaks the Anthropic
+// wire dialect and can build the upstream request from the client's original
+// /v1/messages body. The returned body is an Anthropic SSE stream. A request
+// that cannot be served natively returns ErrUnsupported so the executor falls
+// back to ChatStream and the shared translation path.
+type NativeAnthropicStreamer interface {
+	MessagesStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options RequestOptions) (*http.Response, ResolvedChat, error)
+}
+
+// NativeAnthropicNonStreamer is the optional non-streaming Anthropic Messages
+// capability. It returns the upstream's Anthropic JSON message unchanged
+// (apart from portable tool names) so /v1/messages does not have to rebuild it
+// from ChatOutcome. Adapters without it use ChatNonStream.
+type NativeAnthropicNonStreamer interface {
+	MessagesNonStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options RequestOptions) (json.RawMessage, ResolvedChat, error)
 }
 
 // ModelCatalogProvider lists models an account can currently serve.
@@ -374,6 +413,22 @@ type Adapter struct {
 	// NativeResponses is the optional native Responses capability. When set,
 	// /v1/responses requests routed to this adapter skip the chat form.
 	NativeResponses NativeResponsesStreamer
+	// NativeChat is the optional native chat-completions capability. When set,
+	// /v1/chat/completions requests whose body can be relayed by this adapter
+	// skip the ChatRequest rebuild.
+	NativeChat NativeChatStreamer
+	// NativeChatNonStream is the optional native non-streaming chat capability.
+	// When set, a stream=false request keeps the upstream chat.completion body
+	// instead of rebuilding it from ChatOutcome.
+	NativeChatNonStream NativeChatNonStreamer
+	// NativeAnthropic is the optional native Anthropic Messages capability.
+	// When set, /v1/messages requests whose body can be relayed by this adapter
+	// skip the ChatRequest rebuild and the OpenAI-compatible relay.
+	NativeAnthropic NativeAnthropicStreamer
+	// NativeAnthropicNonStream is the optional native non-streaming Messages
+	// capability. When set, /v1/messages with stream=false returns the upstream
+	// Anthropic message JSON instead of rebuilding it from ChatOutcome.
+	NativeAnthropicNonStream NativeAnthropicNonStreamer
 }
 
 func (a Adapter) Supports(capability string) bool {
@@ -402,6 +457,14 @@ func (a Adapter) Supports(capability string) bool {
 		return a.Overage != nil
 	case "native_responses":
 		return a.NativeResponses != nil
+	case "native_chat":
+		return a.NativeChat != nil
+	case "native_chat_non_stream":
+		return a.NativeChatNonStream != nil
+	case "native_anthropic":
+		return a.NativeAnthropic != nil
+	case "native_anthropic_non_stream":
+		return a.NativeAnthropicNonStream != nil
 	default:
 		return false
 	}

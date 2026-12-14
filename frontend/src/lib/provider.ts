@@ -47,6 +47,14 @@ export function isOpenCodeProvider(provider?: string) {
   return String(provider || '').toLowerCase() === 'opencode'
 }
 
+export function isCustomProvider(provider?: string) {
+  return String(provider || '').toLowerCase() === 'custom'
+}
+
+export function isFreeMilkProvider(provider?: string) {
+  return String(provider || '').toLowerCase() === 'freemilk'
+}
+
 export function isMetaProvider(provider?: string) {
   const value = String(provider || '').toLowerCase()
   return value === 'meta' || value === 'muse'
@@ -68,6 +76,8 @@ export function accountProviderFamilyLabel(
   if (isDoubaoworkProvider(providerID)) return 'Doubao Work'
   if (isMiniMaxCodeProvider(providerID)) return 'MiniMax Code'
   if (isOpenCodeProvider(providerID)) return 'OpenCode'
+  if (isCustomProvider(providerID)) return 'Custom API'
+  if (isFreeMilkProvider(providerID)) return 'FreeMilk'
   if (isMetaProvider(providerID)) return 'Muse (Meta)'
   if (isQoderProvider(providerID)) return 'Qoder'
   return provider || t('account')
@@ -112,6 +122,12 @@ export function accountProviderLabel(
   }
   if (isOpenCodeProvider(providerID)) {
     return regionID === 'zen' ? t('accountTypeOpenCodeZen') : t('accountTypeOpenCodeGo')
+  }
+  if (isCustomProvider(providerID)) {
+    return t('accountTypeCustomAPI')
+  }
+  if (isFreeMilkProvider(providerID)) {
+    return t('accountTypeFreeMilk')
   }
   if (isMetaProvider(providerID)) {
     return t('accountTypeMetaGlobal')

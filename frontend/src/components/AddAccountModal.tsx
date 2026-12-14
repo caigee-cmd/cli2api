@@ -11,6 +11,7 @@ import { FilterToggle } from '@/components/ui/FilterToggle'
 import { FormRow } from '@/components/ui/FormRow'
 import { OptionTiles } from '@/components/ui/OptionTiles'
 import { ProviderTileWall, ProviderTileWallSkeleton } from '@/components/account/ProviderTileWall'
+import { UsageQueryFields, emptyUsageQuery, usageQueryPayload } from '@/components/account/UsageQueryFields'
 import { useI18n } from '@/hooks/useI18n'
 import {
   createAccount,
@@ -76,6 +77,8 @@ const labelKeys: Record<string, string> = {
   'minimaxcode-global': 'accountTypeMiniMaxCodeGlobal',
   'opencode-go': 'accountTypeOpenCode',
   'opencode-zen': 'accountTypeOpenCode',
+  'custom-api': 'accountTypeCustomAPI',
+  'freemilk-global': 'accountTypeFreeMilk',
 }
 
 const hintKeys: Record<string, string> = {
@@ -100,6 +103,8 @@ const hintKeys: Record<string, string> = {
   'minimaxcode-global': 'accountTypeMiniMaxCodeGlobalHint',
   'opencode-go': 'accountTypeOpenCodeGoHint',
   'opencode-zen': 'accountTypeOpenCodeZenHint',
+  'custom-api': 'accountTypeCustomAPIHint',
+  'freemilk-global': 'accountTypeFreeMilkHint',
 }
 
 async function loadProviderOptions(): Promise<ProviderOption[]> {
@@ -163,6 +168,11 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   const [zhipuOrganization, setZhipuOrganization] = useState('')
   const [zhipuProject, setZhipuProject] = useState('')
   const [doubaoCookies, setDoubaoCookies] = useState('')
+  const [customBaseURL, setCustomBaseURL] = useState('')
+  const [customKey, setCustomKey] = useState('')
+  const [customProtocol, setCustomProtocol] = useState<'openai' | 'anthropic' | 'responses'>('openai')
+  const [customModels, setCustomModels] = useState('')
+  const [customUsage, setCustomUsage] = useState(emptyUsageQuery)
   const [phase, setPhase] = useState<Phase>('idle')
   const [message, setMessage] = useState('')
   const [authUrl, setAuthUrl] = useState('')
@@ -217,7 +227,9 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   // Command Code has no browser login (a pasted user_… key is the only auth),
   // so the wizard opens on the PAT tab instead of the browser tab.
   const hasBrowserLogin = activeOption?.descriptor.capabilities?.browser_login !== false
-  const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts'
+  const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts' || activeOption?.provider === 'freemilk'
+  const callbackLeadKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackLead' : 'wizardCallbackLead'
+  const callbackPhKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackPh' : 'wizardCallbackPh'
   const busy = phase === 'busy' || phase === 'polling'
   const settingsLocked = Boolean(createdId.current) || busy
   const isDone = phase === 'done'
@@ -272,6 +284,10 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
     setZhipuOrganization('')
     setZhipuProject('')
     setDoubaoCookies('')
+    setCustomBaseURL('')
+    setCustomKey('')
+    setCustomProtocol('openai')
+    setCustomModels('')
     setAdvancedOpen(false)
     setPhase('idle')
     setMessage('')
@@ -386,7 +402,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   async function runCallback() {
     const pasted = callbackUrl.trim()
     if (!pasted) {
-      setMessage(t('wizardCallbackPh'))
+      setMessage(t(callbackPhKey))
       return
     }
     try {
@@ -446,6 +462,43 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
       await loginWithPat(token, id)
       setPhase('done')
       setMessage(t('patDone'))
+      onAdded()
+      window.setTimeout(finishAndClose, 700)
+    } catch (error) {
+      setPhase('idle')
+      setMessage(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  async function runCustom() {
+    const baseURL = customBaseURL.trim().replace(/\/+$/, '')
+    if (!baseURL) { setMessage(t('customBaseURLRequired')); return }
+    if (!activeOption) { setMessage(t('accountTypeHint')); return }
+    if (customUsage.template === 'custom' && !customUsage.script.trim()) { setMessage(t('customUsageScript')); return }
+    setMessage('')
+    try {
+      setPhase('busy')
+      const options = accountOptions()
+      const models = customModels
+        .split(/[\n,]/)
+        .map((model) => model.trim())
+        .filter(Boolean)
+      await importAccount({
+        format: 'custom-api-v1',
+        api_key: customKey.trim(),
+        base_url: baseURL,
+        protocol: customProtocol,
+        models,
+        usage_query: usageQueryPayload(customUsage),
+        name: name.trim() || t('accountTypeCustomAPI'),
+        enabled: true,
+        provider: activeOption.provider,
+        region: activeOption.region,
+        max_inflight: options.max_inflight,
+        priority: options.priority,
+      })
+      setPhase('done')
+      setMessage(t('wizardAccountReady'))
       onAdded()
       window.setTimeout(finishAndClose, 700)
     } catch (error) {
@@ -594,6 +647,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   const tabPending = (key: TabKey) => busy && tab === key
   const isZhipu = activeOption?.provider === 'zhipu'
   const isDoubao = activeOption?.provider === 'doubaowork'
+  const isCustom = activeOption?.provider === 'custom'
   const methodOptions = [
     activeOption?.descriptor.capabilities?.browser_login !== false
       ? { value: 'browser' as const, label: t('tabBrowser') }
@@ -798,7 +852,44 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                     </div>
                   ) : null}
 
-                  {isZhipu || isDoubao ? null : (
+                  {isCustom ? (
+                    <div className="mt-4 flex flex-col gap-4">
+                      <p className="rounded-lg bg-surface-secondary/45 px-3.5 py-3 text-caption leading-5 text-muted">{t('customEndpointLead')}</p>
+                      <FormRow label={t('customBaseURL')}>
+                        <Input value={customBaseURL} onChange={(event) => setCustomBaseURL(event.target.value)} placeholder={t('customBaseURLPh')} aria-label={t('customBaseURL')} disabled={busy} autoFocus />
+                      </FormRow>
+                      <FormRow label={t('customAPIKey')}>
+                        <Input type="password" value={customKey} onChange={(event) => setCustomKey(event.target.value)} placeholder={t('customAPIKeyPh')} aria-label={t('customAPIKey')} disabled={busy} />
+                      </FormRow>
+                      <div className="space-y-2">
+                        <span className="text-body font-medium text-muted">{t('customProtocol')}</span>
+                        <OptionTiles
+                          ariaLabel={t('customProtocol')}
+                          columns={3}
+                          value={customProtocol}
+                          onChange={(next) => { if (!busy) setCustomProtocol(next) }}
+                          options={[
+                            { value: 'openai', label: t('customProtocolOpenAI'), hint: t('customProtocolOpenAIHint'), disabled: busy },
+                            { value: 'anthropic', label: t('customProtocolAnthropic'), hint: t('customProtocolAnthropicHint'), disabled: busy },
+                            { value: 'responses', label: t('customProtocolResponses'), hint: t('customProtocolResponsesHint'), disabled: busy },
+                          ]}
+                        />
+                      </div>
+                      <FormRow label={t('customModels')}>
+                        <TextArea className="min-h-20 font-mono text-caption leading-5" value={customModels} onChange={(event) => setCustomModels(event.target.value)} placeholder={t('customModelsPh')} aria-label={t('customModels')} disabled={busy} />
+                      </FormRow>
+                      <p className="-mt-2 text-caption leading-5 text-muted">{t('customModelsHint')}</p>
+                      <div className="space-y-2">
+                        <span className="text-body font-medium text-muted">{t('customUsage')}</span>
+                        <UsageQueryFields draft={customUsage} onChange={setCustomUsage} t={t} disabled={busy} />
+                      </div>
+                      {message ? (
+                        <p className="flex items-center gap-2 rounded-lg bg-surface-secondary px-3 py-2 text-caption">{isDone ? <CheckCircle size={14} className="shrink-0 text-success" /> : null}<span className={isDone ? 'font-medium text-foreground' : 'text-muted'}>{message}</span></p>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {isZhipu || isDoubao || isCustom ? null : (
                     <>
                   <FilterToggle
                     className="mt-3"
@@ -889,13 +980,13 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                         ) : null}
                         {showCallbackPaste ? (
                           <div className="space-y-2">
-                            <p className="text-caption leading-4 text-muted">{t('wizardCallbackLead')}</p>
+                            <p className="text-caption leading-4 text-muted">{t(callbackLeadKey)}</p>
                             <TextArea
                               className="h-28 w-full resize-none font-mono text-caption leading-5"
                               value={callbackUrl}
                               onChange={(event) => setCallbackUrl(event.target.value)}
-                              placeholder={t('wizardCallbackPh')}
-                              aria-label={t('wizardCallbackPh')}
+                              placeholder={t(callbackPhKey)}
+                              aria-label={t(callbackPhKey)}
                               disabled={isDone}
                             />
                             <Button size="sm" variant="secondary" isPending={phase === 'busy' && Boolean(callbackUrl.trim())} onPress={() => void runCallback()} isDisabled={isDone}>
@@ -945,17 +1036,22 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                   {isDone ? <><CheckCircle size={15} />{t('wizardAccountReady')}</> : <><Key size={15} />{t('doubaoImport')}</>}
                 </Button>
               ) : null}
-              {step === 'login' && !isZhipu && !isDoubao && tab === 'browser' ? (
+              {step === 'login' && isCustom ? (
+                <Button isPending={phase === 'busy'} onPress={() => void runCustom()} isDisabled={isDone}>
+                  {isDone ? <><CheckCircle size={15} />{t('wizardAccountReady')}</> : <><Key size={15} />{t('customCreate')}</>}
+                </Button>
+              ) : null}
+              {step === 'login' && !isZhipu && !isDoubao && !isCustom && tab === 'browser' ? (
                 <Button isPending={tabPending('browser')} onPress={() => void runBrowser()} isDisabled={isDone}>
                   {isDone ? <><CheckCircle size={15} />{t('wizardAccountReady')}</> : <><ShieldCheck size={15} />{t('wizardStartBrowser')}</>}
                 </Button>
               ) : null}
-              {step === 'login' && !isZhipu && !isDoubao && tab === 'pat' ? (
+              {step === 'login' && !isZhipu && !isDoubao && !isCustom && tab === 'pat' ? (
                 <Button isPending={tabPending('pat')} onPress={() => void runPat()} isDisabled={isDone}>
                   {isDone ? <><CheckCircle size={15} />{t('patDone')}</> : <><Key size={15} />{t('wizardCreateAndLogin')}</>}
                 </Button>
               ) : null}
-              {step === 'login' && !isZhipu && !isDoubao && tab === 'import' ? (
+              {step === 'login' && !isZhipu && !isDoubao && !isCustom && tab === 'import' ? (
                 <Button isPending={tabPending('import')} onPress={() => void runImport()} isDisabled={isDone}>
                   {isDone ? <><CheckCircle size={15} />{t('accountImported')}</> : <><FileCode size={15} />{t('importCredential')}</>}
                 </Button>

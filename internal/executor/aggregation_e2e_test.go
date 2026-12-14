@@ -67,6 +67,23 @@ func TestAggregateFailoverSettingsDriveAttempts(t *testing.T) {
 	if loop.attempts != 2 {
 		t.Fatalf("max_attempts=2 must cap attempts to 2, got %d", loop.attempts)
 	}
+
+	resolver.agg.MaxAttempts = 0
+	prepared, err = e.Prepare(PrepareInput{
+		Context:           context.Background(),
+		Request:           translate.ChatRequest{Model: "my-model", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
+		Identity:          auth.ConsoleIdentity(),
+		CrossProviderPool: true,
+		Aggregations:      resolver,
+		Now:               time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	loop = e.newRouteLoop(prepared.Context, "", "", prepared.Request)
+	if loop.attempts < 2 {
+		t.Fatalf("max_attempts=0 must try every candidate, got %d", loop.attempts)
+	}
 }
 
 func TestAggregatePrepareToRoute(t *testing.T) {

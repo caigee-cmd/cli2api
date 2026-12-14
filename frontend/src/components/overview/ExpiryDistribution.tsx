@@ -1,7 +1,9 @@
 import { useMemo, useState } from 'react'
 import { Button, Card, Table } from '@heroui/react'
+import { ProviderMark } from '@/components/ProviderMark'
 import type { AccountRow } from '@/lib/account'
 import { formatQuotaAmount } from '@/lib/account'
+import { accountProviderLabel } from '@/lib/provider'
 
 // ExpiryDistribution renders a per-account credit-expiry view built from the
 // per-package detail that /api/overview already returns (quota.packages[]).
@@ -23,17 +25,36 @@ const DAY_MS = 24 * 60 * 60 * 1000
 // Categorical identity palette — one hue per account, stable by index so the
 // same account keeps the same colour across chart, legend and table. Defined
 // as --chart-N tokens in index.css so light/dark pick their own lightness.
+// Past the token palette, fall back to a golden-angle hue instead of wrapping
+// back onto --chart-1, so 9+ accounts never share a colour.
 const SERIES = 8
+// Five hues that fall in the gaps of the eight chart tokens, then alternate
+// lightness for any palette beyond 13 accounts.
+const EXTRA_HUES = [45, 95, 225, 277, 320]
+const EXTRA_LIGHTNESS = [0.64, 0.74, 0.56]
 function seriesColor(index: number) {
-  return `var(--chart-${(index % SERIES) + 1})`
+  if (index < SERIES) return `var(--chart-${index + 1})`
+  const slot = (index - SERIES) % EXTRA_HUES.length
+  const ring = Math.floor((index - SERIES) / EXTRA_HUES.length)
+  const lightness = EXTRA_LIGHTNESS[ring % EXTRA_LIGHTNESS.length]
+  return `oklch(${lightness} 0.15 ${EXTRA_HUES[slot]})`
 }
 
-type Segment = { id: string; name: string; color: string; remain: number }
+type Segment = {
+  id: string
+  name: string
+  provider: string
+  providerLabel: string
+  color: string
+  remain: number
+}
 type DayBucket = { day: string; label: string; ts: number; segments: Segment[]; total: number }
 
 type AccountExpiry = {
   id: string
   name: string
+  provider: string
+  providerLabel: string
   color: string
   remain: number
   expiredRemain: number // remain sitting on packs whose end day is already past
@@ -57,6 +78,20 @@ function dayKey(ts: number) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
+// Some imported accounts carry only the generic label ("账号" / "Account")
+// because the upstream never exposed a nickname. That is a data gap, not a
+// render bug: show a short stable id and let the provider chip carry identity.
+function isPlaceholderName(name: string, t: Translate) {
+  const value = name.trim().toLowerCase()
+  if (!value) return true
+  const accountLabel = t('account').trim().toLowerCase()
+  return value === 'account' || value === '账号' || value === '账户' || value === accountLabel
+}
+
+function shortAccountID(id: string) {
+  return id.replace(/^acc_/, '').slice(0, 8) || id
+}
+
 export function ExpiryDistribution({ accounts, t }: Props) {
   const [expanded, setExpanded] = useState(false)
 
@@ -65,13 +100,35 @@ export function ExpiryDistribution({ accounts, t }: Props) {
     const colorById = new Map<string, string>()
     accounts.forEach((a, i) => colorById.set(a.id, seriesColor(i)))
 
+    // Disambiguate real duplicate names inside the same provider; a placeholder
+    // name is already replaced by the short id, so it never needs this.
+    const nameCounts = new Map<string, number>()
+    for (const account of accounts) {
+      const raw = String(account.name || '').trim()
+      if (isPlaceholderName(raw, t)) continue
+      const key = `${String(account.provider || '').toLowerCase()}|${raw.toLowerCase()}`
+      nameCounts.set(key, (nameCounts.get(key) || 0) + 1)
+    }
+    const identity = (account: AccountRow) => {
+      const provider = String(account.provider || '')
+      const providerLabel = accountProviderLabel(provider, account.region, t)
+      const raw = String(account.name || '').trim()
+      const shortID = shortAccountID(account.id)
+      const key = `${provider.toLowerCase()}|${raw.toLowerCase()}`
+      let name = isPlaceholderName(raw, t) ? shortID : raw
+      if (!isPlaceholderName(raw, t) && (nameCounts.get(key) || 0) > 1) {
+        name = `${raw} · ${shortID}`
+      }
+      return { provider, providerLabel, name }
+    }
+
     const byDay = new Map<string, DayBucket>()
     const rows: AccountExpiry[] = []
 
     for (const account of accounts) {
       const packages = account.quota?.packages ?? []
       const color = colorById.get(account.id) || seriesColor(0)
-      const name = account.name || account.id
+      const { provider, providerLabel, name } = identity(account)
 
       // Packages that still hold credits and carry a real expiry date. Already-
       // expired packs with remain>0 go into a dedicated "expired" bucket so they
@@ -104,7 +161,7 @@ export function ExpiryDistribution({ accounts, t }: Props) {
         }
         const existing = bucket.segments.find((s) => s.id === account.id)
         if (existing) existing.remain += amount
-        else bucket.segments.push({ id: account.id, name, color, remain: amount })
+        else bucket.segments.push({ id: account.id, name, provider, providerLabel, color, remain: amount })
         bucket.total += amount
       }
 
@@ -125,6 +182,8 @@ export function ExpiryDistribution({ accounts, t }: Props) {
       rows.push({
         id: account.id,
         name,
+        provider,
+        providerLabel,
         color,
         remain,
         expiredRemain,
@@ -146,11 +205,15 @@ export function ExpiryDistribution({ accounts, t }: Props) {
     const buckets = [...byDay.values()].sort((a, b) => a.ts - b.ts)
     const maxTotal = buckets.reduce((m, b) => Math.max(m, b.total), 0)
     return { buckets, rows, todayStart, maxTotal }
-  }, [accounts])
+  }, [accounts, t])
 
   if (!rows.some((r) => r.packs > 0)) return null
 
   const shownBuckets = expanded ? buckets : buckets.slice(0, 8)
+  const legendRows = rows.filter((r) => r.remain > 0)
+  // Once the legend no longer fits in a few rows, keep it in a bounded scroll
+  // box instead of letting it push the expiry table down the page.
+  const legendScrollable = legendRows.length > 6
 
   return (
     <Card className="overflow-hidden p-0" data-gsap-reveal>
@@ -192,7 +255,7 @@ export function ExpiryDistribution({ accounts, t }: Props) {
                       <span
                         key={seg.id}
                         style={{ width: `${(seg.remain / bucket.total) * 100}%`, backgroundColor: seg.color }}
-                        title={`${seg.name} · ${formatQuotaAmount(seg.remain)}`}
+                        title={`${seg.providerLabel} · ${seg.name} · ${formatQuotaAmount(seg.remain)}`}
                       />
                     ))}
                   </div>
@@ -203,14 +266,18 @@ export function ExpiryDistribution({ accounts, t }: Props) {
           })}
         </div>
 
-        {/* 图例：账号 → 颜色 */}
-        <div className="flex flex-wrap gap-x-3 gap-y-1.5 pt-1">
-          {rows
-            .filter((r) => r.remain > 0)
-            .map((r) => (
-              <span key={r.id} className="inline-flex items-center gap-1.5 text-caption text-muted">
-                <i className="size-2 rounded-[3px]" style={{ backgroundColor: r.color }} />
-                <span className="max-w-[120px] truncate">{r.name}</span>
+        {/* 图例：供应商 + 账号 → 颜色；账号多时收进可纵向滚动的框 */}
+        <div
+          className={`flex flex-wrap gap-x-3 gap-y-1.5 ${legendScrollable ? 'max-h-32 overflow-y-auto rounded-lg border border-separator bg-surface-secondary/40 p-2' : 'pt-1'}`}
+          tabIndex={legendScrollable ? 0 : undefined}
+          aria-label={t('expiryDistTitle')}
+        >
+          {legendRows.map((r) => (
+              <span key={r.id} className="inline-flex min-w-0 items-center gap-1.5 text-caption text-muted" title={r.id}>
+                <i className="size-2 shrink-0 rounded-[3px]" style={{ backgroundColor: r.color }} />
+                <ProviderMark provider={r.provider} size={13} />
+                <span className="max-w-[140px] truncate text-foreground">{r.name}</span>
+                <span className="max-w-[140px] truncate">{r.providerLabel}</span>
               </span>
             ))}
         </div>
@@ -231,9 +298,11 @@ export function ExpiryDistribution({ accounts, t }: Props) {
                   : '—'
               return (
                 <article key={r.id} className="space-y-3 py-3.5">
-                  <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
                     <i className="size-2 shrink-0 rounded-[3px]" style={{ backgroundColor: r.color }} />
-                    <span className="truncate text-body font-medium text-foreground">{r.name}</span>
+                    <ProviderMark provider={r.provider} size={14} />
+                    <span className="max-w-[55vw] truncate text-body font-medium text-foreground" title={r.id}>{r.name}</span>
+                    <span className="text-caption text-muted">{r.providerLabel}</span>
                   </span>
                   <div className="grid grid-cols-2 gap-x-4 gap-y-3">
                     <div className="space-y-1">
@@ -260,9 +329,10 @@ export function ExpiryDistribution({ accounts, t }: Props) {
 
         <Table aria-label={t('expiryDistTitle')} className="hidden md:block">
           <Table.ScrollContainer className="min-w-0 overflow-x-auto">
-            <Table.Content className="min-w-[32rem]">
+            <Table.Content className="min-w-[38rem]">
               <Table.Header>
                 <Table.Column isRowHeader>{t('expiryDistColAccount')}</Table.Column>
+                <Table.Column>{t('expiryDistColProvider')}</Table.Column>
                 <Table.Column><div className="text-center">{t('expiryDistColSoonest')}</div></Table.Column>
                 <Table.Column><div className="text-center">{t('expiryDistColDaysLeft')}</div></Table.Column>
                 <Table.Column><div className="text-center">{t('expiryDistColBatch')}</div></Table.Column>
@@ -278,9 +348,15 @@ export function ExpiryDistribution({ accounts, t }: Props) {
                     return (
                       <Table.Row key={r.id}>
                         <Table.Cell>
-                          <span className="inline-flex items-center gap-1.5">
+                          <span className="inline-flex min-w-0 items-center gap-1.5">
                             <i className="size-2 shrink-0 rounded-[3px]" style={{ backgroundColor: r.color }} />
-                            <span className="max-w-[150px] truncate text-foreground">{r.name}</span>
+                            <span className="max-w-[150px] truncate text-foreground" title={r.id}>{r.name}</span>
+                          </span>
+                        </Table.Cell>
+                        <Table.Cell>
+                          <span className="inline-flex min-w-0 items-center gap-1.5 text-muted">
+                            <ProviderMark provider={r.provider} size={14} />
+                            <span className="max-w-[140px] truncate" title={r.providerLabel}>{r.providerLabel}</span>
                           </span>
                         </Table.Cell>
                         <Table.Cell>

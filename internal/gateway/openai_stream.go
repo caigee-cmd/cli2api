@@ -12,6 +12,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 const maxSSELineSize = 16 * 1024 * 1024
@@ -78,6 +79,13 @@ func (e *StreamRelayWriteError) Unwrap() error {
 }
 
 func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelayStats, returnErr error) {
+	return RelayOpenAIStreamWithToolNames(w, body, nil)
+}
+
+// RelayOpenAIStreamWithToolNames is RelayOpenAIStream plus the request-local
+// function-name restore map. Upstream receives portable names; the client must
+// see the names it declared.
+func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolNames map[string]string) (stats StreamRelayStats, returnErr error) {
 	countedBody := &countingReader{reader: body}
 	defer func() { stats.BytesRead = countedBody.bytes }()
 	var writer io.Writer = w
@@ -162,6 +170,7 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 				var decoded map[string]any
 				if json.Unmarshal([]byte(payload), &decoded) == nil {
 					if _, ok := decoded["choices"]; ok {
+						restoreOpenAIStreamToolNames(decoded, toolNames)
 						if stats.FirstTokenAt == nil && SSEDeltaHasToken(line) {
 							now := time.Now()
 							stats.FirstTokenAt = &now
@@ -247,6 +256,28 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 		return stats, streamErr
 	}
 	return stats, nil
+}
+
+func restoreOpenAIStreamToolNames(payload map[string]any, names map[string]string) {
+	if len(names) == 0 || payload == nil {
+		return
+	}
+	choices, _ := payload["choices"].([]any)
+	for _, rawChoice := range choices {
+		choice, _ := rawChoice.(map[string]any)
+		for _, containerKey := range []string{"delta", "message"} {
+			container, _ := choice[containerKey].(map[string]any)
+			calls, _ := container["tool_calls"].([]any)
+			for _, rawCall := range calls {
+				call, _ := rawCall.(map[string]any)
+				function, _ := call["function"].(map[string]any)
+				name, _ := function["name"].(string)
+				if name != "" {
+					function["name"] = translate.RestoreToolCallName(name, names)
+				}
+			}
+		}
+	}
 }
 
 func writeStructuredStreamError(writer io.Writer, err error) error {

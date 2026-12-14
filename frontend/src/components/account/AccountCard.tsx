@@ -4,6 +4,7 @@ import { useSharedClock } from '@/hooks/useSharedClock'
 import { Button, Card, Chip, Dropdown, Input, Label, TextArea, TextField, Tooltip } from '@heroui/react'
 import {
   ArrowClockwise,
+  ArrowCounterClockwise,
   ArrowSquareOut,
   CalendarCheck,
   CheckCircle,
@@ -36,8 +37,9 @@ import {
 } from '@/lib/account'
 import { accountProviderLabel } from '@/lib/provider'
 import { copyText } from '@/lib/clipboard'
+import type { ModelCoverageAccount } from '@/api/types'
 
-export type AccountBusyKind = 'create' | 'import' | 'device' | 'pat' | 'callback' | 'rewarm' | 'refresh' | 'toggle' | 'delete' | 'export' | 'settings' | 'checkin' | 'student-credit' | 'overage-pull' | 'overage-switch'
+export type AccountBusyKind = 'create' | 'import' | 'device' | 'pat' | 'callback' | 'rewarm' | 'refresh' | 'toggle' | 'delete' | 'export' | 'settings' | 'checkin' | 'clear-cooldown' | 'student-credit' | 'overage-pull' | 'overage-switch'
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
 
@@ -68,6 +70,7 @@ export type CheckinFeedback = {
 
 type Props = {
   account: AccountRow
+  coverage?: ModelCoverageAccount
   busyKind: AccountBusyKind | ''
   authPanelOpen: boolean
   authUrl?: string
@@ -94,6 +97,7 @@ type Props = {
   onEdit: () => void
   onToggleAuthPanel: () => void
   onViewModels: () => void
+  onClearCooldown?: (model?: string) => void
   onPullOverage?: () => void
   onToggleOverage?: (enabled: boolean) => void
   overageWritable?: boolean
@@ -122,6 +126,7 @@ function stateCopyFor(state: ReturnType<typeof accountState>, cooldown: string, 
 
 export function AccountCard({
   account,
+  coverage,
   busyKind,
   authPanelOpen,
   authUrl,
@@ -148,6 +153,7 @@ export function AccountCard({
   onEdit,
   onToggleAuthPanel,
   onViewModels,
+  onClearCooldown,
   onPullOverage,
   onToggleOverage,
   overageWritable = true,
@@ -162,6 +168,11 @@ export function AccountCard({
   const cooldown = cooldownLabel(account.down_until || account.cooldown_until)
   const restartIn = cooldownLabel(account.next_restart_at)
   const modelCooldowns = modelCooldownEntries(account)
+  const hasCooldown = state === 'cooling' || Boolean(cooldown) || modelCooldowns.length > 0
+  const coverageIssues = coverage
+    ? (coverage.dangling_aliases?.length || 0) + (coverage.missing_enabled?.length || 0)
+    : 0
+  const coverageWarning = Boolean(coverage && (coverage.unknown_catalog || coverage.empty_catalog || coverage.stale_catalog || coverageIssues > 0))
   useSharedClock(Boolean(cooldown || restartIn || modelCooldowns.length))
 
   // Transient check-in feedback: a green check / yellow circle / red cross row
@@ -349,6 +360,35 @@ export function AccountCard({
 
       <Card.Content className="gap-1.5 px-4 pb-3">
         <RuntimeMeter state={state} stateCopy={stateCopy} t={t} />
+
+        {coverage ? (
+          <div className="flex flex-wrap items-center gap-1.5 text-caption">
+            <Chip size="sm" variant="soft" color={coverageWarning ? 'warning' : 'default'}>
+              {t('coverageCatalog', { n: coverage.catalog_models || 0 })}
+            </Chip>
+            {coverageIssues > 0 ? (
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="inline-flex cursor-help">
+                    <Chip size="sm" variant="soft" color="warning">
+                      {t('coverageAliasGap', { n: coverageIssues })}
+                    </Chip>
+                  </span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>
+                  <div className="max-w-sm space-y-1 text-caption">
+                    {(coverage.dangling_aliases || []).map((alias) => <div key={`alias-${alias}`} className="mono">{alias}</div>)}
+                    {(coverage.dangling_aliases?.length || 0) > 0 ? <p>{t('coverageAliasHint')}</p> : null}
+                    {(coverage.missing_enabled || []).map((model) => <div key={`missing-${model}`} className="mono">{model}</div>)}
+                  </div>
+                </Tooltip.Content>
+              </Tooltip>
+            ) : null}
+            {coverage.unknown_catalog ? <Chip size="sm" variant="soft" color="warning">{t('coverageUnknown')}</Chip> : null}
+            {coverage.stale_catalog ? <Chip size="sm" variant="soft" color="warning">{t('coverageStale')}</Chip> : null}
+            {coverage.empty_catalog ? <Chip size="sm" variant="soft" color="danger">{t('coverageEmpty')}</Chip> : null}
+          </div>
+        ) : null}
 
         {quotaHasMeter(account.quota) && account.quota ? (
           <QuotaMeter
@@ -613,7 +653,7 @@ export function AccountCard({
         ) : null}
         <Dropdown>
           <Dropdown.Trigger>
-            <Button isIconOnly size="sm" variant={cooldownsOpen ? 'secondary' : 'ghost'} isPending={busyKind === 'checkin'} aria-label={t('more')} className="relative">
+            <Button isIconOnly size="sm" variant={cooldownsOpen ? 'secondary' : 'ghost'} isPending={busyKind === 'checkin' || busyKind === 'clear-cooldown'} aria-label={t('more')} className="relative">
               <DotsThreeVertical size={16} />
               {modelCooldowns.length ? <span className="absolute top-1 right-1 size-1.5 rounded-full bg-warning" aria-hidden /> : null}
             </Button>
@@ -621,10 +661,14 @@ export function AccountCard({
           <Dropdown.Popover placement="bottom start">
             <Dropdown.Menu
               aria-label={t('more')}
-              disabledKeys={!account.enabled || Boolean(busyKind) ? ['checkin'] : []}
+              disabledKeys={[
+                ...(!account.enabled || Boolean(busyKind) ? ['checkin'] : []),
+                ...(busyKind ? ['clear-cooldown'] : []),
+              ]}
               onAction={(key) => {
                 if (key === 'models') onViewModels()
                 if (key === 'cooldowns') setCooldownsOpen((open) => !open)
+                if (key === 'clear-cooldown') onClearCooldown?.()
                 if (key === 'checkin') onCheckin?.()
                 if (key === 'checkin-records') onViewCheckins?.()
                 if (key === 'export') onExport()
@@ -637,6 +681,12 @@ export function AccountCard({
                 {t('modelCooldowns')}
                 {modelCooldowns.length ? <span className="mono ml-auto text-caption text-warning">{modelCooldowns.length}</span> : null}
               </Dropdown.Item>
+              {onClearCooldown && hasCooldown ? (
+                <Dropdown.Item id="clear-cooldown" textValue={t('clearCooldown')}>
+                  <ArrowCounterClockwise size={15} />
+                  {t('clearCooldown')}
+                </Dropdown.Item>
+              ) : null}
               {onCheckin ? <Dropdown.Item id="checkin" textValue={t('checkinNow')}><CalendarCheck size={15} />{t('checkinNow')}</Dropdown.Item> : null}
               {onViewCheckins ? <Dropdown.Item id="checkin-records" textValue={t('checkinRecords')}><ListBullets size={15} />{t('checkinRecords')}</Dropdown.Item> : null}
               {account.auth_type !== 'none' ? <Dropdown.Item id="export" textValue={t('export')}><Copy size={15} />{t('export')}</Dropdown.Item> : null}
@@ -659,14 +709,33 @@ export function AccountCard({
         <section className="border-t border-separator bg-surface-secondary/55 px-4 py-2.5">
           <div className="mb-2 flex items-center justify-between gap-2">
             <span className="text-caption font-medium text-muted">{t('modelCooldownsTitle')}</span>
-            <span className="mono text-caption text-muted">{modelCooldowns.length}</span>
+            <span className="flex items-center gap-2">
+              <span className="mono text-caption text-muted">{modelCooldowns.length}</span>
+              {onClearCooldown && modelCooldowns.length ? (
+                <Button size="sm" variant="ghost" isDisabled={Boolean(busyKind)} onPress={() => onClearCooldown()}>
+                  {t('clearAllCooldowns')}
+                </Button>
+              ) : null}
+            </span>
           </div>
           {modelCooldowns.length ? (
             <div className="space-y-1">
               {modelCooldowns.map(([model, until]) => (
                 <div key={model} className="flex items-center justify-between gap-3 rounded-lg bg-surface px-2 py-1.5 text-caption">
                   <span className="mono min-w-0 truncate" title={model}>{model}</span>
-                  <span className="mono shrink-0 text-warning">{cooldownLabel(until)}</span>
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    <span className="mono text-warning">{cooldownLabel(until)}</span>
+                    {onClearCooldown ? (
+                      <Tooltip>
+                        <Tooltip.Trigger>
+                          <Button isIconOnly size="sm" variant="ghost" isDisabled={Boolean(busyKind)} onPress={() => onClearCooldown(model)} aria-label={t('clearModelCooldown', { model })}>
+                            <ArrowCounterClockwise size={13} />
+                          </Button>
+                        </Tooltip.Trigger>
+                        <Tooltip.Content>{t('clearModelCooldown', { model })}</Tooltip.Content>
+                      </Tooltip>
+                    ) : null}
+                  </span>
                 </div>
               ))}
             </div>

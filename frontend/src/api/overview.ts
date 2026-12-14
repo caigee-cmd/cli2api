@@ -1,6 +1,6 @@
 import { api, ApiError } from './client'
 import { readStoredApiKey } from '@/hooks/useApiKey'
-import type { CheckinRecord, Overview } from './types'
+import type { CheckinRecord, ModelCoverageReport, Overview } from './types'
 
 export function fetchOverviewSummary(keyOverride?: string) {
   return api<Overview>('/api/overview/summary', {}, keyOverride)
@@ -10,6 +10,12 @@ export function fetchAccounts(refresh = false) {
   return api<{ object?: string; data?: NonNullable<Overview['accounts']> }>(
     `/api/accounts?refresh=${refresh ? '1' : '0'}`,
   )
+}
+
+// Read-only reconciliation of the public catalog and each account's last
+// catalog snapshot. It never blocks a request; it only makes gaps visible.
+export function fetchModelCoverage() {
+  return api<ModelCoverageReport>('/api/models/coverage')
 }
 
 export function startDeviceLogin(accountId?: string, loginMethod?: string, startURL?: string) {
@@ -533,6 +539,15 @@ export function checkinAccount(accountId: string) {
   )
 }
 
+// Clears the live cooldown. Without a model it drops the account-wide
+// cooldown and every model cooldown; with one it drops only that model's.
+export function clearAccountCooldown(accountId: string, model?: string) {
+  return api<unknown>(`/api/accounts/${encodeURIComponent(accountId)}/clear-cooldown`, {
+    method: 'POST',
+    body: JSON.stringify(model ? { model } : {}),
+  })
+}
+
 export type StudentCreditResult = {
   status: string
   message: string
@@ -567,6 +582,26 @@ export function checkinAll(input?: { force?: boolean; include_disabled?: boolean
 
 export function updateAccount(accountId: string, input: Record<string, unknown>) {
   return api(`/api/accounts/${encodeURIComponent(accountId)}`, { method: 'PATCH', body: JSON.stringify(input) })
+}
+
+export type UsageQueryView = {
+  enabled: boolean
+  template: string
+  script?: string
+  user_id?: string
+  has_access_token?: boolean
+  timeout_seconds?: number
+}
+
+export function fetchUsageQuery(accountId: string) {
+  return api<UsageQueryView>(`/api/accounts/${encodeURIComponent(accountId)}/usage-query`)
+}
+
+export function saveUsageQuery(accountId: string, input: Record<string, unknown>) {
+  return api<UsageQueryView>(`/api/accounts/${encodeURIComponent(accountId)}/usage-query`, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  })
 }
 
 export function deleteAccount(accountId: string) {

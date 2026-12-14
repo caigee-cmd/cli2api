@@ -1,10 +1,13 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Alert, Button, Chip, Form, Input, Modal, NumberField } from '@heroui/react'
 import { X } from '@phosphor-icons/react'
+import { fetchUsageQuery, saveUsageQuery } from '@/api/overview'
 import { ProviderMark } from '@/components/ProviderMark'
+import { UsageQueryFields, emptyUsageQuery, usageQueryPayload } from '@/components/account/UsageQueryFields'
 import { FormRow } from '@/components/ui/FormRow'
+import { CompactSwitch } from '@/components/ui/CompactSwitch'
 import type { AccountRow } from '@/lib/account'
-import { accountProviderLabel } from '@/lib/provider'
+import { accountProviderLabel, isCustomProvider } from '@/lib/provider'
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
 
@@ -13,7 +16,7 @@ type Props = {
   busy: boolean
   t: Translate
   onClose: () => void
-  onSave: (input: { name: string; max_inflight: number; priority: number; proxy_url: string }) => Promise<void>
+  onSave: (input: { name: string; max_inflight: number; priority: number; proxy_url: string; no_cooldown: boolean }) => Promise<void>
 }
 
 export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
@@ -21,10 +24,31 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
   const [maxInFlight, setMaxInFlight] = useState<number>(account?.max_inflight ?? 4)
   const [priority, setPriority] = useState<number>(account?.priority ?? 50)
   const [proxyUrl, setProxyUrl] = useState(account?.proxy_url || '')
+  const [noCooldown, setNoCooldown] = useState(Boolean(account?.no_cooldown))
+  const [usage, setUsage] = useState(emptyUsageQuery)
   const [error, setError] = useState('')
+  const custom = isCustomProvider(account?.provider)
 
   const title = t('editAccountTitle', { name: account?.name || account?.id || '' })
   const provider = account ? accountProviderLabel(account.provider, account.region, t) : ''
+
+  useEffect(() => {
+    if (!account || !isCustomProvider(account.provider)) return
+    let cancel = false
+    fetchUsageQuery(account.id).then((view) => {
+      if (cancel) return
+      setUsage({
+        template: view.template || 'off',
+        script: view.script || '',
+        accessToken: '',
+        userID: view.user_id || '',
+        timeout: view.timeout_seconds || 10,
+      })
+    }).catch((err) => {
+      if (!cancel) setError(err instanceof Error ? err.message : String(err))
+    })
+    return () => { cancel = true }
+  }, [account])
 
   async function submit(event?: { preventDefault(): void }) {
     event?.preventDefault()
@@ -41,9 +65,14 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
       setError(t('priorityInvalid'))
       return
     }
+    if (custom && usage.template === 'custom' && !usage.script.trim()) {
+      setError(t('customUsageScript'))
+      return
+    }
     setError('')
     try {
-      await onSave({ name: trimmed, max_inflight: maxInFlight, priority, proxy_url: proxyUrl.trim() })
+      if (custom && account) await saveUsageQuery(account.id, usageQueryPayload(usage))
+      await onSave({ name: trimmed, max_inflight: maxInFlight, priority, proxy_url: proxyUrl.trim(), no_cooldown: noCooldown })
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -120,6 +149,12 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
                     disabled={busy}
                   />
                 </FormRow>
+                {custom ? (
+                  <div className="space-y-2">
+                    <span className="text-body font-medium text-muted">{t('customUsage')}</span>
+                    <UsageQueryFields draft={usage} onChange={setUsage} t={t} disabled={busy} />
+                  </div>
+                ) : null}
                 <FormRow label={t('priority')} hint={t('priorityHint')}>
                   <NumberField
                     value={priority}
@@ -135,6 +170,14 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
                       <NumberField.IncrementButton />
                     </NumberField.Group>
                   </NumberField>
+                </FormRow>
+                <FormRow label={t('noCooldown')} hint={t('noCooldownHint')}>
+                  <CompactSwitch
+                    isSelected={noCooldown}
+                    isDisabled={busy}
+                    ariaLabel={t('noCooldown')}
+                    onChange={setNoCooldown}
+                  />
                 </FormRow>
               </Form>
             </Modal.Body>

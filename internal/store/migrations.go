@@ -296,6 +296,8 @@ ALTER TABLE aggregation_models ADD COLUMN reasoning_options TEXT NOT NULL DEFAUL
 ALTER TABLE aggregation_models ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT '';`},
 	{filename: "035_aggregation_document.sql", sql: `
 ALTER TABLE aggregation_models ADD COLUMN document TEXT NOT NULL DEFAULT '';`},
+	{filename: "036_account_no_cooldown.sql", sql: `
+ALTER TABLE accounts ADD COLUMN no_cooldown INTEGER NOT NULL DEFAULT 0;`},
 }
 
 const schemaMigrationsDDL = `

@@ -353,3 +353,56 @@ func TestBodyMayNeedWAFRewritePrefilter(t *testing.T) {
 		t.Fatal("prefilter missed a nested content object")
 	}
 }
+
+func TestSanitizeWAFCodexIntro(t *testing.T) {
+	intro := "You are a coding agent running in the Codex CLI, a terminal-based coding assistant."
+	introTool := "You are a coding agent running in the Codex CLI tool, a terminal-based coding assistant."
+	rest := "Codex CLI is an open source project led by OpenAI. You are expected to be precise, safe, and helpful."
+	prompt := intro + " " + rest + "\n\nYour capabilities:\n\n- Receive user prompts."
+	want := "You are a helpful AI assistant. " + rest + "\n\nYour capabilities:\n\n- Receive user prompts."
+
+	for _, text := range []string{intro, introTool, strings.ToUpper(intro)} {
+		if got := sanitizeFingerprintText(text, true); got != "You are a helpful AI assistant." {
+			t.Fatalf("intro = %q", got)
+		}
+	}
+	if got := sanitizeFingerprintText(prompt, true); got != want {
+		t.Fatalf("embedded intro = %q", got)
+	}
+	once := sanitizeFingerprintText(prompt, true)
+	if again := sanitizeFingerprintText(once, true); again != once {
+		t.Fatalf("not idempotent: %q -> %q", once, again)
+	}
+	// A mention of the product without the identity sentence is caller data.
+	bare := "Codex CLI is an open source project led by OpenAI."
+	if got := sanitizeFingerprintText(bare, true); got != bare {
+		t.Fatalf("bare mention rewritten: %q", got)
+	}
+
+	body := map[string]any{
+		"messages": []any{
+			map[string]any{"role": "system", "content": prompt},
+			map[string]any{"role": "developer", "content": intro},
+			map[string]any{"role": "assistant", "content": introTool},
+			map[string]any{"role": "user", "content": prompt},
+			map[string]any{"role": "tool", "content": prompt},
+		},
+	}
+	sanitizeWAFKeywords(body)
+	msgs := body["messages"].([]any)
+	if got := msgs[0].(map[string]any)["content"]; got != want {
+		t.Fatalf("system = %q", got)
+	}
+	if got := msgs[1].(map[string]any)["content"]; got != "You are a helpful AI assistant." {
+		t.Fatalf("developer = %q", got)
+	}
+	if got := msgs[2].(map[string]any)["content"]; got != "You are a helpful AI assistant." {
+		t.Fatalf("assistant = %q", got)
+	}
+	if got := msgs[3].(map[string]any)["content"]; got != prompt {
+		t.Fatalf("user must stay untouched: %q", got)
+	}
+	if got := msgs[4].(map[string]any)["content"]; got != prompt {
+		t.Fatalf("tool must stay untouched: %q", got)
+	}
+}

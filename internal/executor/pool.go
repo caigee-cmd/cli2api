@@ -89,6 +89,9 @@ type Item struct {
 	// DropSystemPrompt mirrors the stored account flag so the executor can
 	// sanitize requests per account without a store lookup per chat.
 	DropSystemPrompt bool
+	// NoCooldown is pool mode: MarkClassified records the failure but does not
+	// write a cooldown for transient kinds, so the account stays in rotation.
+	NoCooldown bool
 	// ModelAliases maps a client-facing name to this account's real catalog
 	// model. The public request stays unchanged until this account is picked.
 	ModelAliases map[string]string
@@ -164,6 +167,15 @@ func routeModel(model string) string {
 	return id
 }
 
+// isAutoModelName distinguishes the real catalog model named "auto" from an
+// empty model request. "auto" is advertised by providers that implement their
+// own selection (WorkBuddy), not a wildcard every account can serve; routing it
+// as a wildcard sent it to accounts whose adapter requires a concrete model and
+// produced errors such as "codearts model is required".
+func isAutoModelName(model string) bool {
+	return NormalizeModelName(model) == "auto"
+}
+
 func itemHasCatalogModel(item Item, want string) bool {
 	if want == "" || item.Models == nil {
 		return false
@@ -233,7 +245,13 @@ func itemCouldServeModel(item Item, publicModel string) bool {
 		return false
 	}
 	if target := item.ModelAliases[want]; target != "" {
-		want = routeModel(target)
+		target = routeModel(target)
+		// A dangling alias must not shadow the native id. If the account's
+		// catalog does not contain the target but does contain the public id,
+		// keep the public id and let the exact match below admit the account.
+		if target != "" && (item.Models == nil || itemHasCatalogModel(item, target) || itemHasProvenModel(item, target)) {
+			want = target
+		}
 	}
 	if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) {
 		return true
@@ -248,8 +266,13 @@ func itemModelAllowed(item Item, want string) bool {
 	if !item.ModelsRestricted {
 		return true
 	}
-	if target := item.ModelAliases[want]; target != "" {
-		want = routeModel(target)
+	if target := strings.TrimSpace(item.ModelAliases[want]); target != "" {
+		targetID := routeModel(target)
+		// A dangling alias must not make an otherwise enabled native model
+		// look disallowed. Follow the target only when it really exists here.
+		if targetID != "" && (item.Models == nil || itemHasCatalogModel(item, targetID) || itemHasProvenModel(item, targetID)) {
+			want = targetID
+		}
 	}
 	for _, model := range item.EnabledModels {
 		if CanonicalModelID(model) == want {
@@ -266,9 +289,40 @@ func AccountModelID(item Item, publicModel string) string {
 	want := routeModel(publicModel)
 	target := strings.TrimSpace(item.ModelAliases[want])
 	if target == "" {
+		if isAutoModelName(publicModel) {
+			return autoAccountModelID(item, publicModel)
+		}
 		return strings.TrimSpace(publicModel)
 	}
-	return target
+	// Only follow an alias whose target this account can actually serve. A
+	// dangling alias must not rewrite a valid native id into a model the
+	// account does not have; keep the client's native name and let the route
+	// fall through to the exact catalog match.
+	nativeTarget := routeModel(target)
+	if nativeTarget != "" && (item.Models == nil || itemHasCatalogModel(item, nativeTarget) || itemHasProvenModel(item, nativeTarget)) {
+		return target
+	}
+	if isAutoModelName(publicModel) {
+		return autoAccountModelID(item, publicModel)
+	}
+	return strings.TrimSpace(publicModel)
+}
+
+// autoAccountModelID keeps the literal "auto" only for accounts that advertise
+// it, and otherwise falls back to the first enabled catalog model. Providers
+// such as CodeArts require a concrete model name; forwarding "auto" to them
+// produced errors like "codearts model is required" while the request had a
+// perfectly valid account behind it.
+func autoAccountModelID(item Item, publicModel string) string {
+	if itemHasCatalogModel(item, "auto") || itemHasProvenModel(item, "auto") {
+		return "auto"
+	}
+	for _, model := range item.Models {
+		if native := strings.TrimSpace(model); native != "" {
+			return native
+		}
+	}
+	return strings.TrimSpace(publicModel)
 }
 
 // ItemHasModel reports whether this account can serve publicModel on a live
@@ -294,7 +348,10 @@ func itemHasModel(item Item, publicModel string) bool {
 		return false
 	}
 	if target := item.ModelAliases[want]; target != "" {
-		want = routeModel(target)
+		target = routeModel(target)
+		if target != "" && (item.Models == nil || itemHasCatalogModel(item, target) || itemHasProvenModel(item, target)) {
+			want = target
+		}
 	}
 	if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) {
 		return true
@@ -654,7 +711,7 @@ func (p *Pool) ReadyItems(q RouteQuery) []Item {
 	out := make([]Item, 0)
 	for _, item := range p.items {
 		if routeMatches(item, q) && !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
-			out = append(out, item)
+			out = append(out, item.clone())
 		}
 	}
 	return out
@@ -753,19 +810,40 @@ func (p *Pool) QuotaBlockedForModel(q RouteQuery) (Item, bool) {
 	q.percentFloorDefault = p.defaultPercentFloor
 	for _, item := range p.items {
 		if routeBlockedByQuota(item, q) {
-			return item, true
+			return item.clone(), true
 		}
 	}
 	return Item{}, false
 }
 
+// CooldownModelID resolves the account's native catalog ID for a public or
+// alias model without copying the whole item. The success path calls this
+// once per request, so a deep clone here would put a catalog-sized allocation
+// on every MarkOK. Returns publicModel unchanged when the account is unknown.
+func (p *Pool) CooldownModelID(id, publicModel string) string {
+	if p == nil || id == "" {
+		return publicModel
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.items {
+		if p.items[i].ID == id {
+			return cooldownModelKey(AccountModelID(p.items[i], publicModel))
+		}
+	}
+	return publicModel
+}
+
 func (p *Pool) First() (Item, bool) {
-	if p == nil || len(p.items) == 0 {
+	if p == nil {
 		return Item{}, false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.items[0], true
+	if len(p.items) == 0 {
+		return Item{}, false
+	}
+	return p.items[0].clone(), true
 }
 
 func (p *Pool) ByID(id string) (Item, bool) {
@@ -776,7 +854,7 @@ func (p *Pool) ByID(id string) (Item, bool) {
 	defer p.mu.Unlock()
 	for _, item := range p.items {
 		if item.ID == id {
-			return item, true
+			return item.clone(), true
 		}
 	}
 	return Item{}, false
@@ -789,12 +867,27 @@ func (p *Pool) Pick(prefer string, excluded map[string]struct{}) (Item, bool) {
 // PickRoute picks one item. Provider filtering, cooldown, pin, exclusion, and
 // round-robin are applied in that order. The fallback path returns the item
 // with the earliest cooldown so callers can surface a classified error.
+//
+// The returned Item is a clone: once the pool lock is released the caller may
+// inspect cooldown maps and catalog slices while other requests mutate the
+// live entry, so aliasing them would be a data race.
 func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
-	if p == nil || len(p.items) == 0 {
+	if p == nil {
 		return Item{}, false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if len(p.items) == 0 {
+		return Item{}, false
+	}
+	item, ok := p.pickRouteLocked(q)
+	if !ok {
+		return Item{}, false
+	}
+	return item.clone(), true
+}
+
+func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 	now := time.Now()
 	strategy := p.effectiveRoutingStrategy(q)
 	if strategy == RoutingStrategyFEFO {
@@ -802,10 +895,16 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 	}
 	q.creditFloorDefault = p.defaultCreditFloor
 	q.percentFloorDefault = p.defaultPercentFloor
-	eligible := make([]int, 0, len(p.items))
-	for i, item := range p.items {
-		if routeMatches(item, q) {
-			eligible = append(eligible, i)
+	// One pass over the pool: routeMatches is the expensive predicate
+	// (provider/region/model/quota/cooldown), so do not build an index slice
+	// and then walk it again just to test readiness.
+	available := make([]Item, 0, len(p.items))
+	for _, item := range p.items {
+		if !routeMatches(item, q) {
+			continue
+		}
+		if !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
+			available = append(available, item)
 		}
 	}
 	if q.PreferAccount != "" {
@@ -835,13 +934,6 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 	}
 	// Candidates that are ready right now. Sorted by ID so the rotation
 	// cursor can resume from the previous pick even as the set changes.
-	available := make([]Item, 0, len(eligible))
-	for _, i := range eligible {
-		item := p.items[i]
-		if !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
-			available = append(available, item)
-		}
-	}
 	if len(available) == 0 {
 		// Nothing is ready right now. Distinguish the two failure modes so
 		// the caller does not dispatch a request that the worker is
@@ -1221,7 +1313,21 @@ func itemModelDown(item Item, q RouteQuery, now time.Time) bool {
 }
 
 func cooldownModel(item Item, publicModel string) string {
-	return routeModel(AccountModelID(item, publicModel))
+	return cooldownModelKey(AccountModelID(item, publicModel))
+}
+
+// modelScopedCooldown reports whether a failure kind belongs to the requested
+// model. Auth, quota, and hot-context readiness are account-level: another
+// model cannot succeed with the same bad credential, exhausted balance, or
+// missing worker context, so those keep the account-wide cooldown. Every other
+// failure that names a model is scoped to it, so one broken or rate-limited
+// model cannot park the account for the models that still work.
+func modelScopedCooldown(kind string) bool {
+	switch kind {
+	case KindAuth, KindQuota, KindNotReady:
+		return false
+	}
+	return true
 }
 
 // resumeAt is the moment an item becomes usable again for this route,
@@ -1291,9 +1397,14 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 		// kind must be captured BEFORE overwriting it, and the comparison
 		// must be scoped per model: rate_limit on model-A followed by auth
 		// on model-B must not make a later auth on model-A look like a
-		// repeat. Account-wide LastKind covers non-model-scoped failures.
-		model := routeModel(c.Model)
-		if c.Kind != KindRateLimit {
+		// repeat. Account-wide LastKind covers account-scoped failures.
+		//
+		// Auth, quota, and worker readiness stay account-wide; every other
+		// failure that names a model is scoped to that model. A 5xx or timeout
+		// on one model must not park the account for the models that still
+		// work.
+		model := cooldownModelKey(c.Model)
+		if !modelScopedCooldown(c.Kind) {
 			model = ""
 		}
 		var prevKind string
@@ -1314,7 +1425,7 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 				p.items[i].LastKind = c.Kind
 			}
 		}
-		if c.Cooldown > 0 {
+		if c.Cooldown > 0 && !(p.items[i].NoCooldown && poolModeSkipsCooldown(c.Kind)) {
 			// Repeated failures of the same kind back off exponentially so a
 			// persistently broken account stops consuming attempts at a fixed
 			// interval. A new failure kind starts the ladder over. Backoff is
@@ -1353,8 +1464,8 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 			}
 			until := time.Now().Add(cooldown)
 			if model != "" {
-				// Scope to one model: a rate limit on glm-5.3 must not take
-				// the account offline for deepseek-v4-flash.
+				// Scope to one model: a 5xx or rate limit on glm-5.3 must not
+				// take the account offline for deepseek-v4-flash.
 				if p.items[i].ModelDownUntil == nil {
 					p.items[i].ModelDownUntil = map[string]time.Time{}
 				}
@@ -1421,6 +1532,82 @@ func (p *Pool) ClearAccountQuotaCooldown(id string) {
 	}
 }
 
+// ClearCooldown is the operator-driven reset behind the console button. With
+// an empty model it drops the account-wide cooldown and every model-scoped
+// one, together with the backoff ladders and last-failure state. With a model
+// it drops only that model's cooldown and ladder, and clears the account-level
+// failure state once no cooldown of any scope remains.
+//
+// Unlike MarkOK it does not call rememberProvenModel: clearing by hand is not
+// evidence that the model works. It reports whether the account exists.
+func (p *Pool) ClearCooldown(id, model string) bool {
+	if p == nil || id == "" {
+		return false
+	}
+	var changed *Item
+	p.mu.Lock()
+	for i := range p.items {
+		if p.items[i].ID != id {
+			continue
+		}
+		if scoped := cooldownModelKey(model); scoped != "" {
+			delete(p.items[i].ModelDownUntil, scoped)
+			if len(p.items[i].ModelDownUntil) == 0 {
+				p.items[i].ModelDownUntil = nil
+			}
+			delete(p.items[i].ModelBackoff, scoped)
+			if len(p.items[i].ModelBackoff) == 0 {
+				p.items[i].ModelBackoff = nil
+			}
+			delete(p.items[i].ModelLastKind, scoped)
+			if len(p.items[i].ModelLastKind) == 0 {
+				p.items[i].ModelLastKind = nil
+			}
+			if !time.Now().Before(p.items[i].DownUntil) && !hasActiveModelCooldown(p.items[i].ModelDownUntil) {
+				p.items[i].LastError = ""
+				p.items[i].LastKind = ""
+				p.items[i].BackoffLevel = 0
+			}
+		} else {
+			p.items[i].DownUntil = time.Time{}
+			p.items[i].LastError = ""
+			p.items[i].LastKind = ""
+			p.items[i].BackoffLevel = 0
+			p.items[i].ModelDownUntil = nil
+			p.items[i].ModelBackoff = nil
+			p.items[i].ModelLastKind = nil
+		}
+		log.Printf("pool cooldown cleared by operator account=%s model=%s", id, model)
+		p.stateCounter++
+		p.items[i].StateVersion = p.stateCounter
+		snapshot := p.items[i].clone()
+		changed = &snapshot
+		break
+	}
+	observer := p.observer
+	p.mu.Unlock()
+	if changed == nil {
+		return false
+	}
+	if observer != nil {
+		observer(*changed)
+	}
+	return true
+}
+
+// hasActiveModelCooldown reports whether any model-scoped cooldown is still in
+// the future. Expired entries linger in the map until the next write, so a bare
+// length check would overcount.
+func hasActiveModelCooldown(cooldowns map[string]time.Time) bool {
+	now := time.Now()
+	for _, until := range cooldowns {
+		if now.Before(until) {
+			return true
+		}
+	}
+	return false
+}
+
 // MarkOK records a success. When model is non-empty, only that model's
 // cooldown and backoff ladder are cleared: a success on model-B must not
 // un-cool a still-rate-limited model-A, and a streaming 200 (headers only)
@@ -1437,25 +1624,33 @@ func (p *Pool) MarkOK(id, model string) {
 		if p.items[i].ID != id {
 			continue
 		}
-		scoped := routeModel(model)
+		stateChanged := false
+		scoped := cooldownModelKey(model)
 		if scoped != "" {
-			wasCooling := false
-			if until, ok := p.items[i].ModelDownUntil[scoped]; ok && time.Now().Before(until) {
-				wasCooling = true
-			}
 			// Model-scoped success: clear only this model's
 			// cooldown/backoff/last-kind.
+			wasCooling := false
+			if until, ok := p.items[i].ModelDownUntil[scoped]; ok {
+				stateChanged = true
+				wasCooling = time.Now().Before(until)
+			}
 			if p.items[i].ModelDownUntil != nil {
 				delete(p.items[i].ModelDownUntil, scoped)
 				if len(p.items[i].ModelDownUntil) == 0 {
 					p.items[i].ModelDownUntil = nil
 				}
 			}
+			if _, ok := p.items[i].ModelBackoff[scoped]; ok {
+				stateChanged = true
+			}
 			if p.items[i].ModelBackoff != nil {
 				delete(p.items[i].ModelBackoff, scoped)
 				if len(p.items[i].ModelBackoff) == 0 {
 					p.items[i].ModelBackoff = nil
 				}
+			}
+			if _, ok := p.items[i].ModelLastKind[scoped]; ok {
+				stateChanged = true
 			}
 			if p.items[i].ModelLastKind != nil {
 				delete(p.items[i].ModelLastKind, scoped)
@@ -1469,6 +1664,9 @@ func (p *Pool) MarkOK(id, model string) {
 				log.Printf("pool cooldown cleared account=%s model=%s", id, scoped)
 			}
 			if p.items[i].DownUntil.IsZero() && len(p.items[i].ModelDownUntil) == 0 {
+				if p.items[i].LastError != "" || p.items[i].LastKind != "" || p.items[i].BackoffLevel != 0 {
+					stateChanged = true
+				}
 				p.items[i].LastError = ""
 				p.items[i].LastKind = ""
 				p.items[i].BackoffLevel = 0
@@ -1476,6 +1674,9 @@ func (p *Pool) MarkOK(id, model string) {
 			rememberProvenModel(&p.items[i], model)
 		} else {
 			// Account-wide success: the account proved it can serve traffic.
+			stateChanged = !p.items[i].DownUntil.IsZero() || p.items[i].LastError != "" ||
+				p.items[i].LastKind != "" || p.items[i].BackoffLevel != 0 ||
+				len(p.items[i].ModelDownUntil) > 0
 			p.items[i].DownUntil = time.Time{}
 			p.items[i].LastError = ""
 			p.items[i].LastKind = ""
@@ -1484,10 +1685,17 @@ func (p *Pool) MarkOK(id, model string) {
 			p.items[i].ModelBackoff = nil
 			p.items[i].ModelLastKind = nil
 		}
-		p.stateCounter++
-		p.items[i].StateVersion = p.stateCounter
-		snapshot := p.items[i].clone()
-		changed = &snapshot
+		// A plain success on an already-healthy account is the common case on
+		// the hot path. Bumping StateVersion there would enqueue a persistence
+		// snapshot, and the drainer writes RecordPoolState + SaveCooldowns to
+		// SQLite for a state that did not change. ProvenModels is memory-only,
+		// so it alone is not a reason to persist.
+		if stateChanged {
+			p.stateCounter++
+			p.items[i].StateVersion = p.stateCounter
+			snapshot := p.items[i].clone()
+			changed = &snapshot
+		}
 		break
 	}
 	observer := p.observer
@@ -1522,6 +1730,38 @@ func (p *Pool) SetModelRouting(id string, aliases map[string]string, enabled []s
 		}
 		p.items[i].ModelsRestricted = restricted
 		return
+	}
+}
+
+// poolModeSkipsCooldown reports whether a failure kind is transient enough
+// that a pool-mode account stays in rotation. Auth failures are excluded: a
+// revoked credential fails every request, so it still cools down.
+func poolModeSkipsCooldown(kind string) bool {
+	switch kind {
+	case KindRateLimit, KindUnavailable, KindNotReady, KindQuota:
+		return true
+	}
+	return false
+}
+
+// SetNoCooldown toggles pool mode on a live item. Enabling it also clears any
+// cooldown already recorded, so the account returns to rotation immediately.
+func (p *Pool) SetNoCooldown(id string, noCooldown bool) {
+	if p == nil || id == "" {
+		return
+	}
+	found := false
+	p.mu.Lock()
+	for i := range p.items {
+		if p.items[i].ID == id {
+			p.items[i].NoCooldown = noCooldown
+			found = true
+			break
+		}
+	}
+	p.mu.Unlock()
+	if found && noCooldown {
+		p.ClearCooldown(id, "")
 	}
 }
 
@@ -1856,7 +2096,9 @@ func itemDown(item Item, now time.Time) bool {
 // alias the live pool entry. The persistence observer hands the snapshot
 // to an async drainer that reads ModelDownUntil/ModelBackoff/Models/Quota
 // off the pool lock; without a deep copy those maps and slices race
-// against MarkClassified/MergeModels mutations.
+// against MarkClassified/MergeModels mutations. PickRoute/ByID also return
+// clones so callers that inspect an item after the lock is released cannot
+// trip a concurrent map read/write.
 func (item Item) clone() Item {
 	out := item
 	if item.ModelDownUntil != nil {
@@ -1882,6 +2124,24 @@ func (item Item) clone() Item {
 	}
 	if item.ProvenModels != nil {
 		out.ProvenModels = append([]string(nil), item.ProvenModels...)
+	}
+	if item.NativeModels != nil {
+		out.NativeModels = make(map[string]string, len(item.NativeModels))
+		for k, v := range item.NativeModels {
+			out.NativeModels[k] = v
+		}
+	}
+	if item.FreeModels != nil {
+		out.FreeModels = append([]string(nil), item.FreeModels...)
+	}
+	if item.ModelAliases != nil {
+		out.ModelAliases = make(map[string]string, len(item.ModelAliases))
+		for k, v := range item.ModelAliases {
+			out.ModelAliases[k] = v
+		}
+	}
+	if item.EnabledModels != nil {
+		out.EnabledModels = append([]string(nil), item.EnabledModels...)
 	}
 	if item.Quota != nil {
 		q := *item.Quota

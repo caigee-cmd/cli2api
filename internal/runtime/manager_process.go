@@ -62,7 +62,7 @@ func (m *Manager) startAccount(ctx context.Context, account Account) error {
 		}
 		m.pool.Upsert(Item{
 			ID: account.ID, Provider: descriptor.ID, Region: account.ProviderRegion,
-			Runtime: string(descriptor.Runtime), DropSystemPrompt: account.DropSystemPrompt,
+			Runtime: string(descriptor.Runtime), DropSystemPrompt: account.DropSystemPrompt, NoCooldown: account.NoCooldown,
 			Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 			ModelAliases: account.ModelAliases, EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 			RuntimeState: "starting",
@@ -84,7 +84,7 @@ func (m *Manager) startAccount(ctx context.Context, account Account) error {
 		ready := true
 		m.pool.Upsert(Item{
 			ID: account.ID, Provider: descriptor.ID, Region: account.ProviderRegion,
-			Runtime: string(providers.RuntimeInProcess), DropSystemPrompt: account.DropSystemPrompt,
+			Runtime: string(providers.RuntimeInProcess), DropSystemPrompt: account.DropSystemPrompt, NoCooldown: account.NoCooldown,
 			Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 			ModelAliases: account.ModelAliases, EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 			Ready: &ready, RuntimeState: "ready",
@@ -106,8 +106,8 @@ func (m *Manager) startAccount(ctx context.Context, account Account) error {
 	notReady := false
 	m.pool.Upsert(Item{
 		ID: account.ID, Provider: descriptor.ID, Region: account.ProviderRegion,
-		Runtime: string(descriptor.Runtime),
-		Weight:  NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
+		Runtime: string(descriptor.Runtime), NoCooldown: account.NoCooldown,
+		Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 		ModelAliases: account.ModelAliases, EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 		Ready: &notReady, RuntimeState: "starting",
 	})
@@ -136,7 +136,7 @@ func (m *Manager) startAccount(ctx context.Context, account Account) error {
 	m.mu.Unlock()
 	m.pool.Upsert(Item{
 		ID: account.ID, URL: process.URL(), Provider: descriptor.ID,
-		Region: account.ProviderRegion, Runtime: string(descriptor.Runtime), Restarts: restarts,
+		Region: account.ProviderRegion, Runtime: string(descriptor.Runtime), Restarts: restarts, NoCooldown: account.NoCooldown,
 		Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 		ModelAliases: account.ModelAliases, EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 		Ready: &notReady, RuntimeState: "starting",

@@ -10,6 +10,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/control"
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/providers/custom"
 )
 
 func (h *Handler) HandleProviders(w http.ResponseWriter, r *http.Request) {
@@ -40,6 +41,7 @@ func (h *Handler) HandleAccounts(w http.ResponseWriter, r *http.Request) {
 			CreditFloor          *float64 `json:"credit_floor,omitempty"`
 			PercentFloor         *float64 `json:"percent_floor,omitempty"`
 			DropSystemPrompt     *bool    `json:"drop_system_prompt"`
+			NoCooldown           *bool    `json:"no_cooldown"`
 			WorkBuddyAutoCheckin *bool    `json:"workbuddy_auto_checkin"`
 			WorkBuddyCheckinTime string   `json:"workbuddy_checkin_time"`
 			AutoCheckin          *bool    `json:"auto_checkin"`
@@ -60,7 +62,7 @@ func (h *Handler) HandleAccounts(w http.ResponseWriter, r *http.Request) {
 			Enabled: input.Enabled, MaxInFlight: input.MaxInFlight, Priority: input.Priority,
 			CreditFloor:      input.CreditFloor,
 			PercentFloor:     input.PercentFloor,
-			DropSystemPrompt: input.DropSystemPrompt, WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
+			DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown, WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
 			WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
 		})
 		if err != nil {
@@ -206,6 +208,7 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 				CreditFloor          *float64          `json:"credit_floor"`
 				PercentFloor         *float64          `json:"percent_floor"`
 				DropSystemPrompt     *bool             `json:"drop_system_prompt"`
+				NoCooldown           *bool             `json:"no_cooldown"`
 				WorkBuddyAutoCheckin *bool             `json:"workbuddy_auto_checkin"`
 				WorkBuddyCheckinTime *string           `json:"workbuddy_checkin_time"`
 				AutoCheckin          *bool             `json:"auto_checkin"`
@@ -226,7 +229,7 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 				PercentFloor:     input.PercentFloor,
 				SetCreditFloor:   hasJSONField(raw, "credit_floor"),
 				SetPercentFloor:  hasJSONField(raw, "percent_floor"),
-				DropSystemPrompt: input.DropSystemPrompt, WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
+				DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown, WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
 				WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
 				ModelAliases: input.ModelAliases, EnabledModels: input.EnabledModels, SetModelRouting: input.SetModelRouting,
 			})
@@ -248,6 +251,10 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	action := strings.Join(parts[1:], "/")
+	if action == "usage-query" {
+		h.handleCustomUsageQuery(w, r, accountID)
+		return
+	}
 	if action == "refresh" {
 		if r.Method != http.MethodPost {
 			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
@@ -271,6 +278,10 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 	}
 	if action == "overage" {
 		h.handleAccountOverage(w, r, accountID)
+		return
+	}
+	if action == "clear-cooldown" {
+		h.handleAccountClearCooldown(w, r, accountID)
 		return
 	}
 	required := map[string]string{
@@ -377,6 +388,33 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleAccountClearCooldown resets the account's live cooldown. The optional
+// body {"model": "..."} limits the reset to one model; without it the
+// account-wide cooldown and every model cooldown are cleared.
+func (h *Handler) handleAccountClearCooldown(w http.ResponseWriter, r *http.Request, accountID string) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
+		return
+	}
+	var input struct {
+		Model string `json:"model"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes)).Decode(&input); err != nil && err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if _, err := h.Control.Accounts.GetStored(r.Context(), accountID); err != nil {
+		writeErr(w, http.StatusNotFound, "account_not_found", err.Error())
+		return
+	}
+	view, err := h.Control.Accounts.ClearCooldown(r.Context(), accountID, strings.TrimSpace(input.Model))
+	if err != nil {
+		writeOperationError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
 func (h *Handler) handleAccountOverage(w http.ResponseWriter, r *http.Request, accountID string) {
 	var enabled *bool
 	switch r.Method {
@@ -425,4 +463,35 @@ func hasJSONField(raw json.RawMessage, key string) bool {
 	}
 	_, ok := obj[key]
 	return ok
+}
+
+func (h *Handler) handleCustomUsageQuery(w http.ResponseWriter, r *http.Request, accountID string) {
+	switch r.Method {
+	case http.MethodGet:
+		view, err := h.Control.Accounts.CustomUsageQuery(r.Context(), accountID)
+		if err != nil {
+			writeOperationError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, view)
+	case http.MethodPut:
+		var input custom.UsageQueryInput
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes)).Decode(&input); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		view, err := h.Control.Accounts.SaveCustomUsageQuery(r.Context(), accountID, input)
+		if err != nil {
+			var op *control.OperationError
+			if errors.As(err, &op) {
+				writeOperationError(w, err)
+				return
+			}
+			writeErr(w, http.StatusBadRequest, "invalid_usage_query", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, view)
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or PUT only")
+	}
 }

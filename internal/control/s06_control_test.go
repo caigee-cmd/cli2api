@@ -338,6 +338,9 @@ type fakeRuntime struct {
 	proxyURL    string
 	proxyAPIKey string
 	adminReq    providers.AdminRequest
+
+	clearedCooldown  string
+	clearCooldownErr error
 }
 
 func (r *fakeRuntime) StartAccount(_ context.Context, account accounts.Account) error {
@@ -402,6 +405,11 @@ func (r *fakeRuntime) CheckinAll(context.Context, bool, bool) ([]accounts.Checki
 		return nil, r.checkinErr
 	}
 	return []accounts.CheckinAllResult{{AccountID: r.checkedIn.ID, Status: "success"}}, nil
+}
+func (r *fakeRuntime) ClearCooldown(_ context.Context, id, model string) error {
+	r.log.add("runtime.ClearCooldown")
+	r.clearedCooldown = id + "|" + model
+	return r.clearCooldownErr
 }
 func (r *fakeRuntime) ClaimStudentCredit(context.Context, string) (providers.CheckinResult, error) {
 	return providers.CheckinResult{Status: "success"}, nil

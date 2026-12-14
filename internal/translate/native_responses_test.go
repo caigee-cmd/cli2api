@@ -142,12 +142,12 @@ func TestNativeResponsesCompatMatchesLegacyTranslation(t *testing.T) {
 
 // Parse accepts what the chat form cannot carry; only Compat reports it.
 func TestNativeResponsesAcceptsInputTheCompatPathRejects(t *testing.T) {
-	request, err := ParseNativeResponses([]byte(`{"model":"m","input":[{"type":"input_file","file_id":"f"},{"role":"user","content":"hi"}]}`))
+	request, err := ParseNativeResponses([]byte(`{"model":"m","input":[{"type":"input_file","file_data":"data:image/png;base64,AAAA"},{"role":"user","content":"hi"}]}`))
 	if err != nil {
 		t.Fatalf("native parse must accept: %v", err)
 	}
 	if _, err := request.Compat(); err == nil {
-		t.Fatal("compat path should still reject input_file")
+		t.Fatal("compat path should still reject unsupported input_file media")
 	}
 }
 

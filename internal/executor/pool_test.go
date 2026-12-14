@@ -395,6 +395,69 @@ func TestModelCooldownLeavesOtherModelsAvailable(t *testing.T) {
 	}
 }
 
+// "auto" is a real catalog model, not a wildcard. A capacity 429 on it must
+// cool only the auto route; the rest of the account stays dispatchable.
+func TestAutoRateLimitStaysModelScoped(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", Provider: "qoder", Models: []string{"auto", "glm-5.3"}})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Failover: true, Model: "auto"})
+
+	item, _ := p.ByID("a")
+	if !item.DownUntil.IsZero() {
+		t.Fatalf("auto rate limit parked the whole account until %v", item.DownUntil)
+	}
+	if _, ok := item.ModelDownUntil["auto"]; !ok {
+		t.Fatalf("auto cooldown missing: %+v", item.ModelDownUntil)
+	}
+	if retry := p.RetryAfter(item, "auto"); retry <= 0 {
+		t.Fatalf("auto must still carry a retry-after, got %v", retry)
+	}
+	if picked, ok := p.PickRoute(RouteQuery{PublicModel: "glm-5.3"}); !ok || picked.ID != "a" {
+		t.Fatalf("glm-5.3 must stay routable, got %+v ok=%v", picked, ok)
+	}
+	if picked, ok := p.PickRoute(RouteQuery{PublicModel: "auto"}); !ok || picked.ID != "a" || p.RetryAfter(picked, "auto") <= 0 {
+		t.Fatalf("auto pick must surface the cooling account as a retry hint, got %+v ok=%v", picked, ok)
+	}
+}
+
+// A success on the auto route clears only auto's cooldown. It must not wipe
+// the cooldown recorded for another concrete model on the same account.
+func TestSuccessOnAutoKeepsOtherModelCooldown(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", Provider: "qoder", Models: []string{"auto", "glm-5.3"}})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Failover: true, Model: "auto"})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Failover: true, Model: "glm-5.3"})
+
+	p.MarkOK("a", "auto")
+
+	item, _ := p.ByID("a")
+	if _, ok := item.ModelDownUntil["auto"]; ok {
+		t.Fatalf("auto success must clear its own cooldown: %+v", item.ModelDownUntil)
+	}
+	if _, ok := item.ModelDownUntil["glm-5.3"]; !ok {
+		t.Fatalf("auto success must not clear glm-5.3: %+v", item.ModelDownUntil)
+	}
+}
+
+// A 5xx or timeout that names a model is that model's problem. Only auth,
+// quota, and readiness failures may park the whole account.
+func TestModelFailureDoesNotParkTheAccount(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", Models: []string{"glm-5.3", "deepseek-v4-flash"}})
+	p.MarkClassified("a", Classified{Kind: KindUnavailable, Cooldown: 15 * time.Second, Failover: true, Model: "glm-5.3"})
+
+	item, _ := p.ByID("a")
+	if !item.DownUntil.IsZero() {
+		t.Fatalf("a model 5xx parked the whole account until %v", item.DownUntil)
+	}
+	if _, ok := item.ModelDownUntil["glm-5.3"]; !ok {
+		t.Fatalf("model cooldown missing: %+v", item.ModelDownUntil)
+	}
+	if picked, ok := p.PickRoute(RouteQuery{PublicModel: "deepseek-v4-flash"}); !ok || picked.ID != "a" {
+		t.Fatalf("other model must stay routable, got %+v ok=%v", picked, ok)
+	}
+}
+
 func TestAccountCooldownBlocksEveryModel(t *testing.T) {
 	p := NewPool([]string{"http://a:3020", "http://b:3020"}, []string{"a", "b"})
 	p.MarkClassified("a", Classified{Kind: KindUnavailable, Cooldown: time.Hour, Failover: true})
@@ -618,8 +681,8 @@ func TestItemCloneIsDeep(t *testing.T) {
 }
 
 // P2#3: per-model last-kind prevents cross-model backoff confusion. The
-// Account-level failures must share one backoff ladder even when callers
-// accidentally attach a model. Only rate limits are model-scoped.
+// account-level failures (auth, quota, readiness) must share one backoff
+// ladder even when callers accidentally attach a model.
 func TestAccountBackoffIgnoresModelForAccountFailures(t *testing.T) {
 	p := NewPool([]string{"http://a:3020"}, []string{"a"})
 	base := 30 * time.Second
@@ -630,7 +693,7 @@ func TestAccountBackoffIgnoresModelForAccountFailures(t *testing.T) {
 		t.Fatal("account failure must set account cooldown")
 	}
 	if len(item.ModelDownUntil) != 1 {
-		t.Fatalf("only the rate limit should be model-scoped, got %+v", item.ModelDownUntil)
+		t.Fatalf("only the model failure should be model-scoped, got %+v", item.ModelDownUntil)
 	}
 	p.MarkClassified("a", Classified{Kind: KindAuth, Cooldown: base, Failover: true, Model: "glm-5.3"})
 	item, _ = p.ByID("a")
@@ -817,5 +880,65 @@ func TestPickQuotaStrategyRotatesTies(t *testing.T) {
 	}
 	if counts["a1"] == 0 || counts["a2"] == 0 {
 		t.Fatalf("quota strategy pinned one account: %v", counts)
+	}
+}
+
+func TestClearCooldownWithoutModelClearsEverything(t *testing.T) {
+	p := NewPool([]string{"http://a:3020"}, []string{"a"})
+	var versions []uint64
+	p.SetObserver(func(item Item) { versions = append(versions, item.StateVersion) })
+	p.MarkClassified("a", Classified{Kind: KindQuota, Cooldown: time.Hour, Message: "quota"})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Model: "swe-2", Cooldown: time.Hour, Message: "capacity"})
+	if !p.ClearCooldown("a", "") {
+		t.Fatal("ClearCooldown reported missing account")
+	}
+	item, _ := p.ByID("a")
+	if !item.DownUntil.IsZero() || len(item.ModelDownUntil) != 0 || len(item.ModelBackoff) != 0 || len(item.ModelLastKind) != 0 {
+		t.Fatalf("cooldown state not cleared: %+v", item)
+	}
+	if item.LastError != "" || item.LastKind != "" || item.BackoffLevel != 0 {
+		t.Fatalf("failure state not cleared: %+v", item)
+	}
+	if len(versions) < 3 || versions[len(versions)-1] <= versions[len(versions)-2] {
+		t.Fatalf("StateVersion must advance on clear, got %v", versions)
+	}
+}
+
+func TestClearCooldownOneModelKeepsOthers(t *testing.T) {
+	p := NewPool([]string{"http://a:3020"}, []string{"a"})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Model: "swe-2", Cooldown: time.Hour, Message: "capacity"})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Model: "glm-5", Cooldown: time.Hour, Message: "capacity"})
+	p.ClearCooldown("a", "swe-2")
+	item, _ := p.ByID("a")
+	if _, ok := item.ModelDownUntil["swe-2"]; ok {
+		t.Fatalf("swe-2 cooldown should be gone: %+v", item.ModelDownUntil)
+	}
+	if _, ok := item.ModelDownUntil["glm-5"]; !ok {
+		t.Fatalf("glm-5 cooldown must remain: %+v", item.ModelDownUntil)
+	}
+	if item.LastError == "" {
+		t.Fatal("LastError must stay while another model is still cooling")
+	}
+	p.ClearCooldown("a", "glm-5")
+	item, _ = p.ByID("a")
+	if item.LastError != "" || item.LastKind != "" || len(item.ModelDownUntil) != 0 {
+		t.Fatalf("last model cleared, failure state should reset: %+v", item)
+	}
+}
+
+func TestClearCooldownDoesNotRememberProvenModel(t *testing.T) {
+	p := NewPool([]string{"http://a:3020"}, []string{"a"})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Model: "swe-2", Cooldown: time.Hour, Message: "capacity"})
+	p.ClearCooldown("a", "swe-2")
+	item, _ := p.ByID("a")
+	if len(item.ProvenModels) != 0 {
+		t.Fatalf("manual clear must not mark a model proven: %v", item.ProvenModels)
+	}
+}
+
+func TestClearCooldownUnknownAccount(t *testing.T) {
+	p := NewPool([]string{"http://a:3020"}, []string{"a"})
+	if p.ClearCooldown("missing", "") {
+		t.Fatal("unknown account must report false")
 	}
 }

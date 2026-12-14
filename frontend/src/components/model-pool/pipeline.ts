@@ -50,7 +50,7 @@ export function documentFromRecord(document: string | undefined, members: Aggreg
     try {
       const parsed = JSON.parse(raw) as PipelineDocument
       if (parsed && parsed.version === 1 && Array.isArray(parsed.steps) && parsed.steps.length > 0) {
-        return { version: 1, steps: parsed.steps.map(reserveStep) }
+        return { version: 1, steps: mergeAccountSeats(parsed.steps.map(reserveStep)) }
       }
     } catch {
       // A document that does not parse still opens as the saved member list.
@@ -63,7 +63,7 @@ export function documentFromMembers(members: AggregationMember[]): PipelineDocum
   const ordered = [...members].sort((a, b) => a.priority - b.priority || a.model.localeCompare(b.model))
   return {
     version: 1,
-    steps: ordered.map((member, index) => ({
+    steps: mergeAccountSeats(ordered.map((member, index) => ({
       id: `member-${index + 1}`,
       kind: 'member' as const,
       provider: member.provider,
@@ -71,8 +71,47 @@ export function documentFromMembers(members: AggregationMember[]): PipelineDocum
       model: member.model,
       ...(member.account_id ? { account_id: member.account_id, account_ids: [member.account_id] } : {}),
       weight: member.weight > 0 ? member.weight : 100,
-    })),
+    }))),
   }
+}
+
+// The API stores one concrete account per seat, so a saved multi-account
+// member comes back as several adjacent member steps. Fold those seats back
+// into the single card the operator created; saving expands them again.
+function mergeAccountSeats(steps: PipelineStep[]): PipelineStep[] {
+  const merged: PipelineStep[] = []
+  for (const step of steps) {
+    if (step.kind === 'branch') {
+      merged.push({
+        ...step,
+        paths: (step.paths ?? []).map((path) => ({ ...path, steps: mergeAccountSeats(path.steps) })),
+      })
+      continue
+    }
+    const previous = merged[merged.length - 1]
+    if (previous && mergeableSeat(previous, step)) {
+      const seat = { ...previous }
+      delete seat.account_id
+      merged[merged.length - 1] = {
+        ...seat,
+        id: (previous.id || 'member').replace(/-acct\d+$/, ''),
+        account_ids: [...new Set([...selectedAccountIds(previous), ...selectedAccountIds(step)])],
+      }
+      continue
+    }
+    merged.push(step)
+  }
+  return merged
+}
+
+function mergeableSeat(left: PipelineStep, right: PipelineStep): boolean {
+  if ((left.provider || '') !== (right.provider || '')) return false
+  if ((left.region || '') !== (right.region || '')) return false
+  if ((left.model || '') !== (right.model || '')) return false
+  if (positiveWeight(left.weight) !== positiveWeight(right.weight)) return false
+  const leftIDs = selectedAccountIds(left)
+  const rightIDs = selectedAccountIds(right)
+  return leftIDs.length > 0 && rightIDs.length > 0
 }
 
 let stepSeq = 0

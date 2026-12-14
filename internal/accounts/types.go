@@ -39,6 +39,10 @@ type Account struct {
 	PercentFloor *float64 `json:"percent_floor"`
 	// DropSystemPrompt drops caller system prompts before provider-native chat.
 	DropSystemPrompt bool `json:"drop_system_prompt"`
+	// NoCooldown is pool mode: transient failures (rate limit, unavailable,
+	// not ready, quota) do not take this account out of rotation. Auth
+	// failures still cool down. Quota and floor filtering is unaffected.
+	NoCooldown bool `json:"no_cooldown"`
 	// ModelAliases maps a client-facing name to this account's real catalog
 	// model. Routing matches the alias; the request is rewritten to the real
 	// model only after this account is picked.
@@ -114,6 +118,7 @@ type CreateAccount struct {
 	CreditFloor          *float64
 	PercentFloor         *float64
 	DropSystemPrompt     *bool
+	NoCooldown           *bool
 	WorkBuddyAutoCheckin *bool
 	WorkBuddyCheckinTime string
 	ProxyURL             string
@@ -140,6 +145,7 @@ type UpdateAccount struct {
 	SetCreditFloor       bool
 	SetPercentFloor      bool
 	DropSystemPrompt     *bool
+	NoCooldown           *bool
 	WorkBuddyAutoCheckin *bool
 	WorkBuddyCheckinTime *string
 	ProxyURL             *string
@@ -168,6 +174,7 @@ type ImportAccount struct {
 	CreditFloor          *float64
 	PercentFloor         *float64
 	DropSystemPrompt     *bool
+	NoCooldown           *bool
 	WorkBuddyAutoCheckin *bool
 	WorkBuddyCheckinTime string
 	ProxyURL             string

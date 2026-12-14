@@ -304,8 +304,14 @@ func TestRelayOpenAIStreamWrapsUnknownReadError(t *testing.T) {
 	pool.Upsert(executor.Item{ID: "devin-account"})
 	executor.NewChatExecutor(pool, "").ObserveStreamFailure("devin-account", got, "swe-2")
 	item, _ := pool.ByID("devin-account")
-	if item.LastKind != accounts.KindUnavailable || item.DownUntil.IsZero() {
-		t.Fatalf("transport interruption was not unavailable: kind=%q down=%v", item.LastKind, item.DownUntil)
+	if item.LastKind != "" || !item.DownUntil.IsZero() {
+		t.Fatalf("transport interruption must stay model-scoped: kind=%q down=%v", item.LastKind, item.DownUntil)
+	}
+	if item.ModelLastKind["swe-2"] != accounts.KindUnavailable {
+		t.Fatalf("model kind = %q", item.ModelLastKind)
+	}
+	if until, ok := item.ModelDownUntil["swe-2"]; !ok || until.IsZero() {
+		t.Fatalf("model cooldown missing: %v", item.ModelDownUntil)
 	}
 }
 

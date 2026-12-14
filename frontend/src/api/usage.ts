@@ -26,6 +26,16 @@ export type PricingCatalog = {
   note?: string
 }
 
+export type ModelProviderCost = {
+  provider: string
+  requests: number
+  cache_hit: number
+  cache_miss: number
+  output: number
+  total_tokens: number
+  credits: number
+}
+
 export type ModelCost = {
   id: string
   label: string
@@ -42,14 +52,18 @@ export type ModelCost = {
   peak_requests: number
   credits: number
   priced: boolean
+  /** Serving providers. Credits are only comparable inside one provider. */
+  providers?: ModelProviderCost[]
 }
 
 export type CostSeriesPoint = {
   at: string
   /** DeepSeek list-price CNY by model (priced models only; optional estimate). */
   per_model: Record<string, number>
-  /** Subscription credits by model — every provider. */
+  /** Subscription credits by model — kept for compatibility; prefer per_provider_credits. */
   per_model_credits: Record<string, number>
+  /** Subscription credits by serving provider — additive only inside one provider. */
+  per_provider_credits?: Record<string, number>
   /** Token totals by model — every provider. */
   per_model_tokens: Record<string, number>
   tokens: number

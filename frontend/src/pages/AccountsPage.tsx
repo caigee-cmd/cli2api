@@ -26,15 +26,18 @@ import { SearchBar } from '@/components/ui/SearchBar'
 import { useAccountEvents } from '@/hooks/useAccountEvents'
 import { useI18n } from '@/hooks/useI18n'
 import type { AccountStateEvent, CheckinStateEvent, CheckinStatusStateEvent, QuotaStateEvent, ServerEvent } from '@/api/events'
+import type { ModelCoverageAccount } from '@/api/types'
 import {
   checkinAccount,
   checkinAll,
+  clearAccountCooldown,
   claimStudentCredit,
   deleteAccount,
   exportAccount,
   exportAccountBundle,
   importAccountBundle,
   fetchAccounts,
+  fetchModelCoverage,
   fetchProviders,
   completeLoginCallback,
   fetchLoginStatus,
@@ -114,6 +117,7 @@ export function AccountsPage() {
   const [checkinError, setCheckinError] = useState('')
   const [accounts, setAccounts] = useState<AccountRow[]>([])
   const [accountsLoading, setAccountsLoading] = useState(true)
+  const [coverageByAccount, setCoverageByAccount] = useState<Record<string, ModelCoverageAccount>>({})
   const rows = accounts
   const hasAccounts = rows.length > 0
   const [addOpen, setAddOpen] = useState(false)
@@ -152,9 +156,18 @@ export function AccountsPage() {
   const pageOpenedAt = useRef(Date.now())
   const reloadAccounts = useCallback(async (refresh = false) => {
     try {
-      const response = await fetchAccounts(refresh)
+      const [response, coverage] = await Promise.all([
+        fetchAccounts(refresh),
+        // Coverage is advisory. A failure here must not hide the account list.
+        fetchModelCoverage().catch(() => null),
+      ])
       const next = response.data || EMPTY_ACCOUNTS
       setAccounts(next)
+      const byAccount: Record<string, ModelCoverageAccount> = {}
+      for (const entry of coverage?.accounts || []) {
+        if (entry.account_id) byAccount[entry.account_id] = entry
+      }
+      setCoverageByAccount(byAccount)
       return next
     } finally {
       setAccountsLoading(false)
@@ -789,6 +802,15 @@ export function AccountsPage() {
     })
   }
 
+  async function onClearCooldown(id: string, model?: string) {
+    await run(id, 'clear-cooldown', async () => {
+      await clearAccountCooldown(id, model)
+      toast({ type: 'success', title: t(model ? 'cooldownModelCleared' : 'cooldownCleared') })
+      // The SSE account event carries no model_cooldowns, so reload the list.
+      await reloadAccounts(false).catch(() => undefined)
+    })
+  }
+
   async function onClaimStudentCredit(id: string) {
     await run(id, 'student-credit', async () => {
       const result = await claimStudentCredit(id)
@@ -809,7 +831,7 @@ export function AccountsPage() {
     })
   }
 
-  async function onSaveSettings(id: string, input: { name: string; max_inflight: number; priority: number; proxy_url: string }) {
+  async function onSaveSettings(id: string, input: { name: string; max_inflight: number; priority: number; proxy_url: string; no_cooldown: boolean }) {
     if (!id) throw new Error(t('accountNameRequired'))
     setNameById((current) => ({ ...current, [id]: input.name }))
     setInflightById((current) => ({ ...current, [id]: input.max_inflight }))
@@ -817,6 +839,9 @@ export function AccountsPage() {
     setBusy({ id, kind: 'settings' })
     try {
       await updateAccount(id, input)
+      if (accounts.some((account) => account.id === id && account.provider === 'custom')) {
+        await refreshAccount(id, { quota: true }).catch(() => undefined)
+      }
       await reloadAccounts(false)
     } catch (error) {
       throw error instanceof Error ? error : new Error(String(error))
@@ -1033,6 +1058,7 @@ export function AccountsPage() {
           <AccountCard
             key={account.id}
             account={account}
+            coverage={coverageByAccount[account.id]}
             busyKind={busy?.id === account.id ? busy.kind : ''}
             authPanelOpen={authPanelId === account.id}
             authUrl={urlById[account.id]}
@@ -1059,6 +1085,7 @@ export function AccountsPage() {
             onEdit={() => setEditId(account.id)}
             onToggleAuthPanel={() => setAuthPanelId((current) => current === account.id ? null : account.id)}
             onViewModels={() => setModelsId(account.id)}
+            onClearCooldown={(model) => void onClearCooldown(account.id, model)}
             onPullOverage={account.provider === 'kiro' ? () => void onPullOverage(account.id) : undefined}
             onToggleOverage={account.provider === 'kiro' ? (enabled) => void onToggleOverage(account.id, enabled) : undefined}
             overageWritable={account.overage_writable !== false}
