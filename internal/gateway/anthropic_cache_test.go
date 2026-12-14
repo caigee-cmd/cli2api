@@ -44,6 +44,30 @@ func TestRelayAnthropicStreamIncludesCacheUsageInMessageDelta(t *testing.T) {
 	}
 }
 
+func TestRelayAnthropicStreamClosesTextBeforeLateThinking(t *testing.T) {
+	body := strings.NewReader(
+		"data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"}}]}\n\n" +
+			"data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"late thought\"}}]}\n\n" +
+			"data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+			"data: [DONE]\n\n")
+	var out bytes.Buffer
+	if _, err := RelayAnthropicStream(&out, body, "req", "m"); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	stop := strings.Index(text, `"type":"content_block_stop"`)
+	thinking := strings.Index(text, `"content_block":{"thinking"`)
+	if stop < 0 || thinking < 0 || stop > thinking {
+		t.Fatalf("text block must close before late thinking: %s", text)
+	}
+}
+
+func TestAnthropicStopReasonMapsContentFilterToRefusal(t *testing.T) {
+	if got := anthropicStopReason("content_filter", nil); got != "refusal" {
+		t.Fatalf("content_filter stop reason = %q, want refusal", got)
+	}
+}
+
 func TestShouldRectifyAnthropicRequest(t *testing.T) {
 	for _, model := range []string{"codex/gpt-5", "kiro/claude", "meta/llama", "muse/llama"} {
 		raw := []byte(`{"model":"` + model + `"}`)

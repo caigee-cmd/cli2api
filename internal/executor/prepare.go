@@ -103,6 +103,10 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		in.Context = context.Background()
 	}
 	request := in.Request
+	// Repair dropped/truncated tool rounds once before any provider sees the
+	// history. The native raw relays also normalize their wire bodies; this
+	// covers every provider that builds its own payload from ChatMessage slices.
+	request.Messages = translate.NormalizeChatMessages(request.Messages)
 	publicModel := request.Model
 	if in.NativeRequest != nil {
 		publicModel = in.NativeRequest.Model()

@@ -127,6 +127,46 @@ func (h *Handler) HandleCatalogStatus(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// HandleCatalogCoverage reports, per account, which catalog models are known,
+// which aliases point outside the account catalog, and which enabled models
+// disappeared from the latest snapshot. It is read-only and never blocks a
+// request; routing already falls back to the native id for a dangling alias.
+func (h *Handler) HandleCatalogCoverage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
+		return
+	}
+	models, err := h.fetchDisplayModels(false, "", control.CatalogModeMerge)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "catalog_failed", err.Error())
+		return
+	}
+	report := control.BuildCoverageReport(models, h.coverageAccounts())
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (h *Handler) coverageAccounts() []control.AccountModelAllow {
+	if h == nil || h.Pool == nil {
+		return nil
+	}
+	items := h.Pool.Items()
+	out := make([]control.AccountModelAllow, 0, len(items))
+	for _, item := range items {
+		out = append(out, control.AccountModelAllow{
+			AccountID:        item.ID,
+			Provider:         item.Provider,
+			Region:           item.Region,
+			ModelsRestricted: item.ModelsRestricted,
+			EnabledModels:    item.EnabledModels,
+			Aliases:          item.ModelAliases,
+			ProvenModels:     item.ProvenModels,
+			Models:           item.Models,
+			ModelsAt:         item.ModelsAt,
+		})
+	}
+	return out
+}
+
 func (h *Handler) HandleModelSetting(w http.ResponseWriter, r *http.Request) {
 	provider, modelKey := splitModelSettingPath(r.URL.Path, r.URL.Query().Get("provider"))
 	if modelKey == "" {

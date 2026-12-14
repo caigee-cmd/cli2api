@@ -66,6 +66,9 @@ func StreamReadError(err error) error {
 		return err
 	}
 	var providerErr *providers.Error
+	if errors.Is(err, providers.ErrStreamIdle) || errors.Is(err, providers.ErrFirstByteTimeout) {
+		return NewExecutionError(ClassifyError(err), err)
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &providerErr) && providerErr != nil) {
 		return NewExecutionError(ClassifyError(err), err)
 	}
@@ -90,6 +93,23 @@ func ClassifyError(err error) Classified {
 	if errors.As(err, &execErr) && execErr != nil {
 		return execErr.Classified
 	}
+	// An idle stream is a different phase from a missing head, but both mean
+	// the upstream stopped answering while the client is still waiting. Keep
+	// distinct codes for diagnosis and fail over for both.
+	if errors.Is(err, providers.ErrStreamIdle) {
+		return Classified{
+			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
+			Failover: true, Cooldown: 5 * time.Second, RetryAfter: 5 * time.Second,
+			Code: "stream_idle_timeout", Message: err.Error(),
+		}
+	}
+	if errors.Is(err, providers.ErrNonStreamTimeout) {
+		return Classified{
+			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
+			Failover: true, Cooldown: 5 * time.Second, RetryAfter: 5 * time.Second,
+			Code: "nonstream_timeout", Message: err.Error(),
+		}
+	}
 	// A streaming first-byte timeout is an upstream hang, not a client cancel:
 	// the parent request is still alive, the upstream just never answered. Cool
 	// the account briefly and fail over so the next eligible account serves the
@@ -108,16 +128,16 @@ func ClassifyError(err error) Classified {
 		}
 	}
 	if isTransportFailure(err) {
-		// The request never reached the upstream: a dial, TLS handshake, or
-		// reset failure says nothing about this account's credential, quota,
-		// or rate limit. Cooling it with the generic unavailable default (15s)
-		// just parks a healthy account, and in a single-account route one
-		// handshake timeout turns into "all accounts are cooling down" for
-		// every request that follows. Surface the transport failure and let
-		// the client retry; the account stays routable.
+		// The request never reached one upstream: a dial, TLS handshake, or
+		// reset failure says nothing about that account's credential, quota,
+		// or rate limit. Do not cool it down, but do try the remaining
+		// accounts: a per-account egress route or proxy can be broken while
+		// another account still works. The loop stops early only when the
+		// request itself is non-retryable, so an all-account transport outage
+		// still ends with a clean upstream_unreachable response.
 		return Classified{
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
-			Failover: false, Code: "upstream_unreachable", Type: "api_error",
+			Failover: true, Cooldown: 0, Code: "upstream_unreachable", Type: "api_error",
 			Message: err.Error(),
 		}
 	}

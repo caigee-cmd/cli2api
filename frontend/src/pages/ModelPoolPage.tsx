@@ -122,7 +122,7 @@ export function ModelPoolPage() {
                       <Table.Cell><span className="mono text-caption">{agg.members.length}</span></Table.Cell>
                       <Table.Cell>
                         <span className="text-caption text-muted">
-                          {agg.allow_fallbacks ? t('modelPoolFailoverOn', { count: agg.max_attempts }) : t('modelPoolFailoverOff')}
+                          {agg.allow_fallbacks ? (agg.max_attempts > 0 ? t('modelPoolFailoverOn', { count: agg.max_attempts }) : t('modelPoolFailoverOnAll')) : t('modelPoolFailoverOff')}
                         </span>
                       </Table.Cell>
                       <Table.Cell>

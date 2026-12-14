@@ -29,6 +29,7 @@ func PrepareBody(src []byte) []byte {
 	normalizeEmptyMessageContent(body)
 	normalizeDeveloperRoles(body)
 	ensureLeadingSystem(body)
+	translate.SanitizeOpenAIWireMessages(body)
 	sanitizeWAFKeywords(body)
 	out, err := json.Marshal(body)
 	if err != nil {
