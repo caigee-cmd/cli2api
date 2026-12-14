@@ -14,11 +14,25 @@ import (
 // the optional manual catalog, used when the endpoint has no useful /models
 // route.
 type Credential struct {
-	Format   string   `json:"format"`
-	APIKey   string   `json:"api_key,omitempty"`
-	BaseURL  string   `json:"base_url"`
-	Protocol string   `json:"protocol,omitempty"`
-	Models   []string `json:"models,omitempty"`
+	Format   string     `json:"format"`
+	APIKey   string     `json:"api_key,omitempty"`
+	BaseURL  string     `json:"base_url"`
+	Protocol string     `json:"protocol,omitempty"`
+	Models   []string   `json:"models,omitempty"`
+	Usage    UsageQuery `json:"usage_query,omitempty"`
+}
+
+// UsageQuery is the CC Switch-style balance probe for this endpoint.
+// Template selects a built-in script. Template "custom" runs Script, which
+// has the same shape as a CC Switch usage script: a request plus an extractor.
+// Enabled false (the default) does not call upstream.
+type UsageQuery struct {
+	Enabled        bool   `json:"enabled"`
+	Template       string `json:"template,omitempty"`
+	Script         string `json:"script,omitempty"`
+	AccessToken    string `json:"access_token,omitempty"`
+	UserID         string `json:"user_id,omitempty"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
 }
 
 // FormatAPIKey trims a pasted key and an accidental Bearer prefix.
@@ -34,19 +48,21 @@ func FormatAPIKey(raw string) string {
 // such as Ollama need no credential.
 func DecodeCredential(payload []byte) (Credential, error) {
 	var alias struct {
-		Format       string   `json:"format"`
-		APIKey       string   `json:"api_key"`
-		APIKeyCamel  string   `json:"apiKey"`
-		Key          string   `json:"key"`
-		Token        string   `json:"token"`
-		BaseURL      string   `json:"base_url"`
-		BaseURLCamel string   `json:"baseUrl"`
-		APIBase      string   `json:"api_base"`
-		APIBaseCamel string   `json:"apiBase"`
-		Endpoint     string   `json:"endpoint"`
-		Protocol     string   `json:"protocol"`
-		WireAPI      string   `json:"wire_api"`
-		Models       []string `json:"models"`
+		Format       string     `json:"format"`
+		APIKey       string     `json:"api_key"`
+		APIKeyCamel  string     `json:"apiKey"`
+		Key          string     `json:"key"`
+		Token        string     `json:"token"`
+		BaseURL      string     `json:"base_url"`
+		BaseURLCamel string     `json:"baseUrl"`
+		APIBase      string     `json:"api_base"`
+		APIBaseCamel string     `json:"apiBase"`
+		Endpoint     string     `json:"endpoint"`
+		Protocol     string     `json:"protocol"`
+		WireAPI      string     `json:"wire_api"`
+		Models       []string   `json:"models"`
+		Usage        UsageQuery `json:"usage_query"`
+		UsageCamel   UsageQuery `json:"usageQuery"`
 	}
 	if err := json.Unmarshal(payload, &alias); err != nil {
 		return Credential{}, fmt.Errorf("custom credential is not valid json")
@@ -65,8 +81,13 @@ func DecodeCredential(payload []byte) (Credential, error) {
 		BaseURL:  strings.TrimRight(strings.TrimSpace(base), "/"),
 		Protocol: protocol,
 		Models:   NormalizeModels(alias.Models),
+		Usage:    firstUsage(alias.Usage, alias.UsageCamel),
 	}
 	if _, err := credential.BaseURLValue(); err != nil {
+		return Credential{}, err
+	}
+	credential.Usage, err = NormalizeUsage(credential.Usage)
+	if err != nil {
 		return Credential{}, err
 	}
 	return credential, nil
@@ -78,6 +99,11 @@ func (c Credential) Encode() ([]byte, error) {
 	c.BaseURL = strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
 	c.Protocol = firstNonEmpty(c.Protocol, ProtocolOpenAI)
 	c.Models = NormalizeModels(c.Models)
+	usage, err := NormalizeUsage(c.Usage)
+	if err != nil {
+		return nil, err
+	}
+	c.Usage = usage
 	return json.Marshal(c)
 }
 
@@ -188,4 +214,57 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func firstUsage(values ...UsageQuery) UsageQuery {
+	for _, value := range values {
+		if value.Enabled || strings.TrimSpace(value.Template) != "" || strings.TrimSpace(value.Script) != "" {
+			return value
+		}
+	}
+	return UsageQuery{}
+}
+
+// NormalizeUsage accepts the built-in template ids and a custom script.
+// An empty query is off. Enabling a template without a script is rejected
+// only for "custom"; built-ins carry their own script.
+func NormalizeUsage(query UsageQuery) (UsageQuery, error) {
+	template := strings.ToLower(strings.TrimSpace(query.Template))
+	if template == "" {
+		template = TemplateOff
+	}
+	switch template {
+	case TemplateOff, TemplateGeneric, TemplateNewAPI, TemplateNewAPIToken, TemplateSub2API, TemplateBilling, TemplateSiliconFlow, TemplateOpenRouter, TemplateCustom:
+	default:
+		return UsageQuery{}, fmt.Errorf("custom usage template must be off, generic, newapi, newapi-token, sub2api, billing, siliconflow, openrouter, or custom")
+	}
+	script := strings.TrimSpace(query.Script)
+	if len(script) > maxUsageScriptBytes {
+		return UsageQuery{}, fmt.Errorf("custom usage script is too long")
+	}
+	enabled := query.Enabled && template != TemplateOff
+	if !enabled {
+		return UsageQuery{}, nil
+	}
+	if template == TemplateCustom && script == "" {
+		return UsageQuery{}, fmt.Errorf("custom usage script is required")
+	}
+	if template != TemplateCustom {
+		script = ""
+	}
+	timeout := query.TimeoutSeconds
+	if timeout == 0 {
+		timeout = 10
+	}
+	if timeout < 1 || timeout > 60 {
+		return UsageQuery{}, fmt.Errorf("custom usage timeout must be between 1 and 60 seconds")
+	}
+	return UsageQuery{
+		Enabled:        true,
+		Template:       template,
+		Script:         script,
+		AccessToken:    strings.TrimSpace(query.AccessToken),
+		UserID:         strings.TrimSpace(query.UserID),
+		TimeoutSeconds: timeout,
+	}, nil
 }

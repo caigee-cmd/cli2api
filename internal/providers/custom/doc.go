@@ -17,4 +17,10 @@
 // when one is saved. A manual list is authoritative: it skips the upstream
 // call, so endpoints without a model route still work. Reasoning levels are
 // not invented for this family; the account catalog declares none.
+//
+// Balance is not guessed. The operator turns on a CC Switch-style usage query:
+// a built-in template (generic, New API, New API token, Sub2API, OpenAI billing,
+// SiliconFlow, OpenRouter) or a custom script with a request and an extractor.
+// The result is stored as credits. Until a query is enabled, the balance stays
+// unknown.
 package custom

@@ -152,8 +152,9 @@ export function quotaWindowLabel(window: AccountQuotaWindow, t: (key: string) =>
 // of drawing a 0/0 meter.
 export function quotaHasMeter(quota: AccountQuota | undefined) {
   if (!quota) return false
-	  if ((quota.windows ?? []).some((window) => window.id)) return true
-	  if ((quota.total ?? 0) > 0 || (quota.used ?? 0) > 0 || (quota.remaining ?? 0) > 0 || (quota.percentage ?? 0) > 0) return true
+  if ((quota.windows ?? []).some((window) => window.id)) return true
+  if ((quota.total ?? 0) > 0 || (quota.used ?? 0) > 0 || (quota.remaining ?? 0) > 0 || (quota.percentage ?? 0) > 0) return true
+  if (quota.unit === 'balance') return Number.isFinite(quota.remaining ?? NaN)
   return Boolean(quota.has_add_on || quota.has_resource_package)
 }
 

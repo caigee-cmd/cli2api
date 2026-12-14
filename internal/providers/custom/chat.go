@@ -203,6 +203,12 @@ func stripProviderPrefix(model string) string {
 			return strings.TrimSpace(trimmed[len(prefix):])
 		}
 	}
+	// The executor strips the registered "custom/" pin before this adapter
+	// runs, so "custom/auto/<wire>/<model>" arrives as "auto/<wire>/<model>".
+	// "auto/" is a routing token, not part of the upstream model id.
+	if strings.HasPrefix(lower, ProtocolAuto+"/") {
+		return strings.TrimSpace(trimmed[len(ProtocolAuto)+1:])
+	}
 	return trimmed
 }
 

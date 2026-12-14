@@ -1,11 +1,13 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Alert, Button, Chip, Form, Input, Modal, NumberField } from '@heroui/react'
 import { X } from '@phosphor-icons/react'
+import { fetchUsageQuery, saveUsageQuery } from '@/api/overview'
 import { ProviderMark } from '@/components/ProviderMark'
+import { UsageQueryFields, emptyUsageQuery, usageQueryPayload } from '@/components/account/UsageQueryFields'
 import { FormRow } from '@/components/ui/FormRow'
 import { CompactSwitch } from '@/components/ui/CompactSwitch'
 import type { AccountRow } from '@/lib/account'
-import { accountProviderLabel } from '@/lib/provider'
+import { accountProviderLabel, isCustomProvider } from '@/lib/provider'
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
 
@@ -23,10 +25,30 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
   const [priority, setPriority] = useState<number>(account?.priority ?? 50)
   const [proxyUrl, setProxyUrl] = useState(account?.proxy_url || '')
   const [noCooldown, setNoCooldown] = useState(Boolean(account?.no_cooldown))
+  const [usage, setUsage] = useState(emptyUsageQuery)
   const [error, setError] = useState('')
+  const custom = isCustomProvider(account?.provider)
 
   const title = t('editAccountTitle', { name: account?.name || account?.id || '' })
   const provider = account ? accountProviderLabel(account.provider, account.region, t) : ''
+
+  useEffect(() => {
+    if (!account || !isCustomProvider(account.provider)) return
+    let cancel = false
+    fetchUsageQuery(account.id).then((view) => {
+      if (cancel) return
+      setUsage({
+        template: view.template || 'off',
+        script: view.script || '',
+        accessToken: '',
+        userID: view.user_id || '',
+        timeout: view.timeout_seconds || 10,
+      })
+    }).catch((err) => {
+      if (!cancel) setError(err instanceof Error ? err.message : String(err))
+    })
+    return () => { cancel = true }
+  }, [account])
 
   async function submit(event?: { preventDefault(): void }) {
     event?.preventDefault()
@@ -43,8 +65,13 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
       setError(t('priorityInvalid'))
       return
     }
+    if (custom && usage.template === 'custom' && !usage.script.trim()) {
+      setError(t('customUsageScript'))
+      return
+    }
     setError('')
     try {
+      if (custom && account) await saveUsageQuery(account.id, usageQueryPayload(usage))
       await onSave({ name: trimmed, max_inflight: maxInFlight, priority, proxy_url: proxyUrl.trim(), no_cooldown: noCooldown })
       onClose()
     } catch (err) {
@@ -122,6 +149,12 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
                     disabled={busy}
                   />
                 </FormRow>
+                {custom ? (
+                  <div className="space-y-2">
+                    <span className="text-body font-medium text-muted">{t('customUsage')}</span>
+                    <UsageQueryFields draft={usage} onChange={setUsage} t={t} disabled={busy} />
+                  </div>
+                ) : null}
                 <FormRow label={t('priority')} hint={t('priorityHint')}>
                   <NumberField
                     value={priority}

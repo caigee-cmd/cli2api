@@ -11,6 +11,7 @@ import { FilterToggle } from '@/components/ui/FilterToggle'
 import { FormRow } from '@/components/ui/FormRow'
 import { OptionTiles } from '@/components/ui/OptionTiles'
 import { ProviderTileWall, ProviderTileWallSkeleton } from '@/components/account/ProviderTileWall'
+import { UsageQueryFields, emptyUsageQuery, usageQueryPayload } from '@/components/account/UsageQueryFields'
 import { useI18n } from '@/hooks/useI18n'
 import {
   createAccount,
@@ -171,6 +172,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   const [customKey, setCustomKey] = useState('')
   const [customProtocol, setCustomProtocol] = useState<'openai' | 'anthropic' | 'responses'>('openai')
   const [customModels, setCustomModels] = useState('')
+  const [customUsage, setCustomUsage] = useState(emptyUsageQuery)
   const [phase, setPhase] = useState<Phase>('idle')
   const [message, setMessage] = useState('')
   const [authUrl, setAuthUrl] = useState('')
@@ -472,6 +474,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
     const baseURL = customBaseURL.trim().replace(/\/+$/, '')
     if (!baseURL) { setMessage(t('customBaseURLRequired')); return }
     if (!activeOption) { setMessage(t('accountTypeHint')); return }
+    if (customUsage.template === 'custom' && !customUsage.script.trim()) { setMessage(t('customUsageScript')); return }
     setMessage('')
     try {
       setPhase('busy')
@@ -486,6 +489,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
         base_url: baseURL,
         protocol: customProtocol,
         models,
+        usage_query: usageQueryPayload(customUsage),
         name: name.trim() || t('accountTypeCustomAPI'),
         enabled: true,
         provider: activeOption.provider,
@@ -875,6 +879,10 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                         <TextArea className="min-h-20 font-mono text-caption leading-5" value={customModels} onChange={(event) => setCustomModels(event.target.value)} placeholder={t('customModelsPh')} aria-label={t('customModels')} disabled={busy} />
                       </FormRow>
                       <p className="-mt-2 text-caption leading-5 text-muted">{t('customModelsHint')}</p>
+                      <div className="space-y-2">
+                        <span className="text-body font-medium text-muted">{t('customUsage')}</span>
+                        <UsageQueryFields draft={customUsage} onChange={setCustomUsage} t={t} disabled={busy} />
+                      </div>
                       {message ? (
                         <p className="flex items-center gap-2 rounded-lg bg-surface-secondary px-3 py-2 text-caption">{isDone ? <CheckCircle size={14} className="shrink-0 text-success" /> : null}<span className={isDone ? 'font-medium text-foreground' : 'text-muted'}>{message}</span></p>
                       ) : null}

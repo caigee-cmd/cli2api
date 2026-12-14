@@ -10,6 +10,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/control"
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/providers/custom"
 )
 
 func (h *Handler) HandleProviders(w http.ResponseWriter, r *http.Request) {
@@ -250,6 +251,10 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	action := strings.Join(parts[1:], "/")
+	if action == "usage-query" {
+		h.handleCustomUsageQuery(w, r, accountID)
+		return
+	}
 	if action == "refresh" {
 		if r.Method != http.MethodPost {
 			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
@@ -458,4 +463,35 @@ func hasJSONField(raw json.RawMessage, key string) bool {
 	}
 	_, ok := obj[key]
 	return ok
+}
+
+func (h *Handler) handleCustomUsageQuery(w http.ResponseWriter, r *http.Request, accountID string) {
+	switch r.Method {
+	case http.MethodGet:
+		view, err := h.Control.Accounts.CustomUsageQuery(r.Context(), accountID)
+		if err != nil {
+			writeOperationError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, view)
+	case http.MethodPut:
+		var input custom.UsageQueryInput
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes)).Decode(&input); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		view, err := h.Control.Accounts.SaveCustomUsageQuery(r.Context(), accountID, input)
+		if err != nil {
+			var op *control.OperationError
+			if errors.As(err, &op) {
+				writeOperationError(w, err)
+				return
+			}
+			writeErr(w, http.StatusBadRequest, "invalid_usage_query", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, view)
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or PUT only")
+	}
 }
