@@ -16,6 +16,18 @@ import (
 type CatalogEntry struct {
 	ID            string `json:"id"`
 	ContextWindow int    `json:"context_window"`
+	// Cost is the upstream price block. Prices stay pointers so an absent cost
+	// block is not mistaken for a zero (free) price.
+	Cost struct {
+		Text struct {
+			Input struct {
+				Price *float64 `json:"price"`
+			} `json:"input"`
+			Output struct {
+				Price *float64 `json:"price"`
+			} `json:"output"`
+		} `json:"text"`
+	} `json:"cost"`
 }
 
 type catalogEnvelope struct {
@@ -59,6 +71,7 @@ func ParseCatalogJSON(raw []byte) ([]providers.ModelInfo, error) {
 			NativeModel:  id,
 			PublicModel:  id,
 			DisplayName:  id,
+			Free:         entry.isFree(),
 			Capabilities: caps,
 		})
 	}
@@ -66,6 +79,16 @@ func ParseCatalogJSON(raw []byte) ([]providers.ModelInfo, error) {
 		return nil, fmt.Errorf("opencode catalog produced no models")
 	}
 	return models, nil
+}
+
+// isFree reports whether the upstream prices a model at zero on both input and
+// output. An absent or partial cost block is not free: unknown pricing must not
+// be treated as free, or an account with an exhausted quota would be routed a
+// paid model.
+func (e CatalogEntry) isFree() bool {
+	in := e.Cost.Text.Input.Price
+	out := e.Cost.Text.Output.Price
+	return in != nil && out != nil && *in == 0 && *out == 0
 }
 
 func (c *Client) fetchCatalog(ctx context.Context, accountID, region string, credential Credential) ([]providers.ModelInfo, error) {

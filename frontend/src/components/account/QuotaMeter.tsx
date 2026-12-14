@@ -138,15 +138,23 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
   const visibleWindows = showAllWindows ? windows : windows.slice(0, COLLAPSED_WINDOW_COUNT)
   const hiddenWindowCount = Math.max(0, windows.length - COLLAPSED_WINDOW_COUNT)
   const plan = provider === 'codex' || provider === 'kiro' ? codexPlanLabel(quota.plan) : ''
-	  const ratio = quotaUsedRatio(quota)
-	  const tone = quotaTone(quota)
-	  const color = tone === 'danger' ? 'danger' : tone === 'warn' ? 'warning' : 'success'
-	  const rootRef = useRef<HTMLDivElement>(null)
-	  useFillReveal(rootRef)
-	  const balanceOnly = (quota.total ?? 0) <= 0 && (quota.used ?? 0) <= 0 && (quota.percentage ?? 0) <= 0 && !quota.exceeded
-	  const valueLabel = balanceOnly
-	    ? `${remainingLabel} ${remaining} ${unit}${extra.length ? ` · ${extra.join(' · ')}` : ''}`
-	    : `${usedLabel} ${used} ${unit} · ${remainingLabel} ${remaining} ${unit}${extra.length ? ` · ${extra.join(' · ')}` : ''}`
+  const ratio = quotaUsedRatio(quota)
+  const tone = quotaTone(quota)
+  const color = tone === 'danger' ? 'danger' : tone === 'warn' ? 'warning' : 'success'
+  const rootRef = useRef<HTMLDivElement>(null)
+  useFillReveal(rootRef)
+  if (provider === 'custom') {
+    return (
+      <div className="flex items-baseline gap-2 text-caption">
+        <span className="text-muted">{t('customBalance')}</span>
+        <span className="text-body font-semibold tabular-nums text-foreground">{formatQuotaAmount(quota.remaining)}</span>
+      </div>
+    )
+  }
+  const balanceOnly = (quota.total ?? 0) <= 0 && (quota.used ?? 0) <= 0 && (quota.percentage ?? 0) <= 0 && !quota.exceeded
+  const valueLabel = balanceOnly
+    ? `${remainingLabel} ${remaining} ${unit}${extra.length ? ` · ${extra.join(' · ')}` : ''}`
+    : `${usedLabel} ${used} ${unit} · ${remainingLabel} ${remaining} ${unit}${extra.length ? ` · ${extra.join(' · ')}` : ''}`
 
   if (windows.length > 0) {
     return (

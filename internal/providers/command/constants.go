@@ -37,12 +37,12 @@ const (
 	// Verified against the published `command-code` npm package. Override at
 	// runtime with CMD_CLI_VERSION when the gateway moves ahead of this build.
 	//
-	// Bumped 1.65.0 -> 1.93.4: /alpha/generate keys on this value and the adapter
+	// Bumped 1.65.0 -> 1.96.0: /alpha/generate keys on this value and the adapter
 	// had drifted 28 releases behind. Per the reverse-engineered clients, newer
 	// releases only raise a drift warning rather than changing the wire shape, so
 	// tracking closer to head is the safe direction; CMD_CLI_VERSION still allows
 	// jumping ahead without a rebuild.
-	PinnedCLIVersion = "1.93.4"
+	PinnedCLIVersion = "1.96.0"
 
 	// CLIEnvironment is the x-cli-environment header value.
 	CLIEnvironment = "production"

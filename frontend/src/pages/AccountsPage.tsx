@@ -819,7 +819,7 @@ export function AccountsPage() {
     })
   }
 
-  async function onSaveSettings(id: string, input: { name: string; max_inflight: number; priority: number; proxy_url: string }) {
+  async function onSaveSettings(id: string, input: { name: string; max_inflight: number; priority: number; proxy_url: string; no_cooldown: boolean }) {
     if (!id) throw new Error(t('accountNameRequired'))
     setNameById((current) => ({ ...current, [id]: input.name }))
     setInflightById((current) => ({ ...current, [id]: input.max_inflight }))
@@ -827,6 +827,9 @@ export function AccountsPage() {
     setBusy({ id, kind: 'settings' })
     try {
       await updateAccount(id, input)
+      if (accounts.some((account) => account.id === id && account.provider === 'custom')) {
+        await refreshAccount(id, { quota: true }).catch(() => undefined)
+      }
       await reloadAccounts(false)
     } catch (error) {
       throw error instanceof Error ? error : new Error(String(error))

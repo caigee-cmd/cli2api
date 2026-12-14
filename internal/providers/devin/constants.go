@@ -18,7 +18,7 @@ const (
 
 	ClientProductLabel = "devin-cli"
 	ClientName         = "chisel"
-	ClientVersion      = "3000.10.21"
+	ClientVersion      = "3000.16.16"
 
 	FingerprintHexLen = 732
 	DefaultMaxTokens  = 128000

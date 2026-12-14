@@ -66,9 +66,9 @@ func NormalizeRegion(region string) string {
 func CanonicalModelID(model string) string {
 	key := strings.ToLower(strings.TrimSpace(model))
 	key = strings.NewReplacer("_", "-", " ", "-").Replace(key)
-	if key == "" {
-		return "auto"
-	}
+	// Empty is not a model. Returning "auto" here used to turn a failed alias
+	// lookup into an accidental alias to the auto model, making allowlist
+	// checks treat every catalog entry as served when "auto" was enabled.
 	return key
 }
 

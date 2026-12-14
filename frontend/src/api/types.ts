@@ -159,6 +159,7 @@ export type Overview = {
     credit_floor?: number | null
     percent_floor?: number | null
     drop_system_prompt?: boolean
+    no_cooldown?: boolean
     model_aliases?: Record<string, string>
     enabled_models?: string[]
     models_restricted?: boolean

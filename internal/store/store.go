@@ -184,6 +184,7 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 		CreditFloor:          input.CreditFloor,
 		PercentFloor:         input.PercentFloor,
 		DropSystemPrompt:     dropSystemPrompt,
+		NoCooldown:           input.NoCooldown != nil && *input.NoCooldown,
 		WorkBuddyAutoCheckin: autoCheckin,
 		WorkBuddyCheckinTime: checkinTime,
 		AutoCheckin:          genericAutoCheckin,
@@ -198,13 +199,13 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 	_, err = s.db.ExecContext(ctx, `
 	INSERT INTO accounts (
 	  id, name, provider, provider_region, auth_type, enabled, max_inflight, priority, credit_floor, percent_floor, drop_system_prompt,
-	  workbuddy_auto_checkin, workbuddy_checkin_time, proxy_url, status, created_at, updated_at, auto_checkin, checkin_time, checkin_auto_time
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	  workbuddy_auto_checkin, workbuddy_checkin_time, proxy_url, status, created_at, updated_at, auto_checkin, checkin_time, checkin_auto_time, no_cooldown
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		account.ID, account.Name, account.Provider, account.ProviderRegion, account.AuthType,
 		account.Enabled, account.MaxInFlight, account.Priority, account.CreditFloor, account.PercentFloor, account.DropSystemPrompt,
 		account.WorkBuddyAutoCheckin, account.WorkBuddyCheckinTime, account.ProxyURL, account.Status,
 		formatTime(account.CreatedAt), formatTime(account.UpdatedAt),
-		account.AutoCheckin, account.CheckinTime, account.CheckinAutoTime,
+		account.AutoCheckin, account.CheckinTime, account.CheckinAutoTime, account.NoCooldown,
 	)
 	if err != nil {
 		return accounts.Account{}, fmt.Errorf("create account: %w", err)
@@ -243,7 +244,7 @@ func (s *Store) getRaw(ctx context.Context, id string) (accounts.Account, error)
 	SELECT id, name, provider, provider_region, remote_uid, auth_type, enabled, max_inflight, priority, credit_floor, percent_floor,
 	       drop_system_prompt, workbuddy_auto_checkin, workbuddy_checkin_time, proxy_url, last_checkin_at, last_checkin_msg, last_checkin_status,
 	       last_checkin_source, last_checkin_synced_at, checkin_auto_time,
-	       status, last_error, last_error_kind, cooldown_until, quota_json, created_at, updated_at, auto_checkin, checkin_time
+	       status, last_error, last_error_kind, cooldown_until, quota_json, created_at, updated_at, auto_checkin, checkin_time, no_cooldown
 	FROM accounts WHERE id = ?`, strings.TrimSpace(id))
 	account, err := scanAccount(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -272,7 +273,7 @@ func scanAccount(row rowScanner) (accounts.Account, error) {
 		&account.DropSystemPrompt, &account.WorkBuddyAutoCheckin, &account.WorkBuddyCheckinTime, &account.ProxyURL, &account.LastCheckinAt, &account.LastCheckinMsg, &account.LastCheckinStatus,
 		&account.LastCheckinSource, &account.LastCheckinSyncedAt, &account.CheckinAutoTime,
 		&account.Status, &account.LastError, &account.LastErrorKind, &cooldown, &quotaJSON, &created, &updated,
-		&account.AutoCheckin, &account.CheckinTime,
+		&account.AutoCheckin, &account.CheckinTime, &account.NoCooldown,
 	)
 	if err != nil {
 		return accounts.Account{}, err
@@ -357,7 +358,7 @@ func (s *Store) ListRaw(ctx context.Context) ([]accounts.Account, error) {
 	SELECT id, name, provider, provider_region, remote_uid, auth_type, enabled, max_inflight, priority, credit_floor, percent_floor,
 	       drop_system_prompt, workbuddy_auto_checkin, workbuddy_checkin_time, proxy_url, last_checkin_at, last_checkin_msg, last_checkin_status,
 	       last_checkin_source, last_checkin_synced_at, checkin_auto_time,
-	       status, last_error, last_error_kind, cooldown_until, quota_json, created_at, updated_at, auto_checkin, checkin_time
+	       status, last_error, last_error_kind, cooldown_until, quota_json, created_at, updated_at, auto_checkin, checkin_time, no_cooldown
 	FROM accounts ORDER BY created_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list accounts: %w", err)
@@ -428,6 +429,9 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 	if input.DropSystemPrompt != nil {
 		account.DropSystemPrompt = *input.DropSystemPrompt
 	}
+	if input.NoCooldown != nil {
+		account.NoCooldown = *input.NoCooldown
+	}
 	if input.WorkBuddyAutoCheckin != nil {
 		account.WorkBuddyAutoCheckin = *input.WorkBuddyAutoCheckin
 		if account.Provider == "workbuddy" {
@@ -486,15 +490,15 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 		// Leave provider-owned columns inert, except proxy_url. That column is
 		// the account override; an empty value inherits the policy at read time.
 		result, err = s.db.ExecContext(ctx, `
-	UPDATE accounts SET name = ?, enabled = ?, max_inflight = ?, priority = ?, workbuddy_auto_checkin = ?, proxy_url = ?, updated_at = ?, auto_checkin = ?
+	UPDATE accounts SET name = ?, enabled = ?, max_inflight = ?, priority = ?, workbuddy_auto_checkin = ?, proxy_url = ?, updated_at = ?, auto_checkin = ?, no_cooldown = ?
 	WHERE id = ?`, account.Name, account.Enabled, account.MaxInFlight, account.Priority,
-			account.WorkBuddyAutoCheckin, account.ProxyURL, formatTime(account.UpdatedAt), account.AutoCheckin, account.ID)
+			account.WorkBuddyAutoCheckin, account.ProxyURL, formatTime(account.UpdatedAt), account.AutoCheckin, account.NoCooldown, account.ID)
 	} else {
 		result, err = s.db.ExecContext(ctx, `
 	UPDATE accounts SET name = ?, enabled = ?, max_inflight = ?, priority = ?, credit_floor = ?, percent_floor = ?, drop_system_prompt = ?,
-	                    workbuddy_auto_checkin = ?, workbuddy_checkin_time = ?, proxy_url = ?, updated_at = ?, auto_checkin = ?, checkin_time = ?
+	                    workbuddy_auto_checkin = ?, workbuddy_checkin_time = ?, proxy_url = ?, updated_at = ?, auto_checkin = ?, checkin_time = ?, no_cooldown = ?
 	WHERE id = ?`, account.Name, account.Enabled, account.MaxInFlight, account.Priority, account.CreditFloor, account.PercentFloor, account.DropSystemPrompt,
-			account.WorkBuddyAutoCheckin, account.WorkBuddyCheckinTime, account.ProxyURL, formatTime(account.UpdatedAt), account.AutoCheckin, account.CheckinTime, account.ID)
+			account.WorkBuddyAutoCheckin, account.WorkBuddyCheckinTime, account.ProxyURL, formatTime(account.UpdatedAt), account.AutoCheckin, account.CheckinTime, account.NoCooldown, account.ID)
 	}
 	if err != nil {
 		return fmt.Errorf("update account: %w", err)

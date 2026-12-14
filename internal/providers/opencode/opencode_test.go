@@ -101,6 +101,35 @@ func TestParseCatalogDropsUnsupported(t *testing.T) {
 	}
 }
 
+func TestParseCatalogMarksFreeFromZeroCost(t *testing.T) {
+	raw := []byte(`{"data":[
+		{"id":"beam-contributor","cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+		{"id":"gemini-4-argon","cost":{"text":{"input":{"price":4},"output":{"price":20}}}},
+		{"id":"priced-input-only","cost":{"text":{"input":{"price":0}}}},
+		{"id":"no-cost-block"}
+	]}`)
+	models, err := ParseCatalogJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := map[string]bool{}
+	for _, model := range models {
+		free[model.PublicModel] = model.Free
+	}
+	if !free["beam-contributor"] {
+		t.Fatal("cost 0/0 must be free")
+	}
+	if free["gemini-4-argon"] {
+		t.Fatal("paid model must not be free")
+	}
+	if free["priced-input-only"] {
+		t.Fatal("partial cost block must not be free")
+	}
+	if free["no-cost-block"] {
+		t.Fatal("absent cost block must not be free")
+	}
+}
+
 func TestParseUsageWindows(t *testing.T) {
 	fetched := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	raw := []byte(`{"usage":{"rolling":{"percent":80,"resetsAt":"2026-12-02T00:00:00.949Z","status":"ok"},"weekly":{"percentage":"10","reset_at":1764633600000,"status":"Exceeded"},"monthly":null}}`)

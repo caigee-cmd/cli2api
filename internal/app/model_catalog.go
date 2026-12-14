@@ -13,6 +13,7 @@ func (a *App) filterModelsForIdentity(r *http.Request, models []map[string]any) 
 	// Aggregation keys build their list from account aliases directly, so the
 	// per-provider alias expansion would only be discarded work.
 	if !identity.ModelAggregation {
+		models = control.EnsureProvenModels(models, allow)
 		models = control.ExpandModelAliases(models, allow)
 	}
 	models = control.FilterModelsByAccountAllow(models, identity, allow)
@@ -42,11 +43,15 @@ func (a *App) accountModelAllows() []control.AccountModelAllow {
 	out := make([]control.AccountModelAllow, 0, len(items))
 	for _, item := range items {
 		out = append(out, control.AccountModelAllow{
+			AccountID:        item.ID,
 			Provider:         item.Provider,
 			Region:           item.Region,
 			ModelsRestricted: item.ModelsRestricted,
 			EnabledModels:    item.EnabledModels,
 			Aliases:          item.ModelAliases,
+			ProvenModels:     item.ProvenModels,
+			Models:           item.Models,
+			ModelsAt:         item.ModelsAt,
 		})
 	}
 	return out

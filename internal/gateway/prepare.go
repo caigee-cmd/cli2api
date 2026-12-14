@@ -26,6 +26,9 @@ type Execution struct {
 	// ResponseToolNames restores namespaced Responses tool identities on the
 	// reply. Gateway-local: it is never handed to the executor or a provider.
 	ResponseToolNames map[string]translate.ResponseToolName
+	// ToolNames maps the portable upstream function name back to the original
+	// client declaration. It is request-local and never persisted.
+	ToolNames map[string]string
 }
 
 func (h *Handler) PrepareNativeResponsesExecution(r *http.Request, native *translate.NativeResponsesRequest, compat translate.ChatRequest) (Execution, error) {
@@ -44,6 +47,11 @@ func (h *Handler) prepareExecution(r *http.Request, request translate.ChatReques
 	if r != nil {
 		identity = h.requestIdentity(r)
 	}
+	// Upstream function-name constraints are stricter than the client's JSON
+	// schema. Rewrite once here, before any adapter, and keep the reverse map
+	// for the response. The native Responses path keeps its original body and
+	// uses its own namespace restore map.
+	toolNames := translate.SanitizeChatToolNames(&request)
 	sessionHeader := ""
 	prefer := ""
 	ctx := context.Background()
@@ -100,6 +108,7 @@ func (h *Handler) prepareExecution(r *http.Request, request translate.ChatReques
 
 		ProviderFilter: got.ProviderFilter,
 		Prefer:         got.Prefer,
+		ToolNames:      toolNames,
 	}, nil
 }
 
