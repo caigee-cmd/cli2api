@@ -37,6 +37,7 @@ import {
 } from '@/lib/account'
 import { accountProviderLabel } from '@/lib/provider'
 import { copyText } from '@/lib/clipboard'
+import type { ModelCoverageAccount } from '@/api/types'
 
 export type AccountBusyKind = 'create' | 'import' | 'device' | 'pat' | 'callback' | 'rewarm' | 'refresh' | 'toggle' | 'delete' | 'export' | 'settings' | 'checkin' | 'clear-cooldown' | 'student-credit' | 'overage-pull' | 'overage-switch'
 
@@ -69,6 +70,7 @@ export type CheckinFeedback = {
 
 type Props = {
   account: AccountRow
+  coverage?: ModelCoverageAccount
   busyKind: AccountBusyKind | ''
   authPanelOpen: boolean
   authUrl?: string
@@ -124,6 +126,7 @@ function stateCopyFor(state: ReturnType<typeof accountState>, cooldown: string, 
 
 export function AccountCard({
   account,
+  coverage,
   busyKind,
   authPanelOpen,
   authUrl,
@@ -166,6 +169,10 @@ export function AccountCard({
   const restartIn = cooldownLabel(account.next_restart_at)
   const modelCooldowns = modelCooldownEntries(account)
   const hasCooldown = state === 'cooling' || Boolean(cooldown) || modelCooldowns.length > 0
+  const coverageIssues = coverage
+    ? (coverage.dangling_aliases?.length || 0) + (coverage.missing_enabled?.length || 0)
+    : 0
+  const coverageWarning = Boolean(coverage && (coverage.unknown_catalog || coverage.empty_catalog || coverage.stale_catalog || coverageIssues > 0))
   useSharedClock(Boolean(cooldown || restartIn || modelCooldowns.length))
 
   // Transient check-in feedback: a green check / yellow circle / red cross row
@@ -353,6 +360,35 @@ export function AccountCard({
 
       <Card.Content className="gap-1.5 px-4 pb-3">
         <RuntimeMeter state={state} stateCopy={stateCopy} t={t} />
+
+        {coverage ? (
+          <div className="flex flex-wrap items-center gap-1.5 text-caption">
+            <Chip size="sm" variant="soft" color={coverageWarning ? 'warning' : 'default'}>
+              {t('coverageCatalog', { n: coverage.catalog_models || 0 })}
+            </Chip>
+            {coverageIssues > 0 ? (
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="inline-flex cursor-help">
+                    <Chip size="sm" variant="soft" color="warning">
+                      {t('coverageAliasGap', { n: coverageIssues })}
+                    </Chip>
+                  </span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>
+                  <div className="max-w-sm space-y-1 text-caption">
+                    {(coverage.dangling_aliases || []).map((alias) => <div key={`alias-${alias}`} className="mono">{alias}</div>)}
+                    {(coverage.dangling_aliases?.length || 0) > 0 ? <p>{t('coverageAliasHint')}</p> : null}
+                    {(coverage.missing_enabled || []).map((model) => <div key={`missing-${model}`} className="mono">{model}</div>)}
+                  </div>
+                </Tooltip.Content>
+              </Tooltip>
+            ) : null}
+            {coverage.unknown_catalog ? <Chip size="sm" variant="soft" color="warning">{t('coverageUnknown')}</Chip> : null}
+            {coverage.stale_catalog ? <Chip size="sm" variant="soft" color="warning">{t('coverageStale')}</Chip> : null}
+            {coverage.empty_catalog ? <Chip size="sm" variant="soft" color="danger">{t('coverageEmpty')}</Chip> : null}
+          </div>
+        ) : null}
 
         {quotaHasMeter(account.quota) && account.quota ? (
           <QuotaMeter
