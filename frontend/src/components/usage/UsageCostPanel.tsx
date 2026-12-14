@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
 import { Accordion, Button, Card, Chip, Table } from '@heroui/react'
 import { ArrowClockwise } from '@phosphor-icons/react'
 import { fetchUsageCost, fetchUsagePricing, type CostBreakdown, type PricingCatalog } from '@/api/usage'
@@ -7,8 +7,10 @@ import { FilterToggle } from '@/components/ui/FilterToggle'
 import { PageAlert } from '@/components/ui/PageAlert'
 import { SkeletonBlock } from '@/components/ui/PageSkeletons'
 import type { CostChartMetric } from '@/components/usage/CostChart'
+import { ProviderCreditsModal, type ProviderCreditRow } from '@/components/usage/ProviderCreditsModal'
 import { useI18n } from '@/hooks/useI18n'
 import { formatCNY, formatCompact, formatCredits, formatUnitPrice } from '@/lib/format'
+import { accountProviderFamilyLabel } from '@/lib/provider'
 
 const CostChart = lazy(() => import('@/components/usage/CostChart').then((mod) => ({ default: mod.CostChart })))
 
@@ -48,6 +50,7 @@ export function UsageCostPanel({ apiKeyFilter = '' }: { apiKeyFilter?: string })
   const [pricing, setPricing] = useState<PricingCatalog | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [providerBreakdown, setProviderBreakdown] = useState<{ modelLabel: string; rows: ProviderCreditRow[] } | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -86,6 +89,21 @@ export function UsageCostPanel({ apiKeyFilter = '' }: { apiKeyFilter?: string })
   const pricedModels = data.models.filter((model) => model.priced)
   const hasPricedCost = totals.cost > 0
 
+  // The credits chart stacks by provider, not model: quota units are only
+  // comparable inside one provider, and ordering by total credits keeps the
+  // biggest consumer first.
+  const chartProviders = useMemo(() => {
+    const byProvider = new Map<string, number>()
+    for (const model of data.models) {
+      for (const provider of model.providers ?? []) {
+        byProvider.set(provider.provider, (byProvider.get(provider.provider) ?? 0) + provider.credits)
+      }
+    }
+    return [...byProvider.entries()]
+      .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
+      .map(([id]) => ({ id, label: id === '(unknown)' ? t('statsUnknown') : accountProviderFamilyLabel(id, t) }))
+  }, [data, t])
+
   // Primary KPIs: quota + tokens for every model. DeepSeek CNY stays out of the hero.
   const metrics = [
     { label: t('usageCredits'), value: formatCredits(totals.credits), detail: t('usageCreditsHint') },
@@ -95,7 +113,9 @@ export function UsageCostPanel({ apiKeyFilter = '' }: { apiKeyFilter?: string })
   ]
 
   const chartTotalChip = chartMetric === 'credits'
-    ? formatCredits(totals.credits)
+    ? chartProviders.length > 1
+      ? t('usageProviderCreditsView', { n: chartProviders.length })
+      : formatCredits(totals.credits)
     : chartMetric === 'tokens'
       ? formatCompact(totals.total_tokens)
       : formatCNY(totals.cost)
@@ -167,6 +187,7 @@ export function UsageCostPanel({ apiKeyFilter = '' }: { apiKeyFilter?: string })
               <CostChart
                 series={data.series}
                 models={data.models}
+                providers={chartProviders}
                 lang={lang}
                 emptyLabel={t('usageChartEmpty')}
                 totalLabel={t('usageTotals')}
@@ -206,20 +227,44 @@ export function UsageCostPanel({ apiKeyFilter = '' }: { apiKeyFilter?: string })
                   <Table.Column>{t('usageColCredits')}</Table.Column>
                 </Table.Header>
                 <Table.Body>
-                  {data.models.map((model) => (
-                    <Table.Row key={model.id}>
-                      <Table.Cell>
-                        <div className="text-sm font-medium">{model.label}</div>
-                        <div className="mono mt-0.5 text-[10px] text-muted">{model.id}</div>
-                      </Table.Cell>
-                      <Table.Cell><span className="mono text-xs">{model.requests}</span></Table.Cell>
-                      <Table.Cell><span className="mono text-xs">{formatCompact(model.cache_hit)}</span></Table.Cell>
-                      <Table.Cell><span className="mono text-xs">{formatCompact(model.cache_miss)}</span></Table.Cell>
-                      <Table.Cell><span className="mono text-xs">{formatCompact(model.output)}</span></Table.Cell>
-                      <Table.Cell><span className="mono text-xs">{formatCompact(model.total_tokens)}</span></Table.Cell>
-                      <Table.Cell><span className="mono text-xs font-semibold">{formatCredits(model.credits)}</span></Table.Cell>
-                    </Table.Row>
-                  ))}
+                  {data.models.map((model) => {
+                    const providers = model.providers ?? []
+                    const multiProvider = providers.length > 1
+                    return (
+                      <Table.Row key={model.id}>
+                        <Table.Cell>
+                          <div className="text-sm font-medium">{model.label}</div>
+                          <div className="mono mt-0.5 text-[10px] text-muted">{model.id}</div>
+                        </Table.Cell>
+                        <Table.Cell><span className="mono text-xs">{model.requests}</span></Table.Cell>
+                        <Table.Cell><span className="mono text-xs">{formatCompact(model.cache_hit)}</span></Table.Cell>
+                        <Table.Cell><span className="mono text-xs">{formatCompact(model.cache_miss)}</span></Table.Cell>
+                        <Table.Cell><span className="mono text-xs">{formatCompact(model.output)}</span></Table.Cell>
+                        <Table.Cell><span className="mono text-xs">{formatCompact(model.total_tokens)}</span></Table.Cell>
+                        <Table.Cell>
+                          {multiProvider ? (
+                            <button
+                              type="button"
+                              className="text-xs font-medium text-accent hover:underline"
+                              onClick={() => setProviderBreakdown({
+                                modelLabel: model.label || model.id,
+                                rows: providers.map((provider) => ({
+                                  provider: provider.provider,
+                                  requests: provider.requests,
+                                  tokens: provider.total_tokens,
+                                  credits: provider.credits,
+                                })),
+                              })}
+                            >
+                              {t('usageProviderCreditsView', { n: providers.length })}
+                            </button>
+                          ) : (
+                            <span className="mono text-xs font-semibold">{formatCredits(providers[0]?.credits ?? model.credits)}</span>
+                          )}
+                        </Table.Cell>
+                      </Table.Row>
+                    )
+                  })}
                   <Table.Row>
                     <Table.Cell><span className="text-sm font-semibold">{t('usageTotals')}</span></Table.Cell>
                     <Table.Cell><span className="mono text-xs font-semibold">{totals.requests}</span></Table.Cell>
@@ -235,6 +280,14 @@ export function UsageCostPanel({ apiKeyFilter = '' }: { apiKeyFilter?: string })
           </Table>
         )}
       </Card>
+
+      <ProviderCreditsModal
+        isOpen={providerBreakdown !== null}
+        onClose={() => setProviderBreakdown(null)}
+        modelLabel={providerBreakdown?.modelLabel ?? ''}
+        rows={providerBreakdown?.rows ?? []}
+        t={t}
+      />
 
       <Accordion className="rounded-xl bg-surface-secondary" hideSeparator defaultExpandedKeys={[]}>
         <Accordion.Item id="deepseek-estimate">

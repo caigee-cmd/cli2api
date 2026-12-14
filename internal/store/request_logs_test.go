@@ -582,17 +582,70 @@ func TestSummarizeRequestLogsUsageAndSeriesMetrics(t *testing.T) {
 	if len(stats.Providers) != 2 || stats.Providers[1].Key != "workbuddy" || stats.Providers[1].Credits != 2 {
 		t.Fatalf("providers = %+v", stats.Providers)
 	}
+	// Credits must be visible per serving provider: glm was only served by
+	// qoder, hy3 only by workbuddy.
+	byProvider := stats.ModelProviders["glm"]
+	if len(byProvider) != 1 || byProvider[0].Key != "qoder" || byProvider[0].Credits != 0.75 {
+		t.Fatalf("model_providers[glm] = %+v", byProvider)
+	}
+	if byProvider = stats.ModelProviders["hy3"]; len(byProvider) != 1 || byProvider[0].Key != "workbuddy" || byProvider[0].Credits != 2 {
+		t.Fatalf("model_providers[hy3] = %+v", byProvider)
+	}
 
 	// dim selects one grouped list; limit caps its rows.
 	only, err := store.SummarizeRequestLogsWith(ctx, accounts.RequestStatsOptions{From: from, To: to, Dims: []string{accounts.RequestStatsDimAccount}, Limit: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(only.Accounts) != 1 || only.Accounts[0].Key != "acc_a" || len(only.Models) != 0 || len(only.Providers) != 0 {
-		t.Fatalf("dim/limit = accounts %+v models %+v providers %+v", only.Accounts, only.Models, only.Providers)
+	if len(only.Accounts) != 1 || only.Accounts[0].Key != "acc_a" || len(only.Models) != 0 || len(only.Providers) != 0 || len(only.ModelProviders) != 0 {
+		t.Fatalf("dim/limit = accounts %+v models %+v providers %+v model_providers %+v", only.Accounts, only.Models, only.Providers, only.ModelProviders)
 	}
 	if only.Totals.Requests != 4 {
 		t.Fatalf("dim query keeps totals, got %+v", only.Totals)
+	}
+}
+
+func TestSummarizeRequestLogsSplitsModelCreditsByProvider(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	base := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
+	credits := func(v float64) *float64 { return &v }
+	insert := func(at time.Time, provider string, count, completion int, credit float64) {
+		t.Helper()
+		if err := store.InsertRequestLog(ctx, accounts.RequestLog{
+			ID: accounts.NewRequestID(), CreatedAt: at, Status: accounts.RequestStatusOK,
+			RequestedModel: "shared-model", AccountID: "acc_" + provider, Provider: provider,
+			AttemptCount: 1, PromptTokens: &count, CompletionTokens: &completion, Credits: credits(credit),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The same public model id is served by two providers whose credit rates
+	// differ; the split must stay provider-scoped.
+	insert(base, "qoder", 10, 1, 0.5)
+	insert(base.Add(time.Minute), "qoder", 20, 2, 0.25)
+	insert(base.Add(2*time.Minute), "workbuddy", 30, 3, 7)
+
+	from := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
+	to := from.Add(3 * time.Hour)
+	stats, err := store.SummarizeRequestLogs(ctx, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := stats.ModelProviders["shared-model"]
+	if len(rows) != 2 {
+		t.Fatalf("model provider rows = %+v, want 2", rows)
+	}
+	if rows[0].Key != "workbuddy" || rows[0].Credits != 7 || rows[0].Count != 1 {
+		t.Fatalf("top provider = %+v, want workbuddy 7 credits", rows[0])
+	}
+	if rows[1].Key != "qoder" || rows[1].Credits != 0.75 || rows[1].Count != 2 {
+		t.Fatalf("second provider = %+v, want qoder 0.75 credits", rows[1])
 	}
 }
 
