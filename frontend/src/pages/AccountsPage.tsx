@@ -26,6 +26,7 @@ import { SearchBar } from '@/components/ui/SearchBar'
 import { useAccountEvents } from '@/hooks/useAccountEvents'
 import { useI18n } from '@/hooks/useI18n'
 import type { AccountStateEvent, CheckinStateEvent, CheckinStatusStateEvent, QuotaStateEvent, ServerEvent } from '@/api/events'
+import type { ModelCoverageAccount } from '@/api/types'
 import {
   checkinAccount,
   checkinAll,
@@ -36,6 +37,7 @@ import {
   exportAccountBundle,
   importAccountBundle,
   fetchAccounts,
+  fetchModelCoverage,
   fetchProviders,
   completeLoginCallback,
   fetchLoginStatus,
@@ -115,6 +117,7 @@ export function AccountsPage() {
   const [checkinError, setCheckinError] = useState('')
   const [accounts, setAccounts] = useState<AccountRow[]>([])
   const [accountsLoading, setAccountsLoading] = useState(true)
+  const [coverageByAccount, setCoverageByAccount] = useState<Record<string, ModelCoverageAccount>>({})
   const rows = accounts
   const hasAccounts = rows.length > 0
   const [addOpen, setAddOpen] = useState(false)
@@ -153,9 +156,18 @@ export function AccountsPage() {
   const pageOpenedAt = useRef(Date.now())
   const reloadAccounts = useCallback(async (refresh = false) => {
     try {
-      const response = await fetchAccounts(refresh)
+      const [response, coverage] = await Promise.all([
+        fetchAccounts(refresh),
+        // Coverage is advisory. A failure here must not hide the account list.
+        fetchModelCoverage().catch(() => null),
+      ])
       const next = response.data || EMPTY_ACCOUNTS
       setAccounts(next)
+      const byAccount: Record<string, ModelCoverageAccount> = {}
+      for (const entry of coverage?.accounts || []) {
+        if (entry.account_id) byAccount[entry.account_id] = entry
+      }
+      setCoverageByAccount(byAccount)
       return next
     } finally {
       setAccountsLoading(false)
@@ -1046,6 +1058,7 @@ export function AccountsPage() {
           <AccountCard
             key={account.id}
             account={account}
+            coverage={coverageByAccount[account.id]}
             busyKind={busy?.id === account.id ? busy.kind : ''}
             authPanelOpen={authPanelId === account.id}
             authUrl={urlById[account.id]}
