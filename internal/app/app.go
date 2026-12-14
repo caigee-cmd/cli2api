@@ -184,6 +184,7 @@ func New(cfg config.Config) *App {
 	chatExecutor.OnAttempt = recorder.Attempt
 	chatExecutor.OnInFlightAcquire = recorder.BindAccount
 	chatExecutor.OnInFlightRelease = recorder.UnbindAccount
+	chatExecutor.CatalogRefresher = manager.RefreshAccountCatalogs
 	a := &App{
 		Cfg:       cfg,
 		Auth:      auth.NewVerifier(proxyAPIKey, store),

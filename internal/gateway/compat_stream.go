@@ -45,6 +45,65 @@ func compatibilityStreamWriter(w http.ResponseWriter) io.Writer {
 	return w
 }
 
+// relayNativeAnthropicStream copies an upstream Anthropic SSE stream without
+// translating it back to chat-completions. It only restores request-local tool
+// names in content_block_start events; every other member and block type stays
+// byte-for-byte what the provider sent. The stream is scanned rather than
+// copied blindly so request logs still see message_stop and byte counts.
+func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]string) (StreamRelayStats, error) {
+	stats := StreamRelayStats{UsageSource: "upstream"}
+	scanner := bufio.NewScanner(src)
+	scanner.Buffer(make([]byte, 64*1024), 2<<20)
+	for scanner.Scan() {
+		line := scanner.Text()
+		stats.BytesRead += int64(len(line) + 1)
+		if strings.HasPrefix(line, "data:") {
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if payload != "" && payload != "[DONE]" {
+				stats.SSEEventCount++
+				var event map[string]any
+				if json.Unmarshal([]byte(payload), &event) == nil {
+					if eventType, _ := event["type"].(string); eventType == "message_stop" {
+						stats.SawDone = true
+					}
+					if len(names) > 0 {
+						restoreAnthropicEventNames(event, names)
+						if encoded, err := json.Marshal(event); err == nil {
+							line = "data: " + string(encoded)
+						}
+					}
+				}
+			}
+		}
+		if _, err := io.WriteString(dst, line+"\n"); err != nil {
+			return stats, err
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return stats, err
+	}
+	return stats, nil
+}
+
+func restoreAnthropicEventNames(value any, names map[string]string) {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, child := range typed {
+			if key == "name" {
+				if text, ok := child.(string); ok {
+					typed[key] = translate.RestoreToolCallName(text, names)
+					continue
+				}
+			}
+			restoreAnthropicEventNames(child, names)
+		}
+	case []any:
+		for _, child := range typed {
+			restoreAnthropicEventNames(child, names)
+		}
+	}
+}
+
 func streamRequestStatus(err error) string {
 	if err == nil {
 		return accounts.RequestStatusOK
@@ -337,13 +396,23 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 		return stats, output, err
 	}
 	if !sawDone {
-		return stats, output, executor.StreamIncompleteError()
+		// Several OpenAI-compatible gateways close the connection after the
+		// finish_reason frame without writing [DONE]. Once a finish reason is
+		// present the turn is structurally complete; treating the missing marker
+		// as a truncated stream turns a successful answer into a retryable error.
+		if output.finishReason == "" {
+			return stats, output, executor.StreamIncompleteError()
+		}
 	}
 	stats.SawDone = true
 	return stats, output, nil
 }
 
 func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model string) (StreamRelayStats, error) {
+	return RelayAnthropicStreamWithToolNames(writer, body, requestID, model, nil)
+}
+
+func RelayAnthropicStreamWithToolNames(writer io.Writer, body io.Reader, requestID, model string, toolNames map[string]string) (StreamRelayStats, error) {
 	messageID := "msg_" + requestID
 	if err := writeSSEEvent(writer, "message_start", map[string]any{"type": "message_start", "message": map[string]any{
 		"id": messageID, "type": "message", "role": "assistant", "model": model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil,
@@ -399,6 +468,14 @@ func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model str
 		}
 		for _, choice := range chunk.Choices {
 			if reasoning := choice.Delta.ReasoningContent; reasoning != "" {
+				// Anthropic streams cannot keep a text block open while a
+				// thinking block starts. Some OpenAI-compatible upstreams emit
+				// late reasoning after text, so close the text block first.
+				if textStarted {
+					if err := closeText(); err != nil {
+						return err
+					}
+				}
 				if !thinkingStarted {
 					thinkingBlockIndex = nextBlock
 					nextBlock++
@@ -449,7 +526,7 @@ func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model str
 					if callID == "" {
 						callID = fmt.Sprintf("toolu_%s_%d", requestID, index)
 					}
-					if err := writeSSEEvent(writer, "content_block_start", map[string]any{"type": "content_block_start", "index": blockIndex, "content_block": map[string]any{"type": "tool_use", "id": callID, "name": delta.Function.Name, "input": map[string]any{}}}); err != nil {
+					if err := writeSSEEvent(writer, "content_block_start", map[string]any{"type": "content_block_start", "index": blockIndex, "content_block": map[string]any{"type": "tool_use", "id": callID, "name": translate.RestoreToolCallName(delta.Function.Name, toolNames), "input": map[string]any{}}}); err != nil {
 						return err
 					}
 					exists = true

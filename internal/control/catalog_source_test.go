@@ -304,6 +304,48 @@ func TestFilterModelsByAccountAllowHonorsAuto(t *testing.T) {
 	}
 }
 
+func TestDanglingAliasDoesNotHideNativeCatalogModel(t *testing.T) {
+	models := []map[string]any{
+		{"id": "native-real", "provider": "qoder", "regions": []string{"global"}},
+	}
+	pool := []AccountModelAllow{{
+		Provider: "qoder", Region: "global", ModelsRestricted: true,
+		Models:        []string{"native-real"},
+		EnabledModels: []string{"native-real"},
+		Aliases:       map[string]string{"native-real": "missing-target"},
+	}}
+	key := auth.Identity{Kind: auth.KindKey, AllowedProviders: []string{"qoder"}}
+	got := FilterModelsByAccountAllow(models, key, pool)
+	if len(got) != 1 || got[0]["id"] != "native-real" {
+		t.Fatalf("dangling alias hid the native catalog model: %v", got)
+	}
+}
+
+func TestEnsureProvenModelsAddsMissingCatalogEntry(t *testing.T) {
+	models := []map[string]any{{"id": "real", "provider": "qoder"}}
+	pool := []AccountModelAllow{{
+		Provider: "qoder", Region: "global",
+		ProvenModels: []string{"real", "proven-only"},
+		Aliases:      map[string]string{"old-name": "proven-only"},
+	}}
+	got := EnsureProvenModels(models, pool)
+	keys := func(list []map[string]any) map[string]bool {
+		out := map[string]bool{}
+		for _, entry := range list {
+			id, _ := entry["id"].(string)
+			out[id] = true
+		}
+		return out
+	}
+	if len(got) != 2 || !keys(got)["proven-only"] {
+		t.Fatalf("proven coverage = %v", keys(got))
+	}
+	expanded := ExpandModelAliases(got, pool)
+	if !keys(expanded)["old-name"] {
+		t.Fatalf("alias whose target is only proven must still be visible: %v", keys(expanded))
+	}
+}
+
 func TestExpandModelAliasesAddsPublicAlias(t *testing.T) {
 	models := []map[string]any{
 		{"id": "kimi-k2.6", "provider": "qoder", "regions": []string{"global"}, "native_model": "kimi-native-q"},

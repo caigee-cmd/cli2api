@@ -157,7 +157,7 @@ function providerPolicyFor(policies: ProviderPolicy[], provider: string, region:
     model_aliases: {},
     enabled_models: [],
     models_restricted: false,
-    checkin_time: '09:00',
+    checkin_time: '',
     checkin_auto: true,
   }
 }

@@ -8,6 +8,30 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
+func TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "c1", Provider: "codearts", Models: []string{"GLM-5.2"}})
+	p.Upsert(Item{ID: "w1", Provider: "workbuddy", Models: []string{"auto"}})
+	p.Upsert(Item{ID: "unknown", Provider: "workbuddy"})
+
+	// auto remains a wildcard route: a client may use it to let routing pick any
+	// account, but dispatch must not forward the literal to an adapter that
+	// requires a concrete catalog model.
+	q := RouteQuery{PublicModel: "auto"}
+	if got := p.LenRoute(q); got != 3 {
+		t.Fatalf("auto candidates = %d, want 3", got)
+	}
+	if got := AccountModelID(Item{ID: "c1", Models: []string{"GLM-5.2"}}, "auto"); got != "GLM-5.2" {
+		t.Fatalf("codearts auto rewrite = %q", got)
+	}
+	if got := AccountModelID(Item{ID: "w1", Models: []string{"auto"}}, "auto"); got != "auto" {
+		t.Fatalf("workbuddy auto rewrite = %q", got)
+	}
+	if got := AccountModelID(Item{ID: "unknown"}, "auto"); got != "auto" {
+		t.Fatalf("unknown-catalog auto rewrite = %q", got)
+	}
+}
+
 func TestPickRouteRespectsProviderFamilyAndCooldown(t *testing.T) {
 	p := NewPool(nil, nil)
 	p.Upsert(Item{ID: "q1", URL: "http://q1", Provider: "qoder", Runtime: "child_process"})
@@ -124,6 +148,29 @@ func TestCrossProviderRoundRobinDoesNotLatchRegion(t *testing.T) {
 // value is the real model on this account. Mapping A to B means "a request
 // for A is served by real model B"; it does not rename A, and a request for
 // B still reaches the account's real B (or another account that really has B).
+// A dangling alias must not turn a valid native id into "model not found".
+func TestDanglingAliasFallsBackToNativeModel(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{
+		ID: "a1", Provider: "qoder",
+		Models:           []string{"native-real"},
+		ModelsRestricted: true,
+		EnabledModels:    []string{"native-real"},
+		ModelAliases:     map[string]string{"native-real": "missing-target"},
+	})
+	item, ok := p.PickRoute(RouteQuery{PublicModel: "native-real"})
+	if !ok || item.ID != "a1" {
+		t.Fatalf("native model must stay routable when its alias target is missing: %+v ok=%v", item, ok)
+	}
+	if got := AccountModelID(item, "native-real"); got != "native-real" {
+		t.Fatalf("dangling alias rewrite = %q, want the native id", got)
+	}
+	// The alias itself still cannot invent a model the account does not have.
+	if _, ok := p.PickRoute(RouteQuery{PublicModel: "missing-target"}); ok {
+		t.Fatal("a dangling alias must not create a ghost route")
+	}
+}
+
 func TestAccountAliasDirectionIsPublicToReal(t *testing.T) {
 	p := NewPool(nil, nil)
 	p.Upsert(Item{

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -59,6 +60,43 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 			}
 		}(item)
 	}
+}
+
+// RefreshAccountCatalogs refreshes the named accounts synchronously. It is the
+// executor's lazy path after a model miss: waiting for a background TTL refresh
+// would leave the first request with a false model_not_available.
+func (m *Manager) RefreshAccountCatalogs(ctx context.Context, accountIDs []string) {
+	if m == nil || m.pool == nil || len(accountIDs) == 0 {
+		return
+	}
+	items := make([]Item, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if item, ok := m.pool.ByID(id); ok {
+			items = append(items, item)
+		}
+	}
+	const maxConcurrent = 4
+	sem := make(chan struct{}, maxConcurrent)
+	var wg sync.WaitGroup
+	for _, item := range items {
+		select {
+		case <-ctx.Done():
+			wg.Wait()
+			return
+		default:
+		}
+		wg.Add(1)
+		go func(it Item) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+				m.fetchAccountModels(ctx, it)
+			case <-ctx.Done():
+			}
+		}(item)
+	}
+	wg.Wait()
 }
 
 func (m *Manager) fetchAccountModels(ctx context.Context, item Item) {

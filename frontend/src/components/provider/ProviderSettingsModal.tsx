@@ -260,17 +260,13 @@ export function ProviderSettingsModal({
                         type="time"
                         value={checkinTime}
                         onChange={(event) => {
+                          if (event.target.value === checkinTime) return
                           setCheckinTime(event.target.value)
-                          if (checkinAuto) setCheckinAuto(false)
-                        }}
-                        onFocus={() => {
-                          // Focusing the clock is the manual action: switch out
-                          // of auto mode so the value the operator types wins.
                           if (checkinAuto) setCheckinAuto(false)
                         }}
                         aria-label={t('autoCheckinTime')}
                         disabled={saving}
-                        required
+                        required={!checkinAuto}
                       />
                       {checkinTimezone ? <p className="text-caption text-muted">{t('checkinServerClock', { timezone: checkinTimezone })}</p> : null}
                       {checkinAuto ? <p className="text-caption text-muted">{t('checkinAutoFallbackHint')}</p> : null}
