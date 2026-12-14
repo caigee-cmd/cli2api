@@ -4,21 +4,21 @@ title: 原生协议请求的现状与后续
 scope: [gateway, executor, translate, providers]
 status: current
 read-when: 理解三个公共入口与上游协议的关系、改 Responses 原生链路或评估 ChatRequest 边界时
-summary: 三个公共入口的当前转发方式。Responses 在 adapter 声明原生能力时保留原文；Chat 与 Messages 仍先译成 ChatRequest。Codex 两条路径共用同一套上游约束。
+summary: 三个公共入口的当前转发方式。Responses 在 adapter 声明原生能力时保留原文；Chat 与 Messages 在 adapter 声明 Chat/Messages 原生能力时保留原文，否则先译成 ChatRequest。Codex 两条路径共用同一套上游约束。
 related: [AGENTS.md, docs/ARCHITECTURE_SUMMARY.md, docs/REFACTORING.md, docs/DEVELOPMENT.md]
-last-updated: 2026-09-25
+last-updated: 2026-12-09
 ---
 
 # 原生协议请求的现状与后续
 
 ## 1. 现在是什么
 
-第一轮已经落地，而且只落地了 Responses。本文描述当前代码，不是待实施设计。
+第一轮已经落地。Chat 与 Messages 的原生入口也已由 adapter 能力接口接通；没有原生能力的账号仍走兼容翻译，且翻译层持续补齐 Claude/OpenAI 的块级差异。本文描述当前代码，不是待实施设计。
 
 - `translate.ChatRequest` 仍是兼容表示，不再是所有请求的强制中间表示。
 - 客户端入口决定返回协议，adapter 决定怎么访问上游。两边互不绑定。
 - `/v1/responses` 先保留原文。候选账号的 adapter 实现了 `NativeResponsesStreamer` 时走原生路径；否则才在兼容转换能成功时走 `ChatRequest`。
-- `/v1/chat/completions` 和 `/v1/messages` 没有原生路径。它们仍先变成 `ChatRequest`。选中 Codex 时，adapter 再把它建成 Responses 请求。
+- `/v1/chat/completions` 与 `/v1/messages` 优先走 `NativeChat` / `NativeAnthropic`；adapter 返回 `ErrUnsupported` 时，才回退到 `ChatRequest` 重建和翻译。
 - 路由、权限、冷却、重试和日志仍在 executor。没有第二套直通执行器。
 - 原生能力看接口，不看 provider 名字。gateway 里没有 `if provider == "codex"`。
 
@@ -56,14 +56,14 @@ last-updated: 2026-09-25
 
 ### 2.2 `/v1/chat/completions` 和 `/v1/messages`
 
-这两条没有原文保留，也没有原生分派。
+两条入口先尝试原生能力，再回退到兼容翻译。
 
-- Messages 先经 `TranslateAnthropicMessages` 变成 `ChatRequest`。
-- Chat 本身就是 `ChatRequest`。
-- 选中 Codex 时，`buildBody` 把消息建成 Responses `input`，再进入第 4 节的上游改写。上游 SSE 由 Codex 译回 Chat 事件，gateway 按入口编码成 Chat Completions 或 Anthropic Messages。
-- 选中其他 provider 时不经过 Responses。
+- `Chat` 入口在 adapter 实现 `NativeChatStreamer` 时把原始 body 交给 `ChatStreamRaw`；WorkBuddy 和 custom 的 OpenAI 协议上游已接入。原生失败返回 `ErrUnsupported` 时，回退到 `ChatRequest` 路径，不算一次账号失败。
+- `Messages` 入口在 adapter 实现 `NativeAnthropicStreamer` / `NativeAnthropicNonStreamer` 时把原始 Messages body 交给 `MessagesStreamRaw` / `MessagesNonStreamRaw`；custom 的 Anthropic 协议上游已接入。回退规则同上。
+- 没有原生能力的账号仍使用 `TranslateAnthropicMessages` 把 Messages 变成 `ChatRequest`。选中 Codex 时，`buildBody` 再把消息建成 Responses `input`，进入第 4 节的上游改写。
+- 翻译层对 Claude 文档块、服务端工具块、tool_result 名称、空工具结果、`top_k`、`thinking` 和 OpenAI `file` / Responses `input_file` 做显式映射；未知的新块类型降级为文本标记，不让单个块拒绝整个请求。
 
-非流式的兼容结果仍是 `ChatOutcome`。这只发生在非原生路径，以及 Chat/Messages 入口。
+非流式的兼容结果仍是 `ChatOutcome`。这只发生在没有原生能力的路径，以及回退后的 Chat/Messages 入口。
 
 ## 3. 请求和能力现在落在哪
 
@@ -126,8 +126,8 @@ fake 测试证明字段按上面的清单改写、其余成员留下来、失败
 
 这些仍是后续，不是当前能力：
 
-- Chat 和 Messages 的原生入口。同协议优先原生的矩阵里，这两格继续走兼容翻译。
-- 一个包住三种入口的统一 `translate.Request`。现在只有 Responses 有独立的原文类型。
+- 更多供应商的 Chat / Messages 原生入口。当前 custom 与 WorkBuddy 已接入 Chat，custom 已接入 Anthropic Messages；CodeArts、Kimi、Trae、QwenWork 等同协议上游仍走兼容翻译。
+- 一个包住三种入口的统一 `translate.Request`。现在 Responses 有独立原文类型，Chat/Messages 的原生路径通过 adapter 接口分派。
 - `previous_response_id` 和 `conversation`。要做之前得先定上游状态属于哪个账号、粘性怎么维持、失效和 failover 怎么办。
 - 通用协议注册、跨协议转换图、服务端对话存储，以及跨账号的 reasoning 回放缓存。
 - 真实账号上的多轮验收。本地测试和这一步仍然分开记。

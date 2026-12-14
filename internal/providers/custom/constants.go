@@ -21,6 +21,17 @@ const (
 	ProtocolAnthropic = "anthropic"
 	ProtocolResponses = "responses"
 
+	TemplateOff         = "off"
+	TemplateGeneric     = "generic"
+	TemplateNewAPI      = "newapi"
+	TemplateNewAPIToken = "newapi-token"
+	TemplateSub2API     = "sub2api"
+	TemplateBilling     = "billing"
+	TemplateSiliconFlow = "siliconflow"
+	TemplateOpenRouter  = "openrouter"
+	TemplateCustom      = "custom"
+	maxUsageScriptBytes = 64 << 10
+
 	pathChat      = "/v1/chat/completions"
 	pathMessages  = "/v1/messages"
 	pathResponses = "/v1/responses"

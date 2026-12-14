@@ -7,15 +7,18 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/control"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 func splitModelSettingPath(raw, queryProvider string) (provider, modelKey string) {
 	raw = strings.TrimPrefix(raw, "/api/models/")
 	provider = strings.ToLower(strings.TrimSpace(queryProvider))
-	for _, prefix := range []string{"trae/", "workbuddy/", "qoder/", "devin/", "command/", "codex/", "zhipu/", "qwenwork/", "kimi/", "codearts/", "kiro/", "minimaxcode/", "opencode/"} {
-		if strings.HasPrefix(strings.ToLower(raw), prefix) {
-			provider = strings.TrimSuffix(prefix, "/")
+	lower := strings.ToLower(raw)
+	for _, prefix := range providers.RoutePrefixes() {
+		if strings.HasPrefix(lower, prefix) {
+			provider = accounts.NormalizeProviderFamily(strings.TrimSuffix(prefix, "/"))
 			raw = raw[len(prefix):]
 			break
 		}
@@ -122,6 +125,46 @@ func (h *Handler) HandleCatalogStatus(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or POST only")
 	}
+}
+
+// HandleCatalogCoverage reports, per account, which catalog models are known,
+// which aliases point outside the account catalog, and which enabled models
+// disappeared from the latest snapshot. It is read-only and never blocks a
+// request; routing already falls back to the native id for a dangling alias.
+func (h *Handler) HandleCatalogCoverage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
+		return
+	}
+	models, err := h.fetchDisplayModels(false, "", control.CatalogModeMerge)
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "catalog_failed", err.Error())
+		return
+	}
+	report := control.BuildCoverageReport(models, h.coverageAccounts())
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (h *Handler) coverageAccounts() []control.AccountModelAllow {
+	if h == nil || h.Pool == nil {
+		return nil
+	}
+	items := h.Pool.Items()
+	out := make([]control.AccountModelAllow, 0, len(items))
+	for _, item := range items {
+		out = append(out, control.AccountModelAllow{
+			AccountID:        item.ID,
+			Provider:         item.Provider,
+			Region:           item.Region,
+			ModelsRestricted: item.ModelsRestricted,
+			EnabledModels:    item.EnabledModels,
+			Aliases:          item.ModelAliases,
+			ProvenModels:     item.ProvenModels,
+			Models:           item.Models,
+			ModelsAt:         item.ModelsAt,
+		})
+	}
+	return out
 }
 
 func (h *Handler) HandleModelSetting(w http.ResponseWriter, r *http.Request) {

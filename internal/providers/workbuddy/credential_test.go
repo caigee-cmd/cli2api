@@ -141,7 +141,6 @@ func TestDecodeCredentialNestedAndSnakeStillWork(t *testing.T) {
 	}
 }
 
-
 func TestSplitImportClientExportTypePack(t *testing.T) {
 	payload := []byte(`{
 		"exportType":"WorkBuddy-accounts",
@@ -228,8 +227,8 @@ func TestSplitImportFormatCaseAlias(t *testing.T) {
 
 func TestIsGlobalWorkbuddyCN(t *testing.T) {
 	cases := []struct {
-		domain  string
-		global  bool
+		domain string
+		global bool
 	}{
 		{"www.workbuddy.cn", false},
 		{"workbuddy.cn", false},

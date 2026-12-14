@@ -24,14 +24,18 @@ type LiveAccount struct {
 // card. Stage-1 UI still mocks jobs/depth; Stage-3 swaps workers/rate_limits/
 // sticky onto this shape without a parallel /api/inflight*.
 type LiveWorker struct {
-	ID          string  `json:"id"`
-	Name        string  `json:"name"`
-	Provider    string  `json:"provider"`
-	Busy        bool    `json:"busy"`
-	InFlight    int     `json:"in_flight"`
-	MaxInFlight int     `json:"max_inflight"`
-	Enabled     bool    `json:"enabled"`
-	RateLimited bool    `json:"rate_limited"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Provider    string `json:"provider"`
+	Busy        bool   `json:"busy"`
+	InFlight    int    `json:"in_flight"`
+	MaxInFlight int    `json:"max_inflight"`
+	Enabled     bool   `json:"enabled"`
+	RateLimited bool   `json:"rate_limited"`
+	// ModelLimited is true when at least one model-scoped cooldown is active.
+	// It must not pause the account slot: the pool still routes the account's
+	// other models. RateLimited stays account-wide only.
+	ModelLimited bool `json:"model_limited,omitempty"`
 	// Progress is a legacy occupancy ratio (in_flight/max_inflight). The
 	// Overview card no longer treats it as % toward completion — busy slots
 	// use an indeterminate shimmer; keep the field for API compat.
@@ -169,8 +173,9 @@ func buildLiveSnapshot(views []accounts.AccountView, rpm int, sticky executor.Se
 		out.Workers = append(out.Workers, LiveWorker{
 			ID: v.ID, Name: name, Provider: v.Provider,
 			Busy: v.InFlight > 0, InFlight: v.InFlight, MaxInFlight: maxInFlight,
-			Enabled: v.Enabled, RateLimited: accountLimited || modelLimited,
-			Progress: progress, StartedAt: strings.TrimSpace(v.InFlightSince),
+			Enabled: v.Enabled, RateLimited: accountLimited,
+			ModelLimited: modelLimited,
+			Progress:     progress, StartedAt: strings.TrimSpace(v.InFlightSince),
 			LastErrorKind: strings.TrimSpace(v.LastErrorKind),
 		})
 	}
