@@ -38,7 +38,7 @@ type Client struct {
 
 	transports proxyutil.TransportCache
 
-	nowFn   func() time.Time
+	nowFn    func() time.Time
 	authHost string // test override for AuthHost
 	mintURL  string // test override for MintURL
 
@@ -162,7 +162,6 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 	_ = c.store.Observe(ctx, accountID, uid, "ready", "", "")
 	return providers.AccountHealth{Ready: true, Hot: true, UID: uid}, nil
 }
-
 
 // Quota returns nil — Meta Muse does not expose a usage/quota endpoint
 // in CPA 8.0.40; the console shows "unknown" rather than a fake zero.
