@@ -79,8 +79,8 @@ type ModelsMemoryEntry = {
 const modelsMemoryTTL = 30_000
 const modelsMemoryCache = new Map<string, ModelsMemoryEntry>()
 
-function modelsMemoryKey(accountId?: string, view?: 'regional') {
-  return `${accountId || '*'}@${view || 'merged'}`
+function modelsMemoryKey(accountId?: string, view?: 'regional', keepMembers?: boolean) {
+  return `${accountId || '*'}@${view || 'merged'}${keepMembers ? ':members' : ''}`
 }
 
 export function fetchModels(accountId?: string, refresh = false, view?: 'regional', options?: ModelFetchOptions) {
@@ -95,14 +95,14 @@ export function fetchModels(accountId?: string, refresh = false, view?: 'regiona
   return api<ModelsResponse>(`/api/models${query ? `?${query}` : ''}`)
 }
 
-export function fetchModelsCached(accountId?: string, view?: 'regional') {
-  const key = modelsMemoryKey(accountId, view)
+export function fetchModelsCached(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
+  const key = modelsMemoryKey(accountId, view, options?.keepMembers)
   const cached = modelsMemoryCache.get(key)
   if (cached && Date.now() - cached.at < modelsMemoryTTL) {
     return Promise.resolve(cached.data)
   }
   if (cached?.pending) return cached.pending
-  const pending = fetchModels(accountId, false, view).then((data) => {
+  const pending = fetchModels(accountId, false, view, options).then((data) => {
     modelsMemoryCache.set(key, { data, at: Date.now() })
     return data
   }).finally(() => {
@@ -115,17 +115,17 @@ export function fetchModelsCached(accountId?: string, view?: 'regional') {
   return pending
 }
 
-export function reloadModels(accountId?: string, view?: 'regional') {
-  const key = modelsMemoryKey(accountId, view)
+export function reloadModels(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
+  const key = modelsMemoryKey(accountId, view, options?.keepMembers)
   modelsMemoryCache.delete(key)
-  return fetchModels(accountId, false, view).then((data) => {
+  return fetchModels(accountId, false, view, options).then((data) => {
     modelsMemoryCache.set(key, { data, at: Date.now() })
     return data
   })
 }
 
 export function refreshModels(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
-  const key = modelsMemoryKey(accountId, view)
+  const key = modelsMemoryKey(accountId, view, options?.keepMembers)
   modelsMemoryCache.delete(key)
   return fetchModels(accountId, true, view, options).then((data) => {
     if (!options?.page && !options?.pageSize) {

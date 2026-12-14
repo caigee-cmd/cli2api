@@ -439,7 +439,7 @@ export function ProvidersPage() {
   const [probeResult, setProbeResult] = useState<ModelProbeResponse | null>(null)
   useEffect(() => {
     let cancelled = false
-    void fetchModelsCached(undefined, 'regional')
+    void fetchModelsCached(undefined, 'regional', { keepMembers: true })
       .then((data) => { if (!cancelled) setModels(data.data || []) })
       .catch(() => undefined)
       .finally(() => { if (!cancelled) setModelsLoading(false) })
@@ -638,7 +638,7 @@ export function ProvidersPage() {
     setMessage('')
     setMessageError(false)
     try {
-      const data = await refreshModels(undefined, 'regional')
+      const data = await refreshModels(undefined, 'regional', { keepMembers: true })
       setModels(data.data || [])
     } catch (error) {
       setMessageError(true)
@@ -744,7 +744,7 @@ export function ProvidersPage() {
     // Saving a policy only changes which cached catalog entries are visible; it
     // does not need an upstream catalog refresh. Re-filter the cached catalog in
     // the background so the modal can close immediately.
-    void reloadModels(undefined, 'regional')
+    void reloadModels(undefined, 'regional', { keepMembers: true })
       .then((data) => setModels(data.data || []))
       .catch((error) => {
         setMessageError(true)
