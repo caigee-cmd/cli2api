@@ -74,6 +74,10 @@ func NormalizeProviderPolicy(policy ProviderPolicy) (ProviderPolicy, error) {
 		if _, supported := providers.CheckinFor(policy.Provider, policy.Region); !supported {
 			return ProviderPolicy{}, fmt.Errorf("check-in is not available for this provider and region")
 		}
+	} else if _, supported := providers.CheckinFor(policy.Provider, policy.Region); supported && !policy.CheckinScheduleAuto() {
+		// Manual mode without a clock would silently fall back to the automatic
+		// window, so the console would show a manual schedule nothing follows.
+		return ProviderPolicy{}, fmt.Errorf("checkin_time is required when automatic check-in is off")
 	}
 	return policy, nil
 }

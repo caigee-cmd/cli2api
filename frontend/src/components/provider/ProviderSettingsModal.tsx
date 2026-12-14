@@ -32,10 +32,6 @@ function supportsDropSwitch(provider: string) {
   return value === 'workbuddy' || value === 'trae'
 }
 
-function autoCheckinFallback(provider: string) {
-  return provider.toLowerCase() === 'qoder' ? '11:00' : '01:00'
-}
-
 export function ProviderSettingsModal({
   provider,
   region,
@@ -248,6 +244,35 @@ export function ProviderSettingsModal({
                     disabled={saving}
                   />
                 </FormRow>
+                {checkinSupported ? (
+                  <FormRow label={t('autoCheckinTime')} hint={t('checkinScheduleHint')}>
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-caption text-muted">{t('checkinAutoMode')}</span>
+                        <CompactSwitch
+                          isSelected={checkinAuto}
+                          isDisabled={saving}
+                          ariaLabel={t('checkinAutoMode')}
+                          onChange={setCheckinAuto}
+                        />
+                      </div>
+                      <Input
+                        type="time"
+                        value={checkinTime}
+                        onChange={(event) => {
+                          if (event.target.value === checkinTime) return
+                          setCheckinTime(event.target.value)
+                          if (checkinAuto) setCheckinAuto(false)
+                        }}
+                        aria-label={t('autoCheckinTime')}
+                        disabled={saving}
+                        required={!checkinAuto}
+                      />
+                      {checkinTimezone ? <p className="text-caption text-muted">{t('checkinServerClock', { timezone: checkinTimezone })}</p> : null}
+                      {checkinAuto ? <p className="text-caption text-muted">{t('checkinAutoFallbackHint')}</p> : null}
+                    </div>
+                  </FormRow>
+                ) : null}
                 {supportsDropSwitch(provider) ? (
                   <FormRow label={t('dropSystemPrompt')} hint={t(provider === 'trae' ? 'dropSystemPromptTraeHint' : 'dropSystemPromptHint')}>
                     <CompactSwitch
@@ -298,31 +323,6 @@ export function ProviderSettingsModal({
                     </div>
                   ) : null}
                 </section>
-                {checkinSupported ? (
-                  <FormRow label={t('autoCheckinTime')} hint={t('checkinScheduleHint')}>
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="text-caption text-muted">{t('checkinAutoMode')}</span>
-                        <CompactSwitch
-                          isSelected={checkinAuto}
-                          isDisabled={saving}
-                          ariaLabel={t('checkinAutoMode')}
-                          onChange={setCheckinAuto}
-                        />
-                      </div>
-                      <Input
-                        type="time"
-                        value={checkinAuto ? autoCheckinFallback(provider) : checkinTime}
-                        onChange={(event) => setCheckinTime(event.target.value)}
-                        aria-label={t('autoCheckinTime')}
-                        disabled={saving || checkinAuto}
-                        required={!checkinAuto}
-                      />
-                      {checkinTimezone ? <p className="text-caption text-muted">{t('checkinServerClock', { timezone: checkinTimezone })}</p> : null}
-                      {checkinAuto ? <p className="text-caption text-muted">{t('checkinAutoFallbackHint')}</p> : null}
-                    </div>
-                  </FormRow>
-                ) : null}
               </Form>
             </Modal.Body>
             <Modal.Footer className="justify-end gap-2 px-6 pb-6">
