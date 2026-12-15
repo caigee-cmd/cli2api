@@ -42,7 +42,11 @@ func (h *Handler) HandleModelsAPI(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "catalog_failed", err.Error())
 		return
 	}
-	data := h.decorateModels(r.Context(), h.filterModels(r, models))
+	filtered := h.filterModels(r, models)
+	// Collapse proven/alias/cache duplicates that share provider, region and
+	// public id before pagination and aggregation folding.
+	filtered = control.DedupeModelEntries(filtered, mode == control.CatalogModeExpand)
+	data := h.decorateModels(r.Context(), filtered)
 	// keep_members is the dispatch-group editor. The public list hides every
 	// provider row whose id is already an aggregation member, so a seat could
 	// not pick that same id on a different provider. The editor still needs it.
