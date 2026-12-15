@@ -20,10 +20,8 @@ import (
 
 const versionChannel = "opencode"
 
-var pinnedVersion = strings.TrimPrefix(UserAgent, "opencode/")
-
 func init() {
-	versionfeed.Register(versionChannel, pinnedVersion, versionfeed.NPMSource{
+	versionfeed.Register(versionChannel, ClientVersion, versionfeed.NPMSource{
 		Package: "opencode-ai",
 	})
 }
@@ -208,7 +206,7 @@ func userAgentForVersion(version string) string {
 func userAgent() string {
 	override := strings.TrimSpace(os.Getenv(UserAgentVersionEnv))
 	if override == "" {
-		return userAgentForVersion(pinnedVersion)
+		return userAgentForVersion(ClientVersion)
 	}
 	return userAgentForVersion(override)
 }

@@ -2,8 +2,10 @@ package versionfeed
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -106,5 +108,101 @@ func TestEnvNames(t *testing.T) {
 	}
 	if got := EnvCodeName("trae_global"); got != "CLI2API_TRAE_GLOBAL_CODE" {
 		t.Fatal(got)
+	}
+}
+
+func TestRefreshFailureRetriesSoon(t *testing.T) {
+	m := New()
+	m.Register("k", "1.0.0", SourceFunc(func(ctx context.Context) (VersionInfo, error) {
+		return VersionInfo{}, errors.New("feed down")
+	}))
+	if err := m.Refresh(context.Background(), "k"); err == nil {
+		t.Fatal("expected feed error")
+	}
+	m.mu.Lock()
+	next := m.channels["k"].nextCheck
+	lastErr := m.channels["k"].lastErr
+	m.mu.Unlock()
+	if lastErr == "" {
+		t.Fatal("expected last error recorded")
+	}
+	if wait := time.Until(next); wait > 2*FailureRetry {
+		t.Fatalf("failure backoff too long: %v", wait)
+	}
+}
+
+func TestWarmAsyncIsSingleFlight(t *testing.T) {
+	var calls atomic.Int32
+	m := New()
+	m.Register("k", "1.0.0", SourceFunc(func(ctx context.Context) (VersionInfo, error) {
+		calls.Add(1)
+		time.Sleep(50 * time.Millisecond)
+		return VersionInfo{Version: "1.0.1"}, nil
+	}))
+	for i := 0; i < 20; i++ {
+		m.WarmAsync("k")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("feed calls = %d, want 1", got)
+	}
+}
+
+func TestVerifiedClearsWhenCandidateRejected(t *testing.T) {
+	m := New()
+	m.Register("k", "1.0.0", nil)
+	m.MarkVerified("k", "2.0.0")
+	if !m.IsVerified("k", "2.0.0") {
+		t.Fatal("expected verified")
+	}
+	m.ReportCatalogResult("k", "2.0.0", false)
+	if m.IsVerified("k", "2.0.0") {
+		t.Fatal("rejection must clear verification")
+	}
+}
+
+func TestRefreshPromotesCodeAndClearsVerification(t *testing.T) {
+	m := New()
+	m.Register("k", "1.0.0", SourceFunc(func(ctx context.Context) (VersionInfo, error) {
+		return VersionInfo{Version: "1.1.0", Code: "20261215"}, nil
+	}), WithCode("20260101"))
+	m.MarkVerified("k", "1.0.0")
+	if got := m.Code("k"); got != "20260101" {
+		t.Fatalf("fallback code = %q", got)
+	}
+	if err := m.Refresh(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Code("k"); got != "20261215" {
+		t.Fatalf("promoted code = %q", got)
+	}
+	if m.IsVerified("k", "1.1.0") {
+		t.Fatal("a newly promoted version must not inherit verification")
+	}
+}
+
+func TestPrereleaseFeedIsIgnored(t *testing.T) {
+	m := New()
+	m.Register("k", "2.4.0", SourceFunc(func(ctx context.Context) (VersionInfo, error) {
+		return VersionInfo{Version: "2.5.0-beta.1"}, nil
+	}))
+	if err := m.Refresh(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Get("k"); got != "2.4.0" {
+		t.Fatalf("prerelease must not be promoted, got %q", got)
+	}
+}
+
+func TestEnvOverrideIsVerbatim(t *testing.T) {
+	t.Setenv("CLI2API_TEST_PRE_VERSION", "3.0.0-rc.1")
+	m := New()
+	m.Register("test-pre", "1.0.0", nil)
+	if got := m.Get("test-pre"); got != "3.0.0-rc.1" {
+		t.Fatalf("explicit override = %q, want verbatim pin", got)
 	}
 }

@@ -106,9 +106,11 @@ func SetChatHeaders(header http.Header, credential Credential) {
 
 func SetCatalogHeaders(header http.Header, credential Credential) {
 	SetSOLOHeaders(header, credential, false)
-	// Catalog-only pin/override; chat headers keep the tested constants.
+	// Catalog-only pin/override; chat headers keep the tested constants. The
+	// UA must move with X-Ide-Version or upstream sees a mixed client identity.
 	if v := versionfeed.Get(catalogVersionChannel); v != "" {
 		header.Set("X-Ide-Version", v)
+		header.Set("User-Agent", "Trae/"+v)
 	}
 	if code := versionfeed.Code(catalogVersionChannel); code != "" {
 		header.Set("X-Ide-Version-Code", code)

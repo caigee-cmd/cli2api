@@ -12,18 +12,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
-	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
-
-const versionChannel = "command"
-
-func init() {
-	// Chat stays on PinnedCLIVersion unless the operator opts in with
-	// CMD_CLI_VERSION=latest; the feed is only consulted on that explicit path.
-	versionfeed.Register(versionChannel, PinnedCLIVersion, versionfeed.NPMSource{
-		Package: "command-code",
-	})
-}
 
 // Store is the persistence surface the adapter needs. It mirrors the Devin
 // adapter intentionally: an in-process provider talks to the account store
@@ -73,18 +62,11 @@ func (c *Client) SetBase(base string) {
 	}
 }
 
+// cliVersion is the chat identity header. The model catalog endpoint
+// (/provider/v1/models) is anonymous and carries no version, so this value is
+// deliberately not auto-discovered: chat stays on the tested CLI version.
 func (c *Client) cliVersion() string {
 	if v := strings.TrimSpace(os.Getenv(VersionEnv)); v != "" {
-		if strings.EqualFold(v, "latest") || strings.EqualFold(v, "auto") {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := versionfeed.Default.Refresh(ctx, versionChannel); err == nil {
-				if resolved := versionfeed.Get(versionChannel); resolved != "" {
-					return resolved
-				}
-			}
-			return PinnedCLIVersion
-		}
 		return v
 	}
 	return PinnedCLIVersion

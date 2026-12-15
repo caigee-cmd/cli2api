@@ -450,7 +450,29 @@ func (c *Client) Models(ctx context.Context, accountID string) ([]providers.Mode
 	}
 
 	models, err := fetchModels(version)
-	if err != nil && version != CLIVersion && !versionfeed.Default.IsExplicit(channel) {
+	explicit := versionfeed.Default.IsExplicit(channel)
+	degraded := false
+	if err == nil && version != CLIVersion && !explicit && !versionfeed.Default.IsVerified(channel, version) {
+		// A mixed desktop/CLI identity can answer 200 with a smaller catalog
+		// instead of an error. Compare once against the tested CLI UA and keep
+		// the candidate only when it does not drop models the tested identity
+		// serves.
+		if fallbackModels, fallbackErr := fetchModels(CLIVersion); fallbackErr == nil {
+			if catalogDegraded(models, fallbackModels) {
+				degraded = true
+				models = fallbackModels
+			} else {
+				versionfeed.MarkVerified(channel, version)
+			}
+		}
+	}
+	switch {
+	case degraded:
+		versionfeed.ReportCatalogResult(channel, version, false)
+		versionfeed.ReportCatalogResult(channel, CLIVersion, true)
+	case err == nil:
+		versionfeed.ReportCatalogResult(channel, version, true)
+	case version != CLIVersion && !explicit:
 		// Retry the pinned CLI UA once. A fully parsed fallback catalog is the
 		// signal that the discovered UA is bad; if both fail (auth, network,
 		// account entitlement), do not cool down the candidate release.
@@ -462,14 +484,33 @@ func (c *Client) Models(ctx context.Context, accountID string) ([]providers.Mode
 		} else {
 			err = fallbackErr
 		}
-	} else if err == nil {
-		versionfeed.ReportCatalogResult(channel, version, true)
 	}
 	if err != nil {
 		return nil, err
 	}
 	c.rememberCatalog(models)
 	return models, nil
+}
+
+// catalogDegraded reports whether a discovered catalog dropped more than a
+// fifth of the models the tested identity serves. Comparing ids instead of
+// counts catches a same-size catalog that silently lost ids; a candidate that
+// only adds models or drops one of ten is treated as a normal rollout.
+func catalogDegraded(candidate, fallback []providers.ModelInfo) bool {
+	if len(fallback) == 0 {
+		return false
+	}
+	have := make(map[string]struct{}, len(candidate))
+	for _, model := range candidate {
+		have[strings.ToLower(strings.TrimSpace(model.NativeModel))] = struct{}{}
+	}
+	missing := 0
+	for _, model := range fallback {
+		if _, ok := have[strings.ToLower(strings.TrimSpace(model.NativeModel))]; !ok {
+			missing++
+		}
+	}
+	return missing*5 > len(fallback)
 }
 
 func parseProductConfig(body []byte) ([]providers.ModelInfo, error) {

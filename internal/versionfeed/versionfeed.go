@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,10 @@ const DefaultTTL = 6 * time.Hour
 
 // FailureTTL bounds how long a rejected candidate is skipped.
 const FailureTTL = 12 * time.Hour
+
+// FailureRetry is the short backoff after a feed read fails. Without it one
+// transient network error would suppress discovery for the full DefaultTTL.
+const FailureRetry = time.Minute
 
 const maxFeedBody = 1 << 20
 
@@ -88,6 +93,7 @@ func (s NPMSource) Latest(ctx context.Context) (VersionInfo, error) {
 		return VersionInfo{}, err
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "cli2api-versionfeed/1")
 	resp, err := client.Do(req)
 	if err != nil {
 		return VersionInfo{}, err
@@ -123,7 +129,6 @@ type Manager struct {
 	mu       sync.Mutex
 	channels map[string]*channel
 	locks    map[string]*sync.Mutex
-	client   *http.Client
 }
 
 type channel struct {
@@ -133,12 +138,12 @@ type channel struct {
 	source   Source
 	ttl      time.Duration
 
-	current    string
-	checkedAt  time.Time
-	lastErr    string
-	rejected   map[string]time.Time
-	envVersion string
-	envCode    string
+	current   string
+	checkedAt time.Time
+	nextCheck time.Time
+	verified  string
+	lastErr   string
+	rejected  map[string]time.Time
 }
 
 // Option configures a registered channel.
@@ -163,7 +168,6 @@ func New() *Manager {
 	return &Manager{
 		channels: map[string]*channel{},
 		locks:    map[string]*sync.Mutex{},
-		client:   &http.Client{Timeout: 8 * time.Second},
 	}
 }
 
@@ -177,26 +181,23 @@ func (m *Manager) Register(key, fallback string, source Source, opts ...Option) 
 		return
 	}
 	key = NormalizeKey(key)
-	fallback, _ = Normalize(fallback)
+	if normalized, err := Normalize(fallback); err == nil && normalized != "" {
+		fallback = normalized
+	} else {
+		fallback = strings.TrimSpace(fallback)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c := &channel{
-		key:        key,
-		fallback:   fallback,
-		current:    fallback,
-		source:     source,
-		ttl:        DefaultTTL,
-		rejected:   map[string]time.Time{},
-		envVersion: os.Getenv(EnvName(key)),
-		envCode:    os.Getenv(EnvCodeName(key)),
+		key:      key,
+		fallback: fallback,
+		current:  fallback,
+		source:   source,
+		ttl:      DefaultTTL,
+		rejected: map[string]time.Time{},
 	}
 	for _, opt := range opts {
 		opt(c)
-	}
-	if v, err := Normalize(c.envVersion); err == nil && v != "" {
-		c.envVersion = v
-	} else {
-		c.envVersion = ""
 	}
 	m.channels[key] = c
 	m.locks[key] = &sync.Mutex{}
@@ -281,15 +282,11 @@ func (m *Manager) Code(key string) string {
 	return c.code
 }
 
+// envVersion returns the explicit override verbatim. A pinned value is the
+// operator's exact client identity, so it must not be normalized: a prerelease
+// or build suffix changes what the provider sees.
 func (m *Manager) envVersion(key string) string {
-	v := strings.TrimSpace(os.Getenv(EnvName(key)))
-	if v == "" {
-		return ""
-	}
-	if normalized, err := Normalize(v); err == nil && normalized != "" {
-		return normalized
-	}
-	return v
+	return strings.TrimSpace(os.Getenv(EnvName(key)))
 }
 
 // Code is the Default manager shortcut.
@@ -313,18 +310,21 @@ func (m *Manager) WarmAsync(key string) {
 		return
 	}
 	key = NormalizeKey(key)
+	now := time.Now()
 	m.mu.Lock()
 	c, ok := m.channels[key]
 	if !ok || c.source == nil || m.envVersion(key) != "" {
 		m.mu.Unlock()
 		return
 	}
-	ttl := c.ttl
-	fresh := !c.checkedAt.IsZero() && time.Since(c.checkedAt) < ttl
-	m.mu.Unlock()
-	if fresh {
+	if now.Before(c.nextCheck) {
+		m.mu.Unlock()
 		return
 	}
+	// Reserve the slot so a burst of catalog requests starts one feed read, not
+	// one per request. Refresh replaces this with the real success/failure time.
+	c.nextCheck = now.Add(c.ttl)
+	m.mu.Unlock()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -361,17 +361,74 @@ func (m *Manager) Refresh(ctx context.Context, key string) error {
 	c.checkedAt = now
 	if err != nil {
 		c.lastErr = err.Error()
+		c.nextCheck = now.Add(FailureRetry)
 		return err
 	}
-	c.lastErr = ""
-	if info.Code != "" && c.code == "" {
-		c.code = strings.TrimSpace(info.Code)
+	v, normalizeErr := Normalize(info.Version)
+	if normalizeErr != nil || v == "" {
+		c.lastErr = fmt.Sprintf("feed returned invalid version %q", info.Version)
+		c.nextCheck = now.Add(FailureRetry)
+		return fmt.Errorf("versionfeed: channel %q feed returned invalid version %q", key, info.Version)
 	}
-	if newerThan(info.Version, c.current) && !c.isRejected(info.Version, now) {
-		c.current = info.Version
+	c.lastErr = ""
+	c.nextCheck = now.Add(c.ttl)
+	if isPrerelease(info.Version) {
+		// latest tags occasionally point at a preview build. Normalize would drop
+		// the suffix and promote the preview as a stable release, so skip it.
+		return nil
+	}
+	if code := strings.TrimSpace(info.Code); code != "" {
+		c.code = code
+	}
+	if newerThan(v, c.current) && !c.isRejected(v, now) {
+		c.current = v
+		c.verified = ""
 	}
 	return nil
 }
+
+// MarkVerified records that a discovered version produced an acceptable
+// catalog. Callers use it to skip an expensive comparison on later refreshes.
+func (m *Manager) MarkVerified(key, version string) {
+	if m == nil {
+		return
+	}
+	key = NormalizeKey(key)
+	v, err := Normalize(version)
+	if err != nil || v == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.channels[key]
+	if !ok || m.envVersion(key) != "" {
+		return
+	}
+	c.verified = v
+}
+
+// IsVerified reports whether version already passed the caller's catalog
+// quality check.
+func (m *Manager) IsVerified(key, version string) bool {
+	if m == nil {
+		return false
+	}
+	key = NormalizeKey(key)
+	v, err := Normalize(version)
+	if err != nil || v == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.channels[key]
+	return ok && c.verified == v
+}
+
+// MarkVerified is the Default manager shortcut.
+func MarkVerified(key, version string) { Default.MarkVerified(key, version) }
+
+// IsVerified is the Default manager shortcut.
+func IsVerified(key, version string) bool { return Default.IsVerified(key, version) }
 
 // ReportCatalogResult records whether a provider catalog request using v
 // succeeded. A failed auto-discovered candidate is rejected so subsequent
@@ -404,6 +461,9 @@ func (m *Manager) ReportCatalogResult(key, version string, ok bool) {
 		return
 	}
 	c.rejected[v] = now.Add(FailureTTL)
+	if c.verified == v {
+		c.verified = ""
+	}
 	if c.current == v {
 		c.current = c.fallback
 	}
@@ -421,11 +481,12 @@ type Status struct {
 	Current   string    `json:"current"`
 	Code      string    `json:"code,omitempty"`
 	Explicit  bool      `json:"explicit"`
+	Verified  bool      `json:"verified"`
 	CheckedAt time.Time `json:"checked_at,omitempty"`
 	LastError string    `json:"last_error,omitempty"`
 }
 
-// Snapshot returns channel state.
+// Snapshot returns channel state in a stable key order.
 func (m *Manager) Snapshot() []Status {
 	if m == nil {
 		return nil
@@ -440,10 +501,12 @@ func (m *Manager) Snapshot() []Status {
 			Current:   c.current,
 			Code:      c.code,
 			Explicit:  m.envVersion(c.key) != "",
+			Verified:  c.verified == c.current && c.verified != "",
 			CheckedAt: c.checkedAt,
 			LastError: c.lastErr,
 		})
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out
 }
 
@@ -459,7 +522,13 @@ func (c *channel) isRejected(v string, now time.Time) bool {
 	return true
 }
 
-var semverRe = regexp.MustCompile(`^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$`)
+var semverRe = regexp.MustCompile(`^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$`)
+
+// isPrerelease reports a semver prerelease suffix (a dash after the numeric
+// core). Build metadata (`+sha`) is not a prerelease.
+func isPrerelease(v string) bool {
+	return strings.Contains(strings.TrimSpace(v), "-")
+}
 
 // Normalize trims a leading v and build/prerelease suffix for comparison while
 // preserving the numeric core. Returns an error for unparseable feeds.
