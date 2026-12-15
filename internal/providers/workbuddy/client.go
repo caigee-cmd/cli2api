@@ -438,29 +438,41 @@ func (c *Client) Models(ctx context.Context, accountID string) ([]providers.Mode
 	channel := catalogVersionChannel(credential.IsGlobal())
 	version := versionfeed.Get(channel)
 	versionfeed.WarmAsync(channel)
-	body, status, err := c.fetchProductConfig(ctx, accountID, credential, version)
-	candidateFailed := err != nil || status >= 300
-	if candidateFailed && version != CLIVersion && !versionfeed.Default.IsExplicit(channel) {
-		// Retry the pinned CLI UA once. A successful fallback is the signal
-		// that the discovered UA is bad; otherwise preserve the first result
-		// and do not reject the release for auth/network failures.
-		fallbackBody, fallbackStatus, fallbackErr := c.fetchProductConfig(ctx, accountID, credential, CLIVersion)
-		if fallbackErr == nil && fallbackStatus < 300 {
+	fetchModels := func(cliVersion string) ([]providers.ModelInfo, error) {
+		body, status, requestErr := c.fetchProductConfig(ctx, accountID, credential, cliVersion)
+		if requestErr != nil {
+			return nil, requestErr
+		}
+		if status >= 300 {
+			return nil, fmt.Errorf("models status=%d: %s", status, catalogErrorBody(body))
+		}
+		return parseProductConfig(body)
+	}
+
+	models, err := fetchModels(version)
+	if err != nil && version != CLIVersion && !versionfeed.Default.IsExplicit(channel) {
+		// Retry the pinned CLI UA once. A fully parsed fallback catalog is the
+		// signal that the discovered UA is bad; if both fail (auth, network,
+		// account entitlement), do not cool down the candidate release.
+		fallbackModels, fallbackErr := fetchModels(CLIVersion)
+		if fallbackErr == nil {
 			versionfeed.ReportCatalogResult(channel, version, false)
 			versionfeed.ReportCatalogResult(channel, CLIVersion, true)
-			body, status, err = fallbackBody, fallbackStatus, nil
+			models, err = fallbackModels, nil
 		} else {
-			body, status, err = fallbackBody, fallbackStatus, fallbackErr
+			err = fallbackErr
 		}
-	} else if !candidateFailed {
+	} else if err == nil {
 		versionfeed.ReportCatalogResult(channel, version, true)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if status >= 300 {
-		return nil, fmt.Errorf("models status=%d: %s", status, catalogErrorBody(body))
-	}
+	c.rememberCatalog(models)
+	return models, nil
+}
+
+func parseProductConfig(body []byte) ([]providers.ModelInfo, error) {
 	var env struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
@@ -509,7 +521,6 @@ func (c *Client) Models(ctx context.Context, accountID string) ([]providers.Mode
 	if len(out) == 0 {
 		return nil, fmt.Errorf("workbuddy product config returned no models")
 	}
-	c.rememberCatalog(out)
 	return out, nil
 }
 

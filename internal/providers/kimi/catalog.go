@@ -230,32 +230,34 @@ func (c *Client) fetchCatalogModels(ctx context.Context, accountID string) ([]pr
 
 	version := versionfeed.Get(versionChannel)
 	versionfeed.WarmAsync(versionChannel)
-	body, status, reqErr := c.requestModels(ctx, client, base, token, deviceID, version)
-	candidateOK := reqErr == nil && status < 300
-	if candidateOK {
-		versionfeed.ReportCatalogResult(versionChannel, version, true)
-	} else if version != ClientVersion && !versionfeed.Default.IsExplicit(versionChannel) {
-		// Retry the pinned build once. Only reject the discovered version when
-		// the fallback actually succeeds, so an expired token or network outage
-		// does not cool down a valid release.
-		fbBody, fbStatus, fbErr := c.requestModels(ctx, client, base, token, deviceID, ClientVersion)
-		if fbErr == nil && fbStatus < 300 {
+	fetchModels := func(cliVersion string) ([]providers.ModelInfo, error) {
+		body, status, requestErr := c.requestModels(ctx, client, base, token, deviceID, cliVersion)
+		if requestErr != nil {
+			return nil, requestErr
+		}
+		if status >= 300 {
+			return nil, newProviderError(status, string(body))
+		}
+		return ParseCatalogJSON(body)
+	}
+
+	models, err := fetchModels(version)
+	if err != nil && version != ClientVersion && !versionfeed.Default.IsExplicit(versionChannel) {
+		// Retry the pinned build once. A fully parsed fallback catalog is the
+		// signal that the discovered version is incompatible; if both fail
+		// (expired token, network outage, server error), do not cool it down.
+		fallbackModels, fallbackErr := fetchModels(ClientVersion)
+		if fallbackErr == nil {
 			versionfeed.ReportCatalogResult(versionChannel, version, false)
 			versionfeed.ReportCatalogResult(versionChannel, ClientVersion, true)
-			body, status, reqErr = fbBody, fbStatus, nil
-		} else {
-			body, status, reqErr = fbBody, fbStatus, fbErr
+			return fallbackModels, nil
 		}
-	} else {
-		versionfeed.ReportCatalogResult(versionChannel, version, false)
+		return nil, fallbackErr
 	}
-	if reqErr != nil {
-		return nil, reqErr
+	if err == nil {
+		versionfeed.ReportCatalogResult(versionChannel, version, true)
 	}
-	if status >= 300 {
-		return nil, newProviderError(status, string(body))
-	}
-	return ParseCatalogJSON(body)
+	return models, err
 }
 
 func (c *Client) requestModels(ctx context.Context, client *http.Client, base, token, deviceID, version string) ([]byte, int, error) {
