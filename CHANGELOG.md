@@ -3,6 +3,18 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.16 - 2026-12-15
+
+### English
+
+- A configured model alias stays callable after its target is unchecked in the available-model list. A direct request for the unchecked model is still rejected.
+- The Providers model list and the per-account models dialog no longer fold aggregation members into a synthetic `aggregation` group; every model stays listed under its own provider and region. Aggregation logical IDs remain available on the gateway `/v1/models` and in the dispatch editor.
+
+### 中文
+
+- 已设置的模型别名，在可用模型里取消勾选它指向的真实模型后仍然可以调用。直接请求被取消勾选的模型仍然会被拒绝。
+- 供应商模型列表和账号模型弹窗不再把聚合成员折叠进合成的 `aggregation` 分组，所有模型仍显示在各自的供应商与区域下；聚合逻辑模型仍可通过网关 `/v1/models` 和调度编辑器使用。
+
 ## 0.8.15 - 2026-12-14
 
 ### English
