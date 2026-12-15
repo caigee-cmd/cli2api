@@ -311,16 +311,19 @@ func (p *ProviderSettings) Update(ctx context.Context, input accounts.ProviderPo
 }
 
 // providerPolicyAllowsModel applies a provider's enabled-model list to one
-// member. An empty list means the provider is unrestricted; an alias is
-// resolved before the comparison so members can use a provider alias exactly
-// as the console model list spells it.
+// member. An empty list means the provider is unrestricted. A configured
+// alias stays allowed when its target is unchecked; a direct request for
+// that target does not.
 func providerPolicyAllowsModel(policy accounts.ProviderPolicy, model string) bool {
 	if len(policy.EnabledModels) == 0 {
 		return true
 	}
 	key := modelAllowKey(model)
 	if target := policy.ModelAliases[key]; target != "" {
-		key = modelAllowKey(target)
+		target = modelAllowKey(target)
+		if target != "" && target != "auto" && target != key {
+			return true
+		}
 	}
 	for _, enabled := range policy.EnabledModels {
 		if modelAllowKey(enabled) == key {
