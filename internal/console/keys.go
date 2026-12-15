@@ -56,6 +56,39 @@ func (h *Handler) HandleAPIKeys(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (h *Handler) HandleAPIKeyReveal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
+		return
+	}
+	var input struct {
+		ID         string `json:"id"`
+		ConsoleKey string `json:"console_key"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes)).Decode(&input); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	current := strings.TrimSpace(h.cfgProxyAPIKey())
+	if current == "" || !accounts.ConstantTimeEqual(strings.TrimSpace(input.ConsoleKey), current) {
+		writeErr(w, http.StatusForbidden, "console_key_invalid", "Console key verification failed")
+		return
+	}
+	secret, err := h.Control.Keys.Reveal(r.Context(), strings.TrimSpace(input.ID))
+	switch {
+	case errors.Is(err, accounts.ErrAPIKeyNotFound):
+		writeErr(w, http.StatusNotFound, "api_key_not_found", err.Error())
+		return
+	case errors.Is(err, accounts.ErrAPIKeySecretUnavailable):
+		writeErr(w, http.StatusConflict, "api_key_secret_unavailable", "This key was created before copy support. Create a replacement key.")
+		return
+	case err != nil:
+		writeErr(w, http.StatusInternalServerError, "api_key_reveal_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"secret": secret})
+}
+
 func (h *Handler) HandleAPIKeyByID(w http.ResponseWriter, r *http.Request) {
 	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/keys/"), "/")
 	if id == "" || strings.Contains(id, "/") {

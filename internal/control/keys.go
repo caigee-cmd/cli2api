@@ -2,13 +2,22 @@ package control
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
+	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 )
 
+const apiKeyEncryptionSecret = "api_key_encryption_key"
+
 type Keys struct {
 	store accounts.AccountStore
+
+	mu        sync.Mutex
+	cipherKey string
 }
 
 func NewKeys(store accounts.AccountStore) *Keys {
@@ -29,6 +38,33 @@ func (k *Keys) List(ctx context.Context) ([]accounts.APIKey, error) {
 	return keys, nil
 }
 
+func (k *Keys) encryptionKey(ctx context.Context) (string, error) {
+	if k == nil || k.store == nil {
+		return "", fmt.Errorf("api key store is not configured")
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.cipherKey != "" {
+		return k.cipherKey, nil
+	}
+	if existing, ok, err := k.store.GetSecret(ctx, apiKeyEncryptionSecret); err != nil {
+		return "", err
+	} else if ok && existing != "" {
+		k.cipherKey = existing
+		return existing, nil
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generate api key encryption key: %w", err)
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(raw)
+	if err := k.store.SetSecret(ctx, apiKeyEncryptionSecret, encoded); err != nil {
+		return "", err
+	}
+	k.cipherKey = encoded
+	return encoded, nil
+}
+
 func (k *Keys) Create(ctx context.Context, input accounts.CreateAPIKey) (accounts.APIKey, error) {
 	prepared, err := accounts.PrepareCreateAPIKey(input)
 	if err != nil {
@@ -38,11 +74,20 @@ func (k *Keys) Create(ctx context.Context, input accounts.CreateAPIKey) (account
 	if err != nil {
 		return accounts.APIKey{}, err
 	}
+	master, err := k.encryptionKey(ctx)
+	if err != nil {
+		return accounts.APIKey{}, err
+	}
+	ciphertext, err := accounts.EncryptAPIKeySecret(secret, master)
+	if err != nil {
+		return accounts.APIKey{}, err
+	}
 	now := time.Now().UTC()
 	stored, err := k.store.InsertAPIKey(ctx, accounts.StoredAPIKey{
 		Name:             prepared.Name,
 		Prefix:           accounts.APIKeyPrefix(secret),
 		KeyHash:          accounts.HashAPIKey(secret),
+		SecretCiphertext: ciphertext,
 		Providers:        prepared.Providers,
 		Enabled:          prepared.Enabled,
 		MaxInFlight:      prepared.MaxInFlight,
@@ -55,7 +100,28 @@ func (k *Keys) Create(ctx context.Context, input accounts.CreateAPIKey) (account
 	}
 	stored.Secret = secret
 	stored.SecretOnce = true
+	stored.Copyable = true
 	return stored, nil
+}
+
+// Reveal decrypts one stored client key. The caller must verify the console
+// key first; this method only owns the at-rest decryption.
+func (k *Keys) Reveal(ctx context.Context, id string) (string, error) {
+	if k == nil || k.store == nil {
+		return "", accounts.ErrAPIKeySecretUnavailable
+	}
+	ciphertext, ok, err := k.store.GetAPIKeySecret(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", accounts.ErrAPIKeySecretUnavailable
+	}
+	master, err := k.encryptionKey(ctx)
+	if err != nil {
+		return "", err
+	}
+	return accounts.DecryptAPIKeySecret(ciphertext, master)
 }
 
 func (k *Keys) Get(ctx context.Context, id string) (accounts.APIKey, error) {

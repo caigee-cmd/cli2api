@@ -4,7 +4,8 @@ import { copyText } from '@/lib/clipboard'
 import { useEffect, useState } from 'react'
 import { Alert, Button, Card, Checkbox, Chip, Description, Form, Input, Label, Modal, NumberField } from '@heroui/react'
 import { Copy, Key, Plus, TrashSimple, X } from '@phosphor-icons/react'
-import { createAPIKey, deleteAPIKey, fetchAPIKeys, updateAPIKey, type APIKeyInput, type APIKeyRecord } from '@/api/keys'
+import { createAPIKey, deleteAPIKey, fetchAPIKeys, revealAPIKey, updateAPIKey, type APIKeyInput, type APIKeyRecord } from '@/api/keys'
+import { ApiError } from '@/api/client'
 import { fetchProviders, type ProviderDescriptor } from '@/api/overview'
 import { BrandMark } from '@/components/BrandMark'
 import { ProviderMark } from '@/components/ProviderMark'
@@ -105,6 +106,10 @@ export function KeysPage() {
   const [editKey, setEditKey] = useState<APIKeyRecord | null>(null)
   const [revealed, setRevealed] = useState<APIKeyRecord | null>(null)
   const [copied, setCopied] = useState(false)
+  const [copyKey, setCopyKey] = useState<APIKeyRecord | null>(null)
+  const [verifySecret, setVerifySecret] = useState('')
+  const [verifyError, setVerifyError] = useState('')
+  const [verifyBusy, setVerifyBusy] = useState(false)
 
   useEffect(() => {
     void fetchProviders().then((result) => {
@@ -138,9 +143,46 @@ export function KeysPage() {
   }, [])
 
   async function copySecret(value: string) {
-    await copyText(value)
+    const ok = await copyText(value)
+    if (!ok) {
+      toast({ type: 'error', title: t('keysCopyFailed') })
+      return false
+    }
     setCopied(true)
     window.setTimeout(() => setCopied(false), 1200)
+    return true
+  }
+
+  function openCopy(key: APIKeyRecord) {
+    setCopyKey(key)
+    setVerifySecret('')
+    setVerifyError('')
+  }
+
+  async function submitCopy(event?: { preventDefault(): void }) {
+    event?.preventDefault()
+    if (!copyKey || verifyBusy) return
+    if (!verifySecret.trim()) {
+      setVerifyError(t('keysCopyVerifyRequired'))
+      return
+    }
+    setVerifyBusy(true)
+    setVerifyError('')
+    try {
+      const result = await revealAPIKey(copyKey.id, verifySecret.trim())
+      if (!(await copySecret(result.secret))) return
+      setCopyKey(null)
+      setVerifySecret('')
+      toast({ type: 'success', title: t('keysCopySuccess') })
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'console_key_invalid') {
+        setVerifyError(t('keysCopyVerifyFailed'))
+      } else {
+        setVerifyError(err instanceof Error ? err.message : String(err))
+      }
+    } finally {
+      setVerifyBusy(false)
+    }
   }
 
   async function onToggle(key: APIKeyRecord, enabled: boolean) {
@@ -215,7 +257,18 @@ export function KeysPage() {
                 </Chip>
               </Card.Header>
               <Card.Content className="space-y-2.5 px-3 pb-2.5">
-                <div className="mono w-full rounded-lg bg-surface-secondary px-3 py-2 text-body text-foreground" title={key.prefix}>{key.prefix}</div>
+                <div className="flex items-center gap-1.5">
+                  <div className="mono min-w-0 flex-1 rounded-lg bg-surface-secondary px-3 py-2 text-body text-foreground" title={key.prefix}>{key.prefix}</div>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    isIconOnly
+                    aria-label={key.copyable === false ? t('keysCopyUnavailableShort') : t('keysCopy')}
+                    onPress={() => openCopy(key)}
+                  >
+                    <Copy size={15} />
+                  </Button>
+                </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {(key.providers.length ? key.providers : ['all']).map((entry) => (
                     <Chip key={entry} size="sm" variant="soft">
@@ -312,6 +365,69 @@ export function KeysPage() {
                   <Copy size={14} />{copied ? t('copied') : t('copy')}
                 </Button>
               </Modal.Footer>
+            </Modal.Dialog>
+          </Modal.Container>
+        </Modal.Backdrop>
+      </Modal.Root>
+
+    <Modal.Root isOpen={Boolean(copyKey)} onOpenChange={(open: boolean) => { if (!open && !verifyBusy) { setCopyKey(null); setVerifySecret('') } }}>
+        <Modal.Backdrop variant="blur">
+          <Modal.Container placement="center" size="sm">
+            <Modal.Dialog>
+              <Form onSubmit={submitCopy}>
+                <Modal.Header className="items-start justify-between gap-4 px-6 pt-6">
+                  <div>
+                    <Modal.Heading className="text-section font-semibold">{t('keysCopyTitle')}</Modal.Heading>
+                    <p className="mt-1.5 text-body leading-6 text-muted">{t('keysCopyHint')}</p>
+                  </div>
+                  <Modal.CloseTrigger isDisabled={verifyBusy} aria-label={t('close')} className="grid size-9 place-items-center rounded-lg text-muted hover:bg-surface-secondary"><X size={18} /></Modal.CloseTrigger>
+                </Modal.Header>
+                <Modal.Body className="space-y-4 px-6 pb-2 pt-1">
+                  {copyKey?.copyable === false ? (
+                    <Alert status="warning">
+                      <Alert.Indicator />
+                      <Alert.Content>
+                        <Alert.Title>{t('keysCopyUnavailable')}</Alert.Title>
+                        <Alert.Description>{t('keysCopyUnavailableHint')}</Alert.Description>
+                      </Alert.Content>
+                    </Alert>
+                  ) : null}
+                  <div className="mono break-all rounded-lg bg-surface-secondary px-3 py-2.5 text-body">{copyKey?.prefix}</div>
+                  <FormRow label={t('keysCopyVerify')} hint={t('keysCopyVerifyHint')}>
+                    <Input
+                      type="password"
+                      autoComplete="current-password"
+                      value={verifySecret}
+                      onChange={(event) => setVerifySecret(event.target.value)}
+                      placeholder={t('keysCopyVerifyPh')}
+                      aria-label={t('keysCopyVerify')}
+                      disabled={verifyBusy || copyKey?.copyable === false}
+                    />
+                  </FormRow>
+                  {verifyError ? (
+                    <Alert status="danger">
+                      <Alert.Indicator />
+                      <Alert.Content><Alert.Title>{verifyError}</Alert.Title></Alert.Content>
+                    </Alert>
+                  ) : null}
+                </Modal.Body>
+                <Modal.Footer className="justify-end">
+                  <Button variant="ghost" isDisabled={verifyBusy} onPress={() => setCopyKey(null)}>{t('cancel')}</Button>
+                  {copyKey?.copyable === false ? (
+                    <Button onPress={() => { setCopyKey(null); setCreateOpen(true) }}>
+                      <Plus size={14} />{t('keysCreate')}
+                    </Button>
+                  ) : (
+                    <Button
+                      type="submit"
+                      isPending={verifyBusy}
+                      isDisabled={!verifySecret.trim()}
+                    >
+                      <Copy size={14} />{t('keysCopyVerifyAction')}
+                    </Button>
+                  )}
+                </Modal.Footer>
+              </Form>
             </Modal.Dialog>
           </Modal.Container>
         </Modal.Backdrop>
