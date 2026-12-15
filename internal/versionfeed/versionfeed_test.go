@@ -1,0 +1,110 @@
+package versionfeed
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestNormalizeAndNewerThan(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want bool
+	}{
+		{"2.10.0", "2.4.0", true},
+		{"v2.191.3", "2.176.0", true},
+		{"1.96.0", "1.96.2", false},
+		{"1.2", "1.1.9", true},
+		{"2.0.0-beta.1", "2.0.0", false}, // prerelease core equal, suffix dropped
+	}
+	for _, tc := range cases {
+		if got := newerThan(tc.a, tc.b); got != tc.want {
+			t.Errorf("newerThan(%q,%q)=%v want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+	if _, err := Normalize("not-a-version"); err == nil {
+		t.Fatal("expected invalid version error")
+	}
+}
+
+func TestGetFallbackEnvOverrideAndReject(t *testing.T) {
+	t.Setenv("CLI2API_TEST_PROVIDER_VERSION", "9.9.9")
+	m := New()
+	m.Register("test-provider", "1.0.0", nil)
+	if got := m.Get("test-provider"); got != "9.9.9" {
+		t.Fatalf("env override = %q", got)
+	}
+	if !m.IsExplicit("test-provider") {
+		t.Fatal("expected explicit pin")
+	}
+
+	t.Setenv("CLI2API_TEST_PROVIDER_VERSION", "")
+	m2 := New()
+	m2.Register("test-provider", "1.0.0", nil)
+	if got := m2.Get("test-provider"); got != "1.0.0" {
+		t.Fatalf("fallback = %q", got)
+	}
+	m2.ReportCatalogResult("test-provider", "2.0.0", true)
+	if got := m2.Get("test-provider"); got != "2.0.0" {
+		t.Fatalf("success promotion = %q", got)
+	}
+	m2.ReportCatalogResult("test-provider", "2.0.0", false)
+	if got := m2.Get("test-provider"); got != "1.0.0" {
+		t.Fatalf("rejected candidate should return fallback, got %q", got)
+	}
+}
+
+func TestRejectedCooldownExpires(t *testing.T) {
+	m := New()
+	m.Register("k", "1.0.0", nil)
+	m.mu.Lock()
+	c := m.channels["k"]
+	c.rejected["2.0.0"] = time.Now().Add(-time.Minute)
+	m.mu.Unlock()
+	if got := m.Get("k"); got != "1.0.0" {
+		t.Fatalf("expired rejection should be cleared and fallback used, got %q", got)
+	}
+}
+
+func TestNPMFeedRefreshMonotonic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"version":"2.10.0"}`))
+	}))
+	defer srv.Close()
+
+	src := NPMSource{Package: "@scope/kimi", BaseURL: srv.URL, Client: srv.Client()}
+	if info, err := src.Latest(context.Background()); err != nil || info.Version != "2.10.0" {
+		t.Fatalf("npm source = %+v, %v", info, err)
+	}
+
+	m := New()
+	m.Register("kimi", "2.4.0", src)
+	if err := m.Refresh(context.Background(), "kimi"); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Get("kimi"); got != "2.10.0" {
+		t.Fatalf("refreshed version = %q", got)
+	}
+
+	// Older feed must not move current backwards.
+	m.Register("kimi-old", "2.4.0", SourceFunc(func(ctx context.Context) (VersionInfo, error) {
+		return VersionInfo{Version: "2.0.0"}, nil
+	}))
+	if err := m.Refresh(context.Background(), "kimi-old"); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Get("kimi-old"); got != "2.4.0" {
+		t.Fatalf("older feed must not downgrade, got %q", got)
+	}
+}
+
+func TestEnvNames(t *testing.T) {
+	if got := EnvName("workbuddy-cn"); got != "CLI2API_WORKBUDDY_CN_VERSION" {
+		t.Fatal(got)
+	}
+	if got := EnvCodeName("trae_global"); got != "CLI2API_TRAE_GLOBAL_CODE" {
+		t.Fatal(got)
+	}
+}

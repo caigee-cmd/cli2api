@@ -19,7 +19,38 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
+	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
+
+const (
+	versionChannelCN     = "workbuddy-cn"
+	versionChannelGlobal = "workbuddy-global"
+)
+
+var cliUAVersionPattern = regexp.MustCompile(`(CLI/)[^\s]+`)
+
+func init() {
+	source := versionfeed.NPMSource{Package: "@tencent-ai/codebuddy-code"}
+	versionfeed.Register(versionChannelCN, CLIVersion, source)
+	versionfeed.Register(versionChannelGlobal, CLIVersion, source)
+}
+
+func catalogVersionChannel(global bool) string {
+	if global {
+		return versionChannelGlobal
+	}
+	return versionChannelCN
+}
+
+// withCLIVersion replaces only the CLI token in a desktop/daemon User-Agent.
+// The desktop build segment and X-Client-Version intentionally stay on the
+// tested constants because the catalog can vary by UA channel.
+func withCLIVersion(userAgent, version string) string {
+	if strings.TrimSpace(version) == "" || !cliUAVersionPattern.MatchString(userAgent) {
+		return userAgent
+	}
+	return cliUAVersionPattern.ReplaceAllString(userAgent, "${1}"+version)
+}
 
 // Store is the persistence surface the adapter needs. It matches
 // the SQLite store without importing the concrete type.
@@ -387,15 +418,43 @@ func (c *Client) Refresh(ctx context.Context, accountID string, credential Crede
 // is an explicit error; there is no static fallback list. This intentionally
 // mirrors the WorkBuddy desktop dropdown source rather than
 // /v2/enterprises/personal/models, which can omit IDE-visible ids.
+func (c *Client) fetchProductConfig(ctx context.Context, accountID string, credential Credential, cliVersion string) ([]byte, int, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, catalogTimeout)
+	defer cancel()
+	return c.do(requestCtx, accountID, http.MethodGet, credential.ChatBase()+credential.productConfigPath(), nil,
+		func(h http.Header) {
+			SetCatalogHeaders(h, credential)
+			if cliVersion != "" {
+				h.Set("User-Agent", withCLIVersion(h.Get("User-Agent"), cliVersion))
+			}
+		})
+}
+
 func (c *Client) Models(ctx context.Context, accountID string) ([]providers.ModelInfo, error) {
 	credential, err := c.resolvedCredential(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
-	defer cancel()
-	body, status, err := c.do(ctx, accountID, http.MethodGet, credential.ChatBase()+credential.productConfigPath(), nil,
-		func(h http.Header) { SetCatalogHeaders(h, credential) })
+	channel := catalogVersionChannel(credential.IsGlobal())
+	version := versionfeed.Get(channel)
+	versionfeed.WarmAsync(channel)
+	body, status, err := c.fetchProductConfig(ctx, accountID, credential, version)
+	candidateFailed := err != nil || status >= 300
+	if candidateFailed && version != CLIVersion && !versionfeed.Default.IsExplicit(channel) {
+		// Retry the pinned CLI UA once. A successful fallback is the signal
+		// that the discovered UA is bad; otherwise preserve the first result
+		// and do not reject the release for auth/network failures.
+		fallbackBody, fallbackStatus, fallbackErr := c.fetchProductConfig(ctx, accountID, credential, CLIVersion)
+		if fallbackErr == nil && fallbackStatus < 300 {
+			versionfeed.ReportCatalogResult(channel, version, false)
+			versionfeed.ReportCatalogResult(channel, CLIVersion, true)
+			body, status, err = fallbackBody, fallbackStatus, nil
+		} else {
+			body, status, err = fallbackBody, fallbackStatus, fallbackErr
+		}
+	} else if !candidateFailed {
+		versionfeed.ReportCatalogResult(channel, version, true)
+	}
 	if err != nil {
 		return nil, err
 	}
