@@ -300,8 +300,9 @@ type AccountModelAllow struct {
 	Models   []string
 	ModelsAt time.Time
 	// Aliases maps a client-facing canonical name onto the canonical catalog
-	// model this account rewrites it to. The public list keeps an alias only
-	// when some granted account both defines it and may serve its target.
+	// model this account rewrites it to. A configured alias stays on the public
+	// list even when its target is absent from the available-model selection;
+	// the selection still gates a direct request for that target.
 	Aliases map[string]string
 	// ProvenModels are models this account has actually served. They stay
 	// discoverable when the provider's next catalog snapshot is incomplete.
@@ -316,8 +317,8 @@ type AccountModelAllow struct {
 // An empty account list keeps the catalog unchanged: tests and a pool that has
 // not reported routing yet must not blank /v1/models. A model stays listed when
 // any granted account can serve it — either because that account is
-// unrestricted, or because the model (or an alias that rewrites to it) is in
-// its enabled set. Region-qualified entries ("workbuddy-cn/…") only consult
+// unrestricted, because the model is in its enabled set, or because the name
+// is an alias the account configured. Region-qualified entries ("workbuddy-cn/…") only consult
 // accounts of that region; a merged entry stays when any of its regions has a
 // serving account.
 func ModelServedByAccounts(entry map[string]any, identity auth.Identity, pool []AccountModelAllow) bool {
@@ -470,7 +471,9 @@ func ExpandModelAliases(models []map[string]any, pool []AccountModelAllow) []map
 			if existing[aliasKey] {
 				continue
 			}
-			if !accountServesModel(account, targetKey) {
+			// The alias is published from the operator's mapping. Unchecking
+			// the target must not drop the name the client is meant to call.
+			if !accountServesModel(account, aliasKey) {
 				continue
 			}
 			base := byTarget[provider+"@"+targetKey]
@@ -672,7 +675,7 @@ func AggregateModelEntries(models []map[string]any, identity auth.Identity, pool
 			if aliasKey == "" || aliasKey == "auto" || targetKey == "" || targetKey == "auto" || aliasKey == targetKey {
 				continue
 			}
-			if realIDs[aliasKey] || seen[aliasKey] || !accountServesModel(account, targetKey) {
+			if realIDs[aliasKey] || seen[aliasKey] || !accountServesModel(account, aliasKey) {
 				continue
 			}
 			base := aliasBaseEntry(byTarget[targetKey], provider, account.Region)
@@ -753,25 +756,48 @@ func accountServesRegion(accountRegion string, entryRegions []string) bool {
 }
 
 func accountServesModel(account AccountModelAllow, modelKey string) bool {
+	if !account.ModelsRestricted {
+		return true
+	}
 	target, hasAlias := account.Aliases[modelKey]
 	if hasAlias && strings.TrimSpace(target) != "" {
 		targetID := accounts.CanonicalModelID(target)
-		// Follow an alias only when this account can really serve its target.
-		// A dangling target must not hide the native id the catalog advertises.
-		if accountCanServeID(account, targetID) {
-			modelKey = targetID
+		// A configured alias stays listed after its target is unchecked, but
+		// only when this account's catalog really contains that target. A
+		// dangling alias must not keep a native id the account cannot serve.
+		if targetID != "" && targetID != "auto" && targetID != accounts.CanonicalModelID(modelKey) && aliasTargetExists(account, targetID) {
+			return true
 		}
-	}
-	if !account.ModelsRestricted {
-		return true
 	}
 	return accountCanServeID(account, modelKey)
 }
 
+// aliasTargetExists reports whether the catalog snapshot actually contains
+// the alias target. An unknown snapshot stays fail-open, matching routing;
+// a known snapshot that lacks the target is a dangling alias.
+func aliasTargetExists(account AccountModelAllow, targetID string) bool {
+	if account.Models == nil {
+		return true
+	}
+	for _, model := range account.Models {
+		if accounts.CanonicalModelID(model) == targetID {
+			return true
+		}
+	}
+	for _, proven := range account.ProvenModels {
+		if accounts.CanonicalModelID(proven) == targetID {
+			return true
+		}
+	}
+	return false
+}
+
 // accountCanServeID is the model-list counterpart of the executor's catalog
-// check. A restricted account is limited by its enabled/proven sets; an
-// unrestricted account with an unknown (nil) snapshot stays fail-open, while a
-// known snapshot has to contain the id or a previous success to prove it.
+// check. A restricted account serves only its enabled list: owning a model
+// in the catalog snapshot is not the same as the operator leaving it
+// checked. An unrestricted account with an unknown (nil) snapshot stays
+// fail-open, while a known snapshot has to contain the id or a previous
+// success to prove it.
 func accountCanServeID(account AccountModelAllow, id string) bool {
 	if id == "" {
 		return false
@@ -782,9 +808,10 @@ func accountCanServeID(account AccountModelAllow, id string) bool {
 				return true
 			}
 		}
+		return false
 	}
 	if account.Models == nil {
-		return !account.ModelsRestricted
+		return true
 	}
 	for _, model := range account.Models {
 		if accounts.CanonicalModelID(model) == id {

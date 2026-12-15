@@ -236,9 +236,11 @@ func TestFilterModelsByAccountAllowDropsModelsNoGrantedAccountServes(t *testing.
 		t.Fatalf("qoder key filtered=%v", filtered)
 	}
 
-	// An alias stays visible only when its target is one this account may serve.
+	// An alias stays visible even when its target is not in the enabled list.
+	// A direct request for that target does not.
 	aliased := []AccountModelAllow{{
 		Provider: "qoder", Region: "global", ModelsRestricted: true,
+		Models:        []string{"glm-5.2", "kimi-k2.6"},
 		EnabledModels: []string{"glm-5.2"}, Aliases: map[string]string{"my-glm": "glm-5.2", "my-kimi": "kimi-k2.6"},
 	}}
 	withAlias := append(models, map[string]any{"id": "my-glm", "provider": "qoder", "regions": []string{"global"}})
@@ -249,7 +251,7 @@ func TestFilterModelsByAccountAllowDropsModelsNoGrantedAccountServes(t *testing.
 		id, _ := model["id"].(string)
 		got[id] = true
 	}
-	if !got["glm-5.2"] || !got["my-glm"] || got["my-kimi"] || got["kimi-k2.6"] {
+	if !got["glm-5.2"] || !got["my-glm"] || !got["my-kimi"] || got["kimi-k2.6"] {
 		t.Fatalf("alias filtered=%v", got)
 	}
 
@@ -352,8 +354,8 @@ func TestExpandModelAliasesAddsPublicAlias(t *testing.T) {
 		{"id": "kimi-k2.5", "provider": "workbuddy", "regions": []string{"cn"}, "native_model": "kimi-native-w"},
 	}
 	pool := []AccountModelAllow{
-		{Provider: "qoder", Region: "global", ModelsRestricted: true, EnabledModels: []string{"kimi-k2.6"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.6"}},
-		{Provider: "workbuddy", Region: "cn", ModelsRestricted: true, EnabledModels: []string{"kimi-k2.5"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.5"}},
+		{Provider: "qoder", Region: "global", ModelsRestricted: true, Models: []string{"kimi-k2.6"}, EnabledModels: []string{"kimi-k2.6"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.6"}},
+		{Provider: "workbuddy", Region: "cn", ModelsRestricted: true, Models: []string{"kimi-k2.5"}, EnabledModels: []string{"kimi-k2.5"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.5"}},
 	}
 	got := ExpandModelAliases(models, pool)
 	if len(got) != 4 {
@@ -387,13 +389,24 @@ func TestExpandModelAliasesAddsPublicAlias(t *testing.T) {
 	if n := len(ExpandModelAliases(withReal, pool)); n != 3 {
 		t.Fatalf("real id did not win: %d", n)
 	}
-	// A disabled target contributes no public alias.
-	disabled := []AccountModelAllow{{
+	// Unchecking the target does not hide an alias the operator configured.
+	unchecked := []AccountModelAllow{{
 		Provider: "qoder", Region: "global", ModelsRestricted: true,
+		Models:        []string{"kimi-k2.6", "other"},
 		EnabledModels: []string{"other"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.6"},
 	}}
-	if n := len(ExpandModelAliases(models, disabled)); n != 2 {
-		t.Fatalf("disabled target expanded: %d", n)
+	expanded := ExpandModelAliases(models, unchecked)
+	if n := len(expanded); n != 3 {
+		t.Fatalf("unchecked target hid alias: %d", n)
+	}
+	stillVisible := FilterModelsByAccountAllow(expanded, auth.Identity{Kind: auth.KindKey, AllowedProviders: []string{"qoder"}}, unchecked)
+	visibleIDs := map[string]bool{}
+	for _, entry := range stillVisible {
+		id, _ := entry["id"].(string)
+		visibleIDs[id] = true
+	}
+	if !visibleIDs["kimi-k3"] || visibleIDs["kimi-k2.6"] {
+		t.Fatalf("unchecked target visibility=%v", visibleIDs)
 	}
 }
 
@@ -403,8 +416,8 @@ func TestAggregateModelEntriesFoldsProviderAliases(t *testing.T) {
 		{"id": "kimi-k2.5", "provider": "workbuddy", "regions": []string{"cn"}, "native_model": "kimi-native-w"},
 	}
 	pool := []AccountModelAllow{
-		{Provider: "qoder", Region: "global", ModelsRestricted: true, EnabledModels: []string{"kimi-k2.6"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.6"}},
-		{Provider: "workbuddy", Region: "cn", ModelsRestricted: true, EnabledModels: []string{"kimi-k2.5"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.5"}},
+		{Provider: "qoder", Region: "global", ModelsRestricted: true, Models: []string{"kimi-k2.6"}, EnabledModels: []string{"kimi-k2.6"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.6"}},
+		{Provider: "workbuddy", Region: "cn", ModelsRestricted: true, Models: []string{"kimi-k2.5"}, EnabledModels: []string{"kimi-k2.5"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.5"}},
 	}
 	identity := auth.Identity{Kind: auth.KindKey, ModelAggregation: true}
 	visible := FilterModelsForIdentity(identity, FilterModelsByAccountAllow(ExpandModelAliases(models, pool), identity, pool))
