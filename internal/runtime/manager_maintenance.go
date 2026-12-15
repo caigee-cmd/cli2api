@@ -408,6 +408,12 @@ func (manager *Manager) refreshCheckinQuota(ctx context.Context, accountID strin
 	if ctx.Err() != nil {
 		return
 	}
+	// A successful claim (or same-day replay) proves the stored session still
+	// works. Refresh the model snapshot as well, so the console "catalog stale"
+	// state clears as part of check-in itself — including bulk and scheduled
+	// passes that never run the browser's per-account force refresh. A failed
+	// catalog fetch leaves ModelsAt untouched and the stale chip in place.
+	defer manager.refreshCheckinCatalog(ctx, accountID)
 	account, err := manager.store.Get(ctx, accountID)
 	if err != nil {
 		return
@@ -429,6 +435,20 @@ func (manager *Manager) refreshCheckinQuota(ctx context.Context, accountID strin
 	} else if workerURL, found := manager.AccountURL(accountID); found {
 		manager.fetchQuota(ctx, accountID, workerURL, true)
 	}
+}
+
+// refreshCheckinCatalog updates the in-memory catalog timestamp after a
+// check-in. It reuses the normal discovery path and never synthesizes models:
+// an upstream error simply does not advance ModelsAt.
+func (manager *Manager) refreshCheckinCatalog(ctx context.Context, accountID string) {
+	if manager == nil || manager.pool == nil || ctx.Err() != nil {
+		return
+	}
+	item, ok := manager.pool.ByID(accountID)
+	if !ok {
+		return
+	}
+	manager.fetchAccountModels(ctx, item)
 }
 
 // refreshQoderQuota pulls the real upstream OpenAPI quota (which includes the
