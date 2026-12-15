@@ -18,6 +18,9 @@ func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 	if h != nil && h.FilterModels != nil {
 		models = h.FilterModels(r, models)
 	}
+	// Gateway lists are always region-merged; collapse residual same-id
+	// proven/alias duplicates before aggregation and prefix rewriting.
+	models = control.DedupeModelEntries(models, false)
 	if h != nil && h.DecorateModels != nil {
 		models = h.DecorateModels(r, models)
 	}

@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 
@@ -393,7 +394,10 @@ func EnsureProvenModels(models []map[string]any, pool []AccountModelAllow) []map
 			continue
 		}
 		for _, model := range account.ProvenModels {
-			key := accounts.CanonicalModelID(model)
+			// Match catalog ids with modelAllowKey, not a bare canonicalization:
+			// proven ids can carry a provider prefix ("workbuddy-cn/deepseek-x")
+			// while the catalog row exposes only the public id.
+			key := modelAllowKey(model)
 			if key == "" || key == "auto" {
 				continue
 			}
@@ -458,8 +462,8 @@ func ExpandModelAliases(models []map[string]any, pool []AccountModelAllow) []map
 			continue
 		}
 		for alias, target := range account.Aliases {
-			aliasKey := accounts.CanonicalModelID(alias)
-			targetKey := accounts.CanonicalModelID(target)
+			aliasKey := modelAllowKey(alias)
+			targetKey := modelAllowKey(target)
 			if aliasKey == "" || aliasKey == "auto" || targetKey == "" || targetKey == "auto" || aliasKey == targetKey {
 				continue
 			}
@@ -497,6 +501,141 @@ func ExpandModelAliases(models []map[string]any, pool []AccountModelAllow) []map
 	return out
 }
 
+// DedupeModelEntries is the final console/gateway list normalization. The
+// catalog source already merges live upstream rows by public id, but proven
+// fallback expansion, alias clones, cached snapshots and per-region fetches can
+// still leave two maps advertising the same provider, region and public id
+// (for example a live WorkBuddy row and a proven copy of a dated SKU).
+//
+// In merge mode rows for the same provider+id collapse across regions and their
+// region lists are unioned. In expand mode one row per region is intentional, so
+// the region stays part of the key. A real catalog row wins over an explicit
+// alias clone, which wins over a proven-only fallback; capabilities and
+// pricing fold with the same conservative rules as cross-account merges.
+func DedupeModelEntries(models []map[string]any, expandRegions bool) []map[string]any {
+	if len(models) < 2 {
+		return models
+	}
+	indexByKey := make(map[string]int, len(models))
+	out := make([]map[string]any, 0, len(models))
+	for _, entry := range models {
+		if entry == nil {
+			continue
+		}
+		id, _ := entry["id"].(string)
+		keyID := modelAllowKey(id)
+		if keyID == "" {
+			out = append(out, entry)
+			continue
+		}
+		key := modelEntryProvider(entry) + "@" + keyID
+		if expandRegions {
+			key += "@" + normalizedEntryRegionKey(entry)
+		}
+		pos, exists := indexByKey[key]
+		if !exists {
+			indexByKey[key] = len(out)
+			out = append(out, entry)
+			continue
+		}
+		base := out[pos]
+		if modelEntryRank(entry) < modelEntryRank(base) {
+			merged := entry
+			mergeDuplicateModelEntry(merged, base, expandRegions)
+			out[pos] = merged
+		} else {
+			mergeDuplicateModelEntry(base, entry, expandRegions)
+		}
+	}
+	return out
+}
+
+// modelEntryRank orders duplicate representatives: live catalog data first,
+// explicit alias clones next, and proven-only fallback rows last.
+func modelEntryRank(entry map[string]any) int {
+	if aliasOf, _ := entry["alias_of"].(string); strings.TrimSpace(aliasOf) != "" {
+		return 1
+	}
+	if proven, _ := entry["proven"].(bool); proven {
+		return 2
+	}
+	return 0
+}
+
+func normalizedEntryRegionKey(entry map[string]any) string {
+	regions := EntryModelRegions(entry)
+	if len(regions) == 0 {
+		return ""
+	}
+	normalized := make([]string, 0, len(regions))
+	for _, region := range regions {
+		if canonical := accounts.NormalizeRegion(region); canonical != "" {
+			normalized = append(normalized, canonical)
+		}
+	}
+	sort.Strings(normalized)
+	return strings.Join(normalized, ",")
+}
+
+func mergeDuplicateModelEntry(dst, src map[string]any, expandRegions bool) {
+	if !expandRegions {
+		for _, region := range EntryModelRegions(src) {
+			AddModelRegion(dst, region)
+		}
+		// AddModelRegion only maintains "regions"; drop a stale singular value
+		// so consumers that prefer "region" cannot read a pre-merge region.
+		if len(EntryModelRegions(dst)) > 0 {
+			delete(dst, "region")
+		}
+	}
+	// Backfill scalar identity fields from the richer duplicate.
+	for _, field := range []string{"display_name", "native_model"} {
+		if strings.TrimSpace(entryString(dst[field])) == "" {
+			if value := strings.TrimSpace(entryString(src[field])); value != "" {
+				dst[field] = value
+			}
+		}
+	}
+	MergeModelEntryCapabilities(dst, src)
+	mergeDuplicatePricing(dst, src)
+	// The surviving representative is a real row after a rank upgrade; never
+	// leave a folded fallback's synthetic markers on it.
+	if modelEntryRank(dst) == 0 {
+		delete(dst, "proven")
+		delete(dst, "alias_of")
+	}
+}
+
+func entryString(value any) string {
+	text, _ := value.(string)
+	return text
+}
+
+// mergeDuplicatePricing folds two rows for the same logical model. Unlike
+// MergeModelEntryPricing (which also merges distinct regions/accounts where a
+// missing price means "unknown pricing policy"), a proven/alias duplicate often
+// simply carries no price at all: an absent value must not erase a known one.
+// Only two explicitly different credits/free claims invalidate the field.
+func mergeDuplicatePricing(dst, src map[string]any) {
+	dstCredits := modelEntryCredits(dst)
+	srcCredits := modelEntryCredits(src)
+	switch {
+	case dstCredits != "" && srcCredits != "" && dstCredits != srcCredits:
+		delete(dst, "credits")
+		delete(dst, "free")
+	case dstCredits == "" && srcCredits != "":
+		dst["credits"] = srcCredits
+	}
+
+	dstFree, dstHasFree := modelEntryFree(dst)
+	srcFree, srcHasFree := modelEntryFree(src)
+	if dstHasFree && srcHasFree && dstFree != srcFree {
+		delete(dst, "free")
+	} else if !dstHasFree && srcHasFree {
+		dst["free"] = srcFree
+	}
+}
+
 // AggregateModelEntries is the model-list view for a key that enabled
 // cross-provider aggregation. It walks the accounts the key may reach, keeps
 // their public aliases, and folds same-name aliases from different providers
@@ -528,8 +667,8 @@ func AggregateModelEntries(models []map[string]any, identity auth.Identity, pool
 			continue
 		}
 		for alias, target := range account.Aliases {
-			aliasKey := accounts.CanonicalModelID(alias)
-			targetKey := accounts.CanonicalModelID(target)
+			aliasKey := modelAllowKey(alias)
+			targetKey := modelAllowKey(target)
 			if aliasKey == "" || aliasKey == "auto" || targetKey == "" || targetKey == "auto" || aliasKey == targetKey {
 				continue
 			}
