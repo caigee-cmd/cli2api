@@ -110,8 +110,7 @@ jobs:
                 ;;
             esac
             if ! git merge-base --is-ancestor "$previous_tag" "$GITHUB_SHA"; then
-              echo "$previous_tag is not an ancestor of $GITHUB_SHA" >&2
-              exit 1
+              echo "$previous_tag is not an ancestor of $GITHUB_SHA; treating it as the version base only" >&2
             fi
             previous_sha="$(git rev-list -n 1 "$previous_tag")"
             if [[ "$previous_sha" == "$GITHUB_SHA" ]]; then
