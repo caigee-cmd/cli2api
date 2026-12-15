@@ -29,6 +29,7 @@ type fakeStore struct {
 	checkins        map[string][]accounts.CheckinRecord
 	secrets         map[string]string
 	keys            map[string]accounts.APIKey
+	keySecrets      map[string]string
 	contexts        map[string]int
 	providerSetting accounts.ProviderModelSetting
 	backup          accounts.Backup
@@ -53,6 +54,7 @@ func newFakeStore(log *callLog) *fakeStore {
 		checkins:       map[string][]accounts.CheckinRecord{},
 		secrets:        map[string]string{},
 		keys:           map[string]accounts.APIKey{},
+		keySecrets:     map[string]string{},
 		contexts:       map[string]int{},
 	}
 }
@@ -234,12 +236,22 @@ func (s *fakeStore) InsertAPIKey(_ context.Context, key accounts.StoredAPIKey) (
 	if s.createErr != nil {
 		return accounts.APIKey{}, s.createErr
 	}
-	out := accounts.APIKey{ID: "key-1", Name: key.Name, Prefix: key.Prefix, Providers: key.Providers, Enabled: key.Enabled, MaxInFlight: key.MaxInFlight}
+	out := accounts.APIKey{ID: "key-1", Name: key.Name, Prefix: key.Prefix, Providers: key.Providers, Enabled: key.Enabled, MaxInFlight: key.MaxInFlight, Copyable: key.SecretCiphertext != ""}
 	if out.Providers == nil {
 		out.Providers = []string{}
 	}
 	s.keys[out.ID] = out
+	s.keySecrets[out.ID] = key.SecretCiphertext
 	return out, nil
+}
+
+func (s *fakeStore) GetAPIKeySecret(_ context.Context, id string) (string, bool, error) {
+	s.log.add("store.GetAPIKeySecret")
+	if _, ok := s.keys[id]; !ok {
+		return "", false, accounts.ErrAPIKeyNotFound
+	}
+	value := s.keySecrets[id]
+	return value, value != "", nil
 }
 func (s *fakeStore) ListAPIKeys(context.Context) ([]accounts.APIKey, error) {
 	s.log.add("store.ListAPIKeys")
@@ -592,21 +604,29 @@ func TestNativeImportFailureDoesNotCreateViaControl(t *testing.T) {
 	}
 }
 
-func TestKeysCreateReturnsSecretOnceAndPersistsHashOnly(t *testing.T) {
+func TestKeysCreateReturnsSecretOnceAndPersistsCiphertext(t *testing.T) {
 	svc, _, store, log := newTestServices()
 	key, err := svc.Keys.Create(context.Background(), accounts.CreateAPIKey{Name: "CI", Providers: []string{"qoder"}, Enabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if key.Secret == "" || !key.SecretOnce || key.Name != "CI" {
+	if key.Secret == "" || !key.SecretOnce || !key.Copyable || key.Name != "CI" {
 		t.Fatalf("created=%+v", key)
 	}
 	stored := store.keys[key.ID]
 	if stored.Secret != "" || stored.SecretOnce {
 		t.Fatalf("store leaked secret: %+v", stored)
 	}
-	if got := log.names; !equalCalls(got, []string{"store.InsertAPIKey"}) {
+	ciphertext := store.keySecrets[key.ID]
+	if ciphertext == "" || ciphertext == key.Secret {
+		t.Fatalf("ciphertext=%q secret=%q", ciphertext, key.Secret)
+	}
+	if got := log.names; !equalCalls(got, []string{"store.GetSecret", "store.SetSecret", "store.InsertAPIKey"}) {
 		t.Fatalf("calls=%v", got)
+	}
+	revealed, err := svc.Keys.Reveal(context.Background(), key.ID)
+	if err != nil || revealed != key.Secret {
+		t.Fatalf("revealed=%q err=%v", revealed, err)
 	}
 }
 

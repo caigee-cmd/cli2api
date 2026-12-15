@@ -298,6 +298,8 @@ ALTER TABLE aggregation_models ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT
 ALTER TABLE aggregation_models ADD COLUMN document TEXT NOT NULL DEFAULT '';`},
 	{filename: "036_account_no_cooldown.sql", sql: `
 ALTER TABLE accounts ADD COLUMN no_cooldown INTEGER NOT NULL DEFAULT 0;`},
+	{filename: "037_api_key_secret.sql", sql: `
+ALTER TABLE api_keys ADD COLUMN secret_ciphertext TEXT NOT NULL DEFAULT '';`},
 }
 
 const schemaMigrationsDDL = `

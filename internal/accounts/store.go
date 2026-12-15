@@ -73,6 +73,7 @@ type AccountStore interface {
 	SaveAPIKey(ctx context.Context, key StoredAPIKey) (APIKey, error)
 	ListAPIKeys(ctx context.Context) ([]APIKey, error)
 	GetAPIKey(ctx context.Context, id string) (APIKey, error)
+	GetAPIKeySecret(ctx context.Context, id string) (string, bool, error)
 	LookupAPIKey(ctx context.Context, secret string) (APIKey, bool, error)
 	DeleteAPIKey(ctx context.Context, id string) error
 	TouchAPIKey(ctx context.Context, id string) error

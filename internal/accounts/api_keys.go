@@ -21,12 +21,15 @@ type APIKey struct {
 	// ModelAggregation makes /v1/models return only the public aliases the
 	// key's granted accounts define, merged into one provider-neutral name.
 	// Routing still runs through the account pool.
-	ModelAggregation bool       `json:"model_aggregation"`
-	LastUsedAt       *time.Time `json:"last_used_at,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
-	Secret           string     `json:"secret,omitempty"`
-	SecretOnce       bool       `json:"secret_once,omitempty"`
+	ModelAggregation bool `json:"model_aggregation"`
+	// Copyable reports whether the server still holds recoverable secret
+	// material. Keys created before copy support only have a hash.
+	Copyable   bool       `json:"copyable"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+	Secret     string     `json:"secret,omitempty"`
+	SecretOnce bool       `json:"secret_once,omitempty"`
 }
 
 type CreateAPIKey struct {
@@ -50,6 +53,7 @@ type StoredAPIKey struct {
 	Name             string
 	Prefix           string
 	KeyHash          string
+	SecretCiphertext string
 	Providers        []string
 	Enabled          bool
 	MaxInFlight      int
