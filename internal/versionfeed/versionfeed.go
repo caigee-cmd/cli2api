@@ -181,11 +181,10 @@ func (m *Manager) Register(key, fallback string, source Source, opts ...Option) 
 		return
 	}
 	key = NormalizeKey(key)
-	if normalized, err := Normalize(fallback); err == nil && normalized != "" {
-		fallback = normalized
-	} else {
-		fallback = strings.TrimSpace(fallback)
-	}
+	// Keep the shipped constant verbatim: provider code compares Get against
+	// its own constant, and normalizing 1.2 to 1.2.0 here would make an
+	// identical client identity look like a different release.
+	fallback = strings.TrimSpace(fallback)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c := &channel{
@@ -456,8 +455,10 @@ func (m *Manager) ReportCatalogResult(key, version string, ok bool) {
 		}
 		return
 	}
-	// Never reject the shipped fallback: it is the recovery value.
-	if v == c.fallback {
+	// Never reject the shipped fallback: it is the recovery value. Compare the
+	// normalized forms because the shipped constant may be shorter (1.2 vs
+	// 1.2.0).
+	if fallback, err := Normalize(c.fallback); err == nil && fallback == v {
 		return
 	}
 	c.rejected[v] = now.Add(FailureTTL)
@@ -495,13 +496,19 @@ func (m *Manager) Snapshot() []Status {
 	defer m.mu.Unlock()
 	out := make([]Status, 0, len(m.channels))
 	for _, c := range m.channels {
+		verified := false
+		if c.verified != "" {
+			if current, err := Normalize(c.current); err == nil {
+				verified = current == c.verified
+			}
+		}
 		out = append(out, Status{
 			Key:       c.key,
 			Fallback:  c.fallback,
 			Current:   c.current,
 			Code:      c.code,
 			Explicit:  m.envVersion(c.key) != "",
-			Verified:  c.verified == c.current && c.verified != "",
+			Verified:  verified,
 			CheckedAt: c.checkedAt,
 			LastError: c.lastErr,
 		})

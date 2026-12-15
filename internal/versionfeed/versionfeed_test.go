@@ -206,3 +206,16 @@ func TestEnvOverrideIsVerbatim(t *testing.T) {
 		t.Fatalf("explicit override = %q, want verbatim pin", got)
 	}
 }
+
+func TestShortFallbackStaysVerbatim(t *testing.T) {
+	m := New()
+	m.Register("k", "1.2", nil)
+	if got := m.Get("k"); got != "1.2" {
+		t.Fatalf("fallback = %q, want the shipped constant", got)
+	}
+	// A failed report for the normalized form must not poison the fallback.
+	m.ReportCatalogResult("k", "1.2.0", false)
+	if got := m.Get("k"); got != "1.2" {
+		t.Fatalf("fallback after report = %q", got)
+	}
+}
