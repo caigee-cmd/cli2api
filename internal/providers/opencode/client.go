@@ -15,7 +15,18 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
+	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
+
+const versionChannel = "opencode"
+
+var pinnedVersion = strings.TrimPrefix(UserAgent, "opencode/")
+
+func init() {
+	versionfeed.Register(versionChannel, pinnedVersion, versionfeed.NPMSource{
+		Package: "opencode-ai",
+	})
+}
 
 // Store is the persistence surface this adapter needs. It never imports
 // internal/store.
@@ -183,15 +194,33 @@ func (classifier) Classify(status int, body string) providers.ClassifiedError {
 	return Classify(status, body)
 }
 
+func userAgentForVersion(version string) string {
+	version = strings.TrimSpace(version)
+	if version == "" {
+		return UserAgent
+	}
+	if strings.HasPrefix(strings.ToLower(version), "opencode/") {
+		return version
+	}
+	return "opencode/" + version
+}
+
 func userAgent() string {
 	override := strings.TrimSpace(os.Getenv(UserAgentVersionEnv))
 	if override == "" {
-		return UserAgent
+		return userAgentForVersion(pinnedVersion)
 	}
-	if strings.HasPrefix(strings.ToLower(override), "opencode/") {
-		return override
+	return userAgentForVersion(override)
+}
+
+// catalogUserAgent resolves the catalog-only UA. The legacy OPENCODE_* pin and
+// versionfeed explicit pins are treated as operator intent and never rejected.
+func catalogUserAgent() (version, agent string, explicit bool) {
+	if strings.TrimSpace(os.Getenv(UserAgentVersionEnv)) != "" {
+		return "", userAgent(), true
 	}
-	return "opencode/" + override
+	version = versionfeed.Get(versionChannel)
+	return version, userAgentForVersion(version), versionfeed.Default.IsExplicit(versionChannel)
 }
 
 // sessionID is stable for one account and one transcript so upstream prompt
