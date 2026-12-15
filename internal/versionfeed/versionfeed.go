@@ -108,11 +108,13 @@ func (s NPMSource) Latest(ctx context.Context) (VersionInfo, error) {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxFeedBody)).Decode(&doc); err != nil {
 		return VersionInfo{}, fmt.Errorf("decode npm feed %s: %w", pkg, err)
 	}
-	v, err := Normalize(doc.Version)
-	if err != nil {
+	raw := strings.TrimSpace(doc.Version)
+	if _, err := Normalize(raw); err != nil {
 		return VersionInfo{}, fmt.Errorf("npm feed %s returned invalid version %q", pkg, doc.Version)
 	}
-	return VersionInfo{Version: v}, nil
+	// Keep the raw string: Refresh needs the prerelease suffix to decide
+	// whether this is a stable release. Normalize is only a validity check.
+	return VersionInfo{Version: raw}, nil
 }
 
 func escapePackage(pkg string) string {

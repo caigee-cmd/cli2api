@@ -185,6 +185,23 @@ func TestRefreshPromotesCodeAndClearsVerification(t *testing.T) {
 	}
 }
 
+func TestNPMPrereleaseIsNotPromoted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"version":"2.5.0-beta.1"}`))
+	}))
+	defer srv.Close()
+
+	src := NPMSource{Package: "@scope/kimi", BaseURL: srv.URL, Client: srv.Client()}
+	m := New()
+	m.Register("kimi", "2.4.0", src)
+	if err := m.Refresh(context.Background(), "kimi"); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Get("kimi"); got != "2.4.0" {
+		t.Fatalf("npm prerelease must not be promoted, got %q", got)
+	}
+}
+
 func TestPrereleaseFeedIsIgnored(t *testing.T) {
 	m := New()
 	m.Register("k", "2.4.0", SourceFunc(func(ctx context.Context) (VersionInfo, error) {
