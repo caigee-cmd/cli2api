@@ -315,6 +315,32 @@ func TestRestrictedAccountOnlyServesEnabledModels(t *testing.T) {
 	}
 }
 
+// Unchecking an alias target in the available-model list must not take the
+// alias itself offline. A direct request for that target stays rejected.
+func TestAliasStaysRoutableWhenTargetIsUnchecked(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{
+		ID: "wb", Provider: "workbuddy", Region: "global",
+		Models: []string{"deepseek-v4.1-flash-intl", "deepseek-v4.1-flash"},
+		ModelAliases: map[string]string{
+			"deepseek-v4.1-flash-intl": "deepseek-v4.1-flash",
+		},
+		EnabledModels:    []string{"deepseek-v4.1-flash-intl"},
+		ModelsRestricted: true,
+	})
+
+	got, ok := p.PickRoute(RouteQuery{PublicModel: "deepseek-v4.1-flash-intl"})
+	if !ok || got.ID != "wb" {
+		t.Fatalf("alias pick = %+v ok=%v", got, ok)
+	}
+	if rewritten := AccountModelID(got, "deepseek-v4.1-flash-intl"); rewritten != "deepseek-v4.1-flash" {
+		t.Fatalf("alias rewrite = %q", rewritten)
+	}
+	if _, ok := p.PickRoute(RouteQuery{PublicModel: "deepseek-v4.1-flash"}); ok {
+		t.Fatal("unchecked target was routed directly")
+	}
+}
+
 func TestNormalizeProviderRegionAndAllowlist(t *testing.T) {
 	if got := NormalizeProviderFamily(""); got != "qoder" {
 		t.Fatalf("empty provider = %q", got)

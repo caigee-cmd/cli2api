@@ -21,6 +21,16 @@ func TestProviderPolicyAllowsAggregationModelAliasesAndAllowlist(t *testing.T) {
 			t.Fatalf("expected %q to be rejected", model)
 		}
 	}
+	uncheckedTarget := accounts.ProviderPolicy{
+		EnabledModels: []string{"glm-5.3-flash"},
+		ModelAliases:  map[string]string{"fast": "deepseek-flash"},
+	}
+	if !providerPolicyAllowsModel(uncheckedTarget, "fast") {
+		t.Fatal("an alias must stay allowed after its target is unchecked")
+	}
+	if providerPolicyAllowsModel(uncheckedTarget, "deepseek-flash") {
+		t.Fatal("unchecking a model must still reject a direct request for it")
+	}
 	if !providerPolicyAllowsModel(accounts.ProviderPolicy{}, "anything") {
 		t.Fatal("an empty enabled list must keep the provider unrestricted")
 	}

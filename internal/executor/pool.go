@@ -260,18 +260,18 @@ func itemCouldServeModel(item Item, publicModel string) bool {
 }
 
 // itemModelAllowed reports whether the requested public name is one this
-// account is permitted to serve. A restricted account matches either the
-// real model or an alias whose target is enabled.
+// account is permitted to serve. A configured alias whose target this
+// account can actually serve stays callable after that target is unchecked.
+// A dangling alias does not: the native id still has to be in the enabled
+// list, and a direct request for an unchecked model stays rejected.
 func itemModelAllowed(item Item, want string) bool {
 	if !item.ModelsRestricted {
 		return true
 	}
 	if target := strings.TrimSpace(item.ModelAliases[want]); target != "" {
 		targetID := routeModel(target)
-		// A dangling alias must not make an otherwise enabled native model
-		// look disallowed. Follow the target only when it really exists here.
 		if targetID != "" && (item.Models == nil || itemHasCatalogModel(item, targetID) || itemHasProvenModel(item, targetID)) {
-			want = targetID
+			return true
 		}
 	}
 	for _, model := range item.EnabledModels {
