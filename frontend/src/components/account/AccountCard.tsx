@@ -532,15 +532,15 @@ export function AccountCard({
                 <Button size="sm" isPending={busyKind === 'device'} onPress={() => onDeviceLogin()}><ShieldCheck size={14} />{t('startBrowserLogin')}</Button>
               )}
             </div>
-            {(account.provider === 'trae' || account.provider === 'codex' || account.provider === 'devin' || account.provider === 'kiro') && onSubmitCallback && onCallbackChange ? (
+            {(account.provider === 'trae' || account.provider === 'codex' || account.provider === 'devin' || account.provider === 'kiro' || account.provider === 'deveco') && onSubmitCallback && onCallbackChange ? (
               <div className="mt-3 space-y-2">
-                <p className="text-caption leading-4 text-muted">{t('wizardCallbackLead')}</p>
+                <p className="text-caption leading-4 text-muted">{t(account.provider === 'deveco' ? 'devecoCallbackLead' : 'wizardCallbackLead')}</p>
                 <TextArea
                   className="h-24 w-full resize-none font-mono text-caption leading-5"
                   value={callbackUrl || ''}
                   onChange={(event) => onCallbackChange(event.target.value)}
-                  placeholder={t('wizardCallbackPh')}
-                  aria-label={t('wizardCallbackPh')}
+                  placeholder={t(account.provider === 'deveco' ? 'devecoCallbackPh' : 'wizardCallbackPh')}
+                  aria-label={t(account.provider === 'deveco' ? 'devecoCallbackPh' : 'wizardCallbackPh')}
                 />
                 <Button size="sm" variant="secondary" isPending={busyKind === 'callback'} onPress={onSubmitCallback}>
                   {t('wizardSubmitCallback')}

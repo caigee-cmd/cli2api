@@ -230,8 +230,8 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   // so the wizard opens on the PAT tab instead of the browser tab.
   const hasBrowserLogin = activeOption?.descriptor.capabilities?.browser_login !== false
   const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts' || activeOption?.provider === 'freemilk' || activeOption?.provider === 'deveco'
-  const callbackLeadKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackLead' : 'wizardCallbackLead'
-  const callbackPhKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackPh' : 'wizardCallbackPh'
+  const callbackLeadKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackLead' : activeOption?.provider === 'deveco' ? 'devecoCallbackLead' : 'wizardCallbackLead'
+  const callbackPhKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackPh' : activeOption?.provider === 'deveco' ? 'devecoCallbackPh' : 'wizardCallbackPh'
   const busy = phase === 'busy' || phase === 'polling'
   const settingsLocked = Boolean(createdId.current) || busy
   const isDone = phase === 'done'

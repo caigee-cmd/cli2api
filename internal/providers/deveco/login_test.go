@@ -141,6 +141,48 @@ func TestLoginLoopbackPostFormCallback(t *testing.T) {
 	}
 }
 
+// On a deployed console the browser's redirect to 127.0.0.1:<port> never
+// reaches this process, so the operator copies the callback from DevTools.
+// CompleteLogin must accept the pasted form body (and a Copy-as-cURL block),
+// not just a query-string URL.
+func TestCompleteLoginAcceptsPastedFormAndCurl(t *testing.T) {
+	jwt := makeJWT("u-3", "paste-user", "CN", time.Now().Add(time.Hour).Unix())
+	server := loginServer(t, jwt, "CN", "true")
+	defer server.Close()
+
+	// The form body: exactly what DevTools shows as Form Data for the POST.
+	for _, tc := range []struct {
+		name   string
+		format func(secret string) string
+	}{
+		{"form body", func(secret string) string {
+			return "tempToken=temp-paste-1&siteId=1&code=" + secret
+		}},
+		{"leading question mark", func(secret string) string {
+			return "?tempToken=temp-paste-1&siteId=1&code=" + secret
+		}},
+		{"copy as curl", func(secret string) string {
+			return "curl 'http://localhost:39569/callback' \\\n  -H 'Content-Type: application/x-www-form-urlencoded' \\\n  --data-raw 'tempToken=temp-paste-1&siteId=1&code=" + secret + "'"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, store := newTestClientAt(t, server)
+			session, err := client.StartLogin(context.Background(), "acct")
+			if err != nil {
+				t.Fatalf("StartLogin: %v", err)
+			}
+			parsed, _ := url.Parse(session.AuthURL)
+			secret := parsed.Query().Get("code")
+			if err := client.CompleteLogin(context.Background(), "acct", tc.format(secret)); err != nil {
+				t.Fatalf("CompleteLogin(%s): %v", tc.name, err)
+			}
+			if _, ok := store.credentials["acct"]; !ok {
+				t.Fatalf("%s: credential should be stored", tc.name)
+			}
+		})
+	}
+}
+
 func TestLoginRejectsNonCNAccount(t *testing.T) {
 	jwt := makeJWT("u-1", "tester", "US", time.Now().Add(time.Hour).Unix())
 	server := loginServer(t, jwt, "US", "true")
