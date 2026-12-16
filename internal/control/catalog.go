@@ -27,6 +27,8 @@ type CatalogRefreshFunc func(ctx context.Context, accountIDs []string) error
 // CatalogGenerationFunc returns the Pool L0 generation for projection memo.
 type CatalogGenerationFunc func() uint64
 
+const catalogL0RetryCooldown = 30 * time.Second
+
 type catalogMemo struct {
 	generation uint64
 	models     []map[string]any
@@ -45,7 +47,9 @@ type Catalog struct {
 	memo       map[string]catalogMemo
 	syncedAt   time.Time
 	lastErr    string
-	refreshing bool
+	refreshing int
+	pendingL0  map[string]struct{}
+	l0RetryAt  map[string]time.Time
 }
 
 func NewCatalog(snapshot CatalogSnapshotFunc, refresh CatalogRefreshFunc, generation CatalogGenerationFunc) *Catalog {
@@ -166,6 +170,10 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 		return nil, nil
 	}
 	accountID = strings.TrimSpace(accountID)
+	// Read generation before snapshot: a background refresh that lands between
+	// snapshot and memo write then leaves the memo under the older generation,
+	// so it misses instead of serving a stale projection under the new one.
+	gen := c.gen()
 	snap := c.Snapshot()
 	if accountID != "" {
 		found := false
@@ -184,20 +192,30 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 		}
 	}
 	var refreshErr error
-	needRefresh := refresh || catalogNeedsL0(snap, accountID)
+	missing := accountsNeedingL0(snap, accountID)
+	// Pool-wide console reads (scheduler editor, providers) must not sit behind
+	// one slow custom /models. Kick a background fill for gaps and project
+	// whatever L0 already exists. Account-scoped and refresh=1 stay synchronous.
+	if !refresh && accountID == "" && len(missing) > 0 && c.RefreshL0 != nil {
+		c.scheduleL0Fill(missing)
+	}
+	needRefresh := refresh || (accountID != "" && len(missing) > 0)
 	if needRefresh && c.RefreshL0 != nil {
-		c.mu.Lock()
-		c.refreshing = true
-		c.mu.Unlock()
-		ids := []string{}
-		if accountID != "" {
-			ids = []string{accountID}
+		ids := refreshAccountIDs(snap, accountID, refresh)
+		if refresh || len(ids) > 0 {
+			c.mu.Lock()
+			c.refreshing++
+			c.mu.Unlock()
+			refreshErr = c.RefreshL0(context.Background(), ids)
+			c.mu.Lock()
+			c.refreshing--
+			c.mu.Unlock()
+			if refreshErr == nil {
+				c.clearL0Retry(ids)
+			}
+			gen = c.gen()
+			snap = c.Snapshot()
 		}
-		refreshErr = c.RefreshL0(context.Background(), ids)
-		c.mu.Lock()
-		c.refreshing = false
-		c.mu.Unlock()
-		snap = c.Snapshot()
 	}
 	models := ProjectModels(snap, accountID, mode)
 	if accountID != "" && len(models) == 0 && refreshErr != nil {
@@ -206,7 +224,6 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 		c.mu.Unlock()
 		return nil, refreshErr
 	}
-	gen := c.gen()
 	key := CatalogCacheKey(accountID, mode)
 	c.mu.Lock()
 	c.memo[key] = catalogMemo{generation: gen, models: CloneModelList(models)}
@@ -222,16 +239,109 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 	return CloneModelList(models), nil
 }
 
-func catalogNeedsL0(snap []AccountModelAllow, accountID string) bool {
+// scheduleL0Fill refreshes missing accounts in the background. One in-flight
+// fill per account keeps concurrent or polled page reads from stacking
+// duplicate upstream probes, and an account that failed backs off for
+// catalogL0RetryCooldown before the next automatic attempt.
+func (c *Catalog) scheduleL0Fill(missing []string) {
+	if c == nil || c.RefreshL0 == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.pendingL0 == nil {
+		c.pendingL0 = map[string]struct{}{}
+	}
+	now := time.Now()
+	ids := make([]string, 0, len(missing))
+	for _, id := range missing {
+		if id == "" {
+			continue
+		}
+		if _, busy := c.pendingL0[id]; busy {
+			continue
+		}
+		if until, ok := c.l0RetryAt[id]; ok && now.Before(until) {
+			continue
+		}
+		c.pendingL0[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	c.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	refresh := c.RefreshL0
+	snapshot := c.Snapshot
+	go func() {
+		err := refresh(context.Background(), ids)
+		stillMissing := map[string]bool{}
+		if err != nil && snapshot != nil {
+			for _, item := range snapshot() {
+				if item.Catalog == nil && item.Models == nil {
+					stillMissing[item.AccountID] = true
+				}
+			}
+		}
+		c.mu.Lock()
+		for _, id := range ids {
+			delete(c.pendingL0, id)
+			if err != nil && stillMissing[id] {
+				if c.l0RetryAt == nil {
+					c.l0RetryAt = map[string]time.Time{}
+				}
+				c.l0RetryAt[id] = time.Now().Add(catalogL0RetryCooldown)
+			} else {
+				delete(c.l0RetryAt, id)
+			}
+		}
+		c.mu.Unlock()
+	}()
+}
+
+func (c *Catalog) clearL0Retry(ids []string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.l0RetryAt) == 0 {
+		return
+	}
+	if len(ids) == 0 {
+		c.l0RetryAt = nil
+		return
+	}
+	for _, id := range ids {
+		delete(c.l0RetryAt, id)
+	}
+}
+
+// accountsNeedingL0 lists pool members that still have no L0 snapshot.
+func accountsNeedingL0(snap []AccountModelAllow, accountID string) []string {
+	ids := make([]string, 0, len(snap))
 	for _, item := range snap {
 		if accountID != "" && item.AccountID != accountID {
 			continue
 		}
 		if item.Catalog == nil && item.Models == nil {
-			return true
+			ids = append(ids, item.AccountID)
 		}
 	}
-	return false
+	return ids
+}
+
+// refreshAccountIDs chooses which accounts RefreshL0 should rewrite.
+// Force refresh of the whole pool keeps the empty-ID "all accounts" contract.
+// Lazy fills pass the explicit missing set so a single slow provider cannot
+// re-probe every ready catalog.
+func refreshAccountIDs(snap []AccountModelAllow, accountID string, force bool) []string {
+	if force {
+		if accountID != "" {
+			return []string{accountID}
+		}
+		return nil
+	}
+	return accountsNeedingL0(snap, accountID)
 }
 
 // Status reports projection sync state plus per-provider L0 health.
@@ -242,7 +352,7 @@ func (c *Catalog) Status() CatalogStatus {
 	c.mu.Lock()
 	syncedAt := c.syncedAt
 	lastErr := c.lastErr
-	refreshing := c.refreshing
+	refreshing := c.refreshing > 0 || len(c.pendingL0) > 0
 	c.mu.Unlock()
 	interval := c.Interval
 	if interval < 0 {

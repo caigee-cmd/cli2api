@@ -12,7 +12,7 @@ import {
   type AggregationPreviewAttempt,
   type AggregationRecord,
 } from '@/api/modelPools'
-import { fetchAccounts, fetchModels, fetchProviders, type ProviderDescriptor } from '@/api/overview'
+import { fetchAccounts, fetchModels, fetchProviders, watchModelsRefresh, type ProviderDescriptor } from '@/api/overview'
 import type { ModelInfo } from '@/api/types'
 import { ProviderMark } from '@/components/ProviderMark'
 import { AccountChoices } from '@/components/model-pool/AccountChoices'
@@ -130,6 +130,7 @@ export function ModelPoolEditorPage() {
     const key = isNew ? 'new' : routeId
     if (loadedKey.current === key) return
     let cancelled = false
+    let stopPoll: (() => void) | undefined
     setLoading(true)
     void (async () => {
       try {
@@ -144,6 +145,9 @@ export function ModelPoolEditorPage() {
         setAggregations(list)
         setDescriptors(providerResult.data || [])
         setModels(modelResult.data || [])
+        if (modelResult.catalog_refreshing) {
+          stopPoll = watchModelsRefresh((next) => setModels(next.data || []), undefined, 'regional', { keepMembers: true })
+        }
         setAccounts(accountResult.data || [])
         if (isNew) {
           hydrate(null)
@@ -163,7 +167,10 @@ export function ModelPoolEditorPage() {
         if (!cancelled) setLoading(false)
       }
     })()
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      stopPoll?.()
+    }
   }, [enabled, poolLoading, isNew, routeId, hydrate])
 
   const selfId = isNew ? modelId.trim().toLowerCase() : routeId

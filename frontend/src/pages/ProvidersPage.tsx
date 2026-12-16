@@ -4,7 +4,7 @@ import { ArrowClockwise, CaretRight, MagnifyingGlass, Info, Lightning, GearSix }
 import { useCollapse } from '@/hooks/useCollapse'
 import { useI18n } from '@/hooks/useI18n'
 import { useOverview } from '@/hooks/useOverview'
-import { checkModels, fetchAccounts, fetchModelsCached, fetchProviders, reloadModels, refreshModels, updateProviderMaxMode, type ModelProbeResponse, type ModelProbeResult, type ProviderDescriptor } from '@/api/overview'
+import { checkModels, fetchAccounts, fetchModelsCached, fetchProviders, reloadModels, refreshModels, updateProviderMaxMode, watchModelsRefresh, type ModelProbeResponse, type ModelProbeResult, type ProviderDescriptor } from '@/api/overview'
 import { fetchProviderPolicies, type ProviderPolicy } from '@/api/providerSettings'
 import type { Overview } from '@/api/types'
 import { ProviderMark } from '@/components/ProviderMark'
@@ -438,8 +438,15 @@ export function ProvidersPage() {
   const [probeResult, setProbeResult] = useState<ModelProbeResponse | null>(null)
   useEffect(() => {
     let cancelled = false
+    let stopPoll: (() => void) | undefined
     void fetchModelsCached(undefined, 'regional', { keepMembers: true })
-      .then((data) => { if (!cancelled) setModels(data.data || []) })
+      .then((data) => {
+        if (cancelled) return
+        setModels(data.data || [])
+        if (data.catalog_refreshing) {
+          stopPoll = watchModelsRefresh((next) => setModels(next.data || []), undefined, 'regional', { keepMembers: true })
+        }
+      })
       .catch(() => undefined)
       .finally(() => { if (!cancelled) setModelsLoading(false) })
     void fetchProviders()
@@ -463,7 +470,10 @@ export function ProvidersPage() {
         setMessage(error instanceof Error ? error.message : String(error))
       })
       .finally(() => { if (!cancelled) setPoliciesLoading(false) })
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      stopPoll?.()
+    }
   }, [])
 
   const connectedValues = useMemo(

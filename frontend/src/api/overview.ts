@@ -61,6 +61,7 @@ export type ModelPagination = {
 export type ModelsResponse = {
   data?: Overview['models']
   pagination?: ModelPagination
+  catalog_refreshing?: boolean
 }
 
 type ModelFetchOptions = {
@@ -128,6 +129,40 @@ export function reloadModels(accountId?: string, view?: 'regional', options?: Mo
     modelsMemoryCache.set(key, { data, at: Date.now() })
     return data
   })
+}
+
+/**
+ * While the backend fills missing L0 catalogs in the background, re-read the
+ * pool list until the refresh settles. Returns a stop function.
+ */
+export function watchModelsRefresh(
+  onData: (data: ModelsResponse) => void,
+  accountId?: string,
+  view?: 'regional',
+  options?: ModelFetchOptions,
+) {
+  let stopped = false
+  let timer: number | undefined
+  const tick = async (attempt: number) => {
+    if (stopped || attempt >= 20) return
+    await new Promise<void>((resolve) => {
+      timer = window.setTimeout(resolve, 1500)
+    })
+    if (stopped) return
+    try {
+      const data = await reloadModels(accountId, view, options)
+      if (stopped) return
+      onData(data)
+      if (data.catalog_refreshing) void tick(attempt + 1)
+    } catch {
+      // Keep the last good list; the operator can still refresh manually.
+    }
+  }
+  void tick(0)
+  return () => {
+    stopped = true
+    if (timer != null) window.clearTimeout(timer)
+  }
 }
 
 export function refreshModels(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
