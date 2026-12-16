@@ -87,6 +87,9 @@ func TestDeviceLoginWaitsForAuthManagerThenOpens(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true, "status": "pending", "authUrl": "https://qoder.com.cn/device",
 			})
+		case "/admin/models":
+			// Background L0 catalog refresh may hit the worker at any time.
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
