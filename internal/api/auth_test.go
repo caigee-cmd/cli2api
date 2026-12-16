@@ -267,7 +267,9 @@ func TestModelContextSettingsAPI(t *testing.T) {
 		t.Fatalf("PATCH model context: %d %s", rec.Code, rec.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "/api/models", nil)
+	// Pool-wide reads no longer block on missing L0 (they fill in the
+	// background); refresh=1 is the synchronous path that ensures the catalog.
+	req = httptest.NewRequest(http.MethodGet, "/api/models?refresh=1", nil)
 	req.Header.Set("Authorization", "Bearer secret")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
@@ -844,6 +846,9 @@ func TestNamedAPIKeyModelsListHidesModelsNoAccountEnables(t *testing.T) {
 		ID: "q1", Provider: "qoder", Region: "global", Runtime: string(providers.RuntimeInProcess),
 		ModelsRestricted: true, EnabledModels: []string{"glm-5.2"},
 	})
+	if err := srv.Manager.RefreshAccountCatalogs(context.Background(), []string{"q1"}); err != nil {
+		t.Fatal(err)
+	}
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer "+created.Secret)
@@ -861,6 +866,9 @@ func TestNamedAPIKeyModelsListHidesModelsNoAccountEnables(t *testing.T) {
 	srv.Pool.Upsert(executor.Item{
 		ID: "q2", Provider: "qoder", Region: "global", Runtime: string(providers.RuntimeInProcess),
 	})
+	if err := srv.Manager.RefreshAccountCatalogs(context.Background(), []string{"q2"}); err != nil {
+		t.Fatal(err)
+	}
 	req = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer "+created.Secret)
 	rec = httptest.NewRecorder()
@@ -1073,6 +1081,9 @@ func TestNamedAPIKeyRegionScopedModelsList(t *testing.T) {
 			"t1": {{NativeModel: "deepseek-v4", PublicModel: "deepseek-v4", DisplayName: "DS"}},
 		},
 	}})
+	if err := srv.Manager.RefreshAccountCatalogs(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
 
 	fetch := func(secret string) string {
 		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)

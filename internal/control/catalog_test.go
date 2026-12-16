@@ -2,8 +2,10 @@ package control
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
@@ -72,5 +74,229 @@ func TestCatalogRefreshCallsL0(t *testing.T) {
 	}
 	if len(refreshed) != 1 || refreshed[0] != "a" {
 		t.Fatalf("refreshed=%v", refreshed)
+	}
+}
+
+func TestCatalogLazyPoolGetDoesNotBlockOnMissingL0(t *testing.T) {
+	started := make(chan []string, 1)
+	release := make(chan struct{})
+	pool := []AccountModelAllow{
+		{AccountID: "ready", Provider: "qoder", Region: "global", Catalog: []providers.ModelInfo{{PublicModel: "a", NativeModel: "a"}}},
+		{AccountID: "slow", Provider: "custom", Region: "global"},
+	}
+	catalog := NewCatalog(
+		func() []AccountModelAllow { return pool },
+		func(_ context.Context, ids []string) error {
+			started <- append([]string(nil), ids...)
+			<-release
+			return nil
+		},
+		func() uint64 { return 1 },
+	)
+
+	done := make(chan []map[string]any, 1)
+	go func() {
+		models, err := catalog.Get(false, "", CatalogModeMerge)
+		if err != nil {
+			t.Errorf("Get: %v", err)
+		}
+		done <- models
+	}()
+
+	select {
+	case ids := <-started:
+		if len(ids) != 1 || ids[0] != "slow" {
+			t.Fatalf("background refresh ids=%v, want only slow", ids)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background refresh of the missing account")
+	}
+
+	select {
+	case models := <-done:
+		if len(models) != 1 {
+			t.Fatalf("pool Get must return ready L0 without waiting, got %d", len(models))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pool Get blocked on the slow account")
+	}
+	close(release)
+}
+
+func TestCatalogLazyFillRefreshesOnlyMissingAccounts(t *testing.T) {
+	var got []string
+	pool := []AccountModelAllow{
+		{AccountID: "ready", Provider: "qoder", Region: "global", Models: []string{"a"}},
+		{AccountID: "empty", Provider: "custom", Region: "global"},
+	}
+	catalog := NewCatalog(
+		func() []AccountModelAllow { return pool },
+		func(_ context.Context, ids []string) error {
+			got = append([]string(nil), ids...)
+			return nil
+		},
+		func() uint64 { return 1 },
+	)
+	if _, err := catalog.Get(false, "empty", CatalogModeMerge); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "empty" {
+		t.Fatalf("account Get refreshed %v, want only empty", got)
+	}
+}
+
+func TestCatalogForceRefreshAllPassesEmptyIDs(t *testing.T) {
+	called := false
+	var got []string
+	catalog := NewCatalog(
+		func() []AccountModelAllow {
+			return []AccountModelAllow{{AccountID: "a", Provider: "qoder", Region: "global", Models: []string{"m"}}}
+		},
+		func(_ context.Context, ids []string) error {
+			called = true
+			got = ids
+			return nil
+		},
+		func() uint64 { return 1 },
+	)
+	if _, err := catalog.Get(true, "", CatalogModeMerge); err != nil {
+		t.Fatal(err)
+	}
+	if !called || got != nil {
+		t.Fatalf("force pool refresh called=%v ids=%v, want empty-ID all-accounts contract", called, got)
+	}
+}
+
+func TestCatalogBackgroundFillDeduplicatesAndReportsRefreshing(t *testing.T) {
+	started := make(chan []string, 4)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	pool := []AccountModelAllow{{AccountID: "slow", Provider: "custom", Region: "global"}}
+	catalog := NewCatalog(
+		func() []AccountModelAllow { return pool },
+		func(_ context.Context, ids []string) error {
+			calls.Add(1)
+			started <- append([]string(nil), ids...)
+			<-release
+			return nil
+		},
+		func() uint64 { return 1 },
+	)
+	for i := 0; i < 3; i++ {
+		if _, err := catalog.Get(false, "", CatalogModeMerge); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case ids := <-started:
+		if len(ids) != 1 || ids[0] != "slow" {
+			t.Fatalf("background refresh ids=%v, want only slow", ids)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background fill")
+	}
+	// Repeated pool reads while the fill is in flight must not stack another.
+	if _, err := catalog.Get(false, "", CatalogModeMerge); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("background fills = %d, want 1", got)
+	}
+	if status := catalog.Status(); !status.Refreshing {
+		t.Fatal("status must report refreshing while background fill is in flight")
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for catalog.Status().Refreshing && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if catalog.Status().Refreshing {
+		t.Fatal("status still refreshing after background fill finished")
+	}
+}
+
+func TestCatalogBackgroundFillBacksOffThenManualRefreshClears(t *testing.T) {
+	var calls atomic.Int32
+	var fail atomic.Bool
+	fail.Store(true)
+	done := make(chan struct{}, 8)
+	pool := []AccountModelAllow{{AccountID: "bad", Provider: "custom", Region: "global"}}
+	catalog := NewCatalog(
+		func() []AccountModelAllow { return pool },
+		func(_ context.Context, _ []string) error {
+			calls.Add(1)
+			done <- struct{}{}
+			if fail.Load() {
+				return errors.New("boom")
+			}
+			return nil
+		},
+		func() uint64 { return 1 },
+	)
+	if _, err := catalog.Get(false, "", CatalogModeMerge); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background fill")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for catalog.Status().Refreshing && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if catalog.Status().Refreshing {
+		t.Fatal("background fill did not settle")
+	}
+
+	// Automatic pool reads stay quiet during the failure cooldown.
+	if _, err := catalog.Get(false, "", CatalogModeMerge); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+		t.Fatal("automatic fill retried during cooldown")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("calls = %d, want 1", got)
+	}
+
+	// Manual refresh=1 succeeds and clears the backoff for future automatic fills.
+	fail.Store(false)
+	if _, err := catalog.Get(true, "", CatalogModeMerge); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("calls after manual refresh = %d, want 2", got)
+	}
+	if _, err := catalog.Get(false, "", CatalogModeMerge); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected automatic fill after manual refresh cleared the cooldown")
+	}
+}
+
+func TestCatalogMemoUsesGenerationBeforeSnapshot(t *testing.T) {
+	var generation atomic.Uint64
+	generation.Store(1)
+	catalog := NewCatalog(
+		func() []AccountModelAllow {
+			// A concurrent L0 merge lands right after this snapshot is copied:
+			// the returned list is from the old generation.
+			generation.Add(1)
+			return []AccountModelAllow{{AccountID: "a", Provider: "qoder", Region: "global", Models: []string{"old"}}}
+		},
+		nil,
+		generation.Load,
+	)
+	if _, err := catalog.Get(false, "", CatalogModeMerge); err != nil {
+		t.Fatal(err)
+	}
+	if n := catalog.CachedCount("", CatalogModeMerge); n != 0 {
+		t.Fatalf("stale projection memoized under newer generation (count=%d)", n)
 	}
 }

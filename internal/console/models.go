@@ -70,6 +70,11 @@ func (h *Handler) HandleModelsAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := map[string]any{"object": "list", "data": data}
+	// A pool-wide read serves existing L0 immediately and fills missing
+	// accounts in the background; tell clients so they can re-read when done.
+	if h.Control != nil && h.Control.Catalog != nil && h.Control.Catalog.Status().Refreshing {
+		body["catalog_refreshing"] = true
+	}
 	if paged {
 		total := len(data)
 		totalPages := (total + pageSize - 1) / pageSize
