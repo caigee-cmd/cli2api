@@ -16,16 +16,15 @@ const ProviderPolicySecret = "provider_settings_v1"
 // CreditFloor and PercentFloor are optional: nil inherits the process-global
 // floor, while a non-nil value (including zero) overrides it for the provider.
 type ProviderPolicy struct {
-	Provider         string            `json:"provider"`
-	Region           string            `json:"region"`
-	CreditFloor      *float64          `json:"credit_floor"`
-	PercentFloor     *float64          `json:"percent_floor"`
-	ProxyURL         string            `json:"proxy_url,omitempty"`
-	DropSystemPrompt *bool             `json:"drop_system_prompt,omitempty"`
-	ModelAliases     map[string]string `json:"model_aliases,omitempty"`
-	EnabledModels    []string          `json:"enabled_models,omitempty"`
-	ModelsRestricted bool              `json:"models_restricted,omitempty"`
-	CheckinTime      string            `json:"checkin_time,omitempty"`
+	Provider         string   `json:"provider"`
+	Region           string   `json:"region"`
+	CreditFloor      *float64 `json:"credit_floor"`
+	PercentFloor     *float64 `json:"percent_floor"`
+	ProxyURL         string   `json:"proxy_url,omitempty"`
+	DropSystemPrompt *bool    `json:"drop_system_prompt,omitempty"`
+	EnabledModels    []string `json:"enabled_models,omitempty"`
+	ModelsRestricted bool     `json:"models_restricted,omitempty"`
+	CheckinTime      string   `json:"checkin_time,omitempty"`
 	// CheckinAuto defaults to true when absent so existing policies switch to
 	// the upstream window + 1 hour without a migration. Manual mode keeps the
 	// operator's CheckinTime.
@@ -59,13 +58,8 @@ func NormalizeProviderPolicy(policy ProviderPolicy) (ProviderPolicy, error) {
 	if err := ValidateAccountProxy(policy.Provider, policy.Region, policy.ProxyURL); err != nil {
 		return ProviderPolicy{}, err
 	}
-	aliases, enabled, err := NormalizeAccountRouting(policy.ModelAliases, policy.EnabledModels)
-	if err != nil {
-		return ProviderPolicy{}, err
-	}
-	policy.ModelAliases = aliases
-	policy.EnabledModels = enabled
-	policy.ModelsRestricted = len(enabled) > 0
+	policy.EnabledModels = NormalizeEnabledModels(policy.EnabledModels)
+	policy.ModelsRestricted = len(policy.EnabledModels) > 0
 	if policy.CheckinTime = strings.TrimSpace(policy.CheckinTime); policy.CheckinTime != "" {
 		policy.CheckinTime, err = NormalizeCheckinTime(policy.CheckinTime)
 		if err != nil {
@@ -99,7 +93,6 @@ func ApplyProviderPolicy(account *Account, policy ProviderPolicy) {
 		account.ProxyURL = strings.TrimSpace(policy.ProxyURL)
 	}
 	account.DropSystemPrompt = DefaultDropSystemPrompt(account.Provider, policy.DropSystemPrompt)
-	account.ModelAliases = cloneAliases(policy.ModelAliases)
 	account.EnabledModels = cloneStrings(policy.EnabledModels)
 	account.ModelsRestricted = len(policy.EnabledModels) > 0
 	// The effective check-in time is resolved for provider+region, not copied
@@ -126,7 +119,6 @@ func StripProviderOwnedSettings(input UpdateAccount) UpdateAccount {
 	input.PercentFloor = nil
 	input.SetPercentFloor = false
 	input.DropSystemPrompt = nil
-	input.ModelAliases = nil
 	input.EnabledModels = nil
 	input.SetModelRouting = false
 	input.CheckinTime = nil
@@ -140,17 +132,6 @@ func cloneFloat(value *float64) *float64 {
 	}
 	copied := *value
 	return &copied
-}
-
-func cloneAliases(value map[string]string) map[string]string {
-	if len(value) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(value))
-	for key, item := range value {
-		out[key] = item
-	}
-	return out
 }
 
 func cloneStrings(value []string) []string {

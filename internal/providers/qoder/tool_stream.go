@@ -9,7 +9,9 @@ import (
 
 // recoverToolTagStream rewrites a Cosy SSE body so fake-XML `<tool_call>`
 // content echoes become structured tool_calls before writeOpenAIChunks sees
-// them (hub e6e7622). Undeclared tools pass through unchanged.
+// them (hub e6e7622). This is a fallback only: once the upstream has already
+// emitted structured tool_calls (with or without finish/usage), content is
+// never held for tag recovery. Undeclared tools pass through unchanged.
 func recoverToolTagStream(src io.Reader, names ...map[string]struct{}) io.Reader {
 	var allowed map[string]struct{}
 	if len(names) > 0 {
@@ -31,6 +33,9 @@ func rewriteToolTagFrames(w io.Writer, src io.Reader, allowed map[string]struct{
 	holding := false
 	var holdTail string
 	finished := false
+	// Once Cosy has sent real tool_calls, skip tag recovery for the rest of
+	// the stream so we do not second-guess a valid upstream protocol.
+	sawStructuredTools := false
 
 	emitBody := func(body map[string]any) error {
 		payload, err := json.Marshal(map[string]any{"body": body})
@@ -81,10 +86,40 @@ func rewriteToolTagFrames(w io.Writer, src io.Reader, allowed map[string]struct{
 		})
 	}
 
+	passthroughContent := func(frame upstreamFrame, body map[string]any) error {
+		out := map[string]any{}
+		delta := map[string]any{}
+		if frame.content != "" {
+			delta["content"] = frame.content
+		}
+		if frame.reasoning != "" {
+			delta["reasoning_content"] = frame.reasoning
+		}
+		out["choices"] = []any{map[string]any{"index": 0, "delta": delta, "finish_reason": emptyOrNil(frame.finish)}}
+		if len(frame.usage) > 0 {
+			var usage any
+			if json.Unmarshal(frame.usage, &usage) == nil {
+				out["usage"] = usage
+			}
+		}
+		if frame.finish != "" {
+			finished = true
+		}
+		if frame.content == "" && frame.reasoning == "" && frame.finish == "" && frame.usage == nil {
+			return nil
+		}
+		// Prefer the original body when it already carries the same payload so
+		// unknown choice/usage members survive the passthrough.
+		if frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
+			return emitBody(body)
+		}
+		return emitBody(out)
+	}
+
 	err := walkUpstream(src, func(body map[string]any) error {
 		frame := frameFromBody(body, nil)
 		// Pass errors / usage / structured tools / reasoning through; only
-		// content is subject to tool-tag hold.
+		// content is subject to tool-tag hold, and only as a fallback.
 		if frame.errText != "" && frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
 			if holding {
 				if err := flushHold(""); err != nil {
@@ -94,9 +129,19 @@ func rewriteToolTagFrames(w io.Writer, src io.Reader, allowed map[string]struct{
 			return emitBody(body)
 		}
 		if len(frame.tools) > 0 {
+			sawStructuredTools = true
 			if holding {
-				if err := flushHold(""); err != nil {
-					return err
+				// Structured tools win: abandon any tag hold as plain content.
+				buf := hold.String() + holdTail
+				hold.Reset()
+				holdTail = ""
+				holding = false
+				if strings.TrimSpace(buf) != "" {
+					if err := emitBody(map[string]any{
+						"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": buf}, "finish_reason": nil}},
+					}); err != nil {
+						return err
+					}
 				}
 			}
 			frame.tools = repairToolCallArgumentsJSON(frame.tools)
@@ -122,6 +167,12 @@ func rewriteToolTagFrames(w io.Writer, src io.Reader, allowed map[string]struct{
 				finished = true
 			}
 			return emitBody(out)
+		}
+
+		// Upstream already spoke structured tools: never hold later content for
+		// fake-XML recovery, and never rewrite finish/usage that Cosy sent.
+		if sawStructuredTools {
+			return passthroughContent(frame, body)
 		}
 
 		piece := holdTail + frame.content
@@ -208,7 +259,8 @@ func rewriteToolTagFrames(w io.Writer, src io.Reader, allowed map[string]struct{
 		}
 	}
 	if !finished {
-		// writeOpenAIChunks salvages missing finish; nothing else to emit.
+		// writeOpenAIChunks salvages missing finish only when upstream never
+		// sent one; nothing else to emit here.
 	}
 	return nil
 }

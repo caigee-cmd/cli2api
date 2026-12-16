@@ -135,6 +135,11 @@ func applyCatalogEntry(plain map[string]any, req translate.ChatRequest, entry ma
 					}
 				}
 			}
+			// Keep parameters.enable_thinking aligned with both is_reasoning
+			// copies so the gateway does not drop the thinking stream.
+			if params, _ := plain["parameters"].(map[string]any); params != nil {
+				params["enable_thinking"] = v
+			}
 		}
 	}
 }

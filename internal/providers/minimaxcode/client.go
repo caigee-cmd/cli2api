@@ -246,16 +246,20 @@ func (c *Client) storedReasoning(ctx context.Context, model string) string {
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:            ProviderID,
-		Credential:    credentialCodec{},
-		Login:         c,
-		Chat:          c,
-		Models:        c,
-		Classifier:    classifier{},
-		ImportExport:  importer{},
-		Prober:        c,
-		Checkin:       c,
-		CheckinStatus: c,
+		ID:                       ProviderID,
+		Credential:               credentialCodec{},
+		Login:                    c,
+		Chat:                     c,
+		Models:                   c,
+		Classifier:               classifier{},
+		ImportExport:             importer{},
+		Prober:                   c,
+		Checkin:                  c,
+		CheckinStatus:            c,
+		UpstreamDialect:          providers.DialectAnthropicMessages,
+		NativeEntries:            []providers.NativeEntry{providers.NativeEntryMessages},
+		NativeAnthropic:          c,
+		NativeAnthropicNonStream: c,
 	}
 }
 

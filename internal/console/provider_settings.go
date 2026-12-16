@@ -11,17 +11,16 @@ import (
 )
 
 type providerPolicyInput struct {
-	Provider         string            `json:"provider"`
-	Region           string            `json:"region"`
-	CreditFloor      *float64          `json:"credit_floor"`
-	PercentFloor     *float64          `json:"percent_floor"`
-	ProxyURL         string            `json:"proxy_url"`
-	DropSystemPrompt *bool             `json:"drop_system_prompt"`
-	ModelAliases     map[string]string `json:"model_aliases"`
-	EnabledModels    []string          `json:"enabled_models"`
-	ModelsRestricted bool              `json:"models_restricted"`
-	CheckinTime      string            `json:"checkin_time"`
-	CheckinAuto      *bool             `json:"checkin_auto"`
+	Provider         string   `json:"provider"`
+	Region           string   `json:"region"`
+	CreditFloor      *float64 `json:"credit_floor"`
+	PercentFloor     *float64 `json:"percent_floor"`
+	ProxyURL         string   `json:"proxy_url"`
+	DropSystemPrompt *bool    `json:"drop_system_prompt"`
+	EnabledModels    []string `json:"enabled_models"`
+	ModelsRestricted bool     `json:"models_restricted"`
+	CheckinTime      string   `json:"checkin_time"`
+	CheckinAuto      *bool    `json:"checkin_auto"`
 }
 
 func (input providerPolicyInput) policy() accounts.ProviderPolicy {
@@ -32,7 +31,6 @@ func (input providerPolicyInput) policy() accounts.ProviderPolicy {
 		PercentFloor:     input.PercentFloor,
 		ProxyURL:         input.ProxyURL,
 		DropSystemPrompt: input.DropSystemPrompt,
-		ModelAliases:     input.ModelAliases,
 		EnabledModels:    input.EnabledModels,
 		ModelsRestricted: input.ModelsRestricted,
 		CheckinTime:      input.CheckinTime,

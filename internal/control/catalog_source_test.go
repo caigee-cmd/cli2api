@@ -2,67 +2,12 @@ package control
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
-
-type stubModels struct {
-	byAccount map[string][]providers.ModelInfo
-	err       error
-}
-
-func (s stubModels) Models(_ context.Context, accountID string) ([]providers.ModelInfo, error) {
-	if s.err != nil {
-		return nil, s.err
-	}
-	if s.byAccount != nil {
-		return s.byAccount[accountID], nil
-	}
-	return nil, nil
-}
-
-func TestCatalogSourceMergeDedupsPublicIDAndUnionsRegions(t *testing.T) {
-	source := &CatalogSource{
-		Accounts: func() []CatalogAccount {
-			return []CatalogAccount{
-				{ID: "wb-cn", Provider: "workbuddy", Region: "cn"},
-				{ID: "wb-global", Provider: "workbuddy", Region: "global"},
-			}
-		},
-		Providers: providers.NewRegistry(),
-		WorkerModels: func(context.Context, string, bool) ([]map[string]any, error) {
-			return nil, nil
-		},
-	}
-	source.Providers.Register(providers.Adapter{ID: "workbuddy", Models: stubModels{byAccount: map[string][]providers.ModelInfo{
-		"wb-cn":     {{NativeModel: "deep-model", PublicModel: "deepseek-v4.1-flash", Capabilities: providers.ModelCapabilities{ContextWindow: 128000}}},
-		"wb-global": {{NativeModel: "deep-model", PublicModel: "deepseek-v4.1-flash", Capabilities: providers.ModelCapabilities{ContextWindow: 64000}}},
-	}}})
-
-	merged, err := source.Fetch(false, "", CatalogModeMerge)
-	if err != nil || len(merged) != 1 {
-		t.Fatalf("merged=%v err=%v", merged, err)
-	}
-	if merged[0]["id"] != "deepseek-v4.1-flash" {
-		t.Fatalf("id=%v", merged[0]["id"])
-	}
-	regions := EntryModelRegions(merged[0])
-	if len(regions) != 2 {
-		t.Fatalf("regions=%v", regions)
-	}
-	if window, ok := catalogInt(merged[0]["catalog_context_length"]); !ok || window != 64000 {
-		t.Fatalf("merge should keep the smaller window: %v", merged[0]["catalog_context_length"])
-	}
-
-	expanded, err := source.Fetch(false, "", CatalogModeExpand)
-	if err != nil || len(expanded) != 2 {
-		t.Fatalf("expanded=%v err=%v", expanded, err)
-	}
-}
 
 func TestProviderModelEntryCarriesDeclaredImageSupport(t *testing.T) {
 	vision := ProviderModelEntry(providers.ModelInfo{
@@ -91,133 +36,6 @@ func TestProviderModelEntryCarriesDeclaredImageSupport(t *testing.T) {
 	}
 }
 
-func TestCatalogSourceMergeRequiresEveryRegionToDeclareImages(t *testing.T) {
-	source := &CatalogSource{
-		Accounts: func() []CatalogAccount {
-			return []CatalogAccount{
-				{ID: "wb-cn", Provider: "workbuddy", Region: "cn"},
-				{ID: "wb-global", Provider: "workbuddy", Region: "global"},
-			}
-		},
-		Providers: providers.NewRegistry(),
-		WorkerModels: func(context.Context, string, bool) ([]map[string]any, error) {
-			return nil, nil
-		},
-	}
-	source.Providers.Register(providers.Adapter{ID: "workbuddy", Models: stubModels{byAccount: map[string][]providers.ModelInfo{
-		"wb-cn": {
-			{NativeModel: "deepseek-v4.1-flash", PublicModel: "deepseek-v4.1-flash", Capabilities: providers.ModelCapabilities{Images: true}},
-			{NativeModel: "deepseek-v4-pro", PublicModel: "deepseek-v4-pro", Capabilities: providers.ModelCapabilities{Images: true}},
-			{NativeModel: "deepseek-v3.2", PublicModel: "deepseek-v3.2"},
-		},
-		"wb-global": {
-			{NativeModel: "deepseek-v4.1-flash", PublicModel: "deepseek-v4.1-flash", Capabilities: providers.ModelCapabilities{Images: false}},
-			{NativeModel: "deepseek-v4-pro", PublicModel: "deepseek-v4-pro", Capabilities: providers.ModelCapabilities{Images: true}},
-			{NativeModel: "deepseek-v3.2", PublicModel: "deepseek-v3.2"},
-		},
-	}}})
-
-	merged, err := source.Fetch(false, "", CatalogModeMerge)
-	if err != nil {
-		t.Fatal(err)
-	}
-	byID := map[string]map[string]any{}
-	for _, entry := range merged {
-		byID[entry["id"].(string)] = entry
-	}
-	if byID["deepseek-v4.1-flash"]["supports_images"] != false {
-		// One region does not declare image input, so the merged route cannot
-		// claim it: a request routed there would be rejected upstream.
-		t.Fatalf("mixed regions must merge to supports_images=false: %v", byID["deepseek-v4.1-flash"])
-	}
-	if byID["deepseek-v4-pro"]["supports_images"] != true {
-		t.Fatalf("every region declares images: %v", byID["deepseek-v4-pro"])
-	}
-	if _, present := byID["deepseek-v3.2"]["supports_images"]; present {
-		// No region declared image input, so the public entry must stay silent
-		// instead of advertising an explicit false the provider never stated.
-		t.Fatalf("undeclared model must not grow a false flag: %v", byID["deepseek-v3.2"])
-	}
-}
-
-func TestCatalogSourceQoderMirrorsVisionFlag(t *testing.T) {
-	source := &CatalogSource{
-		Accounts: func() []CatalogAccount {
-			return []CatalogAccount{{ID: "q-cn", Provider: "qoder", Region: "cn", Worker: true}}
-		},
-		Providers: providers.NewRegistry(),
-		WorkerModels: func(context.Context, string, bool) ([]map[string]any, error) {
-			return []map[string]any{
-				{"id": "vision-model", "is_vl": true},
-				{"id": "text-model", "is_vl": false},
-				{"id": "undeclared-model"},
-			}, nil
-		},
-	}
-	models, err := source.Fetch(false, "q-cn", CatalogModeMerge)
-	if err != nil {
-		t.Fatal(err)
-	}
-	byID := map[string]map[string]any{}
-	for _, entry := range models {
-		byID[entry["id"].(string)] = entry
-	}
-	if byID["vision-model"]["supports_images"] != true {
-		t.Fatalf("is_vl=true must surface: %v", byID["vision-model"])
-	}
-	if byID["text-model"]["supports_images"] != false {
-		t.Fatalf("is_vl=false must surface: %v", byID["text-model"])
-	}
-	if byID["undeclared-model"]["supports_images"] != true {
-		// The Qoder adapter sends is_vl=true for every request, so a catalog
-		// entry without an explicit flag inherits that declared behavior.
-		t.Fatalf("absent is_vl must follow the adapter default: %v", byID["undeclared-model"])
-	}
-}
-
-func TestCatalogSourceUnknownAccountDoesNotFallBack(t *testing.T) {
-	source := &CatalogSource{
-		Accounts: func() []CatalogAccount {
-			return []CatalogAccount{{ID: "wb-1", Provider: "workbuddy", Region: "cn"}}
-		},
-		Providers: providers.NewRegistry(),
-		WorkerModels: func(context.Context, string, bool) ([]map[string]any, error) {
-			t.Fatal("unknown account must not hit the worker fallback")
-			return nil, nil
-		},
-	}
-	source.Providers.Register(providers.Adapter{ID: "workbuddy", Models: stubModels{}})
-	_, err := source.Fetch(false, "missing", CatalogModeMerge)
-	if err == nil || err.Error() != "account missing not found" {
-		t.Fatalf("err=%v", err)
-	}
-}
-
-func TestCatalogSourceQoderFallbackStampsRegion(t *testing.T) {
-	source := &CatalogSource{
-		Accounts: func() []CatalogAccount {
-			return []CatalogAccount{{ID: "q-cn", Provider: "qoder", Region: "cn", Worker: true}}
-		},
-		Providers: providers.NewRegistry(),
-		WorkerModels: func(_ context.Context, id string, _ bool) ([]map[string]any, error) {
-			if id != "q-cn" {
-				return nil, errors.New("wrong account")
-			}
-			return []map[string]any{{"id": "glm-5.2"}}, nil
-		},
-	}
-	models, err := source.Fetch(false, "q-cn", CatalogModeMerge)
-	if err != nil || len(models) != 1 {
-		t.Fatalf("models=%v err=%v", models, err)
-	}
-	if models[0]["provider"] != "qoder" {
-		t.Fatalf("provider=%v", models[0]["provider"])
-	}
-	if got := EntryModelRegions(models[0]); len(got) != 1 || got[0] != "cn" {
-		t.Fatalf("regions=%v", got)
-	}
-}
-
 func TestFilterModelsByAccountAllowDropsModelsNoGrantedAccountServes(t *testing.T) {
 	models := []map[string]any{
 		{"id": "glm-5.2", "provider": "qoder", "regions": []string{"global"}},
@@ -234,25 +52,6 @@ func TestFilterModelsByAccountAllowDropsModelsNoGrantedAccountServes(t *testing.
 	filtered := FilterModelsByAccountAllow(models, key, pool)
 	if len(filtered) != 1 || filtered[0]["id"] != "glm-5.2" {
 		t.Fatalf("qoder key filtered=%v", filtered)
-	}
-
-	// An alias stays visible even when its target is not in the enabled list.
-	// A direct request for that target does not.
-	aliased := []AccountModelAllow{{
-		Provider: "qoder", Region: "global", ModelsRestricted: true,
-		Models:        []string{"glm-5.2", "kimi-k2.6"},
-		EnabledModels: []string{"glm-5.2"}, Aliases: map[string]string{"my-glm": "glm-5.2", "my-kimi": "kimi-k2.6"},
-	}}
-	withAlias := append(models, map[string]any{"id": "my-glm", "provider": "qoder", "regions": []string{"global"}})
-	withAlias = append(withAlias, map[string]any{"id": "my-kimi", "provider": "qoder", "regions": []string{"global"}})
-	filtered = FilterModelsByAccountAllow(withAlias, key, aliased)
-	got := map[string]bool{}
-	for _, model := range filtered {
-		id, _ := model["id"].(string)
-		got[id] = true
-	}
-	if !got["glm-5.2"] || !got["my-glm"] || !got["my-kimi"] || got["kimi-k2.6"] {
-		t.Fatalf("alias filtered=%v", got)
 	}
 
 	// One unrestricted account of the same provider keeps the whole catalog,
@@ -306,29 +105,11 @@ func TestFilterModelsByAccountAllowHonorsAuto(t *testing.T) {
 	}
 }
 
-func TestDanglingAliasDoesNotHideNativeCatalogModel(t *testing.T) {
-	models := []map[string]any{
-		{"id": "native-real", "provider": "qoder", "regions": []string{"global"}},
-	}
-	pool := []AccountModelAllow{{
-		Provider: "qoder", Region: "global", ModelsRestricted: true,
-		Models:        []string{"native-real"},
-		EnabledModels: []string{"native-real"},
-		Aliases:       map[string]string{"native-real": "missing-target"},
-	}}
-	key := auth.Identity{Kind: auth.KindKey, AllowedProviders: []string{"qoder"}}
-	got := FilterModelsByAccountAllow(models, key, pool)
-	if len(got) != 1 || got[0]["id"] != "native-real" {
-		t.Fatalf("dangling alias hid the native catalog model: %v", got)
-	}
-}
-
 func TestEnsureProvenModelsAddsMissingCatalogEntry(t *testing.T) {
 	models := []map[string]any{{"id": "real", "provider": "qoder"}}
 	pool := []AccountModelAllow{{
 		Provider: "qoder", Region: "global",
 		ProvenModels: []string{"real", "proven-only"},
-		Aliases:      map[string]string{"old-name": "proven-only"},
 	}}
 	got := EnsureProvenModels(models, pool)
 	keys := func(list []map[string]any) map[string]bool {
@@ -341,102 +122,6 @@ func TestEnsureProvenModelsAddsMissingCatalogEntry(t *testing.T) {
 	}
 	if len(got) != 2 || !keys(got)["proven-only"] {
 		t.Fatalf("proven coverage = %v", keys(got))
-	}
-	expanded := ExpandModelAliases(got, pool)
-	if !keys(expanded)["old-name"] {
-		t.Fatalf("alias whose target is only proven must still be visible: %v", keys(expanded))
-	}
-}
-
-func TestExpandModelAliasesAddsPublicAlias(t *testing.T) {
-	models := []map[string]any{
-		{"id": "kimi-k2.6", "provider": "qoder", "regions": []string{"global"}, "native_model": "kimi-native-q"},
-		{"id": "kimi-k2.5", "provider": "workbuddy", "regions": []string{"cn"}, "native_model": "kimi-native-w"},
-	}
-	pool := []AccountModelAllow{
-		{Provider: "qoder", Region: "global", ModelsRestricted: true, Models: []string{"kimi-k2.6"}, EnabledModels: []string{"kimi-k2.6"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.6"}},
-		{Provider: "workbuddy", Region: "cn", ModelsRestricted: true, Models: []string{"kimi-k2.5"}, EnabledModels: []string{"kimi-k2.5"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.5"}},
-	}
-	got := ExpandModelAliases(models, pool)
-	if len(got) != 4 {
-		t.Fatalf("expanded len=%d %v", len(got), got)
-	}
-	byProvider := map[string]map[string]any{}
-	for _, entry := range got {
-		id, _ := entry["id"].(string)
-		if id == "kimi-k3" {
-			byProvider[modelEntryProvider(entry)] = entry
-		}
-	}
-	if byProvider["qoder"]["alias_of"] != "kimi-k2.6" || byProvider["workbuddy"]["alias_of"] != "kimi-k2.5" {
-		t.Fatalf("alias providers=%v", byProvider)
-	}
-	if byProvider["qoder"]["display_name"] != "kimi-k3" {
-		t.Fatalf("display name=%v", byProvider["qoder"])
-	}
-	visible := FilterModelsByAccountAllow(got, auth.Identity{Kind: auth.KindKey, AllowedProviders: []string{"qoder"}}, pool)
-	ids := map[string]bool{}
-	for _, entry := range visible {
-		id, _ := entry["id"].(string)
-		ids[id] = true
-	}
-	if !ids["kimi-k2.6"] || !ids["kimi-k3"] || ids["kimi-k2.5"] {
-		t.Fatalf("alias visibility=%v", ids)
-	}
-
-	// A real catalog entry wins over an alias with the same id.
-	withReal := append(models, map[string]any{"id": "kimi-k3", "provider": "qoder"})
-	if n := len(ExpandModelAliases(withReal, pool)); n != 3 {
-		t.Fatalf("real id did not win: %d", n)
-	}
-	// Unchecking the target does not hide an alias the operator configured.
-	unchecked := []AccountModelAllow{{
-		Provider: "qoder", Region: "global", ModelsRestricted: true,
-		Models:        []string{"kimi-k2.6", "other"},
-		EnabledModels: []string{"other"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.6"},
-	}}
-	expanded := ExpandModelAliases(models, unchecked)
-	if n := len(expanded); n != 3 {
-		t.Fatalf("unchecked target hid alias: %d", n)
-	}
-	stillVisible := FilterModelsByAccountAllow(expanded, auth.Identity{Kind: auth.KindKey, AllowedProviders: []string{"qoder"}}, unchecked)
-	visibleIDs := map[string]bool{}
-	for _, entry := range stillVisible {
-		id, _ := entry["id"].(string)
-		visibleIDs[id] = true
-	}
-	if !visibleIDs["kimi-k3"] || visibleIDs["kimi-k2.6"] {
-		t.Fatalf("unchecked target visibility=%v", visibleIDs)
-	}
-}
-
-func TestAggregateModelEntriesFoldsProviderAliases(t *testing.T) {
-	models := []map[string]any{
-		{"id": "kimi-k2.6", "provider": "qoder", "regions": []string{"global"}, "native_model": "kimi-native-q"},
-		{"id": "kimi-k2.5", "provider": "workbuddy", "regions": []string{"cn"}, "native_model": "kimi-native-w"},
-	}
-	pool := []AccountModelAllow{
-		{Provider: "qoder", Region: "global", ModelsRestricted: true, Models: []string{"kimi-k2.6"}, EnabledModels: []string{"kimi-k2.6"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.6"}},
-		{Provider: "workbuddy", Region: "cn", ModelsRestricted: true, Models: []string{"kimi-k2.5"}, EnabledModels: []string{"kimi-k2.5"}, Aliases: map[string]string{"kimi-k3": "kimi-k2.5"}},
-	}
-	identity := auth.Identity{Kind: auth.KindKey, ModelAggregation: true}
-	visible := FilterModelsForIdentity(identity, FilterModelsByAccountAllow(ExpandModelAliases(models, pool), identity, pool))
-	aggregated := AggregateModelEntries(visible, identity, pool)
-	if len(aggregated) != 1 {
-		t.Fatalf("aggregated=%v", aggregated)
-	}
-	entry := aggregated[0]
-	if entry["id"] != "kimi-k3" || entry["owned_by"] != "aggregate" || entry["display_name"] != "kimi-k3" {
-		t.Fatalf("aggregated entry=%v", entry)
-	}
-	for _, field := range []string{"provider", "native_model", "alias_of", "regions"} {
-		if _, present := entry[field]; present {
-			t.Fatalf("%s leaked: %v", field, entry)
-		}
-	}
-	// A key without the switch keeps the normal catalog view.
-	if plain := AggregateModelEntries(visible, auth.Identity{Kind: auth.KindKey}, pool); len(plain) != len(visible) {
-		t.Fatalf("plain key list changed: %v", plain)
 	}
 }
 
@@ -593,7 +278,7 @@ func TestDecorateKeepsMaxModeForCeilingOnlyTier(test *testing.T) {
 }
 
 // The Trae max-mode toggle switches the window server-side, but the prompt and
-// output ceilings stay at their catalog defaults — the console resolves the Max
+// output ceilings stay at their catalog defaults; the console resolves the Max
 // tier from *_max at render time. This keeps the toggle reversible: turning max
 // mode off must never leave a mutated Max ceiling behind.
 func TestDecorateTraeMaxModeSwitchesWindowNotCeilings(t *testing.T) {

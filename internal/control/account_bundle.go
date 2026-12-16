@@ -39,7 +39,6 @@ type AccountBundleEntry struct {
 	Priority             int                      `json:"priority"`
 	DropSystemPrompt     *bool                    `json:"drop_system_prompt,omitempty"`
 	NoCooldown           bool                     `json:"no_cooldown,omitempty"`
-	ModelAliases         map[string]string        `json:"model_aliases,omitempty"`
 	EnabledModels        []string                 `json:"enabled_models,omitempty"`
 	ModelsRestricted     bool                     `json:"models_restricted,omitempty"`
 	AutoCheckin          bool                     `json:"auto_checkin,omitempty"`
@@ -82,7 +81,6 @@ func (a *Accounts) ExportBundle(ctx context.Context) (AccountBundle, error) {
 			MaxInFlight:          account.MaxInFlight,
 			Priority:             account.Priority,
 			NoCooldown:           account.NoCooldown,
-			ModelAliases:         account.ModelAliases,
 			EnabledModels:        account.EnabledModels,
 			ModelsRestricted:     account.ModelsRestricted,
 			AutoCheckin:          account.AutoCheckin,
@@ -198,7 +196,6 @@ func (a *Accounts) importBundleEntry(ctx context.Context, entry AccountBundleEnt
 	enabled := entry.Enabled
 	update := accounts.UpdateAccount{
 		Enabled:         &enabled,
-		ModelAliases:    entry.ModelAliases,
 		EnabledModels:   entry.EnabledModels,
 		SetModelRouting: true,
 	}

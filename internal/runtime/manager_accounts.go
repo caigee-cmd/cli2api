@@ -70,7 +70,7 @@ func (m *Manager) SyncAccount(ctx context.Context, before, after Account) error 
 		m.pool.SetPercentFloor(after.ID, after.PercentFloor)
 	}
 	if !sameModelRouting(before, after) {
-		m.pool.SetModelRouting(after.ID, after.ModelAliases, after.EnabledModels, after.ModelsRestricted)
+		m.pool.SetModelRouting(after.ID, after.EnabledModels, after.ModelsRestricted)
 	}
 	if before.Enabled && !after.Enabled {
 		return m.stopAccount(after.ID)
@@ -127,16 +127,11 @@ func samePercentFloor(a, b *float64) bool {
 }
 
 func sameModelRouting(before, after Account) bool {
-	if before.ModelsRestricted != after.ModelsRestricted || len(before.EnabledModels) != len(after.EnabledModels) || len(before.ModelAliases) != len(after.ModelAliases) {
+	if before.ModelsRestricted != after.ModelsRestricted || len(before.EnabledModels) != len(after.EnabledModels) {
 		return false
 	}
 	for i := range before.EnabledModels {
 		if before.EnabledModels[i] != after.EnabledModels[i] {
-			return false
-		}
-	}
-	for alias, modelID := range before.ModelAliases {
-		if after.ModelAliases[alias] != modelID {
 			return false
 		}
 	}

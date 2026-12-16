@@ -158,7 +158,7 @@ func TestFetchProviderModelsKeepsAliasWithSharedNativeModel(t *testing.T) {
 		{NativeModel: "deep-model", PublicModel: "deepseek-v4.1-flash", DisplayName: "Deepseek-V4.1-Flash"},
 	}}})
 
-	models, err := srv.fetchWorkerModelsFor(false, "wb-cn")
+	models, err := srv.fetchWorkerModelsFor(true, "wb-cn")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestFetchProviderModelsExposesCreditsAndFree(t *testing.T) {
 		{NativeModel: "default-model", PublicModel: "default-model", DisplayName: "Auto"},
 	}}})
 
-	models, err := srv.fetchWorkerModelsFor(false, "wb-global")
+	models, err := srv.fetchWorkerModelsFor(true, "wb-global")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestFetchProviderModelsExpandKeepsPerRegionCredits(t *testing.T) {
 		},
 	}})
 
-	expanded, err := srv.fetchWorkerModelsForMode(false, "", catalogModeExpand)
+	expanded, err := srv.fetchWorkerModelsForMode(true, "", catalogModeExpand)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +332,7 @@ func TestFetchProviderModelsExpandStampsQoderRegion(t *testing.T) {
 	defer srv.Close()
 	srv.Pool.Upsert(executor.Item{ID: "q-cn", URL: worker.URL, Provider: "qoder", Region: "cn", Runtime: "child_process"})
 
-	expanded, err := srv.fetchWorkerModelsForMode(false, "", catalogModeExpand)
+	expanded, err := srv.fetchWorkerModelsForMode(true, "", catalogModeExpand)
 	if err != nil {
 		t.Fatal(err)
 	}

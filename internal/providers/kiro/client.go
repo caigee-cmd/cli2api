@@ -56,15 +56,16 @@ func NewClient(store Store) *Client {
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           "kiro",
-		Credential:   credentialCodec{},
-		Login:        c,
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{store: c.store},
-		Prober:       c,
-		Overage:      c,
+		ID:              "kiro",
+		Credential:      credentialCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{store: c.store},
+		Prober:          c,
+		Overage:         c,
+		UpstreamDialect: providers.DialectPrivate,
 	}
 }
 

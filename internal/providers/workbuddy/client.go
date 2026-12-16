@@ -711,6 +711,72 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	return rewriteChatStream(resp), resolved, nil
 }
 
+// ChatNonStreamRaw mirrors ChatStreamRaw with stream=false and returns the
+// upstream chat.completion JSON unchanged so logprobs, service_tier, and
+// unknown choice members survive.
+func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options providers.RequestOptions) (json.RawMessage, providers.ResolvedChat, error) {
+	credential, err := c.resolvedCredential(ctx, accountID)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	caps := c.capsFor(req.Model)
+	storedLevel := ""
+	if setter, ok := c.store.(ModelSettingReader); ok {
+		if stored, err := setter.GetProviderModelSetting(ctx, "workbuddy", accounts.CanonicalModelID(req.Model)); err == nil {
+			storedLevel = stored.ReasoningEffort
+		}
+	}
+	if (!c.hasCatalogEntry(req.Model) || len(caps.ReasoningOptions) == 0) && accountID != "" {
+		_, _ = c.Models(ctx, accountID)
+		caps = c.capsFor(req.Model)
+	}
+	var body map[string]any
+	raw, _ = translate.SanitizeOpenAIChatBody(raw)
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	if options.DropSystemPrompt {
+		dropRawSystemMessages(body)
+	}
+	model := strings.TrimSpace(options.Model)
+	if model == "" {
+		model = c.upstreamModelID(req.Model)
+	}
+	body["model"] = model
+	body["stream"] = false
+	delete(body, "stream_options")
+	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, storedLevel, caps)}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	prepared := PrepareBody(payload)
+	httpReq, err := c.newChatHTTPRequest(ctx, credential, prepared)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	refreshBuild := func(fresh Credential) (*http.Request, error) {
+		return c.newChatHTTPRequest(ctx, fresh, prepared)
+	}
+	resp, err := c.sendChat(ctx, accountID, credential, req, httpReq, refreshBuild)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	trimmed := strings.TrimSpace(string(out))
+	if strings.HasPrefix(trimmed, "event:") || strings.HasPrefix(trimmed, "data:") {
+		return nil, providers.ResolvedChat{}, fmt.Errorf("workbuddy returned a stream for a non-stream request")
+	}
+	if len(trimmed) == 0 || !json.Valid([]byte(trimmed)) {
+		return nil, providers.ResolvedChat{}, fmt.Errorf("workbuddy returned invalid JSON")
+	}
+	return json.RawMessage(out), resolved, nil
+}
+
 func (c *Client) newChatHTTPRequest(ctx context.Context, credential Credential, payload []byte) (*http.Request, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		credential.ChatBase()+pathChat, bytes.NewReader(payload))
@@ -1550,15 +1616,18 @@ func aggregateUserResource(packages []resourcePackage, totalDosage int64) (remai
 // Adapter returns the provider capability bundle for registration.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:         "workbuddy",
-		Credential: credentialCodec{},
-		Login:      c,
-		Chat:       c,
-		Models:     c,
-		Classifier: classifier{},
-		Prober:     c,
-		Checkin:    c,
-		NativeChat: c,
+		ID:                  "workbuddy",
+		Credential:          credentialCodec{},
+		Login:               c,
+		Chat:                c,
+		Models:              c,
+		Classifier:          classifier{},
+		Prober:              c,
+		Checkin:             c,
+		UpstreamDialect:     providers.DialectOpenAIChat,
+		NativeEntries:       []providers.NativeEntry{providers.NativeEntryChat},
+		NativeChat:          c,
+		NativeChatNonStream: c,
 	}
 }
 

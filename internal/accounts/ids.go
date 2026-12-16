@@ -1,7 +1,6 @@
 package accounts
 
 import (
-	"fmt"
 	"strings"
 )
 
@@ -72,26 +71,9 @@ func CanonicalModelID(model string) string {
 	return key
 }
 
-// NormalizeAccountRouting canonicalizes one account's alias map and enabled
-// model list. An alias points at exactly one real model on that account.
-// The enabled list is the catalog models the account may serve; empty means
-// the operator saved a list with nothing selected.
-func NormalizeAccountRouting(aliases map[string]string, enabled []string) (map[string]string, []string, error) {
-	normalizedAliases := map[string]string{}
-	for alias, modelID := range aliases {
-		key := CanonicalModelID(alias)
-		target := CanonicalModelID(modelID)
-		if key == "" || key == "auto" || target == "" || target == "auto" {
-			return nil, nil, fmt.Errorf("alias and model are required")
-		}
-		if key == target {
-			return nil, nil, fmt.Errorf("alias must differ from the real model")
-		}
-		if previous, exists := normalizedAliases[key]; exists && previous != target {
-			return nil, nil, fmt.Errorf("%s maps to more than one model", key)
-		}
-		normalizedAliases[key] = target
-	}
+// NormalizeEnabledModels canonicalizes the catalog models an account may
+// serve. Empty means the operator saved a list with nothing selected.
+func NormalizeEnabledModels(enabled []string) []string {
 	seen := map[string]struct{}{}
 	normalizedEnabled := make([]string, 0, len(enabled))
 	for _, modelID := range enabled {
@@ -105,10 +87,7 @@ func NormalizeAccountRouting(aliases map[string]string, enabled []string) (map[s
 		seen[key] = struct{}{}
 		normalizedEnabled = append(normalizedEnabled, key)
 	}
-	if len(normalizedAliases) == 0 {
-		normalizedAliases = nil
-	}
-	return normalizedAliases, normalizedEnabled, nil
+	return normalizedEnabled
 }
 
 // NormalizeModelName converts display-name formats sent by external clients

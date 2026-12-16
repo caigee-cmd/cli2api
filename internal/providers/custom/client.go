@@ -177,10 +177,13 @@ func (c *Client) Adapter() providers.Adapter {
 		Classifier:               classifier{},
 		ImportExport:             importer{},
 		Prober:                   c,
+		UpstreamDialect:          providers.DialectOpenAIChat,
+		NativeEntries:            []providers.NativeEntry{providers.NativeEntryChat, providers.NativeEntryMessages, providers.NativeEntryResponses},
 		NativeChat:               c,
 		NativeChatNonStream:      c,
 		NativeAnthropic:          c,
 		NativeAnthropicNonStream: c,
+		NativeResponses:          c,
 	}
 }
 

@@ -155,13 +155,14 @@ func (c *Client) SetLoginWait(timeout, interval time.Duration) {
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:            "qoder",
-		Credential:    patCodec{},
-		Login:         c,
-		Chat:          c,
-		Models:        c,
-		Checkin:       c,
-		CheckinStatus: c,
+		ID:              "qoder",
+		Credential:      patCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Checkin:         c,
+		CheckinStatus:   c,
+		UpstreamDialect: providers.DialectCOSY,
 		// Prober covers PAT-backed in-process accounts (no worker URL): Probe
 		// bootstraps/renews the Bridge session and Quota pulls the OpenAPI
 		// usage, so the console's status and "refresh credits" match the
@@ -339,7 +340,9 @@ func ModelInfos(entries []map[string]any) []providers.ModelInfo {
 				ContextWindow: contextWindowDefault(entry),
 				Reasoning:     boolField(entry, "is_reasoning"),
 				Tools:         true,
-				Images:        true,
+				// COSY chat always advertises vision; catalog rows that set
+				// is_vl=false must not claim supports_images on the public list.
+				Images: qoderEntryImages(entry),
 			},
 		}
 		if maxWindow, ok := qoderLargestContextWindow(entry); ok {
@@ -870,4 +873,17 @@ func stringField(entry map[string]any, keys ...string) string {
 func boolField(entry map[string]any, key string) bool {
 	value, _ := entry[key].(bool)
 	return value
+}
+
+// qoderEntryImages maps catalog is_vl onto ModelInfo.Capabilities.Images.
+// An explicit false must win; absent is_vl defaults to true because the COSY
+// chat path historically advertised vision for every model.
+func qoderEntryImages(entry map[string]any) bool {
+	if entry == nil {
+		return true
+	}
+	if value, ok := entry["is_vl"].(bool); ok {
+		return value
+	}
+	return true
 }

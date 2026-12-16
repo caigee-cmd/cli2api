@@ -154,7 +154,6 @@ function providerPolicyFor(policies: ProviderPolicy[], provider: string, region:
     percent_floor: null,
     proxy_url: '',
     drop_system_prompt: defaultDropSystemPrompt(provider),
-    model_aliases: {},
     enabled_models: [],
     models_restricted: false,
     checkin_time: '',

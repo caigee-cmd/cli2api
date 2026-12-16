@@ -13,6 +13,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -84,7 +85,22 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	if execution.UseNativeResponses {
 		nativeResult, err := h.Executor.NativeResponsesNonStream(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
-		if err != nil || nativeResult.FinishReason == "error" {
+		if err == nil && nativeResult.FinishReason != "error" {
+			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, responsesRequestStatus(nativeResult.FinishReason), 0, &StreamRelayStats{
+				PromptTokens: nativeResult.PromptTokens, CompletionTokens: nativeResult.OutputTokens, CachedTokens: nativeResult.CachedTokens,
+				FinishReason: nativeResult.FinishReason,
+			}, nil, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+			response := restoreNativeResponseJSON(nativeResult.Response, execution.ResponseToolNames)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(response)
+			return
+		}
+		// Multi-protocol custom can fall back from native Responses to chat SSE;
+		// retry through the translated ChatNonStream path below.
+		if errors.Is(err, providers.ErrUnsupported) {
+			// fall through
+		} else {
 			if err == nil {
 				err = fmt.Errorf("upstream Responses request failed")
 			}
@@ -92,15 +108,6 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 			writeCompatibilityOpenAIError(w, err)
 			return
 		}
-		h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, responsesRequestStatus(nativeResult.FinishReason), 0, &StreamRelayStats{
-			PromptTokens: nativeResult.PromptTokens, CompletionTokens: nativeResult.OutputTokens, CachedTokens: nativeResult.CachedTokens,
-			FinishReason: nativeResult.FinishReason,
-		}, nil, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
-		response := restoreNativeResponseJSON(nativeResult.Response, execution.ResponseToolNames)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(response)
-		return
 	}
 	result, err := h.Executor.ChatNonStream(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
 	if err != nil {

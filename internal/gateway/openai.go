@@ -154,7 +154,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				flusher.Flush()
 			}
 		}
-		stats, relayErr := RelayOpenAIStreamWithToolNames(w, upstream.Response.Body, execution.ToolNames)
+		stats, relayErr := relayOpenAIClientStream(w, upstream, firstNonEmpty(publicModel, req.Model), execution.ToolNames)
 		status := streamLogStatus(relayErr, stats.SawDone, r.Context().Err() != nil)
 		h.recordStreamDiagnostic(requestID, upstream.Response, started, stats, relayErr, r.Context().Err())
 		ttfb := upstream.TTFBMs

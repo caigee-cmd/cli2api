@@ -102,6 +102,44 @@ func TestBuildPlainChatBodyFillsChatContextForReasoning(t *testing.T) {
 	}
 }
 
+func TestBuildPlainChatBodyFillsImageUrlsFromMessages(t *testing.T) {
+	req := translate.ChatRequest{
+		Model: "qwen3.8-flash",
+		Messages: []translate.ChatMessage{
+			{Role: "user", Content: []any{
+				map[string]any{"type": "text", "text": "what is this?"},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,AAAA"}},
+			}},
+		},
+	}
+	plain := BuildPlainChatBody(req, time.Now())
+	cc, _ := plain["chat_context"].(map[string]any)
+	urls, _ := cc["imageUrls"].([]any)
+	if len(urls) != 2 || urls[0] != "https://example.com/a.png" || urls[1] != "data:image/png;base64,AAAA" {
+		t.Fatalf("chat_context.imageUrls = %#v", urls)
+	}
+}
+
+func TestApplyCatalogEntryAlignsEnableThinking(t *testing.T) {
+	req := translate.ChatRequest{Model: "qmodel_38max"}
+	plain := BuildPlainChatBody(req, time.Unix(1700000000, 0))
+	if plain["parameters"].(map[string]any)["enable_thinking"] != false {
+		t.Fatal("no effort should start with enable_thinking false")
+	}
+	applyCatalogEntry(plain, req, map[string]any{
+		"display_name": "Qwen3.8-Max", "is_reasoning": true, "is_vl": false, "max_input_tokens": 256000,
+	})
+	params := plain["parameters"].(map[string]any)
+	cfg := plain["model_config"].(map[string]any)
+	cc := plain["chat_context"].(map[string]any)
+	extra := cc["extra"].(map[string]any)
+	mc := extra["modelConfig"].(map[string]any)
+	if params["enable_thinking"] != true || cfg["is_reasoning"] != true || mc["is_reasoning"] != true {
+		t.Fatalf("catalog reasoning must align enable_thinking and both is_reasoning flags: params=%v cfg=%v mc=%v", params, cfg, mc)
+	}
+}
+
 // A "none" effort must flip is_reasoning off in BOTH copies so the gateway does
 // not start a thinking stream.
 func TestBuildPlainChatBodyNoneEffortDisablesReasoningEverywhere(t *testing.T) {

@@ -185,6 +185,31 @@ func TestRefreshPromotesCodeAndClearsVerification(t *testing.T) {
 	}
 }
 
+func TestRefreshPromoteHookFiresOnce(t *testing.T) {
+	m := New()
+	var gotChannel, gotVersion string
+	var calls int
+	m.SetPromoteHook(func(channel, version string) {
+		calls++
+		gotChannel, gotVersion = channel, version
+	})
+	m.Register("k", "1.0.0", SourceFunc(func(ctx context.Context) (VersionInfo, error) {
+		return VersionInfo{Version: "2.0.0"}, nil
+	}))
+	if err := m.Refresh(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || gotChannel != "k" || gotVersion != "2.0.0" {
+		t.Fatalf("hook calls=%d channel=%q version=%q", calls, gotChannel, gotVersion)
+	}
+	if err := m.Refresh(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("same version must not re-fire hook, calls=%d", calls)
+	}
+}
+
 func TestNPMPrereleaseIsNotPromoted(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"version":"2.5.0-beta.1"}`))

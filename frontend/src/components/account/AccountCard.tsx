@@ -171,9 +171,7 @@ export function AccountCard({
   const restartIn = cooldownLabel(account.next_restart_at)
   const modelCooldowns = modelCooldownEntries(account)
   const hasCooldown = state === 'cooling' || Boolean(cooldown) || modelCooldowns.length > 0
-  const coverageIssues = coverage
-    ? (coverage.dangling_aliases?.length || 0) + (coverage.missing_enabled?.length || 0)
-    : 0
+  const coverageIssues = coverage ? (coverage.missing_enabled?.length || 0) : 0
   const coverageWarning = Boolean(coverage && (coverage.unknown_catalog || coverage.empty_catalog || coverage.stale_catalog || coverageIssues > 0))
   useSharedClock(Boolean(cooldown || restartIn || modelCooldowns.length))
 
@@ -380,14 +378,12 @@ export function AccountCard({
                 <Tooltip.Trigger>
                   <span className="inline-flex cursor-help">
                     <Chip size="sm" variant="soft" color="warning">
-                      {t('coverageAliasGap', { n: coverageIssues })}
+                      {t('coverageMissingGap', { n: coverageIssues })}
                     </Chip>
                   </span>
                 </Tooltip.Trigger>
                 <Tooltip.Content>
                   <div className="max-w-sm space-y-1 text-caption">
-                    {(coverage.dangling_aliases || []).map((alias) => <div key={`alias-${alias}`} className="mono">{alias}</div>)}
-                    {(coverage.dangling_aliases?.length || 0) > 0 ? <p>{t('coverageAliasHint')}</p> : null}
                     {(coverage.missing_enabled || []).map((model) => <div key={`missing-${model}`} className="mono">{model}</div>)}
                   </div>
                 </Tooltip.Content>

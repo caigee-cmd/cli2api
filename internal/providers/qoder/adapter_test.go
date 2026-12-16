@@ -484,6 +484,27 @@ func TestModelInfosCarriesContextWindows(t *testing.T) {
 	}
 }
 
+func TestModelInfosImagesFollowsIsVL(t *testing.T) {
+	models := ModelInfos([]map[string]any{
+		{"id": "vision", "is_vl": true},
+		{"id": "text", "is_vl": false},
+		{"id": "undeclared"},
+	})
+	byID := map[string]providers.ModelInfo{}
+	for _, model := range models {
+		byID[model.PublicModel] = model
+	}
+	if !byID["vision"].Capabilities.Images {
+		t.Fatal("is_vl=true must set Images")
+	}
+	if byID["text"].Capabilities.Images {
+		t.Fatal("is_vl=false must clear Images")
+	}
+	if !byID["undeclared"].Capabilities.Images {
+		t.Fatal("absent is_vl defaults to Images=true")
+	}
+}
+
 func TestModelInfosParsesRawGatewayCatalog(t *testing.T) {
 	rawEntries := []map[string]any{
 		{
@@ -524,8 +545,14 @@ func TestModelInfosParsesRawGatewayCatalog(t *testing.T) {
 	if !infos[0].Capabilities.Reasoning {
 		t.Fatal("infos[0] reasoning = false, want true")
 	}
+	if infos[0].Capabilities.Images {
+		t.Fatal("infos[0] is_vl=false must not claim Images")
+	}
 	if infos[1].PublicModel != "glm-5.3" || infos[1].NativeModel != "gmodel" {
 		t.Fatalf("infos[1] = %+v, want glm-5.3 / gmodel", infos[1])
+	}
+	if !infos[1].Capabilities.Images {
+		t.Fatal("infos[1] is_vl=true must claim Images")
 	}
 	nativeMap := NativeCatalogIDsFromInfos(infos)
 	if nativeMap["qwen3.8-flash"] != "qfmodel" {

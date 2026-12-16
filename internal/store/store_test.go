@@ -162,7 +162,6 @@ func TestAccountModelRoutingRoundTrip(t *testing.T) {
 	}
 	if err := store.Update(ctx, account.ID, accounts.UpdateAccount{
 		SetModelRouting: true,
-		ModelAliases:    map[string]string{"Kimi K3": "kimi-k2.6"},
 		EnabledModels:   []string{"kimi-k2.6", "glm-5.2"},
 	}); err != nil {
 		t.Fatal(err)
@@ -178,8 +177,8 @@ func TestAccountModelRoutingRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ModelAliases["kimi-k3"] != "kimi-k2.6" || !got.ModelsRestricted || len(got.EnabledModels) != 2 {
-		t.Fatalf("routing=%+v restricted=%v enabled=%v", got.ModelAliases, got.ModelsRestricted, got.EnabledModels)
+	if !got.ModelsRestricted || len(got.EnabledModels) != 2 {
+		t.Fatalf("restricted=%v enabled=%v", got.ModelsRestricted, got.EnabledModels)
 	}
 }
 

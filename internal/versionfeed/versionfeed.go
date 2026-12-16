@@ -125,12 +125,18 @@ func escapePackage(pkg string) string {
 	return strings.Join(parts, "/")
 }
 
+// PromoteHook is invoked after a channel's current version moves forward.
+// Callers typically expire Pool L0 for accounts on that channel and force a
+// catalog refresh so the next projection uses the newest client identity.
+type PromoteHook func(channel, version string)
+
 // Manager owns per-channel state. The zero value is not usable; use New or
 // the package Default manager.
 type Manager struct {
-	mu       sync.Mutex
-	channels map[string]*channel
-	locks    map[string]*sync.Mutex
+	mu        sync.Mutex
+	channels  map[string]*channel
+	locks     map[string]*sync.Mutex
+	onPromote PromoteHook
 }
 
 type channel struct {
@@ -336,6 +342,19 @@ func (m *Manager) WarmAsync(key string) {
 // WarmAsync is the Default manager shortcut.
 func WarmAsync(key string) { Default.WarmAsync(key) }
 
+// SetPromoteHook registers a callback for successful version promotions.
+func (m *Manager) SetPromoteHook(hook PromoteHook) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onPromote = hook
+	m.mu.Unlock()
+}
+
+// SetPromoteHook is the Default manager shortcut.
+func SetPromoteHook(hook PromoteHook) { Default.SetPromoteHook(hook) }
+
 // Refresh synchronously queries the feed and promotes a newer version.
 func (m *Manager) Refresh(ctx context.Context, key string) error {
 	if m == nil {
@@ -358,17 +377,18 @@ func (m *Manager) Refresh(ctx context.Context, key string) error {
 	info, err := c.source.Latest(ctx)
 	now := time.Now()
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	c.checkedAt = now
 	if err != nil {
 		c.lastErr = err.Error()
 		c.nextCheck = now.Add(FailureRetry)
+		m.mu.Unlock()
 		return err
 	}
 	v, normalizeErr := Normalize(info.Version)
 	if normalizeErr != nil || v == "" {
 		c.lastErr = fmt.Sprintf("feed returned invalid version %q", info.Version)
 		c.nextCheck = now.Add(FailureRetry)
+		m.mu.Unlock()
 		return fmt.Errorf("versionfeed: channel %q feed returned invalid version %q", key, info.Version)
 	}
 	c.lastErr = ""
@@ -376,14 +396,22 @@ func (m *Manager) Refresh(ctx context.Context, key string) error {
 	if isPrerelease(info.Version) {
 		// latest tags occasionally point at a preview build. Normalize would drop
 		// the suffix and promote the preview as a stable release, so skip it.
+		m.mu.Unlock()
 		return nil
 	}
 	if code := strings.TrimSpace(info.Code); code != "" {
 		c.code = code
 	}
+	promoted := ""
+	hook := m.onPromote
 	if newerThan(v, c.current) && !c.isRejected(v, now) {
 		c.current = v
 		c.verified = ""
+		promoted = v
+	}
+	m.mu.Unlock()
+	if promoted != "" && hook != nil {
+		hook(key, promoted)
 	}
 	return nil
 }

@@ -3,9 +3,6 @@ package executor
 import (
 	"testing"
 	"time"
-
-	"github.com/caigee-cmd/cli2api/internal/accounts"
-	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 func TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect(t *testing.T) {
@@ -64,64 +61,6 @@ func TestPickRouteRespectsProviderFamilyAndCooldown(t *testing.T) {
 	}
 }
 
-func TestAccountAliasRoutesToItsOwnModel(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "q1", Provider: "qoder", Models: []string{"kimi-k2.6"},
-		ModelAliases: map[string]string{"kimi-k3": "kimi-k2.6"},
-	})
-	p.Upsert(Item{
-		ID: "w1", Provider: "workbuddy", Models: []string{"kimi-k2.5"},
-		ModelAliases: map[string]string{"kimi-k3": "kimi-k2.5"},
-	})
-	p.Upsert(Item{ID: "plain", Provider: "qoder", Models: []string{"glm-5.2"}})
-
-	first, ok := p.PickRoute(RouteQuery{PublicModel: "kimi-k3"})
-	if !ok || (first.ID != "q1" && first.ID != "w1") {
-		t.Fatalf("alias pick = %+v ok=%v", first, ok)
-	}
-	if got := AccountModelID(first, "kimi-k3"); got == "kimi-k3" || got == "" {
-		t.Fatalf("rewrite = %q", got)
-	}
-	if NativeModelID(first, AccountModelID(first, "kimi-k3")) == "kimi-k3" {
-		t.Fatal("native id stayed on the alias")
-	}
-	if _, ok := p.PickRoute(RouteQuery{PublicModel: "kimi-k3", Excluded: map[string]struct{}{first.ID: {}}}); !ok {
-		t.Fatal("second account with the same alias was not a candidate")
-	}
-	if _, ok := p.PickRoute(RouteQuery{PublicModel: "kimi-k3", PreferAccount: "plain"}); ok {
-		t.Fatal("account without the alias was selected")
-	}
-}
-
-// The same client-facing alias can resolve to a different real model per
-// provider. A bare cross-provider route must rotate across those providers;
-// the region latch is only for a single-provider regional pool.
-func TestAccountAliasCrossProviderDoesNotLatchRegion(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "q1", Provider: "qoder", Region: "global",
-		Models:       []string{"glm-5.2-native"},
-		ModelAliases: map[string]string{"glm-5.2": "glm-5.2-native"},
-	})
-	p.Upsert(Item{
-		ID: "w1", Provider: "workbuddy", Region: "cn",
-		Models:       []string{"glm-5.2-intl"},
-		ModelAliases: map[string]string{"glm-5.2": "glm-5.2-intl"},
-	})
-	counts := map[string]int{}
-	for i := 0; i < 10; i++ {
-		item, ok := p.PickRoute(RouteQuery{PublicModel: "glm-5.2"})
-		if !ok {
-			t.Fatal("no alias route")
-		}
-		counts[item.Provider]++
-	}
-	if counts["qoder"] == 0 || counts["workbuddy"] == 0 {
-		t.Fatalf("alias route latched one provider: %v", counts)
-	}
-}
-
 // A bare model served by several provider families is one route, not a
 // single-provider regional pool. Round-robin must reach every provider even
 // though the accounts sit in different regions.
@@ -144,162 +83,6 @@ func TestCrossProviderRoundRobinDoesNotLatchRegion(t *testing.T) {
 	}
 }
 
-// Aliases are one-way: the key is the client-facing request name and the
-// value is the real model on this account. Mapping A to B means "a request
-// for A is served by real model B"; it does not rename A, and a request for
-// B still reaches the account's real B (or another account that really has B).
-// A dangling alias must not turn a valid native id into "model not found".
-func TestDanglingAliasFallsBackToNativeModel(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "a1", Provider: "qoder",
-		Models:           []string{"native-real"},
-		ModelsRestricted: true,
-		EnabledModels:    []string{"native-real"},
-		ModelAliases:     map[string]string{"native-real": "missing-target"},
-	})
-	item, ok := p.PickRoute(RouteQuery{PublicModel: "native-real"})
-	if !ok || item.ID != "a1" {
-		t.Fatalf("native model must stay routable when its alias target is missing: %+v ok=%v", item, ok)
-	}
-	if got := AccountModelID(item, "native-real"); got != "native-real" {
-		t.Fatalf("dangling alias rewrite = %q, want the native id", got)
-	}
-	// The alias itself still cannot invent a model the account does not have.
-	if _, ok := p.PickRoute(RouteQuery{PublicModel: "missing-target"}); ok {
-		t.Fatal("a dangling alias must not create a ghost route")
-	}
-}
-
-func TestAccountAliasDirectionIsPublicToReal(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "a1", Provider: "qoder",
-		Models:       []string{"model-a", "model-b"},
-		ModelAliases: map[string]string{"model-a": "model-b"},
-	})
-
-	item, ok := p.PickRoute(RouteQuery{PublicModel: "model-a"})
-	if !ok || item.ID != "a1" {
-		t.Fatalf("alias A pick = %+v ok=%v", item, ok)
-	}
-	if got := AccountModelID(item, "model-a"); got != "model-b" {
-		t.Fatalf("alias A rewrite = %q want model-b", got)
-	}
-
-	item, ok = p.PickRoute(RouteQuery{PublicModel: "model-b"})
-	if !ok || item.ID != "a1" {
-		t.Fatalf("real B pick = %+v ok=%v", item, ok)
-	}
-	if got := AccountModelID(item, "model-b"); got != "model-b" {
-		t.Fatalf("real B rewrite = %q want model-b (alias must not apply in reverse)", got)
-	}
-}
-
-// To expose real model A under the client-facing name B, the alias must be
-// B -> A. That is also the direction cross-provider aggregation relies on:
-// one public name, a different real model per provider.
-func TestAccountAliasCrossProviderAggregationUsesPublicToReal(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "q1", Provider: "qoder", Region: "global",
-		Models:       []string{"model-a"},
-		ModelAliases: map[string]string{"model-b": "model-a"},
-	})
-	p.Upsert(Item{
-		ID: "w1", Provider: "workbuddy", Region: "cn",
-		Models: []string{"model-b"},
-	})
-
-	counts := map[string]int{}
-	for i := 0; i < 10; i++ {
-		item, ok := p.PickRoute(RouteQuery{PublicModel: "model-b"})
-		if !ok {
-			t.Fatal("no cross-provider aggregation route")
-		}
-		counts[item.ID]++
-	}
-	if counts["q1"] == 0 || counts["w1"] == 0 {
-		t.Fatalf("public model-b did not aggregate both providers: %v", counts)
-	}
-
-	q1, _ := p.ByID("q1")
-	w1, _ := p.ByID("w1")
-	if got := AccountModelID(q1, "model-b"); got != "model-a" {
-		t.Fatalf("q1 rewrite = %q want model-a", got)
-	}
-	if got := AccountModelID(w1, "model-b"); got != "model-b" {
-		t.Fatalf("w1 rewrite = %q want model-b", got)
-	}
-}
-
-// The inverse configuration (A -> B) cannot put real A behind a request for
-// B. B only reaches accounts that really serve B; this is the footgun the
-// operator sees as "requesting B returns B, not A".
-func TestAccountAliasInverseDirectionDoesNotAggregate(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "q1", Provider: "qoder", Region: "global",
-		Models:       []string{"model-a"},
-		ModelAliases: map[string]string{"model-a": "model-b"},
-	})
-	p.Upsert(Item{
-		ID: "w1", Provider: "workbuddy", Region: "cn",
-		Models: []string{"model-b"},
-	})
-
-	counts := map[string]int{}
-	for i := 0; i < 10; i++ {
-		item, ok := p.PickRoute(RouteQuery{PublicModel: "model-b"})
-		if !ok {
-			t.Fatal("real model-b route missing")
-		}
-		counts[item.ID]++
-	}
-	if counts["q1"] != 0 || counts["w1"] != 10 {
-		t.Fatalf("inverse alias unexpectedly reached q1: %v", counts)
-	}
-}
-
-// A logical aggregation member is a public model name. Per-account aliases
-// must still rewrite it after the member is picked, so one logical model can
-// bind qoder's real model-a and workbuddy's real model-b.
-func TestAggregateMemberHonorsAccountAliasAfterPick(t *testing.T) {
-	plan := aggPlan(
-		accounts.AggregationMember{Provider: "qoder", Model: "model-b", Priority: 0},
-		accounts.AggregationMember{Provider: "workbuddy", Model: "model-b", Priority: 1},
-	)
-	loop := routeLoop{resolver: plan.resolver()}
-	q1 := Item{
-		ID: "q1", Provider: "qoder", Models: []string{"model-a"},
-		ModelAliases: map[string]string{"model-b": "model-a"},
-	}
-	w1 := Item{
-		ID: "w1", Provider: "workbuddy", Models: []string{"model-b"},
-	}
-
-	if member, ok := plan.matchMember(q1); !ok || member.Model != "model-b" {
-		t.Fatalf("q1 aggregate member = %+v ok=%v, want model-b", member, ok)
-	}
-	if member, ok := plan.matchMember(w1); !ok || member.Model != "model-b" {
-		t.Fatalf("w1 aggregate member = %+v ok=%v, want model-b", member, ok)
-	}
-
-	for _, tc := range []struct {
-		item Item
-		want string
-	}{
-		{q1, "model-a"},
-		{w1, "model-b"},
-	} {
-		req := translate.ChatRequest{Model: "logical-model-b"}
-		got := sanitizeForItem(tc.item, loop.dispatchRequest(tc.item, req))
-		if got.Model != tc.want {
-			t.Fatalf("%s aggregate model = %q want %q", tc.item.ID, got.Model, tc.want)
-		}
-	}
-}
-
 func TestRestrictedAccountOnlyServesEnabledModels(t *testing.T) {
 	p := NewPool(nil, nil)
 	p.Upsert(Item{
@@ -312,32 +95,6 @@ func TestRestrictedAccountOnlyServesEnabledModels(t *testing.T) {
 	got, ok := p.PickRoute(RouteQuery{PublicModel: "glm-5.2"})
 	if !ok || got.ID != "limited" {
 		t.Fatalf("enabled model = %+v ok=%v", got, ok)
-	}
-}
-
-// Unchecking an alias target in the available-model list must not take the
-// alias itself offline. A direct request for that target stays rejected.
-func TestAliasStaysRoutableWhenTargetIsUnchecked(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "wb", Provider: "workbuddy", Region: "global",
-		Models: []string{"deepseek-v4.1-flash-intl", "deepseek-v4.1-flash"},
-		ModelAliases: map[string]string{
-			"deepseek-v4.1-flash-intl": "deepseek-v4.1-flash",
-		},
-		EnabledModels:    []string{"deepseek-v4.1-flash-intl"},
-		ModelsRestricted: true,
-	})
-
-	got, ok := p.PickRoute(RouteQuery{PublicModel: "deepseek-v4.1-flash-intl"})
-	if !ok || got.ID != "wb" {
-		t.Fatalf("alias pick = %+v ok=%v", got, ok)
-	}
-	if rewritten := AccountModelID(got, "deepseek-v4.1-flash-intl"); rewritten != "deepseek-v4.1-flash" {
-		t.Fatalf("alias rewrite = %q", rewritten)
-	}
-	if _, ok := p.PickRoute(RouteQuery{PublicModel: "deepseek-v4.1-flash"}); ok {
-		t.Fatal("unchecked target was routed directly")
 	}
 }
 

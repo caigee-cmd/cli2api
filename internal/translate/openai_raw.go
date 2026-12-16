@@ -68,6 +68,10 @@ func RewriteOpenAIChatBody(raw []byte, model string, stream bool) ([]byte, error
 // unknown member on the messages it keeps. The raw relay cannot reuse the
 // struct builder without dropping cache_control, annotations or future fields,
 // so this operates on decoded maps and only edits the tool sequence.
+//
+// Incomplete rounds keep assistant tool_calls and stub empty tool-role
+// messages for missing call ids. Converting the round into user prose would
+// erase the tool structure the model needs on the next turn.
 func normalizeOpenAIWireBody(body map[string]any) {
 	messages, ok := body["messages"].([]any)
 	if !ok || len(messages) == 0 {
@@ -94,23 +98,11 @@ func normalizeOpenAIWireBody(body map[string]any) {
 				results = append(results, next)
 				j++
 			}
-			if completeOpenAIWireRound(calls, results) {
-				message["tool_calls"] = canonicalOpenAIWireCalls(calls)
-				kept = append(kept, message)
-				for _, result := range results {
-					kept = append(kept, result)
-				}
-			} else {
-				delete(message, "tool_calls")
-				if openAIWireContentEmpty(message) && len(calls) > 0 {
-					message["content"] = openAIWireCallText(calls)
-				}
-				if !openAIWireContentEmpty(message) {
-					kept = append(kept, message)
-				}
-				for _, result := range results {
-					kept = append(kept, openAIWireToolResult(result))
-				}
+			canonical := canonicalOpenAIWireCalls(calls)
+			message["tool_calls"] = canonical
+			kept = append(kept, message)
+			for _, result := range completeOrStubOpenAIWireResults(canonical, results) {
+				kept = append(kept, result)
 			}
 			i = j
 			continue
@@ -128,6 +120,50 @@ func normalizeOpenAIWireBody(body map[string]any) {
 		i++
 	}
 	body["messages"] = kept
+}
+
+// completeOrStubOpenAIWireResults keeps paired tool results and invents empty
+// tool-role stubs for call ids that never received a result. Results that do
+// not match any call id are dropped rather than rewritten as user prose.
+func completeOrStubOpenAIWireResults(canonicalCalls []any, results []map[string]any) []map[string]any {
+	callIDs := make([]string, 0, len(canonicalCalls))
+	for _, raw := range canonicalCalls {
+		call, _ := raw.(map[string]any)
+		callIDs = append(callIDs, openAIWireCallID(call))
+	}
+	byID := make(map[string]map[string]any, len(results))
+	for _, result := range results {
+		id, _ := result["tool_call_id"].(string)
+		if strings.TrimSpace(id) == "" {
+			id, _ = result["id"].(string)
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, exists := byID[id]; exists {
+			continue
+		}
+		byID[id] = result
+	}
+	out := make([]map[string]any, 0, len(callIDs))
+	for _, id := range callIDs {
+		if id == "" {
+			continue
+		}
+		if result, ok := byID[id]; ok {
+			result["role"] = "tool"
+			result["tool_call_id"] = id
+			out = append(out, result)
+			continue
+		}
+		out = append(out, map[string]any{
+			"role":         "tool",
+			"tool_call_id": id,
+			"content":      "",
+		})
+	}
+	return out
 }
 
 func openAIWireRole(message map[string]any) string {

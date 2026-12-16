@@ -240,7 +240,9 @@ func TestChatNonStreamSendsSingleAndMultiTurnHistories(t *testing.T) {
 				{Role: "assistant", Content: "", ToolCalls: json.RawMessage(`[{"id":"call_interrupted","type":"function","function":{"name":"search","arguments":"{}"}}]`)},
 				{Role: "user", Content: "stop and answer me"},
 			},
-			wantRoles: "system,user,user",
+			wantRoles:     "system,user,assistant,tool,user",
+			wantToolCalls: 1,
+			wantToolID:    "call_interrupted",
 		},
 	}
 
@@ -1221,12 +1223,8 @@ func TestPrepareBodyNormalizesEmptyMessageContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	toolMessages, _ := toolBody["messages"].([]any)
-	if len(toolMessages) != 1 {
-		t.Fatalf("unmatched tool_calls should be dropped: %v", toolMessages)
-	}
-	first, _ := toolMessages[0].(map[string]any)
-	if first["role"] != "system" {
-		t.Fatalf("messages=%v", toolMessages)
+	if strings.Join(messageRoles(toolBody), ",") != "system,assistant,tool" {
+		t.Fatalf("unmatched tool_calls should keep calls and stub a tool result: %v", toolMessages)
 	}
 }
 
@@ -1259,22 +1257,36 @@ func TestPrepareBodyRepairsInterruptedToolSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 	roles := messageRoles(body)
-	if strings.Join(roles, ",") != "system,user,user" {
-		t.Fatalf("interrupted tool_calls should be dropped: %v", body["messages"])
+	if strings.Join(roles, ",") != "system,user,assistant,tool,user" {
+		t.Fatalf("interrupted tool_calls should keep calls and stub results: %v", body["messages"])
 	}
 
 	paired := PrepareBody([]byte(`{"model":"m","messages":[
 			{"role":"user","content":"look this up"},
 			{"role":"assistant","content":"","tool_calls":[{"id":"call_abc","type":"function","function":{"name":"search","arguments":"{}"}},{"id":"call_def","type":"function","function":{"name":"search","arguments":"{}"}}]},
-			{"role":"tool","tool_call_id":"call_abc","content":""},
+			{"role":"tool","tool_call_id":"call_abc","content":"partial"},
 			{"role":"user","content":"go on"}
 		]}`))
 	if err := json.Unmarshal(paired, &body); err != nil {
 		t.Fatal(err)
 	}
 	roles = messageRoles(body)
-	if strings.Join(roles, ",") != "system,user,user" {
-		t.Fatalf("partial tool round should be dropped as a unit: %v", body["messages"])
+	if strings.Join(roles, ",") != "system,user,assistant,tool,tool,user" {
+		t.Fatalf("partial tool round should stub missing results: %v", body["messages"])
+	}
+	toolContents := map[string]string{}
+	for _, item := range body["messages"].([]any) {
+		message, _ := item.(map[string]any)
+		if messageRole(message) != "tool" {
+			continue
+		}
+		toolContents[toolResultID(message)] = stringField(message, "content")
+	}
+	if toolContents["call_abc"] != "partial" {
+		t.Fatalf("existing tool result lost: %v", toolContents)
+	}
+	if _, ok := toolContents["call_def"]; !ok {
+		t.Fatalf("missing tool result was not stubbed: %v", toolContents)
 	}
 
 	complete := PrepareBody([]byte(`{"model":"m","messages":[

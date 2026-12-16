@@ -43,6 +43,7 @@ import (
 	httpserver "github.com/caigee-cmd/cli2api/internal/server"
 	sqlstore "github.com/caigee-cmd/cli2api/internal/store"
 	appupdate "github.com/caigee-cmd/cli2api/internal/update"
+	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
 
 // App owns process resources and assembles gateway/console/server.
@@ -184,7 +185,9 @@ func New(cfg config.Config) *App {
 	chatExecutor.OnAttempt = recorder.Attempt
 	chatExecutor.OnInFlightAcquire = recorder.BindAccount
 	chatExecutor.OnInFlightRelease = recorder.UnbindAccount
-	chatExecutor.CatalogRefresher = manager.RefreshAccountCatalogs
+	chatExecutor.CatalogRefresher = func(ctx context.Context, accountIDs []string) {
+		_ = manager.RefreshAccountCatalogs(ctx, accountIDs)
+	}
 	a := &App{
 		Cfg:       cfg,
 		Auth:      auth.NewVerifier(proxyAPIKey, store),
@@ -198,13 +201,16 @@ func New(cfg config.Config) *App {
 		stopLogs:  stopLogs,
 	}
 	a.CrossProviderModelPool.Store(crossProviderModelPool)
-	a.Control.Catalog = appsvc.NewCatalog(a.FetchWorkerModelsForMode)
-	a.Control.Catalog.Store = a.Manager.Store()
+	a.Control.Catalog = appsvc.NewCatalog(a.accountCatalogSnapshot, a.refreshCatalogL0, a.Pool.CatalogGeneration)
 	a.Control.Catalog.Interval = cfg.CatalogRefreshInterval
 	a.Control.Catalog.Health = appsvc.NewCatalogHealth()
-	// Restore the last successful catalog before the first request so a restart
-	// serves the previous model list instead of an empty one.
-	a.Control.Catalog.Restore(context.Background())
+	a.Manager.SetCatalogHealth(a.Control.Catalog.Health)
+	versionfeed.SetPromoteHook(func(channel, _ string) {
+		a.Manager.ExpireCatalogsForChannels(channel)
+	})
+	// Fill L0 from upstream using the current catalog client identity. There is
+	// no SQLite display snapshot: restart serves models after the first refresh.
+	go a.Manager.EnsureModelCatalogs(context.Background(), true)
 	go a.Control.Catalog.RunRefresher(stopLogs)
 	if a.Control.Settings != nil {
 		a.Control.Settings.BindCatalog(a.Control.Catalog)

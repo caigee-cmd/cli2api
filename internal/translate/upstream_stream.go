@@ -10,8 +10,10 @@ import (
 )
 
 // RelayUpstreamStream turns one upstream SSE dialect into OpenAI chat
-// completions deltas. The OpenAI protocol is copied unchanged; Anthropic and
-// Responses are decoded and re-emitted, so the gateway can relay one shape.
+// completions deltas in a single hop. The OpenAI protocol is copied unchanged;
+// Anthropic and Responses are decoded and re-emitted. Prefer
+// AnthropicSSEToOpenAIChat / ResponsesSSEToOpenAIChat at call sites that know
+// the dialect; do not collect into ChatOutcome and rebuild when this path works.
 func RelayUpstreamStream(dst io.Writer, src io.Reader, protocol UpstreamProtocol, model string) error {
 	switch protocol {
 	case UpstreamAnthropic:

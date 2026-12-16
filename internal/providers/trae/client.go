@@ -1077,68 +1077,18 @@ func settingModelKey(model string) string {
 }
 
 func (c *Client) chatRequest(ctx context.Context, credential Credential, req translate.ChatRequest, accountID string) (*http.Request, providers.ResolvedChat, error) {
-	body := map[string]any{
-		"model":       req.Model,
-		"messages":    req.Messages,
-		"max_tokens":  req.MaxTokens,
-		"temperature": req.Temperature,
-		"tools":       req.Tools,
-		"tool_choice": req.ToolChoice,
-	}
-	if len(req.ResponseFormat) > 0 && string(req.ResponseFormat) != "null" {
-		body["response_format"] = json.RawMessage(req.ResponseFormat)
-	}
-	payload, err := json.Marshal(body)
+	// Marshal the full ChatRequest so top_p/stop/response_format and other
+	// declared members survive when no client raw body is available. Unknown
+	// top-level members still need ChatStreamRaw.
+	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	rewritten := PrepareBody(payload, c.sceneFor(req.Model))
-	resolved := providers.ResolvedChat{}
 	var obj map[string]any
-	if err := json.Unmarshal(rewritten, &obj); err == nil {
-		maxMode := false
-		storedLevel := ""
-		if req.IsMaxMode != nil {
-			maxMode = *req.IsMaxMode
-		}
-		caps := c.capsFor(req.Model)
-		if setter, ok := c.store.(ModelSettingReader); ok {
-			if stored, err := setter.GetProviderModelSetting(ctx, "trae", settingModelKey(req.Model)); err == nil {
-				if req.IsMaxMode == nil {
-					maxMode = stored.MaxMode
-				}
-				storedLevel = stored.ReasoningEffort
-			}
-		} else if req.IsMaxMode == nil {
-			if maxSetter, ok := c.store.(ModelMaxModeReader); ok {
-				if stored, err := maxSetter.GetProviderModelMaxMode(ctx, "trae", settingModelKey(req.Model)); err == nil {
-					maxMode = stored
-				}
-			}
-		}
-		// Caps may be empty because the catalog has not been fetched (fresh
-		// process, first request) or the model is unknown. Only the unknown
-		// case is unrecoverable; refresh once before deciding.
-		if len(caps.ReasoningOptions) == 0 && !caps.MaxMode && accountID != "" {
-			_, _ = c.Models(ctx, accountID)
-			caps = c.capsFor(req.Model)
-		}
-		if maxMode && !caps.MaxMode {
-			log.Printf("trae model %q: max mode requested but catalog says unsupported; sending default context window", req.Model)
-		}
-		applySoloChatFields(obj, req, maxMode, storedLevel, caps, credential.UID, providers.ConversationFromContext(ctx))
-		resolved.ReasoningLevel = resolvedReasoningLevel(req, storedLevel, caps)
-		if encoded, err := json.Marshal(obj); err == nil {
-			rewritten = encoded
-		}
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		credential.ChatBase()+pathChat, bytes.NewReader(rewritten))
-	if err != nil {
+	if err := json.Unmarshal(payload, &obj); err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	SetChatHeaders(httpReq.Header, credential)
-	return httpReq, resolved, nil
+	return c.soloChatHTTPRequest(ctx, credential, obj, req, accountID)
 }
 
 func (c *Client) ChatNonStream(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
@@ -1600,16 +1550,21 @@ func checkinReqSourceBody(credential Credential) []byte {
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:            "trae",
-		Credential:    credentialCodec{},
-		Login:         c,
-		Chat:          c,
-		Models:        c,
-		Classifier:    classifier{},
-		ImportExport:  importer{},
-		Prober:        c,
-		Checkin:       c,
-		CheckinStatus: c,
+		ID:              "trae",
+		Credential:      credentialCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{},
+		Prober:          c,
+		Checkin:         c,
+		CheckinStatus:   c,
+		UpstreamDialect: providers.DialectSolo,
+		// NativeChat is the raw-ish Solo rebuild (not OpenAI passthrough).
+		// PreferNativeChat stays false for DialectSolo; the executor calls
+		// ChatStreamRaw on the proprietary path when a raw chat body exists.
+		NativeChat: c,
 	}
 }
 

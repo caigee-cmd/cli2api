@@ -48,7 +48,6 @@ func (a *App) newConsole() *appconsole.Handler {
 		CrossProviderPool: &a.CrossProviderModelPool,
 		RequestedAccount:  a.RequestedAccount,
 		FilterModels:      a.filterModelsForIdentity,
-		FetchWorkerModels: a.fetchWorkerModels,
 		FetchDisplayModels: func(refresh bool, accountID string, mode control.CatalogMode) ([]map[string]any, error) {
 			return a.fetchDisplayModels(refresh, accountID, mode)
 		},

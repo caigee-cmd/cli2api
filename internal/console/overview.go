@@ -38,7 +38,8 @@ func (h *Handler) HandleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		inFlight += account.InFlight
 	}
-	models := h.decorateModels(r.Context(), h.filterModels(r, h.fetchWorkerModels(false)))
+	rawModels, _ := h.fetchDisplayModels(false, "", control.CatalogModeMerge)
+	models := h.decorateModels(r.Context(), h.filterModels(r, rawModels))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
 		"time": time.Now().Format(time.RFC3339),

@@ -320,14 +320,18 @@ func (c *Client) rememberProfile(ctx context.Context, accountID string, profile 
 // Adapter wires the capability surface.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           ProviderID,
-		Credential:   credentialCodec{},
-		Login:        c,
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{},
-		Prober:       c,
+		ID:                  ProviderID,
+		Credential:          credentialCodec{},
+		Login:               c,
+		Chat:                c,
+		Models:              c,
+		Classifier:          classifier{},
+		ImportExport:        importer{},
+		Prober:              c,
+		UpstreamDialect:     providers.DialectOpenAIChat,
+		NativeEntries:       []providers.NativeEntry{providers.NativeEntryChat},
+		NativeChat:          c,
+		NativeChatNonStream: c,
 	}
 }
 

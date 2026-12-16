@@ -257,10 +257,12 @@ func mergeReasoningContent(dst, src map[string]any) {
 	dst["reasoning_content"] = current + "\n" + extra
 }
 
-// repairToolSequence preserves complete tool rounds byte-for-byte at the
-// message level and drops only incomplete rounds. Clients that stop a stream
-// mid-tool often resend an assistant tool_calls message without all results;
-// WorkBuddy then rejects the next turn with code 11148.
+// repairToolSequence preserves tool rounds at the message level. Complete
+// rounds stay byte-for-byte. Incomplete rounds keep assistant tool_calls and
+// stub empty tool-role messages for missing call ids — converting the round
+// into user prose would erase the tool structure and WorkBuddy then rejects
+// the next turn with code 11148. Orphan tool results (no preceding assistant
+// tool_calls) are dropped.
 func repairToolSequence(body map[string]any) {
 	raw, ok := body["messages"]
 	if !ok {
@@ -298,21 +300,54 @@ func repairToolSequence(body map[string]any) {
 			results = append(results, next)
 			j++
 		}
-		if !hasCompleteToolRound(calls, results) {
-			delete(message, "tool_calls")
-			if !messageContentEmpty(message) {
-				kept = append(kept, message)
-			}
-			i = j
-			continue
-		}
 		kept = append(kept, message)
-		for _, result := range results {
+		for _, result := range stubMissingToolResults(calls, results) {
 			kept = append(kept, result)
 		}
 		i = j
 	}
 	body["messages"] = kept
+}
+
+// stubMissingToolResults keeps paired tool results and invents empty tool-role
+// stubs for call ids that never received a result.
+func stubMissingToolResults(calls []any, results []map[string]any) []map[string]any {
+	callIDs := make([]string, 0, len(calls))
+	for _, raw := range calls {
+		call, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id := toolCallID(call); id != "" {
+			callIDs = append(callIDs, id)
+		}
+	}
+	byID := make(map[string]map[string]any, len(results))
+	for _, result := range results {
+		id := toolResultID(result)
+		if id == "" {
+			continue
+		}
+		if _, exists := byID[id]; exists {
+			continue
+		}
+		byID[id] = result
+	}
+	out := make([]map[string]any, 0, len(callIDs))
+	for _, id := range callIDs {
+		if result, ok := byID[id]; ok {
+			result["role"] = "tool"
+			result["tool_call_id"] = id
+			out = append(out, result)
+			continue
+		}
+		out = append(out, map[string]any{
+			"role":         "tool",
+			"tool_call_id": id,
+			"content":      "",
+		})
+	}
+	return out
 }
 
 func hasCompleteToolRound(calls []any, results []map[string]any) bool {
@@ -366,9 +401,13 @@ func toolResultID(result map[string]any) string {
 }
 
 // ensureLeadingSystem satisfies WorkBuddy Global code 11128 ("first message
-// is not system prompt"). Drop-system-prompt strips caller identity, which
-// would otherwise leave a user message first. The placeholder must be non-empty
-// because WorkBuddy rejects messages with empty content (code 11151).
+// is not system prompt"). It only injects the generic placeholder when there
+// is no leading system message, or when the leading system content is empty
+// after WAF/fingerprint cleanup. A real non-empty system prompt is never
+// replaced — WAF rules rewrite fingerprints in place instead of deleting the
+// whole message and re-injecting the placeholder. DropSystemPrompt still
+// strips caller system/developer messages in the executor/client before this
+// runs; the placeholder then only fills the required leading slot.
 func ensureLeadingSystem(body map[string]any) {
 	raw, ok := body["messages"]
 	if !ok {
@@ -378,19 +417,28 @@ func ensureLeadingSystem(body map[string]any) {
 	if !ok {
 		return
 	}
-	placeholder := map[string]any{"role": "system", "content": "You are a helpful assistant."}
+	const placeholderText = "You are a helpful assistant."
+	placeholder := map[string]any{"role": "system", "content": placeholderText}
 	if len(list) == 0 {
 		body["messages"] = []any{placeholder}
 		return
 	}
 	first, ok := list[0].(map[string]any)
-	if ok {
-		role, _ := first["role"].(string)
-		if strings.EqualFold(strings.TrimSpace(role), "system") {
-			return
-		}
+	if !ok {
+		body["messages"] = append([]any{placeholder}, list...)
+		return
 	}
-	body["messages"] = append([]any{placeholder}, list...)
+	role, _ := first["role"].(string)
+	if !strings.EqualFold(strings.TrimSpace(role), "system") {
+		body["messages"] = append([]any{placeholder}, list...)
+		return
+	}
+	// Leading system already present: keep real content. Only fill an empty
+	// shell so WorkBuddy does not reject code 11151.
+	if !messageContentEmpty(first) {
+		return
+	}
+	first["content"] = placeholderText
 }
 
 // normalizeToolChoice folds object choices into the string form upstream
@@ -562,9 +610,10 @@ func rewriteIdentitySentences(text string) string {
 // from an unapproved channel"). Literal Main-branch rewrites and Claude Code
 // billing attribution headers apply to every role; identity / DSH GUI /
 // fileref / brand rules follow upstream and only touch system, developer,
-// and assistant. A message that becomes empty after sanitization is dropped
-// (empty content is code 11151); ensureLeadingSystem then restores a
-// non-empty leading system prompt if needed.
+// and assistant. Fingerprints are rewritten in place so a real system prompt
+// survives. A message that becomes entirely empty after sanitization is
+// dropped (empty content is code 11151); ensureLeadingSystem then restores a
+// non-empty leading system slot only when nothing usable remains.
 // normalizeDeveloperRoles folds OpenAI's developer role into system. WorkBuddy
 // only accepts system/user/assistant/tool, and a developer message is answered
 // with 400 / 11128 ("request illegal") before the model sees it. DSH create

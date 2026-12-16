@@ -103,7 +103,6 @@ export type ModelCoverageAccount = {
   catalog_models?: number
   proven_models?: number
   enabled_models?: number
-  dangling_aliases?: string[]
   missing_enabled?: string[]
   empty_catalog?: boolean
   unknown_catalog?: boolean
@@ -115,7 +114,6 @@ export type ModelCoverageReport = {
   generated_at?: string
   model_count?: number
   account_count?: number
-  dangling_aliases?: number
   missing_enabled?: number
   empty_catalogs?: number
   unknown_catalogs?: number
@@ -188,7 +186,6 @@ export type Overview = {
     percent_floor?: number | null
     drop_system_prompt?: boolean
     no_cooldown?: boolean
-    model_aliases?: Record<string, string>
     enabled_models?: string[]
     models_restricted?: boolean
     workbuddy_auto_checkin?: boolean

@@ -473,14 +473,15 @@ func percentQuotaWindow(id, label string, remainingPercent int64, resetAt time.T
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           "devin",
-		Credential:   credentialCodec{},
-		Login:        c,
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{},
-		Prober:       c,
+		ID:              "devin",
+		Credential:      credentialCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{},
+		Prober:          c,
+		UpstreamDialect: providers.DialectPrivate,
 	}
 }
 

@@ -21,6 +21,30 @@ var ErrOverageUnavailable = errors.New("overage switch unavailable")
 // implicit support.
 var ErrUnsupported = errors.New("provider capability unsupported")
 
+// UpstreamDialect names the wire the adapter speaks when sending chat.
+// Executor uses it with NativeEntries to decide native passthrough vs translate
+// vs proprietary rebuild (LiteLLM/NewAPI-style same-dialect prefer).
+type UpstreamDialect string
+
+const (
+	DialectOpenAIChat        UpstreamDialect = "openai_chat"
+	DialectAnthropicMessages UpstreamDialect = "anthropic_messages"
+	DialectOpenAIResponses   UpstreamDialect = "openai_responses"
+	DialectCOSY              UpstreamDialect = "cosy"
+	DialectSolo              UpstreamDialect = "solo"
+	DialectPrivate           UpstreamDialect = "private"
+)
+
+// NativeEntry is a public client protocol the adapter can relay without
+// rebuilding through ChatRequest.
+type NativeEntry string
+
+const (
+	NativeEntryChat      NativeEntry = "chat"
+	NativeEntryMessages  NativeEntry = "messages"
+	NativeEntryResponses NativeEntry = "responses"
+)
+
 // ErrFirstByteTimeout is returned by streaming chat adapters when the upstream
 // did not send the response head (headers + first byte) within the TTFB
 // deadline. The executor classifies it as upstream_unavailable with failover so
@@ -140,11 +164,12 @@ type ProviderChat interface {
 	ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, ResolvedChat, error)
 }
 
-// StreamFormatNames the SSE dialect a ProviderChat.ChatStream body speaks.
-// Empty means OpenAI chat-completions deltas (the shared internal contract);
-// "responses" means the upstream already emits OpenAI Responses events and the
-// /v1/responses endpoint can relay them without translation.
-const StreamFormatResponses = "responses"
+// StreamFormat names the SSE dialect a ProviderChat.ChatStream body speaks.
+// Empty means OpenAI chat-completions deltas (the shared internal contract).
+const (
+	StreamFormatResponses = "responses"
+	StreamFormatAnthropic = "anthropic"
+)
 
 // RequestOptions are the per-attempt execution decisions the executor makes
 // for one picked account. They travel explicitly, never through ctx, and are
@@ -410,6 +435,13 @@ type Adapter struct {
 	// StreamFormat declares the SSE dialect ChatStream returns (see
 	// StreamFormat* constants). Empty means chat-completions deltas.
 	StreamFormat string
+	// UpstreamDialect is the wire this adapter speaks. Empty defaults to
+	// DialectPrivate (always rebuild via ChatRequest).
+	UpstreamDialect UpstreamDialect
+	// NativeEntries lists client entries this adapter can passthrough when the
+	// corresponding Native* slot is set. Empty means derive from which Native*
+	// fields are non-nil.
+	NativeEntries []NativeEntry
 	// NativeResponses is the optional native Responses capability. When set,
 	// /v1/responses requests routed to this adapter skip the chat form.
 	NativeResponses NativeResponsesStreamer
@@ -429,6 +461,72 @@ type Adapter struct {
 	// capability. When set, /v1/messages with stream=false returns the upstream
 	// Anthropic message JSON instead of rebuilding it from ChatOutcome.
 	NativeAnthropicNonStream NativeAnthropicNonStreamer
+}
+
+// Dialect returns the upstream wire, defaulting to private when unset.
+func (a Adapter) Dialect() UpstreamDialect {
+	if a.UpstreamDialect == "" {
+		return DialectPrivate
+	}
+	return a.UpstreamDialect
+}
+
+// AllowsNativeEntry reports whether this adapter may passthrough the given
+// client entry. When NativeEntries is empty, capability is inferred from the
+// Native* slots.
+func (a Adapter) AllowsNativeEntry(entry NativeEntry) bool {
+	if len(a.NativeEntries) > 0 {
+		for _, item := range a.NativeEntries {
+			if item == entry {
+				return true
+			}
+		}
+		return false
+	}
+	switch entry {
+	case NativeEntryChat:
+		return a.NativeChat != nil || a.NativeChatNonStream != nil
+	case NativeEntryMessages:
+		return a.NativeAnthropic != nil || a.NativeAnthropicNonStream != nil
+	case NativeEntryResponses:
+		return a.NativeResponses != nil
+	default:
+		return false
+	}
+}
+
+// PreferNativeChat is true when the client chat entry should use NativeChat
+// rather than ChatRequest rebuild: upstream is OpenAI chat and the adapter
+// declares chat passthrough.
+func (a Adapter) PreferNativeChat() bool {
+	return a.Dialect() == DialectOpenAIChat && a.AllowsNativeEntry(NativeEntryChat) && a.NativeChat != nil
+}
+
+// PreferNativeChatNonStream mirrors PreferNativeChat for stream=false.
+func (a Adapter) PreferNativeChatNonStream() bool {
+	return a.Dialect() == DialectOpenAIChat && a.AllowsNativeEntry(NativeEntryChat) && a.NativeChatNonStream != nil
+}
+
+// PreferNativeAnthropic is true when /v1/messages should use NativeAnthropic.
+func (a Adapter) PreferNativeAnthropic() bool {
+	return a.Dialect() == DialectAnthropicMessages && a.AllowsNativeEntry(NativeEntryMessages) &&
+		(a.NativeAnthropic != nil || a.NativeAnthropicNonStream != nil)
+}
+
+// PreferNativeResponses is true when /v1/responses should use NativeResponses.
+func (a Adapter) PreferNativeResponses() bool {
+	return a.Dialect() == DialectOpenAIResponses && a.AllowsNativeEntry(NativeEntryResponses) && a.NativeResponses != nil
+}
+
+// IsProprietaryRebuild is true when the upstream is not an OpenAI/Anthropic
+// public dialect and must rebuild from ChatRequest (COSY, Solo, private).
+func (a Adapter) IsProprietaryRebuild() bool {
+	switch a.Dialect() {
+	case DialectOpenAIChat, DialectAnthropicMessages, DialectOpenAIResponses:
+		return false
+	default:
+		return true
+	}
 }
 
 func (a Adapter) Supports(capability string) bool {

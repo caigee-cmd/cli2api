@@ -170,6 +170,15 @@ func (c *Client) chatStreamBody(ctx context.Context, accountID string, req trans
 		}
 		return normalized, providers.ResolvedChat{}, nil
 	}
+	// Anthropic client + Anthropic upstream: keep Messages SSE so gateway can
+	// native-relay. Other client entries convert once to OpenAI chat deltas.
+	if protocol == translate.UpstreamAnthropic && req.Protocol == translate.ClientProtocolAnthropic {
+		if upstream.Header == nil {
+			upstream.Header = http.Header{}
+		}
+		upstream.Header.Set(translate.HeaderStreamFormat, translate.StreamFormatAnthropic)
+		return upstream, providers.ResolvedChat{}, nil
+	}
 	pr, pw := io.Pipe()
 	go func() {
 		defer upstream.Body.Close()

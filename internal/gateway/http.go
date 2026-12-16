@@ -13,10 +13,17 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	writeClassifiedJSON(w, status, "api_error", code, msg)
+}
+
+func writeClassifiedJSON(w http.ResponseWriter, status int, typ, code, msg string) {
+	if strings.TrimSpace(typ) == "" {
+		typ = "api_error"
+	}
 	writeJSON(w, status, map[string]any{
 		"error": map[string]any{
 			"message": msg,
-			"type":    "api_error",
+			"type":    typ,
 			"code":    code,
 		},
 	})

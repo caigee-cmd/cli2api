@@ -45,6 +45,48 @@ func compatibilityStreamWriter(w http.ResponseWriter) io.Writer {
 	return w
 }
 
+// relayAnthropicClientStream picks the single-hop path for /v1/messages.
+// Anthropic upstream SSE is relayed natively; OpenAI chat deltas convert once
+// via RelayAnthropicStream. Never collect into ChatOutcome then rebuild.
+func relayAnthropicClientStream(writer io.Writer, body io.Reader, requestID, model string, toolNames map[string]string, nativeAnthropic bool, streamFormat string) (StreamRelayStats, error) {
+	hop := translate.SelectStreamHop(translate.ClientProtocolAnthropic, translate.ParseStreamFormat(streamFormat))
+	if nativeAnthropic || hop == translate.StreamHopPassthrough {
+		return relayNativeAnthropicStream(writer, body, toolNames)
+	}
+	// Primary single-hop: OpenAI chat SSE → Anthropic Messages SSE.
+	return RelayAnthropicStreamWithToolNames(writer, body, requestID, model, toolNames)
+}
+
+// relayOpenAIClientStream picks the single-hop path for /v1/chat/completions.
+// Anthropic upstream SSE converts once via translate.AnthropicSSEToOpenAIChat;
+// OpenAI chat deltas relay with tool-name restore. Never rebuild from ChatOutcome.
+func relayOpenAIClientStream(w http.ResponseWriter, upstream executor.StreamResult, model string, toolNames map[string]string) (StreamRelayStats, error) {
+	body := upstream.Response.Body
+	hop := translate.SelectStreamHop(translate.ClientProtocolChat, translate.ParseStreamFormat(upstream.StreamFormat))
+	switch hop {
+	case translate.StreamHopAnthropicToOpenAI:
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			if err := translate.AnthropicSSEToOpenAIChat(pw, body, model); err != nil {
+				_ = pw.CloseWithError(err)
+			}
+		}()
+		return RelayOpenAIStreamWithToolNames(w, pr, toolNames)
+	case translate.StreamHopResponsesToOpenAI:
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			if err := translate.ResponsesSSEToOpenAIChat(pw, body, model); err != nil {
+				_ = pw.CloseWithError(err)
+			}
+		}()
+		return RelayOpenAIStreamWithToolNames(w, pr, toolNames)
+	default:
+		return RelayOpenAIStreamWithToolNames(w, body, toolNames)
+	}
+}
+
 // relayNativeAnthropicStream copies an upstream Anthropic SSE stream without
 // translating it back to chat-completions. It only restores request-local tool
 // names in content_block_start events; every other member and block type stays
@@ -408,6 +450,9 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 	return stats, output, nil
 }
 
+// RelayAnthropicStream is the primary single-hop OpenAI chat SSE → Anthropic
+// Messages SSE converter. Prefer this over collecting ChatOutcome then
+// rebuilding Anthropic events.
 func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model string) (StreamRelayStats, error) {
 	return RelayAnthropicStreamWithToolNames(writer, body, requestID, model, nil)
 }

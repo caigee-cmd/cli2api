@@ -201,22 +201,21 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var input struct {
-				Name                 string            `json:"name"`
-				Enabled              *bool             `json:"enabled"`
-				MaxInFlight          *int              `json:"max_inflight"`
-				Priority             *int              `json:"priority"`
-				CreditFloor          *float64          `json:"credit_floor"`
-				PercentFloor         *float64          `json:"percent_floor"`
-				DropSystemPrompt     *bool             `json:"drop_system_prompt"`
-				NoCooldown           *bool             `json:"no_cooldown"`
-				WorkBuddyAutoCheckin *bool             `json:"workbuddy_auto_checkin"`
-				WorkBuddyCheckinTime *string           `json:"workbuddy_checkin_time"`
-				AutoCheckin          *bool             `json:"auto_checkin"`
-				CheckinTime          *string           `json:"checkin_time"`
-				ProxyURL             *string           `json:"proxy_url"`
-				ModelAliases         map[string]string `json:"model_aliases"`
-				EnabledModels        []string          `json:"enabled_models"`
-				SetModelRouting      bool              `json:"set_model_routing"`
+				Name                 string   `json:"name"`
+				Enabled              *bool    `json:"enabled"`
+				MaxInFlight          *int     `json:"max_inflight"`
+				Priority             *int     `json:"priority"`
+				CreditFloor          *float64 `json:"credit_floor"`
+				PercentFloor         *float64 `json:"percent_floor"`
+				DropSystemPrompt     *bool    `json:"drop_system_prompt"`
+				NoCooldown           *bool    `json:"no_cooldown"`
+				WorkBuddyAutoCheckin *bool    `json:"workbuddy_auto_checkin"`
+				WorkBuddyCheckinTime *string  `json:"workbuddy_checkin_time"`
+				AutoCheckin          *bool    `json:"auto_checkin"`
+				CheckinTime          *string  `json:"checkin_time"`
+				ProxyURL             *string  `json:"proxy_url"`
+				EnabledModels        []string `json:"enabled_models"`
+				SetModelRouting      bool     `json:"set_model_routing"`
 			}
 			if err := json.Unmarshal(raw, &input); err != nil {
 				writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -231,7 +230,7 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 				SetPercentFloor:  hasJSONField(raw, "percent_floor"),
 				DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown, WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
 				WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
-				ModelAliases: input.ModelAliases, EnabledModels: input.EnabledModels, SetModelRouting: input.SetModelRouting,
+				EnabledModels: input.EnabledModels, SetModelRouting: input.SetModelRouting,
 			})
 			if err != nil {
 				writeErr(w, http.StatusBadRequest, "account_update_failed", err.Error())

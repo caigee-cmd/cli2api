@@ -319,6 +319,8 @@ FROM account_cooldowns;
 DROP TABLE account_cooldowns;
 ALTER TABLE account_cooldowns_v2 RENAME TO account_cooldowns;
 CREATE INDEX IF NOT EXISTS account_cooldowns_until ON account_cooldowns(down_until);`},
+	{filename: "039_drop_account_model_aliases.sql", sql: `
+DROP TABLE IF EXISTS account_model_aliases;`},
 }
 
 const schemaMigrationsDDL = `
