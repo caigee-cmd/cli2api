@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
 
 // CatalogEntry is one model from GET {base}/models.
@@ -100,26 +101,45 @@ func (c *Client) fetchCatalog(ctx context.Context, accountID, region string, cre
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinEndpoint(base, pathModels), nil)
-	if err != nil {
-		return nil, err
+	version, agent, explicit := catalogUserAgent()
+	versionfeed.WarmAsync(versionChannel)
+	fetchModels := func(requestAgent string) ([]providers.ModelInfo, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinEndpoint(base, pathModels), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+credential.APIKey)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", requestAgent)
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode >= 300 {
+			return nil, newProviderError(resp.StatusCode, string(body))
+		}
+		return ParseCatalogJSON(body)
 	}
-	req.Header.Set("Authorization", "Bearer "+credential.APIKey)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", userAgent())
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
+
+	models, err := fetchModels(agent)
+	if err != nil && !explicit && version != ClientVersion {
+		fallbackModels, fallbackErr := fetchModels(userAgentForVersion(ClientVersion))
+		if fallbackErr == nil {
+			versionfeed.ReportCatalogResult(versionChannel, version, false)
+			versionfeed.ReportCatalogResult(versionChannel, ClientVersion, true)
+			return fallbackModels, nil
+		}
+		return nil, fallbackErr
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
+	if err == nil && version != "" {
+		versionfeed.ReportCatalogResult(versionChannel, version, true)
 	}
-	if resp.StatusCode >= 300 {
-		return nil, newProviderError(resp.StatusCode, string(body))
-	}
-	return ParseCatalogJSON(body)
+	return models, err
 }
 
 // Models implements providers.ModelCatalogProvider.

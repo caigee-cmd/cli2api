@@ -26,11 +26,12 @@ const (
 	pathModels    = "/models"
 	pathUsage     = "/usage"
 
-	// UserAgent is the client identity sent upstream. The gateway treats a
-	// library default as a credential failure, so the value keeps the
-	// opencode/<version> shape. UserAgentVersionEnv replaces the pinned
-	// version without a rebuild.
-	UserAgent           = "opencode/1.19.6"
+	// ClientVersion is the pinned opencode release. UserAgent keeps the
+	// opencode/<version> shape because the gateway treats a library default as
+	// a credential failure. UserAgentVersionEnv replaces the version without a
+	// rebuild; the version feed promotes a newer catalog-only UA.
+	ClientVersion       = "1.19.6"
+	UserAgent           = "opencode/" + ClientVersion
 	UserAgentVersionEnv = "OPENCODE_USER_AGENT_VERSION"
 
 	headerSession          = "x-opencode-session"

@@ -3,7 +3,19 @@ package trae
 import (
 	"net/http"
 	"strings"
+
+	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
+
+const catalogVersionChannel = "trae"
+
+func init() {
+	// The public update feed mixes the international IDE and TraeWork build
+	// lines, so no automatic source is registered. Operators can pin both the
+	// marketing version and internal code without a rebuild when the gateway
+	// moves ahead: CLI2API_TRAE_VERSION / CLI2API_TRAE_CODE.
+	versionfeed.Register(catalogVersionChannel, IdeVersion, nil, versionfeed.WithCode(IdeVersionCode))
+}
 
 func clientUA() string { return UserAgent }
 
@@ -94,4 +106,14 @@ func SetChatHeaders(header http.Header, credential Credential) {
 
 func SetCatalogHeaders(header http.Header, credential Credential) {
 	SetSOLOHeaders(header, credential, false)
+	// Catalog-only pin/override; chat headers keep the tested constants. The
+	// UA must move with X-Ide-Version or upstream sees a mixed client identity.
+	if v := versionfeed.Get(catalogVersionChannel); v != "" {
+		header.Set("X-Ide-Version", v)
+		header.Set("User-Agent", "Trae/"+v)
+	}
+	if code := versionfeed.Code(catalogVersionChannel); code != "" {
+		header.Set("X-Ide-Version-Code", code)
+		header.Set("X-App-Version-Code", code)
+	}
 }
