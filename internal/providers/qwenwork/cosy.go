@@ -91,7 +91,7 @@ func (s *session) sign(st site, body, rawURL, modelKey, accept string, now time.
 	}
 	payloadJSON, err := sortedCompact([][2]string{
 		{"cosyVersion", cosyVersion},
-		{"ideVersion", st.AppVersion},
+		{"ideVersion", st.appVersion()},
 		{"info", s.info},
 		{"requestId", requestID},
 		{"version", "v1"},
@@ -111,9 +111,9 @@ func (s *session) sign(st site, body, rawURL, modelKey, accept string, now time.
 		"Content-Type":               "application/json",
 		"User-Agent":                 st.userAgent(),
 		"X-Request-Id":               xRequestID,
-		"X-Qwenwork-Version":         st.AppVersion,
+		"X-Qwenwork-Version":         st.appVersion(),
 		"X-Qwenwork-Release-Version": st.releaseVersion(),
-		"X-Qwenwork-Build":           st.Build,
+		"X-Qwenwork-Build":           st.build(),
 		"X-Qwenwork-Platform":        "win32",
 		"X-Qwenwork-Arch":            "x64",
 		"X-Qwenwork-Channel":         "stable",
