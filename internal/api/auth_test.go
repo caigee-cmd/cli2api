@@ -422,6 +422,10 @@ func TestModelsAPIMemoizesCatalogByGeneration(t *testing.T) {
 	// relative deltas. Projection memo means a second GET does not re-hit
 	// adapter.Models until L0 generation moves (refresh=1).
 	baseline := quiesceCatalogHits(t, catalog)
+	// Drop any L0 snapshot the boot-time refresh already wrote so the first
+	// GET below must trigger a fresh fetch regardless of goroutine timing.
+	srv.Pool.Remove("wb-cn")
+	srv.Pool.Upsert(executor.Item{ID: "wb-cn", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess)})
 
 	getModels := func(path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
