@@ -193,7 +193,13 @@ type AccountView struct {
 	NextRestartAt       string            `json:"next_restart_at,omitempty"`
 	RestartBackoffLevel int               `json:"restart_backoff_level,omitempty"`
 	DownUntil           string            `json:"down_until,omitempty"`
-	ModelCooldowns      map[string]string `json:"model_cooldowns,omitempty"`
+	// UpstreamDownUntil / GatewayDownUntil are the split account-wide clocks.
+	// DownUntil remains the later of the two for callers that only need "is cooling".
+	UpstreamDownUntil string            `json:"upstream_down_until,omitempty"`
+	GatewayDownUntil  string            `json:"gateway_down_until,omitempty"`
+	ModelCooldowns    map[string]string `json:"model_cooldowns,omitempty"`
+	// ModelCooldownSources maps an active model id onto upstream|gateway.
+	ModelCooldownSources map[string]string `json:"model_cooldown_sources,omitempty"`
 	Quota               *QuotaSnapshot    `json:"quota,omitempty"`
 	// OverageWritable is set for Kiro. False means this login cannot name a
 	// profile, so the console keeps the switch disabled. Nil means the
@@ -223,9 +229,11 @@ type CheckinRecord struct {
 // scoped to a single canonical model otherwise. ModelKind holds the
 // per-model previous failure kind (empty for the account-wide row) so the
 // backoff ladder can resume after a restart without cross-model confusion.
+// Source is upstream|gateway (see CooldownSource*).
 type CooldownRow struct {
 	AccountID    string
 	Model        string
+	Source       string
 	DownUntil    time.Time
 	BackoffLevel int
 	Kind         string

@@ -210,7 +210,10 @@ export type Overview = {
     restart_backoff_level?: number
     kind?: string
     down_until?: string | null
+    upstream_down_until?: string | null
+    gateway_down_until?: string | null
     model_cooldowns?: Record<string, string>
+    model_cooldown_sources?: Record<string, string>
     last_error?: string
     lastError?: string
     last_error_kind?: string

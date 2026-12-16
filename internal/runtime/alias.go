@@ -27,6 +27,8 @@ const (
 	KindUnavailable             = accounts.KindUnavailable
 	DefaultWorkBuddyCheckinTime = accounts.DefaultWorkBuddyCheckinTime
 	backoffMaxLevel             = accounts.BackoffMaxLevel
+	CooldownSourceUpstream      = accounts.CooldownSourceUpstream
+	CooldownSourceGateway       = accounts.CooldownSourceGateway
 )
 
 var ErrAccountNotFound = accounts.ErrAccountNotFound

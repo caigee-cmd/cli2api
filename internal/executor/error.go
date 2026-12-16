@@ -101,6 +101,7 @@ func ClassifyError(err error) Classified {
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
 			Failover: true, Cooldown: 5 * time.Second, RetryAfter: 5 * time.Second,
 			Code: "stream_idle_timeout", Message: err.Error(),
+			Source: CooldownSourceGateway,
 		}
 	}
 	if errors.Is(err, providers.ErrNonStreamTimeout) {
@@ -108,6 +109,7 @@ func ClassifyError(err error) Classified {
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
 			Failover: true, Cooldown: 5 * time.Second, RetryAfter: 5 * time.Second,
 			Code: "nonstream_timeout", Message: err.Error(),
+			Source: CooldownSourceGateway,
 		}
 	}
 	// A streaming first-byte timeout is an upstream hang, not a client cancel:
@@ -119,6 +121,7 @@ func ClassifyError(err error) Classified {
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
 			Failover: true, Cooldown: 10 * time.Second, RetryAfter: 10 * time.Second,
 			Code: "first_byte_timeout", Message: err.Error(),
+			Source: CooldownSourceGateway,
 		}
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -159,6 +162,9 @@ func ClassifyError(err error) Classified {
 		message = providerErr.Error()
 	}
 	classified := Classify(providerErr.Status, message, "", providerErr.Kind, "")
+	if classified.Source == "" {
+		classified.Source = CooldownSourceUpstream
+	}
 	if providerErr.Code != "" {
 		classified.Code = providerErr.Code
 	}

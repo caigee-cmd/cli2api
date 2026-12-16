@@ -21,6 +21,9 @@ const (
 	KindCanceled          = accounts.KindCanceled
 	BackoffMaxLevel       = accounts.BackoffMaxLevel
 
+	CooldownSourceUpstream = accounts.CooldownSourceUpstream
+	CooldownSourceGateway  = accounts.CooldownSourceGateway
+
 	RoutingStrategyRoundRobin         = accounts.RoutingStrategyRoundRobin
 	RoutingStrategyWeightedRoundRobin = accounts.RoutingStrategyWeightedRoundRobin
 	RoutingStrategyFillFirst          = accounts.RoutingStrategyFillFirst

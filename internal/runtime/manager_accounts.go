@@ -228,10 +228,7 @@ func (m *Manager) AccountView(ctx context.Context, id string) (AccountView, erro
 		if item.Quota != nil {
 			view.Quota = item.Quota
 		}
-		view.ModelCooldowns = activeModelCooldowns(item.ModelDownUntil)
-		if !item.DownUntil.IsZero() && time.Now().Before(item.DownUntil) {
-			view.DownUntil = item.DownUntil.UTC().Format(time.RFC3339)
-		}
+		fillCooldownView(&view, item)
 		if view.LastError == "" {
 			view.LastError = item.LastError
 		}
@@ -269,10 +266,7 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 			if item.Quota != nil {
 				view.Quota = item.Quota
 			}
-			view.ModelCooldowns = activeModelCooldowns(item.ModelDownUntil)
-			if !item.DownUntil.IsZero() && time.Now().Before(item.DownUntil) {
-				view.DownUntil = item.DownUntil.UTC().Format(time.RFC3339)
-			}
+			fillCooldownView(&view, item)
 			if view.LastError == "" {
 				view.LastError = item.LastError
 			}
@@ -337,6 +331,45 @@ func reconcileExpiredCooldown(view *AccountView, now time.Time) {
 	view.LastErrorKind = ""
 }
 
+func fillCooldownView(view *AccountView, item Item) {
+	if view == nil {
+		return
+	}
+	now := time.Now()
+	view.ModelCooldowns = activeModelCooldowns(item.ModelDownUntil)
+	view.ModelCooldownSources = activeModelCooldownSources(item)
+	if !item.UpstreamDownUntil.IsZero() && now.Before(item.UpstreamDownUntil) {
+		view.UpstreamDownUntil = item.UpstreamDownUntil.UTC().Format(time.RFC3339)
+	}
+	if !item.GatewayDownUntil.IsZero() && now.Before(item.GatewayDownUntil) {
+		view.GatewayDownUntil = item.GatewayDownUntil.UTC().Format(time.RFC3339)
+	}
+	if !item.DownUntil.IsZero() && now.Before(item.DownUntil) {
+		view.DownUntil = item.DownUntil.UTC().Format(time.RFC3339)
+	} else if view.UpstreamDownUntil != "" || view.GatewayDownUntil != "" {
+		// Prefer the later split clock when DownUntil was not synced.
+		view.DownUntil = laterRFC3339(view.UpstreamDownUntil, view.GatewayDownUntil)
+	}
+}
+
+func laterRFC3339(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" {
+		return a
+	}
+	ta, errA := time.Parse(time.RFC3339, a)
+	tb, errB := time.Parse(time.RFC3339, b)
+	if errA != nil {
+		return b
+	}
+	if errB != nil || ta.After(tb) {
+		return a
+	}
+	return b
+}
+
 func activeModelCooldowns(cooldowns map[string]time.Time) map[string]string {
 	if len(cooldowns) == 0 {
 		return nil
@@ -352,4 +385,46 @@ func activeModelCooldowns(cooldowns map[string]time.Time) map[string]string {
 		return nil
 	}
 	return active
+}
+
+func activeModelCooldownSources(item Item) map[string]string {
+	now := time.Now()
+	models := map[string]struct{}{}
+	for model := range item.ModelUpstreamDownUntil {
+		models[model] = struct{}{}
+	}
+	for model := range item.ModelGatewayDownUntil {
+		models[model] = struct{}{}
+	}
+	if len(models) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(models))
+	for model := range models {
+		var up, gw time.Time
+		if item.ModelUpstreamDownUntil != nil {
+			up = item.ModelUpstreamDownUntil[model]
+		}
+		if item.ModelGatewayDownUntil != nil {
+			gw = item.ModelGatewayDownUntil[model]
+		}
+		upActive := !up.IsZero() && now.Before(up)
+		gwActive := !gw.IsZero() && now.Before(gw)
+		switch {
+		case upActive && gwActive:
+			if gw.After(up) {
+				out[model] = CooldownSourceGateway
+			} else {
+				out[model] = CooldownSourceUpstream
+			}
+		case gwActive:
+			out[model] = CooldownSourceGateway
+		case upActive:
+			out[model] = CooldownSourceUpstream
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

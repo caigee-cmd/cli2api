@@ -73,9 +73,9 @@ func (h *Handler) HandleProviderSettings(w http.ResponseWriter, r *http.Request)
 	}
 }
 
-// HandleProviderCatalog returns the full model catalog for one provider
-// region, bypassing account-level filters so a newly restricted provider can
-// still be edited back open.
+// HandleProviderCatalog returns the upstream model catalog for one provider
+// region. It deliberately skips gateway-allowed filtering so a newly
+// restricted provider can still be edited back open from the full upstream list.
 func (h *Handler) HandleProviderCatalog(w http.ResponseWriter, r *http.Request) {
 	if h == nil {
 		writeErr(w, http.StatusServiceUnavailable, "catalog_unavailable", "model catalog is not configured")
@@ -87,6 +87,8 @@ func (h *Handler) HandleProviderCatalog(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid_provider", "provider is required")
 		return
 	}
+	// Upstream expand view: per-account provider catalogs merged with
+	// provider+region dedupe, before enabled_models filtering.
 	models, err := h.fetchDisplayModels(false, "", appsvc.CatalogModeExpand)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "catalog_failed", err.Error())

@@ -41,8 +41,12 @@ type AccountState struct {
 	RuntimeState  string `json:"runtime_state,omitempty"`
 	Ready         bool   `json:"ready"`
 	CooldownUntil string `json:"cooldown_until,omitempty"`
-	LastError     string `json:"last_error,omitempty"`
-	LastKind      string `json:"last_kind,omitempty"`
+	// Split clocks are always present so console listeners can clear a stale
+	// source label when the corresponding clock expires.
+	UpstreamDownUntil string `json:"upstream_down_until"`
+	GatewayDownUntil  string `json:"gateway_down_until"`
+	LastError         string `json:"last_error,omitempty"`
+	LastKind          string `json:"last_kind,omitempty"`
 }
 
 // QuotaState carries the exact snapshot persisted from upstream.

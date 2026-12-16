@@ -25,6 +25,9 @@ type Classified struct {
 	// Model scopes the cooldown to one public model. When set, only that
 	// model is cooled; the account keeps serving everything else.
 	Model string
+	// Source is accounts.CooldownSourceUpstream or CooldownSourceGateway.
+	// Empty means upstream (provider-originated).
+	Source string
 }
 
 // backoffFloor and backoffCeiling bound the exponential backoff applied to
@@ -199,7 +202,11 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 		kind = KindQuota
 	}
 
-	out := Classified{Kind: kind, Message: strings.TrimSpace(msg), Code: firstNonEmpty(code, kind), Type: firstNonEmpty(typ, "api_error")}
+	out := Classified{
+		Kind: kind, Message: strings.TrimSpace(msg), Code: firstNonEmpty(code, kind), Type: firstNonEmpty(typ, "api_error"),
+		// HTTP/body classification is an upstream answer by default.
+		Source: CooldownSourceUpstream,
+	}
 	switch kind {
 	case KindQuota:
 		out.Status = 429
@@ -243,6 +250,8 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 		out.Failover = true
 		out.Cooldown = ParseRetryAfterHint(body, retryAfter, 10*time.Second)
 		out.Code = firstNonEmpty(code, "not_ready")
+		// Worker/context readiness is a local gate, not an upstream cool-down.
+		out.Source = CooldownSourceGateway
 	case KindInvalidRequest:
 		// Request content the upstream rejected; retrying on another account
 		// cannot succeed, and the account itself is healthy.

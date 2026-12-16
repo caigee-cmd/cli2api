@@ -1,24 +1,48 @@
 package app
 
 import (
+	"net/http"
+	"strings"
+
 	"github.com/caigee-cmd/cli2api/internal/control"
 	"github.com/caigee-cmd/cli2api/internal/endpoint"
-	"net/http"
 )
 
 func (a *App) RequestedAccount(r *http.Request) string { return endpoint.RequestedAccount(r) }
+
+// catalogViewUpstream is the console query value for the raw provider catalog
+// before enabled_models / key grants are applied. Everything else is the
+// gateway-allowed view.
+const catalogViewUpstream = "upstream"
+
+func catalogView(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(r.URL.Query().Get("catalog")))
+}
+
 func (a *App) filterModelsForIdentity(r *http.Request, models []map[string]any) []map[string]any {
 	identity := a.requestIdentity(r)
 	allow := a.accountModelAllows()
+	// Only console sessions may request the raw upstream view. Gateway API keys
+	// share this filter through /v1/models, and ?catalog=upstream must never
+	// bypass their provider grants or the provider-neutral aggregation list.
+	upstream := catalogView(r) == catalogViewUpstream && identity.Console()
 	// Aggregation keys build their list from account aliases directly, so the
 	// per-provider alias expansion would only be discarded work.
 	if !identity.ModelAggregation {
 		models = control.EnsureProvenModels(models, allow)
 		models = control.ExpandModelAliases(models, allow)
 	}
-	models = control.FilterModelsByAccountAllow(models, identity, allow)
+	// Upstream catalog is what each provider account can serve before operator
+	// allowlists. Account pages and the provider ModelPicker use it so a
+	// restricted enabled_models list can still be edited back open.
+	if !upstream {
+		models = control.FilterModelsByAccountAllow(models, identity, allow)
+	}
 	models = control.FilterModelsForIdentity(identity, models)
-	if !identity.ModelAggregation {
+	if !upstream && !identity.ModelAggregation {
 		models = control.AggregateModelEntries(models, identity, allow)
 	}
 	// Aggregation keys get their final provider-neutral list from
