@@ -79,6 +79,7 @@ const labelKeys: Record<string, string> = {
   'opencode-zen': 'accountTypeOpenCode',
   'custom-api': 'accountTypeCustomAPI',
   'freemilk-global': 'accountTypeFreeMilk',
+  'deveco-cn': 'accountTypeDevecoCN',
 }
 
 const hintKeys: Record<string, string> = {
@@ -105,6 +106,7 @@ const hintKeys: Record<string, string> = {
   'opencode-zen': 'accountTypeOpenCodeZenHint',
   'custom-api': 'accountTypeCustomAPIHint',
   'freemilk-global': 'accountTypeFreeMilkHint',
+  'deveco-cn': 'accountTypeDevecoCNHint',
 }
 
 async function loadProviderOptions(): Promise<ProviderOption[]> {
@@ -227,7 +229,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   // Command Code has no browser login (a pasted user_… key is the only auth),
   // so the wizard opens on the PAT tab instead of the browser tab.
   const hasBrowserLogin = activeOption?.descriptor.capabilities?.browser_login !== false
-  const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts' || activeOption?.provider === 'freemilk'
+  const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts' || activeOption?.provider === 'freemilk' || activeOption?.provider === 'deveco'
   const callbackLeadKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackLead' : 'wizardCallbackLead'
   const callbackPhKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackPh' : 'wizardCallbackPh'
   const busy = phase === 'busy' || phase === 'polling'
@@ -603,6 +605,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
         else if (id === 'qwenwork') bundle.format = 'qwenwork-oauth-v1'
         else if (id === 'kimi') bundle.format = 'kimi-oauth-v1'
         else if (id === 'codearts') bundle.format = 'codearts-oauth-v1'
+        else if (id === 'deveco') bundle.format = 'deveco-oauth-v1'
         else if (id === 'codex') bundle.format = 'codex-oauth-v1'
         else if (id === 'meta') bundle.format = 'meta-oauth-v1'
         else bundle.format = 'qoder-native-v1'

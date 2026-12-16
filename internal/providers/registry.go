@@ -536,6 +536,30 @@ var FreeMilk = ProviderDescriptor{
 	DefaultRegion: "global",
 }
 
+// Deveco is the experimental Huawei DevEco Code adapter. Chat is the
+// cn.devecostudio.huawei.com gateway; login is a Huawei browser OAuth round.
+// CN-only in-process adapter: no child process, no quota endpoint.
+var Deveco = ProviderDescriptor{
+	ID:                "deveco",
+	Label:             "DevEco Code",
+	Runtime:           RuntimeInProcess,
+	AuthTypes:         []AuthType{AuthOAuth},
+	CredentialFormats: []string{"deveco-oauth-v1"},
+	Capabilities: ProviderCapabilities{
+		Chat: true, Stream: true, Tools: true, Images: true, Reasoning: true,
+		ModelCatalog: true, Usage: false, Login: true, BrowserLogin: true,
+		PATLogin: false, ImportExport: true,
+	},
+	Regions: []RegionDescriptor{
+		{
+			ID: "cn", Label: "CN", ChatBase: "https://cn.devecostudio.huawei.com",
+			BillingBase: "https://cn.devecostudio.huawei.com", AuthBase: "https://cn.devecostudio.huawei.com",
+			DefaultDomain: "devecostudio.huawei.com",
+		},
+	},
+	DefaultRegion: "cn",
+}
+
 var registry = map[string]ProviderDescriptor{
 	Qoder.ID:       Qoder,
 	WorkBuddy.ID:   WorkBuddy,
@@ -554,6 +578,7 @@ var registry = map[string]ProviderDescriptor{
 	OpenCode.ID:    OpenCode,
 	Custom.ID:      Custom,
 	FreeMilk.ID:    FreeMilk,
+	Deveco.ID:      Deveco,
 }
 
 func Get(id string) (ProviderDescriptor, bool) {
@@ -566,7 +591,7 @@ func Get(id string) (ProviderDescriptor, bool) {
 }
 
 func List() []ProviderDescriptor {
-	return []ProviderDescriptor{Qoder, WorkBuddy, Trae, Devin, Command, Codex, Zhipu, QwenWork, Kimi, CodeArts, Kiro, Meta, DoubaoWork, MiniMaxCode, OpenCode, Custom, FreeMilk}
+	return []ProviderDescriptor{Qoder, WorkBuddy, Trae, Devin, Command, Codex, Zhipu, QwenWork, Kimi, CodeArts, Kiro, Meta, DoubaoWork, MiniMaxCode, OpenCode, Custom, FreeMilk, Deveco}
 }
 
 // routeAliases are client-facing ids that are not registry keys. muse is the
