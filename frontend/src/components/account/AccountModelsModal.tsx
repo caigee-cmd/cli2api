@@ -49,8 +49,8 @@ export function AccountModelsModal({ account, t, onClose }: Props) {
     setError('')
     try {
       const data = await (refresh
-        ? refreshModels(accountId, undefined, { page: requestedPage, pageSize: requestedPageSize, keepMembers: true })
-        : fetchModels(accountId, false, undefined, { page: requestedPage, pageSize: requestedPageSize, keepMembers: true }))
+        ? refreshModels(accountId, undefined, { page: requestedPage, pageSize: requestedPageSize, keepMembers: true, catalog: 'upstream' })
+        : fetchModels(accountId, false, undefined, { page: requestedPage, pageSize: requestedPageSize, keepMembers: true, catalog: 'upstream' }))
       const all = data.data || []
       const pagination = data.pagination
       const nextTotal = pagination?.total ?? all.length

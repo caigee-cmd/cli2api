@@ -130,7 +130,10 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) {
 		HTTP:        &http.Client{Timeout: 15 * time.Second},
 		ProxyAPIKey: m.ProxyAPIKey(),
 	}
-	entries, status, rawBody, err := client.Models(ctx, item.URL, false)
+	// Always ask the worker for a fresh snapshot: EnsureModelCatalogs and
+	// RefreshAccount already decide when to call us; a stale worker cache here
+	// would leave pool Item.Models behind the operator's "update status" click.
+	entries, status, rawBody, err := client.Models(ctx, item.URL, true)
 	if err != nil || status >= 300 {
 		m.logCatalogRefresh(item, status, rawBody, err)
 		return

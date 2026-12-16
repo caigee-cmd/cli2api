@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 )
 
 type Item struct {
@@ -17,13 +19,23 @@ type Item struct {
 	// Weight is the per-account scheduling weight (1..100). Accounts share
 	// the default, so the pool stays a plain round-robin until an operator
 	// differentiates them.
-	Weight    int
-	DownUntil time.Time
-	LastError string
-	LastKind  string
-	Ready     *bool
-	Hot       *bool
-	InFlight  int
+	Weight int
+	// DownUntil is the later of UpstreamDownUntil and GatewayDownUntil so
+	// existing routing helpers keep a single "is cooling" check. Prefer the
+	// split clocks when projecting to the console.
+	DownUntil         time.Time
+	UpstreamDownUntil time.Time
+	GatewayDownUntil  time.Time
+	// UpstreamKind / GatewayKind record which failure kind owns each
+	// account-wide clock so a gateway timeout cannot hide an upstream quota
+	// cool-down from quota recovery, and vice versa.
+	UpstreamKind string
+	GatewayKind  string
+	LastError    string
+	LastKind     string
+	Ready        *bool
+	Hot          *bool
+	InFlight     int
 	// InFlightSince is when the slot last went from idle to busy
 	// (InFlight 0→1). Cleared when InFlight returns to 0. Read-only
 	// console projection for /api/live elapsed; no new SM.
@@ -67,9 +79,12 @@ type Item struct {
 	// WorkBuddy CLI snapshots can omit a live ID and would otherwise
 	// leave only quota-cooled empty-catalog accounts on that route.
 	ProvenModels []string
-	// ModelDownUntil is per-model cooldown. One model hitting a limit must
-	// not take the whole account offline for other models.
-	ModelDownUntil map[string]time.Time
+	// ModelDownUntil is the later per-model deadline across upstream and
+	// gateway sources. ModelUpstreamDownUntil / ModelGatewayDownUntil hold
+	// the split clocks; sync them whenever either side changes.
+	ModelDownUntil         map[string]time.Time
+	ModelUpstreamDownUntil map[string]time.Time
+	ModelGatewayDownUntil  map[string]time.Time
 	// ModelBackoff is the per-model backoff ladder, mirroring
 	// ModelDownUntil. One model's repeated failures must not inflate the
 	// ladder for a different model. The account-wide BackoffLevel covers
@@ -1408,11 +1423,18 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 			model = ""
 		}
 		var prevKind string
+		source := normalizeCooldownSource(c.Source)
 		if model != "" {
 			if p.items[i].ModelLastKind != nil {
 				prevKind = p.items[i].ModelLastKind[model]
 			}
+		} else if source == CooldownSourceGateway {
+			prevKind = p.items[i].GatewayKind
 		} else {
+			prevKind = p.items[i].UpstreamKind
+		}
+		if prevKind == "" {
+			// Items built by older paths / tests only carried LastKind.
 			prevKind = p.items[i].LastKind
 		}
 		if c.Kind != KindInvalidRequest {
@@ -1466,12 +1488,14 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 			if model != "" {
 				// Scope to one model: a 5xx or rate limit on glm-5.3 must not
 				// take the account offline for deepseek-v4-flash.
-				if p.items[i].ModelDownUntil == nil {
-					p.items[i].ModelDownUntil = map[string]time.Time{}
-				}
-				p.items[i].ModelDownUntil[model] = until
+				setModelCooldownSource(&p.items[i], model, source, until)
 			} else {
-				p.items[i].DownUntil = until
+				setAccountCooldownSource(&p.items[i], source, until)
+				if source == CooldownSourceGateway {
+					p.items[i].GatewayKind = c.Kind
+				} else {
+					p.items[i].UpstreamKind = c.Kind
+				}
 			}
 		}
 		// Stamp a monotonic version under the lock so the persistence
@@ -1494,9 +1518,11 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 	}
 }
 
-// ClearAccountQuotaCooldown drops an account-wide quota cooldown without
-// touching model-scoped capacity 429s. Used when a later quota probe shows
-// remaining usage, so the account can route again before DownUntil expires.
+// ClearAccountQuotaCooldown drops an account-wide upstream quota cooldown
+// without touching the gateway clock or model-scoped capacity 429s. Used when
+// a later quota probe shows remaining usage, so the account can route again
+// before the quota deadline expires even if a local gateway timeout or
+// not-ready gate is also cooling the account.
 func (p *Pool) ClearAccountQuotaCooldown(id string) {
 	if p == nil || id == "" {
 		return
@@ -1504,24 +1530,51 @@ func (p *Pool) ClearAccountQuotaCooldown(id string) {
 	var changed *Item
 	p.mu.Lock()
 	for i := range p.items {
-		if p.items[i].ID != id {
+		it := &p.items[i]
+		if it.ID != id {
 			continue
 		}
-		if p.items[i].DownUntil.IsZero() {
+		if it.UpstreamDownUntil.IsZero() && it.GatewayDownUntil.IsZero() && it.DownUntil.IsZero() {
 			p.mu.Unlock()
 			return
 		}
-		if p.items[i].LastKind != "" && p.items[i].LastKind != KindQuota {
+		// Legacy single-clock items never populated the split clocks; treat
+		// their DownUntil as the upstream clock so a quota probe recovery
+		// still clears it.
+		if it.UpstreamDownUntil.IsZero() && it.GatewayDownUntil.IsZero() && !it.DownUntil.IsZero() {
+			it.UpstreamDownUntil = it.DownUntil
+			it.UpstreamKind = it.LastKind
+		}
+		if it.UpstreamDownUntil.IsZero() {
+			// Only the gateway clock is active; nothing for a quota probe to clear.
 			p.mu.Unlock()
 			return
 		}
-		p.items[i].DownUntil = time.Time{}
-		p.items[i].LastError = ""
-		p.items[i].LastKind = ""
-		p.items[i].BackoffLevel = 0
+		kind := it.UpstreamKind
+		if kind == "" {
+			kind = it.LastKind
+		}
+		if kind != "" && kind != KindQuota {
+			p.mu.Unlock()
+			return
+		}
+		it.UpstreamDownUntil = time.Time{}
+		it.UpstreamKind = ""
+		syncAccountDownUntil(it)
+		gatewayActive := !it.GatewayDownUntil.IsZero() && time.Now().Before(it.GatewayDownUntil)
+		if gatewayActive {
+			// The active gateway clock owns the account error state now.
+			if it.LastKind == KindQuota || it.LastKind == "" {
+				it.LastKind = it.GatewayKind
+			}
+		} else {
+			it.LastError = ""
+			it.LastKind = ""
+			it.BackoffLevel = 0
+		}
 		p.stateCounter++
-		p.items[i].StateVersion = p.stateCounter
-		snapshot := p.items[i].clone()
+		it.StateVersion = p.stateCounter
+		snapshot := it.clone()
 		changed = &snapshot
 		break
 	}
@@ -1551,10 +1604,7 @@ func (p *Pool) ClearCooldown(id, model string) bool {
 			continue
 		}
 		if scoped := cooldownModelKey(model); scoped != "" {
-			delete(p.items[i].ModelDownUntil, scoped)
-			if len(p.items[i].ModelDownUntil) == 0 {
-				p.items[i].ModelDownUntil = nil
-			}
+			clearModelCooldown(&p.items[i], scoped)
 			delete(p.items[i].ModelBackoff, scoped)
 			if len(p.items[i].ModelBackoff) == 0 {
 				p.items[i].ModelBackoff = nil
@@ -1569,11 +1619,17 @@ func (p *Pool) ClearCooldown(id, model string) bool {
 				p.items[i].BackoffLevel = 0
 			}
 		} else {
+			p.items[i].UpstreamDownUntil = time.Time{}
+			p.items[i].GatewayDownUntil = time.Time{}
+			p.items[i].UpstreamKind = ""
+			p.items[i].GatewayKind = ""
 			p.items[i].DownUntil = time.Time{}
 			p.items[i].LastError = ""
 			p.items[i].LastKind = ""
 			p.items[i].BackoffLevel = 0
 			p.items[i].ModelDownUntil = nil
+			p.items[i].ModelUpstreamDownUntil = nil
+			p.items[i].ModelGatewayDownUntil = nil
 			p.items[i].ModelBackoff = nil
 			p.items[i].ModelLastKind = nil
 		}
@@ -1634,12 +1690,15 @@ func (p *Pool) MarkOK(id, model string) {
 				stateChanged = true
 				wasCooling = time.Now().Before(until)
 			}
-			if p.items[i].ModelDownUntil != nil {
-				delete(p.items[i].ModelDownUntil, scoped)
-				if len(p.items[i].ModelDownUntil) == 0 {
-					p.items[i].ModelDownUntil = nil
+			if p.items[i].ModelUpstreamDownUntil != nil || p.items[i].ModelGatewayDownUntil != nil {
+				if _, ok := p.items[i].ModelUpstreamDownUntil[scoped]; ok {
+					stateChanged = true
+				}
+				if _, ok := p.items[i].ModelGatewayDownUntil[scoped]; ok {
+					stateChanged = true
 				}
 			}
+			clearModelCooldown(&p.items[i], scoped)
 			if _, ok := p.items[i].ModelBackoff[scoped]; ok {
 				stateChanged = true
 			}
@@ -1677,11 +1736,17 @@ func (p *Pool) MarkOK(id, model string) {
 			stateChanged = !p.items[i].DownUntil.IsZero() || p.items[i].LastError != "" ||
 				p.items[i].LastKind != "" || p.items[i].BackoffLevel != 0 ||
 				len(p.items[i].ModelDownUntil) > 0
+			p.items[i].UpstreamDownUntil = time.Time{}
+			p.items[i].GatewayDownUntil = time.Time{}
+			p.items[i].UpstreamKind = ""
+			p.items[i].GatewayKind = ""
 			p.items[i].DownUntil = time.Time{}
 			p.items[i].LastError = ""
 			p.items[i].LastKind = ""
 			p.items[i].BackoffLevel = 0
 			p.items[i].ModelDownUntil = nil
+			p.items[i].ModelUpstreamDownUntil = nil
+			p.items[i].ModelGatewayDownUntil = nil
 			p.items[i].ModelBackoff = nil
 			p.items[i].ModelLastKind = nil
 		}
@@ -2092,6 +2157,113 @@ func itemDown(item Item, now time.Time) bool {
 	return !item.DownUntil.IsZero() && now.Before(item.DownUntil)
 }
 
+func normalizeCooldownSource(source string) string {
+	return accounts.NormalizeCooldownSource(source)
+}
+
+func laterTime(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() || a.After(b) {
+		return a
+	}
+	return b
+}
+
+func syncAccountDownUntil(item *Item) {
+	if item == nil {
+		return
+	}
+	item.DownUntil = laterTime(item.UpstreamDownUntil, item.GatewayDownUntil)
+}
+
+// AccountUpstreamQuotaCooling reports whether the account-wide upstream clock
+// is currently a quota cool-down. Items that predate the split clocks (and
+// tests that only set DownUntil + LastKind) are still recognized.
+func (item Item) AccountUpstreamQuotaCooling(now time.Time) bool {
+	until := item.UpstreamDownUntil
+	if until.IsZero() && item.GatewayDownUntil.IsZero() {
+		until = item.DownUntil
+	}
+	if until.IsZero() || !now.Before(until) {
+		return false
+	}
+	if item.UpstreamKind != "" {
+		return item.UpstreamKind == KindQuota
+	}
+	return item.LastKind == KindQuota
+}
+
+func setAccountCooldownSource(item *Item, source string, until time.Time) {
+	if item == nil {
+		return
+	}
+	if source == CooldownSourceGateway {
+		item.GatewayDownUntil = until
+	} else {
+		item.UpstreamDownUntil = until
+	}
+	syncAccountDownUntil(item)
+}
+
+func syncModelDownUntil(item *Item, model string) {
+	if item == nil || model == "" {
+		return
+	}
+	var until time.Time
+	if item.ModelUpstreamDownUntil != nil {
+		until = laterTime(until, item.ModelUpstreamDownUntil[model])
+	}
+	if item.ModelGatewayDownUntil != nil {
+		until = laterTime(until, item.ModelGatewayDownUntil[model])
+	}
+	if until.IsZero() {
+		delete(item.ModelDownUntil, model)
+		if len(item.ModelDownUntil) == 0 {
+			item.ModelDownUntil = nil
+		}
+		return
+	}
+	if item.ModelDownUntil == nil {
+		item.ModelDownUntil = map[string]time.Time{}
+	}
+	item.ModelDownUntil[model] = until
+}
+
+func setModelCooldownSource(item *Item, model, source string, until time.Time) {
+	if item == nil || model == "" {
+		return
+	}
+	if source == CooldownSourceGateway {
+		if item.ModelGatewayDownUntil == nil {
+			item.ModelGatewayDownUntil = map[string]time.Time{}
+		}
+		item.ModelGatewayDownUntil[model] = until
+	} else {
+		if item.ModelUpstreamDownUntil == nil {
+			item.ModelUpstreamDownUntil = map[string]time.Time{}
+		}
+		item.ModelUpstreamDownUntil[model] = until
+	}
+	syncModelDownUntil(item, model)
+}
+
+func clearModelCooldown(item *Item, model string) {
+	if item == nil || model == "" {
+		return
+	}
+	delete(item.ModelUpstreamDownUntil, model)
+	if len(item.ModelUpstreamDownUntil) == 0 {
+		item.ModelUpstreamDownUntil = nil
+	}
+	delete(item.ModelGatewayDownUntil, model)
+	if len(item.ModelGatewayDownUntil) == 0 {
+		item.ModelGatewayDownUntil = nil
+	}
+	syncModelDownUntil(item, model)
+}
+
 // clone returns a copy of item whose mutable reference fields no longer
 // alias the live pool entry. The persistence observer hands the snapshot
 // to an async drainer that reads ModelDownUntil/ModelBackoff/Models/Quota
@@ -2105,6 +2277,18 @@ func (item Item) clone() Item {
 		out.ModelDownUntil = make(map[string]time.Time, len(item.ModelDownUntil))
 		for k, v := range item.ModelDownUntil {
 			out.ModelDownUntil[k] = v
+		}
+	}
+	if item.ModelUpstreamDownUntil != nil {
+		out.ModelUpstreamDownUntil = make(map[string]time.Time, len(item.ModelUpstreamDownUntil))
+		for k, v := range item.ModelUpstreamDownUntil {
+			out.ModelUpstreamDownUntil[k] = v
+		}
+	}
+	if item.ModelGatewayDownUntil != nil {
+		out.ModelGatewayDownUntil = make(map[string]time.Time, len(item.ModelGatewayDownUntil))
+		for k, v := range item.ModelGatewayDownUntil {
+			out.ModelGatewayDownUntil[k] = v
 		}
 	}
 	if item.ModelBackoff != nil {
@@ -2197,6 +2381,24 @@ func (p *Pool) Upsert(item Item) {
 			if item.DownUntil.IsZero() {
 				item.DownUntil = p.items[i].DownUntil
 			}
+			// A runtime re-register/restart builds a fresh Item without cooldown
+			// state; carry the split clocks and their owning kinds forward so
+			// the merged DownUntil never outlives the clocks that explain it.
+			if item.UpstreamDownUntil.IsZero() {
+				item.UpstreamDownUntil = p.items[i].UpstreamDownUntil
+			}
+			if item.GatewayDownUntil.IsZero() {
+				item.GatewayDownUntil = p.items[i].GatewayDownUntil
+			}
+			if item.UpstreamKind == "" {
+				item.UpstreamKind = p.items[i].UpstreamKind
+			}
+			if item.GatewayKind == "" {
+				item.GatewayKind = p.items[i].GatewayKind
+			}
+			if !item.UpstreamDownUntil.IsZero() || !item.GatewayDownUntil.IsZero() {
+				syncAccountDownUntil(&item)
+			}
 			if item.LastError == "" {
 				item.LastError = p.items[i].LastError
 			}
@@ -2208,6 +2410,12 @@ func (p *Pool) Upsert(item Item) {
 			}
 			if len(item.ModelDownUntil) == 0 && len(p.items[i].ModelDownUntil) > 0 {
 				item.ModelDownUntil = p.items[i].ModelDownUntil
+			}
+			if len(item.ModelUpstreamDownUntil) == 0 && len(p.items[i].ModelUpstreamDownUntil) > 0 {
+				item.ModelUpstreamDownUntil = p.items[i].ModelUpstreamDownUntil
+			}
+			if len(item.ModelGatewayDownUntil) == 0 && len(p.items[i].ModelGatewayDownUntil) > 0 {
+				item.ModelGatewayDownUntil = p.items[i].ModelGatewayDownUntil
 			}
 			if len(item.ModelBackoff) == 0 && len(p.items[i].ModelBackoff) > 0 {
 				item.ModelBackoff = p.items[i].ModelBackoff

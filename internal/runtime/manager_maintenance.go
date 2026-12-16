@@ -834,8 +834,7 @@ func quotaNeedsRevalidation(item Item, now time.Time) bool {
 	if item.Quota != nil && item.Quota.Exceeded {
 		return true
 	}
-	return item.Provider == "devin" && item.LastKind == accounts.KindQuota &&
-		!item.DownUntil.IsZero() && now.Before(item.DownUntil)
+	return item.Provider == "devin" && item.AccountUpstreamQuotaCooling(now)
 }
 
 // quotaNeedsRevalidationFor adds the FEFO-only case: a trustworthy package set

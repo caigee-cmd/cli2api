@@ -15,6 +15,24 @@ const (
 	KindCanceled          = "canceled"
 )
 
+// Cooldown source labels. Upstream means the provider answered with a cool-down
+// (429/auth/quota/…). Gateway means a local decision (timeouts, not_ready).
+const (
+	CooldownSourceUpstream = "upstream"
+	CooldownSourceGateway  = "gateway"
+)
+
+// NormalizeCooldownSource returns a known source, defaulting blank/unknown to
+// upstream so older persisted rows keep working after the column lands.
+func NormalizeCooldownSource(source string) string {
+	switch strings.TrimSpace(strings.ToLower(source)) {
+	case CooldownSourceGateway:
+		return CooldownSourceGateway
+	default:
+		return CooldownSourceUpstream
+	}
+}
+
 // BackoffMaxLevel caps the exponential backoff ladder applied to repeated
 // failures of the same kind. The classifier owns the duration math; this
 // bound is shared with persist/restore so a restart cannot resume past it.

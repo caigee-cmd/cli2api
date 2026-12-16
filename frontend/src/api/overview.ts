@@ -68,6 +68,11 @@ type ModelFetchOptions = {
   pageSize?: number
   /** Keep provider rows whose id is already an aggregation member. */
   keepMembers?: boolean
+  /**
+   * upstream = raw provider catalog before enabled_models filtering.
+   * allowed (default) = gateway-allowed catalog after operator settings.
+   */
+  catalog?: 'upstream' | 'allowed'
 }
 
 type ModelsMemoryEntry = {
@@ -79,8 +84,8 @@ type ModelsMemoryEntry = {
 const modelsMemoryTTL = 30_000
 const modelsMemoryCache = new Map<string, ModelsMemoryEntry>()
 
-function modelsMemoryKey(accountId?: string, view?: 'regional', keepMembers?: boolean) {
-  return `${accountId || '*'}@${view || 'merged'}${keepMembers ? ':members' : ''}`
+function modelsMemoryKey(accountId?: string, view?: 'regional', keepMembers?: boolean, catalog?: string) {
+  return `${accountId || '*'}@${view || 'merged'}${keepMembers ? ':members' : ''}@${catalog || 'allowed'}`
 }
 
 export function fetchModels(accountId?: string, refresh = false, view?: 'regional', options?: ModelFetchOptions) {
@@ -91,12 +96,13 @@ export function fetchModels(accountId?: string, refresh = false, view?: 'regiona
   if (options?.page != null) q.set('page', String(options.page))
   if (options?.pageSize != null) q.set('page_size', String(options.pageSize))
   if (options?.keepMembers) q.set('keep_members', '1')
+  if (options?.catalog) q.set('catalog', options.catalog)
   const query = q.toString()
   return api<ModelsResponse>(`/api/models${query ? `?${query}` : ''}`)
 }
 
 export function fetchModelsCached(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
-  const key = modelsMemoryKey(accountId, view, options?.keepMembers)
+  const key = modelsMemoryKey(accountId, view, options?.keepMembers, options?.catalog)
   const cached = modelsMemoryCache.get(key)
   if (cached && Date.now() - cached.at < modelsMemoryTTL) {
     return Promise.resolve(cached.data)
@@ -116,7 +122,7 @@ export function fetchModelsCached(accountId?: string, view?: 'regional', options
 }
 
 export function reloadModels(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
-  const key = modelsMemoryKey(accountId, view, options?.keepMembers)
+  const key = modelsMemoryKey(accountId, view, options?.keepMembers, options?.catalog)
   modelsMemoryCache.delete(key)
   return fetchModels(accountId, false, view, options).then((data) => {
     modelsMemoryCache.set(key, { data, at: Date.now() })
@@ -125,13 +131,21 @@ export function reloadModels(accountId?: string, view?: 'regional', options?: Mo
 }
 
 export function refreshModels(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
-  const key = modelsMemoryKey(accountId, view, options?.keepMembers)
+  const key = modelsMemoryKey(accountId, view, options?.keepMembers, options?.catalog)
   modelsMemoryCache.delete(key)
   return fetchModels(accountId, true, view, options).then((data) => {
     if (!options?.page && !options?.pageSize) {
       modelsMemoryCache.set(key, { data, at: Date.now() })
     }
     return data
+  })
+}
+
+/** Force-reload the shared upstream display catalog after account status updates. */
+export function refreshDisplayCatalog() {
+  modelsMemoryCache.clear()
+  return api<{ synced_at?: string; stale?: boolean; last_error?: string }>('/api/model-catalog', {
+    method: 'POST',
   })
 }
 

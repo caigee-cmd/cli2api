@@ -37,6 +37,12 @@ func (h *Handler) HandleModelsAPI(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("view")), "regional") {
 		mode = control.CatalogModeExpand
 	}
+	// catalog=upstream|allowed selects the raw provider catalog vs the
+	// gateway-allowed view (enabled_models / key grants). Default is allowed.
+	if catalog := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("catalog"))); catalog != "" && catalog != "upstream" && catalog != "allowed" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "catalog must be upstream or allowed")
+		return
+	}
 	models, err := h.fetchDisplayModels(refresh, h.requestedAccount(r), mode)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "catalog_failed", err.Error())

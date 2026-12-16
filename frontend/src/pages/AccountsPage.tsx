@@ -45,6 +45,7 @@ import {
   loginWithPat,
   pullAccountOverage,
   refreshAccount,
+  refreshDisplayCatalog,
   setAccountOverage,
   startDeviceLogin,
   updateAccount,
@@ -214,11 +215,13 @@ export function AccountsPage() {
         if (account.id !== id) return account
         const next = { ...account }
         if (data.runtime_state) next.runtime_state = data.runtime_state
-        if (typeof data.ready === 'boolean') {
-          next.ready = data.ready
-          if (data.ready) next.cooldown_until = null
-        }
-        if (data.cooldown_until) next.cooldown_until = data.cooldown_until
+        if (typeof data.ready === 'boolean') next.ready = data.ready
+        // Account events are full cooldown projections from the pool item, so
+        // an absent cooldown_until means the clocks were cleared.
+        next.cooldown_until = data.cooldown_until || null
+        next.down_until = data.cooldown_until || undefined
+        if (data.upstream_down_until !== undefined) next.upstream_down_until = data.upstream_down_until || undefined
+        if (data.gateway_down_until !== undefined) next.gateway_down_until = data.gateway_down_until || undefined
         if (data.last_error !== undefined) next.last_error = data.last_error
         if (data.last_kind !== undefined) next.last_error_kind = data.last_kind || undefined
         return next
@@ -605,7 +608,7 @@ export function AccountsPage() {
   }
 
   async function onRefreshAccount(id: string) {
-    toast({ id: `refresh-${id}`, type: 'loading', title: t('toastRefreshingAccount') })
+    toast({ id: `refresh-${id}`, type: 'loading', title: t('toastUpdatingAccountStatus') })
     setBusy({ id, kind: 'refresh' })
     setNoteById((current) => {
       const next = { ...current }
@@ -623,32 +626,44 @@ export function AccountsPage() {
         })
         return
       }
-      toast({ id: `refresh-${id}`, type: 'success', title: t('toastAccountRefreshed') })
+      // Rebuild the shared upstream display catalog so gateway-allowed views
+      // re-filter against the just-refreshed per-account snapshots.
+      await refreshDisplayCatalog().catch(() => undefined)
+      toast({ id: `refresh-${id}`, type: 'success', title: t('toastAccountStatusUpdated') })
     } finally {
       setBusy(null)
     }
   }
 
-  async function onRefreshCredits() {
+  async function onRefreshAccountStatus() {
     setQuotaRefreshing(true)
-    toast({ id: 'refresh-credits', type: 'loading', title: t('toastRefreshingCredits') })
+    toast({ id: 'refresh-account-status', type: 'loading', title: t('toastUpdatingAccountStatus') })
     try {
       const result = await refreshAccountsInBatches(accounts.map((account) => account.id))
-      if (result.failed > 0) {
-        // Report a partial failure honestly: some accounts refreshed fine, so
-        // name how many failed instead of implying the whole batch did.
-        const partial = result.failed < result.total
+      if (result.total > 0 && result.failed >= result.total) {
         toast({
-          id: 'refresh-credits',
-          type: partial ? 'info' : 'error',
-          title: partial
-            ? t('toastCreditsPartiallyRefreshed', { failed: result.failed, total: result.total })
-            : t('toastFailed'),
+          id: 'refresh-account-status',
+          type: 'error',
+          title: t('toastFailed'),
           description: result.errors[0] || t('toastFailed'),
         })
         return
       }
-      toast({ id: 'refresh-credits', type: 'success', title: t('toastCreditsRefreshed') })
+      // Rebuild the shared display catalog before the final toast so a
+      // partial failure is reported once, after the catalog refresh finishes.
+      await refreshDisplayCatalog().catch(() => undefined)
+      if (result.failed > 0) {
+        // Report a partial failure honestly: some accounts refreshed fine, so
+        // name how many failed instead of implying the whole batch did.
+        toast({
+          id: 'refresh-account-status',
+          type: 'info',
+          title: t('toastAccountStatusPartiallyUpdated', { failed: result.failed, total: result.total }),
+          description: result.errors[0] || undefined,
+        })
+      } else {
+        toast({ id: 'refresh-account-status', type: 'success', title: t('toastAccountStatusUpdated') })
+      }
     } finally {
       setQuotaRefreshing(false)
     }
@@ -946,8 +961,8 @@ export function AccountsPage() {
           <Button size="sm" variant="secondary" isPending={checkinAllRunning} isDisabled={quotaRefreshing} onPress={() => void onCheckinAll()}>
             <CalendarCheck size={14} />{t('checkinAll')}
           </Button>
-          <Button size="sm" variant="secondary" isPending={quotaRefreshing} isDisabled={checkinAllRunning} onPress={() => void onRefreshCredits()}>
-            <ArrowsClockwise size={14} />{t('refreshCredits')}
+          <Button size="sm" variant="secondary" isPending={quotaRefreshing} isDisabled={checkinAllRunning} onPress={() => void onRefreshAccountStatus()}>
+            <ArrowsClockwise size={14} />{t('updateAccountStatus')}
           </Button>
           {/*
             Mobile Safari ignores programmatic input.click() from React Aria

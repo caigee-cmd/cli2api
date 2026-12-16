@@ -17,6 +17,8 @@ export type AccountStateEvent = {
   runtime_state?: string
   ready?: boolean
   cooldown_until?: string
+  upstream_down_until?: string
+  gateway_down_until?: string
   last_error?: string
   last_kind?: string
 }

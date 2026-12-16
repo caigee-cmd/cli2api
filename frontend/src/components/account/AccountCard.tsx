@@ -30,6 +30,7 @@ import { RuntimeMeter } from '@/components/account/RuntimeMeter'
 import {
   accountState,
   checkedInToday,
+  accountCooldownParts,
   cooldownLabel,
   modelCooldownEntries,
   quotaHasMeter,
@@ -165,7 +166,8 @@ export function AccountCard({
   const [cooldownsOpen, setCooldownsOpen] = useState(false)
   const lastStateRef = useRef<string | null>(null)
   const state = accountState(account)
-  const cooldown = cooldownLabel(account.down_until || account.cooldown_until)
+  const cooldownParts = accountCooldownParts(account)
+  const cooldown = cooldownParts.any || cooldownParts.upstream || cooldownParts.gateway
   const restartIn = cooldownLabel(account.next_restart_at)
   const modelCooldowns = modelCooldownEntries(account)
   const hasCooldown = state === 'cooling' || Boolean(cooldown) || modelCooldowns.length > 0
@@ -195,7 +197,14 @@ export function AccountCard({
       if (feedbackTimer.current) window.clearTimeout(feedbackTimer.current)
     }
   }, [checkinFeedback])
-  const stateCopy = stateCopyFor(state, state === 'dead' ? restartIn : cooldown, t)
+  const coolingLabel = cooldownParts.upstream && cooldownParts.gateway
+    ? `${t('cooldownSourceUpstream')} ${cooldownParts.upstream} · ${t('cooldownSourceGateway')} ${cooldownParts.gateway}`
+    : cooldownParts.upstream
+      ? `${t('cooldownSourceUpstream')} ${cooldownParts.upstream}`
+      : cooldownParts.gateway
+        ? `${t('cooldownSourceGateway')} ${cooldownParts.gateway}`
+        : cooldown
+  const stateCopy = stateCopyFor(state, state === 'dead' ? restartIn : coolingLabel, t)
   const stateColor = state === 'hot' || state === 'ready'
     ? 'success'
     : state === 'cooling'
@@ -324,9 +333,9 @@ export function AccountCard({
                 <Tooltip.Content>
                   <div className="space-y-1.5">
                     <div className="font-medium">{t('partialCooling')}</div>
-                    {modelCooldowns.map(([model, until]) => (
+                    {modelCooldowns.map(({ model, until, source }) => (
                       <div key={model} className="flex items-center justify-between gap-4 text-caption">
-                        <span>{model}</span>
+                        <span>{model} · {source === 'gateway' ? t('cooldownSourceGateway') : t('cooldownSourceUpstream')}</span>
                         <span className="mono text-foreground/65">{cooldownLabel(until)}</span>
                       </div>
                     ))}
@@ -345,9 +354,9 @@ export function AccountCard({
               <Tooltip.Content>
                 <div className="space-y-1.5">
                   <div className="font-medium">{t('partialCooling')}</div>
-                  {modelCooldowns.map(([model, until]) => (
+                  {modelCooldowns.map(({ model, until, source }) => (
                     <div key={model} className="flex items-center justify-between gap-4 text-caption">
-                      <span>{model}</span>
+                      <span>{model} · {source === 'gateway' ? t('cooldownSourceGateway') : t('cooldownSourceUpstream')}</span>
                       <span className="mono text-foreground/65">{cooldownLabel(until)}</span>
                     </div>
                   ))}
@@ -720,9 +729,12 @@ export function AccountCard({
           </div>
           {modelCooldowns.length ? (
             <div className="space-y-1">
-              {modelCooldowns.map(([model, until]) => (
+              {modelCooldowns.map(({ model, until, source }) => (
                 <div key={model} className="flex items-center justify-between gap-3 rounded-lg bg-surface px-2 py-1.5 text-caption">
-                  <span className="mono min-w-0 truncate" title={model}>{model}</span>
+                  <span className="mono min-w-0 truncate" title={model}>
+                    {model}
+                    <span className="ml-1.5 text-muted">{source === 'gateway' ? t('cooldownSourceGateway') : t('cooldownSourceUpstream')}</span>
+                  </span>
                   <span className="flex shrink-0 items-center gap-1.5">
                     <span className="mono text-warning">{cooldownLabel(until)}</span>
                     {onClearCooldown ? (
