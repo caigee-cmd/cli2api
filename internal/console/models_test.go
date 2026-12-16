@@ -201,3 +201,10 @@ func TestHandleModelsAPIRejectsInvalidPagination(t *testing.T) {
 		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestSplitModelSettingPathAcceptsDevecoPrefix(t *testing.T) {
+	provider, modelKey := splitModelSettingPath("/api/models/deveco/GLM-5.3", "")
+	if provider != "deveco" || modelKey != "glm-5.3" {
+		t.Fatalf("split = %q %q", provider, modelKey)
+	}
+}
