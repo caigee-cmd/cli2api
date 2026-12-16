@@ -115,6 +115,56 @@ func TestHandleModelsAPIDefaultRemainsUnpaginated(t *testing.T) {
 	}
 }
 
+func TestHandleModelsAPIRejectsInvalidCatalog(t *testing.T) {
+	h := &Handler{
+		FetchDisplayModels: func(bool, string, control.CatalogMode) ([]map[string]any, error) {
+			return []map[string]any{{"id": "glm-5.2", "provider": "qoder"}}, nil
+		},
+	}
+	rec := httptest.NewRecorder()
+	h.HandleModelsAPI(rec, httptest.NewRequest(http.MethodGet, "/api/models?catalog=other", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleModelsAPICatalogUpstreamSkipsAllowFilter(t *testing.T) {
+	models := []map[string]any{
+		{"id": "enabled", "provider": "qoder", "regions": []string{"global"}},
+		{"id": "hidden", "provider": "qoder", "regions": []string{"global"}},
+	}
+	h := &Handler{
+		FetchDisplayModels: func(bool, string, control.CatalogMode) ([]map[string]any, error) {
+			return models, nil
+		},
+		FilterModels: func(r *http.Request, list []map[string]any) []map[string]any {
+			// Mirror app.filterModelsForIdentity: upstream keeps every row;
+			// allowed drops models not in the operator enable list.
+			if r.URL.Query().Get("catalog") == "upstream" {
+				return list
+			}
+			out := make([]map[string]any, 0, 1)
+			for _, model := range list {
+				if id, _ := model["id"].(string); id == "enabled" {
+					out = append(out, model)
+				}
+			}
+			return out
+		},
+	}
+	pool := &atomic.Bool{}
+	pool.Store(true)
+	h.CrossProviderPool = pool
+	allowed := modelIDs(t, h, "/api/models")
+	if len(allowed) != 1 || !containsModel(allowed, "qoder", "enabled") {
+		t.Fatalf("allowed = %#v", allowed)
+	}
+	upstream := modelIDs(t, h, "/api/models?catalog=upstream")
+	if len(upstream) != 2 || !containsModel(upstream, "qoder", "hidden") {
+		t.Fatalf("upstream = %#v", upstream)
+	}
+}
+
 func TestHandleModelsAPIKeepMembersRetainsOtherProviders(t *testing.T) {
 	models := []map[string]any{
 		{"id": "glm-5.3-flash", "provider": "workbuddy", "region": "cn"},

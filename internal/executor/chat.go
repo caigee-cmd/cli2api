@@ -610,7 +610,7 @@ func coolingPickError(item Item, publicModel string, retryAfter time.Duration) e
 	code := "rate_limit"
 	typ := "api_error"
 	message := "all accounts are cooling down"
-	if !item.DownUntil.IsZero() && time.Now().Before(item.DownUntil) && item.LastKind == accounts.KindQuota {
+	if item.AccountUpstreamQuotaCooling(time.Now()) {
 		kind = accounts.KindQuota
 		code = "insufficient_quota"
 		typ = "insufficient_quota"

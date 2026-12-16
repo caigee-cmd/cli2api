@@ -15,13 +15,39 @@ export function cooldownLabel(until?: string | null) {
 export function modelCooldownEntries(account: AccountRow) {
   return Object.entries(account.model_cooldowns ?? {})
     .filter(([, until]) => Boolean(cooldownLabel(until)))
-    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([model, until]) => ({
+      model,
+      until,
+      source: account.model_cooldown_sources?.[model] || 'upstream',
+    }))
+    .sort((left, right) => left.model.localeCompare(right.model))
+}
+
+export function accountCooldownParts(account: AccountRow) {
+  const upstream = cooldownLabel(account.upstream_down_until)
+  const gateway = cooldownLabel(account.gateway_down_until)
+  // Pick the latest still-active deadline across the merged and split fields:
+  // an SSE event or refresh can update one field while another stays stale.
+  let latestAt = 0
+  let latestValue = ''
+  for (const value of [account.down_until, account.cooldown_until, account.upstream_down_until, account.gateway_down_until]) {
+    if (!value) continue
+    const at = Date.parse(value)
+    if (!Number.isFinite(at) || at <= Date.now()) continue
+    if (at > latestAt) {
+      latestAt = at
+      latestValue = value
+    }
+  }
+  const any = latestValue ? cooldownLabel(latestValue) : ''
+  return { upstream, gateway, any }
 }
 
 export function accountState(account: AccountRow): AccountState {
   if (!account.enabled) return 'disabled'
   if (account.status === 'quota_exhausted' || account.quota?.exceeded) return 'quota_exhausted'
-  if (account.status === 'cooling' || cooldownLabel(account.down_until || account.cooldown_until)) return 'cooling'
+  const cooling = accountCooldownParts(account)
+  if (account.status === 'cooling' || cooling.any || cooling.upstream || cooling.gateway) return 'cooling'
   if (account.status === 'dead' || account.runtime_state === 'dead') return 'dead'
   if (account.status === 'auth_failed' || account.runtime_state === 'auth_failed') return 'auth_failed'
   if (account.status === 'login_required') return 'login'

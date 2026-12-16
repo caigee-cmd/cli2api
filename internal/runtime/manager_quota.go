@@ -166,12 +166,7 @@ func (m *Manager) clearRecoveredDevinQuota(ctx context.Context, accountID string
 		return
 	}
 	item, ok := m.pool.ByID(accountID)
-	if !ok || item.DownUntil.IsZero() || time.Now().After(item.DownUntil) {
-		return
-	}
-	// Probe success clears LastKind while leaving DownUntil. Recover
-	// quota cooldown unless a non-quota failure still owns the account.
-	if item.LastKind != "" && item.LastKind != accounts.KindQuota {
+	if !ok || !item.AccountUpstreamQuotaCooling(time.Now()) {
 		return
 	}
 	m.pool.ClearAccountQuotaCooldown(accountID)

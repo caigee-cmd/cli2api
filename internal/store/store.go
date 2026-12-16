@@ -1162,17 +1162,18 @@ func (s *Store) SaveCooldowns(ctx context.Context, accountID string, rows []acco
 		if row.DownUntil.IsZero() || !now.Before(row.DownUntil) {
 			continue
 		}
+		source := accounts.NormalizeCooldownSource(row.Source)
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO account_cooldowns (account_id, model, down_until, backoff_level, kind, message, model_kind, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(account_id, model) DO UPDATE SET
+INSERT INTO account_cooldowns (account_id, model, source, down_until, backoff_level, kind, message, model_kind, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(account_id, model, source) DO UPDATE SET
   down_until = excluded.down_until,
   backoff_level = excluded.backoff_level,
   kind = excluded.kind,
   message = excluded.message,
   model_kind = excluded.model_kind,
   updated_at = excluded.updated_at`,
-			accountID, canonicalCooldownModel(row.Model), formatTime(row.DownUntil), clampBackoffLevel(row.BackoffLevel),
+			accountID, canonicalCooldownModel(row.Model), source, formatTime(row.DownUntil), clampBackoffLevel(row.BackoffLevel),
 			row.Kind, row.Message, row.ModelKind, formatTime(now)); err != nil {
 			return fmt.Errorf("save cooldown: %w", err)
 		}
@@ -1193,8 +1194,8 @@ func (s *Store) LoadCooldowns(ctx context.Context) ([]accounts.CooldownRow, erro
 		return nil, fmt.Errorf("prune expired cooldowns: %w", err)
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT account_id, model, down_until, backoff_level, kind, message, model_kind
-FROM account_cooldowns WHERE down_until > ? ORDER BY account_id, model`, now)
+SELECT account_id, model, source, down_until, backoff_level, kind, message, model_kind
+FROM account_cooldowns WHERE down_until > ? ORDER BY account_id, model, source`, now)
 	if err != nil {
 		return nil, fmt.Errorf("load cooldowns: %w", err)
 	}
@@ -1202,12 +1203,13 @@ FROM account_cooldowns WHERE down_until > ? ORDER BY account_id, model`, now)
 	var out []accounts.CooldownRow
 	for rows.Next() {
 		var row accounts.CooldownRow
-		var until, model string
-		if err := rows.Scan(&row.AccountID, &model, &until, &row.BackoffLevel, &row.Kind, &row.Message, &row.ModelKind); err != nil {
+		var until, model, source string
+		if err := rows.Scan(&row.AccountID, &model, &source, &until, &row.BackoffLevel, &row.Kind, &row.Message, &row.ModelKind); err != nil {
 			return nil, fmt.Errorf("scan cooldown: %w", err)
 		}
 		row.DownUntil = parseTime(until)
 		row.Model = canonicalCooldownModel(model)
+		row.Source = accounts.NormalizeCooldownSource(source)
 		out = append(out, row)
 	}
 	return out, rows.Err()

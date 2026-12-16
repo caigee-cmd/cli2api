@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
@@ -259,6 +260,13 @@ func (m *Manager) publishAccount(item Item) {
 	if !item.DownUntil.IsZero() {
 		state.CooldownUntil = item.DownUntil.UTC().Format(time.RFC3339)
 	}
+	now := time.Now()
+	if !item.UpstreamDownUntil.IsZero() && now.Before(item.UpstreamDownUntil) {
+		state.UpstreamDownUntil = item.UpstreamDownUntil.UTC().Format(time.RFC3339)
+	}
+	if !item.GatewayDownUntil.IsZero() && now.Before(item.GatewayDownUntil) {
+		state.GatewayDownUntil = item.GatewayDownUntil.UTC().Format(time.RFC3339)
+	}
 	m.events.Publish(events.TypeAccount, item.ID, "", state)
 }
 
@@ -385,38 +393,56 @@ func (m *Manager) Flush() {
 // cooldownRows flattens one pool item into persisted cooldown rows: the
 // account-wide cooldown plus any model-scoped ones. Each row carries the
 // backoff ladder and previous kind for its own scope so per-model backoff
-// and last-kind survive restart without cross-model confusion.
+// and last-kind survive restart without cross-model confusion. Upstream and
+// gateway clocks are stored as separate rows (source column).
 func cooldownRows(item Item) []CooldownRow {
-	rows := make([]CooldownRow, 0, 1+len(item.ModelDownUntil))
-	if !item.DownUntil.IsZero() {
+	rows := make([]CooldownRow, 0, 2+len(item.ModelUpstreamDownUntil)+len(item.ModelGatewayDownUntil))
+	appendAccount := func(source string, until time.Time, kind string) {
+		if until.IsZero() {
+			return
+		}
+		if kind == "" {
+			// Legacy snapshots only populated LastKind.
+			kind = item.LastKind
+		}
 		rows = append(rows, CooldownRow{
-			AccountID: item.ID, DownUntil: item.DownUntil,
-			BackoffLevel: item.BackoffLevel, Kind: item.LastKind, Message: item.LastError,
+			AccountID: item.ID, Source: source, DownUntil: until,
+			BackoffLevel: item.BackoffLevel, Kind: kind, Message: item.LastError,
 		})
 	}
-	for model, until := range item.ModelDownUntil {
-		if until.IsZero() {
-			continue
-		}
-		// Model-scoped rows carry only that model's own backoff ladder,
-		// not the account-wide BackoffLevel. Persisting the account-wide
-		// level here would, on restore, write it into item.BackoffLevel
-		// and pollute the account-level ladder for every other model.
-		level := 0
-		if item.ModelBackoff != nil {
-			level = item.ModelBackoff[model]
-		}
-		kind := item.LastKind
-		if item.ModelLastKind != nil {
-			if mk, ok := item.ModelLastKind[model]; ok && mk != "" {
-				kind = mk
+	appendAccount(accounts.CooldownSourceUpstream, item.UpstreamDownUntil, item.UpstreamKind)
+	appendAccount(accounts.CooldownSourceGateway, item.GatewayDownUntil, item.GatewayKind)
+	// Legacy single DownUntil without split clocks: persist as upstream.
+	if item.UpstreamDownUntil.IsZero() && item.GatewayDownUntil.IsZero() && !item.DownUntil.IsZero() {
+		appendAccount(accounts.CooldownSourceUpstream, item.DownUntil, "")
+	}
+	appendModel := func(source string, byModel map[string]time.Time) {
+		for model, until := range byModel {
+			if until.IsZero() {
+				continue
 			}
+			level := 0
+			if item.ModelBackoff != nil {
+				level = item.ModelBackoff[model]
+			}
+			kind := item.LastKind
+			if item.ModelLastKind != nil {
+				if mk, ok := item.ModelLastKind[model]; ok && mk != "" {
+					kind = mk
+				}
+			}
+			rows = append(rows, CooldownRow{
+				AccountID: item.ID, Model: model, Source: source, DownUntil: until,
+				BackoffLevel: level, Kind: kind, Message: item.LastError,
+				ModelKind: kind,
+			})
 		}
-		rows = append(rows, CooldownRow{
-			AccountID: item.ID, Model: model, DownUntil: until,
-			BackoffLevel: level, Kind: kind, Message: item.LastError,
-			ModelKind: kind,
-		})
+	}
+	appendModel(accounts.CooldownSourceUpstream, item.ModelUpstreamDownUntil)
+	appendModel(accounts.CooldownSourceGateway, item.ModelGatewayDownUntil)
+	// Legacy ModelDownUntil-only rows (tests / mid-upgrade snapshots).
+	if len(item.ModelUpstreamDownUntil) == 0 && len(item.ModelGatewayDownUntil) == 0 {
+		appendModel(accounts.CooldownSourceUpstream, item.ModelDownUntil)
 	}
 	return rows
 }
@@ -436,12 +462,24 @@ func (m *Manager) restoreCooldowns(ctx context.Context) {
 		if !ok {
 			continue
 		}
+		source := accounts.NormalizeCooldownSource(row.Source)
 		if row.Model == "" {
 			level := clampBackoffLevel(row.BackoffLevel)
 			if level > item.BackoffLevel {
 				item.BackoffLevel = level
 			}
-			item.DownUntil = row.DownUntil
+			if source == accounts.CooldownSourceGateway {
+				item.GatewayDownUntil = row.DownUntil
+				if row.Kind != "" {
+					item.GatewayKind = row.Kind
+				}
+			} else {
+				item.UpstreamDownUntil = row.DownUntil
+				if row.Kind != "" {
+					item.UpstreamKind = row.Kind
+				}
+			}
+			item.DownUntil = laterCooldownTime(item.UpstreamDownUntil, item.GatewayDownUntil)
 		} else {
 			// Model-scoped row: restore only the model's own backoff,
 			// not the account-wide ladder. Writing the model's level into
@@ -449,10 +487,28 @@ func (m *Manager) restoreCooldowns(ctx context.Context) {
 			// that a later account-wide failure starts at the model's
 			// level instead of 0. The account-wide BackoffLevel is
 			// restored exclusively from the account-wide row above.
+			if source == accounts.CooldownSourceGateway {
+				if item.ModelGatewayDownUntil == nil {
+					item.ModelGatewayDownUntil = map[string]time.Time{}
+				}
+				item.ModelGatewayDownUntil[row.Model] = row.DownUntil
+			} else {
+				if item.ModelUpstreamDownUntil == nil {
+					item.ModelUpstreamDownUntil = map[string]time.Time{}
+				}
+				item.ModelUpstreamDownUntil[row.Model] = row.DownUntil
+			}
 			if item.ModelDownUntil == nil {
 				item.ModelDownUntil = map[string]time.Time{}
 			}
-			item.ModelDownUntil[row.Model] = row.DownUntil
+			var up, gw time.Time
+			if item.ModelUpstreamDownUntil != nil {
+				up = item.ModelUpstreamDownUntil[row.Model]
+			}
+			if item.ModelGatewayDownUntil != nil {
+				gw = item.ModelGatewayDownUntil[row.Model]
+			}
+			item.ModelDownUntil[row.Model] = laterCooldownTime(up, gw)
 			if level := clampBackoffLevel(row.BackoffLevel); level > 0 {
 				if item.ModelBackoff == nil {
 					item.ModelBackoff = map[string]int{}
@@ -476,6 +532,16 @@ func (m *Manager) restoreCooldowns(ctx context.Context) {
 	if restored > 0 {
 		log.Printf("restored %d cooldown(s) from SQLite", restored)
 	}
+}
+
+func laterCooldownTime(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() || a.After(b) {
+		return a
+	}
+	return b
 }
 
 func (m *Manager) Start(ctx context.Context) error {
