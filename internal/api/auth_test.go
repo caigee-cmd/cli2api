@@ -802,6 +802,9 @@ func TestNamedAPIKeyModelsListOnlyIncludesAllowedProviders(t *testing.T) {
 	srv.Providers.Register(providers.Adapter{ID: "workbuddy", Models: &countingCatalog{models: []providers.ModelInfo{{
 		NativeModel: "glm-5.2", PublicModel: "glm-5.2", DisplayName: "GLM",
 	}}}})
+	if err := srv.Manager.RefreshAccountCatalogs(context.Background(), []string{"wb1"}); err != nil {
+		t.Fatal(err)
+	}
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer "+created.Secret)
