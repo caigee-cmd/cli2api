@@ -1,5 +1,5 @@
 import { CopyIcon } from '@/components/motion/CopyIcon'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useSharedClock } from '@/hooks/useSharedClock'
 import { Button, Card, Chip, Dropdown, Input, Label, TextArea, TextField, Tooltip } from '@heroui/react'
 import {
@@ -163,6 +163,7 @@ export function AccountCard({
   const [authCopied, setAuthCopied] = useState(false)
   const [idCopied, setIdCopied] = useState(false)
   const [cooldownsOpen, setCooldownsOpen] = useState(false)
+  const cooldownsPanelId = useId()
   const lastStateRef = useRef<string | null>(null)
   const state = accountState(account)
   const cooldown = cooldownLabel(account.down_until || account.cooldown_until)
@@ -338,9 +339,20 @@ export function AccountCard({
             )}
           </span>
           {modelCooldowns.length && state !== 'cooling' ? (
+            // 点击「部分模型冷却」标签直接展开卡片底部的「冷却中的模型」区块，
+            // 不用再绕「更多」菜单；再点一次收起。保留 hover Tooltip 预览。
+            // 用原生 button 保证键盘可达，aria-expanded / aria-controls 关联面板。
             <Tooltip>
               <Tooltip.Trigger>
-                <span className="inline-flex cursor-help"><Chip size="sm" variant="soft" color="warning">{t('partialCooling')}</Chip></span>
+                <button
+                  type="button"
+                  className="inline-flex cursor-pointer rounded-full outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                  aria-expanded={cooldownsOpen}
+                  aria-controls={cooldownsOpen ? cooldownsPanelId : undefined}
+                  onClick={() => setCooldownsOpen((open) => !open)}
+                >
+                  <Chip size="sm" variant="soft" color="warning">{t('partialCooling')}</Chip>
+                </button>
               </Tooltip.Trigger>
               <Tooltip.Content>
                 <div className="space-y-1.5">
@@ -706,7 +718,7 @@ export function AccountCard({
       </Card.Footer>
 
       {cooldownsOpen ? (
-        <section className="border-t border-separator bg-surface-secondary/55 px-4 py-2.5">
+        <section id={cooldownsPanelId} className="border-t border-separator bg-surface-secondary/55 px-4 py-2.5">
           <div className="mb-2 flex items-center justify-between gap-2">
             <span className="text-caption font-medium text-muted">{t('modelCooldownsTitle')}</span>
             <span className="flex items-center gap-2">

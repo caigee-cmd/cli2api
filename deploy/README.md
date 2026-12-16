@@ -65,6 +65,7 @@ Use **Accounts** to add an account with its supported login method:
 | Doubao Work | CN | Cookie import, `doubaowork-cookie-v1` | Experimental |
 | MiniMax Code | Global / CN | Browser OAuth, `minimaxcode-oauth-v1` | Experimental |
 | OpenCode | Go / Zen | API key, `opencode-key-v1` | Experimental |
+| DevEco Code | CN | Browser OAuth, `deveco-oauth-v1` | Experimental |
 
 The Status column matches the console's account picker: Qoder, WorkBuddy, and
 Trae are the stable logins, and everything else is an experimental adapter that
