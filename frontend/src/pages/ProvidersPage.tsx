@@ -119,7 +119,7 @@ function groupModelsByProvider(models: ModelInfo[], t: Translate): ModelGroup[] 
 
 function defaultDropSystemPrompt(provider: string) {
   const value = provider.toLowerCase()
-  return !['trae', 'kimi', 'codearts', 'minimaxcode', 'opencode'].includes(value)
+  return !['trae', 'kimi', 'codearts', 'minimaxcode', 'opencode', 'deveco'].includes(value)
 }
 
 function settingsRegionFor(group: ModelGroup, options: ProviderRegionOption[]) {

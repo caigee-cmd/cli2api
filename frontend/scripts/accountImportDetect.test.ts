@@ -259,4 +259,15 @@ run('workbuddy.cn is CN; workbuddy.ai stays global', () => {
   assert.equal(global.regionAmbiguous, false)
 })
 
+run('format deveco-oauth-v1 → deveco cn', () => {
+  const result = detectImportBundle({
+    format: 'deveco-oauth-v1',
+    jwt_token: 'aaa.bbb.ccc',
+    access_token: 'access',
+  })
+  assert.equal(result.provider, 'deveco')
+  assert.equal(result.format, 'deveco-oauth-v1')
+  assert.equal(result.confidence, 'high')
+})
+
 console.log('all detect tests passed')

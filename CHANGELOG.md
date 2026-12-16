@@ -21,7 +21,7 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- A configured model alias stays callable after its target is unchecked in the available-model list. A direct request for the unchecked model is still rejected.
+- On the account card, clicking the "Partial model cooldown" chip now expands the "Models in cooldown" panel directly (click again to collapse) instead of only showing a hover tooltip. The "More" menu item still works.
 - API keys can be copied again from the API keys page after re-entering the current console key. The server keeps an encrypted copy and never includes the secret in list responses.
 - Keys created before this change only have a hash, so the copy dialog offers a replacement-key notice instead of a secret.
 - Console and gateway model lists now collapse residual duplicate rows that share a provider, region and public model ID (for example a live catalog row next to a proven fallback or alias clone), while preserving merged regions, pricing and declared capabilities. Prefixed proven/alias IDs such as `workbuddy/deepseek-...` now match the bare catalog ID instead of producing a second row.
@@ -34,11 +34,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - Trae catalog requests move `User-Agent` together with `X-Ide-Version`, so upstream never sees a mixed client identity.
 - `CMD_CLI_VERSION` still overrides the Command Code chat version header. The anonymous Command model catalog carries no version header, so Command is not part of automatic discovery.
 - Trae catalog headers support `CLI2API_TRAE_VERSION` and `CLI2API_TRAE_CODE`; QwenWork supports per-region `CLI2API_QWENWORK_CN_VERSION` / `_CODE` and `CLI2API_QWENWORK_GLOBAL_VERSION` / `_CODE`, with UA, signature payload, and version headers using the same override.
-- The Providers model list and the per-account models dialog no longer fold aggregation members into a synthetic `aggregation` group; every model stays listed under its own provider and region. Aggregation logical IDs remain available on the gateway `/v1/models` and in the dispatch editor.
+- New experimental provider: Huawei DevEco Code (`deveco`, CN only) via Huawei browser OAuth (loopback or a pasted callback URL). Chat forwards to cn.devecostudio.huawei.com with the DevEco header set, the DevEco request-body normalizations, context-overflow rewriting, a per-account concurrency gate, and an exitSessionQueue slot release after each turn. The model catalog comes from /codeGenie/modelConfig.
 
 ### 中文
 
-- 已设置的模型别名，在可用模型里取消勾选它指向的真实模型后仍然可以调用。直接请求被取消勾选的模型仍然会被拒绝。
+- 账号卡片上的「部分模型冷却」标签现在可以直接点击展开「冷却中的模型」区块（再点一次收起），不再只能靠悬停提示或「更多」菜单查看。
 - API 密钥现在可以在「API 密钥」页再次复制：输入当前控制台密钥验证通过后，服务端才会解密并返回明文；列表接口不会返回密钥。
 - 本次改动前创建的密钥只保存了哈希，复制弹窗会提示新建一把替换密钥，无法恢复原文。
 - 控制台与网关模型列表现在会归并“同供应商 + 同区域 + 同公共模型 ID”的残留重复行（例如实时目录行与 proven 兜底行、别名克隆行并存），并保留合并后的区域、价格与已声明能力；`workbuddy/deepseek-...` 这类带供应商前缀的 proven/别名 ID 也能与裸目录 ID 正确匹配，不再产生第二行。
@@ -51,6 +51,18 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - Trae 目录请求会同步更新 `User-Agent` 与 `X-Ide-Version`，避免上游看到混合客户端身份。
 - `CMD_CLI_VERSION` 仍可覆盖 Command Code 聊天的版本请求头；Command 的匿名模型目录不携带版本头，因此不参与自动版本发现。
 - Trae 目录头支持 `CLI2API_TRAE_VERSION` 和 `CLI2API_TRAE_CODE`；QwenWork 支持按区域设置 `CLI2API_QWENWORK_CN_VERSION` / `_CODE`、`CLI2API_QWENWORK_GLOBAL_VERSION` / `_CODE`，并保证 UA、签名载荷和版本请求头使用同一覆盖值。
+- 新增实验性提供商：华为 DevEco Code（`deveco`，仅国内），走华为浏览器 OAuth 登录（loopback 或粘贴回调地址）。聊天转发到 cn.devecostudio.huawei.com，带 DevEco 必需 header、请求体改写、上下文溢出改写、每账号并发门，以及每轮结束时的 exitSessionQueue 槽位释放。模型目录来自 /codeGenie/modelConfig。
+
+## 0.8.16 - 2026-12-15
+
+### English
+
+- A configured model alias stays callable after its target is unchecked in the available-model list. A direct request for the unchecked model is still rejected.
+- The Providers model list and the per-account models dialog no longer fold aggregation members into a synthetic `aggregation` group; every model stays listed under its own provider and region. Aggregation logical IDs remain available on the gateway `/v1/models` and in the dispatch editor.
+
+### 中文
+
+- 已设置的模型别名，在可用模型里取消勾选它指向的真实模型后仍然可以调用。直接请求被取消勾选的模型仍然会被拒绝。
 - 供应商模型列表和账号模型弹窗不再把聚合成员折叠进合成的 `aggregation` 分组，所有模型仍显示在各自的供应商与区域下；聚合逻辑模型仍可通过网关 `/v1/models` 和调度编辑器使用。
 
 ## 0.8.15 - 2026-12-14

@@ -147,6 +147,52 @@ func TestMiniMaxCodeAdvertisesDailyCheckin(t *testing.T) {
 	}
 }
 
+func TestDevecoDescriptorRegistered(t *testing.T) {
+	descriptor, ok := Get("deveco")
+	if !ok {
+		t.Fatal("deveco descriptor missing")
+	}
+	if descriptor.Runtime != RuntimeInProcess || descriptor.DefaultRegion != "cn" {
+		t.Fatalf("unexpected deveco descriptor: %+v", descriptor)
+	}
+	if descriptor.Label != "DevEco Code" {
+		t.Fatalf("deveco label = %q", descriptor.Label)
+	}
+	if !descriptor.SupportsAuthType(AuthOAuth) || !descriptor.SupportsCredentialFormat("deveco-oauth-v1") {
+		t.Fatal("deveco must accept the oauth credential")
+	}
+	if !descriptor.Capabilities.Chat || !descriptor.Capabilities.Stream || !descriptor.Capabilities.Tools ||
+		!descriptor.Capabilities.Images || !descriptor.Capabilities.Reasoning || !descriptor.Capabilities.ModelCatalog ||
+		!descriptor.Capabilities.Login || !descriptor.Capabilities.BrowserLogin || !descriptor.Capabilities.ImportExport {
+		t.Fatal("deveco must advertise chat/stream/tools/images/reasoning/catalog/login/import")
+	}
+	if descriptor.Capabilities.Usage || descriptor.Capabilities.PATLogin {
+		t.Fatal("deveco must not advertise usage or PAT login")
+	}
+	if descriptor.SupportsCheckin() {
+		t.Fatal("deveco must not advertise check-in")
+	}
+	if _, region, err := Resolve("deveco", ""); err != nil || region.ID != "cn" || region.ChatBase != "https://cn.devecostudio.huawei.com" {
+		t.Fatalf("resolve deveco default region: %+v, %v", region, err)
+	}
+	if err := ValidateCredentialFormat("deveco", "deveco-oauth-v1"); err != nil {
+		t.Fatalf("validate deveco credential format: %v", err)
+	}
+	if err := ValidateCredentialFormat("deveco", "zhipu-key-v1"); err == nil {
+		t.Fatal("deveco must reject a foreign credential format")
+	}
+	found := false
+	for _, prefix := range RoutePrefixes() {
+		if prefix == "deveco/" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("deveco route prefix missing")
+	}
+}
+
 func TestRoutePrefixesCoverEveryRegisteredFamily(t *testing.T) {
 	prefixes := RoutePrefixes()
 	got := map[string]struct{}{}

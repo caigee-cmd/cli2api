@@ -389,6 +389,7 @@ func TestProviderPrefixRecognizesCommand(t *testing.T) {
 		"kiro/claude-sonnet-4.5":           "kiro",
 		"doubaowork/doubao-auto":           "doubaowork",
 		"opencode/glm-5.3":                 "opencode",
+		"deveco/GLM-5.3":                   "deveco",
 		"custom/gpt-4o":                    "custom",
 		"custom/anthropic/claude-sonnet-4": "custom",
 		// Region-qualified dash form.
@@ -424,6 +425,7 @@ func TestResolveProviderFilterRegionPrefix(t *testing.T) {
 		{"codearts/GLM-5.2", "codearts", "", "GLM-5.2"},
 		{"kiro/claude-sonnet-4.5", "kiro", "", "claude-sonnet-4.5"},
 		{"opencode/glm-5.3", "opencode", "", "glm-5.3"},
+		{"deveco/GLM-5.3", "deveco", "", "GLM-5.3"},
 		{"custom/gpt-4o", "custom", "", "gpt-4o"},
 		{"custom/anthropic/claude-sonnet-4", "custom", "", "anthropic/claude-sonnet-4"},
 		{"muse/llama", "meta", "", "llama"},

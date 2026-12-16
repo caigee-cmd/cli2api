@@ -49,9 +49,9 @@ func DefaultPriorityValue(value int) int {
 
 // DefaultDropSystemPrompt is the create-time default. WorkBuddy strips caller
 // system prompts because upstream content screening rejects third-party
-// identity. Trae, Kimi, CodeArts, MiniMax Code, Command Code, and OpenCode
-// keep them: clients such as MiMo Code put JSON instructions in the system
-// prompt, and those families have no equivalent screening. Command Code
+// identity. Trae, Kimi, CodeArts, MiniMax Code, Command Code, OpenCode, and
+// DevEco keep them: clients such as MiMo Code put JSON instructions in the
+// system prompt, and those families have no equivalent screening. Command Code
 // additionally *depends* on the caller system prompt: when none is sent,
 // /alpha/generate injects ~7.5K tokens of the CLI's own default agent prompt
 // on every request, so dropping it silently replaces the caller's instructions
@@ -61,7 +61,7 @@ func DefaultDropSystemPrompt(provider string, value *bool) bool {
 		return *value
 	}
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "trae", "kimi", "codearts", "minimaxcode", "command", "opencode":
+	case "trae", "kimi", "codearts", "minimaxcode", "command", "opencode", "deveco":
 		return false
 	default:
 		return true
