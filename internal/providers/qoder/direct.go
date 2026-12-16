@@ -538,9 +538,10 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 	}
 	level := resolvedReasoningLevel(req)
 	reasoning := level != "" && level != "none" && !providers.RequestsDisabledThinking(req)
-	if level != "" || providers.RequestsDisabledThinking(req) {
-		parameters["enable_thinking"] = reasoning
-	}
+	// enable_thinking must stay aligned with chat_context.extra.modelConfig
+	// is_reasoning and top-level model_config.is_reasoning. A mismatch makes
+	// the gateway answer without a reasoning_content stream.
+	parameters["enable_thinking"] = reasoning
 	maxInput := 180000
 	if n, ok := rawNumber(req.MaxInputTokens); ok && n > 0 {
 		maxInput = n
@@ -553,6 +554,7 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 	if len(name) > 40 {
 		name = name[:40]
 	}
+	imageURLs := collectChatImageURLs(req.Messages)
 	return map[string]any{
 		"request_id":     newID(),
 		"request_set_id": newID(),
@@ -574,7 +576,7 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 				"originalContent": map[string]any{"type": "text", "text": prompt},
 			},
 			"chatPrompt": "",
-			"imageUrls":  nil,
+			"imageUrls":  imageURLs,
 		},
 		"is_reply":         false,
 		"is_retry":         false,
@@ -602,6 +604,56 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 			"model_key": modelKey,
 			"id":        newID(), "name": name, "begin_at": now.UnixMilli(), "stage": "start",
 		},
+	}
+}
+
+// collectChatImageURLs gathers image_url parts from the request messages so
+// chat_context.imageUrls stays in sync with the multimodal contents the
+// official client sends alongside content.
+func collectChatImageURLs(messages []translate.ChatMessage) any {
+	urls := make([]any, 0)
+	seen := make(map[string]bool)
+	for _, message := range messages {
+		appendImageURLsFromContent(&urls, seen, message.Content)
+	}
+	if len(urls) == 0 {
+		return nil
+	}
+	return urls
+}
+
+func appendImageURLsFromContent(urls *[]any, seen map[string]bool, content any) {
+	parts, ok := content.([]any)
+	if !ok {
+		return
+	}
+	for _, raw := range parts {
+		part, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		typ, _ := part["type"].(string)
+		if typ != "image_url" && typ != "input_image" && typ != "image" {
+			continue
+		}
+		url := ""
+		switch image := part["image_url"].(type) {
+		case string:
+			url = strings.TrimSpace(image)
+		case map[string]any:
+			url, _ = image["url"].(string)
+			url = strings.TrimSpace(url)
+		}
+		if url == "" {
+			if direct, _ := part["url"].(string); strings.TrimSpace(direct) != "" {
+				url = strings.TrimSpace(direct)
+			}
+		}
+		if url == "" || seen[url] {
+			continue
+		}
+		seen[url] = true
+		*urls = append(*urls, url)
 	}
 }
 
@@ -647,7 +699,8 @@ func normalizeMessageContent(message translate.ChatMessage) any {
 // the official client sends alongside `content`. Prompt-cache markers ride on
 // these parts, so a message without a contents array can never carry one.
 // Shape follows the reference converter: text-ish parts become {type,text},
-// image parts become {type,image_url}, anything else is dropped.
+// image parts become {type,image_url}. Unknown parts degrade to a short text
+// marker instead of vanishing silently.
 func upstreamContents(role string, content any) []any {
 	if role == "tool" {
 		return nil
@@ -685,21 +738,87 @@ func upstreamContentPart(raw any) (map[string]any, bool) {
 				text, _ = part["content"].(string)
 			}
 			return map[string]any{"type": "text", "text": text}, true
-		case "image_url":
-			switch image := part["image_url"].(type) {
-			case string:
-				if image == "" {
-					return nil, false
-				}
-				return map[string]any{"type": "image_url", "image_url": map[string]any{"url": image}}, true
-			case map[string]any:
-				if url, _ := image["url"].(string); url != "" {
-					return map[string]any{"type": "image_url", "image_url": image}, true
-				}
+		case "image_url", "input_image", "image":
+			if mapped := upstreamImagePart(part); mapped != nil {
+				return mapped, true
 			}
+		case "file", "input_file", "document":
+			// COSY has no file part wire; keep a visible marker so the model
+			// still sees that an attachment existed instead of a silent drop.
+			name := firstNonEmptyString(
+				stringFromAny(part["filename"]),
+				stringFromAny(part["name"]),
+				stringFromAny(part["file_id"]),
+				stringFromAny(part["id"]),
+				partType,
+			)
+			return map[string]any{"type": "text", "text": "[attached file: " + name + "]"}, true
+		case "":
+			// Typeless maps sometimes carry plain text or image_url.
+			if text, _ := part["text"].(string); text != "" {
+				return map[string]any{"type": "text", "text": text}, true
+			}
+			if mapped := upstreamImagePart(part); mapped != nil {
+				return mapped, true
+			}
+		default:
+			if text, _ := part["text"].(string); strings.TrimSpace(text) != "" {
+				return map[string]any{"type": "text", "text": text}, true
+			}
+			return map[string]any{"type": "text", "text": "[unsupported part: " + partType + "]"}, true
 		}
 	}
 	return nil, false
+}
+
+func upstreamImagePart(part map[string]any) map[string]any {
+	switch image := part["image_url"].(type) {
+	case string:
+		if image == "" {
+			break
+		}
+		return map[string]any{"type": "image_url", "image_url": map[string]any{"url": image}}
+	case map[string]any:
+		if url, _ := image["url"].(string); url != "" {
+			return map[string]any{"type": "image_url", "image_url": image}
+		}
+	}
+	if url, _ := part["url"].(string); strings.TrimSpace(url) != "" {
+		return map[string]any{"type": "image_url", "image_url": map[string]any{"url": strings.TrimSpace(url)}}
+	}
+	if source, ok := part["source"].(map[string]any); ok {
+		if url, _ := source["url"].(string); strings.TrimSpace(url) != "" {
+			return map[string]any{"type": "image_url", "image_url": map[string]any{"url": strings.TrimSpace(url)}}
+		}
+		if data, _ := source["data"].(string); strings.TrimSpace(data) != "" {
+			media, _ := source["media_type"].(string)
+			if media == "" {
+				media = "image/png"
+			}
+			return map[string]any{"type": "image_url", "image_url": map[string]any{
+				"url": "data:" + media + ";base64," + strings.TrimSpace(data),
+			}}
+		}
+	}
+	return nil
+}
+
+func stringFromAny(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return strings.TrimSpace(typed)
+	default:
+		return ""
+	}
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 // ensureCacheMarker applies the official client's prompt-cache contract: the
@@ -782,6 +901,8 @@ func newID() string {
 // sessionIDFor derives the session_id the official client reuses for one
 // account and one chat. The gateway keys its prompt cache on that id, so a
 // new one on every request bills the repeated prefix at the uncached rate.
+// session is the gateway affinity key from ConversationFromContext (client
+// header/conversation id, or the default ContentSessionSeed when omitted).
 // An empty session has no stable id and returns empty, leaving the per-request
 // id BuildPlainChatBody minted. The uid namespaces the id so two accounts
 // never share a session even when their session keys collide.
@@ -1375,6 +1496,9 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 	// must keep the slot assigned on the earlier frame.
 	var toolSlots toolCallAccumulator
 	err := walkUpstream(src, func(body map[string]any) error {
+		if upstreamModel, _ := body["model"].(string); strings.TrimSpace(upstreamModel) != "" {
+			model = strings.TrimSpace(upstreamModel)
+		}
 		frame := frameFromBody(body, &toolSlots)
 		if frame.finish != "" {
 			sawFinish = true
@@ -1436,6 +1560,8 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 	if err != nil {
 		return err
 	}
+	// Secondary salvage only when Cosy never sent a finish_reason. If the
+	// upstream already closed with tool_calls/finish/usage, leave it alone.
 	if !sawFinish {
 		if sawPayload {
 			// Upstream streamed real content but was cut before the terminal

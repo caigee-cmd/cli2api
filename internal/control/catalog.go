@@ -2,18 +2,11 @@ package control
 
 import (
 	"context"
-	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 )
-
-const CatalogCacheTTL = 5 * time.Minute
-
-// catalogSnapshotSecret is the app_secrets key holding the last successful
-// merged catalog. It keeps /v1/models populated across a restart and after a
-// failed refresh, so a transient upstream failure never empties the model list.
-const catalogSnapshotSecret = "catalog_snapshot_v1"
 
 type CatalogMode int
 
@@ -22,59 +15,45 @@ const (
 	CatalogModeExpand
 )
 
-type CatalogCacheEntry struct {
-	Models []map[string]any
-	At     time.Time
+// CatalogSnapshotFunc returns the live Pool L0 allow projection used to build
+// display catalogs. It must not contact upstream.
+type CatalogSnapshotFunc func() []AccountModelAllow
+
+// CatalogRefreshFunc forces runtime to rewrite L0 for the named accounts
+// (empty = every account). It is the only path that hits provider Models APIs.
+// A non-nil error means at least one named account refresh failed.
+type CatalogRefreshFunc func(ctx context.Context, accountIDs []string) error
+
+// CatalogGenerationFunc returns the Pool L0 generation for projection memo.
+type CatalogGenerationFunc func() uint64
+
+type catalogMemo struct {
+	generation uint64
+	models     []map[string]any
 }
 
-type catalogRefresh struct {
-	done   chan struct{}
-	models []map[string]any
-	err    error
-}
-
-// CatalogFetcher loads the raw display catalog. Runtime pool membership and
-// SQLite settings stay outside this cache.
-type CatalogFetcher func(refresh bool, accountID string, mode CatalogMode) ([]map[string]any, error)
-
-// CatalogStore persists the last successful catalog snapshot. internal/store
-// satisfies it; the narrow surface keeps control free of the store package.
-type CatalogStore interface {
-	GetSecret(ctx context.Context, name string) (string, bool, error)
-	SetSecret(ctx context.Context, name, value string) error
-}
-
-type catalogSnapshot struct {
-	Version  int                     `json:"version"`
-	SyncedAt string                  `json:"synced_at"`
-	Models   []map[string]any        `json:"models"`
-	Health   []CatalogProviderHealth `json:"providers,omitempty"`
-}
-
-const catalogSnapshotVersion = 1
-
-// Catalog is the shared /v1/models and /api/models display cache. It does not
-// own runtime catalogs or proven-model membership.
+// Catalog projects L1 display lists from Pool L0. It does not own a second
+// upstream fetch or a wall-clock TTL cache.
 type Catalog struct {
-	TTL      time.Duration
-	Interval time.Duration
-	Fetch    CatalogFetcher
-	Store    CatalogStore
-	Health   *CatalogHealth
+	Interval   time.Duration
+	Snapshot   CatalogSnapshotFunc
+	RefreshL0  CatalogRefreshFunc
+	Generation CatalogGenerationFunc
+	Health     *CatalogHealth
 
-	mu       sync.Mutex
-	cache    map[string]CatalogCacheEntry
-	inflight map[string]*catalogRefresh
-	syncedAt time.Time
-	lastErr  string
+	mu         sync.Mutex
+	memo       map[string]catalogMemo
+	syncedAt   time.Time
+	lastErr    string
+	refreshing bool
 }
 
-func NewCatalog(fetch CatalogFetcher) *Catalog {
+func NewCatalog(snapshot CatalogSnapshotFunc, refresh CatalogRefreshFunc, generation CatalogGenerationFunc) *Catalog {
 	return &Catalog{
-		TTL:      CatalogCacheTTL,
-		Fetch:    fetch,
-		cache:    map[string]CatalogCacheEntry{},
-		inflight: map[string]*catalogRefresh{},
+		Snapshot:   snapshot,
+		RefreshL0:  refresh,
+		Generation: generation,
+		memo:       map[string]catalogMemo{},
 	}
 }
 
@@ -89,8 +68,6 @@ func CatalogCacheKey(accountID string, mode CatalogMode) string {
 	return accountID + "@" + view
 }
 
-// defaultKey is the merged, account-agnostic view /v1/models serves. Only that
-// view is persisted: per-account and regional shapes are console-only.
 func defaultCatalogKey() string { return CatalogCacheKey("", CatalogModeMerge) }
 
 func CloneModelList(models []map[string]any) []map[string]any {
@@ -108,32 +85,37 @@ func CloneModelList(models []map[string]any) []map[string]any {
 	return out
 }
 
+func (c *Catalog) gen() uint64 {
+	if c == nil || c.Generation == nil {
+		return 0
+	}
+	return c.Generation()
+}
+
 func (c *Catalog) CachedCount(accountID string, mode CatalogMode) int {
 	if c == nil {
 		return 0
 	}
 	key := CatalogCacheKey(accountID, mode)
+	gen := c.gen()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, ok := c.cache[key]
-	if !ok {
+	entry, ok := c.memo[key]
+	if !ok || entry.generation != gen {
 		return 0
 	}
-	return len(entry.Models)
+	return len(entry.models)
 }
 
-// ModelContextLength resolves a model's default context window from the cached
-// (or freshly fetched) merged catalog. It returns ok=false when the model or its
-// window is unknown, so callers fall back to the static default.
+// ModelContextLength resolves a model's default context window from the
+// projected merged catalog.
 func (c *Catalog) ModelContextLength(modelID string) (int, bool) {
 	dev, _, ok := c.ModelContextWindows(modelID)
 	return dev, ok
 }
 
 // ModelContextWindows returns a model's default window and its largest
-// selectable window. max is 0 when the model has no larger tier. ok=false when
-// the model or its window is unknown, so callers fall back to the static
-// default.
+// selectable window.
 func (c *Catalog) ModelContextWindows(modelID string) (dev, max int, ok bool) {
 	if c == nil {
 		return 0, 0, false
@@ -159,122 +141,108 @@ func (c *Catalog) ModelContextWindows(modelID string) (dev, max int, ok bool) {
 	return 0, 0, false
 }
 
-func (c *Catalog) snapshot(accountID string, mode CatalogMode) []map[string]any {
+// Peek returns a memoized projection when the generation still matches. It
+// never starts an L0 refresh.
+func (c *Catalog) Peek(accountID string, mode CatalogMode) []map[string]any {
 	if c == nil {
 		return nil
 	}
 	key := CatalogCacheKey(accountID, mode)
+	gen := c.gen()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, ok := c.cache[key]
-	if !ok {
+	entry, ok := c.memo[key]
+	if !ok || entry.generation != gen {
 		return nil
 	}
-	return CloneModelList(entry.Models)
+	return CloneModelList(entry.models)
 }
 
-// Peek returns a cache-only snapshot for one catalog view. It never starts a
-// refresh or fetch, so diagnostic callers can avoid mutating catalog state.
-func (c *Catalog) Peek(accountID string, mode CatalogMode) []map[string]any {
-	return c.snapshot(accountID, mode)
-}
-
-// Get returns the display catalog for one view. A failed fetch never discards a
-// catalog that already served: the last successful list is returned and the
-// failure is reported through Status instead.
+// Get returns the L1 projection. refresh=true forces runtime to rewrite L0
+// first. Failures leave the previous memo (if generation still matches) and
+// surface through Status.
 func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[string]any, error) {
-	if c == nil || c.Fetch == nil {
+	if c == nil || c.Snapshot == nil {
 		return nil, nil
 	}
-	ttl := c.TTL
-	if ttl <= 0 {
-		ttl = CatalogCacheTTL
+	accountID = strings.TrimSpace(accountID)
+	snap := c.Snapshot()
+	if accountID != "" {
+		found := false
+		for _, item := range snap {
+			if item.AccountID == accountID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			err := fmt.Errorf("account %s not found", accountID)
+			c.mu.Lock()
+			c.lastErr = err.Error()
+			c.mu.Unlock()
+			return nil, err
+		}
 	}
+	var refreshErr error
+	needRefresh := refresh || catalogNeedsL0(snap, accountID)
+	if needRefresh && c.RefreshL0 != nil {
+		c.mu.Lock()
+		c.refreshing = true
+		c.mu.Unlock()
+		ids := []string{}
+		if accountID != "" {
+			ids = []string{accountID}
+		}
+		refreshErr = c.RefreshL0(context.Background(), ids)
+		c.mu.Lock()
+		c.refreshing = false
+		c.mu.Unlock()
+		snap = c.Snapshot()
+	}
+	models := ProjectModels(snap, accountID, mode)
+	if accountID != "" && len(models) == 0 && refreshErr != nil {
+		c.mu.Lock()
+		c.lastErr = refreshErr.Error()
+		c.mu.Unlock()
+		return nil, refreshErr
+	}
+	gen := c.gen()
 	key := CatalogCacheKey(accountID, mode)
 	c.mu.Lock()
-	entry, hasCache := c.cache[key]
-	if !refresh && hasCache && time.Since(entry.At) < ttl {
-		c.mu.Unlock()
-		return CloneModelList(entry.Models), nil
+	c.memo[key] = catalogMemo{generation: gen, models: CloneModelList(models)}
+	if key == defaultCatalogKey() {
+		c.syncedAt = time.Now()
+		if refreshErr != nil {
+			c.lastErr = refreshErr.Error()
+		} else {
+			c.lastErr = ""
+		}
 	}
-	if !refresh && hasCache {
-		_ = c.startLocked(key, true, accountID, mode)
-		c.mu.Unlock()
-		return CloneModelList(entry.Models), nil
-	}
-	refreshing := c.startLocked(key, refresh, accountID, mode)
 	c.mu.Unlock()
-	<-refreshing.done
-	if refreshing.err != nil {
-		if hasCache {
-			return CloneModelList(entry.Models), nil
-		}
-		if restored := c.snapshot(accountID, mode); len(restored) > 0 {
-			return restored, nil
-		}
-		return nil, refreshing.err
-	}
-	return CloneModelList(refreshing.models), nil
+	return CloneModelList(models), nil
 }
 
-// recordFailure keeps the last error on the default view only: the console and
-// task 2's status surface describe the shared catalog, not a per-account probe.
-func (c *Catalog) recordFailure(key string, err error) {
-	if c == nil || err == nil || key != defaultCatalogKey() {
-		return
-	}
-	c.mu.Lock()
-	c.lastErr = strings.TrimSpace(err.Error())
-	c.mu.Unlock()
-}
-
-func (c *Catalog) startLocked(key string, force bool, accountID string, mode CatalogMode) *catalogRefresh {
-	if refreshing, ok := c.inflight[key]; ok {
-		return refreshing
-	}
-	refreshing := &catalogRefresh{done: make(chan struct{})}
-	c.inflight[key] = refreshing
-	go func() {
-		models, err := c.Fetch(force, accountID, mode)
-		refreshing.models = models
-		refreshing.err = err
-		if err == nil {
-			at := time.Now()
-			c.mu.Lock()
-			c.cache[key] = CatalogCacheEntry{Models: CloneModelList(models), At: at}
-			if key == defaultCatalogKey() {
-				c.syncedAt = at
-				c.lastErr = ""
-			}
-			c.mu.Unlock()
-			if key == defaultCatalogKey() {
-				c.persist(context.Background())
-			}
-		} else if key == defaultCatalogKey() {
-			// Record a failed background/TTL refresh too: without this the status
-			// only ever reported failures of an explicitly forced refresh.
-			c.recordFailure(key, err)
+func catalogNeedsL0(snap []AccountModelAllow, accountID string) bool {
+	for _, item := range snap {
+		if accountID != "" && item.AccountID != accountID {
+			continue
 		}
-		c.mu.Lock()
-		delete(c.inflight, key)
-		c.mu.Unlock()
-		close(refreshing.done)
-	}()
-	return refreshing
+		if item.Catalog == nil && item.Models == nil {
+			return true
+		}
+	}
+	return false
 }
 
-// Status reports the shared catalog's sync state plus each provider's own.
+// Status reports projection sync state plus per-provider L0 health.
 func (c *Catalog) Status() CatalogStatus {
 	if c == nil {
 		return CatalogStatus{Providers: nil}
 	}
 	c.mu.Lock()
 	syncedAt := c.syncedAt
-	if entry, ok := c.cache[defaultCatalogKey()]; ok && entry.At.After(syncedAt) {
-		syncedAt = entry.At
-	}
 	lastErr := c.lastErr
-	refreshing := len(c.inflight) > 0
+	refreshing := c.refreshing
 	c.mu.Unlock()
 	interval := c.Interval
 	if interval < 0 {
@@ -286,8 +254,6 @@ func (c *Catalog) Status() CatalogStatus {
 		IntervalSeconds: int(interval / time.Second),
 		Providers:       c.Health.Snapshot(),
 	}
-	// A provider behind its last success makes the whole view stale even when the
-	// last full refresh succeeded for the others.
 	for _, provider := range status.Providers {
 		if provider.Stale {
 			status.Stale = true
@@ -303,23 +269,18 @@ func (c *Catalog) Status() CatalogStatus {
 	return status
 }
 
-// Refresh forces one full reload and reports the resulting status. The returned
-// error is the fetch error for this attempt; a served catalog is still intact
-// when it is non-nil.
+// Refresh forces a full L0 rewrite then projects the merged view.
 func (c *Catalog) Refresh() (CatalogStatus, error) {
-	if c == nil || c.Fetch == nil {
+	if c == nil {
 		return CatalogStatus{}, nil
 	}
 	_, err := c.Get(true, "", CatalogModeMerge)
 	return c.Status(), err
 }
 
-// RunRefresher keeps the merged catalog warm: it refreshes once at start and
-// then every Interval, so a newly announced upstream model reaches clients
-// without waiting for someone to open the model list. A zero or negative
-// interval disables the loop (manual refresh only).
+// RunRefresher periodically rewrites L0 then projects. Zero interval disables.
 func (c *Catalog) RunRefresher(stop <-chan struct{}) {
-	if c == nil || c.Fetch == nil || c.Interval <= 0 {
+	if c == nil || c.RefreshL0 == nil || c.Interval <= 0 {
 		return
 	}
 	c.backgroundRefresh()
@@ -336,7 +297,7 @@ func (c *Catalog) RunRefresher(stop <-chan struct{}) {
 }
 
 func (c *Catalog) backgroundRefresh() {
-	if c == nil || c.Fetch == nil {
+	if c == nil {
 		return
 	}
 	if _, err := c.Get(true, "", CatalogModeMerge); err != nil {
@@ -344,71 +305,16 @@ func (c *Catalog) backgroundRefresh() {
 	}
 }
 
-// persist writes the default view and provider health to app_secrets. Called
-// only after a successful default-view fetch, so the stored snapshot is always
-// a usable catalog.
-func (c *Catalog) persist(ctx context.Context) {
-	if c == nil || c.Store == nil {
-		return
-	}
-	c.mu.Lock()
-	entry, ok := c.cache[defaultCatalogKey()]
-	syncedAt := c.syncedAt
-	c.mu.Unlock()
-	if !ok || len(entry.Models) == 0 {
-		return
-	}
-	if syncedAt.IsZero() {
-		syncedAt = entry.At
-	}
-	payload, err := json.Marshal(catalogSnapshot{
-		Version:  catalogSnapshotVersion,
-		SyncedAt: syncedAt.UTC().Format(time.RFC3339),
-		Models:   entry.Models,
-		Health:   c.Health.Snapshot(),
-	})
-	if err != nil {
-		logFailure("catalog snapshot encode", err)
-		return
-	}
-	if err := c.Store.SetSecret(ctx, catalogSnapshotSecret, string(payload)); err != nil {
-		logFailure("catalog snapshot write", err)
-	}
-}
+// Restore is a no-op: L0 lives on the Pool and is filled by EnsureModelCatalogs.
+// Kept so older call sites compile during the cutover.
+func (c *Catalog) Restore(ctx context.Context) {}
 
-// Restore loads the persisted snapshot into the cache without treating it as
-// fresh: the entry keeps its original timestamp, so the next read refreshes it
-// in the background while still serving the last known models.
-func (c *Catalog) Restore(ctx context.Context) {
-	if c == nil || c.Store == nil {
+// Invalidate drops projection memos so the next Get rebuilds from L0.
+func (c *Catalog) Invalidate() {
+	if c == nil {
 		return
-	}
-	raw, ok, err := c.Store.GetSecret(ctx, catalogSnapshotSecret)
-	if err != nil {
-		logFailure("catalog snapshot read", err)
-		return
-	}
-	if !ok || strings.TrimSpace(raw) == "" {
-		return
-	}
-	var snapshot catalogSnapshot
-	if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
-		logFailure("catalog snapshot decode", err)
-		return
-	}
-	if len(snapshot.Models) == 0 {
-		return
-	}
-	at, parseErr := time.Parse(time.RFC3339, snapshot.SyncedAt)
-	if parseErr != nil {
-		at = time.Now().Add(-CatalogCacheTTL)
 	}
 	c.mu.Lock()
-	key := defaultCatalogKey()
-	if _, exists := c.cache[key]; !exists {
-		c.cache[key] = CatalogCacheEntry{Models: CloneModelList(snapshot.Models), At: at}
-		c.syncedAt = at
-	}
+	c.memo = map[string]catalogMemo{}
 	c.mu.Unlock()
-	c.Health.Restore(snapshot.Health)
 }

@@ -647,7 +647,6 @@ export type AccountBundleEntry = {
   max_inflight: number
   priority: number
   drop_system_prompt?: boolean
-  model_aliases?: Record<string, string>
   enabled_models?: string[]
   models_restricted?: boolean
   auto_checkin?: boolean

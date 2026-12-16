@@ -6,7 +6,7 @@ status: current
 read-when: 理解三个公共入口与上游协议的关系、改 Responses 原生链路或评估 ChatRequest 边界时
 summary: 三个公共入口的当前转发方式。Responses 在 adapter 声明原生能力时保留原文；Chat 与 Messages 在 adapter 声明 Chat/Messages 原生能力时保留原文，否则先译成 ChatRequest。Codex 两条路径共用同一套上游约束。
 related: [AGENTS.md, docs/ARCHITECTURE_SUMMARY.md, docs/REFACTORING.md, docs/DEVELOPMENT.md]
-last-updated: 2026-12-09
+last-updated: 2026-12-16
 ---
 
 # 原生协议请求的现状与后续
@@ -17,10 +17,11 @@ last-updated: 2026-12-09
 
 - `translate.ChatRequest` 仍是兼容表示，不再是所有请求的强制中间表示。
 - 客户端入口决定返回协议，adapter 决定怎么访问上游。两边互不绑定。
+- 每个 adapter 声明 `UpstreamDialect`（`openai_chat` / `anthropic_messages` / `openai_responses` / `cosy` / `solo` / `private`）和可选 `NativeEntries`。Executor 用 `PreferNativeChat` / `PreferNativeAnthropic` / `PreferNativeResponses` 决定同方言透传；专有方言（COSY/Solo/private）走重建。
 - `/v1/responses` 先保留原文。候选账号的 adapter 实现了 `NativeResponsesStreamer` 时走原生路径；否则才在兼容转换能成功时走 `ChatRequest`。
-- `/v1/chat/completions` 与 `/v1/messages` 优先走 `NativeChat` / `NativeAnthropic`；adapter 返回 `ErrUnsupported` 时，才回退到 `ChatRequest` 重建和翻译。
+- `/v1/chat/completions` 与 `/v1/messages` 优先走 `NativeChat` / `NativeAnthropic`。同方言且声明了对应 Native 时，`ErrUnsupported` 对非 custom 账号视为硬失败，不再 silent 回退 ChatRequest；custom 因多协议仍可回退。raw body 缺失时仍走兼容路径。
 - 路由、权限、冷却、重试和日志仍在 executor。没有第二套直通执行器。
-- 原生能力看接口，不看 provider 名字。gateway 里没有 `if provider == "codex"`。
+- 原生能力看接口与方言，不看 provider 名字。gateway 里没有 `if provider == "codex"`。
 
 「原生」指不经 Chat 重建，从而保住 item 顺序、id、`call_id`、namespace 和未知成员。它不是 HTTP body 的字节级复制。Codex 上游不接受的字段会按明确清单改写，见第 4 节。
 
@@ -122,16 +123,14 @@ Chat/Messages 翻译路径还会先做消息到 item 的重建（tool 结果变�
 
 fake 测试证明字段按上面的清单改写、其余成员留下来、失败终态不会被当成成功。它不证明某个真实 ChatGPT 账号接受全部保留字段，也不证明加密 reasoning 可以跨账号回放。
 
-## 6. 还没有做
+## 6. 后续
 
-这些仍是后续，不是当前能力：
+已落地（本轮）：OpenAI 兼容个人供应商 `NativeChat`、custom `NativeResponses`、minimax `NativeAnthropic`、OpenAI↔Anthropic 单跳、Trae raw-ish Solo、Qoder stream salvage 收窄。
 
-- 更多供应商的 Chat / Messages 原生入口。当前 custom 与 WorkBuddy 已接入 Chat，custom 已接入 Anthropic Messages；CodeArts、Kimi、Trae、QwenWork 等同协议上游仍走兼容翻译。
-- 一个包住三种入口的统一 `translate.Request`。现在 Responses 有独立原文类型，Chat/Messages 的原生路径通过 adapter 接口分派。
-- `previous_response_id` 和 `conversation`。要做之前得先定上游状态属于哪个账号、粘性怎么维持、失效和 failover 怎么办。
-- 通用协议注册、跨协议转换图、服务端对话存储，以及跨账号的 reasoning 回放缓存。
+仍未做：
+
+- Anthropic↔Responses 与 Responses↔专有上游的单跳（可能仍经 OpenAI deltas）。
+- `previous_response_id` 和网关侧 `conversation` 存储（无状态保持；自定义透传可原样转发上游若自支持）。
 - 真实账号上的多轮验收。本地测试和这一步仍然分开记。
 
-第二种原生协议真的出现时，再考虑把可选能力收成更通用的形状。在那之前，复用停留在解析、选号、尝试循环、Codex 上游改写和事件判定上。
-
-**边界：ChatRequest 是兼容路径，不是 Responses 的入口。原生协议是 adapter 显式实现的能力。executor 仍是唯一的选号和执行策略中心。**
+**边界：ChatRequest 是兼容路径，不是同方言透传的入口。原生协议是 adapter 显式实现的能力，并用 UpstreamDialect 约束。executor 仍是唯一的选号和执行策略中心。**

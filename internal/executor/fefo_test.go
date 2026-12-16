@@ -170,7 +170,7 @@ func TestFEFODepletedExpiredAndFreeModels(t *testing.T) {
 	assertFEFOPick(t, p, RouteQuery{PublicModel: "paid"}, "z")
 }
 
-func TestFEFOUnknownScopeMixedBucketsAndAliasesStayUnknown(t *testing.T) {
+func TestFEFOUnknownScopeMixedBucketsStayUnknown(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		edit func(*Item)
@@ -192,15 +192,6 @@ func TestFEFOUnknownScopeMixedBucketsAndAliasesStayUnknown(t *testing.T) {
 			assertFEFOPick(t, p, RouteQuery{PublicModel: "paid", Excluded: map[string]struct{}{"z": {}}}, "a")
 		})
 	}
-
-	a := fefoItem("a", fefoPack(10, fefoTime(3, 12)))
-	z := fefoItem("z", fefoPack(10, fefoTime(1, 12)))
-	a.ModelAliases = map[string]string{"free-alias": "free", "paid-alias": "paid"}
-	z.ModelAliases = map[string]string{"free-alias": "free", "paid-alias": "paid"}
-	p := fefoPool(a, z)
-	assertFEFOPick(t, p, RouteQuery{PublicModel: "free-alias"}, "a")
-	assertFEFOPick(t, p, RouteQuery{PublicModel: "free-alias"}, "z")
-	assertFEFOPick(t, p, RouteQuery{PublicModel: "paid-alias"}, "z")
 }
 
 func TestFEFORespectsPinCooldownSaturationAndExclusion(t *testing.T) {

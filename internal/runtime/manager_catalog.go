@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -13,20 +14,24 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 )
 
-// Per-account catalog snapshots on Pool items. Qoder uses worker /admin/models;
-// in-process providers use adapter.Models(). Does not merge with API display cache.
+// CatalogHealthRecorder records per-provider L0 refresh outcomes. control.CatalogHealth
+// satisfies it without runtime importing control.
+type CatalogHealthRecorder interface {
+	Attempt(provider string)
+	Success(provider string, models int, clientVersion string)
+	Failure(provider string, err error)
+}
+
+// Per-account catalog snapshots on Pool items. Qoder uses worker /admin/models
+// or the in-process bridge; other providers use adapter.Models(). Display
+// catalogs project from these L0 snapshots — there is no second network fetch.
 
 const modelCatalogTTL = 5 * time.Minute
 
-// EnsureModelCatalogs refreshes per-account catalogs that are missing or
-// older than the worker TTL. Failures leave the previous snapshot in place
-// and never flip readiness or cooldown.
-//
-// Refreshes run concurrently in the background with a bounded semaphore so
-// the first chat request is never blocked by N serial 15-second timeouts
-// when multiple accounts are offline. The caller returns immediately; a
-// nil Models slice means unknown (fail open) until the background refresh
-// completes and subsequent requests use the fresh catalog.
+// EnsureModelCatalogs refreshes per-account catalogs that are missing, older
+// than the TTL, or stamped with a client version that lags versionfeed.
+// Failures leave the previous snapshot in place and never flip readiness or
+// cooldown.
 func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	if m == nil || m.pool == nil {
 		return
@@ -34,7 +39,8 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	now := time.Now()
 	var stale []Item
 	for _, item := range m.pool.Items() {
-		if !force && item.Models != nil && !item.ModelsAt.IsZero() && now.Sub(item.ModelsAt) < modelCatalogTTL {
+		if !force && item.Models != nil && !item.ModelsAt.IsZero() && now.Sub(item.ModelsAt) < modelCatalogTTL &&
+			!catalogIdentityStale(item.CatalogVersionChannel, item.CatalogClientVersion) {
 			continue
 		}
 		stale = append(stale, item)
@@ -42,11 +48,8 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	if len(stale) == 0 {
 		return
 	}
-	// Fire background refreshes concurrently with a bounded semaphore.
-	// Use m.runCtx so refreshes survive the caller's request context and
-	// are canceled only on shutdown.
 	if ctx.Err() != nil {
-		return // caller context already cancelled — no point firing goroutines
+		return
 	}
 	const maxConcurrent = 4
 	sem := make(chan struct{}, maxConcurrent)
@@ -62,27 +65,38 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	}
 }
 
-// RefreshAccountCatalogs refreshes the named accounts synchronously. It is the
-// executor's lazy path after a model miss: waiting for a background TTL refresh
-// would leave the first request with a false model_not_available.
-func (m *Manager) RefreshAccountCatalogs(ctx context.Context, accountIDs []string) {
-	if m == nil || m.pool == nil || len(accountIDs) == 0 {
-		return
+// RefreshAccountCatalogs refreshes the named accounts synchronously. Empty
+// accountIDs refreshes every pool member. It is the executor's lazy path after
+// a model miss and Catalog.Get(refresh=true). Returns the first account error
+// when specific IDs were requested; bulk refresh aggregates into health only.
+func (m *Manager) RefreshAccountCatalogs(ctx context.Context, accountIDs []string) error {
+	if m == nil || m.pool == nil {
+		return nil
 	}
-	items := make([]Item, 0, len(accountIDs))
-	for _, id := range accountIDs {
-		if item, ok := m.pool.ByID(id); ok {
-			items = append(items, item)
+	var items []Item
+	if len(accountIDs) == 0 {
+		items = m.pool.Items()
+	} else {
+		items = make([]Item, 0, len(accountIDs))
+		for _, id := range accountIDs {
+			if item, ok := m.pool.ByID(id); ok {
+				items = append(items, item)
+			}
 		}
+	}
+	if len(items) == 0 {
+		return nil
 	}
 	const maxConcurrent = 4
 	sem := make(chan struct{}, maxConcurrent)
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
 	for _, item := range items {
 		select {
 		case <-ctx.Done():
 			wg.Wait()
-			return
+			return ctx.Err()
 		default:
 		}
 		wg.Add(1)
@@ -91,25 +105,59 @@ func (m *Manager) RefreshAccountCatalogs(ctx context.Context, accountIDs []strin
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-				m.fetchAccountModels(ctx, it)
+				if err := m.fetchAccountModels(ctx, it); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+				}
 			case <-ctx.Done():
 			}
 		}(item)
 	}
 	wg.Wait()
+	if len(accountIDs) > 0 {
+		return firstErr
+	}
+	return nil
 }
 
-func (m *Manager) fetchAccountModels(ctx context.Context, item Item) {
-	if m == nil || m.pool == nil || item.ID == "" {
+// ExpireCatalogsForChannels clears ModelsAt for accounts on the given
+// versionfeed channels and kicks a background L0 refresh.
+func (m *Manager) ExpireCatalogsForChannels(channels ...string) {
+	if m == nil || m.pool == nil {
 		return
 	}
-	if item.Provider != "qoder" && (item.Runtime == string(providers.RuntimeInProcess) || strings.TrimSpace(item.URL) == "") {
-		m.fetchProviderModels(ctx, item)
+	if n := m.pool.ExpireCatalogs(channels...); n == 0 {
 		return
+	}
+	go m.EnsureModelCatalogs(m.runCtx, true)
+}
+
+func (m *Manager) catalogHealth() CatalogHealthRecorder {
+	if m == nil {
+		return nil
+	}
+	return m.catalogHealthRecorder
+}
+
+func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
+	if m == nil || m.pool == nil || item.ID == "" {
+		return nil
+	}
+	health := m.catalogHealth()
+	if health != nil {
+		health.Attempt(item.Provider)
+	}
+	channel, _ := catalogIdentity(item.Provider, item.Region)
+	if item.Provider != "qoder" && (item.Runtime == string(providers.RuntimeInProcess) || strings.TrimSpace(item.URL) == "") {
+		return m.fetchProviderModels(ctx, item, channel)
 	}
 	if adapter, ok := m.providers.Get(item.Provider); ok && adapter.Models != nil {
 		models, err := adapter.Models.Models(ctx, item.ID)
 		if err != nil {
+			m.recordCatalogFailure(item, err)
 			var transport qoder.TransportError
 			var statusErr qoder.HTTPStatusError
 			switch {
@@ -120,25 +168,54 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) {
 			default:
 				log.Printf("catalog refresh failed account=%s provider=%s stage=decode: %v", item.ID, item.Provider, err)
 			}
-			return
+			return err
 		}
-		m.pool.MergeModelsWithPricing(item.ID, qoder.CatalogIDsFromInfos(models), qoder.FreeCatalogIDsFromInfos(models))
+		// Re-read after Models(): WorkBuddy/Kimi/OpenCode may reject a discovered
+		// UA and fall back to the pinned CLI identity inside the adapter.
+		_, version := catalogIdentity(item.Provider, item.Region)
+		m.pool.MergeCatalog(item.ID, models, version, channel)
 		m.pool.MergeNativeModels(item.ID, qoder.NativeCatalogIDsFromInfos(models))
-		return
+		m.recordCatalogSuccess(item, len(models), version)
+		return nil
 	}
 	client := qoder.WorkerClient{
 		HTTP:        &http.Client{Timeout: 15 * time.Second},
 		ProxyAPIKey: m.ProxyAPIKey(),
 	}
-	// Always ask the worker for a fresh snapshot: EnsureModelCatalogs and
-	// RefreshAccount already decide when to call us; a stale worker cache here
-	// would leave pool Item.Models behind the operator's "update status" click.
 	entries, status, rawBody, err := client.Models(ctx, item.URL, true)
 	if err != nil || status >= 300 {
+		if err == nil {
+			err = fmt.Errorf("models status=%d", status)
+		}
+		m.recordCatalogFailure(item, err)
 		m.logCatalogRefresh(item, status, rawBody, err)
-		return
+		return err
 	}
-	m.pool.MergeModels(item.ID, qoder.CatalogIDs(entries, nil))
+	for _, entry := range entries {
+		qoder.ApplyModelPricing(entry)
+		qoder.ApplyModelContext(entry)
+	}
+	models := qoder.ModelInfos(entries)
+	_, version := catalogIdentity(item.Provider, item.Region)
+	m.pool.MergeCatalog(item.ID, models, version, channel)
+	m.pool.MergeNativeModels(item.ID, qoder.NativeCatalogIDsFromInfos(models))
+	m.recordCatalogSuccess(item, len(models), version)
+	return nil
+}
+
+func (m *Manager) recordCatalogSuccess(item Item, models int, clientVersion string) {
+	if health := m.catalogHealth(); health != nil {
+		health.Success(item.Provider, models, clientVersion)
+	}
+}
+
+func (m *Manager) recordCatalogFailure(item Item, err error) {
+	if err == nil {
+		err = errors.New("catalog refresh failed")
+	}
+	if health := m.catalogHealth(); health != nil {
+		health.Failure(item.Provider, err)
+	}
 }
 
 func (m *Manager) logCatalogRefresh(item Item, status int, rawBody string, err error) {
@@ -162,28 +239,25 @@ func (m *Manager) logCatalogRefresh(item Item, status int, rawBody string, err e
 	}
 }
 
-func (m *Manager) fetchProviderModels(ctx context.Context, item Item) {
+func (m *Manager) fetchProviderModels(ctx context.Context, item Item, channel string) error {
 	if m.providers == nil {
-		return
+		return fmt.Errorf("providers registry unavailable")
 	}
 	if strings.EqualFold(strings.TrimSpace(item.Provider), "qoder") {
-		return
+		return nil
 	}
 	adapter, ok := m.providers.Get(item.Provider)
 	if !ok || adapter.Models == nil {
-		return
+		return fmt.Errorf("provider %s has no model catalog", item.Provider)
 	}
 	models, err := adapter.Models.Models(ctx, item.ID)
 	if err != nil {
+		m.recordCatalogFailure(item, err)
 		log.Printf("catalog fetch failed account=%s provider=%s: %v", item.ID, item.Provider, err)
-		return
+		return err
 	}
-	ids := make([]string, 0, len(models)*2)
-	for _, model := range models {
-		ids = append(ids, model.PublicModel, model.NativeModel, model.DisplayName)
-	}
-	// Carry zero-price models into the pool so an account whose paid quota is
-	// exhausted still routes the free models it can serve. Unknown pricing stays
-	// filtered: adapters only set Free when the provider states a zero price.
-	m.pool.MergeModelsWithPricing(item.ID, ids, providers.FreeCatalogIDs(models))
+	_, version := catalogIdentity(item.Provider, item.Region)
+	m.pool.MergeCatalog(item.ID, models, version, channel)
+	m.recordCatalogSuccess(item, len(models), version)
+	return nil
 }

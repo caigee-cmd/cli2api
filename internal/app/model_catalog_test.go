@@ -17,7 +17,6 @@ func TestCatalogUpstreamViewIsConsoleOnly(t *testing.T) {
 		Models:           []string{"glm-5.2", "swe-2"},
 		EnabledModels:    []string{"glm-5.2"},
 		ModelsRestricted: true,
-		ModelAliases:     map[string]string{"fast": "glm-5.2"},
 	})
 	application := &App{Pool: pool}
 	catalog := func() []map[string]any {

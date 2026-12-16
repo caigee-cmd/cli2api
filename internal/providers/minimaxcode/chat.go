@@ -22,6 +22,19 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	// Anthropic client entry + Anthropic upstream: return Messages SSE as-is so
+	// the gateway can native-relay (single hop). OpenAI/Responses clients still
+	// get one Anthropic→OpenAI conversion here.
+	if req.Protocol == translate.ClientProtocolAnthropic {
+		if upstream.Header == nil {
+			upstream.Header = http.Header{}
+		}
+		upstream.Header.Set(translate.HeaderStreamFormat, translate.StreamFormatAnthropic)
+		if !strings.Contains(strings.ToLower(upstream.Header.Get("Content-Type")), "text/event-stream") {
+			upstream.Header.Set("Content-Type", "text/event-stream")
+		}
+		return upstream, providers.ResolvedChat{ReasoningLevel: level}, nil
+	}
 	pr, pw := io.Pipe()
 	go func() {
 		defer upstream.Body.Close()

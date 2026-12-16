@@ -126,7 +126,6 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 		input.DropSystemPrompt = nil
 		input.CheckinTime = ""
 		input.WorkBuddyCheckinTime = ""
-		input.ModelAliases = nil
 		input.EnabledModels = nil
 		input.SetModelRouting = false
 	}
@@ -470,12 +469,7 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 		}
 	}
 	if input.SetModelRouting {
-		aliases, enabled, err := accounts.NormalizeAccountRouting(input.ModelAliases, input.EnabledModels)
-		if err != nil {
-			return err
-		}
-		account.ModelAliases = aliases
-		account.EnabledModels = enabled
+		account.EnabledModels = accounts.NormalizeEnabledModels(input.EnabledModels)
 	}
 	if input.ProxyURL != nil {
 		proxyURL := proxy.Preserve(account.ProxyURL, *input.ProxyURL)
@@ -508,7 +502,7 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 		return accounts.ErrAccountNotFound
 	}
 	if input.SetModelRouting {
-		if err := s.saveAccountRouting(ctx, account.ID, account.ModelAliases, account.EnabledModels); err != nil {
+		if err := s.saveAccountRouting(ctx, account.ID, account.EnabledModels); err != nil {
 			return err
 		}
 	}
@@ -518,25 +512,6 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 func (s *Store) loadAccountRouting(ctx context.Context, account *accounts.Account) error {
 	if account == nil || account.ID == "" {
 		return nil
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT alias, model_id FROM account_model_aliases WHERE account_id = ?`, account.ID)
-	if err != nil {
-		return fmt.Errorf("load model aliases: %w", err)
-	}
-	defer rows.Close()
-	aliases := map[string]string{}
-	for rows.Next() {
-		var alias, modelID string
-		if err := rows.Scan(&alias, &modelID); err != nil {
-			return fmt.Errorf("scan model alias: %w", err)
-		}
-		aliases[alias] = modelID
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(aliases) > 0 {
-		account.ModelAliases = aliases
 	}
 	modelRows, err := s.db.QueryContext(ctx, `SELECT model_id FROM account_enabled_models WHERE account_id = ? ORDER BY model_id`, account.ID)
 	if err != nil {
@@ -568,22 +543,14 @@ func (s *Store) loadAccountRoutingList(ctx context.Context, list []accounts.Acco
 	return nil
 }
 
-func (s *Store) saveAccountRouting(ctx context.Context, accountID string, aliases map[string]string, enabled []string) error {
+func (s *Store) saveAccountRouting(ctx context.Context, accountID string, enabled []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM account_model_aliases WHERE account_id = ?`, accountID); err != nil {
-		return fmt.Errorf("clear model aliases: %w", err)
-	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM account_enabled_models WHERE account_id = ?`, accountID); err != nil {
 		return fmt.Errorf("clear enabled models: %w", err)
-	}
-	for alias, modelID := range aliases {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO account_model_aliases (account_id, alias, model_id) VALUES (?, ?, ?)`, accountID, alias, modelID); err != nil {
-			return fmt.Errorf("save model alias: %w", err)
-		}
 	}
 	for _, modelID := range enabled {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO account_enabled_models (account_id, model_id) VALUES (?, ?)`, accountID, modelID); err != nil {

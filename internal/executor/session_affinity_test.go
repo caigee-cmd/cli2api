@@ -194,11 +194,11 @@ func TestAggregateSessionAffinityKeepsBoundAccount(t *testing.T) {
 			Model string `json:"model"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body.Model != "model-a" {
-			t.Errorf("q1 upstream model = %q want model-a", body.Model)
+		if body.Model != "model-b" {
+			t.Errorf("q1 upstream model = %q want model-b", body.Model)
 		}
 		q1Hits.Add(1)
-		_, _ = io.WriteString(w, `{"model":"model-a","choices":[{"message":{"content":"q1"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
+		_, _ = io.WriteString(w, `{"model":"model-b","choices":[{"message":{"content":"q1"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
 	}))
 	defer q1.Close()
 	w1 := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -210,7 +210,7 @@ func TestAggregateSessionAffinityKeepsBoundAccount(t *testing.T) {
 	pool := NewPool(nil, nil)
 	pool.Upsert(Item{
 		ID: "a-qoder", URL: q1.URL, Provider: "qoder", Region: "global", Runtime: "child_process",
-		Models: []string{"model-a"}, ModelAliases: map[string]string{"model-b": "model-a"},
+		Models: []string{"model-b"},
 	})
 	pool.Upsert(Item{
 		ID: "z-workbuddy", URL: w1.URL, Provider: "workbuddy", Region: "cn", Runtime: "child_process",
@@ -250,8 +250,8 @@ func TestAggregateSessionAffinityFailoverRebindsAcrossProviders(t *testing.T) {
 			Model string `json:"model"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body.Model != "model-a" {
-			t.Errorf("q1 upstream model = %q want model-a", body.Model)
+		if body.Model != "model-b" {
+			t.Errorf("q1 upstream model = %q want model-b", body.Model)
 		}
 		q1Hits.Add(1)
 		w.Header().Set("X-Qoder-Error-Kind", accounts.KindRateLimit)
@@ -275,7 +275,7 @@ func TestAggregateSessionAffinityFailoverRebindsAcrossProviders(t *testing.T) {
 	pool := NewPool(nil, nil)
 	pool.Upsert(Item{
 		ID: "a-qoder", URL: q1.URL, Provider: "qoder", Region: "global", Runtime: "child_process",
-		Models: []string{"model-a"}, ModelAliases: map[string]string{"model-b": "model-a"},
+		Models: []string{"model-b"},
 	})
 	pool.Upsert(Item{
 		ID: "z-workbuddy", URL: w1.URL, Provider: "workbuddy", Region: "cn", Runtime: "child_process",

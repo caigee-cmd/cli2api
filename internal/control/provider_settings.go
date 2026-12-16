@@ -14,9 +14,9 @@ import (
 
 // ProviderSettings keeps the console's provider-wide routing and limit
 // settings. The JSON secret is the source of truth for floors, prompt
-// handling, aliases, enabled models, and check-in time. Account rows keep
-// identity, scheduling, and an optional proxy override. Store.Get/List overlay
-// the policy, leaving a non-empty account proxy in place.
+// handling, enabled models, and check-in time. Account rows keep identity,
+// scheduling, and an optional proxy override. Store.Get/List overlay the
+// policy, leaving a non-empty account proxy in place.
 type ProviderSettings struct {
 	runtime Runtime
 }
@@ -63,8 +63,8 @@ func (p *ProviderSettings) List(ctx context.Context) ([]accounts.ProviderPolicy,
 			if !ok {
 				// No policy has been saved yet (for example a provider with no
 				// accounts). Seed the form from the oldest account so the first
-				// save is a migration, then union routing across the same provider
-				// region to avoid silently dropping aliases or model access from
+				// save is a migration, then union enabled models across the same
+				// provider region to avoid silently dropping model access from
 				// younger accounts.
 				policy = providerPolicySeed(descriptor.ID, region.ID, accountsByKey[key])
 			}
@@ -175,7 +175,6 @@ func providerPolicySeed(provider, region string, group []accounts.Account) accou
 	drop := first.DropSystemPrompt
 	policy.DropSystemPrompt = &drop
 	policy.ProxyURL = providerBaseProxy(accounts.ProviderPolicy{}, false, group, provider, region)
-	policy.ModelAliases = mergeProviderAliases(group)
 	policy.EnabledModels = mergeProviderModels(group)
 	policy.ModelsRestricted = len(policy.EnabledModels) > 0
 	policy.CheckinTime = first.CheckinTime
@@ -183,21 +182,6 @@ func providerPolicySeed(provider, region string, group []accounts.Account) accou
 		policy.CheckinTime = first.WorkBuddyCheckinTime
 	}
 	return policy
-}
-
-func mergeProviderAliases(group []accounts.Account) map[string]string {
-	merged := map[string]string{}
-	for _, account := range group {
-		for alias, model := range account.ModelAliases {
-			if _, exists := merged[alias]; !exists {
-				merged[alias] = model
-			}
-		}
-	}
-	if len(merged) == 0 {
-		return nil
-	}
-	return merged
 }
 
 func mergeProviderModels(group []accounts.Account) []string {
@@ -311,20 +295,12 @@ func (p *ProviderSettings) Update(ctx context.Context, input accounts.ProviderPo
 }
 
 // providerPolicyAllowsModel applies a provider's enabled-model list to one
-// member. An empty list means the provider is unrestricted. A configured
-// alias stays allowed when its target is unchecked; a direct request for
-// that target does not.
+// member. An empty list means the provider is unrestricted.
 func providerPolicyAllowsModel(policy accounts.ProviderPolicy, model string) bool {
 	if len(policy.EnabledModels) == 0 {
 		return true
 	}
 	key := modelAllowKey(model)
-	if target := policy.ModelAliases[key]; target != "" {
-		target = modelAllowKey(target)
-		if target != "" && target != "auto" && target != key {
-			return true
-		}
-	}
 	for _, enabled := range policy.EnabledModels {
 		if modelAllowKey(enabled) == key {
 			return true
@@ -464,7 +440,6 @@ func validateAggregationMember(
 func copyPolicy(policy accounts.ProviderPolicy) accounts.ProviderPolicy {
 	policy.CreditFloor = copyFloat(policy.CreditFloor)
 	policy.PercentFloor = copyFloat(policy.PercentFloor)
-	policy.ModelAliases = copyAliases(policy.ModelAliases)
 	policy.EnabledModels = copyStrings(policy.EnabledModels)
 	return policy
 }
@@ -475,17 +450,6 @@ func copyFloat(value *float64) *float64 {
 	}
 	copied := *value
 	return &copied
-}
-
-func copyAliases(value map[string]string) map[string]string {
-	if len(value) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(value))
-	for key, item := range value {
-		out[key] = item
-	}
-	return out
 }
 
 func copyStrings(value []string) []string {

@@ -99,7 +99,7 @@ func TestUpstreamBodySemanticInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("incomplete tool round drops calls and preserves output", func(t *testing.T) {
+	t.Run("incomplete tool round stubs missing results and keeps tool_calls", func(t *testing.T) {
 		req := ChatRequest{Model: "m", Messages: []ChatMessage{
 			{Role: "user", Content: "run two"},
 			{Role: "assistant", Content: "calling", ToolCalls: json.RawMessage(`[{"id":"t1","type":"function","function":{"name":"one","arguments":"{}"}},{"id":"t2","type":"function","function":{"name":"two","arguments":"{}"}}]`)},
@@ -113,19 +113,36 @@ func TestUpstreamBodySemanticInvariants(t *testing.T) {
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
 		messages, _ := body["messages"].([]any)
+		var sawAssistantCalls bool
+		toolIDs := map[string]string{}
 		for _, item := range messages {
 			message, _ := item.(map[string]any)
-			if message["role"] == "tool" {
-				t.Fatalf("incomplete tool round kept a tool role: %s", raw)
-			}
-			if message["role"] == "assistant" {
-				if calls, ok := message["tool_calls"].([]any); ok && len(calls) > 0 {
-					t.Fatalf("incomplete tool round kept tool_calls: %s", raw)
+			switch message["role"] {
+			case "assistant":
+				calls, _ := message["tool_calls"].([]any)
+				if len(calls) != 2 {
+					t.Fatalf("incomplete round must keep tool_calls: %s", raw)
+				}
+				sawAssistantCalls = true
+			case "tool":
+				id, _ := message["tool_call_id"].(string)
+				content, _ := message["content"].(string)
+				toolIDs[id] = content
+			case "user":
+				content, _ := message["content"].(string)
+				if strings.Contains(content, "[tool result") {
+					t.Fatalf("incomplete round must not flatten to user prose: %s", raw)
 				}
 			}
 		}
-		if !strings.Contains(string(raw), "first") {
-			t.Fatalf("incomplete tool output was lost: %s", raw)
+		if !sawAssistantCalls {
+			t.Fatalf("assistant tool_calls missing: %s", raw)
+		}
+		if toolIDs["t1"] != "first" {
+			t.Fatalf("existing tool result lost: %v in %s", toolIDs, raw)
+		}
+		if _, ok := toolIDs["t2"]; !ok {
+			t.Fatalf("missing tool result was not stubbed: %v in %s", toolIDs, raw)
 		}
 	})
 
@@ -221,6 +238,25 @@ func TestUpstreamBodySemanticInvariants(t *testing.T) {
 		}
 		if !strings.Contains(string(raw), "https://example.com/a.png") {
 			t.Fatalf("tool image URL was silently dropped: %s", raw)
+		}
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		foundVision := false
+		for _, item := range body["messages"].([]any) {
+			message, _ := item.(map[string]any)
+			if message["role"] != "tool" {
+				continue
+			}
+			parts, _ := message["content"].([]any)
+			for _, rawPart := range parts {
+				part, _ := rawPart.(map[string]any)
+				if part["type"] == "image_url" {
+					foundVision = true
+				}
+			}
+		}
+		if !foundVision {
+			t.Fatalf("http tool image must stay an image_url part for vision: %s", raw)
 		}
 	})
 

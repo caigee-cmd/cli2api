@@ -5,9 +5,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 type Item struct {
@@ -56,10 +58,21 @@ type Item struct {
 	// Nil defers to the pool's default percent floor; a non-nil value (including
 	// 0, which disables the floor for this account) wins.
 	PercentFloor *float64
-	// Models is the last successful per-account catalog snapshot. A nil
-	// slice means unknown (fail open); a non-nil slice, including empty,
-	// is used to filter PublicModel. Entries keep the provider-native
-	// spelling so Trae config_name case is preserved.
+	// Catalog is the last successful rich upstream snapshot for this
+	// account (L0). Display projections and routing ID slices are derived
+	// from it. A nil slice means unknown (fail open).
+	Catalog []providers.ModelInfo
+	// CatalogClientVersion is the catalog-only client identity that produced
+	// Catalog (versionfeed Get or explicit pin). Empty when the provider has
+	// no version channel.
+	CatalogClientVersion string
+	// CatalogVersionChannel is the versionfeed channel keyed for stale checks
+	// when the feed promotes a newer client identity.
+	CatalogVersionChannel string
+	// Models is the routing ID slice derived from Catalog. A nil slice means
+	// unknown (fail open); a non-nil slice, including empty, is used to filter
+	// PublicModel. Entries keep the provider-native spelling so Trae
+	// config_name case is preserved.
 	Models   []string
 	ModelsAt time.Time
 	// NativeModels maps a canonical public model ID onto the provider-native
@@ -107,9 +120,6 @@ type Item struct {
 	// NoCooldown is pool mode: MarkClassified records the failure but does not
 	// write a cooldown for transient kinds, so the account stays in rotation.
 	NoCooldown bool
-	// ModelAliases maps a client-facing name to this account's real catalog
-	// model. The public request stays unchanged until this account is picked.
-	ModelAliases map[string]string
 	// EnabledModels is the catalog models this account may serve when
 	// ModelsRestricted is set. An empty restricted list serves nothing.
 	EnabledModels    []string
@@ -259,15 +269,6 @@ func itemCouldServeModel(item Item, publicModel string) bool {
 	if !itemModelAllowed(item, want) {
 		return false
 	}
-	if target := item.ModelAliases[want]; target != "" {
-		target = routeModel(target)
-		// A dangling alias must not shadow the native id. If the account's
-		// catalog does not contain the target but does contain the public id,
-		// keep the public id and let the exact match below admit the account.
-		if target != "" && (item.Models == nil || itemHasCatalogModel(item, target) || itemHasProvenModel(item, target)) {
-			want = target
-		}
-	}
 	if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) {
 		return true
 	}
@@ -275,19 +276,10 @@ func itemCouldServeModel(item Item, publicModel string) bool {
 }
 
 // itemModelAllowed reports whether the requested public name is one this
-// account is permitted to serve. A configured alias whose target this
-// account can actually serve stays callable after that target is unchecked.
-// A dangling alias does not: the native id still has to be in the enabled
-// list, and a direct request for an unchecked model stays rejected.
+// account is permitted to serve when ModelsRestricted is set.
 func itemModelAllowed(item Item, want string) bool {
 	if !item.ModelsRestricted {
 		return true
-	}
-	if target := strings.TrimSpace(item.ModelAliases[want]); target != "" {
-		targetID := routeModel(target)
-		if targetID != "" && (item.Models == nil || itemHasCatalogModel(item, targetID) || itemHasProvenModel(item, targetID)) {
-			return true
-		}
 	}
 	for _, model := range item.EnabledModels {
 		if CanonicalModelID(model) == want {
@@ -297,26 +289,10 @@ func itemModelAllowed(item Item, want string) bool {
 	return false
 }
 
-// AccountModelID rewrites a client model to this account's real catalog
-// model when the account defines that alias. Other accounts keep the name
-// the client sent.
+// AccountModelID returns the model id this account should send upstream for
+// the client's public name. "auto" may expand to the first catalog model when
+// the account does not advertise auto itself.
 func AccountModelID(item Item, publicModel string) string {
-	want := routeModel(publicModel)
-	target := strings.TrimSpace(item.ModelAliases[want])
-	if target == "" {
-		if isAutoModelName(publicModel) {
-			return autoAccountModelID(item, publicModel)
-		}
-		return strings.TrimSpace(publicModel)
-	}
-	// Only follow an alias whose target this account can actually serve. A
-	// dangling alias must not rewrite a valid native id into a model the
-	// account does not have; keep the client's native name and let the route
-	// fall through to the exact catalog match.
-	nativeTarget := routeModel(target)
-	if nativeTarget != "" && (item.Models == nil || itemHasCatalogModel(item, nativeTarget) || itemHasProvenModel(item, nativeTarget)) {
-		return target
-	}
 	if isAutoModelName(publicModel) {
 		return autoAccountModelID(item, publicModel)
 	}
@@ -361,12 +337,6 @@ func itemHasModel(item Item, publicModel string) bool {
 	}
 	if !itemModelAllowed(item, want) {
 		return false
-	}
-	if target := item.ModelAliases[want]; target != "" {
-		target = routeModel(target)
-		if target != "" && (item.Models == nil || itemHasCatalogModel(item, target) || itemHasProvenModel(item, target)) {
-			want = target
-		}
 	}
 	if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) {
 		return true
@@ -561,6 +531,9 @@ type Pool struct {
 	// runs after the lock is released.
 	stateCounter uint64
 	observer     PoolObserver
+	// catalogGeneration bumps whenever any account's L0 catalog is written or
+	// expired. Display projections memoize against this, not a wall-clock TTL.
+	catalogGeneration atomic.Uint64
 }
 
 // PoolObserver receives a cloned Item after a persistable mutation
@@ -1773,7 +1746,7 @@ func (p *Pool) MarkOK(id, model string) {
 // SetDropSystemPrompt updates only the request-sanitization flag on a live
 // item. Routing and runtime state stay untouched so the change applies to the
 // next request without disturbing cooldowns or health.
-func (p *Pool) SetModelRouting(id string, aliases map[string]string, enabled []string, restricted bool) {
+func (p *Pool) SetModelRouting(id string, enabled []string, restricted bool) {
 	if p == nil || id == "" {
 		return
 	}
@@ -1782,11 +1755,6 @@ func (p *Pool) SetModelRouting(id string, aliases map[string]string, enabled []s
 	for i := range p.items {
 		if p.items[i].ID != id {
 			continue
-		}
-		if len(aliases) == 0 {
-			p.items[i].ModelAliases = nil
-		} else {
-			p.items[i].ModelAliases = aliases
 		}
 		if len(enabled) == 0 {
 			p.items[i].EnabledModels = nil
@@ -1971,6 +1939,16 @@ func (p *Pool) MergeModels(id string, models []string) {
 	p.MergeModelsWithPricing(id, models, nil)
 }
 
+// CatalogGeneration is the process-local L0 generation. Display projections
+// memoize against it so a successful MergeCatalog or ExpireCatalogs is visible
+// on the next read without a wall-clock TTL.
+func (p *Pool) CatalogGeneration() uint64 {
+	if p == nil {
+		return 0
+	}
+	return p.catalogGeneration.Load()
+}
+
 // MergeNativeModels replaces the account's provider-native key map with the
 // mapping from a successful catalog refresh. Qoder reuses gateway keys across
 // releases (qmodel_preview -> qmodel_38max), so entries absent from the fresh
@@ -2003,15 +1981,131 @@ func (p *Pool) MergeNativeModels(id string, nativeModels map[string]string) {
 	}
 }
 
+// MergeCatalog writes the rich L0 upstream snapshot and derives Models /
+// FreeModels / ModelsAt. clientVersion and versionChannel stamp the catalog
+// identity used for the fetch (empty when the provider has no versionfeed).
+func (p *Pool) MergeCatalog(id string, models []providers.ModelInfo, clientVersion, versionChannel string) {
+	if p == nil || id == "" {
+		return
+	}
+	copied := make([]providers.ModelInfo, 0, len(models))
+	ids := make([]string, 0, len(models)*3)
+	free := make([]string, 0, len(models))
+	seen := map[string]struct{}{}
+	freeSeen := map[string]struct{}{}
+	for _, model := range models {
+		public := strings.TrimSpace(model.PublicModel)
+		native := strings.TrimSpace(model.NativeModel)
+		display := strings.TrimSpace(model.DisplayName)
+		if public == "" {
+			public = native
+		}
+		if native == "" {
+			native = public
+		}
+		canonical := CanonicalModelID(public)
+		if canonical == "" || canonical == "auto" {
+			continue
+		}
+		model.PublicModel = public
+		model.NativeModel = native
+		model.DisplayName = display
+		copied = append(copied, model)
+		for _, spelling := range []string{public, native, display} {
+			spelling = strings.TrimSpace(spelling)
+			key := CanonicalModelID(spelling)
+			if spelling == "" || key == "" || key == "auto" {
+				continue
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			ids = append(ids, spelling)
+		}
+		if !model.Free {
+			continue
+		}
+		for _, spelling := range []string{public, native, display} {
+			spelling = strings.TrimSpace(spelling)
+			key := CanonicalModelID(spelling)
+			if spelling == "" || key == "" || key == "auto" {
+				continue
+			}
+			if _, ok := freeSeen[key]; ok {
+				continue
+			}
+			freeSeen[key] = struct{}{}
+			free = append(free, spelling)
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.items {
+		if p.items[i].ID != id {
+			continue
+		}
+		p.items[i].Catalog = copied
+		p.items[i].CatalogClientVersion = strings.TrimSpace(clientVersion)
+		p.items[i].CatalogVersionChannel = strings.TrimSpace(versionChannel)
+		p.items[i].Models = ids
+		p.items[i].FreeModels = free
+		p.items[i].ModelsAt = time.Now()
+		p.catalogGeneration.Add(1)
+		return
+	}
+}
+
+// ExpireCatalogs clears ModelsAt for accounts whose CatalogVersionChannel is
+// in channels so EnsureModelCatalogs treats them as stale. Bumps generation.
+func (p *Pool) ExpireCatalogs(channels ...string) int {
+	if p == nil || len(channels) == 0 {
+		return 0
+	}
+	want := map[string]struct{}{}
+	for _, ch := range channels {
+		ch = strings.ToLower(strings.TrimSpace(ch))
+		if ch != "" {
+			want[ch] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for i := range p.items {
+		ch := strings.ToLower(strings.TrimSpace(p.items[i].CatalogVersionChannel))
+		if _, ok := want[ch]; !ok {
+			continue
+		}
+		p.items[i].ModelsAt = time.Time{}
+		n++
+	}
+	if n > 0 {
+		p.catalogGeneration.Add(1)
+	}
+	return n
+}
+
 // MergeModelsWithPricing replaces an account's cached catalog and records which
 // of those models the provider prices at zero. A nil free list means the
 // provider reported no pricing, which is treated as "nothing known is free"
-// rather than "everything is free".
+// rather than "everything is free". Prefer MergeCatalog when rich ModelInfo is
+// available; this path builds stub infos for tests and legacy callers.
 func (p *Pool) MergeModelsWithPricing(id string, models, freeModels []string) {
 	if p == nil || id == "" {
 		return
 	}
-	copied := make([]string, 0, len(models))
+	freeSet := map[string]struct{}{}
+	for _, model := range freeModels {
+		key := CanonicalModelID(model)
+		if key != "" && key != "auto" {
+			freeSet[key] = struct{}{}
+		}
+	}
+	infos := make([]providers.ModelInfo, 0, len(models))
 	seen := map[string]struct{}{}
 	for _, model := range models {
 		native := strings.TrimSpace(model)
@@ -2023,32 +2117,13 @@ func (p *Pool) MergeModelsWithPricing(id string, models, freeModels []string) {
 			continue
 		}
 		seen[canonical] = struct{}{}
-		copied = append(copied, native)
-	}
-	free := make([]string, 0, len(freeModels))
-	freeSeen := map[string]struct{}{}
-	for _, model := range freeModels {
-		native := strings.TrimSpace(model)
-		canonical := CanonicalModelID(native)
-		if canonical == "" || canonical == "auto" || native == "" {
-			continue
+		info := providers.ModelInfo{PublicModel: native, NativeModel: native}
+		if _, ok := freeSet[canonical]; ok {
+			info.Free = true
 		}
-		if _, ok := freeSeen[canonical]; ok {
-			continue
-		}
-		freeSeen[canonical] = struct{}{}
-		free = append(free, native)
+		infos = append(infos, info)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID == id {
-			p.items[i].Models = copied
-			p.items[i].FreeModels = free
-			p.items[i].ModelsAt = time.Now()
-			return
-		}
-	}
+	p.MergeCatalog(id, infos, "", "")
 }
 
 // RemoveModel drops one public ID from a cached catalog so a stale snapshot
@@ -2318,12 +2393,6 @@ func (item Item) clone() Item {
 	if item.FreeModels != nil {
 		out.FreeModels = append([]string(nil), item.FreeModels...)
 	}
-	if item.ModelAliases != nil {
-		out.ModelAliases = make(map[string]string, len(item.ModelAliases))
-		for k, v := range item.ModelAliases {
-			out.ModelAliases[k] = v
-		}
-	}
 	if item.EnabledModels != nil {
 		out.EnabledModels = append([]string(nil), item.EnabledModels...)
 	}
@@ -2458,6 +2527,15 @@ func (p *Pool) Upsert(item Item) {
 				item.Models = p.items[i].Models
 				item.ModelsAt = p.items[i].ModelsAt
 			}
+			// Catalog is the rich L0 snapshot. Runtime Upserts (process
+			// registration, probe, restart) never re-fetch models, so wiping it
+			// would force display projections onto ID-only stubs until the next
+			// catalog refresh. MergeCatalog still replaces a carried snapshot.
+			if item.Catalog == nil {
+				item.Catalog = p.items[i].Catalog
+				item.CatalogClientVersion = p.items[i].CatalogClientVersion
+				item.CatalogVersionChannel = p.items[i].CatalogVersionChannel
+			}
 			// FreeModels is pricing metadata read from the catalog, not request
 			// state. A runtime Upsert — process registration, refresh, restart —
 			// carries no pricing, so without this carry-forward the free list is
@@ -2475,9 +2553,6 @@ func (p *Pool) Upsert(item Item) {
 			}
 			if item.ProvenModels == nil {
 				item.ProvenModels = p.items[i].ProvenModels
-			}
-			if item.ModelAliases == nil {
-				item.ModelAliases = p.items[i].ModelAliases
 			}
 			if item.EnabledModels == nil && !item.ModelsRestricted {
 				item.EnabledModels = p.items[i].EnabledModels

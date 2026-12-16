@@ -951,6 +951,8 @@ func (c *Client) Adapter() providers.Adapter {
 		ImportExport:    importer{},
 		Prober:          c,
 		StreamFormat:    providers.StreamFormatResponses,
+		UpstreamDialect: providers.DialectOpenAIResponses,
+		NativeEntries:   []providers.NativeEntry{providers.NativeEntryResponses},
 		NativeResponses: c,
 	}
 }

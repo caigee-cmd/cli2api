@@ -59,5 +59,9 @@ func WriteClassifiedErr(w http.ResponseWriter, err error) {
 	} else {
 		w.Header().Set("X-Qoder-Failover", "0")
 	}
-	writeErr(w, classified.Status, classified.Code, classified.Message)
+	// Prefer the classified upstream message/code subset already sanitized by
+	// the executor; fall back to the wrapped error text only when Message is
+	// empty so clients still see actionable detail.
+	message := firstNonEmpty(classified.Message, err.Error(), classified.Code)
+	writeClassifiedJSON(w, classified.Status, classified.Type, classified.Code, message)
 }

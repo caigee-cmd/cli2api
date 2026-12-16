@@ -6,7 +6,7 @@ status: canonical
 read-when: 需要快速理解后端分层、请求路径、运行时和 provider 扩展边界时
 summary: 面向贡献者和 AI 的精简架构摘要；详细协议、里程碑和本地运维资料不在本文维护。
 related: [AGENTS.md, CONTRIBUTING.md, docs/DESIGN.md, docs/REFACTORING.md, docs/NATIVE_PROTOCOL_REQUESTS.md]
-last-updated: 2026-11-24
+last-updated: 2026-12-16
 ---
 
 # CLI2API 架构摘要
@@ -61,9 +61,9 @@ cmd/server
 |---|---|---|
 | `accounts` | 账号实体、凭证契约、纯账号规则 | Pool、Manager、HTTP handler |
 | `store` | SQLite repository、不可变 migration、持久化 | 路由策略、密钥业务生成 |
-| `control` | 账号/密钥/设置/登录/导入/目录编排 | 公有协议转换、provider payload |
-| `runtime` | 账号生命周期、进程表、刷新、维护循环 | 公共协议和选号策略 |
-| `executor` | Pool、选号、prepare、分类、冷却、failover | SQLite、HTTP handler、具体 provider policy |
+| `control` | 账号/密钥/设置/登录/导入/目录 L1/L2 投影 | 公有协议转换、provider payload、上游目录拉取 |
+| `runtime` | 账号生命周期、进程表、刷新、维护循环、目录 L0 写入 | 公共协议和选号策略 |
+| `executor` | Pool（含每账号目录 L0）、选号、prepare、分类、冷却、failover | SQLite、HTTP handler、具体 provider policy |
 | `gateway` | `/v1/*` 校验、转换、SSE 和公共错误 | store、runtime Manager、具体 provider |
 | `console` | `/api/*` 解码、授权、错误映射 | store、runtime Manager、具体 provider |
 | `server` | 路由和 web UI | 业务策略、store、runtime Manager |
@@ -79,11 +79,12 @@ cmd/server
 - CodeArts 的 OAuth PKCE 只用于换取短期 STS 凭据，聊天直连 `snap-access.cn-north-4.myhuaweicloud.com` 的 OpenAI 兼容端点。
 - provider 负责上游事实映射；executor 负责是否切号、冷却多久和是否 failover。
 - Provider 能力、模型目录和 reasoning level 必须以实际 catalog 声明为准，不凭空增加模型能力。
+- 模型目录只有一条上游写路径：`runtime` 经 `adapter.Models`（catalog-only 客户端身份 / `versionfeed`）写入 Pool L0；`control.Catalog` 只做 L1（上游）/ L2（网关允许）投影，不再二次拉取或墙钟 TTL 缓存。
 
 ## 持久化和安全边界
 
 - SQLite migration 一旦发布，SQL 字节不可修改；新增 schema 必须追加新的编号 migration。
-- 供应商级设置（积分/百分比保底、代理、系统提示词处理、别名、可用模型、签到时间）按 `provider + region` 存在 `app_secrets` 的 `provider_settings_v1` 中。服务启动时只为已有账号的 provider region 补一次缺失策略，之后 `store.Get/List` 在读取时把策略叠加成 effective account，供 runtime、目录、签到和账号视图使用；账号行只作为身份与调度的事实源，历史供应商列即使存在也被策略覆盖。保存供应商策略只能刷新 live pool，不得把同一组值批量写回账号行。跨 Provider 聚合模型写入时也必须用同一策略校验成员模型，不能绕过控制台模型列表保存已禁用模型。
+- 供应商级设置（积分/百分比保底、代理、系统提示词处理、可用模型、签到时间）按 `provider + region` 存在 `app_secrets` 的 `provider_settings_v1` 中。服务启动时只为已有账号的 provider region 补一次缺失策略，之后 `store.Get/List` 在读取时把策略叠加成 effective account，供 runtime、目录、签到和账号视图使用；账号行只作为身份与调度的事实源，历史供应商列即使存在也被策略覆盖。保存供应商策略只能刷新 live pool，不得把同一组值批量写回账号行。跨 Provider 聚合模型写入时也必须用同一策略校验成员模型，不能绕过控制台模型列表保存已禁用模型。
 - 控制台密钥、客户端密钥和上游凭证是不同的认证边界，不能混用。
 - API 返回中不得暴露原始 token、auth blob、密钥明文、host 路径或凭证 payload。
 - 管理接口必须认证；默认只绑定本机，不要直接暴露 host 端口到公网。
@@ -92,7 +93,7 @@ cmd/server
 ## 原生协议请求
 
 三个公共入口与上游协议的对应关系、双路径分派，见 [原生协议请求的现状与后续](NATIVE_PROTOCOL_REQUESTS.md)。
-该文档状态为 `current`，描述的是已落地的行为：`/v1/responses` 在候选账号的 adapter 实现 `NativeResponsesStreamer` 时保留原文走原生路径，目前只有 Codex 实现了该接口；`/v1/chat/completions` 和 `/v1/messages` 仍先译成 `ChatRequest`。不要把它读成待实施设计。
+该文档状态为 `current`：adapter 声明 `UpstreamDialect` 与可选 `Native*`；同方言优先透传，专有方言（COSY/Solo）重建，跨协议走翻译。`/v1/responses` 在实现 `NativeResponsesStreamer` 时保留原文（Codex/Meta 等）。不要把它读成待实施设计。
 
 ## 修改前检查
 

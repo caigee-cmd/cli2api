@@ -6,14 +6,15 @@ import (
 
 func (a *App) fetchDisplayModels(refresh bool, accountID string, mode control.CatalogMode) ([]map[string]any, error) {
 	if a == nil || a.Control == nil || a.Control.Catalog == nil {
-		return a.FetchWorkerModelsForMode(refresh, accountID, mode)
+		if a == nil {
+			return nil, nil
+		}
+		return control.ProjectModels(control.AccountModelAllowsFromPool(a.Pool), accountID, mode), nil
 	}
 	return a.Control.Catalog.Get(refresh, accountID, mode)
 }
 
-// peekDisplayModels is cache-only. It reuses the catalog snapshot accessor so
-// diagnostic endpoints never start a background/synchronous catalog refresh.
-// Merge is persisted/restored on cold boot; Expand falls back to Merge.
+// peekDisplayModels is memo-only. It never starts an L0 refresh.
 func (a *App) peekDisplayModels(accountID string, mode control.CatalogMode) []map[string]any {
 	if a == nil || a.Control == nil || a.Control.Catalog == nil {
 		return nil

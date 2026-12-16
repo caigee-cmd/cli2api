@@ -40,10 +40,10 @@ func BuildUpstreamBody(protocol UpstreamProtocol, req ChatRequest, model string)
 
 // normalizeChatMessages repairs conversation shapes that every upstream rejects
 // before inference: orphan tool results, incomplete tool rounds and empty
-// assistant turns. Complete rounds are copied unchanged. An incomplete round is
-// degraded to assistant text plus user-visible tool text instead of being sent
-// as an invalid tool role, so a single dropped stream cannot poison the rest of
-// the conversation.
+// assistant turns. Complete rounds are copied unchanged. An incomplete round
+// keeps assistant tool_calls and stubs empty tool-role messages for missing
+// call ids so the tool structure survives for the next turn instead of being
+// flattened into user prose.
 func normalizeChatMessages(messages []ChatMessage) []ChatMessage {
 	if len(messages) == 0 {
 		return nil
@@ -53,9 +53,8 @@ func normalizeChatMessages(messages []ChatMessage) []ChatMessage {
 		message := messages[i]
 		role := strings.ToLower(strings.TrimSpace(message.Role))
 		if role == "assistant" && len(message.ToolCalls) > 0 {
-			calls := parseUpstreamToolCalls(message.ToolCalls)
 			j := i + 1
-			results := make([]ChatMessage, 0, len(calls))
+			results := make([]ChatMessage, 0)
 			for j < len(messages) {
 				nextRole := strings.ToLower(strings.TrimSpace(messages[j].Role))
 				if nextRole != "tool" && nextRole != "function" {
@@ -64,22 +63,9 @@ func normalizeChatMessages(messages []ChatMessage) []ChatMessage {
 				results = append(results, messages[j])
 				j++
 			}
-			if completeToolRound(calls, results) {
-				message.ToolCalls = canonicalUpstreamToolCalls(message.ToolCalls)
-				cleaned = append(cleaned, message)
-				cleaned = append(cleaned, results...)
-			} else {
-				message.ToolCalls = nil
-				if emptyUpstreamMessage(message) && len(calls) > 0 {
-					message.Content = toolCallsAsText(calls)
-				}
-				if !emptyUpstreamMessage(message) {
-					cleaned = append(cleaned, message)
-				}
-				for _, result := range results {
-					cleaned = append(cleaned, toolResultAsUser(result))
-				}
-			}
+			message.ToolCalls = canonicalUpstreamToolCalls(message.ToolCalls)
+			cleaned = append(cleaned, message)
+			cleaned = append(cleaned, completeOrStubToolResults(message.ToolCalls, results)...)
 			i = j
 			continue
 		}
@@ -96,6 +82,38 @@ func normalizeChatMessages(messages []ChatMessage) []ChatMessage {
 		i++
 	}
 	return cleaned
+}
+
+// completeOrStubToolResults keeps paired tool results and invents empty
+// tool-role stubs for call ids that never received a result.
+func completeOrStubToolResults(rawCalls json.RawMessage, results []ChatMessage) []ChatMessage {
+	calls := parseUpstreamToolCalls(rawCalls)
+	byID := make(map[string]ChatMessage, len(results))
+	for _, result := range results {
+		id := strings.TrimSpace(result.ToolCallID)
+		if id == "" {
+			continue
+		}
+		if _, exists := byID[id]; exists {
+			continue
+		}
+		byID[id] = result
+	}
+	out := make([]ChatMessage, 0, len(calls))
+	for _, call := range calls {
+		id := strings.TrimSpace(call.ID)
+		if id == "" {
+			continue
+		}
+		if result, ok := byID[id]; ok {
+			result.Role = "tool"
+			result.ToolCallID = id
+			out = append(out, result)
+			continue
+		}
+		out = append(out, ChatMessage{Role: "tool", ToolCallID: id, Content: ""})
+	}
+	return out
 }
 
 type upstreamToolCall struct {
@@ -302,8 +320,10 @@ func NormalizeChatMessages(messages []ChatMessage) []ChatMessage {
 }
 
 // SanitizeOpenAIWireMessages removes gateway-only tool metadata from a decoded
-// OpenAI chat body and flattens tool-result images into text. It is shared by
-// direct-marshaling providers so they cannot leak fields the builder would strip.
+// OpenAI chat body. tool_result_images become image_url content parts when the
+// URL is a data: or http(s) vision URL; otherwise they fall back to text
+// markers. Shared by direct-marshaling providers so they cannot leak fields
+// the builder would strip.
 func SanitizeOpenAIWireMessages(obj map[string]any) {
 	messages, ok := obj["messages"].([]any)
 	if !ok {
@@ -323,15 +343,31 @@ func SanitizeOpenAIWireMessages(obj map[string]any) {
 		if len(images) == 0 {
 			continue
 		}
+		visionParts := make([]any, 0, len(images))
 		markers := make([]string, 0, len(images))
 		for _, image := range images {
 			part, _ := image.(map[string]any)
 			url := upstreamImageURLValue(part["image_url"])
+			if upstreamVisionImageURL(url) {
+				visionParts = append(visionParts, map[string]any{
+					"type":      "image_url",
+					"image_url": map[string]any{"url": url},
+				})
+				continue
+			}
 			if url == "" {
 				markers = append(markers, "[tool returned an image]")
 				continue
 			}
 			markers = append(markers, "[tool returned image: "+url+"]")
+		}
+		if len(visionParts) > 0 {
+			parts := openAIWireContentParts(message["content"])
+			if markerText := strings.Join(markers, "\n"); markerText != "" {
+				parts = append(parts, map[string]any{"type": "text", "text": markerText})
+			}
+			message["content"] = append(parts, visionParts...)
+			continue
 		}
 		markerText := strings.Join(markers, "\n")
 		switch content := message["content"].(type) {
@@ -346,6 +382,36 @@ func SanitizeOpenAIWireMessages(obj map[string]any) {
 		default:
 			message["content"] = markerText
 		}
+	}
+}
+
+// upstreamVisionImageURL reports URLs that OpenAI-compatible vision models
+// accept as image_url parts. Non-URL blobs stay as text markers.
+func upstreamVisionImageURL(url string) bool {
+	trimmed := strings.TrimSpace(url)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "data:image/") ||
+		strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://")
+}
+
+func openAIWireContentParts(content any) []any {
+	switch value := content.(type) {
+	case []any:
+		if len(value) == 0 {
+			return nil
+		}
+		return append([]any{}, value...)
+	case string:
+		if strings.TrimSpace(value) == "" {
+			return nil
+		}
+		return []any{map[string]any{"type": "text", "text": value}}
+	default:
+		return nil
 	}
 }
 

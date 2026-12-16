@@ -119,6 +119,11 @@ type StreamResult struct {
 	// NativeAnthropic marks the body as an upstream Anthropic SSE stream that
 	// /v1/messages can relay verbatim instead of translating through chat.
 	NativeAnthropic bool
+	// StreamFormat is the SSE dialect of Response.Body when not using a Native*
+	// flag. Empty means OpenAI chat-completions deltas. "anthropic" means the
+	// body is already Anthropic Messages SSE (single-hop for /v1/messages;
+	// /v1/chat/completions converts once via translate.AnthropicSSEToOpenAIChat).
+	StreamFormat string
 }
 
 type NativeResponseResult struct {
@@ -1685,24 +1690,34 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 			nativeJSON, resolved, err = adapter.NativeAnthropicNonStream.MessagesNonStreamRaw(attemptCtx, item.ID, raw, req, options)
 			if errors.Is(err, providers.ErrUnsupported) {
 				nativeJSON = nil
-				outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
+				// PreferNativeAnthropic + non-custom: capability miss, no ChatRequest rebuild.
+				// custom keeps fallback for multi-protocol accounts.
+				if !(adapter.PreferNativeAnthropic() && adapter.ID != "custom") {
+					outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
+				}
 			} else if err == nil {
 				nativeProtocol = translate.ClientProtocolAnthropic
 			}
 		} else {
 			outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
 		}
-	} else if raw := rawChatBodyFromContext(ctx); len(raw) > 0 && adapter.NativeChatNonStream != nil {
-		options := providers.RequestOptions{
-			Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-			DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
-		}
-		nativeJSON, resolved, err = adapter.NativeChatNonStream.ChatNonStreamRaw(attemptCtx, item.ID, raw, req, options)
-		if errors.Is(err, providers.ErrUnsupported) {
-			nativeJSON = nil
+	} else if adapter.PreferNativeChatNonStream() {
+		if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
+			options := providers.RequestOptions{
+				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
+				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+			}
+			nativeJSON, resolved, err = adapter.NativeChatNonStream.ChatNonStreamRaw(attemptCtx, item.ID, raw, req, options)
+			if errors.Is(err, providers.ErrUnsupported) {
+				nativeJSON = nil
+				if adapter.ID == "custom" {
+					outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
+				}
+			} else if err == nil {
+				nativeProtocol = translate.ClientProtocolChat
+			}
+		} else {
 			outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
-		} else if err == nil {
-			nativeProtocol = translate.ClientProtocolChat
 		}
 	} else {
 		outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
@@ -1817,7 +1832,15 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 			DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
 		}
 		resp, resolved, err = adapter.NativeResponses.ResponsesStream(headCtx, item.ID, native, options)
-		nativeResponses = err == nil
+		if errors.Is(err, providers.ErrUnsupported) && adapter.ID == "custom" {
+			// Multi-protocol custom: openai/anthropic credentials cannot speak
+			// Responses natively. Fall back to the translated chat path so
+			// /v1/responses still works when this account was selected.
+			resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
+			nativeResponses = false
+		} else {
+			nativeResponses = err == nil
+		}
 	} else if !preferNativeResponses && req.Protocol == translate.ClientProtocolAnthropic &&
 		adapter.NativeAnthropic != nil {
 		if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
@@ -1826,21 +1849,38 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
 			}
 			resp, resolved, err = adapter.NativeAnthropic.MessagesStreamRaw(headCtx, item.ID, raw, req, options)
-			if !errors.Is(err, providers.ErrUnsupported) {
-				nativeAnthropic = err == nil
+			if errors.Is(err, providers.ErrUnsupported) {
+				// PreferNativeAnthropic + non-custom: capability miss, no ChatRequest rebuild.
+				// custom keeps fallback for multi-protocol accounts.
+				if !(adapter.PreferNativeAnthropic() && adapter.ID != "custom") {
+					resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
+				}
 			} else {
+				nativeAnthropic = err == nil
+			}
+		} else {
+			resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
+		}
+	} else if adapter.PreferNativeChat() {
+		// Prefer native OpenAI chat passthrough when dialect matches. ErrUnsupported
+		// with a raw body is a hard miss except for custom (multi-protocol).
+		if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
+			options := providers.RequestOptions{
+				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
+				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+			}
+			resp, resolved, err = adapter.NativeChat.ChatStreamRaw(headCtx, item.ID, raw, req, options)
+			if errors.Is(err, providers.ErrUnsupported) && adapter.ID == "custom" {
 				resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 			}
 		} else {
 			resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 		}
-	} else {
-		// The client body is already the OpenAI chat wire. Relaying it avoids
-		// rebuilding messages/tools and losing fields the internal ChatRequest
-		// does not model. Providers that cannot relay this dialect return
-		// ErrUnsupported; that is a capability miss, not a failed attempt, so
-		// fall through to the shared form without burning an account hop.
-		if raw := rawChatBodyFromContext(ctx); len(raw) > 0 && adapter.NativeChat != nil {
+	} else if adapter.NativeChat != nil && adapter.IsProprietaryRebuild() {
+		// Proprietary raw-ish rebuild (Solo/COSY/private): map on the client
+		// JSON when available so top_p/stop/unknown members survive. ErrUnsupported
+		// falls back to the slim ChatRequest path.
+		if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
 			options := providers.RequestOptions{
 				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
 				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
@@ -1852,6 +1892,8 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 		} else {
 			resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 		}
+	} else {
+		resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 	}
 	resp, err = headGuard.Complete(resp, err)
 	if err == nil {
@@ -1916,7 +1958,22 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 		AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &headerAt,
 		Status: accounts.AttemptStatusOK, HTTPStatus: ptrInt(http.StatusOK), LatencyMs: &ttfb,
 	})
-	return StreamResult{Response: resp, AccountID: item.ID, PoolAccountID: item.ID, Provider: item.Provider, TTFBMs: ttfb, ReasoningLevel: resolved.ReasoningLevel, NativeResponses: nativeResponses, NativeAnthropic: nativeAnthropic}, Classified{}, nil
+	// Prefer the per-response header: multi-protocol adapters (and Anthropic
+	// dialect providers that still emit OpenAI deltas for chat clients) only
+	// mark Anthropic SSE when the body really is Messages events.
+	streamFormat := ""
+	if resp != nil {
+		streamFormat = strings.TrimSpace(resp.Header.Get(translate.HeaderStreamFormat))
+	}
+	if streamFormat == "" && !nativeAnthropic && !nativeResponses {
+		streamFormat = adapter.StreamFormat
+	}
+	return StreamResult{
+		Response: resp, AccountID: item.ID, PoolAccountID: item.ID, Provider: item.Provider,
+		TTFBMs: ttfb, ReasoningLevel: resolved.ReasoningLevel,
+		NativeResponses: nativeResponses, NativeAnthropic: nativeAnthropic,
+		StreamFormat: streamFormat,
+	}, Classified{}, nil
 }
 
 func (e ChatExecutor) classifyInProcessError(err error) Classified { return ClassifyError(err) }
@@ -2092,6 +2149,13 @@ func (e ChatExecutor) NativeResponsesNonStream(ctx context.Context, req translat
 	}
 	if upstream.Response == nil || upstream.Response.Body == nil {
 		return NativeResponseResult{AccountID: upstream.AccountID, Provider: upstream.Provider, AttemptCount: upstream.AttemptCount, Routing: upstream.Routing, ReasoningLevel: upstream.ReasoningLevel}, fmt.Errorf("native responses upstream returned no body")
+	}
+	if !upstream.NativeResponses {
+		// Custom multi-protocol fell back to chat SSE. Close and signal the
+		// gateway to use the ChatNonStream translate path instead of parsing
+		// Responses events from a chat body.
+		_ = upstream.Response.Body.Close()
+		return NativeResponseResult{AccountID: upstream.AccountID, Provider: upstream.Provider, AttemptCount: upstream.AttemptCount, Routing: upstream.Routing, ReasoningLevel: upstream.ReasoningLevel}, providers.ErrUnsupported
 	}
 	defer upstream.Response.Body.Close()
 	collected, err := translate.CollectResponses(upstream.Response.Body)

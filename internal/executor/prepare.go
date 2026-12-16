@@ -75,9 +75,8 @@ type PrepareInput struct {
 	SessionHeader     string
 	ConversationID    string
 	CrossProviderPool bool
-	// ModelAggregation lets a key call provider-neutral names even when the
-	// cross-provider pool setting is off: account-defined aliases or logical
-	// models configured in the model pool.
+	// ModelAggregation lets a key call logical model-pool IDs even when the
+	// cross-provider pool setting is off.
 	ModelAggregation bool
 	Now              time.Time
 	NewRequestID     func() string
@@ -116,9 +115,9 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	// Resolve a logical aggregation model into an immutable per-request plan.
 	// This happens once, before any Pool lock, and the plan is carried in the
 	// context so routing uses a stable snapshot (no DB/facade access under lock,
-	// no cross-request mutable state). An aggregation key accepts both its
-	// provider-neutral account aliases and the logical models configured in the
-	// model pool, so the plan must exist before the key contract is checked.
+	// no cross-request mutable state). An aggregation key accepts only logical
+	// models from the model pool, so the plan must exist before the key
+	// contract is checked.
 	var aggregatePlan *AggregatePlan
 	if in.Aggregations != nil && (in.CrossProviderPool || in.ModelAggregation) && ProviderPrefix(publicModel) == "" {
 		if plan, ok := e.resolveAggregation(in.Context, in.Aggregations, publicModel, in.Identity.AllowedProviders, request); ok {
@@ -127,11 +126,9 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	}
 	if in.ModelAggregation {
 		// An aggregation key's contract is stricter than the shared pool: it may
-		// only call the provider-neutral names it exposes — an account alias or a
-		// configured logical model. A real catalog id or a provider-prefixed id
-		// would leak the split view back.
-		if strings.Contains(strings.TrimSpace(publicModel), "/") ||
-			(aggregatePlan == nil && !e.servesAggregationAlias(publicModel, in.Identity)) {
+		// only call configured logical model-pool IDs. A real catalog id or a
+		// provider-prefixed id would leak the split view back.
+		if strings.Contains(strings.TrimSpace(publicModel), "/") || aggregatePlan == nil {
 			return PreparedRequest{}, &PrepareError{
 				Status:  400,
 				Code:    "model_not_aggregated",
@@ -215,6 +212,10 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		effectiveAllow = nil
 	}
 	ctx := WithAllowedProviders(WithRequestID(in.Context, requestID), effectiveAllow)
+	// Session affinity is on by default: header/conversation id when present,
+	// otherwise ContentSessionSeed for multi-turn without client headers.
+	// Providers read ConversationFromContext to pin Trae conversation_id and
+	// Qoder session_id across turns so prefix cache stays warm.
 	sessionKey := sessionKeyFor(in.SessionHeader, in.ConversationID, in.Identity, request)
 	if sessionKey == "" && in.NativeRequest != nil {
 		sessionKey = NativeSessionKeyFor(in.NativeRequest, in.Identity)
@@ -447,31 +448,6 @@ func ProviderPrefix(model string) string {
 
 func RejectsBareModel(model string, crossProviderPool bool) bool {
 	return strings.TrimSpace(model) != "" && !crossProviderPool && ProviderPrefix(model) == ""
-}
-
-// servesAggregationAlias reports whether a granted account defines this public
-// alias and can actually serve its target. The model list uses the same
-// account view, so an aggregation key cannot call a name it cannot see.
-func (e ChatExecutor) servesAggregationAlias(model string, identity auth.Identity) bool {
-	if e.Pool == nil {
-		return false
-	}
-	want := routeModel(model)
-	if want == "" || want == "auto" {
-		return false
-	}
-	for _, item := range e.Pool.Items() {
-		if !identity.AllowsProvider(item.Provider) || !identity.AllowsProviderRegion(item.Provider, item.Region) {
-			continue
-		}
-		if strings.TrimSpace(item.ModelAliases[want]) == "" {
-			continue
-		}
-		if itemHasModel(item, want) {
-			return true
-		}
-	}
-	return false
 }
 
 // ResolveProviderFilter parses the provider prefix (and an optional region

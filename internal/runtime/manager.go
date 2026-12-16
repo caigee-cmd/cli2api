@@ -67,21 +67,22 @@ type WorkBuddyMaintainer interface {
 }
 
 type Manager struct {
-	config               ManagerConfig
-	store                AccountStore
-	poolState            PoolStateStore
-	starter              ProcessStarter
-	pool                 *Pool
-	providers            *providers.Registry
-	workbuddy            WorkBuddyMaintainer
-	checkinRunning       map[string]bool
-	checkinStatusRunning bool
-	mu                   sync.Mutex
-	processes            map[string]ManagedProcess
-	restarts             map[string]int
-	restartBackoff       map[string]int
-	recovering           map[string]bool
-	recoverPending       map[string]string
+	config                ManagerConfig
+	store                 AccountStore
+	poolState             PoolStateStore
+	starter               ProcessStarter
+	pool                  *Pool
+	providers             *providers.Registry
+	workbuddy             WorkBuddyMaintainer
+	catalogHealthRecorder CatalogHealthRecorder
+	checkinRunning        map[string]bool
+	checkinStatusRunning  bool
+	mu                    sync.Mutex
+	processes             map[string]ManagedProcess
+	restarts              map[string]int
+	restartBackoff        map[string]int
+	recovering            map[string]bool
+	recoverPending        map[string]string
 	// recoverUnwindHook runs (tests only) as a recovery goroutine starts unwinding.
 	recoverUnwindHook func(id string)
 	recoverDone       sync.WaitGroup
@@ -580,6 +581,17 @@ func (m *Manager) SetProviders(registry *providers.Registry) {
 		return
 	}
 	m.providers = registry
+}
+
+// SetCatalogHealth wires the shared per-provider catalog health recorder so L0
+// refresh outcomes surface on /api/model-catalog.
+func (m *Manager) SetCatalogHealth(health CatalogHealthRecorder) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.catalogHealthRecorder = health
+	m.mu.Unlock()
 }
 
 // SetWorkBuddy wires Phase N check-in / keepalive without a second scheduler package.

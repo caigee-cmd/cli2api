@@ -43,10 +43,6 @@ type Account struct {
 	// not ready, quota) do not take this account out of rotation. Auth
 	// failures still cool down. Quota and floor filtering is unaffected.
 	NoCooldown bool `json:"no_cooldown"`
-	// ModelAliases maps a client-facing name to this account's real catalog
-	// model. Routing matches the alias; the request is rewritten to the real
-	// model only after this account is picked.
-	ModelAliases map[string]string `json:"model_aliases,omitempty"`
 	// EnabledModels limits which catalog models this account may serve.
 	// ModelsRestricted reports whether the operator saved a list; an empty
 	// list then serves nothing, while an unset list serves the catalog.
@@ -122,7 +118,6 @@ type CreateAccount struct {
 	WorkBuddyAutoCheckin *bool
 	WorkBuddyCheckinTime string
 	ProxyURL             string
-	ModelAliases         map[string]string
 	EnabledModels        []string
 	SetModelRouting      bool
 }
@@ -149,10 +144,8 @@ type UpdateAccount struct {
 	WorkBuddyAutoCheckin *bool
 	WorkBuddyCheckinTime *string
 	ProxyURL             *string
-	// ModelAliases and EnabledModels replace the stored routing when
-	// SetModelRouting is true. Nil aliases clear the map; nil enabled models
-	// mean the account can serve its whole catalog.
-	ModelAliases    map[string]string
+	// EnabledModels replaces the stored allowlist when SetModelRouting is
+	// true. Nil means the account can serve its whole catalog.
 	EnabledModels   []string
 	SetModelRouting bool
 }
@@ -187,12 +180,12 @@ type AccountView struct {
 	Hot      bool `json:"hot"`
 	InFlight int  `json:"in_flight"`
 	// InFlightSince is RFC3339 when the pool slot went busy (0→1); empty when idle.
-	InFlightSince       string            `json:"in_flight_since,omitempty"`
-	Restarts            int               `json:"restarts"`
-	RuntimeState        string            `json:"runtime_state,omitempty"`
-	NextRestartAt       string            `json:"next_restart_at,omitempty"`
-	RestartBackoffLevel int               `json:"restart_backoff_level,omitempty"`
-	DownUntil           string            `json:"down_until,omitempty"`
+	InFlightSince       string `json:"in_flight_since,omitempty"`
+	Restarts            int    `json:"restarts"`
+	RuntimeState        string `json:"runtime_state,omitempty"`
+	NextRestartAt       string `json:"next_restart_at,omitempty"`
+	RestartBackoffLevel int    `json:"restart_backoff_level,omitempty"`
+	DownUntil           string `json:"down_until,omitempty"`
 	// UpstreamDownUntil / GatewayDownUntil are the split account-wide clocks.
 	// DownUntil remains the later of the two for callers that only need "is cooling".
 	UpstreamDownUntil string            `json:"upstream_down_until,omitempty"`
@@ -200,7 +193,7 @@ type AccountView struct {
 	ModelCooldowns    map[string]string `json:"model_cooldowns,omitempty"`
 	// ModelCooldownSources maps an active model id onto upstream|gateway.
 	ModelCooldownSources map[string]string `json:"model_cooldown_sources,omitempty"`
-	Quota               *QuotaSnapshot    `json:"quota,omitempty"`
+	Quota                *QuotaSnapshot    `json:"quota,omitempty"`
 	// OverageWritable is set for Kiro. False means this login cannot name a
 	// profile, so the console keeps the switch disabled. Nil means the
 	// provider has no overage switch.

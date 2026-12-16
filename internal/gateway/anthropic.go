@@ -122,13 +122,15 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 		flusher.Flush()
 	}
 	writer := compatibilityStreamWriter(w)
-	stats := StreamRelayStats{}
-	var relayErr error
-	if upstream.NativeAnthropic {
-		stats, relayErr = relayNativeAnthropicStream(writer, upstream.Response.Body, execution.ToolNames)
-	} else {
-		stats, relayErr = RelayAnthropicStreamWithToolNames(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.ToolNames)
-	}
+	stats, relayErr := relayAnthropicClientStream(
+		writer,
+		upstream.Response.Body,
+		execution.RequestID,
+		firstNonEmpty(execution.PublicModel, execution.Request.Model),
+		execution.ToolNames,
+		upstream.NativeAnthropic,
+		upstream.StreamFormat,
+	)
 	status := streamLogStatus(relayErr, stats.SawDone, r.Context().Err() != nil)
 	h.recordStreamDiagnostic(execution.RequestID, upstream.Response, execution.Started, stats, relayErr, r.Context().Err())
 	ttfb := streamTTFB(execution.Started, upstream.TTFBMs, stats)
@@ -247,19 +249,7 @@ func saturatingSubInt(value, subtract int) int {
 }
 
 func anthropicStopReason(finishReason string, toolCalls []proxyToolCall) string {
-	if len(toolCalls) > 0 || finishReason == "tool_calls" {
-		return "tool_use"
-	}
-	switch finishReason {
-	case "length":
-		return "max_tokens"
-	case "content_filter":
-		// Anthropic exposes a refusal stop reason; end_turn would make a
-		// filtered response look like a normal completion to clients.
-		return "refusal"
-	default:
-		return "end_turn"
-	}
+	return translate.MapOpenAIFinishToAnthropic(finishReason, len(toolCalls) > 0)
 }
 
 // rectifySummary is a bounded, non-sensitive diagnostic header. It never

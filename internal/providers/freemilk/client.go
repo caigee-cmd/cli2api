@@ -52,14 +52,18 @@ func NewClient(store Store) *Client {
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           ProviderID,
-		Credential:   credentialCodec{},
-		Login:        c,
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: c,
-		Prober:       c,
+		ID:                  ProviderID,
+		Credential:          credentialCodec{},
+		Login:               c,
+		Chat:                c,
+		Models:              c,
+		Classifier:          classifier{},
+		ImportExport:        c,
+		Prober:              c,
+		UpstreamDialect:     providers.DialectOpenAIChat,
+		NativeEntries:       []providers.NativeEntry{providers.NativeEntryChat},
+		NativeChat:          c,
+		NativeChatNonStream: c,
 	}
 }
 

@@ -11,15 +11,10 @@ import (
 // billing day share one priority batch even when their timestamps differ.
 const fefoBillingUTCOffsetSeconds = 8 * 60 * 60
 
-// effectiveCreditModel resolves an account alias to the model whose pricing
-// actually applies. A free alias must stay free, and an empty/auto model must
-// not pretend to spend credits.
-func effectiveCreditModel(item Item, publicModel string) string {
-	model := routeModel(publicModel)
-	if target := item.ModelAliases[model]; target != "" {
-		model = routeModel(target)
-	}
-	return model
+// effectiveCreditModel returns the catalog model whose pricing applies for
+// this request. Empty/auto models must not pretend to spend credits.
+func effectiveCreditModel(_ Item, publicModel string) string {
+	return routeModel(publicModel)
 }
 
 // routeQuotaExceeded is the single quota gate for routing. The historical

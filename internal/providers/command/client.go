@@ -173,13 +173,14 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 // the existing paste-key tab.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           "command",
-		Credential:   credentialCodec{},
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{},
-		Prober:       c,
+		ID:              "command",
+		Credential:      credentialCodec{},
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{},
+		Prober:          c,
+		UpstreamDialect: providers.DialectPrivate,
 	}
 }
 

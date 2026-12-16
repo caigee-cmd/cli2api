@@ -267,10 +267,13 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 		defer pw.Close()
 		id := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 		created := time.Now().Unix()
+		fallbackModel := model
 		var pendingUsage any
 		var lastUsage any
+		var soloFinish string
 		ended := false
 		hasToolCalls := false
+		wroteFinish := false
 		writeChunk := func(delta map[string]any, finish string, usage any) error {
 			chunk := map[string]any{
 				"id":      id,
@@ -284,6 +287,7 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 			}
 			if finish != "" {
 				chunk["choices"].([]map[string]any)[0]["finish_reason"] = finish
+				wroteFinish = true
 			}
 			if usage != nil {
 				chunk["usage"] = usage
@@ -303,16 +307,21 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 				}
 				_ = json.Unmarshal(ev.Data, &meta)
 				if meta.Model != "" {
+					// Prefer Solo's model over the request fallback.
 					model = meta.Model
 				}
 			case "output":
 				var out struct {
 					Response         string          `json:"response"`
 					ReasoningContent string          `json:"reasoning_content"`
+					FinishReason     string          `json:"finish_reason"`
 					ToolCalls        json.RawMessage `json:"tool_calls"`
 				}
 				if json.Unmarshal(ev.Data, &out) != nil {
 					return nil
+				}
+				if out.FinishReason != "" {
+					soloFinish = out.FinishReason
 				}
 				delta := map[string]any{}
 				if out.Response != "" {
@@ -342,7 +351,13 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 					FinishReason string `json:"finish_reason"`
 				}
 				_ = json.Unmarshal(ev.Data, &done)
-				finish := normalizeFinishReason(done.FinishReason, hasToolCalls)
+				// Prefer Solo's own finish (done, then earlier output) over a
+				// synthesized stop when the stream already said how it ended.
+				reason := done.FinishReason
+				if reason == "" {
+					reason = soloFinish
+				}
+				finish := normalizeFinishReason(reason, hasToolCalls)
 				usage := pendingUsage
 				if usage == nil && lastUsage != nil {
 					usage = lastUsage
@@ -365,12 +380,23 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 			}
 			return nil
 		})
-		if !ended {
+		if !ended && !wroteFinish {
+			// Truncated stream: reuse Solo finish/usage/model when present
+			// instead of inventing a blank stop with the request model only.
+			if model == "" {
+				model = fallbackModel
+			}
 			usage := pendingUsage
 			if usage == nil && lastUsage != nil {
 				usage = lastUsage
 			}
-			_ = writeChunk(map[string]any{}, normalizeFinishReason("stop", hasToolCalls), usage)
+			reason := soloFinish
+			if reason == "" {
+				reason = "stop"
+			}
+			_ = writeChunk(map[string]any{}, normalizeFinishReason(reason, hasToolCalls), usage)
+			_, _ = io.WriteString(pw, "data: [DONE]\n\n")
+		} else if !ended && wroteFinish {
 			_, _ = io.WriteString(pw, "data: [DONE]\n\n")
 		}
 		if err != nil {

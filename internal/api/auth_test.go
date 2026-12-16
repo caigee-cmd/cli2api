@@ -406,7 +406,7 @@ func (c *regionCatalog) Models(_ context.Context, accountID string) ([]providers
 	return c.byAccount[accountID], nil
 }
 
-func TestModelsAPICachesCatalogForFiveMinutes(t *testing.T) {
+func TestModelsAPIMemoizesCatalogByGeneration(t *testing.T) {
 	srv := New(config.Config{
 		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
 		QoderHome: t.TempDir(), DataDir: t.TempDir(),
@@ -418,10 +418,9 @@ func TestModelsAPICachesCatalogForFiveMinutes(t *testing.T) {
 	srv.Pool.Upsert(executor.Item{ID: "wb-cn", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess)})
 	srv.Providers.Register(providers.Adapter{ID: "workbuddy", Models: catalog})
 
-	// app.New kicks off a background RefreshAll, and prober-less in-process
-	// adapters now get a one-shot model discovery pass from it. That fetch can
-	// land at any point during setup (slow CI), so wait for the counter to go
-	// quiet and assert relative deltas from whatever baseline it left.
+	// Boot-time EnsureModelCatalogs may race; wait until quiet then assert
+	// relative deltas. Projection memo means a second GET does not re-hit
+	// adapter.Models until L0 generation moves (refresh=1).
 	baseline := quiesceCatalogHits(t, catalog)
 
 	getModels := func(path string) *httptest.ResponseRecorder {
@@ -436,28 +435,24 @@ func TestModelsAPICachesCatalogForFiveMinutes(t *testing.T) {
 	if first.Code != http.StatusOK {
 		t.Fatalf("first /api/models = %d %s", first.Code, first.Body.String())
 	}
+	afterFirst := catalog.hits.Load()
+	if afterFirst < baseline+1 {
+		t.Fatalf("first GET must fill L0, hits=%d baseline=%d", afterFirst, baseline)
+	}
 	second := getModels("/api/models?account=wb-cn")
 	if second.Code != http.StatusOK {
-		t.Fatalf("cached /api/models = %d %s", second.Code, second.Body.String())
+		t.Fatalf("memoized /api/models = %d %s", second.Code, second.Body.String())
 	}
-	if got, want := catalog.hits.Load(), baseline+1; got != want {
-		t.Fatalf("cached /api/models hits = %d, want %d", got, want)
-	}
-
-	overview := getModels("/api/overview")
-	if overview.Code != http.StatusOK {
-		t.Fatalf("/api/overview = %d %s", overview.Code, overview.Body.String())
-	}
-	if got, want := catalog.hits.Load(), baseline+2; got != want {
-		t.Fatalf("overview must not use /api/models cache, hits = %d, want %d", got, want)
+	if got := catalog.hits.Load(); got != afterFirst {
+		t.Fatalf("second GET must not re-fetch L0, hits=%d want %d", got, afterFirst)
 	}
 
 	refreshed := getModels("/api/models?account=wb-cn&refresh=1")
 	if refreshed.Code != http.StatusOK {
 		t.Fatalf("refresh /api/models = %d %s", refreshed.Code, refreshed.Body.String())
 	}
-	if got, want := catalog.hits.Load(), baseline+3; got != want {
-		t.Fatalf("refresh=1 hits = %d, want %d", got, want)
+	if got := catalog.hits.Load(); got != afterFirst+1 {
+		t.Fatalf("refresh=1 hits = %d, want %d", got, afterFirst+1)
 	}
 }
 
