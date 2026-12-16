@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
 
 const (
@@ -86,8 +88,41 @@ func siteFor(region string) (site, error) {
 	return s, nil
 }
 
-func (s site) userAgent() string      { return "qoderwork/" + s.AppVersion }
-func (s site) releaseVersion() string { return s.AppVersion + "-" + s.Build }
+func qwenVersionChannel(region string) string {
+	return "qwenwork-" + strings.ToLower(strings.TrimSpace(region))
+}
+
+func init() {
+	for _, st := range sites {
+		// No public release feed is known, and AppVersion participates in the
+		// COSY signature payload. Register only the tested fallback so an
+		// operator can override both version and build via environment without
+		// rebuilding; never auto-discover a signing-sensitive release.
+		versionfeed.Register(qwenVersionChannel(st.Region), st.AppVersion, nil,
+			versionfeed.WithCode(st.Build))
+	}
+}
+
+// appVersion is the single source for UA, signed payload, and version headers.
+func (s site) appVersion() string {
+	if v := versionfeed.Get(qwenVersionChannel(s.Region)); strings.TrimSpace(v) != "" {
+		return v
+	}
+	return s.AppVersion
+}
+
+// build is the matching release code override.
+func (s site) build() string {
+	if v := versionfeed.Code(qwenVersionChannel(s.Region)); strings.TrimSpace(v) != "" {
+		return v
+	}
+	return s.Build
+}
+
+func (s site) userAgent() string { return "qoderwork/" + s.appVersion() }
+func (s site) releaseVersion() string {
+	return s.appVersion() + "-" + s.build()
+}
 
 // Credential is the canonical storage payload shape.
 type Credential struct {

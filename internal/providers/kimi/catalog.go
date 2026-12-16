@@ -10,7 +10,18 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
+
+const versionChannel = "kimi"
+
+func init() {
+	// The managed catalog answers with X-Msh-Version; track the published CLI
+	// line in the background while keeping ClientVersion as the fallback.
+	versionfeed.Register(versionChannel, ClientVersion, versionfeed.NPMSource{
+		Package: "@moonshot-ai/kimi-code",
+	})
+}
 
 // catalogRecord is one row of the managed GET /models list. Both the current
 // nested shape (limit/reasoning/modalities/tools) and the legacy flat fields
@@ -202,39 +213,77 @@ func resolveDefaultEffort(raw string, options []string) string {
 	return ""
 }
 
-// fetchCatalogModels reads GET /models with a usable token.
+// fetchCatalogModels reads GET /models with a usable token. A feed-advertised
+// CLI version is tried first; if the catalog rejects it, the shipped pinned
+// version is retried once and the bad candidate is cooled down.
 func (c *Client) fetchCatalogModels(ctx context.Context, accountID string) ([]providers.ModelInfo, error) {
 	credential, token, err := c.accessToken(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
 	base := c.apiBase(credential)
-	requestCtx, cancel := context.WithTimeout(ctx, metadataTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, base+modelsPath, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
-	applyIdentityHeaders(req, credential.DeviceIDOr())
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
+	deviceID := credential.DeviceIDOr()
+
+	version := versionfeed.Get(versionChannel)
+	versionfeed.WarmAsync(versionChannel)
+	fetchModels := func(cliVersion string) ([]providers.ModelInfo, error) {
+		body, status, requestErr := c.requestModels(ctx, client, base, token, deviceID, cliVersion)
+		if requestErr != nil {
+			return nil, requestErr
+		}
+		if status >= 300 {
+			return nil, newProviderError(status, string(body))
+		}
+		return ParseCatalogJSON(body)
+	}
+
+	models, err := fetchModels(version)
+	if err != nil && version != ClientVersion && !versionfeed.Default.IsExplicit(versionChannel) {
+		// Retry the pinned build once. A fully parsed fallback catalog is the
+		// signal that the discovered version is incompatible; if both fail
+		// (expired token, network outage, server error), do not cool it down.
+		fallbackModels, fallbackErr := fetchModels(ClientVersion)
+		if fallbackErr == nil {
+			versionfeed.ReportCatalogResult(versionChannel, version, false)
+			versionfeed.ReportCatalogResult(versionChannel, ClientVersion, true)
+			return fallbackModels, nil
+		}
+		return nil, fallbackErr
+	}
+	if err == nil {
+		versionfeed.ReportCatalogResult(versionChannel, version, true)
+	}
+	return models, err
+}
+
+func (c *Client) requestModels(ctx context.Context, client *http.Client, base, token, deviceID, version string) ([]byte, int, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, metadataTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, base+modelsPath, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	applyIdentityHeaders(req, deviceID)
+	if strings.TrimSpace(version) != "" {
+		req.Header.Set("User-Agent", "kimi-code-cli/"+version)
+		req.Header.Set("X-Msh-Version", version)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, err
+		return nil, resp.StatusCode, err
 	}
-	if resp.StatusCode >= 300 {
-		return nil, newProviderError(resp.StatusCode, string(body))
-	}
-	return ParseCatalogJSON(body)
+	return body, resp.StatusCode, nil
 }
 
 // Models implements providers.ModelCatalogProvider. The list is per account

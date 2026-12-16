@@ -62,6 +62,9 @@ func (c *Client) SetBase(base string) {
 	}
 }
 
+// cliVersion is the chat identity header. The model catalog endpoint
+// (/provider/v1/models) is anonymous and carries no version, so this value is
+// deliberately not auto-discovered: chat stays on the tested CLI version.
 func (c *Client) cliVersion() string {
 	if v := strings.TrimSpace(os.Getenv(VersionEnv)); v != "" {
 		return v
