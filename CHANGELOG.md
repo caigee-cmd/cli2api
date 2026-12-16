@@ -3,6 +3,42 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.17 - 2026-12-16
+
+### English
+
+- A configured model alias stays callable after its target is unchecked in the available-model list. A direct request for the unchecked model is still rejected.
+- API keys can be copied again from the API keys page after re-entering the current console key. The server keeps an encrypted copy and never includes the secret in list responses.
+- Keys created before this change only have a hash, so the copy dialog offers a replacement-key notice instead of a secret.
+- Console and gateway model lists now collapse residual duplicate rows that share a provider, region and public model ID (for example a live catalog row next to a proven fallback or alias clone), while preserving merged regions, pricing and declared capabilities. Prefixed proven/alias IDs such as `workbuddy/deepseek-...` now match the bare catalog ID instead of producing a second row.
+- A successful check-in — including bulk "check in all", scheduled runs and same-day replays — refreshes that account's model catalog, so the console "catalog stale" state clears from the check-in itself without a separate manual account refresh. Failed catalog fetches still leave the previous timestamp and stale warning in place.
+- Added a reusable client-version feed with semantic-version checks, background refresh, environment overrides, and automatic fallback for catalog requests.
+- Kimi, WorkBuddy, and OpenCode model catalogs now follow their published npm CLI versions for catalog-only identity headers. Chat and signed requests keep the tested constants, so a newer catalog identity cannot change the chat protocol.
+- A failed feed read now retries after one minute instead of waiting the full six-hour TTL, and a burst of concurrent catalog requests starts a single feed read.
+- A prerelease `latest` tag is ignored instead of being promoted as a stable release, and an explicit `CLI2API_*_VERSION` pin is sent verbatim (including prerelease or build suffixes).
+- WorkBuddy compares a discovered catalog against the tested CLI identity once and falls back when the new identity loses a meaningful share of models, because a mixed desktop/CLI identity can answer 200 with fewer models rather than an error.
+- Trae catalog requests move `User-Agent` together with `X-Ide-Version`, so upstream never sees a mixed client identity.
+- `CMD_CLI_VERSION` still overrides the Command Code chat version header. The anonymous Command model catalog carries no version header, so Command is not part of automatic discovery.
+- Trae catalog headers support `CLI2API_TRAE_VERSION` and `CLI2API_TRAE_CODE`; QwenWork supports per-region `CLI2API_QWENWORK_CN_VERSION` / `_CODE` and `CLI2API_QWENWORK_GLOBAL_VERSION` / `_CODE`, with UA, signature payload, and version headers using the same override.
+- The Providers model list and the per-account models dialog no longer fold aggregation members into a synthetic `aggregation` group; every model stays listed under its own provider and region. Aggregation logical IDs remain available on the gateway `/v1/models` and in the dispatch editor.
+
+### 中文
+
+- 已设置的模型别名，在可用模型里取消勾选它指向的真实模型后仍然可以调用。直接请求被取消勾选的模型仍然会被拒绝。
+- API 密钥现在可以在「API 密钥」页再次复制：输入当前控制台密钥验证通过后，服务端才会解密并返回明文；列表接口不会返回密钥。
+- 本次改动前创建的密钥只保存了哈希，复制弹窗会提示新建一把替换密钥，无法恢复原文。
+- 控制台与网关模型列表现在会归并“同供应商 + 同区域 + 同公共模型 ID”的残留重复行（例如实时目录行与 proven 兜底行、别名克隆行并存），并保留合并后的区域、价格与已声明能力；`workbuddy/deepseek-...` 这类带供应商前缀的 proven/别名 ID 也能与裸目录 ID 正确匹配，不再产生第二行。
+- 签到成功后（包括一键全部签到、定时签到以及当日重复签到）会同步刷新该账号的模型目录，无需再手动刷新账号即可清除“目录过期”；目录拉取失败时仍保留原时间戳和过期提示。
+- 新增通用客户端版本源框架，支持语义化版本比较、后台刷新、环境变量覆盖，以及模型目录失败后的自动回退。
+- Kimi、WorkBuddy 和 OpenCode 的模型目录请求头会跟随已发布的 npm CLI 版本；聊天与签名请求仍使用经过验证的固定常量，新目录身份不会改变聊天协议。
+- 版本源读取失败后改为 1 分钟重试，不再等满 6 小时 TTL；并发目录请求只会触发一次版本源读取。
+- `latest` 指向预发布版本时会被忽略，不再把预发布当成稳定版提升；显式设置的 `CLI2API_*_VERSION` 会原样发送（保留预发布或构建后缀）。
+- WorkBuddy 会把新目录与经过验证的 CLI 身份对比一次；混搭桌面/CLI 身份可能返回 200 但模型明显变少，此时自动回退到固定版本。
+- Trae 目录请求会同步更新 `User-Agent` 与 `X-Ide-Version`，避免上游看到混合客户端身份。
+- `CMD_CLI_VERSION` 仍可覆盖 Command Code 聊天的版本请求头；Command 的匿名模型目录不携带版本头，因此不参与自动版本发现。
+- Trae 目录头支持 `CLI2API_TRAE_VERSION` 和 `CLI2API_TRAE_CODE`；QwenWork 支持按区域设置 `CLI2API_QWENWORK_CN_VERSION` / `_CODE`、`CLI2API_QWENWORK_GLOBAL_VERSION` / `_CODE`，并保证 UA、签名载荷和版本请求头使用同一覆盖值。
+- 供应商模型列表和账号模型弹窗不再把聚合成员折叠进合成的 `aggregation` 分组，所有模型仍显示在各自的供应商与区域下；聚合逻辑模型仍可通过网关 `/v1/models` 和调度编辑器使用。
+
 ## 0.8.15 - 2026-12-14
 
 ### English
