@@ -94,6 +94,53 @@ func TestLoginStartURLAndCallback(t *testing.T) {
 	}
 }
 
+// The DevEco authorization page returns to the loopback listener with a POST
+// form body (application/x-www-form-urlencoded), not a query string. The
+// listener must still hand those fields to the callback parser.
+func TestLoginLoopbackPostFormCallback(t *testing.T) {
+	jwt := makeJWT("u-2", "form-user", "CN", time.Now().Add(time.Hour).Unix())
+	server := loginServer(t, jwt, "CN", "true")
+	defer server.Close()
+	client, store := newTestClientAt(t, server)
+
+	session, err := client.StartLogin(context.Background(), "acct")
+	if err != nil {
+		t.Fatalf("StartLogin: %v", err)
+	}
+	parsed, err := url.Parse(session.AuthURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := parsed.Query().Get("port")
+	secret := parsed.Query().Get("code")
+
+	form := url.Values{
+		"code":      {secret},
+		"siteId":    {"1"},
+		"tempToken": {"temp-form-1"},
+	}
+	resp, err := http.Post(
+		fmt.Sprintf("http://127.0.0.1:%s/callback", port),
+		"application/x-www-form-urlencoded",
+		strings.NewReader(form.Encode()),
+	)
+	if err != nil {
+		t.Fatalf("POST callback: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("callback status = %d", resp.StatusCode)
+	}
+
+	done, _, err := client.PollLogin(context.Background(), "acct")
+	if err != nil || !done {
+		t.Fatalf("PollLogin = %v, %v", done, err)
+	}
+	if _, ok := store.credentials["acct"]; !ok {
+		t.Fatal("credential should be stored after the form callback")
+	}
+}
+
 func TestLoginRejectsNonCNAccount(t *testing.T) {
 	jwt := makeJWT("u-1", "tester", "US", time.Now().Add(time.Hour).Unix())
 	server := loginServer(t, jwt, "US", "true")
