@@ -13,6 +13,7 @@ export type APIKeyRecord = {
   last_used_at?: string
   created_at: string
   updated_at: string
+  copyable?: boolean
   secret?: string
   secret_once?: boolean
 }
@@ -52,6 +53,14 @@ export function updateAPIKey(id: string, input: Partial<APIKeyInput>) {
 
 export function deleteAPIKey(id: string) {
   return api(`/api/keys/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+/** Reveals a stored client key after re-checking the console key server-side. */
+export function revealAPIKey(id: string, consoleKey: string) {
+  return api<{ secret: string }>('/api/keys/reveal', {
+    method: 'POST',
+    body: JSON.stringify({ id, console_key: consoleKey }),
+  })
 }
 
 export function fetchConsoleKey() {

@@ -23,6 +23,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/system/resources", s.withConsoleKey(s.consoleHandler().HandleSystemResources))
 	s.mux.HandleFunc("/api/system/console-key", s.withConsoleKey(s.consoleHandler().HandleConsoleKey))
 	s.mux.HandleFunc("/api/keys", s.withConsoleKey(s.consoleHandler().HandleAPIKeys))
+	s.mux.HandleFunc("/api/keys/reveal", s.withConsoleKey(s.consoleHandler().HandleAPIKeyReveal))
 	s.mux.HandleFunc("/api/keys/", s.withConsoleKey(s.consoleHandler().HandleAPIKeyByID))
 	s.mux.HandleFunc("/api/aggregations", s.withConsoleKey(s.consoleHandler().HandleAggregations))
 	s.mux.HandleFunc("/api/aggregations/preview", s.withConsoleKey(s.consoleHandler().HandleAggregationPreview))
