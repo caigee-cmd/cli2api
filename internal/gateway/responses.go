@@ -73,10 +73,17 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	if len(execution.ResponseToolNames) == 0 && execution.NativeRequest != nil {
 		execution.ResponseToolNames = translate.ResponseToolNames(execution.NativeRequest.Body())
 	}
-	execution.UseNativeResponses = h.Executor.HasNativeResponsesRoute(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
-	if !execution.UseNativeResponses && compatErr != nil {
-		writeErr(w, http.StatusBadRequest, "unsupported_request", "this Responses request requires a native Responses adapter")
-		return
+	// PreferNativeResponses is only a non-stream optimization hint for translatable
+	// requests; native capability never narrows routing candidates there.
+	if compatErr != nil {
+		if !h.Executor.HasNativeResponsesRoute(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter) {
+			writeErr(w, http.StatusBadRequest, "unsupported_request", "this Responses request requires a native Responses adapter")
+			return
+		}
+		execution.RequireNativeResponses = true
+		execution.UseNativeResponses = true
+	} else {
+		execution.UseNativeResponses = h.Executor.PrefersNativeResponses(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
 	}
 	w.Header().Set("X-Request-Id", execution.RequestID)
 	if execution.Request.Stream {
@@ -84,7 +91,13 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if execution.UseNativeResponses {
-		nativeResult, err := h.Executor.NativeResponsesNonStream(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
+		var nativeResult executor.NativeResponseResult
+		var err error
+		if execution.RequireNativeResponses {
+			nativeResult, err = h.Executor.NativeResponsesNonStreamOnly(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
+		} else {
+			nativeResult, err = h.Executor.NativeResponsesNonStream(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
+		}
 		if err == nil && nativeResult.FinishReason != "error" {
 			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, responsesRequestStatus(nativeResult.FinishReason), 0, &StreamRelayStats{
 				PromptTokens: nativeResult.PromptTokens, CompletionTokens: nativeResult.OutputTokens, CachedTokens: nativeResult.CachedTokens,
@@ -96,14 +109,13 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(response)
 			return
 		}
-		// Multi-protocol custom can fall back from native Responses to chat SSE;
-		// retry through the translated ChatNonStream path below.
-		if errors.Is(err, providers.ErrUnsupported) {
-			// fall through
-		} else {
-			if err == nil {
-				err = fmt.Errorf("upstream Responses request failed")
-			}
+		if err == nil {
+			err = fmt.Errorf("upstream Responses request failed")
+		}
+		// A translatable request may fall back to the translated chat non-stream
+		// path when the picked account used chat transport. A request that
+		// requires native Responses has no such fallback: its chat form is empty.
+		if execution.RequireNativeResponses || !errors.Is(err, providers.ErrUnsupported) {
 			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, err, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
 			writeCompatibilityOpenAIError(w, err)
 			return
@@ -134,10 +146,10 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, execution Execution) {
 	var upstream executor.StreamResult
 	var err error
-	if execution.UseNativeResponses {
-		upstream, err = h.Executor.ChatStreamProxyNativeResponses(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
+	if execution.RequireNativeResponses {
+		upstream, err = h.Executor.ChatStreamProxyNativeOnly(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
 	} else {
-		upstream, err = h.Executor.ChatStreamProxy(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
+		upstream, err = h.Executor.ChatStreamProxyNativeResponses(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
 	}
 	if err != nil {
 		h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusError, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)

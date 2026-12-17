@@ -1993,7 +1993,7 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 	}, Classified{}, nil
 }
 
-func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, native *translate.NativeResponsesRequest, attemptIndex int, preferNativeResponses bool) (out StreamResult, class Classified, returnErr error) {
+func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, native *translate.NativeResponsesRequest, attemptIndex int, nativeMode nativeResponsesMode) (out StreamResult, class Classified, returnErr error) {
 	// Keep a provider panic inside one attempt so it is classified and failed
 	// over instead of escaping the handler mid-stream.
 	defer func() {
@@ -2015,11 +2015,18 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 	if !ok {
 		return StreamResult{}, Classified{}, fmt.Errorf("provider %s is not registered", item.Provider)
 	}
-	if !preferNativeResponses && adapter.Chat == nil && adapter.NativeAnthropic == nil {
-		return StreamResult{}, Classified{}, fmt.Errorf("provider %s does not implement chat", item.Provider)
+	// Native Responses is a transport capability negotiated per attempt, never
+	// a routing eligibility filter. In preferred mode an adapter without the
+	// native surface simply uses the regular chat dispatch chain below; in
+	// required mode (non-translatable Responses request) it is a hard miss.
+	if nativeMode == nativeResponsesPreferred && native != nil && adapter.NativeResponses == nil {
+		nativeMode = nativeResponsesOff
 	}
-	if preferNativeResponses && native != nil && adapter.NativeResponses == nil {
+	if nativeMode == nativeResponsesRequired && native != nil && adapter.NativeResponses == nil {
 		return StreamResult{}, Classified{}, providers.ErrUnsupported
+	}
+	if nativeMode == nativeResponsesOff && adapter.Chat == nil && adapter.NativeAnthropic == nil {
+		return StreamResult{}, Classified{}, fmt.Errorf("provider %s does not implement chat", item.Provider)
 	}
 	// One head deadline covers the whole attempt, including a capability miss
 	// and its translated fallback. The same guard maps a timer race to
@@ -2031,74 +2038,80 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 	var err error
 	nativeResponses := false
 	nativeAnthropic := false
-	if preferNativeResponses && native != nil && adapter.NativeResponses != nil {
+	useChatDispatch := true
+	if nativeMode != nativeResponsesOff && native != nil && adapter.NativeResponses != nil {
 		options := providers.RequestOptions{
 			Model:            NativeModelID(item, AccountModelID(item, req.Model)),
 			DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
 		}
 		resp, resolved, err = adapter.NativeResponses.ResponsesStream(headCtx, item.ID, native, options)
-		if errors.Is(err, providers.ErrUnsupported) && adapter.ID == "custom" {
-			// Multi-protocol custom: openai/anthropic credentials cannot speak
-			// Responses natively. Fall back to the translated chat path so
-			// /v1/responses still works when this account was selected.
-			resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
-			nativeResponses = false
+		if err == nil {
+			nativeResponses = true
+			useChatDispatch = false
+		} else if errors.Is(err, providers.ErrUnsupported) && nativeMode == nativeResponsesPreferred && adapter.Chat != nil {
+			// Multi-protocol adapters (custom openai/anthropic credentials or a
+			// partial native surface) cannot speak Responses for this account.
+			// Keep the picked account and fall through to the regular chat
+			// dispatch chain in this same attempt; routing is never re-decided.
+			resp, resolved, err = nil, providers.ResolvedChat{}, nil
 		} else {
-			nativeResponses = err == nil
+			useChatDispatch = false
 		}
-	} else if !preferNativeResponses && req.Protocol == translate.ClientProtocolAnthropic &&
-		adapter.NativeAnthropic != nil {
-		if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
-			options := providers.RequestOptions{
-				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+	}
+	if useChatDispatch {
+		if req.Protocol == translate.ClientProtocolAnthropic && adapter.NativeAnthropic != nil {
+			if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
+				options := providers.RequestOptions{
+					Model:            NativeModelID(item, AccountModelID(item, req.Model)),
+					DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+				}
+				resp, resolved, err = adapter.NativeAnthropic.MessagesStreamRaw(headCtx, item.ID, raw, req, options)
+				if errors.Is(err, providers.ErrUnsupported) {
+					// PreferNativeAnthropic + non-custom: capability miss, no ChatRequest rebuild.
+					// custom keeps fallback for multi-protocol accounts.
+					if !(adapter.PreferNativeAnthropic() && adapter.ID != "custom") {
+						resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
+					}
+				} else {
+					nativeAnthropic = err == nil
+				}
+			} else {
+				resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 			}
-			resp, resolved, err = adapter.NativeAnthropic.MessagesStreamRaw(headCtx, item.ID, raw, req, options)
-			if errors.Is(err, providers.ErrUnsupported) {
-				// PreferNativeAnthropic + non-custom: capability miss, no ChatRequest rebuild.
-				// custom keeps fallback for multi-protocol accounts.
-				if !(adapter.PreferNativeAnthropic() && adapter.ID != "custom") {
+		} else if adapter.PreferNativeChat() {
+			// Prefer native OpenAI chat passthrough when dialect matches. ErrUnsupported
+			// with a raw body is a hard miss except for custom (multi-protocol).
+			if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
+				options := providers.RequestOptions{
+					Model:            NativeModelID(item, AccountModelID(item, req.Model)),
+					DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+				}
+				resp, resolved, err = adapter.NativeChat.ChatStreamRaw(headCtx, item.ID, raw, req, options)
+				if errors.Is(err, providers.ErrUnsupported) && adapter.ID == "custom" {
 					resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 				}
 			} else {
-				nativeAnthropic = err == nil
+				resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 			}
-		} else {
-			resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
-		}
-	} else if adapter.PreferNativeChat() {
-		// Prefer native OpenAI chat passthrough when dialect matches. ErrUnsupported
-		// with a raw body is a hard miss except for custom (multi-protocol).
-		if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
-			options := providers.RequestOptions{
-				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
-			}
-			resp, resolved, err = adapter.NativeChat.ChatStreamRaw(headCtx, item.ID, raw, req, options)
-			if errors.Is(err, providers.ErrUnsupported) && adapter.ID == "custom" {
+		} else if adapter.NativeChat != nil && adapter.IsProprietaryRebuild() {
+			// Proprietary raw-ish rebuild (Solo/COSY/private): map on the client
+			// JSON when available so top_p/stop/unknown members survive. ErrUnsupported
+			// falls back to the slim ChatRequest path.
+			if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
+				options := providers.RequestOptions{
+					Model:            NativeModelID(item, AccountModelID(item, req.Model)),
+					DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+				}
+				resp, resolved, err = adapter.NativeChat.ChatStreamRaw(headCtx, item.ID, raw, req, options)
+				if errors.Is(err, providers.ErrUnsupported) {
+					resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
+				}
+			} else {
 				resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 			}
 		} else {
 			resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 		}
-	} else if adapter.NativeChat != nil && adapter.IsProprietaryRebuild() {
-		// Proprietary raw-ish rebuild (Solo/COSY/private): map on the client
-		// JSON when available so top_p/stop/unknown members survive. ErrUnsupported
-		// falls back to the slim ChatRequest path.
-		if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
-			options := providers.RequestOptions{
-				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
-			}
-			resp, resolved, err = adapter.NativeChat.ChatStreamRaw(headCtx, item.ID, raw, req, options)
-			if errors.Is(err, providers.ErrUnsupported) {
-				resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
-			}
-		} else {
-			resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
-		}
-	} else {
-		resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 	}
 	resp, err = headGuard.Complete(resp, err)
 	if err == nil {
@@ -2337,18 +2350,65 @@ func (e ChatExecutor) streamHTTPClient() *http.Client {
 	return client
 }
 
-func (e ChatExecutor) ChatStreamProxy(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) (result StreamResult, returnErr error) {
-	return e.chatStreamProxy(ctx, req, nil, prefer, providerFilter, false)
+// nativeResponsesMode separates routing from transport negotiation.
+//
+//   - off: regular chat entry.
+//   - preferred: Responses requests that can be expressed as ChatRequest. Native
+//     Responses is tried on the selected account when its adapter supports it;
+//     otherwise the same picked account uses the regular chat dispatch chain.
+//     Routing candidates and retry budgets are never filtered by this mode.
+//   - required: Responses requests that the chat form cannot carry. Only
+//     native-capable in-process accounts are candidates, still ordered by the
+//     plan's strategy and seat priority.
+type nativeResponsesMode uint8
+
+const (
+	nativeResponsesOff nativeResponsesMode = iota
+	nativeResponsesPreferred
+	nativeResponsesRequired
+)
+
+// nativeResponsesCapable reports whether one pool item can speak native
+// Responses in the current process. Legacy worker items only relay chat.
+func (e ChatExecutor) nativeResponsesCapable(item Item) bool {
+	if e.Providers == nil || !isInProcessItem(item) {
+		return false
+	}
+	adapter, ok := e.Providers.Get(itemProvider(item))
+	return ok && adapter.NativeResponses != nil
 }
 
-// ChatStreamProxyNativeResponses sends the original Responses request to a
-// native-capable adapter. Once this path starts, retries remain native-only.
+func (e ChatExecutor) ChatStreamProxy(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) (result StreamResult, returnErr error) {
+	return e.chatStreamProxy(ctx, req, nil, prefer, providerFilter, nativeResponsesOff)
+}
+
+// ChatStreamProxyNativeResponses negotiates native Responses per attempt for
+// Responses requests that are translatable to ChatRequest. It never narrows
+// routing candidates: a seat without a native adapter falls back to the regular
+// chat dispatch chain so priority order and session affinity stay intact.
 func (e ChatExecutor) ChatStreamProxyNativeResponses(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string) (result StreamResult, returnErr error) {
-	return e.chatStreamProxy(ctx, req, native, prefer, providerFilter, true)
+	return e.chatStreamProxy(ctx, req, native, prefer, providerFilter, nativeResponsesPreferred)
+}
+
+// ChatStreamProxyNativeOnly is the strict native path for Responses requests
+// that the chat form cannot carry. Candidates are restricted to native-capable
+// in-process accounts, still ordered by the plan's strategy and priorities.
+func (e ChatExecutor) ChatStreamProxyNativeOnly(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string) (result StreamResult, returnErr error) {
+	return e.chatStreamProxy(ctx, req, native, prefer, providerFilter, nativeResponsesRequired)
 }
 
 func (e ChatExecutor) NativeResponsesNonStream(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string) (result NativeResponseResult, returnErr error) {
-	upstream, err := e.ChatStreamProxyNativeResponses(ctx, req, native, prefer, providerFilter)
+	return e.nativeResponsesNonStream(ctx, req, native, prefer, providerFilter, nativeResponsesPreferred)
+}
+
+// NativeResponsesNonStreamOnly is the strict non-stream companion of
+// ChatStreamProxyNativeOnly for non-translatable Responses requests.
+func (e ChatExecutor) NativeResponsesNonStreamOnly(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string) (result NativeResponseResult, returnErr error) {
+	return e.nativeResponsesNonStream(ctx, req, native, prefer, providerFilter, nativeResponsesRequired)
+}
+
+func (e ChatExecutor) nativeResponsesNonStream(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string, nativeMode nativeResponsesMode) (result NativeResponseResult, returnErr error) {
+	upstream, err := e.chatStreamProxy(ctx, req, native, prefer, providerFilter, nativeMode)
 	if err != nil {
 		return NativeResponseResult{AccountID: upstream.AccountID, Provider: upstream.Provider, AttemptCount: upstream.AttemptCount, Routing: upstream.Routing, ReasoningLevel: upstream.ReasoningLevel}, err
 	}
@@ -2356,8 +2416,8 @@ func (e ChatExecutor) NativeResponsesNonStream(ctx context.Context, req translat
 		return NativeResponseResult{AccountID: upstream.AccountID, Provider: upstream.Provider, AttemptCount: upstream.AttemptCount, Routing: upstream.Routing, ReasoningLevel: upstream.ReasoningLevel}, fmt.Errorf("native responses upstream returned no body")
 	}
 	if !upstream.NativeResponses {
-		// Custom multi-protocol fell back to chat SSE. Close and signal the
-		// gateway to use the ChatNonStream translate path instead of parsing
+		// The picked account used the translated chat fallback. Close and signal
+		// the gateway to use the ChatNonStream translate path instead of parsing
 		// Responses events from a chat body.
 		_ = upstream.Response.Body.Close()
 		return NativeResponseResult{AccountID: upstream.AccountID, Provider: upstream.Provider, AttemptCount: upstream.AttemptCount, Routing: upstream.Routing, ReasoningLevel: upstream.ReasoningLevel}, providers.ErrUnsupported
@@ -2385,32 +2445,77 @@ func poolAccountID(result StreamResult) string {
 	return result.AccountID
 }
 
+// HasNativeResponsesRoute reports whether any ready native-capable account can
+// serve a non-translatable Responses request. It is only used for the strict
+// required path; routable translated Responses traffic must never consult it.
 func (e ChatExecutor) HasNativeResponsesRoute(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) bool {
-	if e.Providers == nil {
+	if e.Providers == nil || e.Pool == nil {
 		return false
 	}
 	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
-	loop.eligible = func(item Item) bool {
-		adapter, ok := e.Providers.Get(itemProvider(item))
-		return ok && adapter.NativeResponses != nil
-	}
-	if e.Pool == nil {
-		return false
-	}
+	loop.eligible = e.nativeResponsesCapable
 	query := e.routeQuery(loop.prefer, loop.providerFilter, loop.regionFilter, req.Model, loop.allowed, nil, loop.eligible, loop.plan)
+	if loop.plan != nil && loop.plan.lockSeatGroup > 0 {
+		query = applyFirstSeatLock(query, loop.plan)
+	}
 	return e.Pool.LenRoute(query) > 0
 }
 
-func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string, preferNativeResponses bool) (result StreamResult, returnErr error) {
+// PrefersNativeResponses is a non-stream optimization hint for translatable
+// Responses requests: true when the current top priority tier has a
+// native-capable ready account. A wrong hint can only cost one extra attempt;
+// it never decides routing, because the preferred executor path re-negotiates
+// transport per picked account and falls back to ChatNonStream on ErrUnsupported.
+func (e ChatExecutor) PrefersNativeResponses(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) bool {
+	if e.Providers == nil || e.Pool == nil {
+		return false
+	}
 	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
-	if preferNativeResponses && native != nil && e.Providers == nil {
+	query := e.routeQuery(loop.prefer, loop.providerFilter, loop.regionFilter, req.Model, loop.allowed, nil, nil, loop.plan)
+	if loop.plan != nil && loop.plan.lockSeatGroup > 0 {
+		query = applyFirstSeatLock(query, loop.plan)
+	}
+	items := e.Pool.ReadyItems(query)
+	if len(items) == 0 {
+		return false
+	}
+	if loop.plan != nil && e.effectivePlanStrategy(loop.plan) == accounts.AggregationPriority && query.PriorityResolver != nil {
+		top := query.PriorityResolver(items[0])
+		for _, item := range items[1:] {
+			if p := query.PriorityResolver(item); p < top {
+				top = p
+			}
+		}
+		for _, item := range items {
+			if query.PriorityResolver(item) == top && e.nativeResponsesCapable(item) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, item := range items {
+		if e.nativeResponsesCapable(item) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string, nativeMode nativeResponsesMode) (result StreamResult, returnErr error) {
+	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
+	// Native transport only needs a native request body. A missing provider
+	// registry is not fatal here: preferred mode still lets legacy worker
+	// accounts serve the request through the regular chat dispatch chain, and
+	// required mode filters every account out through nativeResponsesCapable.
+	if nativeMode != nativeResponsesOff && native == nil {
 		return StreamResult{}, providers.ErrUnsupported
 	}
-	if preferNativeResponses && native != nil {
-		loop.eligible = func(item Item) bool {
-			adapter, ok := e.Providers.Get(itemProvider(item))
-			return ok && adapter.NativeResponses != nil
-		}
+	// Only a hard native requirement may restrict candidates. Translatable
+	// Responses requests keep the full strategy-ordered candidate set so a
+	// native-capable lower seat (typically custom) can never displace an
+	// earlier seat that can serve the request through the chat path.
+	if nativeMode == nativeResponsesRequired {
+		loop.eligible = e.nativeResponsesCapable
 		loop.attempts = e.attemptsFor(loop.providerFilter, loop.regionFilter, req.Model, loop.allowed, loop.eligible, loop.resolver)
 	}
 	defer func() { result.Routing = loop.routing.Source }()
@@ -2431,8 +2536,8 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			continue
 		}
 		release := func() { e.releaseInFlight(loop.requestID, poolID) }
-		if isInProcessItem(item) || (e.qoderDirect(item) && !(preferNativeResponses && native != nil)) {
-			result, classified, err := e.chatInProcessStreamAttempt(ctx, item, loop.dispatchRequest(item, req), native, i, preferNativeResponses)
+		if isInProcessItem(item) || e.qoderDirect(item) {
+			result, classified, err := e.chatInProcessStreamAttempt(ctx, item, loop.dispatchRequest(item, req), native, i, nativeMode)
 
 			if err == nil {
 				result.AttemptCount = i + 1
