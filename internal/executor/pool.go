@@ -1217,20 +1217,38 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 	}
 	p.routeCand = cand
 	// All strategies pick from candidate indices — no per-request []Item materialize.
-	if strategy == AggregationStrategyPriority {
-		picked := items[cand[0]]
-		// Same-tier session affinity: when the pinned account is itself in the
-		// highest-priority ready tier, prefer it within that tier so a multi-turn
+	if strategy == AggregationStrategyPriority && q.PriorityResolver != nil {
+		// Canvas priority defines strict tiers. cand is sorted by
+		// (priority asc, id asc), so the highest-priority ready tier is the
+		// contiguous prefix sharing cand[0]'s priority. Selection never leaves
+		// this tier while it has a ready account, so a request cannot escape to
+		// a later canvas seat (e.g. the final custom-API seat).
+		tierCand := topPriorityTierCand(items, cand, q.PriorityResolver)
+
+		var picked Item
+		pickedSet := false
+		// Same-tier session affinity wins inside the top tier so a multi-turn
 		// conversation keeps its provider-side session/prefix cache. A pin on a
 		// lower tier is deliberately ignored: canvas priority wins and the
-		// request must not escape to a later seat (e.g. the final custom-API
-		// seat) while an earlier seat still has a ready account.
+		// request must not escape to a later seat while an earlier seat still has
+		// a ready account.
 		if q.PreferAccount != "" {
-			if idx := candidateIndexByID(items, cand, q.PreferAccount); idx >= 0 {
-				if q.PriorityResolver(items[idx]) == q.PriorityResolver(picked) {
-					picked = items[idx]
-				}
+			if idx := candidateIndexByID(items, tierCand, q.PreferAccount); idx >= 0 {
+				picked = items[idx]
+				pickedSet = true
 			}
+		}
+		if !pickedSet {
+			// No same-tier pin: spread the tier's accounts by their own account
+			// weight (the console "priority" 1..100) and live health (error EMA,
+			// TTFB, in-flight). A wildcard seat shares one member weight, so the
+			// member resolver is dropped for in-tier scoring; keeping it would
+			// give every sibling the same base and collapse the choice back to
+			// ID order. ModelResolver is retained so adaptive samples stay keyed
+			// by the resolved upstream model.
+			tierQ := q
+			tierQ.WeightResolver = nil
+			picked = p.pickAdaptiveIdx(items, tierCand, tierQ, p.lastPicked[key])
 		}
 		p.lastPicked[key] = picked.ID
 		p.lastRegion[key] = itemRegion(picked)
@@ -1270,6 +1288,23 @@ func candidateIndexByID(items []Item, cand []int, id string) int {
 		}
 	}
 	return -1
+}
+
+// topPriorityTierCand returns the contiguous prefix of a priority-sorted cand
+// that shares the highest-priority (lowest numeric) member priority. cand must
+// already be sorted by (priority asc, id asc); the sort in pickRouteLocked
+// guarantees that. It is a pure slice view (no allocation) so the caller can
+// run in-tier selection without materializing a second candidate set.
+func topPriorityTierCand(items []Item, cand []int, resolver func(Item) int) []int {
+	if len(cand) == 0 || resolver == nil {
+		return cand
+	}
+	top := resolver(items[cand[0]])
+	end := 1
+	for end < len(cand) && resolver(items[cand[end]]) == top {
+		end++
+	}
+	return cand[:end]
 }
 
 // preferAccountLocked resolves PreferAccount under p.mu. handled=true means the

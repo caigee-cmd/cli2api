@@ -368,6 +368,14 @@ func TestRouteFailoverKeepsAttemptBudgetAndCrossesRegion(t *testing.T) {
 }
 
 func TestRouteLazyCatalogRefreshResolvesNewModel(t *testing.T) {
+	// The lazy-refresh gate is process-global so concurrent requests for one
+	// model share a single refresh. Reset it here: a repeated run in one
+	// `go test -count=N` process would otherwise be deduped for the fixed
+	// "new-model" key and skip the refresh against a freshly built pool.
+	lazyCatalogRefreshMu.Lock()
+	lazyCatalogRefreshAt = map[string]time.Time{}
+	lazyCatalogRefreshMu.Unlock()
+
 	p := NewPool(nil, nil)
 	p.Upsert(Item{ID: "a", Provider: "workbuddy", Region: "global", Models: []string{"old-model"}})
 	e := ChatExecutor{Pool: p}
