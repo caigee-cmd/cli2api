@@ -143,14 +143,14 @@ func TestLoginLoopbackPostFormCallback(t *testing.T) {
 
 // On a deployed console the browser's redirect to 127.0.0.1:<port> never
 // reaches this process, so the operator copies the callback from DevTools.
-// CompleteLogin must accept the pasted form body (and a Copy-as-cURL block),
+// CompleteLogin must accept the pasted form body and both "Copy as cURL"
+// dialects — bash (single quotes) and Windows cmd (caret-escaped quotes) —
 // not just a query-string URL.
 func TestCompleteLoginAcceptsPastedFormAndCurl(t *testing.T) {
 	jwt := makeJWT("u-3", "paste-user", "CN", time.Now().Add(time.Hour).Unix())
 	server := loginServer(t, jwt, "CN", "true")
 	defer server.Close()
 
-	// The form body: exactly what DevTools shows as Form Data for the POST.
 	for _, tc := range []struct {
 		name   string
 		format func(secret string) string
@@ -161,8 +161,19 @@ func TestCompleteLoginAcceptsPastedFormAndCurl(t *testing.T) {
 		{"leading question mark", func(secret string) string {
 			return "?tempToken=temp-paste-1&siteId=1&code=" + secret
 		}},
-		{"copy as curl", func(secret string) string {
+		{"copy as curl bash", func(secret string) string {
 			return "curl 'http://localhost:39569/callback' \\\n  -H 'Content-Type: application/x-www-form-urlencoded' \\\n  --data-raw 'tempToken=temp-paste-1&siteId=1&code=" + secret + "'"
+		}},
+		{"copy as curl cmd", func(secret string) string {
+			return "curl --url ^\"http://localhost:50691/callback^\" ^\n" +
+				"  -H ^\"Content-Type: application/x-www-form-urlencoded^\" ^\n" +
+				"  -H ^\"User-Agent: Mozilla/5.0 ^(Windows NT 10.0; Win64; x64^) Chrome/159.0.0.0^\" ^\n" +
+				"  -H ^\"sec-ch-ua-platform: ^\\^\"Windows^\\^\"^\" ^\n" +
+				"  --data-raw ^\"tempToken=temp-paste-1&siteId=1&code=" + secret + "^\""
+		}},
+		{"copy as curl powershell", func(secret string) string {
+			return "curl --url `\"http://localhost:50691/callback`\" `\n" +
+				"  --data-raw `\"tempToken=temp-paste-1&siteId=1&code=" + secret + "`\""
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -180,6 +191,65 @@ func TestCompleteLoginAcceptsPastedFormAndCurl(t *testing.T) {
 				t.Fatalf("%s: credential should be stored", tc.name)
 			}
 		})
+	}
+}
+
+// A real "Copy as cURL (cmd)" block from Edge: quotes are caret-escaped, the
+// ampersand that separates form fields is escaped as ^&, and the sec-ch-ua
+// header nests ^\^" inside a ^"…^" value. The data payload must still parse.
+func TestPastedCmdCurlKeepsEveryFormField(t *testing.T) {
+	const pasted = `curl --url ^"http://localhost:50691/callback^" ^
+  -H ^"Content-Type: application/x-www-form-urlencoded^" ^
+  -H ^"DNT: 1^" ^
+  -H ^"Origin: null^" ^
+  -H ^"Upgrade-Insecure-Requests: 1^" ^
+  -H ^"User-Agent: Mozilla/5.0 ^(Windows NT 10.0; Win64; x64^) AppleWebKit/537.36 ^(KHTML, like Gecko^) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0^" ^
+  -H ^"sec-ch-ua: ^\^"Microsoft Edge^\^";v=^\^"159^\^", ^\^"Not/A^)Brand^\^";v=^\^"8^\^", ^\^"Chromium^\^";v=^\^"159^\^"^" ^
+  -H ^"sec-ch-ua-mobile: ?0^" ^
+  -H ^"sec-ch-ua-platform: ^\^"Windows^\^"^" ^
+  --data-raw ^"tempToken=0efc4cf79ddccd9a8e6841c45bd5370d^&siteId=1^&code=6ca5298491393857698d103cf8183133^"`
+
+	values, err := loginCallbackValues(pasted)
+	if err != nil {
+		t.Fatalf("parse pasted cmd curl: %v", err)
+	}
+	for key, want := range map[string]string{
+		"tempToken": "0efc4cf79ddccd9a8e6841c45bd5370d",
+		"siteId":    "1",
+		"code":      "6ca5298491393857698d103cf8183133",
+	} {
+		if got := values.Get(key); got != want {
+			t.Fatalf("%s = %q, want %q", key, got, want)
+		}
+	}
+}
+
+// A real "Copy as cURL (bash)" block: the form body is single-quoted and the
+// ampersands are literal.
+func TestPastedBashCurlKeepsEveryFormField(t *testing.T) {
+	const pasted = `curl --url 'http://localhost:50691/callback' \
+  -H 'Content-Type: application/x-www-form-urlencoded' \
+  -H 'DNT: 1' \
+  -H 'Origin: null' \
+  -H 'Upgrade-Insecure-Requests: 1' \
+  -H 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0' \
+  -H 'sec-ch-ua: "Microsoft Edge";v="159", "Not/A)Brand";v="8", "Chromium";v="159"' \
+  -H 'sec-ch-ua-mobile: ?0' \
+  -H 'sec-ch-ua-platform: "Windows"' \
+  --data-raw 'tempToken=0efc4cf79ddccd9a8e6841c45bd5370d&siteId=1&code=6ca5298491393857698d103cf8183133'`
+
+	values, err := loginCallbackValues(pasted)
+	if err != nil {
+		t.Fatalf("parse pasted bash curl: %v", err)
+	}
+	for key, want := range map[string]string{
+		"tempToken": "0efc4cf79ddccd9a8e6841c45bd5370d",
+		"siteId":    "1",
+		"code":      "6ca5298491393857698d103cf8183133",
+	} {
+		if got := values.Get(key); got != want {
+			t.Fatalf("%s = %q, want %q", key, got, want)
+		}
 	}
 }
 

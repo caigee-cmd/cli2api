@@ -983,7 +983,14 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                         ) : null}
                         {showCallbackPaste ? (
                           <div className="space-y-2">
-                            <p className="text-caption leading-4 text-muted">{t(callbackLeadKey)}</p>
+                            <div className="space-y-1 text-caption leading-4 text-muted">
+                              <p>{t(callbackLeadKey)}</p>
+                              {activeOption?.provider === 'deveco' ? (
+                                // 这一步是操作者真正要做的动作，加粗成正文色，避免和
+                                // 上面的原因说明一起被当成可忽略的灰字。
+                                <p className="font-semibold text-foreground">{t('devecoCallbackSteps')}</p>
+                              ) : null}
+                            </div>
                             <TextArea
                               className="h-28 w-full resize-none font-mono text-caption leading-5"
                               value={callbackUrl}

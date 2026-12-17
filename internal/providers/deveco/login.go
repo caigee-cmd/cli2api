@@ -154,16 +154,18 @@ func (c *Client) handleLoginCallback(ctx context.Context, accountID string, stat
 //
 //   - a full URL with a query string (http://127.0.0.1:<port>/callback?…)
 //   - the URL-encoded form body DevEco posts (tempToken=…&siteId=1&code=…)
-//   - a "Copy as cURL" block whose --data-raw / --data-urlencode carries the form
+//   - a "Copy as cURL" block from bash (single-quoted) or from cmd/PowerShell
+//     (caret-escaped: ^"…^"), whose --data-raw / --data-urlencode carries the form
 //   - bare form fields, optionally with a leading "?"
 func loginCallbackValues(raw string) (url.Values, error) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
 		return nil, fmt.Errorf("deveco login callback is empty")
 	}
-	// A copied cURL command: pull the form payload out of --data-raw/-d.
+	// A copied cURL command: pull the form payload out of --data-raw/-d. A
+	// Windows "Copy as cURL (cmd)" escapes quotes with ^, so normalize first.
 	if strings.HasPrefix(text, "curl ") || strings.Contains(text, "curl ") {
-		if body := curlDataPayload(text); body != "" {
+		if body := curlDataPayload(normalizeCurlEscapes(text)); body != "" {
 			text = body
 		}
 	}
@@ -181,6 +183,55 @@ func loginCallbackValues(raw string) (url.Values, error) {
 		return nil, fmt.Errorf("deveco callback url is invalid")
 	}
 	return values, nil
+}
+
+// normalizeCurlEscapes turns a Windows "Copy as cURL (cmd)" or PowerShell
+// block into the bash shape. cmd escapes a quote as ^" and a command
+// separator as ^& (it also uses a trailing caret for line continuation);
+// PowerShell escapes a quote as `". Without this the data payload keeps its
+// ^" wrapper and an inner ^&, so the first field parses as tempToken="… and
+// the siteId field parses as "1^".
+func normalizeCurlEscapes(text string) string {
+	if !strings.Contains(text, "^") && !strings.Contains(text, "`") {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '^':
+			// cmd: the caret escapes the next character. A trailing caret
+			// continues the line, so drop it with the newline it precedes.
+			if i+1 < len(text) {
+				next := text[i+1]
+				if next == '\r' || next == '\n' {
+					i++
+					continue
+				}
+				if strings.ContainsRune(`"&|<>^()`, rune(next)) {
+					out.WriteByte(next)
+					i++
+					continue
+				}
+			}
+			out.WriteByte('^')
+		case '`':
+			// PowerShell: the backtick escapes the next character.
+			if i+1 < len(text) && (text[i+1] == '"' || text[i+1] == '`' || text[i+1] == '\r' || text[i+1] == '\n') {
+				if text[i+1] == '\r' || text[i+1] == '\n' {
+					i++
+					continue
+				}
+				out.WriteByte(text[i+1])
+				i++
+				continue
+			}
+			out.WriteByte('`')
+		default:
+			out.WriteByte(text[i])
+		}
+	}
+	return out.String()
 }
 
 // curlDataPayload returns the body of a "Copy as cURL" command: the value of
