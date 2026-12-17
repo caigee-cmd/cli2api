@@ -36,8 +36,28 @@ import { buildVersionHistory } from '@/lib/versionHistory'
 type SettingsTab = 'general' | 'routing' | 'security' | 'updates'
 const SETTINGS_TABS: readonly SettingsTab[] = ['general', 'routing', 'security', 'updates']
 
+// Session-affinity escape reason codes emitted by the executor. Unknown codes
+// fall back to the raw code so a newer backend never renders a blank label.
+const ESCAPE_REASON_KEYS: Record<string, string> = {
+  account_missing: 'sessionEscapeReasonAccountMissing',
+  provider_mismatch: 'sessionEscapeReasonProviderMismatch',
+  provider_not_allowed: 'sessionEscapeReasonProviderNotAllowed',
+  model_unavailable: 'sessionEscapeReasonModelUnavailable',
+  concurrency_saturated: 'sessionEscapeReasonSaturated',
+  not_ready: 'sessionEscapeReasonNotReady',
+  account_cooldown: 'sessionEscapeReasonAccountCooldown',
+  model_cooldown: 'sessionEscapeReasonModelCooldown',
+  priority_preempted: 'sessionEscapeReasonPriorityPreempted',
+  upstream_failover: 'sessionEscapeReasonUpstreamFailover',
+}
+
 export function SystemPage() {
   const { t } = useI18n()
+  const escapeReasonLabel = (reason?: string) => {
+    if (!reason) return ''
+    const key = ESCAPE_REASON_KEYS[reason]
+    return key ? t(key) : reason
+  }
   const [searchParams, setSearchParams] = useSearchParams()
   const tabParam = searchParams.get('tab') as SettingsTab | null
   const tab: SettingsTab = tabParam && SETTINGS_TABS.includes(tabParam) ? tabParam : 'general'
@@ -314,7 +334,7 @@ export function SystemPage() {
               <div><span className="mono block text-body font-medium text-foreground">{settings?.session_affinity?.misses ?? 0}</span>{t('sessionAffinityMisses')}</div>
               <div><span className="mono block text-body font-medium text-foreground">{settings?.session_affinity?.escapes ?? 0}</span>{t('sessionAffinityEscapes')}</div>
             </div>
-            {settings?.session_affinity?.last_escape_reason ? <Description className="mt-3 text-caption">{t('lastSessionEscape')}: {settings.session_affinity.last_escape_reason}</Description> : null}
+            {settings?.session_affinity?.last_escape_reason ? <Description className="mt-3 text-caption">{t('lastSessionEscape')}: {escapeReasonLabel(settings.session_affinity.last_escape_reason)}</Description> : null}
             {settings?.session_affinity?.last_miss_reason ? <Description className="mt-1 text-caption">{t('lastSessionMiss')}: {settings.session_affinity.last_miss_reason}</Description> : null}
           </Card>
           <Card data-gsap-reveal>

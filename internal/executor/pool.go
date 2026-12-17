@@ -1098,9 +1098,14 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 	}
 	q.creditFloorDefault = p.defaultCreditFloor
 	q.percentFloorDefault = p.defaultPercentFloor
-	// PreferAccount can return without scanning the pool. Resolve it first so a
-	// hot pin path skips candidate build/sort entirely.
-	if q.PreferAccount != "" {
+	// Priority aggregation routes order candidates by canvas priority. A
+	// session pin must never bypass that order: a pin on a later seat reached
+	// during an earlier failover (for example the final custom-API seat) is
+	// ignored while an earlier seat still has a ready candidate. Other
+	// strategies keep the historical hot-pin short-circuit so round-robin /
+	// weighted session affinity is unchanged.
+	priorityOrdered := strategy == AggregationStrategyPriority && q.PriorityResolver != nil
+	if q.PreferAccount != "" && !priorityOrdered {
 		if pinned, handled, ok := p.preferAccountLocked(q, now); handled {
 			return pinned, ok
 		}
@@ -1214,6 +1219,19 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 	// All strategies pick from candidate indices — no per-request []Item materialize.
 	if strategy == AggregationStrategyPriority {
 		picked := items[cand[0]]
+		// Same-tier session affinity: when the pinned account is itself in the
+		// highest-priority ready tier, prefer it within that tier so a multi-turn
+		// conversation keeps its provider-side session/prefix cache. A pin on a
+		// lower tier is deliberately ignored: canvas priority wins and the
+		// request must not escape to a later seat (e.g. the final custom-API
+		// seat) while an earlier seat still has a ready account.
+		if q.PreferAccount != "" {
+			if idx := candidateIndexByID(items, cand, q.PreferAccount); idx >= 0 {
+				if q.PriorityResolver(items[idx]) == q.PriorityResolver(picked) {
+					picked = items[idx]
+				}
+			}
+		}
 		p.lastPicked[key] = picked.ID
 		p.lastRegion[key] = itemRegion(picked)
 		return picked, true
@@ -1241,6 +1259,17 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 	p.lastPicked[key] = picked.ID
 	p.lastRegion[key] = itemRegion(picked)
 	return picked, true
+}
+
+// candidateIndexByID returns the index into cand (indices into p.items) for the
+// given account ID, or -1 when it is not a ready candidate for this query.
+func candidateIndexByID(items []Item, cand []int, id string) int {
+	for _, idx := range cand {
+		if items[idx].ID == id {
+			return idx
+		}
+	}
+	return -1
 }
 
 // preferAccountLocked resolves PreferAccount under p.mu. handled=true means the

@@ -224,6 +224,9 @@ type routingPlan struct {
 	SessionKey   string
 	BoundAccount string
 	PublicModel  string
+	// agg is the immutable aggregate plan for this request, used only to label
+	// why a sticky pin was overridden by canvas priority. Nil for plain routes.
+	agg *AggregatePlan
 }
 
 func (e ChatExecutor) bindSession(plan routingPlan, accountID string) {
@@ -242,11 +245,11 @@ func (e ChatExecutor) observeRouting(plan *routingPlan, accountID string) {
 	}
 	plan.Source = routingStickyEscape
 	if e.SessionAffinity != nil {
-		e.SessionAffinity.RecordEscape(e.stickyEscapeReason(plan))
+		e.SessionAffinity.RecordEscape(e.stickyEscapeReason(plan, accountID))
 	}
 }
 
-func (e ChatExecutor) stickyEscapeReason(plan *routingPlan) string {
+func (e ChatExecutor) stickyEscapeReason(plan *routingPlan, pickedID string) string {
 	if plan == nil || e.Pool == nil {
 		return "upstream_failover"
 	}
@@ -269,7 +272,36 @@ func (e ChatExecutor) stickyEscapeReason(plan *routingPlan) string {
 	if item.MaxInFlight > 0 && item.InFlight >= item.MaxInFlight {
 		return "concurrency_saturated"
 	}
+	// The bound account is healthy, so the switch is order enforcement rather
+	// than an upstream failure: a higher-priority canvas seat won the pick.
+	if reason, ok := e.priorityPreemptReason(plan, pickedID); ok {
+		return reason
+	}
 	return "upstream_failover"
+}
+
+// priorityPreemptReason reports whether a sticky pin was overridden because the
+// actually picked account belongs to a higher-priority canvas tier than the
+// bound account. It returns ("", false) for non-priority routes, missing plan
+// data, or when the bound account is itself the higher tier (a normal failover).
+func (e ChatExecutor) priorityPreemptReason(plan *routingPlan, pickedID string) (string, bool) {
+	if plan == nil || plan.agg == nil || strings.TrimSpace(pickedID) == "" || e.Pool == nil {
+		return "", false
+	}
+	if e.effectivePlanStrategy(plan.agg) != accounts.AggregationPriority {
+		return "", false
+	}
+	bound, okBound := e.Pool.ByID(plan.BoundAccount)
+	picked, okPicked := e.Pool.ByID(pickedID)
+	if !okBound || !okPicked {
+		return "", false
+	}
+	boundPriority, okBoundP := plan.agg.Priority(bound)
+	pickedPriority, okPickedP := plan.agg.Priority(picked)
+	if !okBoundP || !okPickedP || pickedPriority >= boundPriority {
+		return "", false
+	}
+	return "priority_preempted", true
 }
 
 // CommitSession binds a successfully completed stream. The executor cannot know
@@ -312,7 +344,7 @@ func (e ChatExecutor) prepareRouting(ctx context.Context, prefer, providerFilter
 		return prefer, providerFilter, "", routingPlan{Source: routingPin, PublicModel: publicModel}
 	}
 
-	planRoute := routingPlan{Source: routingPool, SessionKey: resolveSessionKey(ctx, req), PublicModel: publicModel}
+	planRoute := routingPlan{Source: routingPool, SessionKey: resolveSessionKey(ctx, req), PublicModel: publicModel, agg: plan}
 	if planRoute.SessionKey == "" || e.SessionAffinity == nil || e.Pool == nil {
 		return "", providerFilter, "", planRoute
 	}
@@ -344,7 +376,7 @@ func (e ChatExecutor) prepareRouting(ctx context.Context, prefer, providerFilter
 		return "", providerFilter, "", planRoute
 	}
 	return item.ID, itemProvider(item), accounts.NormalizeRegion(item.Region), routingPlan{
-		Source: routingSticky, SessionKey: planRoute.SessionKey, BoundAccount: item.ID, PublicModel: publicModel,
+		Source: routingSticky, SessionKey: planRoute.SessionKey, BoundAccount: item.ID, PublicModel: publicModel, agg: plan,
 	}
 }
 
