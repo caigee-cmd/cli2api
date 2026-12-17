@@ -3,6 +3,276 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.19 - 2026-12-17
+
+### English
+
+- Account availability windows gain **IANA timezone** and **weekday filters** (`available_timezone` / `available_days`). Create wizard, edit modal, and account cards all expose the full schedule.
+- Accounts can set a daily **availability window** (`available_start` / `available_end`, HH:mm). Empty means always on; overnight windows are supported. Outside the window the account is skipped for chat, and Retry-After points at the next open time. Timezone and weekday filters are covered in `account-available-schedule.md`.
+- Gateway-imposed first-byte / idle / non-stream timeouts still fail over, but no longer invent a cooldown clock — so a local guard does not look like an upstream rate limit and sibling models keep serving.
+- Runtime no longer imports the Qoder provider package: child-process worker HOME/spawn, login admin, catalog/quota fallback, and liveness probes go through the provider `WorkerRuntime` seam (`Adapter.Worker`, with a default registration for bare registries). Qoder native-v1 accounts keep the worker path and PAT accounts stay in-process.
+- v2 Spec+Hooks identity adapters now declare an explicit `IdentityContract` (`profile_none` for ClientParams-only custom, `typed_builder` with the owning request builder for the rest). Conformance enforces it in both directions: declared identity adapters must be byte-exact identity with no trace, and undeclared adapters must expose at least one TransformID.
+- A dispatch group can now be addressed by its console display name as well as its logical model id. A client that sends the dotted display name (for example `deepseek-v4.1-flash`) instead of the hyphenated id advertised by `/v1/models` (`deepseek-v4-1-flash`) now enters the ordered group instead of silently falling through to the unconstrained cross-provider pool under a normal key. The logical id stays authoritative: an exact id that is disabled does not alias to a same-named group, a duplicate display name is ambiguous and is not resolved, and an unknown name keeps the ordinary bare-model route.
+- Added resolver coverage for the display-name alias, direct id precedence, ambiguous/disabled/unknown names, and the disabled-id-does-not-alias case.
+- Ordered (priority) dispatch groups now use a true two-level selection. Canvas member/seat order strictly defines priority tiers: while an earlier seat still has a ready account the route never jumps to a later seat. Within one wildcard seat/tier, multiple accounts are chosen by each account's own priority (the account-page weight) plus live health — error EMA, TTFB versus peers, and in-flight utilization — using the same adaptive scorer as the global router. Same-tier session affinity is still honored before scoring, and a failed tier still falls through to the next seat through the existing exclude / tier-budget path.
+- In-tier scoring deliberately uses the account weight rather than the wildcard member weight. One wildcard seat shares a single member weight across all of its accounts, so keeping the member resolver would give every sibling the same base score and collapse the choice back to account-ID order. Member weights still drive the non-ordered strategies (weighted round-robin / fill-first) unchanged.
+- Added pool-level and canvas-seat (`pickSeats`) regression coverage for the contiguous top-tier prefix, never leaving the top tier, account-weight dominance, health preference, same-tier pin precedence, next-tier fallback after exclusion, and sibling-before-next-seat failover. The lazy catalog refresh test now resets the process-global refresh dedupe gate so repeated `go test -count=N` runs stay isolated.
+- The seat editor hint now states the weight scope explicitly: in an ordered group an account weight competes only inside its own provider seat/tier and never crosses seats (an earlier low-weight provider still wins over a later high-weight one), while a plain non-aggregated model pool compares account weight globally across all providers. Contrast tests lock both scopes.
+- In an Ordered (priority) dispatch group, session affinity and account pins can no longer bypass the canvas seat order. A conversation previously bound to a later seat (for example the final custom-API seat reached during an earlier failover) is now routed back to the highest-priority ready seat whenever an earlier seat still has a ready account; affinity is still honored within the same priority tier so multi-turn provider-side session/prefix caching is preserved. Round-robin, weighted, fill-first, least-busy, FEFO and adaptive strategies keep their existing hot-pin behavior, and plain (non-aggregated) routes are unchanged.
+- When a sticky pin is overridden by canvas priority, the executor records a dedicated `priority_preempted` escape reason instead of mislabeling it as an upstream failure; the System page renders the last escape reason in the console language (with the raw code as fallback).
+- Added regression coverage at both the pool selection layer (cross-tier pin ignored, same-tier pin kept, fallback when earlier seats are down, round-robin pin preserved, resolver-gated condition) and the executor end-to-end path (bound-to-last-seat session is moved to the first seat, rebound there, and stays sticky on the next turn).
+- When failover is off for a dispatch group, routing now strictly locks to the first ordered canvas seat card (and its accounts) during selection; a later seat such as the custom-API seat is never reached, even when the first seat has no ready account. Previously the request-level attempt budget only capped retries after a send failure and did not stop cross-seat selection escape.
+- The console editor now states the exact failover semantics (on = walk seats in canvas order and fail over; off = lock the first seat) and shows a prominent warning with a one-click enable action when the global per-model strategy override is off, because the saved Ordered strategy is then ignored in favor of the global routing strategy.
+- The aggregation preview sends the live failover switch and attempt budget, reports the effective strategy and first-seat lock state, and marks later seats as locked instead of implying they are reachable.
+- Compile-time seat groups are transient (`json:"-"`) and are not persisted; legacy member lists without a canvas document keep their previous routing behavior.
+- Codex requests present the official stable CLI identity, `codex_cli_rs/0.178.0`.
+- DevEco Code login on a deployed console now accepts the callback the operator copies from the browser: the `tempToken` / `siteId` / `code` form fields (DevTools Form Data), a "Copy as cURL" block in either the bash or the Windows cmd/PowerShell dialect, or the callback URL. Since the browser's redirect goes to `127.0.0.1` on the operator's own machine, the console's own loopback listener cannot receive it — the account card and the add-account wizard now show the copy-from-DevTools step in bold.
+- Ran `errcheck` across the tree and triaged every production finding outside the idiomatic deferred `Close`/`Fprint` patterns: background catalog/quota refreshes and the startup `RefreshAll` now explicitly discard errors already recorded on account health; best-effort response-body drains, read-deadline unblocks, and temp-file cleanup defers mark the ignored errors intentional. No behavior changes.
+- Added unit tests for the v2 Spec+Hooks kernel: `internal/core/policy` covers profile selection, transform registration/order/trace, operator-emission rejection and JSON application (100% statement coverage); `internal/providerspec` covers YAML parse/validation, file loading and registry copy/overwrite semantics (88.6%); `internal/core/transport` covers in-memory vs temp-file replay bodies, replay/cleanup and factory proxy construction (75.5%).
+- Overview cooling countdowns now share the console’s one-second clock instead of starting a private 1s timer on the page.
+- Runtime log auto-refresh stops its interval while the tab is hidden, catches up on return, skips overlapping polls, and avoids a re-render when the page fingerprint is unchanged.
+- Route-chain live timers tick from a visibility-aware animation frame (~200ms) instead of a fixed 100ms interval, so hidden tabs stop the clock without dulling the in-view progress animation.
+- Overview summary no longer rebuilds every account view (or probe credentials) just to show sidebar counts; it uses a SQL COUNT plus a single pool snapshot.
+- Account list no longer decodes credentials on every poll; Kiro overage writability is resolved on single-account views (with an AuthType fast-path on the list).
+- `/api/live` now joins a thin SQL meta query with one pool `LiveSlots` snapshot instead of rebuilding full account views (no quota JSON / routing tables on the poll path).
+- Account list joins store rows with one pool `ConsoleSlots` snapshot (no per-account lock, no Catalog/Models clone) instead of N `ByID` / full `Items()` clones.
+- Chat hops and in-process providers (including Qoder/qauth, CodeArts, Devin leftovers) share a larger HTTP keep-alive pool (64 idle conns per host) so concurrent turns stop paying fresh TCP/TLS setup on Go’s default limit of 2.
+- Streaming first-byte timeout now defaults to the shared 90s bound when unset, so a hung upstream fails over instead of stalling the client forever.
+- Catalog context-window lookups hit the merged memo without cloning the full model list; `Get` keeps one projection clone for the memo and returns the fresh projection to the caller.
+- Overview live poll intervals are slightly slower (3s / 1s expanded) now that `/api/live` is cheap enough that the UI no longer needs sub-second hammering for occupancy.
+- Pool `clone` reuses immutable Catalog/Models/FreeModels/EnabledModels snapshots (replaced wholesale) instead of copying them on every PickRoute / Items; failover refresh and tier exclusion scan via `ForEach` without cloning.
+- Runtime catalog/quota/liveness sweeps and control allow projection use pool `ForEach` (identity-only or allow-row projection) instead of full `Items()` clones; dead accounts skip ByID clones on RefreshAll / worker liveness.
+- Native chat JSON restore / model rewrite skip a second `json.Marshal` when no tool name or model alias actually changes.
+- Pool `clone` shares immutable `NativeModels` snapshots (MergeNativeModels / RemoveModel replace wholesale / copy-on-write) so PickRoute / Items skip that map copy.
+- `RewriteOpenAIChatBody` / `DropSystemPrompt` skip remarsal when the rewrite is a no-op (same bytes); aggregation `ReadyItems` uses `cloneReady` (no cooldown-map deep copy).
+- Pool `clone` / PickRoute share cooldown maps (`ModelDownUntil` / backoff / last-kind) as immutable snapshots; MarkClassified / MarkOK / ClearCooldown copy-on-write before mutating.
+- Pool `clone` / PickRoute share `ProvenModels` and `Quota` the same way (`rememberProvenModel` / `dropProvenModel` copy-on-write; `MergeQuota` replaces the pointer).
+- Anthropic→OpenAI / Responses `response.completed` stream relay no longer invents `finish_reason: "stop"` when upstream omits a terminal reason (prefer omit).
+- Native Responses accounting (`ParseResponsesEvent`) no longer invents `FinishReason:"stop"` on `response.completed` (terminal stays true; incomplete/failed still map to length/error).
+- Aggregation `ReadyItems` preallocates to pool size so seat scans avoid grow-on-append.
+- Removed unused helpers: `qoder.numberField` / `fmtResetTime`, `meta.allowBaseURL` / `decodeImportMap`, `codex.classifiedErrorf`.
+- PickRoute builds/sorts reusable candidate index buffers under the pool lock (no per-request `[]Item` alloc; sorts ints instead of full Item values); PreferAccount short-circuits before the scan; region filter/FEFO compact indices in place; least-busy picks without a secondary slice/sort.
+- PickRoute match path pre-normalizes Provider/Region filters once and compares against already-canonical Item fields; adaptive / WRR / fill-first / least-busy pick from indices (no `[]Item` materialize).
+- Native Anthropic SSE relay skips decode/remarsal unless a sanitized tool name appears in the frame (content deltas stay verbatim; restore reports no-op without remarsal).
+- OpenAI chat stream tool-args normalizer skips decode/remarsal unless the frame mentions `tool_calls` / `arguments` or a non-null `finish_reason` (content deltas stay verbatim).
+- `/api/live` projects meta + pool slots directly (no intermediate `AccountView`, no RFC3339 format→parse round-trip on every poll); `ListLiveMeta` preallocates.
+- Catalog merged memo indexes context windows so `ModelContextWindows` is O(1) after a warm Get.
+- Nil HTTP-client fallbacks (executor stream/probe, Qoder adapter/worker, first-byte helper) use a process-wide shared keep-alive client instead of `http.DefaultClient` (2 idle conns/host).
+- Native Responses tool-name restore skips remarsal when a flattened name appears only in user content / arguments (no protocol field changed).
+- WorkBuddy SSE sanitize skips decode/remarsal unless the frame has empty/null junk, usage, or a duplicate role (clean content deltas stay verbatim).
+- Codex/Meta Responses SSE converters skip a full map unmarshal for text/reasoning deltas (plain `delta` string only).
+- QwenWork SSE unwrap uses a typed outer envelope (skips `headers` map alloc); CodeArts reuses one payload decode per frame (no double unmarshal); MiniMax Anthropic SSE text/thinking deltas take a typed plain delta (no full map unmarshal).
+- MarkClassified / MarkOK / ClearCooldown observer snapshots drop Catalog/Models/Quota/ProvenModels so dirty-set entries do not pin those headers until SQLite drain.
+- DevEco context-overflow SSE/body rewrite skips full map unmarshal unless the frame mentions overflow markers (`OverLimitRequestBody` / known phrases).
+- Probe `RoutableItems` uses `cloneProbe` (drops Catalog/Quota/cooldown maps; keeps model-id maps) instead of a full Item snapshot; a detached list is still required because probes retain accounts across upstream I/O.
+- OpenCode Responses SSE text/reasoning deltas skip a full map unmarshal (typed plain `delta`, same gate as Codex/Meta).
+- OpenCode Anthropic SSE text/thinking deltas skip a full map unmarshal (typed plain delta, same gate as MiniMax).
+- Zhipu / FreeMilk chat SSE aggregators use a smaller typed decode for content/reasoning deltas (skip tool/usage/finish frames).
+- DoubaoWork `CHUNK_DELTA` frames take a typed plain `text` decode (skip full map unmarshal on the hot content path).
+- FreeMilk chat body uses typed `SanitizeChatMessages` + one marshal (drops the Marshal→[]any→Sanitize→Marshal round-trip); Zhipu / Kimi / OpenCode chat builders sanitize gateway `tool_result_*` before wire so those internal fields never leak upstream.
+- Shared OpenAI chat wire (`BuildUpstreamBody`) and Zhipu / OpenCode chat bodies build a typed wire struct once (drop Marshal→map→Marshal). Unexported test-only `workbuddy.expandImport` and unexported in-package `kimi.localCredentialPaths`.
+- Kimi chat body uses a typed wire + one marshal (thinking / tool-id / temperature on typed path); DevEco builds the mutation map from wire fields without Marshal→map. Doc-only `anthropicToChatRequestDrops` / `anthropicToOpenAIStreamDrops` unexported.
+- Trae chat rebuilds a wire map from typed `SanitizeChatMessages` (no Marshal→map) and mutates via `prepareBodyObj` in place (one final marshal; `PrepareBody` []byte stays for adapters). Solo message/tool reshape stays map-based after that wire map. `mapAnthropicStopToOpenAI` unexported; `MapOpenAIFinishToAnthropic` stays for gateway.
+- WorkBuddy chat rebuilds a wire map from typed `SanitizeChatMessages` (no Marshal→map) and mutates via `prepareBodyObj` in place (one final marshal; `PrepareBody` []byte stays for adapters/tests). Raw chat paths mutate the decoded map once the same way.
+- Kimi / custom chat SSE aggregators use a smaller typed decode for content/reasoning deltas (skip tool/usage/finish/error frames), matching Zhipu / FreeMilk.
+- `/api/overview` joins thin SQL meta with one pool `ConsoleSlots` snapshot (plus `Counts` for worker headcounts) instead of rebuilding full account views; FE still loads detail via `/api/accounts`.
+- Command NDJSON rewrite uses a typed content/reasoning delta gate (skip full `generateEvent` decode on clean text/reasoning lines).
+- Trae Solo non-stream Aggregate folds into a typed `soloAggregate` (no OpenAI-shaped map → Marshal → Unmarshal into ChatOutcome); stream chunks use typed OpenAI wire structs.
+- Probe auth / native model maps are provider-neutral (`providers.IsAuthFailure`, `providers.NativeModelMap`) so runtime no longer needs qoder helpers for those paths.
+- Kiro OpenAI chat SSE emit uses typed chunk / delta / tool_call structs (no per-delta map builds); empty `finish_reason` is omitted rather than null.
+- Runtime `refreshOne` prefers Adapter.Prober for Prober-backed child-process accounts (legacy Qoder workers included); check-in force quota uses a `forcedQuotaSnapshotter` interface instead of `*qoder.Client`.
+- WorkBuddy SSE Aggregate folds into a typed `chatAggregate` (no OpenAI-shaped map → Marshal → Unmarshal into ChatOutcome).
+- Meta / Codex Responses→Chat SSE emit uses typed chunk / delta / tool_call / usage structs (no per-delta map builds).
+- Provider-neutral `TransportError` / `HTTPStatusError` / `WorkerLiveness`; Qoder implements `WorkerAlive` so runtime liveness prefers the Adapter over a direct WorkerClient hop.
+- Chat pass-through: stop inventing context windows, Max mode, and default reasoning from catalog/console; Drop system prompt now defaults off; WorkBuddy `cache_retention` is opt-in via `CLI2API_WORKBUDDY_CACHE_RETENTION` (LogInvent `compat_env` when filled); Qoder Direct/qauth honor account and global HTTP proxies.
+- FreeMilk / MiniMax toggle / DoubaoWork / Devin / QwenWork no longer invent reasoning or max-token defaults when the client omits them (onlyReasoning locks and protocol-required `max_input_tokens` stay annotated).
+- Qoder catalog `is_reasoning`, WorkBuddy/Kiro invented `summary`/`verbosity`, and DevEco unconditional `enable_thinking` are pass-through now; protocol-required max fills log invent.
+- Codex no longer invents `parallel_tool_calls=true` when the client omits it (lite still forces `false`).
+- Codex merges protocol-required `include` into the client list instead of replacing it; DoubaoWork no longer invents `parallel_tool_calls=true` on omit.
+- CodeArts omits `tool_stream` without tools and skips empty `prompt_cache_key`/`chat_id`; QwenWork no longer invents `is_reasoning:false` / `is_vl:true` on omit (client intent and known catalog Images only).
+- FreeMilk and the structured OpenAI translate path no longer invent `stream_options.include_usage` when the client omits it (raw OpenAI rewrite still preserves a client-supplied object).
+- Meta unknown-model caps match known Muse (`CanDisableThinking`) so omit no longer invents catalog `high`; Zhipu strips JSON nulls and gateway-only fields (`is_reasoning` / `max_input_tokens` / …) on the OpenAI chat wire.
+- OpenCode no longer invents Anthropic `tool_choice: {type:"auto", disable_parallel_tool_use:true}` when the client omits `tool_choice` (parallel=false only attaches when a choice is present); Kiro no longer invents tool_choice `"auto"` on omit/unknown.
+- OpenAI-compat native prep omits JSON null sampling members and gateway-only keys (`is_reasoning` / `max_input_tokens` / …); custom Responses DropSystem omits `instructions` instead of inventing `""`; Command no longer invents tool-result `toolName:"unknown"`.
+- Executor/gateway no longer invent OpenAI `finish_reason:"stop"`, usage `source:"estimate"`, or an empty Anthropic text block / `end_turn` when upstream omits them (tool_calls still derived from present tool payloads).
+- Custom OpenAI SSE aggregate / JSON→SSE rewrite no longer invent `finish_reason:"stop"` when upstream omits it (tool_calls still derived from present tool payloads).
+- Translate + MiniMax Anthropic paths no longer invent `tool_choice: {type:"auto", disable_parallel_tool_use:true}` when the client omits `tool_choice` (parallel=false only attaches when a choice is present); CodeArts no longer invents `tool_choice:"auto"` when tools are present but choice is omitted.
+- DoubaoWork splits omit vs explicit `tool_choice=auto` (omit invents neither payload nor prompt clause); Codex deletes JSON-null `instructions` instead of inventing `""`; Qoder omits base `is_vl` and LogInvents empty-model→`auto`.
+- WorkBuddy leading-system placeholder and Codex forced `store:false` LogInvent as `protocol_required`; CodeArts `tool_stream=true` with tools is a silent protocol fill on the rebuilt body (no per-request invent).
+- Codex chat/native builders omit empty `instructions`; non-ChatGPT still invents `""` with LogInvent (`protocol_required`); Meta DropSystem omits `instructions` like custom.
+- Command empty `system:""` LogInvent as `protocol_required`; Kimi forced `stream` / `stream_options.include_usage` omit fills silently (explicit non-true `include_usage` logs `protocol_override`).
+- Forced `stream=true` no longer LogInvents on client omit (silent protocol fill via shared `policy.ForceStreamTrue` / `ForceStreamTrueRaw`); only explicit `stream:false` → true logs `protocol_override` (WorkBuddy/Trae/Meta/custom/Codex). ChatRequest-rebuild paths stay silent. CodeArts `tool_stream`, Command envelope scaffolding, and Trae `function` scene avoid per-request invent spam.
+- WorkBuddy/Trae no longer invent `tool_choice:"auto"` for a nameless forced function choice (field omitted); Meta omits null/empty/`name:""` tool_choice and maps `{"type":"auto"}` to the string form instead of inventing JSON null.
+- Translate / OpenCode / MiniMax drop nameless tool_calls / tool_use instead of inventing name `"tool"`; QwenWork omits empty `tools:[]` when the client omitted tools, sent `[]`, or chose `tool_choice:none`.
+- Translate / OpenCode / MiniMax drop id-less tool_result / function_call_output instead of inventing id `"tool"`; DevEco omits nameless or unknown forced `tool_choice` instead of inventing `"auto"` (tools stay un-narrowed).
+- CodeArts / Qoder (adapter + direct) / QwenWork no longer invent `finish_reason:"stop"` or usage `source:"estimate"`/`"upstream"` when upstream omits them (tool_calls still derived from present tool payloads).
+- CodeArts omits malformed present `tool_choice` (unknown string/object, nameless forced function) instead of inventing `"auto"`; explicit `"auto"` / `{"type":"auto"}` still pass through.
+- OpenCode / MiniMax no longer invent `finish_reason:"stop"` when upstream omits it (tool_calls still derived from present tool payloads).
+- Zhipu SSE aggregate and Command finish normalize no longer invent `finish_reason:"stop"` when upstream omits it (tool_calls still derived from present tool payloads).
+- Kimi SSE aggregate no longer invents `finish_reason:"stop"` when upstream omits it (tool_calls still derived from present tool payloads).
+- DoubaoWork no longer invents `finish_reason:"stop"` or estimated usage when Doubao's stream omits them (tool_calls still derived from present tool payloads).
+- Qoder / QwenWork truncated-stream salvage no longer invents `finish_reason:"stop"` when upstream never sent a finish (tool_calls still derived from present tool payloads).
+- Kiro no longer invents usage `source:"estimate"` when filling local token counts (stated upstream counts with credits still report `source:"provider"`).
+- WorkBuddy Aggregate no longer invents `id` / `created` when upstream omitted them; outcome only sets usage `source:"upstream"` when a usage object was present.
+- Trae / Command / Codex / Meta no longer invent usage `source:"upstream"` when upstream omitted usage (matching WorkBuddy/Kiro).
+- OpenCode / MiniMax / custom no longer invent usage `source:"upstream"` when upstream omitted usage (matching Trae/WorkBuddy).
+- Devin no longer invents usage `source:"upstream"` when Connect omitted a usage frame (matching Trae/WorkBuddy/Command).
+- Codex `store:false` / lite `parallel_tool_calls:false`: omit logs `protocol_required`; explicit conflicting client values log `protocol_override`; already-correct `false` stays silent.
+- MiniMax / OpenCode / translate invalid `max_tokens` (≤0 / bad JSON) log `protocol_override` instead of `protocol_required` (omit still `protocol_required`).
+- Command drops id-less tool_result; Kiro omits nameless forced `tool_choice`; MiniMax stream drops nameless tool_use. `response.incomplete`→Chat `finish_reason:"length"` stays an intentional Responses↔Chat semantic map (documented).
+- Reliability routing now separates Retry / Cool / account-vs-model scope: peer hops use a per-kind budget, soft-open circuits are opt-in, and rate-limit cools stay model-scoped by default.
+- System settings keep the global account routing strategy (including least-busy). Dispatch groups add a strategy-override switch: off inherits that global strategy for every aggregated model; on uses each group's saved strategy only for aggregated models.
+- Aggregate strategy options align with the global router plus priority order, and PickRoute / seat ordering must follow the effective strategy strictly.
+- System settings now expose **soft-open circuit**, **peer-hop retry budgets**, and the **wall-clock failover cap**, persisted as `reliability_settings` and applied on boot / PATCH.
+- Routing tab shows live **adaptive EMA samples** and soft-open counters (`routing_health`) so operators can see which seats the adaptive scorer is learning.
+- Add **Adaptive** account routing (`adaptive`): scores recent errors, first-byte latency, and in-flight load, then weighted-random picks with a small exploration share so recovering accounts keep getting probed. Available as the global strategy and as a per-model aggregation strategy when override is on.
+- Hard-cut account routing to four global strategies: balanced (`weighted-round-robin`), least-busy, primary (`fill-first`), and FEFO. Aggregation models keep ordered (`priority`) as a fifth option when strategy override is on.
+- Removed `least-quota-first` and `most-quota-first`. On boot, stored global and aggregation values migrate to FEFO; `round-robin` migrates to balanced. PATCH rejects the old names.
+- Console copy separates account **weight** from member **order**, so primary/balanced are no longer described as “priority” in the confusing sense.
+- Adaptive health samples are now scoped per account **and** model, so a flaky model no longer demotes siblings on the same personal account. Account-wide auth/quota failures still demote every model on that account.
+- Failover walks gain a wall-clock budget (about 3× stream first-byte, floored at 2 minutes and capped at 5) plus tighter per-kind hop caps for timeouts (4) and unavailable (8), so stacked slow seats cannot hold a client for many minutes.
+- Live processes install a personal soft-open circuit at boot (second 429 / brief 5xx opens cooldown; auth and quota still open immediately). Escalated repeat cooldowns get ±12.5% jitter so shared outages do not wake every account together.
+- Swept the tree with staticcheck 2026.2.2 and cleared all findings: removed two dead assignments (the unused `toolBlocks` map value in the OpenAI-compatible stream translator and the campaign-list result overwritten on the Qoder check-in retry), passed a real context instead of `nil` to the request-context cancellation check, split test assertions that called stateful `Acquire`/`Consume` twice in one boolean expression, and applied the style fixes (unconditional `TrimSuffix`/`TrimPrefix`, lowercase error strings, HTTP status constants, struct-to-struct conversion).
+- Documented the remaining SA1019 deprecations as intentional protocol compatibility: raw EC coordinates for the CodeArts DPoP JWK and RSA PKCS#1 v1.5 encryption for the Qoder/QwenWork auth payloads, which the upstream endpoints require.
+- Ran `go mod tidy` so `gopkg.in/yaml.v3` is recorded as a direct dependency; `go mod tidy -diff` is clean.
+- Start the v2 Spec+Hooks kernel: Provider Spec YAML for all adapters, shared conformance C1–C8 (fixture mode), engine switches (`CLI2API_ENGINE` / per-provider / PCT), and Custom `provider-spec-v1` dual-read with light save checks.
+- Zhipu Spec+Hooks `PrepareBody` is no longer identity: force SSE, sanitize gateway `tool_result_*`, and rewrite `developer`→`system`, with legacy/shadow/v2 engine parity.
+- Kimi / FreeMilk / OpenCode / OpenAI-compat Spec+Hooks `PrepareBody` likewise leave identity: force SSE (Kimi also forces `stream_options.include_usage`), sanitize wire fields, and rewrite `developer`→`system` where required.
+
+### 中文
+
+- 账号可用时段支持 **IANA 时区**与 **星期过滤**（`available_timezone` / `available_days`）。创建向导、编辑弹窗与账号卡片均贯通完整日程。
+- 账号可设置每日**可用时段**（`available_start` / `available_end`，HH:mm）。留空表示全天可用；支持跨午夜。时段外不参与聊天选号，Retry-After 指向下次开放时间。时区与星期过滤见 `account-available-schedule.md`。
+- 网关侧首字节 / 空闲 / 非流式超时仍会故障转移，但不再写入冷却时钟——本地超时不再伪装成上游限流，同账号其他模型可继续服务。
+- runtime 不再 import Qoder provider 包：子进程 worker 的 HOME/spawn、登录 admin、catalog/quota 兜底与存活探测统一走 provider `WorkerRuntime` seam（`Adapter.Worker`，裸注册表走默认注册）。Qoder native-v1 账号继续走 worker，PAT 账号保持进程内运行。
+- v2 Spec+Hooks 身份适配器现在显式声明 `IdentityContract`（仅 ClientParams 的 custom 为 `profile_none`，其余为 `typed_builder` 并注明所属请求 builder）。conformance 双向守卫：声明 identity 的必须逐字节原样返回且无 trace，未声明的必须至少暴露一个 TransformID。
+- 调度组现在既可用逻辑模型 ID 调用，也可用控制台展示名调用。客户端若发送点号展示名（例如 `deepseek-v4.1-flash`）而非 `/v1/models` 公布的连字符 ID（`deepseek-v4-1-flash`），现在会正确进入有序调度组，而不是在普通密钥下静默落入不受优先级约束的跨供应商全局池。逻辑 ID 始终优先：被禁用的精确 ID 不会回退到同名组，重复展示名因歧义不予解析，未知名称仍走普通裸模型路由。
+- 新增解析器测试，覆盖展示名别名、ID 直接优先、重名/禁用/未知名称，以及“禁用的精确 ID 不回退到同名别名”。
+- 有序（priority）调度组现在是真正的两级选路。画布成员/座位顺序严格决定优先级层：只要前一个座位仍有就绪账号，就绝不会跳到后面的座位；同一通配座位/优先级层内的多个账号，则按各账号自身的优先级（账号页权重）叠加实时健康（错误 EMA、相对同侪的 TTFB、在途负载）选择，复用全局路由同款自适应评分。同层会话粘性仍优先于评分；某一层失败后仍沿既有的 exclude / tier-budget 机制降级到下一座位。
+- 层内评分刻意使用账号权重而非通配成员权重：一个通配座位的所有账号共享同一个成员权重，若继续使用成员解析器，会让所有兄弟账号的基础分相同、选择退化为按账号 ID 排序。成员权重仍照常驱动非有序策略（加权轮询 / 主号优先），不受影响。
+- 新增选路层与画布座位（`pickSeats`）回归测试，覆盖最高层连续前缀、绝不跨层、账号权重主导、健康偏好、同层粘性优先、排除后降级到下一层、同座位兄弟账号先于下一座位故障转移；懒加载目录刷新测试也会重置进程级刷新去重 gate，使 `go test -count=N` 重复运行彼此隔离。
+- 座位编辑提示现在明确写出权重作用域：有序调度组内账号权重只在所属供应商座位/层内竞争、不跨座位（前面的低权重供应商仍优先于后面的高权重供应商），而不走调度组的普通模型池会跨所有供应商在同一池内统一比较账号权重；新增对照测试锁定这两种作用域。
+- 有序（priority）调度组中，会话粘性与账号指定不再能绕过画布座位顺序。此前因某次故障转移被粘到后面座位（例如最后一个自定义 API 座位）的会话，只要更靠前的座位仍有就绪账号，现在会被强制选回最高优先级的就绪座位；同一优先级层内仍保留粘性，以维持多轮对话在供应商侧的会话/前缀缓存。轮询、加权、主号优先、最少忙碌、FEFO、自适应等策略保持原有热钉行为，普通（非聚合）路由不受影响。
+- 当粘性绑定被画布顺序覆盖时，执行器会记录专门的 `priority_preempted` 逃逸原因，而不是误标为上游故障；系统页会用控制台语言展示最近一次逃逸原因（未知原因回退显示原始代码）。
+- 新增选路层与执行器端到端回归测试：跨层粘性被忽略、同层粘性保留、前座全部不可用时正常兜底、轮询热钉不变、resolver 门控条件，以及“粘在末座的会话被改选首座、重绑并在下一轮保持粘性”的完整链路。
+- 调度组关闭故障转移时，选路阶段现在严格锁定画布排序后的第一个座位卡片（及其账号）；即使首座没有就绪账号，也不会逃逸到后面的座位（例如自定义 API 座位）。此前请求级尝试次数只限制请求发出失败后的重试，管不住选路期的跨座位跳转。
+- 控制台编辑器现在明确说明故障转移的确切语义（开启＝按画布顺序跨座位兜底；关闭＝锁定首座），并在全局「按模型覆盖策略」关闭时显示醒目警告与一键开启按钮——因为此时保存的「有序」会被忽略，实际跟随全局路由策略。
+- 调度组预览会携带当前故障转移开关与尝试次数，返回实际生效策略与首座锁定状态，并把后续座位标记为已锁定，而不是暗示它们仍可被尝试。
+- 编译期座位分组为瞬态字段（`json:"-"`），不写入数据库；没有画布文档的旧版成员列表保持原有路由行为。
+- Codex 请求使用官方稳定版 CLI 身份 `codex_cli_rs/0.178.0`。
+- 云端部署时 DevEco Code 登录可以粘贴浏览器里复制出来的回调：`tempToken` / `siteId` / `code` 表单字段（DevTools 的 Form Data）、bash 或 Windows cmd/PowerShell 两种格式的「Copy as cURL」文本，或回调 URL。浏览器跳转的 `127.0.0.1` 是操作者本机的回环地址，控制台的 loopback 监听收不到；账号卡片和添加账号向导现在会把「从开发者工具复制」这一步加粗提示。
+- 用 `errcheck` 全量扫描并逐条甄别生产代码（惯用法的延迟 `Close`/`Fprint` 除外）：后台目录/额度刷新与启动 `RefreshAll` 显式忽略已记录到账号健康状态的错误；尽力而为的响应体排空、读超时解除阻塞、临时文件清理延迟删除均显式标注，行为不变。
+- 为 v2 Spec+Hooks 内核补齐单测：`internal/core/policy` 覆盖 profile 选择、transform 注册/顺序/trace、operator 发射拒绝与 JSON 应用（语句覆盖率 100%）；`internal/providerspec` 覆盖 YAML 解析/校验、文件加载与注册表拷贝/覆盖语义（88.6%）；`internal/core/transport` 覆盖内存/临时文件两种 replay body、重放/清理与工厂代理构造（75.5%）。
+- 概览冷却倒计时改为共用控制台的一秒时钟，不再在页面上单独起 1 秒定时器。
+- 运行时日志自动刷新在标签页隐藏时停掉定时器，回到前台再补一次，并避免重叠请求与页面指纹未变时的无重渲染。
+- 路由链实时计时改为仅在可见时用动画帧驱动（约 200ms），隐藏标签页不再空转，前台进度动画仍保持流畅。
+- 概览摘要不再为侧栏计数重建全部账号视图（或探测凭证），改为 SQL COUNT 加一次 pool 快照。
+- 账号列表轮询不再每次解码凭证；Kiro 超额可写性改在单账号视图解析（列表仅用 AuthType 快路径）。
+- `/api/live` 改为轻量 SQL 元数据 + 一次 pool `LiveSlots` 快照，不再为轮询重建完整账号视图（不再读 quota JSON / 路由表）。
+- 账号列表改为 store 行 + 一次 pool `ConsoleSlots` 快照（不再 N 次加锁 / 不再克隆 Catalog/Models），替代 `ByID` 与完整 `Items()`。
+- Chat 与进程内供应商（含 Qoder/qauth、CodeArts、Devin 剩余路径）共用更大的 HTTP 连接池（每 host 64 条空闲连接），避免 Go 默认每 host 仅 2 条导致并发反复建连。
+- 流式首字节超时在未配置环境变量时回落到共享的 90 秒上限，挂起的上游会失败转移而不是一直卡住客户端。
+- Catalog 上下文窗口查询直接读合并 memo，不再为查一个窗口克隆整表；`Get` 只为 memo 克隆一份投影，调用方拿到新建投影本身。
+- 概览实时轮询略放慢（3s / 展开 1s）：`/api/live` 已足够轻，UI 不必再为占用数亚秒级狂打。
+- Pool `clone` 复用不可变 Catalog/Models/FreeModels/EnabledModels 快照（整表替换），PickRoute / Items 不再每次拷贝；failover 刷新与 tier 排除改为 `ForEach` 扫描，不再整表克隆。
+- Runtime 目录/额度/存活扫描与 control allow 投影改为 pool `ForEach`（只取身份字段或 allow 行），不再整表 `Items()` 克隆；RefreshAll / worker 存活对 dead 账号跳过 ByID 克隆。
+- Native chat JSON 在工具名或 model 别名未变更时跳过第二次 `json.Marshal`。
+- Pool `clone` 复用不可变 `NativeModels` 快照（MergeNativeModels / RemoveModel 整表替换或 copy-on-write），PickRoute / Items 不再拷贝该 map。
+- `RewriteOpenAIChatBody` / `DropSystemPrompt` 在改写无变化时跳过重序列化；聚合 `ReadyItems` 使用 `cloneReady`（不深拷贝冷却 map）。
+- Pool `clone` / PickRoute 复用不可变冷却 map 快照；MarkClassified / MarkOK / ClearCooldown 在写入前 copy-on-write。
+- Pool `clone` / PickRoute 同样复用 `ProvenModels` / `Quota`（`rememberProvenModel` / `dropProvenModel` copy-on-write；`MergeQuota` 整指针替换）。
+- Anthropic→OpenAI / Responses `response.completed` 流式转发在上游未给出终止原因时不再发明 `finish_reason: "stop"`（优先省略）。
+- Native Responses 记账（`ParseResponsesEvent`）在 `response.completed` 上不再发明 `FinishReason:"stop"`（仍标记 Terminal；incomplete/failed 仍映射为 length/error）。
+- 聚合 `ReadyItems` 按 pool 大小预分配，座位扫描避免反复 grow。
+- 删除未使用辅助函数：`qoder.numberField` / `fmtResetTime`、`meta.allowBaseURL` / `decodeImportMap`、`codex.classifiedErrorf`。
+- PickRoute 在 pool 锁下复用候选 index 缓冲（不再每次分配 `[]Item`；排序 int 而非整份 Item）；PreferAccount 先短路；region / FEFO 原地压缩 index；least-busy 不再二次切片/排序。
+- PickRoute 匹配路径对 Provider/Region 过滤条件只规范化一次，并与已规范的 Item 字段直接比较；adaptive / WRR / fill-first / least-busy 直接走 index（不再物化 `[]Item`）。
+- Native Anthropic SSE 转发仅在帧里出现已消毒工具名时才 decode/重序列化（内容 delta 保持原文；restore 无变化时不 remarsal）。
+- OpenAI chat 流式 tool-args 归一化仅在帧含 `tool_calls` / `arguments` 或非 null `finish_reason` 时才 decode/重序列化（内容 delta 保持原文）。
+- `/api/live` 直接用 meta + pool slot 投影（不再经中间 `AccountView`，也不再每轮 RFC3339 格式化再解析）；`ListLiveMeta` 预分配。
+- Catalog 合并 memo 为上下文窗口建索引，暖缓存后 `ModelContextWindows` 为 O(1)。
+- 空 HTTP client 回退（executor stream/probe、Qoder adapter/worker、首字节 helper）改用进程级共享 keep-alive 客户端，不再走 `http.DefaultClient`（每 host 仅 2 条空闲连接）。
+- Native Responses 工具名还原在扁平名仅出现于用户内容/arguments（协议字段未改）时跳过重序列化。
+- WorkBuddy SSE 清洗仅在帧含空/null 垃圾字段、usage 或重复 role 时才 decode/重序列化（干净内容 delta 保持原文）。
+- Codex/Meta Responses SSE 转换对 text/reasoning delta 跳过整表 map 反序列化（只读 plain `delta` 字符串）。
+- QwenWork SSE unwrap 用 typed 外层信封（跳过 `headers` map 分配）；CodeArts 每帧只解码一次 payload（不再二次反序列化）；MiniMax Anthropic SSE text/thinking delta 走 typed plain delta（跳过整表 map）。
+- MarkClassified / MarkOK / ClearCooldown 的 observer 快照丢弃 Catalog/Models/Quota/ProvenModels，避免 dirty-set 在 SQLite 落盘前钉住这些大头。
+- DevEco 上下文溢出 SSE/body 改写仅在帧含溢出标记（`OverLimitRequestBody` / 已知短语）时才整表 map 反序列化。
+- Probe `RoutableItems` 改用 `cloneProbe`（丢弃 Catalog/Quota/冷却 map，保留 model-id 映射），不再整份 Item 快照；仍需脱离列表，因为探测会在上游 I/O 期间持有账号。
+- OpenCode Responses SSE text/reasoning delta 跳过整表 map 反序列化（typed plain `delta`，与 Codex/Meta 同门闩）。
+- OpenCode Anthropic SSE text/thinking delta 跳过整表 map 反序列化（typed plain delta，与 MiniMax 同门闩）。
+- Zhipu / FreeMilk chat SSE 聚合对 content/reasoning delta 走更小 typed 解码（跳过 tool/usage/finish 帧）。
+- DoubaoWork `CHUNK_DELTA` 帧走 typed plain `text` 解码（热路径内容增量跳过整表 map）。
+- FreeMilk chat body 改用 typed `SanitizeChatMessages` + 一次序列化（去掉 Marshal→[]any→Sanitize→Marshal 往返）；Zhipu / Kimi / OpenCode chat 构建在出线前清洗网关 `tool_result_*`，避免内部字段泄漏到上游。
+- 共享 OpenAI chat 出线（`BuildUpstreamBody`）与 Zhipu / OpenCode chat body 改为 typed wire 一次序列化（去掉 Marshal→map→Marshal）。下沉仅测试用的 `workbuddy.expandImport` 与包内未导出的 `kimi.localCredentialPaths`。
+- Kimi chat body 改为 typed wire 一次序列化（thinking / tool-id / temperature 走 typed）；DevEco 从 wire 字段直接建 mutation map（去掉 Marshal→map）。文档表 `anthropicToChatRequestDrops` / `anthropicToOpenAIStreamDrops` 下沉为包内。
+- Trae chat 从 typed `SanitizeChatMessages` 直接建 wire map（去掉 Marshal→map），并在原地走 `prepareBodyObj`（最终一次序列化；`PrepareBody` []byte 留给适配器）。Solo 消息/工具整形在该 wire map 之后仍走 map。`mapAnthropicStopToOpenAI` 下沉为包内；`MapOpenAIFinishToAnthropic` 仍给 gateway 用。
+- WorkBuddy chat 从 typed `SanitizeChatMessages` 直接建 wire map（去掉 Marshal→map），并在原地走 `prepareBodyObj`（最终一次序列化；`PrepareBody` []byte 留给适配器/测试）。Raw chat 路径同样对已解码 map 原地改写一次。
+- Kimi / custom chat SSE 聚合对 content/reasoning delta 走更小 typed 解码（跳过 tool/usage/finish/error 帧），与 Zhipu / FreeMilk 同门闩。
+- `/api/overview` 改为轻量 SQL 元数据 + 一次 pool `ConsoleSlots` 快照（worker 计数走 `Counts`），不再重建完整账号视图；详情仍由 `/api/accounts` 提供。
+- Command NDJSON 改写对 content/reasoning delta 走 typed 门闩（干净 text/reasoning 行跳过完整 `generateEvent` 解码）。
+- Trae Solo 非流式 Aggregate 改为 typed `soloAggregate`（去掉 OpenAI 形 map → Marshal → Unmarshal 进 ChatOutcome）；流式 chunk 用 typed OpenAI wire。
+- Probe 鉴权判定与 native model map 下沉到 `providers.IsAuthFailure` / `providers.NativeModelMap`，runtime 这两处不再依赖 qoder helpers。
+- Kiro OpenAI chat SSE 发射改为 typed chunk / delta / tool_call（不再每帧建 map）；空 `finish_reason` 省略而非写 null。
+- Runtime `refreshOne` 对有 Prober 的 child-process 账号优先走 Adapter.Prober（含 legacy Qoder worker）；签到强制刷额度改用 `forcedQuotaSnapshotter` 接口，不再断言 `*qoder.Client`。
+- WorkBuddy SSE Aggregate 改为 typed `chatAggregate`（去掉 OpenAI 形 map → Marshal → Unmarshal 进 ChatOutcome）。
+- Meta / Codex Responses→Chat SSE 发射改为 typed chunk / delta / tool_call / usage（不再每帧建 map）。
+- 供应商中立的 `TransportError` / `HTTPStatusError` / `WorkerLiveness`；Qoder 实现 `WorkerAlive`，runtime 存活探测优先走 Adapter 而非直接 WorkerClient。
+- 聊天透传：不再用目录/控制台发明上下文窗口、Max 与默认推理强度；丢弃系统提示词默认关闭；WorkBuddy `cache_retention` 由 `CLI2API_WORKBUDDY_CACHE_RETENTION` 可选开启（填充时 LogInvent `compat_env`）；Qoder Direct/qauth 走账号与全局 HTTP 代理。
+- FreeMilk / MiniMax 开关模型 / DoubaoWork / Devin / QwenWork 在客户端省略时不再发明推理或 max token 默认值（onlyReasoning 锁定与协议必填 `max_input_tokens` 仍保留并打点）。
+- Qoder 目录 `is_reasoning`、WorkBuddy/Kiro 发明的 `summary`/`verbosity`、DevEco 无条件 `enable_thinking` 改为透传；协议必填 max 仍填充并打 invent 点。
+- Codex 在客户端省略时不再发明 `parallel_tool_calls=true`（lite 仍强制 `false`）。
+- Codex 将协议必填 `include` 合并进客户端列表而非整表替换；DoubaoWork 省略时不再发明 `parallel_tool_calls=true`。
+- CodeArts 无工具时省略 `tool_stream`，空锚点不发明 `prompt_cache_key`/`chat_id`；QwenWork 省略时不再发明 `is_reasoning:false` / `is_vl:true`（仅显式客户端意图与已知目录 Images）。
+- FreeMilk 与结构化 OpenAI translate 路径在客户端省略时不再发明 `stream_options.include_usage`（原始 OpenAI rewrite 仍保留客户端自带对象）。
+- Meta 未知模型 caps 与已知 Muse 一致（`CanDisableThinking`），省略时不再发明目录 `high`；Zhipu 在 OpenAI chat 线上剥离 JSON null 与网关专用字段（`is_reasoning` / `max_input_tokens` 等）。
+- OpenCode 在客户端省略 `tool_choice` 时不再发明 Anthropic `tool_choice: {type:"auto", disable_parallel_tool_use:true}`（仅在已有 choice 时附加 parallel=false）；Kiro 省略/未知时不再发明 tool_choice `"auto"`。
+- OpenAI-compat 原生准备路径省略 JSON null 采样字段与网关专用键；custom Responses 丢弃系统提示时省略 `instructions` 而不发明 `""`；Command 不再发明 tool-result 的 `toolName:"unknown"`。
+- Executor/gateway 在上游省略时不再发明 OpenAI `finish_reason:"stop"`、usage `source:"estimate"`，以及空的 Anthropic text 块 / `end_turn`（仍可从已有 tool payload 推导 tool_calls）。
+- Custom OpenAI SSE 聚合 / JSON→SSE 改写在上游省略时不再发明 `finish_reason:"stop"`（仍可从已有 tool payload 推导 tool_calls）。
+- Translate 与 MiniMax 的 Anthropic 路径在客户端省略 `tool_choice` 时不再发明 `{type:"auto", disable_parallel_tool_use:true}`（仅在已有 choice 时附加 parallel=false）；CodeArts 有工具但省略 choice 时不再发明 `tool_choice:"auto"`。
+- DoubaoWork 区分省略与显式 `tool_choice=auto`（省略时不发明 payload/prompt 子句）；Codex 对 JSON null `instructions` 改为删除而非发明 `""`；Qoder 基础体省略 `is_vl`，空 model→`auto` 打 invent 点。
+- WorkBuddy 前置 system 占位与 Codex 强制 `store:false` 以 `protocol_required` 打 invent 点；CodeArts 有工具时的 `tool_stream=true` 在重建体上静默协议填充（无每请求 invent）。
+- Codex chat/native 构建路径省略空 `instructions`；非 ChatGPT 仍以 LogInvent（`protocol_required`）发明 `""`；Meta DropSystem 与 custom 一样省略 `instructions`。
+- Command 空 `system:""` 以 `protocol_required` 打 invent 点；Kimi 强制 `stream` / `stream_options.include_usage` 省略时静默填充（显式非 true 的 `include_usage` 打 `protocol_override`）。
+- 强制 `stream=true` 在客户端省略时不再 LogInvent（经共享 `policy.ForceStreamTrue` / `ForceStreamTrueRaw` 静默协议填充）；仅显式 `stream:false`→true 打 `protocol_override`（WorkBuddy/Trae/Meta/custom/Codex）。ChatRequest 重建路径保持静默。CodeArts `tool_stream`、Command 信封脚手架与 Trae `function` scene 避免每请求 invent 刷屏。
+- WorkBuddy/Trae 对无函数名的强制 tool_choice 不再发明 `"auto"`（改为省略字段）；Meta 对 null/空串/`name:""` 省略 tool_choice，并将 `{"type":"auto"}` 映射为字符串形式，不再发明 JSON null。
+- Translate / OpenCode / MiniMax 对无名 tool_calls / tool_use 改为丢弃，不再发明 `"tool"`；QwenWork 在客户端省略、`tools:[]` 或 `tool_choice:none` 时省略空 tools 字段。
+- Translate / OpenCode / MiniMax 对无 id 的 tool_result / function_call_output 改为丢弃，不再发明 id `"tool"`；DevEco 对无函数名或未知强制 tool_choice 省略字段，不再发明 `"auto"`（tools 保持未收窄）。
+- CodeArts / Qoder（adapter + direct）/ QwenWork 在上游省略时不再发明 `finish_reason:"stop"` 或 usage `source:"estimate"`/`"upstream"`（仍可从已有 tool payload 推导 tool_calls）。
+- CodeArts 对畸形的已出现 `tool_choice`（未知字符串/对象、无名强制函数）改为省略字段，不再发明 `"auto"`；显式 `"auto"` / `{"type":"auto"}` 仍透传。
+- OpenCode / MiniMax 在上游省略时不再发明 `finish_reason:"stop"`（仍可从已有 tool payload 推导 tool_calls）。
+- Zhipu SSE 聚合与 Command finish 归一化在上游省略时不再发明 `finish_reason:"stop"`（仍可从已有 tool payload 推导 tool_calls）。
+- Kimi SSE 聚合在上游省略时不再发明 `finish_reason:"stop"`（仍可从已有 tool payload 推导 tool_calls）。
+- DoubaoWork 在豆包流省略时不再发明 `finish_reason:"stop"` 或估算 usage（仍可从已有 tool payload 推导 tool_calls）。
+- Qoder / QwenWork 截断流挽救在上游未给出 finish 时不再发明 `finish_reason:"stop"`（仍可从已有 tool payload 推导 tool_calls）。
+- Kiro 在本地补齐 token 计数时不再发明 usage `source:"estimate"`（上游明示计数且带 credits 时仍报告 `source:"provider"`）。
+- WorkBuddy Aggregate 在上游省略时不再发明 `id` / `created`；仅当上游实际带了 usage 对象时才设置 usage `source:"upstream"`。
+- Trae / Command / Codex / Meta 在上游省略 usage 时不再发明 `source:"upstream"`（与 WorkBuddy/Kiro 一致）。
+- OpenCode / MiniMax / custom 在上游省略 usage 时不再发明 `source:"upstream"`（与 Trae/WorkBuddy 一致）。
+- Devin 在 Connect 省略 usage 帧时不再发明 `source:"upstream"`（与 Trae/WorkBuddy/Command 一致）。
+- Codex `store:false` / lite `parallel_tool_calls:false`：省略打 `protocol_required`；显式冲突值打 `protocol_override`；已是 `false` 保持静默。
+- MiniMax / OpenCode / translate 对非法 `max_tokens`（≤0 / 坏 JSON）改为 `protocol_override`（省略仍为 `protocol_required`）。
+- Command 丢弃无 id 的 tool_result；Kiro 对无名强制 `tool_choice` 省略；MiniMax 流丢弃无名 tool_use。`response.incomplete`→Chat `finish_reason:"length"` 保持为有意的 Responses↔Chat 语义映射（已注释说明）。
+- 可靠性调度拆成 Retry / Cool / 账号与模型作用域：同路由 peer 跳转按失败类型计预算，软熔断可按策略开启，默认限流冷却仍只落在模型级。
+- 系统设置保留全局账号路由策略（含最少忙碌）。调度组新增策略覆盖开关：关闭时所有聚合模型跟随全局策略；开启后仅聚合模型使用各自保存的策略。
+- 聚合策略选项与全局调度对齐并保留优先级顺序；选路与 seat 排序必须严格按生效策略执行。
+- 系统设置现可调节 **soft-open 熔断**、**换号预算**与**墙钟故障转移上限**，持久化为 `reliability_settings`，启动与 PATCH 时生效。
+- 路由页展示实时 **自适应 EMA 样本**与 soft-open 计数（`routing_health`），便于观察自适应打分在学哪些座位。
+- 新增**自适应**账号调度（`adaptive`）：按近期错误、首字节延迟与进行中负载打分，再加权随机选号，并保留少量探索流量以便恢复中的账号继续被探测。可作为全局策略，也可在开启策略覆盖时用于单个聚合模型。
+- 账号调度硬切为四种全局策略：均衡（`weighted-round-robin`）、最少忙碌、主号优先（`fill-first`）、FEFO。调度组在开启策略覆盖时可另选有序（`priority`）。
+- 删除 `least-quota-first` / `most-quota-first`。启动时全局与聚合存量值迁到 FEFO；`round-robin` 迁到均衡。PATCH 拒绝旧名。
+- 控制台文案区分账号**权重**与成员**顺序**，避免把主号优先/均衡误说成「优先级」。
+- 自适应健康样本改为按账号**与**模型分别统计，某一模型抖动不再拖累同账号其他模型；账号级鉴权/额度失败仍会压低该账号全部模型。
+- 故障转移增加整次请求的墙钟预算（约 3 倍流式首字节上限，下限 2 分钟、上限 5 分钟），并收紧超时（4 次）与不可用（8 次）的按类型跳转次数，避免多个慢座位把客户端拖到数分钟。
+- 线上进程启动时安装个人池 soft-open 熔断（第二次 429 / 短暂 5xx 才冷却；鉴权与额度仍首次即冷却）。同类型重复失败的升级冷却加入 ±12.5% 抖动，避免共享故障同时醒来。
+- 用 staticcheck 2026.2.2 全量扫描并清零：删除两处死赋值（OpenAI 兼容流翻译器中未使用的 `toolBlocks` map 取值、Qoder 签到重试后被无条件覆盖的活动列表结果），请求上下文取消检查改用真实 context 而非 `nil`，把在一个布尔表达式里重复调用有状态 `Acquire`/`Consume` 的测试断言拆成独立语句，并完成风格修正（无条件 `TrimSuffix`/`TrimPrefix`、错误串小写、HTTP 状态码常量、结构体类型转换）。
+- 对剩余 SA1019 弃用告警注明为协议必需：CodeArts DPoP JWK 的原始 EC 坐标，以及 Qoder/QwenWork 鉴权载荷的 RSA PKCS#1 v1.5 加密，均为上游端点要求的兼容算法。
+- 执行 `go mod tidy`，将 `gopkg.in/yaml.v3` 正确记录为直接依赖；`go mod tidy -diff` 已干净。
+- 启动 v2 Spec+Hooks 内核：全部适配器的 Provider Spec YAML、统一 conformance C1–C8（fixture）、引擎开关（`CLI2API_ENGINE` / 按供应商 / PCT），以及 Custom `provider-spec-v1` 双读与保存时轻量校验。
+- Zhipu Spec+Hooks `PrepareBody` 不再是 identity：强制 SSE、清洗网关 `tool_result_*`、`developer`→`system`，并与 legacy/shadow/v2 引擎对齐。
+- Kimi / FreeMilk / OpenCode / OpenAI-compat Spec+Hooks `PrepareBody` 同样离开 identity：强制 SSE（Kimi 另强制 `stream_options.include_usage`）、清洗出线字段，并在需要时 `developer`→`system`。
+
 ## 0.8.18 - 2026-12-16
 
 ### English
