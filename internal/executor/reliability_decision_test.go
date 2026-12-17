@@ -26,8 +26,11 @@ func TestDecideAccountVsModelScope(t *testing.T) {
 
 func TestKindBudgetConsumesPerKind(t *testing.T) {
 	b := NewKindBudget(RetryPolicy{RateLimit: 2, Unavailable: 1, Default: 1})
-	if !b.Consume(KindRateLimit) || !b.Consume(KindRateLimit) {
-		t.Fatal("expected two rate_limit hops")
+	if !b.Consume(KindRateLimit) {
+		t.Fatal("first rate_limit hop must be allowed")
+	}
+	if !b.Consume(KindRateLimit) {
+		t.Fatal("second rate_limit hop must be allowed")
 	}
 	if b.Consume(KindRateLimit) {
 		t.Fatal("third rate_limit hop must be refused")

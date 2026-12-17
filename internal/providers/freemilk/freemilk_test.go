@@ -69,8 +69,7 @@ func TestCallbackReadsAuthorizationCode(t *testing.T) {
 
 func TestGoogleExchangeStoresRefreshableSession(t *testing.T) {
 	var gotHeader, gotBody string
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/token") {
 			_ = json.NewEncoder(w).Encode(map[string]string{"id_token": testIdentityToken("a@example.com", "Ada")})
 			return

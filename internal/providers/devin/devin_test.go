@@ -328,11 +328,11 @@ func TestChatNonStreamHTTPtest(t *testing.T) {
 			return
 		}
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Basic ") {
-			http.Error(w, "missing auth", 401)
+			http.Error(w, "missing auth", http.StatusUnauthorized)
 			return
 		}
 		if r.Header.Get("Content-Type") != ContentTypeConnectProto {
-			http.Error(w, "bad content type", 400)
+			http.Error(w, "bad content type", http.StatusBadRequest)
 			return
 		}
 		if r.Header.Get("Connect-Protocol-Version") != ConnectProtocolVersion {

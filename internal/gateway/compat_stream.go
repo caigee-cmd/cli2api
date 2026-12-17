@@ -586,14 +586,14 @@ func RelayAnthropicStreamWithToolNames(writer io.Writer, body io.Reader, request
 				if !ok {
 					continue
 				}
-				blockIndex, exists := toolBlocks[index]
+				_, exists := toolBlocks[index]
 				if !exists && delta.Function.Name != "" {
 					if textStarted {
 						if err := closeText(); err != nil {
 							return err
 						}
 					}
-					blockIndex = nextBlock
+					blockIndex := nextBlock
 					nextBlock++
 					toolBlocks[index] = blockIndex
 					callID := delta.ID

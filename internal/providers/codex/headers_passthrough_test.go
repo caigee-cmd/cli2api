@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -46,12 +47,12 @@ func TestWithCodexClientHeadersFilters(t *testing.T) {
 	src := http.Header{}
 	src.Set("X-Codex-Turn-State", "s")
 	src.Set("X-Other", "nope")
-	ctx := providers.WithCodexClientHeaders(nil, src)
+	ctx := providers.WithCodexClientHeaders(context.Background(), src)
 	got := providers.CodexClientHeadersFromContext(ctx)
 	if got.Get("X-Codex-Turn-State") != "s" || got.Get("X-Other") != "" {
 		t.Fatalf("got=%v", got)
 	}
-	if providers.CodexClientHeadersFromContext(nil) != nil {
+	if providers.CodexClientHeadersFromContext(context.Background()) != nil {
 		t.Fatal("nil ctx")
 	}
 }
@@ -80,7 +81,7 @@ func TestRoutingHintCarriesAcceptedTier(t *testing.T) {
 }
 
 func TestUserAgentPinnedToOfficialStable(t *testing.T) {
-	if UserAgent != "codex_cli_rs/0.177.4 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11" || Originator != "codex_cli_rs" {
+	if UserAgent != "codex_cli_rs/0.178.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11" || Originator != "codex_cli_rs" {
 		t.Fatalf("UserAgent=%q Originator=%q", UserAgent, Originator)
 	}
 }

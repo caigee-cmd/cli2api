@@ -37,7 +37,7 @@ func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
 			models = h.MergeAggregationModels(ctx, models)
 		}
-		if h.crossProviderPoolOn() == false && !identity.ModelAggregation {
+		if !h.crossProviderPoolOn() && !identity.ModelAggregation {
 			// The gateway refuses bare ids with the pool off; serve prefixed ids so
 			// OpenAI-compatible clients see exactly what the gateway accepts.
 			// Aggregation keys are the exception: their whole point is a

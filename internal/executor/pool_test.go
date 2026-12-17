@@ -1021,8 +1021,11 @@ func TestNormalizeModelNameStripsProviderPrefix(t *testing.T) {
 func TestAcquireReleaseCapsAndFloors(t *testing.T) {
 	p := NewPool([]string{"http://a:3020"}, []string{"a"})
 	p.Upsert(Item{ID: "a", MaxInFlight: 2})
-	if !p.Acquire("a") || !p.Acquire("a") {
-		t.Fatal("first two acquires must succeed")
+	if !p.Acquire("a") {
+		t.Fatal("first acquire must succeed")
+	}
+	if !p.Acquire("a") {
+		t.Fatal("second acquire must succeed")
 	}
 	if p.Acquire("a") {
 		t.Fatal("third acquire must fail at MaxInFlight")
@@ -1061,8 +1064,11 @@ func TestAcquireReleaseCapsAndFloors(t *testing.T) {
 func TestMergeHealthDoesNotOverwriteInFlight(t *testing.T) {
 	p := NewPool([]string{"http://a:3020"}, []string{"a"})
 	p.Upsert(Item{ID: "a", MaxInFlight: 4})
-	if !p.Acquire("a") || !p.Acquire("a") {
-		t.Fatal("acquire")
+	if !p.Acquire("a") {
+		t.Fatal("acquire first slot")
+	}
+	if !p.Acquire("a") {
+		t.Fatal("acquire second slot")
 	}
 	p.MergeHealth("a", true, true, 0, 3, "")
 	item, _ := p.ByID("a")

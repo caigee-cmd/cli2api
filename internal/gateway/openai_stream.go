@@ -364,10 +364,7 @@ func parseSSEFrame(lines []string) (eventName, data string) {
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
-			value := strings.TrimPrefix(line, "data:")
-			if strings.HasPrefix(value, " ") {
-				value = value[1:]
-			}
+			value := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
 			dataLines = append(dataLines, value)
 		}
 	}

@@ -267,6 +267,7 @@ type SessionContext struct {
 }
 
 func rsaEncrypt(tempKey []byte) ([]byte, error) {
+	//lint:ignore SA1019 the Qoder qauth protocol requires RSA PKCS#1 v1.5 encryption; OAEP is not accepted by the upstream endpoint.
 	return rsa.EncryptPKCS1v15(rand.Reader, rsaPubKey, tempKey)
 }
 
@@ -307,17 +308,7 @@ type authPayloadStruct struct {
 }
 
 func authPayloadJSON(identity AuthIdentity) []byte {
-	p := authPayloadStruct{
-		Name:               identity.Name,
-		Aid:                identity.Aid,
-		UID:                identity.UID,
-		YxUID:              identity.YxUID,
-		OrganizationID:     identity.OrganizationID,
-		OrganizationName:   identity.OrganizationName,
-		UserType:           identity.UserType,
-		SecurityOauthToken: identity.SecurityOauthToken,
-		RefreshToken:       identity.RefreshToken,
-	}
+	p := authPayloadStruct(identity)
 	b, err := marshalNoEscape(p)
 	if err != nil {
 		panic(err)
@@ -1175,9 +1166,7 @@ func sigPath(fullURL string) string {
 		return fullURL
 	}
 	path := u.Path
-	if strings.HasPrefix(path, "/algo") {
-		path = path[len("/algo"):]
-	}
+	path = strings.TrimPrefix(path, "/algo")
 	return path
 }
 

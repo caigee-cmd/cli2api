@@ -260,9 +260,7 @@ func cosySignPath(rawURL string) string {
 		return "/"
 	}
 	path := parsed.Path
-	if strings.HasPrefix(path, "/algo") {
-		path = path[len("/algo"):]
-	}
+	path = strings.TrimPrefix(path, "/algo")
 	if path == "" {
 		return "/"
 	}
@@ -383,6 +381,7 @@ func rsaEncryptPKCS1(plain []byte) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("qoder cosy public key is not RSA")
 	}
+	//lint:ignore SA1019 the Qoder COSY auth protocol requires RSA PKCS#1 v1.5 encryption; OAEP is not accepted by the upstream endpoint.
 	return rsa.EncryptPKCS1v15(rand.Reader, key, plain)
 }
 

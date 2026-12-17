@@ -1,3 +1,4 @@
+//lint:file-ignore SA1019 DPoP JWK import/export needs raw EC point/scalar coordinates; the stdlib replacement APIs do not expose the encoding required by the JWK format.
 package codearts
 
 import (
