@@ -41,13 +41,3 @@ func (a *App) FetchDisplayModelsFor(refresh bool, accountID string) ([]map[strin
 func (a *App) FetchDisplayModelsForMode(refresh bool, accountID string, mode control.CatalogMode) ([]map[string]any, error) {
 	return a.fetchDisplayModels(refresh, accountID, mode)
 }
-
-// FetchWorkerModelsFor keeps the historical api-test name; prefer FetchDisplayModelsFor.
-func (a *App) FetchWorkerModelsFor(refresh bool, accountID string) ([]map[string]any, error) {
-	return a.FetchDisplayModelsFor(refresh, accountID)
-}
-
-// FetchWorkerModelsForMode keeps the historical api-test name.
-func (a *App) FetchWorkerModelsForMode(refresh bool, accountID string, mode control.CatalogMode) ([]map[string]any, error) {
-	return a.FetchDisplayModelsForMode(refresh, accountID, mode)
-}

@@ -5,13 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 )
 
 // CatalogHealthRecorder records per-provider L0 refresh outcomes. control.CatalogHealth
@@ -38,13 +36,16 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	}
 	now := time.Now()
 	var stale []Item
-	for _, item := range m.pool.Items() {
+	// Scan under the pool lock; retain only the identity fields fetchAccountModels
+	// needs so fresh Catalog/Models/cooldown maps are never cloned here.
+	m.pool.ForEach(func(item Item) bool {
 		if !force && item.Models != nil && !item.ModelsAt.IsZero() && now.Sub(item.ModelsAt) < modelCatalogTTL &&
 			!catalogIdentityStale(item.CatalogVersionChannel, item.CatalogClientVersion) {
-			continue
+			return true
 		}
-		stale = append(stale, item)
-	}
+		stale = append(stale, catalogRefreshTarget(item))
+		return true
+	})
 	if len(stale) == 0 {
 		return
 	}
@@ -75,12 +76,16 @@ func (m *Manager) RefreshAccountCatalogs(ctx context.Context, accountIDs []strin
 	}
 	var items []Item
 	if len(accountIDs) == 0 {
-		items = m.pool.Items()
+		items = make([]Item, 0, m.pool.Counts().Items)
+		m.pool.ForEach(func(item Item) bool {
+			items = append(items, catalogRefreshTarget(item))
+			return true
+		})
 	} else {
 		items = make([]Item, 0, len(accountIDs))
 		for _, id := range accountIDs {
 			if item, ok := m.pool.ByID(id); ok {
-				items = append(items, item)
+				items = append(items, catalogRefreshTarget(item))
 			}
 		}
 	}
@@ -142,6 +147,19 @@ func (m *Manager) catalogHealth() CatalogHealthRecorder {
 	return m.catalogHealthRecorder
 }
 
+// catalogRefreshTarget keeps the scalars fetchAccountModels reads after the
+// pool lock is released. Catalog / Models / cooldown maps stay on the live
+// entry and are never retained from a ForEach callback.
+func catalogRefreshTarget(item Item) Item {
+	return Item{
+		ID:       item.ID,
+		Provider: item.Provider,
+		Region:   item.Region,
+		URL:      item.URL,
+		Runtime:  item.Runtime,
+	}
+}
+
 func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
 	if m == nil || m.pool == nil || item.ID == "" {
 		return nil
@@ -151,38 +169,37 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
 		health.Attempt(item.Provider)
 	}
 	channel, _ := catalogIdentity(item.Provider, item.Region)
-	if item.Provider != "qoder" && (item.Runtime == string(providers.RuntimeInProcess) || strings.TrimSpace(item.URL) == "") {
+	adapter, registered := m.providers.Get(item.Provider)
+	registeredWorker := registered && adapter.Worker != nil
+	if !registeredWorker && (item.Runtime == string(providers.RuntimeInProcess) || strings.TrimSpace(item.URL) == "") {
 		return m.fetchProviderModels(ctx, item, channel)
 	}
-	if adapter, ok := m.providers.Get(item.Provider); ok && adapter.Models != nil {
+	if registered && adapter.Models != nil {
 		models, err := adapter.Models.Models(ctx, item.ID)
 		if err != nil {
 			m.recordCatalogFailure(item, err)
-			var transport qoder.TransportError
-			var statusErr qoder.HTTPStatusError
-			switch {
-			case errors.As(err, &statusErr):
-				log.Printf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, statusErr.Body)
-			case errors.As(err, &transport):
-				log.Printf("catalog refresh failed account=%s provider=%s stage=http: %v", item.ID, item.Provider, err)
-			default:
-				log.Printf("catalog refresh failed account=%s provider=%s stage=decode: %v", item.ID, item.Provider, err)
-			}
+			m.logCatalogErr(item, err)
 			return err
 		}
 		// Re-read after Models(): WorkBuddy/Kimi/OpenCode may reject a discovered
 		// UA and fall back to the pinned CLI identity inside the adapter.
 		_, version := catalogIdentity(item.Provider, item.Region)
 		m.pool.MergeCatalog(item.ID, models, version, channel)
-		m.pool.MergeNativeModels(item.ID, qoder.NativeCatalogIDsFromInfos(models))
+		m.pool.MergeNativeModels(item.ID, providers.NativeModelMap(models))
 		m.recordCatalogSuccess(item, len(models), version)
 		return nil
 	}
-	client := qoder.WorkerClient{
-		HTTP:        &http.Client{Timeout: 15 * time.Second},
-		ProxyAPIKey: m.ProxyAPIKey(),
+	// Fallback for tests / incomplete registries without adapter.Models:
+	// talk to the legacy child-process worker /admin/models through the
+	// provider worker seam. Production Qoder registers Models on the Adapter
+	// and never reaches this hop.
+	worker := m.workerRuntimeFor(item.Provider)
+	if worker == nil {
+		err := fmt.Errorf("provider %s has no model catalog", item.Provider)
+		m.recordCatalogFailure(item, err)
+		return err
 	}
-	entries, status, rawBody, err := client.Models(ctx, item.URL, true)
+	models, status, rawBody, err := worker.WorkerModels(ctx, item.URL, m.ProxyAPIKey())
 	if err != nil || status >= 300 {
 		if err == nil {
 			err = fmt.Errorf("models status=%d", status)
@@ -191,14 +208,9 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
 		m.logCatalogRefresh(item, status, rawBody, err)
 		return err
 	}
-	for _, entry := range entries {
-		qoder.ApplyModelPricing(entry)
-		qoder.ApplyModelContext(entry)
-	}
-	models := qoder.ModelInfos(entries)
 	_, version := catalogIdentity(item.Provider, item.Region)
 	m.pool.MergeCatalog(item.ID, models, version, channel)
-	m.pool.MergeNativeModels(item.ID, qoder.NativeCatalogIDsFromInfos(models))
+	m.pool.MergeNativeModels(item.ID, providers.NativeModelMap(models))
 	m.recordCatalogSuccess(item, len(models), version)
 	return nil
 }
@@ -218,9 +230,22 @@ func (m *Manager) recordCatalogFailure(item Item, err error) {
 	}
 }
 
+func (m *Manager) logCatalogErr(item Item, err error) {
+	var transport providers.TransportError
+	var statusErr providers.HTTPStatusError
+	switch {
+	case errors.As(err, &statusErr):
+		log.Printf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, statusErr.Body)
+	case errors.As(err, &transport):
+		log.Printf("catalog refresh failed account=%s provider=%s stage=http: %v", item.ID, item.Provider, err)
+	default:
+		log.Printf("catalog refresh failed account=%s provider=%s stage=decode: %v", item.ID, item.Provider, err)
+	}
+}
+
 func (m *Manager) logCatalogRefresh(item Item, status int, rawBody string, err error) {
-	var transport qoder.TransportError
-	var statusErr qoder.HTTPStatusError
+	var transport providers.TransportError
+	var statusErr providers.HTTPStatusError
 	switch {
 	case errors.As(err, &statusErr):
 		log.Printf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, statusErr.Body)
@@ -242,9 +267,6 @@ func (m *Manager) logCatalogRefresh(item Item, status int, rawBody string, err e
 func (m *Manager) fetchProviderModels(ctx context.Context, item Item, channel string) error {
 	if m.providers == nil {
 		return fmt.Errorf("providers registry unavailable")
-	}
-	if strings.EqualFold(strings.TrimSpace(item.Provider), "qoder") {
-		return nil
 	}
 	adapter, ok := m.providers.Get(item.Provider)
 	if !ok || adapter.Models == nil {

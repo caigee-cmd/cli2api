@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	seatpb "github.com/caigee-cmd/cli2api/internal/providers/devin/devinpb/seat_management_pb"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -91,7 +92,7 @@ func timestampTime(timestamp *timestamppb.Timestamp) time.Time {
 
 func FetchUserStatus(ctx context.Context, client *http.Client, serverBase, sessionToken, deviceSeed string) (*UserStatus, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = providers.NewHTTPClient(30 * time.Second)
 	}
 	sessionToken = strings.TrimSpace(sessionToken)
 	if sessionToken == "" {

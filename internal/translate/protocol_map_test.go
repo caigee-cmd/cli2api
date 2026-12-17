@@ -29,13 +29,13 @@ func TestSelectStreamHopMatrix(t *testing.T) {
 }
 
 func TestMapStopReasonsRoundTripEdges(t *testing.T) {
-	if got := MapAnthropicStopToOpenAI("tool_use"); got != "tool_calls" {
+	if got := mapAnthropicStopToOpenAI("tool_use"); got != "tool_calls" {
 		t.Fatalf("tool_use → %q", got)
 	}
-	if got := MapAnthropicStopToOpenAI("max_tokens"); got != "length" {
+	if got := mapAnthropicStopToOpenAI("max_tokens"); got != "length" {
 		t.Fatalf("max_tokens → %q", got)
 	}
-	if got := MapAnthropicStopToOpenAI("refusal"); got != "content_filter" {
+	if got := mapAnthropicStopToOpenAI("refusal"); got != "content_filter" {
 		t.Fatalf("refusal → %q", got)
 	}
 	if got := MapOpenAIFinishToAnthropic("tool_calls", false); got != "tool_use" {
@@ -51,7 +51,7 @@ func TestMapStopReasonsRoundTripEdges(t *testing.T) {
 
 func TestRequestDropTablesDocumentTopKAndCacheControl(t *testing.T) {
 	foundTopK := false
-	for _, drop := range AnthropicToChatRequestDrops() {
+	for _, drop := range anthropicToChatRequestDrops() {
 		if drop.Field == "top_k" && drop.To == UpstreamOpenAI {
 			foundTopK = true
 			if !strings.Contains(drop.Reason, "top_k") {
@@ -63,7 +63,7 @@ func TestRequestDropTablesDocumentTopKAndCacheControl(t *testing.T) {
 		t.Fatal("Anthropic→OpenAI request drops must document top_k")
 	}
 	foundCache := false
-	for _, drop := range AnthropicToChatRequestDrops() {
+	for _, drop := range anthropicToChatRequestDrops() {
 		if drop.Field == "cache_control" {
 			foundCache = true
 		}

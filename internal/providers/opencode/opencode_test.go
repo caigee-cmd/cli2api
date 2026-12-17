@@ -216,6 +216,120 @@ func overWindows(info *providers.QuotaInfo) []providers.QuotaWindow {
 	return info.Windows
 }
 
+func TestAnthropicToolChoiceOmitInventsNothing(t *testing.T) {
+	falseVal := false
+	req := translate.ChatRequest{
+		Model:             "opencode/qwen3.6-plus",
+		Messages:          []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:             json.RawMessage(`[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]`),
+		ParallelToolCalls: &falseVal,
+	}
+	raw, err := buildPayload(protoAnthropic, req, "qwen3.6-plus")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: omit tool_choice invents neither type:"auto" nor
+	// disable_parallel_tool_use when the client only set parallel=false.
+	if _, ok := body["tool_choice"]; ok {
+		t.Fatalf("omit must not invent tool_choice: %#v", body["tool_choice"])
+	}
+	req.ToolChoice = json.RawMessage(`"auto"`)
+	raw, err = buildPayload(protoAnthropic, req, "qwen3.6-plus")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	choice, _ := body["tool_choice"].(map[string]any)
+	if choice["type"] != "auto" || choice["disable_parallel_tool_use"] != true {
+		t.Fatalf("explicit auto+parallel=false = %#v", choice)
+	}
+}
+
+func TestAnthropicDropsEmptyToolUseName(t *testing.T) {
+	raw, err := buildPayload(protoAnthropic, translate.ChatRequest{
+		Messages: []translate.ChatMessage{
+			{Role: "user", Content: "run"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"call_1","function":{"name":"","arguments":"{}"}},{"id":"call_2","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]`)},
+		},
+	}, "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"name":"tool"`) {
+		t.Fatalf("must not invent name tool: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"name":"read"`) {
+		t.Fatalf("named tool_use must survive: %s", raw)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	messages, _ := body["messages"].([]any)
+	var uses int
+	for _, rawMsg := range messages {
+		msg, _ := rawMsg.(map[string]any)
+		if msg["role"] != "assistant" {
+			continue
+		}
+		for _, rawBlock := range msg["content"].([]any) {
+			block, _ := rawBlock.(map[string]any)
+			if block["type"] == "tool_use" {
+				uses++
+			}
+		}
+	}
+	if uses != 1 {
+		t.Fatalf("want one named tool_use, got %d in %s", uses, raw)
+	}
+}
+
+func TestAnthropicDropsEmptyToolResultID(t *testing.T) {
+	raw, err := buildPayload(protoAnthropic, translate.ChatRequest{
+		Messages: []translate.ChatMessage{
+			{Role: "user", Content: "run"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"call_2","function":{"name":"read","arguments":"{}"}}]`)},
+			{Role: "tool", Content: "orphan-no-id"},
+			{Role: "tool", ToolCallID: "call_2", Content: "done"},
+		},
+	}, "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"tool_use_id":"tool"`) || strings.Contains(string(raw), "orphan-no-id") {
+		t.Fatalf("must drop id-less tool_result, not invent id tool: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"tool_use_id":"call_2"`) {
+		t.Fatalf("named tool_result must survive: %s", raw)
+	}
+}
+
+func TestResponsesDropsEmptyCallID(t *testing.T) {
+	raw, err := buildPayload(protoResponses, translate.ChatRequest{
+		Messages: []translate.ChatMessage{
+			{Role: "user", Content: "run"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"call_2","function":{"name":"read","arguments":"{}"}}]`)},
+			{Role: "tool", Content: "orphan-no-id"},
+			{Role: "tool", ToolCallID: "call_2", Content: "done"},
+		},
+	}, "gpt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"call_id":"tool"`) || strings.Contains(string(raw), "orphan-no-id") {
+		t.Fatalf("must drop id-less function_call_output, not invent call_id tool: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"call_id":"call_2"`) {
+		t.Fatalf("named function_call_output must survive: %s", raw)
+	}
+}
+
 func TestPayloads(t *testing.T) {
 	req := translate.ChatRequest{
 		Model:    "opencode/qwen3.6-plus",
@@ -252,6 +366,37 @@ func TestPayloads(t *testing.T) {
 	}
 	if strings.Contains(string(chat), "reasoning_effort") || strings.Contains(string(chat), "enable_thinking") {
 		t.Fatalf("chat body kept gateway fields: %s", chat)
+	}
+}
+
+func TestBuildChatBodyOmitsGatewayToolResultFields(t *testing.T) {
+	chat, err := buildChatBody(translate.ChatRequest{
+		Model: "glm-5.3",
+		Messages: []translate.ChatMessage{{
+			Role:       "tool",
+			ToolCallID: "t1",
+			Content:    "caption",
+			ToolResultImages: []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
+			},
+			ToolResultIsError: true,
+		}},
+	}, "glm-5.3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(chat), "tool_result_images") || strings.Contains(string(chat), "tool_result_is_error") {
+		t.Fatalf("gateway-only fields leaked: %s", chat)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(chat, &got); err != nil {
+		t.Fatal(err)
+	}
+	messages := got["messages"].([]any)
+	message := messages[0].(map[string]any)
+	parts, ok := message["content"].([]any)
+	if !ok || len(parts) < 2 {
+		t.Fatalf("vision tool image must fold into content parts: %#v", message["content"])
 	}
 }
 
@@ -354,8 +499,127 @@ func TestResponsesStream(t *testing.T) {
 	if !strings.Contains(buf.String(), `"content":"yo"`) || !strings.Contains(buf.String(), `"prompt_tokens":3`) {
 		t.Fatalf("stream %s", buf.String())
 	}
-	if !strings.Contains(buf.String(), `"finish_reason":"stop"`) || strings.Contains(buf.String(), `"finish_reason":"tool_calls"`) {
-		t.Fatalf("text finish %s", buf.String())
+	// Pass-through: response.completed must not invent finish_reason "stop".
+	if strings.Contains(buf.String(), `"finish_reason"`) {
+		t.Fatalf("must not invent finish_reason stop: %s", buf.String())
+	}
+}
+
+func TestResponsesTextDeltaPayloadGate(t *testing.T) {
+	cases := []struct {
+		payload string
+		text    bool
+		reason  bool
+	}{
+		{`{"type":"response.output_text.delta","delta":"hi"}`, true, false},
+		{`{"type": "response.output_text.delta", "delta": "hi"}`, true, false},
+		{`{"type":"response.reasoning_text.delta","delta":"think"}`, false, true},
+		{`{"type":"response.completed"}`, false, false},
+	}
+	for _, tc := range cases {
+		if got := responsesTextDeltaPayload(tc.payload); got != tc.text {
+			t.Fatalf("responsesTextDeltaPayload(%s)=%v want %v", tc.payload, got, tc.text)
+		}
+		if got := responsesReasoningDeltaPayload(tc.payload); got != tc.reason {
+			t.Fatalf("responsesReasoningDeltaPayload(%s)=%v want %v", tc.payload, got, tc.reason)
+		}
+	}
+	if d, ok := responsesPlainDelta(`{"type":"response.output_text.delta","delta":"hi"}`); !ok || d != "hi" {
+		t.Fatalf("responsesPlainDelta=%q ok=%v", d, ok)
+	}
+}
+
+func TestAnthropicTextDeltaPayloadGate(t *testing.T) {
+	cases := []struct {
+		name      string
+		payload   string
+		text      bool
+		thinking  bool
+		wantText  string
+		wantThink string
+	}{
+		{"text tight", `{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}`, true, false, "hi", ""},
+		{"text spaced", `{"type":"content_block_delta","delta":{"type": "text_delta","text":"hi"}}`, true, false, "hi", ""},
+		{"thinking", `{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"plan"}}`, false, true, "", "plan"},
+		{"tool args", `{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}`, false, false, "", ""},
+		{"message stop", `{"type":"message_stop"}`, false, false, "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := anthropicTextDeltaPayload(tc.payload); got != tc.text {
+				t.Fatalf("anthropicTextDeltaPayload=%v want %v", got, tc.text)
+			}
+			if got := anthropicThinkingDeltaPayload(tc.payload); got != tc.thinking {
+				t.Fatalf("anthropicThinkingDeltaPayload=%v want %v", got, tc.thinking)
+			}
+			if tc.text {
+				if d, ok := anthropicPlainTextDelta(tc.payload); !ok || d != tc.wantText {
+					t.Fatalf("anthropicPlainTextDelta=%q ok=%v", d, ok)
+				}
+			}
+			if tc.thinking {
+				if d, ok := anthropicPlainThinkingDelta(tc.payload); !ok || d != tc.wantThink {
+					t.Fatalf("anthropicPlainThinkingDelta=%q ok=%v", d, ok)
+				}
+			}
+		})
+	}
+	deltas, done, err := decodeAnthropic("content_block_delta", `{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}`, &decodeState{toolIndex: -1})
+	if err != nil || done || len(deltas) != 1 || deltas[0].content != "hi" {
+		t.Fatalf("decodeAnthropic text gate: deltas=%+v done=%v err=%v", deltas, done, err)
+	}
+	deltas, done, err = decodeAnthropic("content_block_delta", `{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"plan"}}`, &decodeState{toolIndex: -1})
+	if err != nil || done || len(deltas) != 1 || deltas[0].reasoning != "plan" {
+		t.Fatalf("decodeAnthropic thinking gate: deltas=%+v done=%v err=%v", deltas, done, err)
+	}
+}
+
+func TestJSONCompletionToSSEOmitsInventedFinishReason(t *testing.T) {
+	sse, err := jsonCompletionToSSE([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`), "m")
+	if err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	text := string(sse)
+	if !strings.Contains(text, `"content":"ok"`) || !strings.Contains(text, "data: [DONE]") {
+		t.Fatalf("unexpected rewrite: %s", text)
+	}
+	if strings.Contains(text, `"finish_reason"`) {
+		t.Fatalf("pass-through must omit invented finish_reason: %s", text)
+	}
+}
+
+func TestCollectChatSSEOmitsInventedFinishReason(t *testing.T) {
+	raw := strings.NewReader(
+		`data: {"choices":[{"delta":{"content":"Hi"}}]}` + "\n\n" +
+			"data: [DONE]\n\n",
+	)
+	outcome, err := collectChatSSE(raw, "m")
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if outcome.Content != "Hi" {
+		t.Fatalf("content=%q", outcome.Content)
+	}
+	if outcome.FinishReason != "" {
+		t.Fatalf("pass-through must not invent finish_reason: %q", outcome.FinishReason)
+	}
+	// Pass-through: omit invented usage.source when upstream sent no usage.
+	if outcome.UsageSource != "" || outcome.PromptTokens != 0 || outcome.CompletionTokens != 0 {
+		t.Fatalf("must not invent usage: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+}
+
+func TestCollectChatSSELabelsPresentUsage(t *testing.T) {
+	raw := strings.NewReader(
+		`data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}` + "\n\n" +
+			"data: [DONE]\n\n",
+	)
+	outcome, err := collectChatSSE(raw, "m")
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if outcome.UsageSource != "upstream" || outcome.PromptTokens != 3 || outcome.CompletionTokens != 2 {
+		t.Fatalf("present usage must label source: %+v", outcome)
 	}
 }
 

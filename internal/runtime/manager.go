@@ -199,7 +199,7 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 		recovering:        map[string]bool{},
 		recoverPending:    map[string]string{},
 		nextPort:          config.BasePort,
-		httpClient:        &http.Client{Timeout: 2 * time.Second},
+		httpClient:        providers.NewHTTPClient(2 * time.Second),
 		runCtx:            runCtx,
 		cancel:            cancel,
 		persistDirty:      map[string]Item{},

@@ -560,6 +560,10 @@ export function createAccount(
     auto_checkin?: boolean
     checkin_time?: string
     proxy_url?: string
+    available_start?: string
+    available_end?: string
+    available_timezone?: string
+    available_days?: string
   },
 ) {
   return api('/api/accounts', {
@@ -577,6 +581,10 @@ export function createAccount(
       auto_checkin: options?.auto_checkin,
       checkin_time: options?.checkin_time,
       proxy_url: options?.proxy_url,
+      available_start: options?.available_start,
+      available_end: options?.available_end,
+      available_timezone: options?.available_timezone,
+      available_days: options?.available_days,
     }),
   })
 }

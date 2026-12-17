@@ -13,6 +13,7 @@ import {
   type AggregationRecord,
 } from '@/api/modelPools'
 import { fetchAccounts, fetchModels, fetchProviders, watchModelsRefresh, type ProviderDescriptor } from '@/api/overview'
+import { fetchSystemSettings } from '@/api/system'
 import type { ModelInfo } from '@/api/types'
 import { ProviderMark } from '@/components/ProviderMark'
 import { AccountChoices } from '@/components/model-pool/AccountChoices'
@@ -84,12 +85,12 @@ export function ModelPoolEditorPage() {
   const [modelId, setModelId] = useState('')
   const [enabledFlag, setEnabledFlag] = useState(true)
   const [strategy, setStrategy] = useState('priority')
+  const [strategyOverride, setStrategyOverride] = useState(false)
   const [allowFallbacks, setAllowFallbacks] = useState(true)
   const [maxAttempts, setMaxAttempts] = useState(0)
   const [contextLength, setContextLength] = useState(0)
   const [maxOutput, setMaxOutput] = useState(0)
   const [reasoningOptions, setReasoningOptions] = useState<string[]>([])
-  const [reasoningEffort, setReasoningEffort] = useState('')
   const [doc, setDoc] = useState<PipelineDocument>(emptyDocument)
   const [selected, setSelected] = useState<string | null>(STRATEGY_ID)
   const [keywordDraft, setKeywordDraft] = useState<Record<string, string>>({})
@@ -116,7 +117,6 @@ export function ModelPoolEditorPage() {
     setContextLength(record?.context_length ?? 0)
     setMaxOutput(record?.max_output_tokens ?? 0)
     setReasoningOptions(record?.reasoning_options ?? [])
-    setReasoningEffort(record?.reasoning_effort ?? '')
     setSelected(STRATEGY_ID)
     setKeywordDraft({})
     setPreview(null)
@@ -134,11 +134,12 @@ export function ModelPoolEditorPage() {
     setLoading(true)
     void (async () => {
       try {
-        const [aggResult, providerResult, modelResult, accountResult] = await Promise.all([
+        const [aggResult, providerResult, modelResult, accountResult, system] = await Promise.all([
           fetchAggregations(),
           fetchProviders(),
           fetchModels(undefined, false, 'regional', { keepMembers: true }),
           fetchAccounts(),
+          fetchSystemSettings(),
         ])
         if (cancelled) return
         const list = aggResult.data || []
@@ -149,6 +150,7 @@ export function ModelPoolEditorPage() {
           stopPoll = watchModelsRefresh((next) => setModels(next.data || []), undefined, 'regional', { keepMembers: true })
         }
         setAccounts(accountResult.data || [])
+        setStrategyOverride(Boolean(system.aggregation_strategy_override))
         if (isNew) {
           hydrate(null)
         } else {
@@ -207,7 +209,6 @@ export function ModelPoolEditorPage() {
 
   function setReasoningLevels(next: string[]) {
     setReasoningOptions(next)
-    if (reasoningEffort && !next.includes(reasoningEffort)) setReasoningEffort('')
   }
 
   function toggleReasoningLevel(level: string) {
@@ -230,7 +231,6 @@ export function ModelPoolEditorPage() {
     if (!Number.isInteger(maxOutput) || maxOutput < 0 || (maxOutput > 0 && maxOutput < 1024) || (contextLength > 0 && maxOutput > contextLength)) {
       return t('modelPoolCapabilitiesInvalid')
     }
-    if (reasoningEffort && !reasoningOptions.includes(reasoningEffort)) return t('modelPoolReasoningInvalid')
     return ''
   }
 
@@ -244,7 +244,7 @@ export function ModelPoolEditorPage() {
       context_length: contextLength,
       max_output_tokens: maxOutput,
       reasoning_options: reasoningOptions,
-      reasoning_effort: reasoningEffort,
+      reasoning_effort: '',
       document: canonicalDocument(doc),
       members: [] as AggregationMember[],
     }
@@ -424,7 +424,7 @@ export function ModelPoolEditorPage() {
                 zoomOut: t('modelPoolCanvasZoomOut'),
                 drag: t('modelPoolDragSeat'),
               }}
-              describe={(step) => seatCopy(step, strategy === 'fill-first', t, models, aggregations, accounts)}
+              describe={(step) => seatCopy(step, strategyOverride && (strategy === 'fill-first' || strategy === 'weighted-round-robin' || strategy === 'adaptive'), t, models, aggregations, accounts)}
               onSelectStrategy={() => setSelected(STRATEGY_ID)}
               onSelect={setSelected}
               onInsert={addSeat}
@@ -478,8 +478,15 @@ export function ModelPoolEditorPage() {
               {selected === STRATEGY_ID || selected == null ? (
                 <div className="space-y-4">
                   <h2 className="text-body font-semibold">{t('modelPoolStrategyNode')}</h2>
-                  <Field label={t('modelPoolStrategy')} hint={t('modelPoolStrategyHint')}>
-                    <FilterSelect value={strategy} onChange={setStrategy} ariaLabel={t('modelPoolStrategy')} options={strategyOptions} className="w-full" />
+                  <Field label={t('modelPoolStrategy')} hint={strategyOverride ? t('modelPoolStrategyHint') : t('modelPoolStrategyOverrideOffHint')}>
+                    <FilterSelect
+                      value={strategy}
+                      onChange={setStrategy}
+                      ariaLabel={t('modelPoolStrategy')}
+                      options={strategyOptions}
+                      className="w-full"
+                      isDisabled={!strategyOverride || busy}
+                    />
                   </Field>
                   <Field label={t('modelPoolFailover')}>
                     <div className="flex flex-wrap items-center gap-3">
@@ -502,7 +509,7 @@ export function ModelPoolEditorPage() {
                   step={selectedStep}
                   t={t}
                   busy={busy}
-                  showWeight={strategy === 'fill-first'}
+                  showWeight={strategyOverride && (strategy === 'fill-first' || strategy === 'weighted-round-robin' || strategy === 'adaptive')}
                   providers={providerSelectOptions}
                   regions={regionOptions(descriptors, accounts, selectedStep.provider || '')}
                   models={modelOptions(models, selectedStep.provider || '', selectedStep.region || '', t, logicalModelIDs)}
@@ -523,7 +530,7 @@ export function ModelPoolEditorPage() {
                       className="w-full"
                     />
                   </Field>
-                  {strategy === 'fill-first' ? (
+                  {strategyOverride && (strategy === 'fill-first' || strategy === 'weighted-round-robin' || strategy === 'adaptive') ? (
                     <WeightField t={t} busy={busy} value={selectedStep.weight || 100} onChange={(weight) => commitDoc((current) => updateStep(current, selectedStep.id, { weight }))} />
                   ) : null}
                 </div>
@@ -628,12 +635,10 @@ export function ModelPoolEditorPage() {
                 contextLength={contextLength}
                 maxOutput={maxOutput}
                 reasoningOptions={reasoningOptions}
-                reasoningEffort={reasoningEffort}
                 onContext={setContextLength}
                 onOutput={setMaxOutput}
                 onToggle={toggleReasoningLevel}
                 onOptions={setReasoningLevels}
-                onEffort={setReasoningEffort}
               />
             </div>
           </Card>
@@ -747,24 +752,20 @@ function CapabilityFields({
   contextLength,
   maxOutput,
   reasoningOptions,
-  reasoningEffort,
   onContext,
   onOutput,
   onToggle,
   onOptions,
-  onEffort,
 }: {
   t: (key: string, vars?: Record<string, string | number>) => string
   busy: boolean
   contextLength: number
   maxOutput: number
   reasoningOptions: string[]
-  reasoningEffort: string
   onContext: (value: number) => void
   onOutput: (value: number) => void
   onToggle: (level: string) => void
   onOptions: (levels: string[]) => void
-  onEffort: (value: string) => void
 }) {
   return (
     <div className="space-y-4">
@@ -849,16 +850,6 @@ function CapabilityFields({
             })}
           </div>
         </div>
-      </Field>
-      <Field label={t('modelPoolReasoningDefault')} hint={t('modelPoolReasoningDefaultHint')}>
-        <FilterSelect
-          value={reasoningEffort}
-          onChange={onEffort}
-          ariaLabel={t('modelPoolReasoningDefault')}
-          options={[{ id: '', label: t('modelPoolReasoningAuto') }, ...reasoningOptions.map((level) => ({ id: level, label: level }))]}
-          className="w-full"
-          isDisabled={busy || reasoningOptions.length === 0}
-        />
       </Field>
     </div>
   )

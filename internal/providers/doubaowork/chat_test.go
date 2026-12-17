@@ -39,6 +39,15 @@ func chunkEvent(messageID, blockID string, blockType int, text string, patchType
 	return sseEvent("STREAM_CHUNK", string(encoded))
 }
 
+func TestChunkDeltaPlainTextGate(t *testing.T) {
+	if text, ok := chunkDeltaPlainText(`{"text":" hi"}`); !ok || text != " hi" {
+		t.Fatalf("chunkDeltaPlainText=%q ok=%v", text, ok)
+	}
+	if _, ok := chunkDeltaPlainText(`{`); ok {
+		t.Fatal("invalid JSON must fail typed delta gate")
+	}
+}
+
 func TestReadDoubaoTranslatesContentAndReasoning(t *testing.T) {
 	var stream strings.Builder
 	stream.WriteString(chunkEvent("m1", "b1", 10000, "Hel", 2))
@@ -117,11 +126,14 @@ func TestChatNonStreamCollectsContent(t *testing.T) {
 	if outcome.Content != "Hello world" {
 		t.Fatalf("content = %q", outcome.Content)
 	}
-	if outcome.FinishReason != "stop" {
-		t.Fatalf("finish = %q", outcome.FinishReason)
+	// Pass-through: Doubao never supplies finish_reason / usage — prefer omit
+	// over inventing "stop" or estimated tokens.
+	if outcome.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", outcome.FinishReason)
 	}
-	if outcome.CompletionTokens == 0 {
-		t.Fatal("expected estimated completion tokens")
+	if outcome.UsageSource != "" || outcome.PromptTokens != 0 || outcome.CompletionTokens != 0 {
+		t.Fatalf("must not invent estimated usage: source=%q prompt=%d completion=%d",
+			outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
 	}
 }
 
@@ -147,6 +159,13 @@ func TestChatStreamEmitsOpenAIFrames(t *testing.T) {
 	}
 	if !strings.Contains(text, "data: [DONE]") {
 		t.Fatalf("stream missing DONE:\n%s", text)
+	}
+	// Pass-through: omit invented finish_reason "stop" and estimated usage.
+	if strings.Contains(text, `"finish_reason"`) {
+		t.Fatalf("must not invent finish_reason:\n%s", text)
+	}
+	if strings.Contains(text, `"usage"`) {
+		t.Fatalf("must not invent estimated usage:\n%s", text)
 	}
 }
 

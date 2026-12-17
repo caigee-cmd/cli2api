@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -77,9 +78,11 @@ func buildNativeResponsesBody(req *translate.NativeResponsesRequest, model strin
 		}
 		fields["model"] = encoded
 	}
-	fields["stream"] = json.RawMessage(`true`)
+	// Protocol: native Responses relay always streams. Omit silent; false → override.
+	policy.ForceStreamTrueRaw("custom", fields)
 	if dropSystem {
-		fields["instructions"] = json.RawMessage(`""`)
+		// Pass-through: omit instructions rather than inventing "".
+		delete(fields, "instructions")
 		input, err := dropNativeSystemInput(fields["input"])
 		if err != nil {
 			return nil, err

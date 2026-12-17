@@ -20,14 +20,6 @@ func (r *requestLog) add(method, path string) {
 	r.records = append(r.records, method+" "+path)
 }
 
-func (r *requestLog) all() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	out := make([]string, len(r.records))
-	copy(out, r.records)
-	return out
-}
-
 func quotaCheckinHandler(log *requestLog) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/passport/account/info/v2/", func(w http.ResponseWriter, _ *http.Request) {

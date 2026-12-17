@@ -199,28 +199,6 @@ func cardWindows(cards map[string]any) []providers.QuotaWindow {
 	return windows
 }
 
-// checkinWindow renders the read-only check-in status as a quota window.
-func checkinWindow(state checkinState) []providers.QuotaWindow {
-	if !state.Found {
-		return nil
-	}
-	note := "今日未签"
-	if state.Claimed {
-		note = "今日已签"
-		if state.Streak > 0 {
-			note += " · 连续 " + itoa(state.Streak) + " 天"
-		}
-	} else if state.Points > 0 {
-		note += " · 可领 " + itoa(state.Points) + " 额度"
-	}
-	return []providers.QuotaWindow{{
-		ID:        "checkin",
-		Label:     "每日签到（" + note + "）",
-		Unit:      "积分",
-		Remaining: float64(state.Points),
-	}}
-}
-
 func (c *Client) tryJSON(ctx context.Context, sess *session, method, path string, body any) map[string]any {
 	data, err := sess.json(ctx, method, path, body, nil)
 	if err != nil {

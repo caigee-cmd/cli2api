@@ -53,8 +53,9 @@ func TestLegacyStreamReportsEstimatedTokensAndCredits(t *testing.T) {
 	if got, _ := usage["credits"].(float64); math.Abs(got-0.017389340696517413) > 1e-12 {
 		t.Fatalf("credits = %v", usage["credits"])
 	}
-	if usage["source"] != "estimate" {
-		t.Fatalf("source = %v", usage["source"])
+	// Pass-through: omit invented usage.source "estimate" when counts are filled locally.
+	if _, ok := usage["source"]; ok {
+		t.Fatalf("must not invent usage source: %v", usage["source"])
 	}
 }
 
@@ -65,7 +66,7 @@ func TestLegacyNonStreamKeepsUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if outcome.PromptTokens != 4109 || outcome.CompletionTokens != 1 || outcome.UsageSource != "estimate" || outcome.CacheReadTokens != nil || outcome.CacheWriteTokens != nil {
+	if outcome.PromptTokens != 4109 || outcome.CompletionTokens != 1 || outcome.UsageSource != "" || outcome.CacheReadTokens != nil || outcome.CacheWriteTokens != nil {
 		t.Fatalf("outcome = %+v", outcome)
 	}
 	if outcome.Credits == nil || math.Abs(*outcome.Credits-0.017389340696517413) > 1e-12 {
@@ -143,5 +144,22 @@ func TestNoUsageWhenNothingToCount(t *testing.T) {
 	writeConsumed(&out, "claude-sonnet-4.6", sliceSource(nil), nil, nil, nil)
 	if strings.Contains(out.String(), `"usage"`) {
 		t.Fatalf("unexpected usage:\n%s", out.String())
+	}
+}
+
+func TestWriteConsumedOmitsInventedFinishReason(t *testing.T) {
+	var out strings.Builder
+	writeConsumed(&out, "claude-sonnet-4.6", sliceSource(capturedLegacyStream()), nil, nil, nil)
+	text := out.String()
+	// Pass-through: upstream omit must not invent finish_reason "stop".
+	if strings.Contains(text, `"finish_reason":"stop"`) {
+		t.Fatalf("must not invent finish_reason stop:\n%s", text)
+	}
+	outcome, err := collectOutcome(strings.NewReader(text), "medium")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", outcome.FinishReason)
 	}
 }

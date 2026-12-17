@@ -40,6 +40,10 @@ type ChatExecutor struct {
 	StreamFirstByte  time.Duration
 	StreamIdle       time.Duration
 	NonStreamTimeout time.Duration
+	// RetryPolicy caps peer hops per failure kind. Zero fields use DefaultRetryPolicy.
+	RetryPolicy RetryPolicy
+	// RouteWallClock caps the whole failover walk. Zero derives from StreamFirstByte.
+	RouteWallClock time.Duration
 	// OnInFlightAcquire/Release mirror Pool.Acquire/Release onto RequestRecorder
 	// open-request tracking (same plane as recent_completions). Optional.
 	OnInFlightAcquire func(requestID, accountID string)
@@ -360,10 +364,15 @@ func NewChatExecutor(pool *Pool, workerKey string) ChatExecutor {
 		StreamFirstByte:  providers.ResolveStreamFirstByteTimeout(),
 		StreamIdle:       providers.ResolveStreamIdleTimeout(),
 		NonStreamTimeout: providers.ResolveNonStreamTimeout(),
-		HTTPClient: &http.Client{
-			Timeout: 0,
-		},
+		HTTPClient:       newExecutorHTTPClient(),
 	}
+}
+
+// newExecutorHTTPClient keeps a warm connection pool for worker and in-process
+// upstream hops. Go's default MaxIdleConnsPerHost is 2; a personal multi-account
+// gateway otherwise opens a new TCP/TLS session on almost every concurrent turn.
+func newExecutorHTTPClient() *http.Client {
+	return providers.NewHTTPClient(0)
 }
 
 // capacityError reports the pick result for a route whose accounts all sit
@@ -415,13 +424,35 @@ func (e ChatExecutor) routeQuery(prefer, providerFilter, regionFilter, publicMod
 	if len(plan) > 0 && plan[0] != nil {
 		p := plan[0]
 		q.ModelResolver = p.resolver()
-		q.StrategyOverride = string(p.Strategy)
-		if p.Strategy == accounts.AggregationPriority {
+		// Member weights always travel with the plan so a global fill-first /
+		// weighted strategy can still rank deployments. StrategyOverride is
+		// only set when the operator opted into per-model strategies.
+		q.WeightResolver = p.weightResolver()
+		strategy := e.effectivePlanStrategy(p)
+		if e.Pool != nil && e.Pool.AggregationStrategyOverride() {
+			q.StrategyOverride = string(strategy)
+		}
+		if strategy == accounts.AggregationPriority {
 			q.PriorityResolver = p.priorityResolver()
 		}
-		q.WeightResolver = p.weightResolver()
 	}
 	return q
+}
+
+// effectivePlanStrategy is the strategy PickRoute / seat ordering must obey
+// for one aggregate request. When the override switch is off, the global pool
+// strategy wins and the model's stored Strategy is ignored.
+func (e ChatExecutor) effectivePlanStrategy(plan *AggregatePlan) accounts.AggregationStrategy {
+	if plan == nil {
+		return accounts.AggregationWeightedRoundRobin
+	}
+	if e.Pool != nil && e.Pool.AggregationStrategyOverride() {
+		return accounts.NormalizeAggregationStrategy(string(plan.Strategy))
+	}
+	if e.Pool == nil {
+		return accounts.AggregationWeightedRoundRobin
+	}
+	return accounts.NormalizeAggregationStrategy(e.Pool.RoutingStrategy())
 }
 
 func (e ChatExecutor) pick(requestID, prefer, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, plan *AggregatePlan) (Item, error) {
@@ -543,9 +574,11 @@ func (e ChatExecutor) logModelRouteMiss(requestID string, query RouteQuery) {
 	}
 	sort.Strings(excluded)
 	summaries := make([]string, 0, e.Pool.Len())
-	for _, item := range e.Pool.Items() {
+	// Diagnostic only: summarize under the pool lock without Items() clones.
+	e.Pool.ForEach(func(item Item) bool {
 		summaries = append(summaries, modelRouteAccountSummary(item, query.PublicModel, query.Excluded))
-	}
+		return true
+	})
 	log.Printf("model route unavailable request_id=%q model=%q provider=%q region=%q prefer=%q allowed=%q excluded=%q accounts=[%s]",
 		requestID, query.PublicModel, query.ProviderFilter, query.RegionFilter, query.PreferAccount,
 		strings.Join(allowed, ","), strings.Join(excluded, ","), strings.Join(summaries, " "))
@@ -925,14 +958,15 @@ func (e ChatExecutor) markClassified(id string, c Classified, model string) {
 	e.Pool.MarkClassified(id, c)
 }
 
-// markOK records a success scoped to the requested public model so a 200
-// on one model does not discard a cooldown recorded for another. Pass an
-// empty model for a true account-level recovery.
-func (e ChatExecutor) markOK(id, model string) {
+func (e ChatExecutor) markOKLatency(id, model string, ttfbMs int) {
 	if e.Pool == nil {
 		return
 	}
-	e.Pool.MarkOK(id, e.cooldownModel(id, model))
+	scoped := e.cooldownModel(id, model)
+	e.Pool.MarkOK(id, scoped)
+	if ttfbMs > 0 {
+		e.Pool.ObserveAdaptiveLatency(id, scoped, ttfbMs)
+	}
 }
 
 // cooldownModel records the account's real catalog model when the client
@@ -1064,6 +1098,11 @@ type routeLoop struct {
 	// path disabled in that case.
 	ctx       context.Context
 	refreshed bool
+	// kindBudget is the per-kind peer-hop budget (LiteLLM retry_policy).
+	kindBudget *KindBudget
+	// deadline is the wall-clock budget for the whole failover walk. Zero means
+	// no wall-clock cap (tests / zero-value loops).
+	deadline time.Time
 }
 
 func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter string, req translate.ChatRequest) routeLoop {
@@ -1143,13 +1182,13 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 					attempts = n
 				}
 			}
-			if aggPlan.Strategy == accounts.AggregationPriority {
+			if e.effectivePlanStrategy(aggPlan) == accounts.AggregationPriority {
 				// Do not exclude sibling accounts inside a tier before the
 				// overall exhaustive budget is spent; the route may still be
 				// refused by every member and only then should it fail.
 				tierBudget = attempts
 			}
-		} else if aggPlan.Strategy == accounts.AggregationPriority {
+		} else if e.effectivePlanStrategy(aggPlan) == accounts.AggregationPriority {
 			// LiteLLM-style ordered fallback: each order tier gets its own
 			// retry budget before escalating to the next tier. A global budget
 			// would otherwise be spent entirely on sibling accounts of the
@@ -1184,6 +1223,8 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 		plan:           aggPlan,
 		attempts:       attempts,
 		ctx:            ctx,
+		kindBudget:     NewKindBudget(e.effectiveRetryPolicy()),
+		deadline:       time.Now().Add(e.routeWallClockBudget()),
 	}
 	if tierBudget > 0 {
 		loop.tierAttempts = make(map[int]int)
@@ -1211,24 +1252,26 @@ func (l *routeLoop) tryLazyCatalogRefresh(e ChatExecutor, publicModel string, pi
 	}
 	l.refreshed = true
 	ids := make([]string, 0, 8)
-	for _, item := range e.Pool.Items() {
+	// Failover refresh only needs identity filters — avoid Items() clones.
+	e.Pool.ForEach(func(item Item) bool {
 		if _, skip := l.excluded[item.ID]; skip {
-			continue
+			return true
 		}
 		if l.providerFilter != "" && itemProvider(item) != l.providerFilter {
-			continue
+			return true
 		}
 		if l.regionFilter != "" && accounts.NormalizeRegion(item.Region) != l.regionFilter {
-			continue
+			return true
 		}
 		if !providerAllowed(itemProvider(item), item.Region, l.allowed) {
-			continue
+			return true
 		}
 		if l.eligible != nil && !l.eligible(item) {
-			continue
+			return true
 		}
 		ids = append(ids, item.ID)
-	}
+		return true
+	})
 	if len(ids) == 0 {
 		return false
 	}
@@ -1242,6 +1285,12 @@ func (l *routeLoop) tryLazyCatalogRefresh(e ChatExecutor, publicModel string, pi
 }
 
 func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, error) {
+	if l.wallClockExpired() {
+		return Item{}, l.index, NewExecutionError(Classified{
+			Kind: KindUnavailable, Code: "route_deadline", Message: "route wall-clock budget exhausted",
+			Failover: false,
+		}, nil)
+	}
 	item, err := e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan)
 	// A model that appeared upstream after the last catalog snapshot looks
 	// exactly like a permanently missing model. Refresh the candidate accounts
@@ -1311,8 +1360,107 @@ func (l routeLoop) dispatchRequest(item Item, req translate.ChatRequest) transla
 	return req
 }
 
-func (l routeLoop) canFailover(classified Classified) bool {
-	return classified.Failover && l.index < l.attempts
+func (l *routeLoop) canFailover(classified Classified) bool {
+	if l == nil || !classified.Failover || l.index >= l.attempts {
+		return false
+	}
+	if l.wallClockExpired() {
+		return false
+	}
+	// pickNext increments index before the attempt runs, so index is already
+	// the count of accounts tried. A peer hop remains whenever index < attempts.
+	hasPeer := l.index < l.attempts
+	kindLeft := 1
+	if l.kindBudget != nil {
+		kindLeft = l.kindBudget.remaining(classified.Kind)
+	}
+	decision := Decide(classified, hasPeer, kindLeft)
+	if decision.Action == ActionTerminal {
+		return false
+	}
+	// Consume the kind budget only when we will actually hop.
+	if l.kindBudget != nil && !l.kindBudget.Consume(classified.Kind) {
+		return false
+	}
+	return true
+}
+
+func (l *routeLoop) wallClockExpired() bool {
+	return l != nil && !l.deadline.IsZero() && time.Now().After(l.deadline)
+}
+
+// routeWallClockBudget caps the entire failover walk so stacked first-byte
+// timeouts cannot hold a personal client for many minutes. An explicit
+// RouteWallClock wins; otherwise derive 3× first-byte (floor 2m, cap 5m).
+func (e ChatExecutor) routeWallClockBudget() time.Duration {
+	if e.RouteWallClock > 0 {
+		return e.RouteWallClock
+	}
+	fb := e.StreamFirstByte
+	if fb <= 0 {
+		fb = 90 * time.Second
+	}
+	budget := 3 * fb
+	if budget < 2*time.Minute {
+		budget = 2 * time.Minute
+	}
+	if budget > 5*time.Minute {
+		budget = 5 * time.Minute
+	}
+	return budget
+}
+
+func (e ChatExecutor) effectiveRetryPolicy() RetryPolicy {
+	normalized, err := NormalizeReliabilitySettings(ReliabilitySettings{Retry: e.RetryPolicy})
+	if err != nil {
+		return DefaultRetryPolicy()
+	}
+	return normalized.Retry
+}
+
+// ApplyReliabilitySettings installs circuit / retry / wall-clock onto the
+// live pool and executor.
+func (e *ChatExecutor) ApplyReliabilitySettings(settings ReliabilitySettings) {
+	if e == nil {
+		return
+	}
+	normalized, err := NormalizeReliabilitySettings(settings)
+	if err != nil {
+		normalized = PersonalReliabilitySettings()
+	}
+	if e.Pool != nil {
+		e.Pool.SetCircuitPolicy(normalized.Circuit)
+	}
+	e.RetryPolicy = normalized.Retry
+	if normalized.WallClockSeconds > 0 {
+		e.RouteWallClock = time.Duration(normalized.WallClockSeconds) * time.Second
+	} else {
+		e.RouteWallClock = 0
+	}
+}
+
+// RoutingHealth builds a console snapshot of reliability + adaptive state.
+func (e ChatExecutor) RoutingHealth() RoutingHealth {
+	settings := PersonalReliabilitySettings()
+	settings.Retry = e.effectiveRetryPolicy()
+	if e.RouteWallClock > 0 {
+		settings.WallClockSeconds = int(e.RouteWallClock / time.Second)
+	}
+	health := RoutingHealth{
+		RetryPolicy:  settings.Retry,
+		WallClockSec: settings.WallClockSeconds,
+	}
+	if e.Pool != nil {
+		circuit := e.Pool.CircuitPolicySnapshot()
+		health.CircuitPolicy = CircuitPolicyView{
+			Auth: circuit.Auth, Quota: circuit.Quota, NotReady: circuit.NotReady,
+			RateLimit: circuit.RateLimit, Unavailable: circuit.Unavailable, Default: circuit.Default,
+			WindowSeconds: int(circuit.Window / time.Second),
+		}
+		health.Adaptive = e.Pool.AdaptiveViews()
+		health.Circuits = e.Pool.CircuitCountViews()
+	}
+	return health
 }
 
 func (l *routeLoop) exclude(item Item) {
@@ -1358,7 +1506,7 @@ func (l *routeLoop) failover(e ChatExecutor, item Item) {
 // next pick can reach a lower-priority provider instead of retrying every
 // sibling account of the same provider.
 func (l *routeLoop) noteTierFailure(e ChatExecutor, item Item) {
-	if l.plan == nil || l.plan.Strategy != accounts.AggregationPriority || l.tierAttempts == nil || e.Pool == nil {
+	if l.plan == nil || e.effectivePlanStrategy(l.plan) != accounts.AggregationPriority || l.tierAttempts == nil || e.Pool == nil {
 		return
 	}
 	tier, ok := l.plan.Priority(item)
@@ -1369,11 +1517,13 @@ func (l *routeLoop) noteTierFailure(e ChatExecutor, item Item) {
 	if l.tierAttempts[tier] < l.tierBudget {
 		return
 	}
-	for _, candidate := range e.Pool.Items() {
+	// Priority only reads provider/region/Models membership; skip Items() clones.
+	e.Pool.ForEach(func(candidate Item) bool {
 		if candidateTier, ok := l.plan.Priority(candidate); ok && candidateTier == tier {
 			l.excluded[candidate.ID] = struct{}{}
 		}
-	}
+		return true
+	})
 }
 
 func (l routeLoop) headerAccount(item Item, attemptIndex int) string {
@@ -1615,7 +1765,7 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 		}
 		e.observeRouting(&loop.routing, poolID)
 		e.bindSession(loop.routing, poolID)
-		e.markOK(poolID, loop.attemptModel(item, req))
+		e.markOKLatency(poolID, loop.attemptModel(item, req), latency)
 		e.recordAttempt(ctx, accounts.RequestAttempt{
 			AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
 			Status: accounts.AttemptStatusOK, HTTPStatus: ptrInt(resp.StatusCode), LatencyMs: &latency,
@@ -1750,7 +1900,7 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 		})
 		return ChatResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, err)
 	}
-	e.markOK(item.ID, req.Model)
+	e.markOKLatency(item.ID, req.Model, latency)
 	e.recordAttempt(ctx, accounts.RequestAttempt{
 		AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
 		Status: accounts.AttemptStatusOK, LatencyMs: &latency,
@@ -1951,8 +2101,8 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 		return StreamResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, probeErr)
 	}
 	resp.Body = probed
-	e.markOK(item.ID, req.Model)
 	ttfb := int(time.Since(started).Milliseconds())
+	e.markOKLatency(item.ID, req.Model, ttfb)
 	headerAt := time.Now().UTC()
 	e.recordAttempt(ctx, accounts.RequestAttempt{
 		AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &headerAt,
@@ -2069,7 +2219,9 @@ func decodeChatResult(req translate.ChatRequest, body []byte) (ChatResult, error
 	content := ""
 	reasoning := ""
 	var toolCalls json.RawMessage
-	finishReason := "stop"
+	// Pass-through: do not invent finish_reason "stop" when upstream omits it.
+	// tool_calls is derived only when the payload already carries tool calls.
+	finishReason := ""
 	if len(parsed.Choices) > 0 {
 		content = parsed.Choices[0].Message.Content
 		reasoning = parsed.Choices[0].Message.ReasoningContent
@@ -2084,10 +2236,8 @@ func decodeChatResult(req translate.ChatRequest, body []byte) (ChatResult, error
 	if model == "" {
 		model = req.Model
 	}
+	// Pass-through: do not invent usage source "estimate" when upstream omits it.
 	source := parsed.Usage.Source
-	if source == "" {
-		source = "estimate"
-	}
 	cacheRead := firstIntPtr(
 		parsed.Usage.CacheReadTokens,
 		parsed.Usage.CacheReadInputTokens,
@@ -2122,7 +2272,7 @@ func decodeChatResult(req translate.ChatRequest, body []byte) (ChatResult, error
 func (e ChatExecutor) streamHTTPClient() *http.Client {
 	client := e.HTTPClient
 	if client == nil {
-		return http.DefaultClient
+		return providers.DefaultHTTPClient()
 	}
 	if client.Timeout > 0 {
 		streamClient := *client
@@ -2379,8 +2529,8 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
 		}
 		resp.Body = probed
-		e.markOK(poolID, loop.attemptModel(item, req))
 		ttfb := int(time.Since(startedAll).Milliseconds())
+		e.markOKLatency(poolID, loop.attemptModel(item, req), ttfb)
 		headerAt := time.Now().UTC()
 		e.recordAttempt(ctx, accounts.RequestAttempt{
 			AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &headerAt,

@@ -1,0 +1,36 @@
+id: kimi
+label: Kimi Code
+runtime: in_process
+auth:
+  type: oauth
+  login: browser
+dialect: openai_chat
+native_entries: [chat]
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: false
+  reasoning: true
+  model_catalog: true
+  usage: true
+  login: true
+  browser_login: true
+  pat_login: false
+  import_export: true
+regions:
+  - id: cn
+    label: cn
+    chat_base: https://api.kimi.com/coding/v1
+    billing_base: https://api.kimi.com/coding/v1
+    auth_base: https://api.kimi.com/coding/v1
+default_region: cn
+catalog:
+  source: api
+  path: /v1/models
+transform_profile: compat
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - kimi-oauth-v1

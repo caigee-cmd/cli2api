@@ -227,9 +227,8 @@ func anthropicMessageResponse(requestID, model, content, reasoning string, toolC
 		}
 		blocks = append(blocks, map[string]any{"type": "tool_use", "id": call.ID, "name": call.Name, "input": input})
 	}
-	if len(blocks) == 0 {
-		blocks = append(blocks, map[string]any{"type": "text", "text": ""})
-	}
+	// Pass-through: omit invented empty text blocks when the turn has no
+	// content, reasoning, or tool calls. Empty content[] stays empty.
 	usage := anthropicUsage(promptTokens, completionTokens, cacheReadTokens, cacheWriteTokens)
 	return map[string]any{
 		"id": "msg_" + requestID, "type": "message", "role": "assistant", "model": model,
@@ -238,18 +237,17 @@ func anthropicMessageResponse(requestID, model, content, reasoning string, toolC
 	}
 }
 
-func saturatingSubInt(value, subtract int) int {
-	if subtract <= 0 {
-		return value
+// anthropicStopReason maps an OpenAI finish_reason. Pass-through: omit invents
+// neither end_turn nor tool_use when finish_reason is empty and there are no
+// tool calls (null stop_reason instead of inventing a completed turn).
+func anthropicStopReason(finishReason string, toolCalls []proxyToolCall) any {
+	if len(toolCalls) > 0 || finishReason == "tool_calls" {
+		return "tool_use"
 	}
-	if value <= subtract {
-		return 0
+	if strings.TrimSpace(finishReason) == "" {
+		return nil
 	}
-	return value - subtract
-}
-
-func anthropicStopReason(finishReason string, toolCalls []proxyToolCall) string {
-	return translate.MapOpenAIFinishToAnthropic(finishReason, len(toolCalls) > 0)
+	return translate.MapOpenAIFinishToAnthropic(finishReason, false)
 }
 
 // rectifySummary is a bounded, non-sensitive diagnostic header. It never

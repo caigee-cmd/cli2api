@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -25,11 +26,36 @@ func TestMergeCatalogDerivesRoutingIDsAndBumpsGeneration(t *testing.T) {
 	if item.ModelsAt.IsZero() {
 		t.Fatal("ModelsAt unset")
 	}
-	if len(item.FreeModels) == 0 {
-		t.Fatal("expected free model spellings")
+	// Free spellings cover public/native/display; paid models stay out; canonical
+	// duplicates collapse (supersedes the old FreeCatalogIDs helper).
+	if len(item.FreeModels) != 1 || item.FreeModels[0] != "glm-5.3" {
+		t.Fatalf("FreeModels=%v, want [glm-5.3]", item.FreeModels)
 	}
 	if p.CatalogGeneration() <= before {
 		t.Fatal("generation must bump")
+	}
+}
+
+func TestMergeCatalogFreeModelsDedupesSpellings(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", Provider: "qoder", Region: "cn"})
+	p.MergeCatalog("a", []providers.ModelInfo{
+		{PublicModel: "free-a", NativeModel: "free-a-native", DisplayName: "Free A", Free: true},
+		{PublicModel: "paid-b", NativeModel: "paid-b-native", DisplayName: "Paid B"},
+		{PublicModel: "Free-A", NativeModel: "free-a", Free: true}, // canonical dup of free-a
+	}, "", "")
+	item, ok := p.ByID("a")
+	if !ok {
+		t.Fatal("missing account")
+	}
+	// Display "Free A" canonicalizes to free-a, so only public + distinct native remain.
+	if len(item.FreeModels) != 2 || item.FreeModels[0] != "free-a" || item.FreeModels[1] != "free-a-native" {
+		t.Fatalf("FreeModels=%v, want [free-a free-a-native]", item.FreeModels)
+	}
+	for _, id := range item.FreeModels {
+		if strings.Contains(id, "paid") {
+			t.Fatalf("paid spelling leaked into FreeModels: %v", item.FreeModels)
+		}
 	}
 }
 

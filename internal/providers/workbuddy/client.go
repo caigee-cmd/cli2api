@@ -112,15 +112,12 @@ var (
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 120 * time.Second,
-			// Catalog and plugin APIs 302 to OIDC HTML when the path is a
-			// console page. Following that rewrite turns a 302 into a login
-			// document and hides the real status.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		// Catalog and plugin APIs 302 to OIDC HTML when the path is a
+		// console page. Following that rewrite turns a 302 into a login
+		// document and hides the real status.
+		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		loginStates: map[string]string{},
 	}
 }
@@ -582,27 +579,22 @@ func (c *Client) chatRequest(ctx context.Context, accountID string, credential C
 		_, _ = c.Models(ctx, accountID)
 		caps = c.capsFor(req.Model)
 	}
-	body := map[string]any{
-		"model":       c.upstreamModelID(req.Model),
-		"messages":    req.Messages,
-		"max_tokens":  req.MaxTokens,
-		"temperature": req.Temperature,
-		"tools":       req.Tools,
-		"tool_choice": req.ToolChoice,
+	// Typed sanitize + wire map (no Marshal→map). prepareBodyObj mutates the
+	// same map; unknown top-level members still need ChatStreamRaw.
+	req.Messages = translate.SanitizeChatMessages(req.Messages)
+	body, err := chatRequestWireMap(req)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
 	}
-	// The re-built body used to drop the caller's `thinking` object entirely.
-	// Keep it so applyChatReasoning (and PrepareBody, which preserves unknown
-	// keys) can relay an explicit disabled-thinking request upstream.
-	if len(req.Thinking) > 0 {
-		body["thinking"] = json.RawMessage(req.Thinking)
-	}
+	body["model"] = c.upstreamModelID(req.Model)
 	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, storedLevel, caps)}
+	prepareBodyObj(body)
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		credential.ChatBase()+pathChat, bytes.NewReader(PrepareBody(payload)))
+		credential.ChatBase()+pathChat, bytes.NewReader(payload))
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -657,7 +649,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 }
 
 // ChatStreamRaw relays the client's OpenAI chat body. WorkBuddy speaks the
-// same wire, but its upstream whitelist and WAF require the PrepareBody
+// same wire, but its upstream whitelist and WAF require prepareBodyObj
 // normalization; that normalization intentionally preserves unknown members,
 // so the raw body survives. Only model/stream and the reasoning field are
 // replaced for this account.
@@ -692,11 +684,11 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	body["model"] = model
 	body["stream"] = true
 	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, storedLevel, caps)}
-	payload, err := json.Marshal(body)
+	prepareBodyObj(body)
+	prepared, err := json.Marshal(body)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	prepared := PrepareBody(payload)
 	httpReq, err := c.newChatHTTPRequest(ctx, credential, prepared)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
@@ -743,14 +735,14 @@ func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw jso
 		model = c.upstreamModelID(req.Model)
 	}
 	body["model"] = model
-	body["stream"] = false
-	delete(body, "stream_options")
+	// Upstream always SSE (prepareBodyObj forces stream); do not stamp false
+	// here or every non-stream collect would LogInvent protocol_override.
 	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, storedLevel, caps)}
-	payload, err := json.Marshal(body)
+	prepareBodyObj(body)
+	prepared, err := json.Marshal(body)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	prepared := PrepareBody(payload)
 	httpReq, err := c.newChatHTTPRequest(ctx, credential, prepared)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
@@ -918,58 +910,47 @@ func wrapTransportError(err error) error {
 	return err
 }
 
-func outcomeFromAggregate(aggregate map[string]any) (providers.ChatOutcome, error) {
-	raw, err := json.Marshal(aggregate)
-	if err != nil {
-		return providers.ChatOutcome{}, err
+func outcomeFromAggregate(aggregate chatAggregate) (providers.ChatOutcome, error) {
+	out := providers.ChatOutcome{
+		Model:        aggregate.Model,
+		Content:      aggregate.Content,
+		Reasoning:    aggregate.Reasoning,
+		ToolCalls:    aggregate.ToolCalls,
+		FinishReason: aggregate.FinishReason,
 	}
-	var parsed struct {
-		Model string `json:"model"`
-		Usage struct {
-			PromptTokens         int      `json:"prompt_tokens"`
-			CompletionTokens     int      `json:"completion_tokens"`
-			CacheReadTokens      *int     `json:"cache_read_tokens"`
-			CacheWriteTokens     *int     `json:"cache_write_tokens"`
-			PromptCacheHitTokens *int     `json:"prompt_cache_hit_tokens"`
-			Source               string   `json:"source"`
-			Credit               *float64 `json:"credit"`
-			PromptDetails        struct {
-				CachedTokens *int `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-		} `json:"usage"`
-		Choices []struct {
-			FinishReason string `json:"finish_reason"`
-			Message      struct {
-				Content          string          `json:"content"`
-				ReasoningContent string          `json:"reasoning_content"`
-				ToolCalls        json.RawMessage `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
+	if out.FinishReason == "" && len(out.ToolCalls) > 0 && string(out.ToolCalls) != "null" {
+		out.FinishReason = "tool_calls"
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return providers.ChatOutcome{}, err
+	if !aggregate.HasUsage || len(aggregate.Usage) == 0 {
+		return out, nil
 	}
-	out := providers.ChatOutcome{UsageSource: "upstream", FinishReason: "stop"}
-	if len(parsed.Choices) > 0 {
-		out.Content = parsed.Choices[0].Message.Content
-		out.Reasoning = parsed.Choices[0].Message.ReasoningContent
-		out.ToolCalls = parsed.Choices[0].Message.ToolCalls
-		if parsed.Choices[0].FinishReason != "" {
-			out.FinishReason = parsed.Choices[0].FinishReason
-		}
+	var usage struct {
+		PromptTokens         int      `json:"prompt_tokens"`
+		CompletionTokens     int      `json:"completion_tokens"`
+		CacheReadTokens      *int     `json:"cache_read_tokens"`
+		CacheWriteTokens     *int     `json:"cache_write_tokens"`
+		PromptCacheHitTokens *int     `json:"prompt_cache_hit_tokens"`
+		Credit               *float64 `json:"credit"`
+		PromptDetails        struct {
+			CachedTokens *int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	}
-	out.Model = parsed.Model
-	out.PromptTokens = parsed.Usage.PromptTokens
-	out.CompletionTokens = parsed.Usage.CompletionTokens
-	out.CacheReadTokens = parsed.Usage.CacheReadTokens
+	if err := json.Unmarshal(aggregate.Usage, &usage); err != nil {
+		return out, nil
+	}
+	// Pass-through: only label usage.source when upstream actually sent usage.
+	out.UsageSource = "upstream"
+	out.PromptTokens = usage.PromptTokens
+	out.CompletionTokens = usage.CompletionTokens
+	out.CacheReadTokens = usage.CacheReadTokens
 	if out.CacheReadTokens == nil {
-		out.CacheReadTokens = parsed.Usage.PromptDetails.CachedTokens
+		out.CacheReadTokens = usage.PromptDetails.CachedTokens
 	}
 	if out.CacheReadTokens == nil {
-		out.CacheReadTokens = parsed.Usage.PromptCacheHitTokens
+		out.CacheReadTokens = usage.PromptCacheHitTokens
 	}
-	out.CacheWriteTokens = parsed.Usage.CacheWriteTokens
-	out.Credits = parsed.Usage.Credit
+	out.CacheWriteTokens = usage.CacheWriteTokens
+	out.Credits = usage.Credit
 	return out, nil
 }
 

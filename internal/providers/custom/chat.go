@@ -12,6 +12,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/providers/openaicompat"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -38,8 +39,13 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	if protocol != translate.UpstreamOpenAI {
 		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
 	}
-	raw, _ = translate.SanitizeOpenAIChatBody(raw)
-	return c.chatStreamBody(ctx, accountID, req, raw, options.Model)
+	// PrepareChatBody applies DropSystemPrompt and invent-omit strips; doChat
+	// still rewrites model/stream for the resolved upstream id.
+	prepared, err := openaicompat.PrepareChatBody(raw, "", true, options.DropSystemPrompt)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	return c.chatStreamBody(ctx, accountID, req, prepared, options.Model)
 }
 
 // ChatNonStreamRaw relays the client's original OpenAI chat body with
@@ -59,8 +65,11 @@ func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw jso
 	if protocol != translate.UpstreamOpenAI {
 		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
 	}
-	raw, _ = translate.SanitizeOpenAIChatBody(raw)
-	upstream, _, _, err := c.doChat(ctx, accountID, req, raw, options.Model, false)
+	prepared, err := openaicompat.PrepareChatBody(raw, "", false, options.DropSystemPrompt)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	upstream, _, _, err := c.doChat(ctx, accountID, req, prepared, options.Model, false)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -246,7 +255,6 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		}
 		return providers.ChatOutcome{}, err
 	}
-	outcome.UsageSource = "upstream"
 	return outcome, nil
 }
 

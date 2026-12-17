@@ -480,8 +480,9 @@ func TestStreamTruncationDoesNotCoolPool(t *testing.T) {
 
 // A streaming first-byte timeout is an upstream hang: the client request is
 // still alive, the upstream just never sent a response head. It must classify
-// as upstream_unavailable with failover so the next eligible account serves
-// the turn, plus a short cooldown to shed a stuck worker for a few seconds.
+// as unavailable with failover so the next eligible account serves the turn,
+// without inventing a cooldown clock (local guards must not look like upstream
+// rate limits).
 func TestClassifyErrorFirstByteTimeoutFailsOver(t *testing.T) {
 	err := fmt.Errorf("%w: no response head within 1m0s", providers.ErrFirstByteTimeout)
 	got := ClassifyError(err)
@@ -491,8 +492,11 @@ func TestClassifyErrorFirstByteTimeoutFailsOver(t *testing.T) {
 	if !got.Failover {
 		t.Fatalf("Failover=false, want true")
 	}
-	if got.Cooldown != 10*time.Second || got.RetryAfter != 10*time.Second {
-		t.Fatalf("Cooldown=%s RetryAfter=%s, want 10s", got.Cooldown, got.RetryAfter)
+	if got.Cooldown != 0 {
+		t.Fatalf("Cooldown=%s, want 0 (no invented cool)", got.Cooldown)
+	}
+	if got.RetryAfter != 10*time.Second {
+		t.Fatalf("RetryAfter=%s, want 10s", got.RetryAfter)
 	}
 	if got.Code != "first_byte_timeout" {
 		t.Fatalf("Code=%q, want first_byte_timeout", got.Code)

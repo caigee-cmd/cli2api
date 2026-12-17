@@ -33,12 +33,13 @@ type preparedRequest struct {
 	ToolNames          map[string]struct{}
 	ToolChoiceRequired bool
 	ToolChoiceName     string
-	Parallel           bool
-	Structured         bool
-	JSONObject         bool
-	JSONSchema         map[string]any
-	HasImages          bool
-	SystemSeen         bool
+	// Parallel is nil when the client omitted parallel_tool_calls (pass-through).
+	Parallel   *bool
+	Structured bool
+	JSONObject bool
+	JSONSchema map[string]any
+	HasImages  bool
+	SystemSeen bool
 }
 
 // prepareChatRequest validates the request and encodes history, tools and
@@ -77,10 +78,12 @@ func prepareChatRequest(req translate.ChatRequest) (preparedRequest, error) {
 
 	tools, toolNames := parseTools(req.Tools)
 	hasTools := len(tools) > 0 && !toolChoiceNone(req.ToolChoice)
-	toolChoiceRequired, toolChoiceName := parseToolChoice(req.ToolChoice)
-	parallel := true
+	toolChoiceRequired, toolChoiceName, toolChoiceExplicit := parseToolChoice(req.ToolChoice)
+	// Pass-through: omit invents nothing; only an explicit client value is
+	// written into the prompt JSON and the tool-call enforcement path.
+	var parallel *bool
 	if req.ParallelToolCalls != nil {
-		parallel = *req.ParallelToolCalls
+		parallel = req.ParallelToolCalls
 	}
 
 	structured, jsonObject, jsonSchema := parseResponseFormat(req.ResponseFormat)
@@ -111,8 +114,14 @@ func prepareChatRequest(req translate.ChatRequest) (preparedRequest, error) {
 	}
 	if hasTools {
 		payload["tools"] = tools
-		payload["tool_choice"] = normalizeToolChoice(toolChoiceName, toolChoiceRequired)
-		payload["parallel_tool_calls"] = parallel
+		// Pass-through: omit invents neither payload tool_choice nor the prompt
+		// clause. Explicit auto/required/named still go through.
+		if choice, ok := normalizeToolChoice(toolChoiceName, toolChoiceRequired, toolChoiceExplicit); ok {
+			payload["tool_choice"] = choice
+		}
+		if parallel != nil {
+			payload["parallel_tool_calls"] = *parallel
+		}
 	}
 	if structured {
 		payload["response_format"] = json.RawMessage(req.ResponseFormat)
@@ -126,13 +135,22 @@ func prepareChatRequest(req translate.ChatRequest) (preparedRequest, error) {
 	prompt.WriteString(preamble.String())
 	prompt.Write(conversationJSON)
 	if hasTools {
-		choice := "auto"
+		prompt.WriteString("\n现在输出下一条 assistant 回复。")
+		var clauses []string
 		if toolChoiceRequired {
-			choice = "required"
+			clauses = append(clauses, "tool_choice=required")
 		} else if toolChoiceName != "" {
-			choice = `{"type":"function","function":{"name":"` + toolChoiceName + `"}}`
+			clauses = append(clauses, `tool_choice={"type":"function","function":{"name":"`+toolChoiceName+`"}}`)
+		} else if toolChoiceExplicit {
+			clauses = append(clauses, "tool_choice=auto")
 		}
-		prompt.WriteString("\n现在输出下一条 assistant 回复。tool_choice=" + choice + "；parallel_tool_calls=" + boolText(parallel) + "。")
+		if parallel != nil {
+			clauses = append(clauses, "parallel_tool_calls="+boolText(*parallel))
+		}
+		if len(clauses) > 0 {
+			prompt.WriteString(strings.Join(clauses, "；"))
+			prompt.WriteString("。")
+		}
 	}
 
 	return preparedRequest{
@@ -157,9 +175,15 @@ func prepareChatRequest(req translate.ChatRequest) (preparedRequest, error) {
 // request and the selected model.
 func buildUpstreamBody(sess *session, prepared preparedRequest, selected doubaoModel, localID string) map[string]any {
 	level := selected.Levels[prepared.ReasoningEffort]
-	if level == 0 {
-		level = selected.Levels[selected.DefaultEffort]
+	if level == 0 && prepared.ReasoningEffort != "" {
+		// Explicit but unknown effort: degrade to the catalog floor (first
+		// declared tier), never the advertised DefaultEffort.
+		if floor := firstEffort(selected.Levels); floor != "" {
+			level = selected.Levels[floor]
+		}
 	}
+	// Pass-through: client omit leaves reasoning_effort at 0 (Doubao accepts it
+	// as "use model default" without us writing DefaultEffort into the wire).
 	textBlock := map[string]any{
 		"block_type": 10000,
 		"block_id":   randomHex(),
@@ -298,7 +322,7 @@ func finishToolReply(value any, prepared preparedRequest) (string, json.RawMessa
 			return "", nil, newCodeError(codeInvalidParam, "doubao did not return the named tool call")
 		}
 	}
-	if !prepared.Parallel && len(reply.ToolCalls) > 1 {
+	if prepared.Parallel != nil && !*prepared.Parallel && len(reply.ToolCalls) > 1 {
 		return "", nil, newCodeError(codeInvalidParam, "doubao returned multiple tool calls")
 	}
 
@@ -587,33 +611,52 @@ func toolChoiceNone(raw json.RawMessage) bool {
 	return trimmed == `"none"`
 }
 
-func parseToolChoice(raw json.RawMessage) (bool, string) {
+// parseToolChoice splits omit from an explicit auto. required/named stay as
+// before; "auto" / {"type":"auto"} set explicit without inventing on omit.
+func parseToolChoice(raw json.RawMessage) (required bool, name string, explicit bool) {
 	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" {
-		return false, ""
+	if trimmed == "" || trimmed == "null" {
+		return false, "", false
 	}
 	if trimmed == `"required"` {
-		return true, ""
+		return true, "", true
+	}
+	if trimmed == `"auto"` {
+		return false, "", true
 	}
 	var object struct {
+		Type     string `json:"type"`
 		Function struct {
 			Name string `json:"name"`
 		} `json:"function"`
 	}
-	if json.Unmarshal(raw, &object) == nil && strings.TrimSpace(object.Function.Name) != "" {
-		return false, strings.TrimSpace(object.Function.Name)
+	if json.Unmarshal(raw, &object) == nil {
+		if strings.TrimSpace(object.Function.Name) != "" {
+			return false, strings.TrimSpace(object.Function.Name), true
+		}
+		switch strings.ToLower(strings.TrimSpace(object.Type)) {
+		case "required":
+			return true, "", true
+		case "auto":
+			return false, "", true
+		}
 	}
-	return false, ""
+	return false, "", false
 }
 
-func normalizeToolChoice(name string, required bool) any {
+// normalizeToolChoice returns the wire tool_choice only when the client sent
+// one. Omit invents nothing (ok=false).
+func normalizeToolChoice(name string, required, explicit bool) (any, bool) {
 	if required {
-		return "required"
+		return "required", true
 	}
 	if name != "" {
-		return map[string]any{"type": "function", "function": map[string]any{"name": name}}
+		return map[string]any{"type": "function", "function": map[string]any{"name": name}}, true
 	}
-	return "auto"
+	if explicit {
+		return "auto", true
+	}
+	return nil, false
 }
 
 func parseResponseFormat(raw json.RawMessage) (bool, bool, map[string]any) {

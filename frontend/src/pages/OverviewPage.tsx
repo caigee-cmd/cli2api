@@ -25,6 +25,7 @@ import type { DateRangeValue } from '@/components/ui/TimeRangePicker'
 import { PageAlert } from '@/components/ui/PageAlert'
 import { OverviewPageSkeleton, RankListSkeleton, SkeletonBlock, TrafficChartSkeleton } from '@/components/ui/PageSkeletons'
 import { useI18n } from '@/hooks/useI18n'
+import { useSharedClock } from '@/hooks/useSharedClock'
 import { logsHref } from '@/lib/logsLink'
 import { useOverview } from '@/hooks/useOverview'
 import { fetchAccounts, fetchModels } from '@/api/overview'
@@ -164,7 +165,6 @@ export function OverviewPage() {
   const [accountsLoading, setAccountsLoading] = useState(true)
   const [modelCount, setModelCount] = useState(0)
   const [resources, setResources] = useState<SystemResources | null>(null)
-  const [now, setNow] = useState(() => Date.now())
   const [inflightOpen, setInflightOpen] = useState(false)
   const [coolingOpen, setCoolingOpen] = useState(false)
 
@@ -188,23 +188,25 @@ export function OverviewPage() {
   const affinity = overview?.routing?.session_affinity
   const affinityLookups = (affinity?.hits ?? 0) + (affinity?.misses ?? 0)
   const affinityHitRate = ratio(affinity?.hits ?? 0, affinityLookups)
+  // Share the page countdown with AccountCard via one 1s timer; enable only
+  // while a deadline is still ahead of wall clock (Date.now() for the gate so
+  // a stale shared snapshot cannot keep expired rows lit).
+  const clockNeeded = accounts.some((account) =>
+    [account.down_until, account.cooldown_until]
+      .filter((value): value is string => Boolean(value))
+      .some((value) => Date.parse(value) > Date.now()),
+  )
+  const sharedNow = useSharedClock(clockNeeded)
+  const now = clockNeeded ? sharedNow : Date.now()
   const coolingRows = accounts
     .map((account) => ({ account, until: coolingUntil(account, now) }))
     .filter((row): row is { account: AccountRow; until: string } => row.until != null)
-  const hasCooling = coolingRows.length > 0
   const coolingIds = new Set(coolingRows.map((row) => row.account.id))
   // Ready workers first; cooling accounts stay behind the summary chip.
   const poolAccounts = [
     ...accounts.filter((account) => account.ready && !coolingIds.has(account.id)),
     ...accounts.filter((account) => !account.ready && !coolingIds.has(account.id)),
   ].slice(0, 6)
-
-  // 1s clock only while something is counting down.
-  useEffect(() => {
-    if (!hasCooling) return
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [hasCooling])
 
   useEffect(() => {
     let cancelled = false

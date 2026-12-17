@@ -2,6 +2,7 @@ package executor
 
 import (
 	"encoding/json"
+	"math/rand"
 	"net/http"
 	"strconv"
 	"strings"
@@ -55,6 +56,19 @@ func nextBackoffCooldown(base time.Duration, level int) (time.Duration, int) {
 		return backoffCeiling, level
 	}
 	return next, level + 1
+}
+
+// applyCooldownJitter spreads ±12.5% around a cooldown so shared upstream
+// outages do not wake every personal account in the same tick.
+func applyCooldownJitter(d time.Duration) time.Duration {
+	if d <= time.Second {
+		return d
+	}
+	span := d / 8
+	if span <= 0 {
+		return d
+	}
+	return d - span + time.Duration(rand.Int63n(int64(2*span)+1))
 }
 
 func ParseRetryAfter(raw string, fallback time.Duration) time.Duration {

@@ -5,34 +5,93 @@ import (
 )
 
 const (
-	RoutingStrategyRoundRobin         = "round-robin"
+	// RoutingStrategyRoundRobin is a legacy alias. Normalize and migrate map it
+	// onto weighted-round-robin (balanced): uniform weights already rotate.
+	RoutingStrategyRoundRobin = "round-robin"
+	// RoutingStrategyBalanced is the operator-facing alias for weighted-round-robin.
+	RoutingStrategyBalanced = "balanced"
+	// RoutingStrategyWeightedRoundRobin is the canonical balanced strategy.
 	RoutingStrategyWeightedRoundRobin = "weighted-round-robin"
 	RoutingStrategyFillFirst          = "fill-first"
+	// RoutingStrategyPrimary is the operator-facing alias for fill-first.
+	RoutingStrategyPrimary = "primary"
 	// RoutingStrategyFEFO is the opt-in earliest-expiry-first strategy. It
 	// ranks accounts inside one provider family by the nearest credit-package
 	// expiry and leaves cross-provider rotation untouched.
 	RoutingStrategyFEFO = "fefo"
-	// Quota-aware strategies rank accounts by remaining quota ratio. They are
-	// conservative across providers: remaining/total is preferred, and the
-	// used percentage is converted to a remaining ratio when no total exists.
-	RoutingStrategyLeastQuotaFirst = "least-quota-first"
-	RoutingStrategyMostQuotaFirst  = "most-quota-first"
+	// RoutingStrategyLeastBusy picks the candidate with the fewest in-flight
+	// requests (mature least-busy / power-of-two style without EWMA yet).
+	RoutingStrategyLeastBusy = "least-busy"
+	// RoutingStrategyAdaptive scores live error / TTFB / utilization and
+	// weighted-random picks with a small exploration floor (Bifrost / Kong-
+	// inspired). Preferred when static strategies cannot track flaky peers.
+	RoutingStrategyAdaptive = "adaptive"
+
+	// LegacyQuotaFirst strategies were removed. Boot migration rewrites them
+	// to fefo; PATCH rejects them.
+	legacyRoutingLeastQuotaFirst = "least-quota-first"
+	legacyRoutingMostQuotaFirst  = "most-quota-first"
 )
 
+// NormalizeRoutingStrategy maps aliases onto the canonical wire set.
+// Unknown values fall back to weighted-round-robin (balanced).
 func NormalizeRoutingStrategy(strategy string) string {
 	switch strings.ToLower(strings.TrimSpace(strategy)) {
-	case RoutingStrategyFillFirst:
+	case RoutingStrategyFillFirst, RoutingStrategyPrimary:
 		return RoutingStrategyFillFirst
-	case RoutingStrategyWeightedRoundRobin:
+	case RoutingStrategyWeightedRoundRobin, RoutingStrategyBalanced, RoutingStrategyRoundRobin:
 		return RoutingStrategyWeightedRoundRobin
 	case RoutingStrategyFEFO:
 		return RoutingStrategyFEFO
-	case RoutingStrategyLeastQuotaFirst:
-		return RoutingStrategyLeastQuotaFirst
-	case RoutingStrategyMostQuotaFirst:
-		return RoutingStrategyMostQuotaFirst
+	case RoutingStrategyLeastBusy:
+		return RoutingStrategyLeastBusy
+	case RoutingStrategyAdaptive:
+		return RoutingStrategyAdaptive
 	default:
-		return RoutingStrategyRoundRobin
+		return RoutingStrategyWeightedRoundRobin
+	}
+}
+
+// MigrateRoutingStrategy rewrites removed or legacy stored values onto the
+// hard-cut vocabulary. least/most-quota-first become fefo; round-robin becomes
+// weighted-round-robin. Other values go through NormalizeRoutingStrategy.
+func MigrateRoutingStrategy(strategy string) string {
+	raw := strings.ToLower(strings.TrimSpace(strategy))
+	switch raw {
+	case legacyRoutingLeastQuotaFirst, legacyRoutingMostQuotaFirst:
+		return RoutingStrategyFEFO
+	case "":
+		return RoutingStrategyWeightedRoundRobin
+	default:
+		return NormalizeRoutingStrategy(raw)
+	}
+}
+
+// ParseRoutingStrategyInput accepts operator/API input for PATCH. Removed
+// quota-first names and unknown values are rejected (no silent map on write).
+// Accepted aliases (balanced, round-robin, primary) normalize to canonical wire.
+func ParseRoutingStrategyInput(strategy string) (canonical string, ok bool) {
+	raw := strings.ToLower(strings.TrimSpace(strategy))
+	switch raw {
+	case legacyRoutingLeastQuotaFirst, legacyRoutingMostQuotaFirst:
+		return "", false
+	case RoutingStrategyRoundRobin, RoutingStrategyBalanced, RoutingStrategyWeightedRoundRobin,
+		RoutingStrategyPrimary, RoutingStrategyFillFirst,
+		RoutingStrategyFEFO, RoutingStrategyLeastBusy, RoutingStrategyAdaptive:
+		return NormalizeRoutingStrategy(raw), true
+	default:
+		return "", false
+	}
+}
+
+// CanonicalRoutingStrategies are the persisted global strategy values.
+func CanonicalRoutingStrategies() []string {
+	return []string{
+		RoutingStrategyWeightedRoundRobin,
+		RoutingStrategyFillFirst,
+		RoutingStrategyFEFO,
+		RoutingStrategyLeastBusy,
+		RoutingStrategyAdaptive,
 	}
 }
 

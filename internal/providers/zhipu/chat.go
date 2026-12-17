@@ -122,8 +122,38 @@ type chatUsage struct {
 	CompletionTokens int `json:"completion_tokens"`
 }
 
+// chatContentDeltaPayload is the cheap gate before the full aggregate decode.
+// Content/reasoning deltas without tool_calls, usage, or a non-null
+// finish_reason take a smaller typed struct (same idea as OpenAI stream tool-args).
+func chatContentDeltaPayload(data string) bool {
+	if strings.Contains(data, `"tool_calls"`) || strings.Contains(data, `"usage"`) {
+		return false
+	}
+	return !strings.Contains(data, `"finish_reason":"`) && !strings.Contains(data, `"finish_reason": "`)
+}
+
+func chatPlainContentDelta(data string) (content, reasoning string, ok bool) {
+	var chunk struct {
+		Choices []struct {
+			Delta struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal([]byte(data), &chunk) != nil {
+		return "", "", false
+	}
+	for _, choice := range chunk.Choices {
+		content += choice.Delta.Content
+		reasoning += choice.Delta.ReasoningContent
+	}
+	return content, reasoning, true
+}
+
 func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error) {
-	agg := &sseAggregate{tools: map[int]*toolCall{}, finish: "stop"}
+	// Pass-through: leave finish empty until upstream sends one (do not invent "stop").
+	agg := &sseAggregate{tools: map[int]*toolCall{}}
 	raw, err := io.ReadAll(io.LimitReader(body, 16<<20))
 	if err != nil {
 		return providers.ChatOutcome{}, err
@@ -136,6 +166,13 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" || data == "[DONE]" {
 			continue
+		}
+		if chatContentDeltaPayload(data) {
+			if content, reasoning, ok := chatPlainContentDelta(data); ok {
+				agg.content.WriteString(content)
+				agg.reasoning.WriteString(reasoning)
+				continue
+			}
 		}
 		var chunk struct {
 			Choices []struct {
@@ -185,12 +222,16 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 		}
 	}
 	outcome := providers.ChatOutcome{
-		Model:            model,
-		Content:          agg.content.String(),
-		Reasoning:        agg.reasoning.String(),
-		FinishReason:     agg.finish,
-		PromptTokens:     agg.usage.PromptTokens,
-		CompletionTokens: agg.usage.CompletionTokens,
+		Model:        model,
+		Content:      agg.content.String(),
+		Reasoning:    agg.reasoning.String(),
+		FinishReason: agg.finish,
+	}
+	if agg.usage.PromptTokens > 0 || agg.usage.CompletionTokens > 0 {
+		// Pass-through: only label usage.source when upstream sent tokens.
+		outcome.UsageSource = "upstream"
+		outcome.PromptTokens = agg.usage.PromptTokens
+		outcome.CompletionTokens = agg.usage.CompletionTokens
 	}
 	if len(agg.order) > 0 {
 		calls := make([]map[string]any, 0, len(agg.order))
@@ -210,6 +251,11 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 			return providers.ChatOutcome{}, err
 		}
 		outcome.ToolCalls = encoded
+		// tool_calls still derived from present tool payloads when upstream
+		// omitted finish or reported a plain-text stop.
+		if outcome.FinishReason == "" || outcome.FinishReason == "stop" {
+			outcome.FinishReason = "tool_calls"
+		}
 	}
 	return outcome, nil
 }

@@ -40,10 +40,8 @@ type Client struct {
 
 func NewClient(store Store) *Client {
 	return &Client{
-		store: store,
-		http: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		store:    store,
+		http:     providers.NewHTTPClient(30 * time.Second),
 		apiBase:  APIBase,
 		chatBase: ChatBase,
 		pending:  map[string]*loginPending{},

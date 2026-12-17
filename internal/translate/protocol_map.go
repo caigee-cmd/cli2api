@@ -87,21 +87,10 @@ type StreamFieldDrop struct {
 	Reason string
 }
 
-// ChatToAnthropicRequestDrops documents ChatRequest / OpenAI fields dropped when
-// building an Anthropic Messages upstream body.
-func ChatToAnthropicRequestDrops() []RequestFieldDrop {
-	return []RequestFieldDrop{
-		{Field: "logprobs", From: ClientProtocolChat, To: UpstreamAnthropic, Reason: "Anthropic Messages has no logprobs"},
-		{Field: "n", From: ClientProtocolChat, To: UpstreamAnthropic, Reason: "single completion only"},
-		{Field: "presence_penalty / frequency_penalty", From: ClientProtocolChat, To: UpstreamAnthropic, Reason: "not on Messages"},
-		{Field: "response_format json_schema", From: ClientProtocolChat, To: UpstreamAnthropic, Reason: "mapped loosely or dropped; no strict schema mirror"},
-		{Field: "tool_choice parallel bool asymmetry", From: ClientProtocolChat, To: UpstreamAnthropic, Reason: "parallel tool disable folds into tool_choice disable_parallel_tool_use"},
-	}
-}
-
-// AnthropicToChatRequestDrops documents Anthropic-only request fields lost when
+// anthropicToChatRequestDrops documents Anthropic-only request fields lost when
 // translating Messages into ChatRequest (and thus into OpenAI/Responses rebuilds).
-func AnthropicToChatRequestDrops() []RequestFieldDrop {
+// Same-package / doc table only — not part of the public translate surface.
+func anthropicToChatRequestDrops() []RequestFieldDrop {
 	return []RequestFieldDrop{
 		{Field: "cache_control", From: ClientProtocolAnthropic, To: UpstreamOpenAI, Reason: "OpenAI chat has no Anthropic cache_control breakpoints"},
 		{Field: "top_k", From: ClientProtocolAnthropic, To: UpstreamOpenAI, Reason: "OpenAI chat rejects top_k"},
@@ -112,19 +101,10 @@ func AnthropicToChatRequestDrops() []RequestFieldDrop {
 	}
 }
 
-// ChatToResponsesRequestDrops documents fields dropped when rebuilding Responses
-// input from ChatRequest.
-func ChatToResponsesRequestDrops() []RequestFieldDrop {
-	return []RequestFieldDrop{
-		{Field: "top_k", From: ClientProtocolChat, To: UpstreamResponses, Reason: "Responses has no top_k"},
-		{Field: "stop sequences asymmetry", From: ClientProtocolChat, To: UpstreamResponses, Reason: "not all OpenAI stop shapes map 1:1"},
-		{Field: "logprobs / n", From: ClientProtocolChat, To: UpstreamResponses, Reason: "not modeled on ChatRequest rebuild path"},
-	}
-}
-
-// AnthropicToOpenAIStreamDrops documents Anthropic SSE fields lost on the
+// anthropicToOpenAIStreamDrops documents Anthropic SSE fields lost on the
 // single-hop Anthropic → OpenAI chat conversion.
-func AnthropicToOpenAIStreamDrops() []StreamFieldDrop {
+// Same-package / doc table only — not part of the public translate surface.
+func anthropicToOpenAIStreamDrops() []StreamFieldDrop {
 	return []StreamFieldDrop{
 		{Field: "signature_delta", From: UpstreamAnthropic, To: ClientProtocolChat, Reason: "OpenAI deltas have no thinking signature channel"},
 		{Field: "content_block index semantics", From: UpstreamAnthropic, To: ClientProtocolChat, Reason: "OpenAI uses choice.delta; block indices are not preserved"},
@@ -133,20 +113,10 @@ func AnthropicToOpenAIStreamDrops() []StreamFieldDrop {
 	}
 }
 
-// OpenAIToAnthropicStreamDrops documents OpenAI chat SSE fields lost on the
-// single-hop OpenAI → Anthropic conversion (gateway RelayAnthropicStream).
-func OpenAIToAnthropicStreamDrops() []StreamFieldDrop {
-	return []StreamFieldDrop{
-		{Field: "logprobs", From: UpstreamOpenAI, To: ClientProtocolAnthropic, Reason: "Anthropic SSE has no token logprobs"},
-		{Field: "choice.index > 0 / n>1", From: UpstreamOpenAI, To: ClientProtocolAnthropic, Reason: "Messages stream is single-message"},
-		{Field: "role delta after start", From: UpstreamOpenAI, To: ClientProtocolAnthropic, Reason: "role is fixed on message_start"},
-		{Field: "tool argument fragment streaming", From: UpstreamOpenAI, To: ClientProtocolAnthropic, Reason: "arguments buffered and emitted once as input_json_delta for parse safety"},
-	}
-}
-
-// MapAnthropicStopToOpenAI converts an Anthropic stop_reason to an OpenAI
-// finish_reason. Unknown values become "stop".
-func MapAnthropicStopToOpenAI(reason string) string {
+// mapAnthropicStopToOpenAI converts an Anthropic stop_reason to an OpenAI
+// finish_reason. Unknown values become "stop". Same-package helper — gateway
+// uses MapOpenAIFinishToAnthropic the other direction.
+func mapAnthropicStopToOpenAI(reason string) string {
 	return upstreamAnthropicStop(reason)
 }
 

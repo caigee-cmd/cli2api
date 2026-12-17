@@ -108,7 +108,10 @@ func restoreNativeFrameToolNames(frame []string, data string, names map[string]t
 	if decoder.Decode(&payload) != nil {
 		return original
 	}
-	translate.RestoreResponseToolNames(payload, names)
+	if !translate.RestoreResponseToolNames(payload, names) {
+		// Frame mentioned a flattened name as user content only — keep bytes.
+		return original
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return original

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
@@ -59,6 +60,13 @@ func (m *Manager) SyncAccount(ctx context.Context, before, after Account) error 
 	}
 	if before.NoCooldown != after.NoCooldown {
 		m.pool.SetNoCooldown(after.ID, after.NoCooldown)
+	}
+	if before.AvailableStart != after.AvailableStart || before.AvailableEnd != after.AvailableEnd ||
+		before.AvailableTimezone != after.AvailableTimezone || before.AvailableDays != after.AvailableDays {
+		m.pool.SetAvailableWindow(after.ID, accounts.AvailabilitySchedule{
+			Start: after.AvailableStart, End: after.AvailableEnd,
+			Timezone: after.AvailableTimezone, Days: after.AvailableDays,
+		})
 	}
 	if before.Priority != after.Priority {
 		m.pool.SetWeight(after.ID, after.Priority)
@@ -241,36 +249,51 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 	if err != nil {
 		return nil, err
 	}
+	var poolIndex map[string]ConsoleSlot
+	if m.pool != nil {
+		poolIndex = m.pool.ConsoleSlots()
+	}
+	now := time.Now()
 	views := make([]AccountView, 0, len(stored))
 	for _, account := range stored {
 		view := AccountView{Account: account, Quota: account.Quota}
 		fillAccountProxyView(&view, account)
-		if item, ok := m.pool.ByID(account.ID); ok {
-			view.Ready = item.Ready == nil || *item.Ready
-			view.Hot = item.Hot != nil && *item.Hot
-			view.InFlight = item.InFlight
-			if !item.InFlightSince.IsZero() {
-				view.InFlightSince = item.InFlightSince.UTC().Format(time.RFC3339)
+		if slot, ok := poolIndex[account.ID]; ok {
+			view.Ready = slot.Ready == nil || *slot.Ready
+			view.Hot = slot.Hot != nil && *slot.Hot
+			view.InFlight = slot.InFlight
+			if !slot.InFlightSince.IsZero() {
+				view.InFlightSince = slot.InFlightSince.UTC().Format(time.RFC3339)
 			}
-			view.Restarts = item.Restarts
-			view.RuntimeState = item.RuntimeState
-			view.RestartBackoffLevel = item.RestartBackoffLevel
-			if !item.NextRestartAt.IsZero() && time.Now().Before(item.NextRestartAt) {
-				view.NextRestartAt = item.NextRestartAt.UTC().Format(time.RFC3339)
+			view.Restarts = slot.Restarts
+			view.RuntimeState = slot.RuntimeState
+			view.RestartBackoffLevel = slot.RestartBackoffLevel
+			if !slot.NextRestartAt.IsZero() && now.Before(slot.NextRestartAt) {
+				view.NextRestartAt = slot.NextRestartAt.UTC().Format(time.RFC3339)
 			}
-			if item.Quota != nil {
-				view.Quota = item.Quota
+			if slot.Quota != nil {
+				view.Quota = slot.Quota
 			}
-			fillCooldownView(&view, item)
+			fillCooldownView(&view, Item{
+				DownUntil:              slot.DownUntil,
+				UpstreamDownUntil:      slot.UpstreamDownUntil,
+				GatewayDownUntil:       slot.GatewayDownUntil,
+				ModelDownUntil:         slot.ModelDownUntil,
+				ModelUpstreamDownUntil: slot.ModelUpstreamDownUntil,
+				ModelGatewayDownUntil:  slot.ModelGatewayDownUntil,
+			})
 			if view.LastError == "" {
-				view.LastError = item.LastError
+				view.LastError = slot.LastError
 			}
 			if view.LastErrorKind == "" {
-				view.LastErrorKind = item.LastKind
+				view.LastErrorKind = slot.LastKind
 			}
 		}
-		m.markOverageWritable(ctx, &view)
-		reconcileExpiredCooldown(&view, time.Now())
+		// List path must stay cheap. Only apply the AuthType fast-path here;
+		// full credential probes stay on AccountView. /api/live no longer
+		// uses this path.
+		m.markOverageWritableLite(&view)
+		reconcileExpiredCooldown(&view, now)
 		views = append(views, view)
 	}
 	return views, nil
@@ -289,14 +312,32 @@ func (m *Manager) ClearCooldown(_ context.Context, id, model string) error {
 	return nil
 }
 
+// markOverageWritableLite sets OverageWritable from AuthType alone. Safe for
+// list/live paths because it never opens a credential blob.
+func (m *Manager) markOverageWritableLite(view *AccountView) {
+	if view == nil || view.Provider != "kiro" {
+		return
+	}
+	auth := strings.ToLower(strings.TrimSpace(view.AuthType))
+	if auth == "api_key" || auth == "apikey" {
+		writable := false
+		view.OverageWritable = &writable
+	}
+}
+
 // markOverageWritable tells the console whether the Kiro switch can be
-// written. The check reads the stored credential only.
+// written. The check may read the stored credential — call it from
+// AccountView, not from the list path.
 func (m *Manager) markOverageWritable(ctx context.Context, view *AccountView) {
 	if m == nil || view == nil || view.Provider != "kiro" || m.providers == nil {
 		return
 	}
 	adapter, ok := m.providers.Get(view.Provider)
 	if !ok || adapter.Overage == nil {
+		return
+	}
+	m.markOverageWritableLite(view)
+	if view.OverageWritable != nil {
 		return
 	}
 	writable := adapter.Overage.CanSetOverage(ctx, view.ID)

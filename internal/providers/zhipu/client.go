@@ -53,12 +53,9 @@ type Client struct {
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 0,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		catalogs: map[string]catalogCache{},
 	}
 }
@@ -185,10 +182,10 @@ func (c *Client) resolveLevel(ctx context.Context, accountID string, reqModel, r
 	if info, ok := c.lookupModel(accountID, reqModel); ok && len(info.Capabilities.ReasoningOptions) > 0 {
 		caps = info.Capabilities
 	}
-	level := providers.ResolveReasoningLevel(requested, caps)
+	level := requested
 	if level == "" {
-		level = c.storedReasoning(ctx, reqModel)
-		level = providers.ResolveReasoningLevel(level, caps)
+		_ = c.storedReasoning(ctx, reqModel) // pass-through: console store unused
+		level = providers.LockedReasoningDefault(caps)
 	}
-	return level, caps
+	return providers.ResolveReasoningLevel(level, caps), caps
 }

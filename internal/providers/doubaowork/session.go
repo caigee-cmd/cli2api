@@ -50,7 +50,6 @@ type session struct {
 	name          string
 	bot           string
 	country       string
-	profile       string
 	clientInfo    ClientInfo
 	clientVersion string
 	launch        map[string]any

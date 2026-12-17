@@ -29,9 +29,16 @@ type CatalogGenerationFunc func() uint64
 
 const catalogL0RetryCooldown = 30 * time.Second
 
+type catalogWindows struct {
+	dev, max int
+}
+
 type catalogMemo struct {
 	generation uint64
 	models     []map[string]any
+	// windows indexes ModelContextKey → windows for the default merged memo
+	// so ModelContextWindows is O(1) after a warm Get.
+	windows map[string]catalogWindows
 }
 
 // Catalog projects L1 display lists from Pool L0. It does not own a second
@@ -124,25 +131,84 @@ func (c *Catalog) ModelContextWindows(modelID string) (dev, max int, ok bool) {
 	if c == nil {
 		return 0, 0, false
 	}
+	key := ModelContextKey(modelID)
+	if dev, max, found, memoOK := c.lookupContextWindows(key); memoOK {
+		return dev, max, found
+	}
 	models, err := c.Get(false, "", CatalogModeMerge)
 	if err != nil {
 		return 0, 0, false
 	}
-	key := ModelContextKey(modelID)
 	for _, model := range models {
 		id, _ := model["id"].(string)
 		if ModelContextKey(id) != key {
 			continue
 		}
-		if window, ok := catalogInt(model["catalog_context_length"]); ok && window > 0 {
+		if window, winOK := catalogInt(model["catalog_context_length"]); winOK && window > 0 {
 			dev = window
 		}
-		if windowMax, ok := catalogInt(model["catalog_context_length_max"]); ok && windowMax > dev {
+		if windowMax, winOK := catalogInt(model["catalog_context_length_max"]); winOK && windowMax > dev {
 			max = windowMax
 		}
 		return dev, max, dev > 0
 	}
 	return 0, 0, false
+}
+
+// lookupContextWindows reads the merged memo under lock without cloning the
+// full model list. memoOK means the default merge memo is warm for this
+// generation (found may still be false when the model has no window).
+func (c *Catalog) lookupContextWindows(modelKey string) (dev, max int, found, memoOK bool) {
+	gen := c.gen()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, hit := c.memo[defaultCatalogKey()]
+	if !hit || entry.generation != gen {
+		return 0, 0, false, false
+	}
+	if entry.windows != nil {
+		w, ok := entry.windows[modelKey]
+		return w.dev, w.max, ok && w.dev > 0, true
+	}
+	for _, model := range entry.models {
+		id, _ := model["id"].(string)
+		if ModelContextKey(id) != modelKey {
+			continue
+		}
+		if window, winOK := catalogInt(model["catalog_context_length"]); winOK && window > 0 {
+			dev = window
+		}
+		if windowMax, winOK := catalogInt(model["catalog_context_length_max"]); winOK && windowMax > dev {
+			max = windowMax
+		}
+		return dev, max, dev > 0, true
+	}
+	return 0, 0, false, true
+}
+
+func buildContextWindowsIndex(models []map[string]any) map[string]catalogWindows {
+	if len(models) == 0 {
+		return map[string]catalogWindows{}
+	}
+	out := make(map[string]catalogWindows, len(models))
+	for _, model := range models {
+		id, _ := model["id"].(string)
+		key := ModelContextKey(id)
+		if key == "" {
+			continue
+		}
+		var w catalogWindows
+		if window, winOK := catalogInt(model["catalog_context_length"]); winOK && window > 0 {
+			w.dev = window
+		}
+		if windowMax, winOK := catalogInt(model["catalog_context_length_max"]); winOK && windowMax > w.dev {
+			w.max = windowMax
+		}
+		if w.dev > 0 {
+			out[key] = w
+		}
+	}
+	return out
 }
 
 // Peek returns a memoized projection when the generation still matches. It
@@ -225,8 +291,15 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 		return nil, refreshErr
 	}
 	key := CatalogCacheKey(accountID, mode)
+	// ProjectModels always allocates fresh maps. Memo keeps an independent
+	// clone; the caller receives the projection itself (one clone, not two).
+	memoModels := CloneModelList(models)
+	memo := catalogMemo{generation: gen, models: memoModels}
+	if key == defaultCatalogKey() {
+		memo.windows = buildContextWindowsIndex(memoModels)
+	}
 	c.mu.Lock()
-	c.memo[key] = catalogMemo{generation: gen, models: CloneModelList(models)}
+	c.memo[key] = memo
 	if key == defaultCatalogKey() {
 		c.syncedAt = time.Now()
 		if refreshErr != nil {
@@ -236,7 +309,7 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 		}
 	}
 	c.mu.Unlock()
-	return CloneModelList(models), nil
+	return models, nil
 }
 
 // scheduleL0Fill refreshes missing accounts in the background. One in-flight

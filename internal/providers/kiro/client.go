@@ -51,7 +51,7 @@ type Client struct {
 }
 
 func NewClient(store Store) *Client {
-	return &Client{store: store, http: &http.Client{}, cache: newPromptCache()}
+	return &Client{store: store, http: providers.NewHTTPClient(0), cache: newPromptCache()}
 }
 
 func (c *Client) Adapter() providers.Adapter {
@@ -494,7 +494,8 @@ func collectOutcome(body io.Reader, level string) (providers.ChatOutcome, error)
 		id, name, args string
 	}
 	var calls []call
-	finish := "stop"
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
+	finish := ""
 	var prompt, completion int
 	var cacheRead, cacheWrite *int
 	var credits float64
@@ -591,44 +592,4 @@ func collectOutcome(body io.Reader, level string) (providers.ChatOutcome, error)
 		outcome.ToolCalls = encoded
 	}
 	return outcome, nil
-}
-
-// withAdvertisedModels supplements a short upstream catalog with model IDs
-// documented by Kiro's own effort configuration. It never replaces live rows;
-// an account-specific response remains the source of truth for capabilities.
-func withAdvertisedModels(live []providers.ModelInfo) []providers.ModelInfo {
-	seen := make(map[string]struct{}, len(live))
-	for _, model := range live {
-		key := strings.ToLower(strings.TrimSpace(model.PublicModel))
-		if key != "" {
-			seen[key] = struct{}{}
-		}
-	}
-	out := append([]providers.ModelInfo(nil), live...)
-	for _, model := range documentedModels() {
-		key := strings.ToLower(model.PublicModel)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, model)
-	}
-	return out
-}
-
-func documentedModels() []providers.ModelInfo {
-	return []providers.ModelInfo{
-		documentedModel("claude-sonnet-4.6", "Claude Sonnet 4.6", []string{"low", "medium", "high", "max"}, "high"),
-		documentedModel("gpt-5.6-sol", "GPT 5.6 Sol", []string{"none", "low", "medium", "high", "xhigh", "max"}, "high"),
-		documentedModel("gpt-5.6-terra", "GPT 5.6 Terra", []string{"none", "low", "medium", "high", "xhigh", "max"}, "high"),
-	}
-}
-
-func documentedModel(id, display string, reasoning []string, defaultReasoning string) providers.ModelInfo {
-	return providers.ModelInfo{
-		NativeModel: id, PublicModel: id, DisplayName: display,
-		Capabilities: providers.ModelCapabilities{
-			Reasoning: true, ReasoningOptions: reasoning, ReasoningDefault: defaultReasoning,
-		},
-	}
 }

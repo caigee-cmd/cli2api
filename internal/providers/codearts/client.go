@@ -62,19 +62,11 @@ type Client struct {
 }
 
 func NewClient(store Store) *Client {
-	transport := &http.Transport{
-		MaxIdleConns:        20,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     90 * time.Second,
-	}
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		baseURL:      CNBaseURL,
 		stsHost:      CNSTSHost,
 		portalHost:   CNPortalHost,

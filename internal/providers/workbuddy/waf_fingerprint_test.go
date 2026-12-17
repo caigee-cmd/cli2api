@@ -22,7 +22,7 @@ func TestSanitizeWAFIdentityAndGUIRules(t *testing.T) {
 			map[string]any{"role": "system", "content": gui},
 		},
 	}
-	sanitizeWAFKeywords(body)
+	SanitizeWAFKeywords(body)
 	msgs := body["messages"].([]any)
 
 	if got := msgs[0].(map[string]any)["content"]; got != "You are a helpful AI assistant." {
@@ -151,7 +151,7 @@ func TestSanitizeWAFDSHFilerefParagraph(t *testing.T) {
 			map[string]any{"role": "tool", "content": para},
 		},
 	}
-	sanitizeWAFKeywords(body)
+	SanitizeWAFKeywords(body)
 	msgs := body["messages"].([]any)
 	for i, role := range []string{"system", "developer", "assistant"} {
 		if got := msgs[i].(map[string]any)["content"]; got != paraFixed {
@@ -224,7 +224,7 @@ func TestSanitizeWAFBillingHeaderMessages(t *testing.T) {
 			}},
 		},
 	}
-	sanitizeWAFKeywords(body)
+	SanitizeWAFKeywords(body)
 	msgs := body["messages"].([]any)
 	if len(msgs) != 4 {
 		t.Fatalf("expected 4 messages after dropping header-only system, got %d: %#v", len(msgs), msgs)
@@ -388,7 +388,7 @@ func TestSanitizeWAFCodexIntro(t *testing.T) {
 			map[string]any{"role": "tool", "content": prompt},
 		},
 	}
-	sanitizeWAFKeywords(body)
+	SanitizeWAFKeywords(body)
 	msgs := body["messages"].([]any)
 	if got := msgs[0].(map[string]any)["content"]; got != want {
 		t.Fatalf("system = %q", got)

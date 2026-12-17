@@ -26,10 +26,6 @@ type SecretReader interface {
 	GetSecret(context.Context, string) (string, bool, error)
 }
 
-type ModelSettingReader interface {
-	GetProviderModelSetting(context.Context, string, string) (accounts.ProviderModelSetting, error)
-}
-
 type catalogCache struct {
 	models []providers.ModelInfo
 	at     time.Time
@@ -66,9 +62,9 @@ type Client struct {
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		catalogs: map[string]catalogCache{},
 		locks:    map[string]*sync.Mutex{},
 		logins:   map[string]*loginState{},
@@ -230,18 +226,6 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 	}
 	_ = c.store.Observe(ctx, accountID, credential.UserID, "ready", "", "")
 	return providers.AccountHealth{Ready: true, Hot: true, UID: credential.UserID}, nil
-}
-
-func (c *Client) storedReasoning(ctx context.Context, model string) string {
-	reader, ok := c.store.(ModelSettingReader)
-	if !ok {
-		return ""
-	}
-	stored, err := reader.GetProviderModelSetting(ctx, ProviderID, accounts.CanonicalModelID(model))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(stored.ReasoningEffort)
 }
 
 func (c *Client) Adapter() providers.Adapter {

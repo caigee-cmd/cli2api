@@ -66,7 +66,6 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	outcome.UsageSource = "upstream"
 	outcome.ReasoningLevel = level
 	return outcome, nil
 }
@@ -214,10 +213,8 @@ func relayStream(dst io.Writer, src io.Reader, model string) error {
 			}
 		}
 		if done {
+			// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 			finish = decoder.finish
-			if finish == "" {
-				finish = "stop"
-			}
 			return true, nil
 		}
 		return false, nil
@@ -225,9 +222,7 @@ func relayStream(dst io.Writer, src io.Reader, model string) error {
 	if err != nil && err != io.EOF {
 		return err
 	}
-	if finish == "" {
-		finish = "stop"
-	}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 	if err := emit(map[string]any{}, finish, decoder.usageMap()); err != nil {
 		return err
 	}
@@ -248,7 +243,7 @@ func parseNonStream(raw []byte, model string) (providers.ChatOutcome, error) {
 			Name     string          `json:"name"`
 			Input    json.RawMessage `json:"input"`
 		} `json:"content"`
-		Usage struct {
+		Usage *struct {
 			InputTokens          int `json:"input_tokens"`
 			OutputTokens         int `json:"output_tokens"`
 			CacheReadInputTokens int `json:"cache_read_input_tokens"`
@@ -282,15 +277,19 @@ func parseNonStream(raw []byte, model string) (providers.ChatOutcome, error) {
 		outcome.ToolCalls = encoded
 		outcome.FinishReason = "tool_calls"
 	}
-	outcome.PromptTokens = payload.Usage.InputTokens
-	outcome.CompletionTokens = payload.Usage.OutputTokens
-	if payload.Usage.CacheReadInputTokens > 0 {
-		value := payload.Usage.CacheReadInputTokens
-		outcome.CacheReadTokens = &value
-	}
-	if payload.Usage.CacheCreationTokens > 0 {
-		value := payload.Usage.CacheCreationTokens
-		outcome.CacheWriteTokens = &value
+	if payload.Usage != nil {
+		// Pass-through: only label usage.source when upstream actually sent usage.
+		outcome.UsageSource = "upstream"
+		outcome.PromptTokens = payload.Usage.InputTokens
+		outcome.CompletionTokens = payload.Usage.OutputTokens
+		if payload.Usage.CacheReadInputTokens > 0 {
+			value := payload.Usage.CacheReadInputTokens
+			outcome.CacheReadTokens = &value
+		}
+		if payload.Usage.CacheCreationTokens > 0 {
+			value := payload.Usage.CacheCreationTokens
+			outcome.CacheWriteTokens = &value
+		}
 	}
 	return outcome, nil
 }
@@ -306,5 +305,3 @@ func randomHex(size int) string {
 	_, _ = rand.Read(buf)
 	return hex.EncodeToString(buf)
 }
-
-var _ = strings.TrimSpace

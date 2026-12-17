@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "workbuddy", "live": false, "body": {"model": "workbuddy-m6", "messages": [{"role": "user", "content": "hi-720"}], "stream": false}}

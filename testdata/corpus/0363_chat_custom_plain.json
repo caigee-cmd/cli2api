@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "custom", "live": false, "body": {"model": "custom-m6", "messages": [{"role": "user", "content": "hi-363"}], "stream": false, "reasoning_effort": "high"}}

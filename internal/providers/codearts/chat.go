@@ -71,7 +71,6 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		Content:        completion.Content,
 		Reasoning:      completion.Reasoning,
 		FinishReason:   completion.Finish,
-		UsageSource:    "upstream",
 		ReasoningLevel: level,
 	}
 	if len(completion.ToolCalls) > 0 {
@@ -83,6 +82,8 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		outcome.ToolCalls = raw
 	}
 	if completion.Usage != nil {
+		// Pass-through: only label usage.source when upstream actually sent usage.
+		outcome.UsageSource = "upstream"
 		outcome.PromptTokens = int(numberFrom(completion.Usage, "prompt_tokens"))
 		outcome.CompletionTokens = int(numberFrom(completion.Usage, "completion_tokens"))
 		if details, ok := completion.Usage["prompt_tokens_details"].(map[string]any); ok {
@@ -91,12 +92,9 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 				outcome.CacheReadTokens = &value
 			}
 		}
-	} else {
-		outcome.UsageSource = ""
 	}
-	if outcome.FinishReason == "" {
-		outcome.FinishReason = "stop"
-	}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it
+	// (tool_calls still derived above when tool payloads are present).
 	return outcome, nil
 }
 
@@ -268,7 +266,8 @@ func (c *Client) resolveLevel(ctx context.Context, accountID, model, requested s
 	caps := c.modelCapabilities(accountID, model)
 	level := requested
 	if level == "" {
-		level = c.storedReasoning(ctx, model)
+		_ = c.storedReasoning(ctx, model) // pass-through: console store unused
+		level = providers.LockedReasoningDefault(caps)
 	}
 	return providers.ResolveReasoningLevel(level, caps), caps
 }

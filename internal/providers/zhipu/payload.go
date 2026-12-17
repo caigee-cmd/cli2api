@@ -1,63 +1,121 @@
 package zhipu
 
 import (
-	"bytes"
 	"encoding/json"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
+
+// PrepareBody rewrites an OpenAI chat body into Zhipu form for the v2
+// Spec+Hooks path (force SSE, developer→system). Typed ChatRequest builds
+// still use buildChatBody; this []byte entry is for adapters/shadow.
+func PrepareBody(src []byte) []byte {
+	if len(src) == 0 {
+		return src
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(src, &obj); err != nil {
+		return src
+	}
+	prepareBodyObj(obj)
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return src
+	}
+	return out
+}
+
+func prepareBodyObj(obj map[string]any) {
+	if obj == nil {
+		return
+	}
+	translate.SanitizeOpenAIWireMessages(obj)
+	policy.ForceStreamTrue("zhipu", obj)
+	rewriteDeveloperRolesWire(obj)
+}
+
+func rewriteDeveloperRolesWire(obj map[string]any) {
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, mi := range msgs {
+		m, ok := mi.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := m["role"].(string)
+		if strings.EqualFold(strings.TrimSpace(role), "developer") {
+			m["role"] = "system"
+		}
+	}
+}
+
+// zhipuChatWire is the OpenAI chat-completions subset Zhipu accepts.
+// Gateway-only ChatRequest members are never copied, so this path stays one
+// Marshal (no Marshal→map→delete→Marshal).
+type zhipuChatWire struct {
+	Model               string                  `json:"model"`
+	Messages            []translate.ChatMessage `json:"messages"`
+	Stream              bool                    `json:"stream"`
+	MaxTokens           json.RawMessage         `json:"max_tokens,omitempty"`
+	MaxCompletionTokens json.RawMessage         `json:"max_completion_tokens,omitempty"`
+	Temperature         json.RawMessage         `json:"temperature,omitempty"`
+	TopP                json.RawMessage         `json:"top_p,omitempty"`
+	Stop                json.RawMessage         `json:"stop,omitempty"`
+	ParallelToolCalls   *bool                   `json:"parallel_tool_calls,omitempty"`
+	ResponseFormat      json.RawMessage         `json:"response_format,omitempty"`
+	Tools               json.RawMessage         `json:"tools,omitempty"`
+	ToolChoice          json.RawMessage         `json:"tool_choice,omitempty"`
+	ReasoningEffort     string                  `json:"reasoning_effort,omitempty"`
+}
 
 // buildChatBody serializes the internal chat request for Zhipu's OpenAI-
 // compatible endpoint. Developer roles become system, because Zhipu rejects
 // the OpenAI developer role. GLM reasoning_effort is rewritten onto the
 // model's accepted scale.
 func buildChatBody(req translate.ChatRequest, model string, level string) ([]byte, error) {
-	body, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
+	// Typed sanitize + developer rewrite; one marshal — no map round-trip.
+	req.Messages = translate.SanitizeChatMessages(req.Messages)
+	rewriteDeveloperRoles(req.Messages)
+	wire := zhipuChatWire{
+		Model:               model,
+		Messages:            req.Messages,
+		Stream:              true, // ChatRequest.Stream collapses omit/false; force SSE.
+		MaxTokens:           wireRaw(req.MaxTokens),
+		MaxCompletionTokens: wireRaw(req.MaxCompletionTokens),
+		Temperature:         wireRaw(req.Temperature),
+		TopP:                wireRaw(req.TopP),
+		Stop:                wireRaw(req.Stop),
+		ParallelToolCalls:   req.ParallelToolCalls,
+		ResponseFormat:      wireRaw(req.ResponseFormat),
+		Tools:               wireRaw(req.Tools),
+		ToolChoice:          wireRaw(req.ToolChoice),
 	}
-	var obj map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	if err := decoder.Decode(&obj); err != nil {
-		return nil, err
+	// "none" is omitted: Zhipu does not document a disable switch, and sending
+	// one would invent a level the catalog does not declare.
+	if isGLMModel(model) && level != "" && level != "none" {
+		wire.ReasoningEffort = zhipuEffort(model, level)
 	}
-	obj["model"] = model
-	obj["stream"] = true
-	rewriteDeveloperRoles(obj)
-	applyReasoning(obj, model, level)
-	return json.Marshal(obj)
+	return json.Marshal(wire)
 }
 
-func rewriteDeveloperRoles(obj map[string]any) {
-	messages, ok := obj["messages"].([]any)
-	if !ok {
-		return
+func wireRaw(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
 	}
-	for _, item := range messages {
-		message, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		role, _ := message["role"].(string)
-		if strings.EqualFold(strings.TrimSpace(role), "developer") {
-			message["role"] = "system"
-		}
-	}
+	return raw
 }
 
-// applyReasoning writes the clamped level as a flat reasoning_effort.
-// "none" is omitted: Zhipu does not document a disable switch, and sending
-// one would invent a level the catalog does not declare.
-func applyReasoning(obj map[string]any, model, level string) {
-	delete(obj, "reasoning")
-	if !isGLMModel(model) || level == "" || level == "none" {
-		delete(obj, "reasoning_effort")
-		return
+func rewriteDeveloperRoles(messages []translate.ChatMessage) {
+	for i := range messages {
+		if strings.EqualFold(strings.TrimSpace(messages[i].Role), "developer") {
+			messages[i].Role = "system"
+		}
 	}
-	obj["reasoning_effort"] = zhipuEffort(model, level)
 }
 
 // zhipuEffort maps the gateway vocabulary onto what GLM actually accepts.

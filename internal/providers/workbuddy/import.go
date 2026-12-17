@@ -30,9 +30,9 @@ func (credentialCodec) PrepareImport(payload []byte) (providers.CredentialImport
 	return prepareOne(chunks[0])
 }
 
-// ExpandImport unwraps and prepares every entry. Prefer SplitImport + per-item
-// PrepareImport in control when partial success is required.
-func ExpandImport(payload []byte) ([]providers.CredentialImport, error) {
+// expandImport unwraps and prepares every entry. Prefer SplitImport + per-item
+// PrepareImport in control when partial success is required. Test helper only.
+func expandImport(payload []byte) ([]providers.CredentialImport, error) {
 	chunks, err := SplitImport(payload)
 	if err != nil {
 		return nil, err

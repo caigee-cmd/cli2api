@@ -48,8 +48,8 @@ func inputFromContext(model string, percentage float64) int {
 
 // resolveUsage fills in tokens Kiro did not send. Counts the upstream stated
 // are kept. A missing input count comes from the context percentage and a
-// missing output count from the produced text; either one marks the source
-// as an estimate.
+// missing output count from the produced text; either one marks the fill as
+// estimated so callers can omit usage.source rather than inventing "estimate".
 func resolveUsage(model string, input, output int, contextPct float64, produced int) (int, int, bool) {
 	estimated := false
 	if input <= 0 {
@@ -81,10 +81,10 @@ func streamUsage(model string, input, output int, contextPct float64, produced i
 	if sawCredits {
 		usage["credits"] = credits
 	}
-	switch {
-	case estimated:
-		usage["source"] = "estimate"
-	case sawCredits:
+	// Pass-through: omit usage.source when counts were filled locally rather
+	// than inventing "estimate". Stated upstream counts with credits keep
+	// source "provider".
+	if !estimated && sawCredits {
 		usage["source"] = "provider"
 	}
 	return usage

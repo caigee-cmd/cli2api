@@ -111,7 +111,7 @@ func (e modelListEntry) modelInfo() providers.ModelInfo {
 func NewClient(store Store) *Client {
 	return &Client{
 		store:       store,
-		http:        &http.Client{Timeout: 120 * time.Second},
+		http:        providers.NewHTTPClient(120 * time.Second),
 		loginStates: map[string]*loginState{},
 		sessions:    map[string]*session{},
 		refresh:     map[string]*refreshCall{},
@@ -598,7 +598,11 @@ func (c *Client) chatRequest(ctx context.Context, accountID string, credential C
 	if known {
 		maxOutput = info.Capabilities.MaxOutput
 	}
-	encoded, err := json.Marshal(buildChatBody(req, modelKey, maxOutput))
+	caps := providers.ModelCapabilities{}
+	if known {
+		caps = info.Capabilities
+	}
+	encoded, err := json.Marshal(buildChatBody(req, modelKey, maxOutput, caps, known))
 	if err != nil {
 		return nil, "", err
 	}

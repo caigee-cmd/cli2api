@@ -43,6 +43,34 @@ func readDoubaoTranslates(ctx context.Context, body io.Reader, sess *session, le
 		if name == "gateway-error" {
 			return newProviderError(502, data)
 		}
+		emit := func(content, reasoning string) error {
+			if content == "" && reasoning == "" {
+				return nil
+			}
+			produced = true
+			return onDelta(content, reasoning)
+		}
+		// CHUNK_DELTA is the bulk of the stream: plain text only. Skip the full
+		// map unmarshal (lease only watches SSE_ACK; errors are other events).
+		if name == "CHUNK_DELTA" {
+			if lastBlock == nil {
+				return streamError("doubao delta missing block context")
+			}
+			text, ok := chunkDeltaPlainText(data)
+			if !ok {
+				return streamError("doubao chunk delta decode failed")
+			}
+			blockCopy := map[string]any{}
+			for k, v := range lastBlock {
+				blockCopy[k] = v
+			}
+			blockCopy["patch_type"] = 1
+			blockCopy["content"] = map[string]any{"text_block": map[string]any{"text": text}}
+			if err := applyBlocks(blocks, lastMessageID, []any{blockCopy}, 1, emit); err != nil {
+				return err
+			}
+			continue
+		}
 		payload := safeJSON(data)
 		if lease != nil {
 			if err := lease.observe(name, payload); err != nil {
@@ -55,13 +83,6 @@ func readDoubaoTranslates(ctx context.Context, body io.Reader, sess *session, le
 		if name == "SSE_REPLY_END" && intOf(payload["end_type"]) == 3 {
 			finished = true
 			break
-		}
-		emit := func(content, reasoning string) error {
-			if content == "" && reasoning == "" {
-				return nil
-			}
-			produced = true
-			return onDelta(content, reasoning)
 		}
 		switch name {
 		case "FULL_MSG_NOTIFY":
@@ -100,19 +121,6 @@ func readDoubaoTranslates(ctx context.Context, body io.Reader, sess *session, le
 						lastBlock = block
 					}
 				}
-			}
-		case "CHUNK_DELTA":
-			if lastBlock == nil {
-				return streamError("doubao delta missing block context")
-			}
-			blockCopy := map[string]any{}
-			for k, v := range lastBlock {
-				blockCopy[k] = v
-			}
-			blockCopy["patch_type"] = 1
-			blockCopy["content"] = map[string]any{"text_block": payload}
-			if err := applyBlocks(blocks, lastMessageID, []any{blockCopy}, 1, emit); err != nil {
-				return err
 			}
 		}
 	}
@@ -295,6 +303,22 @@ func hasUpstreamError(payload map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// chunkDeltaPlainText is the cheap typed decode for CHUNK_DELTA frames
+// (avoids allocating a full map for every content increment).
+func chunkDeltaPlainText(data string) (string, bool) {
+	data = strings.TrimSpace(data)
+	if data == "" {
+		return "", false
+	}
+	var envelope struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal([]byte(data), &envelope) != nil {
+		return "", false
+	}
+	return envelope.Text, true
 }
 
 func safeJSON(text string) map[string]any {

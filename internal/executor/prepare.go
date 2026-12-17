@@ -7,12 +7,13 @@ import (
 	"encoding/json"
 	"log"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -153,11 +154,8 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 			Message: "This API key cannot use provider " + providerFilter,
 		}
 	}
-	if in.NativeRequest == nil {
-		if err := ApplyModelContextDefaults(in.Context, in.ModelContexts, &request, providerFilter); err != nil {
-			return PreparedRequest{}, &PrepareError{Status: 500, Code: "model_setting_failed", Message: err.Error()}
-		}
-	}
+	// Pass-through: do not invent Qoder max_input_tokens from model_settings.
+	// Client MaxInputTokens (when present) still flows to the adapter.
 	if in.Catalogs != nil {
 		in.Catalogs.EnsureModelCatalogs(in.Context, false)
 	}
@@ -178,19 +176,8 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 			requestedReasoning = level
 		}
 	}
-	if requestedReasoning == "" && aggregatePlan != nil && aggregatePlan.ReasoningEffort != "" &&
-		!providers.RequestsDisabledThinking(request) {
-		// The logical model's configured default fills a request that carried no
-		// reasoning intent at all. Each member's adapter still clamps the level
-		// to that model's own vocabulary, so the default never invents a level a
-		// provider cannot honor; an explicit client level is never overridden.
-		level := aggregatePlan.ReasoningEffort
-		if in.NativeRequest != nil {
-			in.NativeRequest = in.NativeRequest.WithDefaultReasoning(level)
-		}
-		request.ReasoningEffort = json.RawMessage(strconv.Quote(level))
-		requestedReasoning = level
-	}
+	// Pass-through: aggregation reasoning_effort is catalog advertisement only.
+	// Do not invent a level when the client sent none.
 	if in.Logs != nil {
 		in.Logs.Start(accounts.RequestLog{
 			ID:                  requestID,
@@ -255,6 +242,12 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		log.Printf("session affinity request_id=%q source=%q key=%q model=%q tools=%t msgs=%d",
 			requestID, source, shortSessionKey(sessionKey), request.Model, len(request.Tools) > 0, len(request.Messages))
 	}
+	if policy.ShadowInvent() {
+		shadowPrepareInvent(providerFilter, request, requestedReasoning)
+	}
+	if mode := engine.Select(providerFilter, requestID); mode == engine.ModeShadow || mode == engine.ModeV2 {
+		log.Printf("engine select request_id=%q provider=%q mode=%s", requestID, providerFilter, mode)
+	}
 	return PreparedRequest{
 		Context:        ctx,
 		RequestID:      requestID,
@@ -265,6 +258,21 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		ProviderFilter: providerFilter,
 		Prefer:         prefer,
 	}, nil
+}
+
+// shadowPrepareInvent records prepare-time fields that older builds would invent
+// from catalog/aggregation/store. Live prepare no longer fills them; this is
+// observability for CLI2API_SHADOW_INVENT only.
+func shadowPrepareInvent(provider string, request translate.ChatRequest, requestedReasoning string) {
+	if provider == "" {
+		provider = "prepare"
+	}
+	if len(request.MaxInputTokens) == 0 || strings.TrimSpace(string(request.MaxInputTokens)) == "null" {
+		policy.LogInvent(provider, "max_input_tokens", "would_invent_model_settings", "")
+	}
+	if requestedReasoning == "" {
+		policy.LogInvent(provider, "reasoning_effort", "would_invent_aggregation_or_catalog", "")
+	}
 }
 
 // resolveAggregation attempts to resolve a bare public model ID as a logical
@@ -506,31 +514,15 @@ func ApplyPinnedProviderFilter(pool *Pool, providerFilter, publicModel, prefer s
 	return pinned
 }
 
+// ApplyModelContextDefaults is a no-op retained for the test-only api facade.
+// Pass-through policy forbids inventing max_input_tokens from model_settings;
+// clients must send MaxInputTokens explicitly when they want a window switch.
 func ApplyModelContextDefaults(ctx context.Context, store ModelContextStore, req *translate.ChatRequest, providerFilter string) error {
-	if store == nil || req == nil || strings.TrimSpace(req.Model) == "" {
-		return nil
-	}
-	if providerFilter != "" && providerFilter != "qoder" {
-		return nil
-	}
-	// Qoder chat must not carry a window switch in `parameters`: the gateway
-	// rejects `contextWindow`/`context_length` there with a context-length error.
-	// The selected window is forwarded as `model_config.max_input_tokens`
-	// instead, which the Qoder chat body already accepts (so 1M is honoured),
-	// so only that field is populated here.
-	contextLength, ok, err := store.GetModelContext(ctx, modelContextKey(req.Model))
-	if err != nil || !ok {
-		return err
-	}
-	value := json.RawMessage(strconv.Itoa(contextLength))
-	if len(req.MaxInputTokens) == 0 {
-		req.MaxInputTokens = append(json.RawMessage(nil), value...)
-	}
+	_ = ctx
+	_ = store
+	_ = req
+	_ = providerFilter
 	return nil
-}
-
-func modelContextKey(model string) string {
-	return accounts.CanonicalModelID(model)
 }
 
 func NativeSessionKeyFor(req *translate.NativeResponsesRequest, identity auth.Identity) string {

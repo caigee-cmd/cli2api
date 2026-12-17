@@ -101,8 +101,16 @@ func RestoreToolCallNames(raw json.RawMessage, names map[string]string) json.Raw
 	var array []json.RawMessage
 	if json.Unmarshal(raw, &array) == nil {
 		out := make([]json.RawMessage, 0, len(array))
+		changed := false
 		for _, item := range array {
-			out = append(out, restoreToolCallObject(item, names))
+			restored := restoreToolCallObject(item, names)
+			if string(restored) != string(item) {
+				changed = true
+			}
+			out = append(out, restored)
+		}
+		if !changed {
+			return raw
 		}
 		encoded, err := json.Marshal(out)
 		if err != nil {
@@ -122,6 +130,7 @@ func restoreToolCallObject(raw json.RawMessage, names map[string]string) json.Ra
 	if json.Unmarshal(raw, &object) != nil {
 		return raw
 	}
+	changed := false
 	if fnRaw, ok := object["function"]; ok {
 		var function map[string]json.RawMessage
 		if json.Unmarshal(fnRaw, &function) == nil {
@@ -130,6 +139,7 @@ func restoreToolCallObject(raw json.RawMessage, names map[string]string) json.Ra
 					function["name"] = mustJSONString(original)
 					if encoded, err := json.Marshal(function); err == nil {
 						object["function"] = encoded
+						changed = true
 					}
 				}
 			}
@@ -138,7 +148,13 @@ func restoreToolCallObject(raw json.RawMessage, names map[string]string) json.Ra
 	if name := rawMapString(object, "name"); name != "" {
 		if original, exists := names[name]; exists {
 			object["name"] = mustJSONString(original)
+			changed = true
 		}
+	}
+	// Cheap pass-through: full chat.completion bodies (and unchanged tool
+	// objects) must not pay a second Marshal when no name was rewritten.
+	if !changed {
+		return raw
 	}
 	encoded, err := json.Marshal(object)
 	if err != nil {

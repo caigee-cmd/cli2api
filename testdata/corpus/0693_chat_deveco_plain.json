@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "deveco", "live": false, "body": {"model": "deveco-m0", "messages": [{"role": "user", "content": "hi-693"}], "stream": false, "reasoning_effort": "high"}}

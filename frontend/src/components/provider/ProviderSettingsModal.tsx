@@ -22,9 +22,8 @@ type Props = {
   onSaved: (policy: ProviderPolicy) => void
 }
 
-function defaultDropSystemPrompt(provider: string) {
-  const value = provider.toLowerCase()
-  return !['trae', 'kimi', 'codearts', 'minimaxcode', 'opencode', 'deveco'].includes(value)
+function defaultDropSystemPrompt(_provider: string) {
+  return false
 }
 
 function supportsDropSwitch(provider: string) {

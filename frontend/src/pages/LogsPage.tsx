@@ -72,6 +72,14 @@ function runtimeLevelColor(level?: string): 'success' | 'warning' | 'danger' | '
   return 'default'
 }
 
+/** Cheap page fingerprint so quiet polls can skip setState when nothing moved. */
+function runtimeListKey(items: RuntimeLogEntry[]) {
+  if (!items.length) return '0'
+  const head = items[0]
+  const tail = items[items.length - 1]
+  return `${items.length}:${head.id}:${head.time}:${tail.id}:${tail.time}`
+}
+
 function formatTime(value?: string | null, lang: 'en' | 'zh' = 'zh') {
   if (!value) return '—'
   const date = new Date(value)
@@ -493,6 +501,9 @@ export function LogsPage() {
     }
   }, [requestFilter, requestId, accountFilter, apiKeyFilter, modelFilter, providerFilter, streamFilter, errorKind, timeRange, customRange, currentPage, pageSize])
 
+  const runtimeSnapshotRef = useRef({ items: runtime, total: runtimeTotal })
+  runtimeSnapshotRef.current = { items: runtime, total: runtimeTotal }
+
   const loadRuntime = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true)
     try {
@@ -503,8 +514,18 @@ export function LogsPage() {
         limit: runtimePageSize,
         offset: (currentRuntimePage - 1) * runtimePageSize,
       })
-      setRuntime(result.items || [])
-      setRuntimeTotal(result.total ?? 0)
+      const items = result.items || []
+      const total = result.total ?? 0
+      // Quiet polls: skip setState when the page fingerprint is unchanged.
+      if (quiet) {
+        const prev = runtimeSnapshotRef.current
+        if (prev.total === total && runtimeListKey(prev.items) === runtimeListKey(items)) {
+          setError('')
+          return
+        }
+      }
+      setRuntime(items)
+      setRuntimeTotal(total)
       setError('')
     } catch (err) {
       if (!quiet) setError(err instanceof Error ? err.message : String(err))
@@ -528,10 +549,44 @@ export function LogsPage() {
     return () => window.clearTimeout(timer)
   }, [load, tab, runtimeQuery])
 
+  // Auto-refresh page 1 only while the tab is visible; stop the interval when
+  // hidden, catch up once it is shown again, and never overlap in-flight polls.
   useEffect(() => {
     if (tab !== 'runtime' || currentRuntimePage !== 1) return
-    const timer = window.setInterval(() => { if (!document.hidden) void loadRuntime(true) }, 3000)
-    return () => window.clearInterval(timer)
+    let timer: number | null = null
+    let inFlight = false
+    let last = 0
+    const RUNTIME_POLL_MS = 3000
+    const tick = () => {
+      if (document.hidden || inFlight) return
+      inFlight = true
+      last = Date.now()
+      void loadRuntime(true).finally(() => { inFlight = false })
+    }
+    const start = () => {
+      if (timer !== null || document.hidden) return
+      timer = window.setInterval(tick, RUNTIME_POLL_MS)
+    }
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer)
+        timer = null
+      }
+    }
+    const onVisible = () => {
+      if (document.hidden) {
+        stop()
+        return
+      }
+      if (Date.now() - last >= RUNTIME_POLL_MS) tick()
+      start()
+    }
+    start()
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      stop()
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [tab, currentRuntimePage, loadRuntime])
 
   const shownFrom = total === 0 ? 0 : (currentPage - 1) * pageSize + 1

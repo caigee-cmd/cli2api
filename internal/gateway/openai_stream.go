@@ -167,25 +167,44 @@ func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolN
 				continue
 			}
 			if payload != "" {
-				var decoded map[string]any
-				if json.Unmarshal([]byte(payload), &decoded) == nil {
-					if _, ok := decoded["choices"]; ok {
-						restoreOpenAIStreamToolNames(decoded, toolNames)
-						if stats.FirstTokenAt == nil && SSEDeltaHasToken(line) {
-							now := time.Now()
-							stats.FirstTokenAt = &now
-						}
-						if relayed := normalizer.absorb(decoded); relayed == nil {
-							continue
-						} else if encoded, err := json.Marshal(relayed); err == nil {
-							line = "data: " + string(encoded)
-						}
-						if normalizer.finish != "" {
-							if err := flushToolArguments(); err != nil {
-								return err
+				// Decode/remarsal only when the frame may need tool-args
+				// normalization, finish-triggered flush, or tool-name restore.
+				// Content/reasoning deltas stay byte-for-byte (same idea as the
+				// Anthropic SSE tool-name gate).
+				needsToolArgs := frameMentionsOpenAIToolArgs(payload)
+				needsNameRestore := len(toolNames) > 0 && frameMentionsChatToolName(payload, toolNames)
+				if needsToolArgs || needsNameRestore {
+					var decoded map[string]any
+					if json.Unmarshal([]byte(payload), &decoded) == nil {
+						if _, ok := decoded["choices"]; ok {
+							if needsNameRestore {
+								restoreOpenAIStreamToolNames(decoded, toolNames)
+							}
+							if relayed := normalizer.absorb(decoded); relayed == nil {
+								if stats.FirstTokenAt == nil && SSEDeltaHasToken(line) {
+									now := time.Now()
+									stats.FirstTokenAt = &now
+								}
+								if normalizer.finish != "" {
+									if err := flushToolArguments(); err != nil {
+										return err
+									}
+								}
+								continue
+							} else if encoded, err := json.Marshal(relayed); err == nil {
+								line = "data: " + string(encoded)
+							}
+							if normalizer.finish != "" {
+								if err := flushToolArguments(); err != nil {
+									return err
+								}
 							}
 						}
 					}
+				}
+				if stats.FirstTokenAt == nil && SSEDeltaHasToken(line) {
+					now := time.Now()
+					stats.FirstTokenAt = &now
 				}
 			}
 			lines = append(lines, line)
@@ -256,6 +275,18 @@ func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolN
 		return stats, streamErr
 	}
 	return stats, nil
+}
+
+// frameMentionsOpenAIToolArgs is the cheap gate before unmarshaling an OpenAI
+// chat-completions SSE data payload for the tool-args normalizer. Content and
+// reasoning deltas without tool_calls/arguments stay verbatim; a non-null
+// finish_reason still enters so withheld arguments can flush before the
+// terminal frame (null finish_reason is the common content-chunk case).
+func frameMentionsOpenAIToolArgs(data string) bool {
+	if strings.Contains(data, `"tool_calls"`) || strings.Contains(data, `"arguments"`) {
+		return true
+	}
+	return strings.Contains(data, `"finish_reason":"`) || strings.Contains(data, `"finish_reason": "`)
 }
 
 func restoreOpenAIStreamToolNames(payload map[string]any, names map[string]string) {
@@ -588,10 +619,9 @@ func ParseStreamUsageLine(line string) (StreamRelayStats, bool) {
 	)
 	cacheWrite := firstInt(parsed.Usage.CacheWriteTokens, parsed.Usage.CacheCreationInputTokens, parsed.Usage.InputDetails.CacheWriteTokens)
 	cachedTokens := firstInt(parsed.Usage.PromptDetails.CachedTokens, parsed.Usage.InputDetails.CachedTokens, cacheRead)
-	source := firstNonEmpty(parsed.Usage.Source, "upstream")
-	if parsed.Usage.PromptTokens == nil && parsed.Usage.CompletionTokens == nil && cacheRead == nil && cacheWrite == nil && parsed.Usage.OutputDetails.ReasoningTokens == nil {
-		source = "estimate"
-	}
+	// Pass-through: do not invent usage source "upstream"/"estimate" when the
+	// upstream chunk omitted source (or carried an empty usage object).
+	source := strings.TrimSpace(parsed.Usage.Source)
 	return StreamRelayStats{
 		PromptTokens:     parsed.Usage.PromptTokens,
 		CompletionTokens: parsed.Usage.CompletionTokens,

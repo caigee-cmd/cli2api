@@ -1,0 +1,41 @@
+{
+  "generated": "2026-12-17",
+  "note": "A1 invent/transform inventory from PrepareBody + shadow sites. Catalog ads are not outbound invent.",
+  "providers": {
+    "workbuddy": [
+      {"field": "stream", "class": "protocol", "detail": "force true"},
+      {"field": "cache_retention", "class": "compat", "detail": "env CLI2API_WORKBUDDY_CACHE_RETENTION"},
+      {"field": "tool_choice", "class": "protocol", "detail": "string form"},
+      {"field": "tools", "class": "protocol", "detail": "normalize/drop empty"},
+      {"field": "messages", "class": "protocol", "detail": "tool rounds, empty content, developer role, leading system 11128, WAF"}
+    ],
+    "qoder": [
+      {"field": "max_tokens", "class": "protocol", "detail": "COSY required; default 32000 when omitted"},
+      {"field": "max_input_tokens", "class": "protocol", "detail": "model_config required; default 180000 when omitted"}
+    ],
+    "trae": [
+      {"field": "stream", "class": "protocol", "detail": "force true"},
+      {"field": "function", "class": "protocol", "detail": "llm_utils_chat scene"},
+      {"field": "is_max_mode", "class": "protocol", "detail": "client IsMaxMode only; console invent banned"}
+    ],
+    "command": [
+      {"field": "max_tokens", "class": "protocol", "detail": "alpha required DefaultMaxTokens"},
+      {"field": "system", "class": "protocol", "detail": "empty string placeholder"}
+    ],
+    "custom": [],
+    "openaicompat": [],
+    "freemilk": [],
+    "zhipu": [],
+    "kimi": [],
+    "codearts": [],
+    "meta": [],
+    "devin": [],
+    "kiro": [],
+    "codex": [],
+    "qwenwork": [],
+    "minimaxcode": [],
+    "deveco": [],
+    "opencode": [],
+    "doubaowork": []
+  }
+}

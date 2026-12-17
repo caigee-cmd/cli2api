@@ -998,6 +998,10 @@ func TestNormalizeFinishReason(t *testing.T) {
 	if got := normalizeFinishReason("stop", false); got != "stop" {
 		t.Fatalf("stop without tools=%q", got)
 	}
+	// Pass-through: upstream omit must not invent finish_reason "stop".
+	if got := normalizeFinishReason("", false); got != "" {
+		t.Fatalf("must not invent finish_reason: %q", got)
+	}
 }
 
 func TestChatStreamFirstErrorFailsBeforeOpenAIChunks(t *testing.T) {
@@ -1116,10 +1120,8 @@ func TestChatRequestFindsStoredMaxModeByCanonicalKey(t *testing.T) {
 		},
 	}
 	var got map[string]any
-	modelsServed := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == pathModels {
-			modelsServed = true
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"config_info_list": []map[string]any{{
 					"config_name":           "DeepSeek-V4-Pro-Official",
@@ -1138,22 +1140,15 @@ func TestChatRequestFindsStoredMaxModeByCanonicalKey(t *testing.T) {
 	client.http = server.Client()
 	client.http.Transport = rewriteTransport{server: server.URL, round: server.Client().Transport}
 
-	// No IsMaxMode in the request and no warm catalog: the stored setting
-	// must still turn on max mode, and the cold-catalog refresh must run so
-	// caps say the model supports it.
+	// Pass-through: console stored max_mode is not invented when the client
+	// omits IsMaxMode.
 	if _, err := client.ChatNonStream(context.Background(), "acc1", translate.ChatRequest{
 		Model: "DeepSeek-V4-Pro-Official",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got["is_max_mode"] != float64(1) {
-		t.Fatalf("stored max mode not applied: %v", got)
-	}
-	if len(store.lookups) == 0 || store.lookups[0] != "trae/deepseek-v4-pro-official" {
-		t.Fatalf("lookup key mismatch: %v", store.lookups)
-	}
-	if !modelsServed {
-		t.Fatal("cold catalog should be refreshed before deciding max mode")
+	if _, ok := got["is_max_mode"]; ok {
+		t.Fatalf("pass-through must not invent stored max mode: %v", got)
 	}
 }
 
@@ -1285,6 +1280,85 @@ func TestExtractCodeOmitsMissingAndNull(t *testing.T) {
 	}
 }
 
+func TestChatRequestWireMapPrepareBodyObjMatchesPrepareBody(t *testing.T) {
+	req := translate.ChatRequest{
+		Model:       "glm-5.3",
+		Messages:    []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:       json.RawMessage(`[{"type":"function","function":{"name":"t","parameters":{"type":"object"}}}]`),
+		ToolChoice:  json.RawMessage(`{"type":"function","function":{"name":"t"}}`),
+		Temperature: json.RawMessage(`0.2`),
+		TopP:        json.RawMessage(`0.55`),
+	}
+	req.Messages = translate.SanitizeChatMessages(req.Messages)
+	obj, err := chatRequestWireMap(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareBodyObj(obj, PrimaryScene)
+	fromMap, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Byte PrepareBody path (adapters) must stay equivalent for the OpenAI subset.
+	legacySrc, _ := json.Marshal(map[string]any{
+		"model": "glm-5.3", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		"tools":       []any{map[string]any{"type": "function", "function": map[string]any{"name": "t", "parameters": map[string]any{"type": "object"}}}},
+		"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": "t"}},
+		"temperature": json.Number("0.2"), "top_p": json.Number("0.55"),
+	})
+	fromBytes := PrepareBody(legacySrc, PrimaryScene)
+	var want, got map[string]any
+	if err := json.Unmarshal(fromBytes, &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(fromMap, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"stream", "function", "config_name", "model", "tool_choice"} {
+		if got[key] != want[key] {
+			t.Fatalf("%s: got %#v want %#v", key, got[key], want[key])
+		}
+	}
+}
+
+func TestPrepareBodyInvalidJSONReturnsSrc(t *testing.T) {
+	src := []byte(`not-json`)
+	if out := PrepareBody(src, PrimaryScene); string(out) != string(src) {
+		t.Fatalf("invalid JSON must stay identity, got %q", out)
+	}
+}
+
+func TestPrepareBodyOmitsGatewayToolResultFields(t *testing.T) {
+	src, _ := json.Marshal(map[string]any{
+		"model": "glm-5.3",
+		"messages": []any{
+			map[string]any{
+				"role":         "tool",
+				"tool_call_id": "t1",
+				"content":      "caption",
+				"tool_result_images": []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
+				},
+				"tool_result_is_error": true,
+			},
+		},
+	})
+	out := PrepareBody(src, PrimaryScene)
+	if strings.Contains(string(out), "tool_result_images") || strings.Contains(string(out), "tool_result_is_error") {
+		t.Fatalf("gateway-only fields leaked: %s", out)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatal(err)
+	}
+	messages := body["messages"].([]any)
+	message := messages[0].(map[string]any)
+	parts, ok := message["content"].([]any)
+	if !ok || len(parts) < 2 {
+		t.Fatalf("vision tool image must fold into content parts: %#v", message["content"])
+	}
+}
+
 func TestPrepareBodyForcesSoloShape(t *testing.T) {
 	out := PrepareBody([]byte(`{"model":"glm-5.3","stream":false,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"t","parameters":{"type":"object"}}}],"tool_choice":{"type":"function","function":{"name":"t"}}}`), PrimaryScene)
 	var body map[string]any
@@ -1308,6 +1382,22 @@ func TestPrepareBodyForcesSoloShape(t *testing.T) {
 	fn, _ := tool["function"].(map[string]any)
 	if _, ok := fn["parameters"].(string); !ok {
 		t.Fatalf("parameters should be JSON string: %v", fn["parameters"])
+	}
+}
+
+func TestPrepareBodyEmptyFunctionToolChoiceOmits(t *testing.T) {
+	// Pass-through: nameless forced choice must not invent string "auto".
+	out := PrepareBody([]byte(`{"model":"glm-5.3","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"t","parameters":{"type":"object"}}}],"tool_choice":{"type":"function","function":{"name":""}}}`), PrimaryScene)
+	var body map[string]any
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["tool_choice"]; ok {
+		t.Fatalf("omit must not invent tool_choice: %#v", body["tool_choice"])
+	}
+	tools, _ := body["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("tools must stay when choice is omitted: %#v", body["tools"])
 	}
 }
 

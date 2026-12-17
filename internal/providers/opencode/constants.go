@@ -43,7 +43,9 @@ const (
 	// percentage for each window, not a raw token balance.
 	QuotaUnit = "percent"
 
-	// defaultMaxTokens is the Anthropic and Responses protocol default when
-	// the client omits max_tokens. It is not a catalog ceiling.
+	// protocol required: Anthropic Messages needs max_tokens; Responses omits
+	// when the client sent none (see payload.go). This floor is the Messages path.
+	// defaultMaxTokens is the Anthropic protocol default when the client omits
+	// max_tokens. It is not a catalog ceiling.
 	defaultMaxTokens = 8192
 )

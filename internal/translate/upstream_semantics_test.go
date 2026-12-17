@@ -209,6 +209,74 @@ func TestUpstreamBodySemanticInvariants(t *testing.T) {
 		}
 	})
 
+	t.Run("empty tool name is dropped not invented", func(t *testing.T) {
+		req := ChatRequest{Model: "m", Messages: []ChatMessage{
+			{Role: "user", Content: "run"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"t1","function":{"name":"","arguments":"{}"}},{"id":"t2","function":{"name":"inspect","arguments":"{}"}}]`)},
+			{Role: "tool", ToolCallID: "t2", Content: "done"},
+		}}
+		raw, err := BuildUpstreamBody(UpstreamOpenAI, req, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		messages, _ := body["messages"].([]any)
+		assistant, _ := messages[1].(map[string]any)
+		calls, _ := assistant["tool_calls"].([]any)
+		if len(calls) != 1 {
+			t.Fatalf("want one named tool_call, got %s", raw)
+		}
+		function, _ := calls[0].(map[string]any)["function"].(map[string]any)
+		if function["name"] != "inspect" {
+			t.Fatalf("empty name must be dropped, not invented as tool: %s", raw)
+		}
+		if strings.Contains(string(raw), `"name":"tool"`) {
+			t.Fatalf("must not invent name tool: %s", raw)
+		}
+
+		anthropic, err := BuildUpstreamBody(UpstreamAnthropic, req, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(anthropic), `"name":"tool"`) {
+			t.Fatalf("anthropic must not invent name tool: %s", anthropic)
+		}
+		if !strings.Contains(string(anthropic), `"name":"inspect"`) {
+			t.Fatalf("anthropic must keep named tool_use: %s", anthropic)
+		}
+	})
+
+	t.Run("empty tool result id is dropped not invented", func(t *testing.T) {
+		req := ChatRequest{Model: "m", Messages: []ChatMessage{
+			{Role: "user", Content: "run"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"t2","function":{"name":"inspect","arguments":"{}"}}]`)},
+			{Role: "tool", Content: "orphan-no-id"},
+			{Role: "tool", ToolCallID: "t2", Content: "done"},
+		}}
+		anthropic, err := BuildUpstreamBody(UpstreamAnthropic, req, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(anthropic), `"tool_use_id":"tool"`) || strings.Contains(string(anthropic), "orphan-no-id") {
+			t.Fatalf("must drop id-less tool_result, not invent id tool: %s", anthropic)
+		}
+		if !strings.Contains(string(anthropic), `"tool_use_id":"t2"`) {
+			t.Fatalf("named tool_result must survive: %s", anthropic)
+		}
+
+		responses, err := BuildUpstreamBody(UpstreamResponses, req, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(responses), `"call_id":"tool"`) || strings.Contains(string(responses), "orphan-no-id") {
+			t.Fatalf("must drop id-less function_call_output, not invent call_id tool: %s", responses)
+		}
+		if !strings.Contains(string(responses), `"call_id":"t2"`) {
+			t.Fatalf("named function_call_output must survive: %s", responses)
+		}
+	})
+
 	t.Run("reasoning only assistant survives", func(t *testing.T) {
 		req := ChatRequest{Model: "m", Messages: []ChatMessage{
 			{Role: "user", Content: "think"},

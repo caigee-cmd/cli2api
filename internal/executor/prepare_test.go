@@ -164,7 +164,7 @@ func TestPrepareDeniesUngrantedProvider(t *testing.T) {
 	}
 }
 
-func TestPrepareQoderWindowGoesToMaxInputTokens(t *testing.T) {
+func TestPrepareDoesNotInventQoderWindowFromStore(t *testing.T) {
 	ex := NewChatExecutor(NewPool(nil, nil), "")
 	contexts := &stubContexts{value: 500000, ok: true}
 	catalogs := &stubCatalogs{}
@@ -183,23 +183,34 @@ func TestPrepareQoderWindowGoesToMaxInputTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if contexts.got != "glm-5.2" {
-		t.Fatalf("context key=%s", contexts.got)
+	if contexts.got != "" {
+		t.Fatalf("pass-through must not read model_settings: key=%s", contexts.got)
 	}
-	if len(got.Request.ContextLength) != 0 {
-		t.Fatalf("qoder chat must not carry a parameters window override: %s", got.Request.ContextLength)
+	if len(got.Request.MaxInputTokens) != 0 {
+		t.Fatalf("must not invent MaxInputTokens: %s", got.Request.MaxInputTokens)
 	}
-	if string(got.Request.MaxInputTokens) != "500000" {
-		t.Fatalf("window must go to MaxInputTokens: %s", got.Request.MaxInputTokens)
+	explicit, err := ex.Prepare(PrepareInput{
+		Request: translate.ChatRequest{
+			Model: "qoder/glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+			MaxInputTokens: json.RawMessage("900000"),
+		},
+		ModelContexts: contexts,
+		Catalogs:      catalogs,
+		Logs:          logs,
+		NewRequestID:  func() string { return "req_log2" },
+		Now:           time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if catalogs.calls != 1 {
+	if string(explicit.Request.MaxInputTokens) != "900000" {
+		t.Fatalf("client MaxInputTokens must pass through: %s", explicit.Request.MaxInputTokens)
+	}
+	if catalogs.calls != 2 {
 		t.Fatalf("catalog calls=%d", catalogs.calls)
 	}
-	if len(logs.entries) != 1 || logs.entries[0].ID != "req_log" || logs.entries[0].Status != accounts.RequestStatusStarted {
+	if len(logs.entries) != 2 || logs.entries[0].RequestedReasoning != "high" {
 		t.Fatalf("logs=%+v", logs.entries)
-	}
-	if logs.entries[0].RequestedReasoning != "high" {
-		t.Fatalf("requested reasoning=%q", logs.entries[0].RequestedReasoning)
 	}
 }
 
@@ -534,20 +545,16 @@ func TestPrepareStripsCommandPrefix(t *testing.T) {
 	}
 }
 
-// TestPrepareQoder1MToggleFlowsToUpstreamBody proves the full chain is useful:
-// Prepare (qoder model + a 1M model-context entry, exactly what the /providers
-// "1M context window" toggle stores) must populate req.MaxInputTokens, and
-// BuildPlainChatBody — invoked by Direct.chatStreamOnce with the same request —
-// must place that window in model_config.max_input_tokens while never emitting
-// parameters.contextWindow/context_length (which Qoder rejects with a
-// context-length error). This is the end-to-end check that the fix actually
-// produces a valid upstream request, not just a unit-passing body.
+// TestPrepareQoderClientMaxInputFlowsToUpstreamBody proves client MaxInputTokens
+// still reach model_config.max_input_tokens, while Prepare no longer invents a
+// window from model_settings / the old 1M console toggle.
 func TestPrepareQoder1MToggleFlowsToUpstreamBody(t *testing.T) {
 	ex := NewChatExecutor(NewPool(nil, nil), "")
-	contexts := &stubContexts{value: 1000000, ok: true} // 1M toggle stored window
+	contexts := &stubContexts{value: 1000000, ok: true} // catalog ad only; must not invent
 	got, err := ex.Prepare(PrepareInput{
 		Request: translate.ChatRequest{
 			Model: "qoder/glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+			MaxInputTokens: json.RawMessage(`1000000`),
 		},
 		ModelContexts: contexts,
 		Now:           time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC),
@@ -556,7 +563,7 @@ func TestPrepareQoder1MToggleFlowsToUpstreamBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(got.Request.MaxInputTokens) != "1000000" {
-		t.Fatalf("Prepare must populate MaxInputTokens for qoder: %s", got.Request.MaxInputTokens)
+		t.Fatalf("client MaxInputTokens must pass through: %s", got.Request.MaxInputTokens)
 	}
 	if len(got.Request.ContextLength) != 0 {
 		t.Fatalf("Prepare must not set ContextLength for qoder: %s", got.Request.ContextLength)
@@ -580,7 +587,7 @@ func TestPrepareQoder1MToggleFlowsToUpstreamBody(t *testing.T) {
 	}
 }
 
-func TestPrepareAppliesAggregationDefaultReasoning(t *testing.T) {
+func TestPrepareDoesNotInventAggregationDefaultReasoning(t *testing.T) {
 	pool := NewPool(nil, nil)
 	pool.Upsert(Item{ID: "q1", Provider: "qoder", Models: []string{"kimi-k2.6"}})
 	ex := NewChatExecutor(pool, "")
@@ -599,8 +606,8 @@ func TestPrepareAppliesAggregationDefaultReasoning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got.Request.ReasoningEffort) != `"high"` {
-		t.Fatalf("default reasoning = %s", got.Request.ReasoningEffort)
+	if len(got.Request.ReasoningEffort) != 0 {
+		t.Fatalf("must not invent aggregation reasoning: %s", got.Request.ReasoningEffort)
 	}
 
 	explicit := base
@@ -612,23 +619,11 @@ func TestPrepareAppliesAggregationDefaultReasoning(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(got.Request.ReasoningEffort) != `"low"` {
-		t.Fatalf("client level was overridden: %s", got.Request.ReasoningEffort)
-	}
-
-	disabled := base
-	disabled.Thinking = json.RawMessage(`{"type":"disabled"}`)
-	got, err = ex.Prepare(PrepareInput{
-		Request: disabled, Identity: identity, ModelAggregation: true, Aggregations: resolver,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Request.ReasoningEffort) != 0 {
-		t.Fatalf("disabled thinking must not pick up the default: %s", got.Request.ReasoningEffort)
+		t.Fatalf("client level must pass through: %s", got.Request.ReasoningEffort)
 	}
 }
 
-func TestPrepareAppliesAggregationDefaultReasoningToNativeResponses(t *testing.T) {
+func TestPrepareNativeResponsesDoesNotInventAggregationReasoning(t *testing.T) {
 	pool := NewPool(nil, nil)
 	pool.Upsert(Item{ID: "q1", Provider: "qoder", Models: []string{"kimi-k2.6"}})
 	ex := NewChatExecutor(pool, "")
@@ -650,7 +645,7 @@ func TestPrepareAppliesAggregationDefaultReasoningToNativeResponses(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.NativeRequest == nil || got.NativeRequest.RequestedReasoningEffort() != "high" {
-		t.Fatalf("native reasoning = %v", got.NativeRequest)
+	if got.NativeRequest != nil && got.NativeRequest.RequestedReasoningEffort() != "" {
+		t.Fatalf("must not invent native reasoning = %q", got.NativeRequest.RequestedReasoningEffort())
 	}
 }

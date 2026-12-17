@@ -145,17 +145,6 @@ func (b requestBodyReader) Close() error {
 	return firstErr
 }
 
-// requestBodyCompressed reports whether the request carried a decoded encoding,
-// for logging and diagnostics only.
-func requestBodyCompressed(r *http.Request) bool {
-	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))) {
-	case "gzip", "x-gzip":
-		return true
-	default:
-		return false
-	}
-}
-
 func isRequestBodyTooLarge(err error) bool {
 	if err == nil {
 		return false

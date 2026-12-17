@@ -121,11 +121,10 @@ func resolveModel(model string) (string, error) {
 
 // toolCallState accumulates one streamed tool call keyed by its gateway id.
 type toolCallState struct {
-	index   int
-	id      string
-	name    string
-	args    strings.Builder
-	started bool
+	index int
+	id    string
+	name  string
+	args  strings.Builder
 }
 
 // aggregate collects a full NDJSON response into a non-stream outcome.
@@ -138,13 +137,15 @@ type aggregate struct {
 	outputTokens     int
 	cacheReadTokens  int
 	finishReason     string
+	sawUsage         bool
 	sawTerminalEvent bool
 	sawError         error
 	stats            streamStats
 }
 
 func newAggregate() *aggregate {
-	return &aggregate{tools: map[string]*toolCallState{}, finishReason: "stop"}
+	// Pass-through: leave finish empty until a terminal event reports one.
+	return &aggregate{tools: map[string]*toolCallState{}}
 }
 
 func (a *aggregate) apply(event generateEvent) {
@@ -190,6 +191,7 @@ func (a *aggregate) toolEvent(event generateEvent) {
 func (a *aggregate) terminal(event generateEvent) {
 	a.sawTerminalEvent = true
 	if usage := event.usage(); usage != nil {
+		a.sawUsage = true
 		a.inputTokens = usage.InputTokens
 		a.outputTokens = usage.OutputTokens
 		a.cacheReadTokens = usage.cacheReadTokens()
@@ -245,17 +247,20 @@ func aggregateResponse(body io.Reader, model string) (providers.ChatOutcome, err
 
 func outcomeFromAggregate(agg *aggregate, model string) providers.ChatOutcome {
 	out := providers.ChatOutcome{
-		Model:            model,
-		Content:          agg.content.String(),
-		Reasoning:        agg.reasoning.String(),
-		FinishReason:     normalizeFinishReason(agg.finishReason, len(agg.toolOrder) > 0),
-		PromptTokens:     agg.inputTokens,
-		CompletionTokens: agg.outputTokens,
-		UsageSource:      "upstream",
+		Model:        model,
+		Content:      agg.content.String(),
+		Reasoning:    agg.reasoning.String(),
+		FinishReason: normalizeFinishReason(agg.finishReason, len(agg.toolOrder) > 0),
 	}
-	if agg.cacheReadTokens > 0 {
-		cacheRead := agg.cacheReadTokens
-		out.CacheReadTokens = &cacheRead
+	if agg.sawUsage {
+		// Pass-through: only label usage.source when upstream actually sent usage.
+		out.UsageSource = "upstream"
+		out.PromptTokens = agg.inputTokens
+		out.CompletionTokens = agg.outputTokens
+		if agg.cacheReadTokens > 0 {
+			cacheRead := agg.cacheReadTokens
+			out.CacheReadTokens = &cacheRead
+		}
 	}
 	if calls := agg.toolCalls(); len(calls) > 0 {
 		raw, _ := json.Marshal(calls)
@@ -272,11 +277,17 @@ func normalizeFinishReason(reason string, hasToolCalls bool) string {
 		return "length"
 	case "tool-calls", "tool_calls", "tool_use", "tool-use":
 		return "tool_calls"
+	case "stop":
+		if hasToolCalls {
+			return "tool_calls"
+		}
+		return "stop"
 	}
 	if hasToolCalls {
 		return "tool_calls"
 	}
-	return "stop"
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
+	return ""
 }
 
 func fullToolInput(event generateEvent) string {

@@ -19,8 +19,10 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/providers/qoder/qauth"
+	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -28,6 +30,11 @@ import (
 // the CLI bundle. When an in-process Bridge is available (PAT-backed account),
 // it resolves credentials and fresh session tokens from the Bridge; legacy
 // accounts without a PAT fall back to the stored CLI user_blob.
+type accountProxyLookup interface {
+	Get(ctx context.Context, id string) (accounts.Account, error)
+	GetSecret(ctx context.Context, name string) (string, bool, error)
+}
+
 type Direct struct {
 	store    CredentialStore
 	region   func(ctx context.Context, accountID string) (string, error)
@@ -40,17 +47,24 @@ type Direct struct {
 	ttfb time.Duration
 	// guard is the optional per-account traffic limiter (default off).
 	guard *trafficGuard
+	// proxyStore + transports apply Effective account/global proxy on chat egress.
+	proxyStore accountProxyLookup
+	transports proxyutil.TransportCache
 }
 
 func NewDirect(store CredentialStore, region func(context.Context, string) (string, error)) *Direct {
-	return &Direct{
+	d := &Direct{
 		store:  store,
 		region: region,
-		http:   &http.Client{},
+		http:   providers.NewHTTPClient(0),
 		now:    time.Now,
 		ttfb:   resolveFirstByteTimeout(),
 		guard:  newTrafficGuard(trafficGuardConfigFromEnv()),
 	}
+	if ps, ok := any(store).(accountProxyLookup); ok {
+		d.proxyStore = ps
+	}
+	return d
 }
 
 func (d *Direct) SetBridgeResolver(fn func(ctx context.Context, accountID string) (*Bridge, error)) {
@@ -65,6 +79,32 @@ func (d *Direct) SetHTTP(client *http.Client) {
 		return
 	}
 	d.http = client
+}
+
+func (d *Direct) httpClient(ctx context.Context, accountID string) (*http.Client, error) {
+	client := *d.http
+	if d.proxyStore == nil {
+		return &client, nil
+	}
+	account, err := d.proxyStore.Get(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	global := ""
+	if value, found, err := d.proxyStore.GetSecret(ctx, "proxy_url"); err != nil {
+		return nil, fmt.Errorf("load global proxy setting: %w", err)
+	} else if found {
+		global = strings.TrimSpace(value)
+	}
+	raw := proxyutil.Effective(account.ProxyURL, global)
+	transport, err := d.transports.Get(raw)
+	if err != nil {
+		return nil, err
+	}
+	if transport != nil {
+		client.Transport = transport
+	}
+	return &client, nil
 }
 
 type directPrepared struct {
@@ -223,7 +263,11 @@ func (d *Direct) chatNonStreamOnce(ctx context.Context, accountID string, req tr
 	// black-holed gateway connection (accepted, never answered, no FIN/RST)
 	// hangs until the kernel TCP retransmission timeout (~170s observed) and
 	// the executor never gets a chance to fail over.
-	resp, err := doWithFirstByteTimeout(d.http, prepared.request, d.ttfb)
+	client, err := d.httpClient(ctx, accountID)
+	if err != nil {
+		return providers.ChatOutcome{}, err
+	}
+	resp, err := doWithFirstByteTimeout(client, prepared.request, d.ttfb)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
@@ -267,7 +311,12 @@ func (d *Direct) chatStreamOnce(ctx context.Context, accountID string, req trans
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	resp, err := doWithFirstByteTimeout(d.http, prepared.request, d.ttfb)
+	client, err := d.httpClient(ctx, accountID)
+	if err != nil {
+		release()
+		return nil, providers.ResolvedChat{}, err
+	}
+	resp, err := doWithFirstByteTimeout(client, prepared.request, d.ttfb)
 	if err != nil {
 		release()
 		return nil, providers.ResolvedChat{}, err
@@ -512,13 +561,18 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 	ensureCacheMarker(messages)
 	modelKey := strings.TrimSpace(req.Model)
 	if modelKey == "" {
+		// Protocol: COSY model_config.key / business.model_key reject empty.
 		modelKey = "auto"
+		policy.LogInvent("qoder", "model", "protocol_required", "auto")
 	}
+	// protocol required: COSY rejects omit of parameters.max_tokens.
 	maxTokens := 32000
 	if n, ok := rawNumber(req.MaxCompletionTokens); ok && n > 0 {
 		maxTokens = n
 	} else if n, ok := rawNumber(req.MaxTokens); ok && n > 0 {
 		maxTokens = n
+	} else {
+		policy.LogInvent("qoder", "max_tokens", "protocol_required", "32000")
 	}
 	parameters := map[string]any{"max_tokens": maxTokens}
 	copyRaw(parameters, "temperature", req.Temperature)
@@ -542,9 +596,12 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 	// is_reasoning and top-level model_config.is_reasoning. A mismatch makes
 	// the gateway answer without a reasoning_content stream.
 	parameters["enable_thinking"] = reasoning
+	// protocol required: COSY model_config.max_input_tokens; client MaxInputTokens wins.
 	maxInput := 180000
 	if n, ok := rawNumber(req.MaxInputTokens); ok && n > 0 {
 		maxInput = n
+	} else {
+		policy.LogInvent("qoder", "max_input_tokens", "protocol_required", "180000")
 	}
 	prompt := latestUserPrompt(messages)
 	name := "chat"
@@ -586,9 +643,11 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 		"task_id":          "common",
 		"session_type":     "qodercli",
 		"aliyun_user_type": "",
+		// Pass-through: is_vl is a catalog capability. Omit here rather than
+		// inventing true for every model; applyCatalogEntry fills when known.
 		"model_config": map[string]any{
 			"key": modelKey, "display_name": modelKey, "model": "", "format": "openai",
-			"is_vl": true, "is_reasoning": reasoning, "api_key": "", "url": "",
+			"is_reasoning": reasoning, "api_key": "", "url": "",
 			"source": "system", "max_input_tokens": maxInput,
 		},
 		"custom_model": nil,
@@ -1108,22 +1167,18 @@ func outcomeFromUpstreamSSE(model string, raw []byte, names ...map[string]struct
 		Reasoning:    frame.reasoning,
 		ToolCalls:    frame.tools,
 		FinishReason: frame.finish,
-		UsageSource:  "upstream",
 	}
-	if out.FinishReason == "" {
-		if len(out.ToolCalls) > 0 {
-			out.FinishReason = "tool_calls"
-		} else {
-			out.FinishReason = "stop"
-		}
+	if out.FinishReason == "" && len(out.ToolCalls) > 0 {
+		out.FinishReason = "tool_calls"
 	}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 	applyUsage(&out, frame.usage)
 	return out, nil
 }
 
 func applyUsage(out *providers.ChatOutcome, raw json.RawMessage) {
 	if len(raw) == 0 {
-		out.UsageSource = "estimate"
+		// Pass-through: omit usage.source rather than inventing "estimate".
 		return
 	}
 	var usage struct {
@@ -1138,9 +1193,10 @@ func applyUsage(out *providers.ChatOutcome, raw json.RawMessage) {
 		} `json:"prompt_tokens_details"`
 	}
 	if json.Unmarshal(raw, &usage) != nil {
-		out.UsageSource = "estimate"
+		// Pass-through: unparseable usage stays sourceless rather than "estimate".
 		return
 	}
+	out.UsageSource = "upstream"
 	out.PromptTokens = usage.PromptTokens
 	out.CompletionTokens = usage.CompletionTokens
 	cacheRead := usage.CacheReadTokens
@@ -1564,27 +1620,30 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 	// upstream already closed with tool_calls/finish/usage, leave it alone.
 	if !sawFinish {
 		if sawPayload {
-			// Upstream streamed real content but was cut before the terminal
-			// finish_reason. The bytes are already on the wire, so salvage the
-			// completion with a synthesized terminal chunk instead of leaving
-			// strict OpenAI clients with "Stream ended without finish_reason".
-			finish := "stop"
-			if sawTools {
-				finish = "tool_calls"
-			}
-			chunk := map[string]any{
-				"id": completionID, "object": "chat.completion.chunk", "model": model,
-				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}},
-			}
-			if lastUsage != nil {
-				chunk["usage"] = lastUsage
-			}
-			payload, err := json.Marshal(chunk)
-			if err != nil {
-				return err
-			}
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
-				return err
+			// Upstream streamed real content but was cut before a terminal
+			// finish_reason. Derive tool_calls from present tool payloads;
+			// otherwise omit finish_reason rather than inventing "stop".
+			// Still emit a trailing usage chunk when usage never rode the
+			// last frame.
+			if sawTools || (lastUsage != nil && !lastChunkEmittedHadUsage) {
+				choice := map[string]any{"index": 0, "delta": map[string]any{}}
+				if sawTools {
+					choice["finish_reason"] = "tool_calls"
+				}
+				chunk := map[string]any{
+					"id": completionID, "object": "chat.completion.chunk", "model": model,
+					"choices": []any{choice},
+				}
+				if lastUsage != nil {
+					chunk["usage"] = lastUsage
+				}
+				payload, err := json.Marshal(chunk)
+				if err != nil {
+					return err
+				}
+				if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+					return err
+				}
 			}
 		} else if !sawError {
 			// Empty upstream stream that slipped past the pre-relay guard:

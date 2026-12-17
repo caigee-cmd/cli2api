@@ -92,6 +92,10 @@ func relayOpenAIClientStream(w http.ResponseWriter, upstream executor.StreamResu
 // names in content_block_start events; every other member and block type stays
 // byte-for-byte what the provider sent. The stream is scanned rather than
 // copied blindly so request logs still see message_stop and byte counts.
+//
+// Decode/remarsal runs only when a sanitized tool name appears in the frame
+// (same gate as RelayNativeResponsesStream). Message_stop is detected with a
+// cheap substring check so content deltas never pay json.Unmarshal.
 func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]string) (StreamRelayStats, error) {
 	stats := StreamRelayStats{UsageSource: "upstream"}
 	scanner := bufio.NewScanner(src)
@@ -103,13 +107,12 @@ func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]s
 			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if payload != "" && payload != "[DONE]" {
 				stats.SSEEventCount++
-				var event map[string]any
-				if json.Unmarshal([]byte(payload), &event) == nil {
-					if eventType, _ := event["type"].(string); eventType == "message_stop" {
-						stats.SawDone = true
-					}
-					if len(names) > 0 {
-						restoreAnthropicEventNames(event, names)
+				if anthropicMessageStopPayload(payload) {
+					stats.SawDone = true
+				}
+				if len(names) > 0 && frameMentionsChatToolName(payload, names) {
+					var event map[string]any
+					if json.Unmarshal([]byte(payload), &event) == nil && restoreAnthropicEventNames(event, names) {
 						if encoded, err := json.Marshal(event); err == nil {
 							line = "data: " + string(encoded)
 						}
@@ -127,23 +130,49 @@ func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]s
 	return stats, nil
 }
 
-func restoreAnthropicEventNames(value any, names map[string]string) {
+func anthropicMessageStopPayload(payload string) bool {
+	return strings.Contains(payload, `"type":"message_stop"`) || strings.Contains(payload, `"type": "message_stop"`)
+}
+
+// frameMentionsChatToolName is the cheap gate before unmarshaling an Anthropic
+// SSE data payload for tool-name restore (mirrors native Responses).
+func frameMentionsChatToolName(data string, names map[string]string) bool {
+	for safe := range names {
+		if safe != "" && strings.Contains(data, safe) {
+			return true
+		}
+	}
+	return false
+}
+
+// restoreAnthropicEventNames rewrites nested "name" fields. It returns whether
+// any value changed so callers can skip remarsal on no-op frames.
+func restoreAnthropicEventNames(value any, names map[string]string) bool {
+	changed := false
 	switch typed := value.(type) {
 	case map[string]any:
 		for key, child := range typed {
 			if key == "name" {
 				if text, ok := child.(string); ok {
-					typed[key] = translate.RestoreToolCallName(text, names)
+					if restored := translate.RestoreToolCallName(text, names); restored != text {
+						typed[key] = restored
+						changed = true
+					}
 					continue
 				}
 			}
-			restoreAnthropicEventNames(child, names)
+			if restoreAnthropicEventNames(child, names) {
+				changed = true
+			}
 		}
 	case []any:
 		for _, child := range typed {
-			restoreAnthropicEventNames(child, names)
+			if restoreAnthropicEventNames(child, names) {
+				changed = true
+			}
 		}
 	}
+	return changed
 }
 
 func streamRequestStatus(err error) string {
@@ -895,16 +924,6 @@ func resolvedCallIndex(output *streamedChatOutput, position int) (int, bool) {
 		return 0, false
 	}
 	return output.resolved[position], true
-}
-
-func accumulatedToolArguments(output *streamedChatOutput, index int) string {
-	if output == nil {
-		return ""
-	}
-	if call := output.toolCalls[index]; call != nil {
-		return call.Arguments
-	}
-	return ""
 }
 
 func sortedBlockIndexes(blocks map[int]int) []int {

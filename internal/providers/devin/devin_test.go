@@ -390,8 +390,8 @@ func TestResolveChatModelUIDWithFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := ResolveChatModelUID("devin/swe-2", "", 0, levels)
-	if got != "swe-2-high" {
-		t.Fatalf("got=%q", got)
+	if got != "swe-2" {
+		t.Fatalf("omit invents nothing: got=%q", got)
 	}
 	got = ResolveChatModelUID("claude-haiku-4-5", "", 0, levels)
 	if got != "MODEL_PRIVATE_11" {
@@ -404,16 +404,20 @@ func TestResolveChatModelUIDWithFixture(t *testing.T) {
 		t.Fatalf("glm-5-2 max=%q", got)
 	}
 	got = ResolveChatModelUID("glm-5-2", "", 0, levels)
-	if got != "glm-5-2-max" {
-		t.Fatalf("glm-5-2 default=%q", got)
+	if got != "glm-5-2" {
+		t.Fatalf("glm-5-2 omit=%q", got)
 	}
 	got = ResolveChatModelUID("swe-1-7", "", 0, levels)
-	if got != "swe-1-7-medium" {
-		t.Fatalf("swe-1-7 default=%q", got)
+	if got != "swe-1-7" {
+		t.Fatalf("swe-1-7 omit=%q", got)
 	}
 	got = ResolveChatModelUID("swe-1-7-lightning", "", 0, levels)
-	if got != "swe-1-7-lightning-medium" {
-		t.Fatalf("lightning default=%q", got)
+	if got != "swe-1-7-lightning" {
+		t.Fatalf("lightning omit=%q", got)
+	}
+	got = ResolveChatModelUID("swe-2", "high", 0, levels)
+	if got != "swe-2-high" {
+		t.Fatalf("explicit high=%q", got)
 	}
 	got = ResolveChatModelUID("glm-5-3-flash", "high", 0, levels)
 	if got != "glm-5-3-flash-high" {
@@ -534,6 +538,49 @@ func TestAggregateConnectStreamMissingEOS(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "missing EOS") {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestAggregateConnectStreamOmitsInventedFinishReason(t *testing.T) {
+	// Content only — no StopReason / Usage — must not invent finish_reason "stop"
+	// or usage source "upstream".
+	var stream bytes.Buffer
+	stream.Write(WrapConnectEnvelope([]byte("\x1a\x02hi")))
+	stream.Write(WrapConnectEnvelopeWithFlag(ConnectFlagEndStream, []byte(`{}`)))
+	aggregate, err := aggregateConnectStream(&stream, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aggregate.Content != "hi" {
+		t.Fatalf("content=%q", aggregate.Content)
+	}
+	if aggregate.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", aggregate.FinishReason)
+	}
+	if aggregate.sawUsage {
+		t.Fatal("must not mark sawUsage without an upstream usage frame")
+	}
+	out := outcomeFromAggregate(aggregate, "swe-2")
+	if out.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", out.FinishReason)
+	}
+	if out.UsageSource != "" || out.PromptTokens != 0 || out.CompletionTokens != 0 {
+		t.Fatalf("must not invent usage: source=%q tokens=%d/%d", out.UsageSource, out.PromptTokens, out.CompletionTokens)
+	}
+}
+
+func TestOutcomeFromAggregateLabelsPresentUsage(t *testing.T) {
+	cacheRead, cacheWrite := 7, 5
+	out := outcomeFromAggregate(aggregateResult{
+		Content:          "hi",
+		PromptTokens:     21,
+		CompletionTokens: 2,
+		CacheReadTokens:  &cacheRead,
+		CacheWriteTokens: &cacheWrite,
+		sawUsage:         true,
+	}, "swe-2")
+	if out.UsageSource != "upstream" || out.PromptTokens != 21 || out.CompletionTokens != 2 {
+		t.Fatalf("present usage must pass through: source=%q tokens=%d/%d", out.UsageSource, out.PromptTokens, out.CompletionTokens)
 	}
 }
 

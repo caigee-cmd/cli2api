@@ -42,6 +42,10 @@ func (h *Handler) HandleAccounts(w http.ResponseWriter, r *http.Request) {
 			PercentFloor         *float64 `json:"percent_floor,omitempty"`
 			DropSystemPrompt     *bool    `json:"drop_system_prompt"`
 			NoCooldown           *bool    `json:"no_cooldown"`
+			AvailableStart       string   `json:"available_start"`
+			AvailableEnd         string   `json:"available_end"`
+			AvailableTimezone    string   `json:"available_timezone"`
+			AvailableDays        string   `json:"available_days"`
 			WorkBuddyAutoCheckin *bool    `json:"workbuddy_auto_checkin"`
 			WorkBuddyCheckinTime string   `json:"workbuddy_checkin_time"`
 			AutoCheckin          *bool    `json:"auto_checkin"`
@@ -62,7 +66,10 @@ func (h *Handler) HandleAccounts(w http.ResponseWriter, r *http.Request) {
 			Enabled: input.Enabled, MaxInFlight: input.MaxInFlight, Priority: input.Priority,
 			CreditFloor:      input.CreditFloor,
 			PercentFloor:     input.PercentFloor,
-			DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown, WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
+			DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown,
+			AvailableStart: input.AvailableStart, AvailableEnd: input.AvailableEnd,
+			AvailableTimezone: input.AvailableTimezone, AvailableDays: input.AvailableDays,
+			WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
 			WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
 		})
 		if err != nil {
@@ -209,6 +216,10 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 				PercentFloor         *float64 `json:"percent_floor"`
 				DropSystemPrompt     *bool    `json:"drop_system_prompt"`
 				NoCooldown           *bool    `json:"no_cooldown"`
+				AvailableStart       *string  `json:"available_start"`
+				AvailableEnd         *string  `json:"available_end"`
+				AvailableTimezone    *string  `json:"available_timezone"`
+				AvailableDays        *string  `json:"available_days"`
 				WorkBuddyAutoCheckin *bool    `json:"workbuddy_auto_checkin"`
 				WorkBuddyCheckinTime *string  `json:"workbuddy_checkin_time"`
 				AutoCheckin          *bool    `json:"auto_checkin"`
@@ -228,7 +239,12 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 				PercentFloor:     input.PercentFloor,
 				SetCreditFloor:   hasJSONField(raw, "credit_floor"),
 				SetPercentFloor:  hasJSONField(raw, "percent_floor"),
-				DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown, WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
+				DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown,
+				AvailableStart: input.AvailableStart, AvailableEnd: input.AvailableEnd,
+				AvailableTimezone: input.AvailableTimezone, AvailableDays: input.AvailableDays,
+				SetAvailableWindow: hasJSONField(raw, "available_start") || hasJSONField(raw, "available_end") ||
+					hasJSONField(raw, "available_timezone") || hasJSONField(raw, "available_days"),
+				WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
 				WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
 				EnabledModels: input.EnabledModels, SetModelRouting: input.SetModelRouting,
 			})

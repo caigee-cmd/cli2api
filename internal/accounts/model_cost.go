@@ -176,17 +176,6 @@ func ModelPriceCatalog() []ModelPrice {
 	return prices
 }
 
-// PricedModelIDs returns the bare model ids that have a price row. The store
-// uses this to filter request_logs without re-spelling the catalog.
-func PricedModelIDs() []string {
-	prices := deepSeekPrices()
-	ids := make([]string, 0, len(prices))
-	for _, p := range prices {
-		ids = append(ids, p.ID)
-	}
-	return ids
-}
-
 // LookupModelPrice matches an upstream model id to a price row. Matching is
 // case-insensitive, tolerates a provider prefix (workbuddy/...), and strips a
 // trailing "-sg" / "_sg" regional suffix so WorkBuddy's Singapore aliases fold

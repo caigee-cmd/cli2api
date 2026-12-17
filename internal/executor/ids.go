@@ -25,11 +25,13 @@ const (
 	CooldownSourceGateway  = accounts.CooldownSourceGateway
 
 	RoutingStrategyRoundRobin         = accounts.RoutingStrategyRoundRobin
+	RoutingStrategyBalanced           = accounts.RoutingStrategyBalanced
 	RoutingStrategyWeightedRoundRobin = accounts.RoutingStrategyWeightedRoundRobin
 	RoutingStrategyFillFirst          = accounts.RoutingStrategyFillFirst
+	RoutingStrategyPrimary            = accounts.RoutingStrategyPrimary
 	RoutingStrategyFEFO               = accounts.RoutingStrategyFEFO
-	RoutingStrategyLeastQuotaFirst    = accounts.RoutingStrategyLeastQuotaFirst
-	RoutingStrategyMostQuotaFirst     = accounts.RoutingStrategyMostQuotaFirst
+	RoutingStrategyLeastBusy          = accounts.RoutingStrategyLeastBusy
+	RoutingStrategyAdaptive           = accounts.RoutingStrategyAdaptive
 	// AggregationStrategyPriority is a per-model strategy that walks members
 	// in configured priority order. It is only meaningful for aggregated routes.
 	AggregationStrategyPriority = string(accounts.AggregationPriority)

@@ -19,14 +19,19 @@ const (
 
 // RestoreResponseToolNames only visits protocol containers, never user content
 // or tool arguments. The same operation serves JSON responses and SSE events.
-func RestoreResponseToolNames(value any, names map[string]ResponseToolName) {
+// It returns whether any name/namespace field changed so callers can skip
+// remarsal on no-op frames (content deltas that merely mentioned a flat name).
+func RestoreResponseToolNames(value any, names map[string]ResponseToolName) bool {
 	if len(names) == 0 {
-		return
+		return false
 	}
+	changed := false
 	switch item := value.(type) {
 	case []any:
 		for _, child := range item {
-			RestoreResponseToolNames(child, names)
+			if RestoreResponseToolNames(child, names) {
+				changed = true
+			}
 		}
 	case map[string]any:
 		typ, _ := item["type"].(string)
@@ -35,12 +40,16 @@ func RestoreResponseToolNames(value any, names map[string]ResponseToolName) {
 			if identity, ok := names[name]; ok && item["namespace"] == nil {
 				item["name"] = identity.Name
 				item["namespace"] = identity.Namespace
+				changed = true
 			}
 		}
 		for _, key := range []string{"response", "output", "item"} {
-			RestoreResponseToolNames(item[key], names)
+			if RestoreResponseToolNames(item[key], names) {
+				changed = true
+			}
 		}
 	}
+	return changed
 }
 
 // AnthropicMessagesRequest is the supported subset of Anthropic's Messages API.

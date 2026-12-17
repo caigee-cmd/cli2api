@@ -149,6 +149,68 @@ func TestGoogleExchangeStoresRefreshableSession(t *testing.T) {
 	}
 }
 
+func TestBuildChatBodyOmitsInventedStreamOptions(t *testing.T) {
+	body, level, err := buildChatBody(translate.ChatRequest{
+		Model:    "deepseek-v4.1-flash",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if level != "" {
+		t.Fatalf("omit effort must not invent reasoning level, got %q", level)
+	}
+	if body.StreamOptions != nil {
+		t.Fatalf("pass-through must not invent stream_options: %#v", body.StreamOptions)
+	}
+	if body.MaxTokens != 0 {
+		t.Fatalf("pass-through must not invent max_tokens: %d", body.MaxTokens)
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "stream_options") || strings.Contains(string(raw), "include_usage") {
+		t.Fatalf("wire must omit stream_options: %s", raw)
+	}
+}
+
+func TestBuildChatBodyOmitsGatewayToolResultFields(t *testing.T) {
+	// Full tool round so NormalizeChatMessages keeps the tool role (orphan tool
+	// results are rewritten to user prose and drop images).
+	body, _, err := buildChatBody(translate.ChatRequest{
+		Model: "deepseek-v4.1-flash",
+		Messages: []translate.ChatMessage{
+			{Role: "user", Content: "look"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"t1","type":"function","function":{"name":"shot","arguments":"{}"}}]`)},
+			{
+				Role:       "tool",
+				ToolCallID: "t1",
+				Content:    "caption",
+				ToolResultImages: []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
+				},
+				ToolResultIsError: true,
+			},
+		},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body.Messages), "tool_result_images") || strings.Contains(string(body.Messages), "tool_result_is_error") {
+		t.Fatalf("gateway-only fields leaked: %s", body.Messages)
+	}
+	var messages []map[string]any
+	if err := json.Unmarshal(body.Messages, &messages); err != nil {
+		t.Fatal(err)
+	}
+	tool := messages[len(messages)-1]
+	parts, ok := tool["content"].([]any)
+	if !ok || len(parts) < 2 {
+		t.Fatalf("vision tool image must fold into content parts: %#v", tool["content"])
+	}
+}
+
 func TestChatSendsModeHeader(t *testing.T) {
 	var mode, model string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +261,43 @@ func TestChatSendsModeHeader(t *testing.T) {
 	}
 	if outcome.Content != "hi" || outcome.FinishReason != "stop" {
 		t.Fatalf("outcome %+v", outcome)
+	}
+}
+
+func TestChatContentDeltaPayloadGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{"content only", `{"choices":[{"delta":{"content":"hi"}}]}`, true},
+		{"reasoning only", `{"choices":[{"delta":{"reasoning_content":"think"}}]}`, true},
+		{"null finish", `{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}`, true},
+		{"finish stop", `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, false},
+		{"usage", `{"choices":[{"delta":{}}],"usage":{"prompt_tokens":1}}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := chatContentDeltaPayload(tc.payload); got != tc.want {
+				t.Fatalf("chatContentDeltaPayload=%v want %v", got, tc.want)
+			}
+		})
+	}
+	content, reasoning, ok := chatPlainContentDelta(`{"choices":[{"delta":{"content":"hi","reasoning_content":"r"}}]}`)
+	if !ok || content != "hi" || reasoning != "r" {
+		t.Fatalf("chatPlainContentDelta content=%q reasoning=%q ok=%v", content, reasoning, ok)
+	}
+	outcome, err := collectStream(strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"hi"}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")), "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Content != "hi" || outcome.FinishReason != "stop" || outcome.PromptTokens != 2 || outcome.UsageSource != "upstream" {
+		t.Fatalf("collectStream via gate: %+v", outcome)
 	}
 }
 

@@ -88,8 +88,8 @@ func dropRawSystemMessages(body map[string]any) {
 	body["messages"] = kept
 }
 
-// soloChatHTTPRequest applies Solo PrepareBody + applySoloChatFields on a JSON
-// map (raw-ish or rebuilt from ChatRequest) and returns the upstream request.
+// soloChatHTTPRequest applies Solo prepareBodyObj + applySoloChatFields on a
+// JSON map (raw-ish or rebuilt from ChatRequest) and marshals once.
 func (c *Client) soloChatHTTPRequest(ctx context.Context, credential Credential, obj map[string]any, req translate.ChatRequest, accountID string) (*http.Request, providers.ResolvedChat, error) {
 	if obj == nil {
 		obj = map[string]any{}
@@ -102,46 +102,27 @@ func (c *Client) soloChatHTTPRequest(ctx context.Context, credential Credential,
 	if model != "" {
 		obj["model"] = model
 	}
-	payload, err := json.Marshal(obj)
+	prepareBodyObj(obj, c.sceneFor(model))
+	resolved := providers.ResolvedChat{}
+	// Pass-through: only honor client IsMaxMode / reasoning. Console
+	// max_mode and stored reasoning_effort are catalog/UI only.
+	maxMode := false
+	if req.IsMaxMode != nil {
+		maxMode = *req.IsMaxMode
+	}
+	caps := c.capsFor(model)
+	if len(caps.ReasoningOptions) == 0 && !caps.MaxMode && accountID != "" {
+		_, _ = c.Models(ctx, accountID)
+		caps = c.capsFor(model)
+	}
+	if maxMode && !caps.MaxMode {
+		log.Printf("trae model %q: max mode requested but catalog says unsupported; sending default context window", model)
+	}
+	applySoloChatFields(obj, req, maxMode, "", caps, credential.UID, providers.ConversationFromContext(ctx))
+	resolved.ReasoningLevel = resolvedReasoningLevel(req, "", caps)
+	rewritten, err := json.Marshal(obj)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
-	}
-	rewritten := PrepareBody(payload, c.sceneFor(model))
-	resolved := providers.ResolvedChat{}
-	var prepared map[string]any
-	if err := json.Unmarshal(rewritten, &prepared); err == nil {
-		maxMode := false
-		storedLevel := ""
-		if req.IsMaxMode != nil {
-			maxMode = *req.IsMaxMode
-		}
-		caps := c.capsFor(model)
-		if setter, ok := c.store.(ModelSettingReader); ok {
-			if stored, err := setter.GetProviderModelSetting(ctx, "trae", settingModelKey(model)); err == nil {
-				if req.IsMaxMode == nil {
-					maxMode = stored.MaxMode
-				}
-				storedLevel = stored.ReasoningEffort
-			}
-		} else if req.IsMaxMode == nil {
-			if maxSetter, ok := c.store.(ModelMaxModeReader); ok {
-				if stored, err := maxSetter.GetProviderModelMaxMode(ctx, "trae", settingModelKey(model)); err == nil {
-					maxMode = stored
-				}
-			}
-		}
-		if len(caps.ReasoningOptions) == 0 && !caps.MaxMode && accountID != "" {
-			_, _ = c.Models(ctx, accountID)
-			caps = c.capsFor(model)
-		}
-		if maxMode && !caps.MaxMode {
-			log.Printf("trae model %q: max mode requested but catalog says unsupported; sending default context window", model)
-		}
-		applySoloChatFields(prepared, req, maxMode, storedLevel, caps, credential.UID, providers.ConversationFromContext(ctx))
-		resolved.ReasoningLevel = resolvedReasoningLevel(req, storedLevel, caps)
-		if encoded, err := json.Marshal(prepared); err == nil {
-			rewritten = encoded
-		}
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		credential.ChatBase()+pathChat, bytes.NewReader(rewritten))

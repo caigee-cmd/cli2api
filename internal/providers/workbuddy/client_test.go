@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -553,13 +554,13 @@ func TestChatRequestSendsOfficialReasoningFieldsForDeepseekFlash(t *testing.T) {
 	if _, ok := got["reasoning"]; ok {
 		t.Fatalf("deepseek kept nested reasoning: %v", got["reasoning"])
 	}
-	if got["reasoning_effort"] != "high" || got["reasoning_summary"] != "auto" || got["verbosity"] != "high" {
+	if got["reasoning_effort"] != "high" {
 		t.Fatalf("deepseek fields=%v", got)
 	}
 }
 
-// Regression: the console stores provider settings under the canonical model
-// key (lowercase, _ folded to -); chat-time lookups must use the same form.
+// Pass-through: console stored reasoning_effort is catalog/UI only and must
+// not be invented into the outbound chat body.
 func TestChatRequestFindsStoredReasoningByCanonicalKey(t *testing.T) {
 	payload, _ := Credential{AccessToken: "at", UID: "u1", Domain: "codebuddy.cn", ExpiresAt: 4102444800}.Encode()
 	store := &memStore{
@@ -594,9 +595,11 @@ func TestChatRequestFindsStoredReasoningByCanonicalKey(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	reasoning, _ := got["reasoning"].(map[string]any)
-	if reasoning["effort"] != "xhigh" {
-		t.Fatalf("stored reasoning not applied via canonical key: %v", got["reasoning"])
+	if _, ok := got["reasoning"]; ok {
+		t.Fatalf("pass-through must not invent stored reasoning: %v", got["reasoning"])
+	}
+	if _, ok := got["reasoning_effort"]; ok {
+		t.Fatalf("pass-through must not invent stored reasoning_effort: %v", got["reasoning_effort"])
 	}
 }
 
@@ -711,7 +714,7 @@ func TestChatRequestKeepsNativeDeepseekWhenCatalogHasIt(t *testing.T) {
 	if got["model"] != "deepseek-v4.1-flash" {
 		t.Fatalf("upstream model=%v body=%v", got["model"], got)
 	}
-	if got["reasoning_effort"] != "high" || got["reasoning_summary"] != "auto" || got["verbosity"] != "high" {
+	if got["reasoning_effort"] != "high" {
 		t.Fatalf("reasoning fields=%v", got)
 	}
 }
@@ -1044,6 +1047,40 @@ func TestCopySanitizedSSEDropsEmptyThinkingDeltas(t *testing.T) {
 	}
 }
 
+func TestSSEPayloadNeedsSanitize(t *testing.T) {
+	cases := []struct {
+		name      string
+		payload   string
+		stripRole bool
+		want      bool
+	}{
+		{"content only", `{"choices":[{"delta":{"content":"hi"}}]}`, false, false},
+		{"reasoning only", `{"choices":[{"delta":{"reasoning_content":"think"}}]}`, false, false},
+		{"empty content", `{"choices":[{"delta":{"content":""}}]}`, false, true},
+		{"null finish", `{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}`, false, true},
+		{"usage", `{"choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":1}}`, false, true},
+		{"role first", `{"choices":[{"delta":{"role":"assistant","content":"hi"}}]}`, false, false},
+		{"role again", `{"choices":[{"delta":{"role":"assistant","content":"hi"}}]}`, true, true},
+		{"tool_calls junk", `{"choices":[{"delta":{"tool_calls":[]}}]}`, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ssePayloadNeedsSanitize(tc.payload, tc.stripRole); got != tc.want {
+				t.Fatalf("ssePayloadNeedsSanitize=%v want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeSSEPayloadKeepsCleanContentVerbatim(t *testing.T) {
+	const clean = `{"id":"c1","choices":[{"index":0,"delta":{"content":"hello"}}]}`
+	sentRole := true
+	got, ok := sanitizeSSEPayload(clean, &sentRole)
+	if !ok || got != clean {
+		t.Fatalf("clean content must stay verbatim: ok=%v got=%q", ok, got)
+	}
+}
+
 func TestChatStreamStripsEmptyWorkBuddyDeltas(t *testing.T) {
 	payload, _ := Credential{AccessToken: "at", UID: "u1", Domain: "codebuddy.cn", ExpiresAt: 4102444800}.Encode()
 	store := &memStore{items: map[string][]byte{"acc1": payload}}
@@ -1084,14 +1121,80 @@ func TestChatStreamStripsEmptyWorkBuddyDeltas(t *testing.T) {
 	}
 }
 
+func TestChatRequestWireMapPrepareBodyObjMatchesPrepareBody(t *testing.T) {
+	req := translate.ChatRequest{
+		Model:       "m",
+		Messages:    []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:       json.RawMessage(`[{"type":"function","function":{"name":"get_time","parameters":{"type":"object"}}}]`),
+		ToolChoice:  json.RawMessage(`{"type":"function","function":{"name":"get_time"}}`),
+		Temperature: json.RawMessage(`0.2`),
+		MaxTokens:   json.RawMessage(`128`),
+	}
+	req.Messages = translate.SanitizeChatMessages(req.Messages)
+	obj, err := chatRequestWireMap(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareBodyObj(obj)
+	fromMap, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Byte PrepareBody path (adapters) must stay equivalent for the OpenAI subset.
+	legacySrc, _ := json.Marshal(map[string]any{
+		"model": "m", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		"tools":       []any{map[string]any{"type": "function", "function": map[string]any{"name": "get_time", "parameters": map[string]any{"type": "object"}}}},
+		"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": "get_time"}},
+		"temperature": json.Number("0.2"), "max_tokens": json.Number("128"),
+	})
+	fromBytes := PrepareBody(legacySrc)
+	var want, got map[string]any
+	if err := json.Unmarshal(fromBytes, &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(fromMap, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"stream", "model", "tool_choice"} {
+		if got[key] != want[key] {
+			t.Fatalf("%s: got %#v want %#v", key, got[key], want[key])
+		}
+	}
+	if _, ok := got["messages"].([]any); !ok {
+		t.Fatalf("messages missing from map path: %#v", got["messages"])
+	}
+	if _, ok := want["messages"].([]any); !ok {
+		t.Fatalf("messages missing from byte path: %#v", want["messages"])
+	}
+}
+
+func TestPrepareBodyInvalidJSONReturnsSrc(t *testing.T) {
+	src := []byte(`not-json`)
+	if out := PrepareBody(src); string(out) != string(src) {
+		t.Fatalf("invalid JSON must stay identity, got %q", out)
+	}
+}
+
 func TestPrepareBodyForcesStreamAndStringToolChoice(t *testing.T) {
 	out := PrepareBody([]byte(`{"model":"m","stream":false,"tool_choice":{"type":"function","function":{"name":"get_time"}}}`))
 	var body map[string]any
 	if err := json.Unmarshal(out, &body); err != nil {
 		t.Fatal(err)
 	}
-	if body["stream"] != true || body["tool_choice"] != "get_time" || body["cache_retention"] != "long" {
+	if body["stream"] != true || body["tool_choice"] != "get_time" {
 		t.Fatalf("body=%v", body)
+	}
+	if _, ok := body["cache_retention"]; ok {
+		t.Fatalf("cache_retention must stay absent by default: %v", body["cache_retention"])
+	}
+	t.Setenv("CLI2API_WORKBUDDY_CACHE_RETENTION", "long")
+	withCompat := PrepareBody([]byte(`{"model":"m"}`))
+	var compat map[string]any
+	if err := json.Unmarshal(withCompat, &compat); err != nil {
+		t.Fatal(err)
+	}
+	if compat["cache_retention"] != "long" {
+		t.Fatalf("compat env cache_retention=%v", compat["cache_retention"])
 	}
 	kept := PrepareBody([]byte(`{"model":"m","cache_retention":"short"}`))
 	var explicit map[string]any
@@ -1100,6 +1203,26 @@ func TestPrepareBodyForcesStreamAndStringToolChoice(t *testing.T) {
 	}
 	if explicit["cache_retention"] != "short" {
 		t.Fatalf("explicit cache_retention overwritten: %v", explicit["cache_retention"])
+	}
+}
+
+func TestPrepareBodyEmptyFunctionToolChoiceOmits(t *testing.T) {
+	// Pass-through: nameless forced choice must not invent string "auto".
+	out := PrepareBody([]byte(`{"model":"m","tool_choice":{"type":"function","function":{"name":""}}}`))
+	var body map[string]any
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["tool_choice"]; ok {
+		t.Fatalf("omit must not invent tool_choice: %#v", body["tool_choice"])
+	}
+	missingFn := PrepareBody([]byte(`{"model":"m","tool_choice":{"type":"function","function":{}}}`))
+	var missing map[string]any
+	if err := json.Unmarshal(missingFn, &missing); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := missing["tool_choice"]; ok {
+		t.Fatalf("missing name must not invent tool_choice: %#v", missing["tool_choice"])
 	}
 }
 
@@ -1172,6 +1295,14 @@ func TestPrepareBodyKeepsImageParts(t *testing.T) {
 }
 
 func TestPrepareBodyInsertsNonEmptyLeadingSystem(t *testing.T) {
+	t.Setenv("CLI2API_SHADOW_INVENT", "1")
+	policy.RefreshShadowInvent()
+	policy.ResetInvent()
+	defer func() {
+		t.Setenv("CLI2API_SHADOW_INVENT", "")
+		policy.RefreshShadowInvent()
+	}()
+
 	out := PrepareBody([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
 	var body map[string]any
 	if err := json.Unmarshal(out, &body); err != nil {
@@ -1185,6 +1316,16 @@ func TestPrepareBodyInsertsNonEmptyLeadingSystem(t *testing.T) {
 	second, _ := messages[1].(map[string]any)
 	if first["role"] != "system" || first["content"] != "You are a helpful assistant." || second["role"] != "user" {
 		t.Fatalf("messages=%v", body["messages"])
+	}
+	found := false
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "workbuddy" && ev.Field == "messages.system" && ev.Source == "protocol_required" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("protocol leading system must LogInvent, got %+v", policy.RecentInvent())
 	}
 
 	kept := PrepareBody([]byte(`{"model":"m","messages":[{"role":"system","content":"keep me"},{"role":"user","content":"hi"}]}`))

@@ -66,12 +66,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		defer pr.Close()
 		reader = pr
 	}
-	outcome, err := collectChatSSE(reader, model)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	outcome.UsageSource = "upstream"
-	return outcome, nil
+	return collectChatSSE(reader, model)
 }
 
 func (c *Client) doChat(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, string, string, error) {

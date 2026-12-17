@@ -59,12 +59,9 @@ const loginPendingTTL = 10 * time.Minute
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 120 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		appBase:    AppBase,
 		apiBase:    APIBase,
 		serverBase: ServerBase,
@@ -345,7 +342,7 @@ func (c *Client) acceptCallback(ctx context.Context, rawURL string) error {
 		// Use UserName as ephemeral code carrier is ugly. Mark done=false and stash in Email? No.
 		// Instead set a synthetic token path: keep code in OrgID temporarily? Still ugly.
 		// Simplest: exchange here if verifier present.
-		client := &http.Client{Timeout: 30 * time.Second}
+		client := providers.NewHTTPClient(30 * time.Second)
 		token, exErr := ExchangeCode(ctx, client, c.apiBase, code, pending.pkce.CodeVerifier)
 		if exErr != nil {
 			pending.failed = true

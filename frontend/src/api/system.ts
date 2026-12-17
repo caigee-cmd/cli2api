@@ -59,11 +59,51 @@ export type SystemUpdateInfo = {
   update?: UpdatePreparationStatus
 }
 
+export type ReliabilitySettings = {
+  circuit: {
+    auth: number
+    quota: number
+    not_ready: number
+    rate_limit: number
+    unavailable: number
+    default: number
+    window_seconds: number
+  }
+  retry: {
+    rate_limit: number
+    timeout: number
+    unavailable: number
+    auth: number
+    quota: number
+    default: number
+  }
+  wall_clock_seconds: number
+}
+
+export type RoutingHealth = {
+  circuit_policy?: ReliabilitySettings['circuit']
+  retry_policy?: ReliabilitySettings['retry']
+  wall_clock_seconds?: number
+  adaptive?: Array<{
+    key: string
+    error_ema: number
+    latency_ema_ms: number
+    samples: number
+    updated_at?: string
+  }>
+  circuits?: Array<{
+    key: string
+    count: number
+    reset_at?: string
+  }>
+}
+
 export type SystemSettings = {
   cross_provider_model_pool: boolean
   checkin_disabled_accounts: boolean
   proxy_url: string
-  routing_strategy: 'round-robin' | 'weighted-round-robin' | 'fill-first' | 'fefo' | 'least-quota-first' | 'most-quota-first'
+  routing_strategy: 'weighted-round-robin' | 'fill-first' | 'fefo' | 'least-busy' | 'adaptive'
+  aggregation_strategy_override: boolean
   workbuddy_checkin_time: string
   checkin_times: Record<string, string>
   timezone: string
@@ -79,6 +119,8 @@ export type SystemSettings = {
     last_escape_reason?: string
     last_miss_reason?: string
   }
+  reliability?: ReliabilitySettings
+  routing_health?: RoutingHealth
 }
 
 export type StartUpdateResult = {
@@ -99,7 +141,16 @@ export function fetchSystemSettings() {
   return api<SystemSettings>('/api/system/settings')
 }
 
-export function updateSystemSettings(input: { cross_provider_model_pool?: boolean; checkin_disabled_accounts?: boolean; routing_strategy?: SystemSettings['routing_strategy']; proxy_url?: string; workbuddy_checkin_time?: string; checkin_times?: Record<string, string> }) {
+export function updateSystemSettings(input: {
+  cross_provider_model_pool?: boolean
+  checkin_disabled_accounts?: boolean
+  routing_strategy?: SystemSettings['routing_strategy']
+  aggregation_strategy_override?: boolean
+  proxy_url?: string
+  workbuddy_checkin_time?: string
+  checkin_times?: Record<string, string>
+  reliability?: ReliabilitySettings
+}) {
   return api<SystemSettings>('/api/system/settings', {
     method: 'PATCH',
     body: JSON.stringify(input),

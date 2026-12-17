@@ -227,6 +227,7 @@ func TestFEFORespectsPinCooldownSaturationAndExclusion(t *testing.T) {
 }
 
 func TestFEFOLeavesHistoricalStrategiesUnchanged(t *testing.T) {
+	// round-robin is an alias of balanced (weighted-round-robin) after the hard cut.
 	for _, strategy := range []string{RoutingStrategyRoundRobin, RoutingStrategyWeightedRoundRobin, RoutingStrategyFillFirst} {
 		t.Run(strategy, func(t *testing.T) {
 			a := fefoItem("a", fefoPack(0, fefoTime(-1, 12)))
@@ -242,10 +243,7 @@ func TestFEFOLeavesHistoricalStrategiesUnchanged(t *testing.T) {
 				}
 				counts[item.ID]++
 			}
-			want := 5
-			if strategy == RoutingStrategyWeightedRoundRobin {
-				want = 9
-			}
+			want := 9
 			if strategy == RoutingStrategyFillFirst {
 				want = 10
 			}

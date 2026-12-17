@@ -1,0 +1,41 @@
+id: kiro
+label: Kiro
+runtime: in_process
+auth:
+  type: oauth
+  login: browser
+dialect: openai_chat
+native_entries: [chat]
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: false
+  reasoning: true
+  model_catalog: true
+  usage: true
+  login: true
+  browser_login: true
+  pat_login: false
+  import_export: true
+regions:
+  - id: us-east-1
+    label: us-east-1
+    chat_base: https://codewhisperer.us-east-1.amazonaws.com
+    billing_base: https://codewhisperer.us-east-1.amazonaws.com
+    auth_base: https://codewhisperer.us-east-1.amazonaws.com
+  - id: eu-central-1
+    label: eu-central-1
+    chat_base: https://codewhisperer.eu-central-1.amazonaws.com
+    billing_base: https://codewhisperer.eu-central-1.amazonaws.com
+    auth_base: https://codewhisperer.eu-central-1.amazonaws.com
+default_region: us-east-1
+catalog:
+  source: api
+  path: /v1/models
+transform_profile: strict
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - kiro-oauth-v1

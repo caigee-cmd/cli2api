@@ -148,12 +148,9 @@ func (c *Client) resolveLevel(ctx context.Context, accountID, reqModel, requeste
 	}
 	level := requested
 	if level == "" {
-		level = c.storedReasoning(ctx, reqModel)
+		_ = c.storedReasoning(ctx, reqModel) // pass-through: console store unused
+		level = providers.LockedReasoningDefault(caps)
 	}
-	// Priority is the client value, then the console default, then the catalog
-	// default, and only then the clamp. ResolveReasoningLevel already fills the
-	// catalog default when both inputs are empty, so the order has to be applied
-	// before the clamp instead of after it.
 	return providers.ResolveReasoningLevel(level, caps), caps
 }
 
@@ -194,9 +191,46 @@ type chatUsage struct {
 	CompletionTokens int `json:"completion_tokens"`
 }
 
+// chatContentDeltaPayload is the cheap gate before the full aggregate decode.
+// Content/reasoning deltas without tool_calls, usage, or a non-null
+// finish_reason take a smaller typed struct (same idea as Zhipu / FreeMilk).
+func chatContentDeltaPayload(data string) bool {
+	if strings.Contains(data, `"tool_calls"`) || strings.Contains(data, `"usage"`) {
+		return false
+	}
+	return !strings.Contains(data, `"finish_reason":"`) && !strings.Contains(data, `"finish_reason": "`)
+}
+
+func chatPlainContentDelta(data string) (content, reasoning string, ok bool) {
+	var chunk struct {
+		Choices []struct {
+			Delta struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				Reasoning        string `json:"reasoning"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal([]byte(data), &chunk) != nil {
+		return "", "", false
+	}
+	for _, choice := range chunk.Choices {
+		content += choice.Delta.Content
+		// Newer gateways renamed reasoning_content to reasoning; take
+		// whichever dialect the stream speaks without trimming the token.
+		if choice.Delta.ReasoningContent != "" {
+			reasoning += choice.Delta.ReasoningContent
+		} else {
+			reasoning += choice.Delta.Reasoning
+		}
+	}
+	return content, reasoning, true
+}
+
 // collectChatStream folds an SSE chat-completions stream into one outcome.
 func collectChatStream(body io.Reader, model string) (providers.ChatOutcome, error) {
-	agg := &sseAggregate{tools: map[int]*toolCall{}, finish: "stop"}
+	// Pass-through: leave finish empty until upstream sends one (do not invent "stop").
+	agg := &sseAggregate{tools: map[int]*toolCall{}}
 	raw, err := io.ReadAll(io.LimitReader(body, 32<<20))
 	if err != nil {
 		return providers.ChatOutcome{}, err
@@ -209,6 +243,13 @@ func collectChatStream(body io.Reader, model string) (providers.ChatOutcome, err
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" || data == "[DONE]" {
 			continue
+		}
+		if chatContentDeltaPayload(data) {
+			if deltaContent, deltaReasoning, ok := chatPlainContentDelta(data); ok {
+				agg.content.WriteString(deltaContent)
+				agg.reasoning.WriteString(deltaReasoning)
+				continue
+			}
 		}
 		var chunk struct {
 			Choices []struct {
@@ -281,13 +322,17 @@ func collectChatStream(body io.Reader, model string) (providers.ChatOutcome, err
 		}
 	}
 	outcome := providers.ChatOutcome{
-		Model:            model,
-		Content:          agg.content.String(),
-		Reasoning:        agg.reasoning.String(),
-		FinishReason:     agg.finish,
-		PromptTokens:     agg.usage.PromptTokens,
-		CompletionTokens: agg.usage.CompletionTokens,
-		CacheReadTokens:  agg.cachedTokens,
+		Model:           model,
+		Content:         agg.content.String(),
+		Reasoning:       agg.reasoning.String(),
+		FinishReason:    agg.finish,
+		CacheReadTokens: agg.cachedTokens,
+	}
+	if agg.usage.PromptTokens > 0 || agg.usage.CompletionTokens > 0 {
+		// Pass-through: only label usage.source when upstream sent tokens.
+		outcome.UsageSource = "upstream"
+		outcome.PromptTokens = agg.usage.PromptTokens
+		outcome.CompletionTokens = agg.usage.CompletionTokens
 	}
 	if len(agg.order) > 0 {
 		calls := make([]map[string]any, 0, len(agg.order))
@@ -311,6 +356,11 @@ func collectChatStream(body io.Reader, model string) (providers.ChatOutcome, err
 				return providers.ChatOutcome{}, err
 			}
 			outcome.ToolCalls = encoded
+			// tool_calls still derived from present tool payloads when upstream
+			// omitted finish or reported a plain-text stop.
+			if outcome.FinishReason == "" || outcome.FinishReason == "stop" {
+				outcome.FinishReason = "tool_calls"
+			}
 		}
 	}
 	return outcome, nil

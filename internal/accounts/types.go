@@ -43,6 +43,14 @@ type Account struct {
 	// not ready, quota) do not take this account out of rotation. Auth
 	// failures still cool down. Quota and floor filtering is unaffected.
 	NoCooldown bool `json:"no_cooldown"`
+	// AvailableStart / AvailableEnd are a daily HH:mm window. Both empty means
+	// always available. Cross-midnight windows use start > end (e.g. 22:00–06:00).
+	// The end minute is exclusive. AvailableTimezone is IANA (empty = process local).
+	// AvailableDays is comma-separated Go weekdays 0–6 (empty = every day).
+	AvailableStart    string `json:"available_start,omitempty"`
+	AvailableEnd      string `json:"available_end,omitempty"`
+	AvailableTimezone string `json:"available_timezone,omitempty"`
+	AvailableDays     string `json:"available_days,omitempty"`
 	// EnabledModels limits which catalog models this account may serve.
 	// ModelsRestricted reports whether the operator saved a list; an empty
 	// list then serves nothing, while an unset list serves the catalog.
@@ -115,6 +123,10 @@ type CreateAccount struct {
 	PercentFloor         *float64
 	DropSystemPrompt     *bool
 	NoCooldown           *bool
+	AvailableStart       string
+	AvailableEnd         string
+	AvailableTimezone    string
+	AvailableDays        string
 	WorkBuddyAutoCheckin *bool
 	WorkBuddyCheckinTime string
 	ProxyURL             string
@@ -137,10 +149,17 @@ type UpdateAccount struct {
 	// SetCreditFloor/SetPercentFloor let a caller explicitly clear an override
 	// (store NULL) while leaving PATCH fields absent untouched. Without these,
 	// a JSON null would be indistinguishable from an omitted field in *float64.
-	SetCreditFloor       bool
-	SetPercentFloor      bool
-	DropSystemPrompt     *bool
-	NoCooldown           *bool
+	SetCreditFloor    bool
+	SetPercentFloor   bool
+	DropSystemPrompt  *bool
+	NoCooldown        *bool
+	AvailableStart    *string
+	AvailableEnd      *string
+	AvailableTimezone *string
+	AvailableDays     *string
+	// SetAvailableWindow clears or replaces the schedule when true.
+	// Without it, omitted JSON fields leave the stored window untouched.
+	SetAvailableWindow   bool
 	WorkBuddyAutoCheckin *bool
 	WorkBuddyCheckinTime *string
 	ProxyURL             *string
@@ -168,10 +187,24 @@ type ImportAccount struct {
 	PercentFloor         *float64
 	DropSystemPrompt     *bool
 	NoCooldown           *bool
+	AvailableStart       string
+	AvailableEnd         string
+	AvailableTimezone    string
+	AvailableDays        string
 	WorkBuddyAutoCheckin *bool
 	WorkBuddyCheckinTime string
 	ProxyURL             string
 	Credential           NativeCredential
+}
+
+// LiveAccountMeta is the store-side slice of /api/live: identity and capacity
+// without quota JSON, credentials, or routing tables.
+type LiveAccountMeta struct {
+	ID          string
+	Name        string
+	Provider    string
+	Enabled     bool
+	MaxInFlight int
 }
 
 type AccountView struct {

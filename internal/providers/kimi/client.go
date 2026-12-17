@@ -78,12 +78,9 @@ type Client struct {
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 0,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		authHost: CNOAuthHost,
 		baseURL:  CNBaseURL,
 		catalogs: map[string]catalogCache{},

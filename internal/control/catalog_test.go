@@ -300,3 +300,37 @@ func TestCatalogMemoUsesGenerationBeforeSnapshot(t *testing.T) {
 		t.Fatalf("stale projection memoized under newer generation (count=%d)", n)
 	}
 }
+
+func TestCatalogModelContextWindowsUsesMemoIndex(t *testing.T) {
+	pool := []AccountModelAllow{{
+		AccountID: "acc",
+		Provider:  "qoder",
+		Region:    "global",
+		Catalog: []providers.ModelInfo{{
+			PublicModel: "glm-5.3", NativeModel: "glm-5.3",
+			Capabilities: providers.ModelCapabilities{ContextWindow: 128000, ContextWindowMax: 256000},
+		}},
+	}}
+	catalog := NewCatalog(
+		func() []AccountModelAllow { return pool },
+		nil,
+		func() uint64 { return 1 },
+	)
+	if _, err := catalog.Get(false, "", CatalogModeMerge); err != nil {
+		t.Fatal(err)
+	}
+	dev, max, ok := catalog.ModelContextWindows("glm-5.3")
+	if !ok || dev != 128000 || max != 256000 {
+		t.Fatalf("windows=%d/%d ok=%v", dev, max, ok)
+	}
+	if _, _, ok := catalog.ModelContextWindows("missing"); ok {
+		t.Fatal("unknown model must miss without inventing a window")
+	}
+	// Warm-memo miss must not rebuild: bump generation so the index is stale,
+	// then a cold Get should refresh and serve again.
+	catalog.Invalidate()
+	dev, max, ok = catalog.ModelContextWindows("glm-5.3")
+	if !ok || dev != 128000 || max != 256000 {
+		t.Fatalf("after invalidate windows=%d/%d ok=%v", dev, max, ok)
+	}
+}

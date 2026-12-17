@@ -1,0 +1,44 @@
+id: workbuddy
+label: WorkBuddy
+runtime: in_process
+auth:
+  type: oauth
+  login: browser
+dialect: openai_chat
+native_entries: [chat]
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: false
+  reasoning: true
+  model_catalog: true
+  usage: true
+  login: true
+  browser_login: true
+  pat_login: false
+  import_export: true
+regions:
+  - id: cn
+    label: CN
+    chat_base: https://www.workbuddy.cn
+    billing_base: https://www.workbuddy.cn
+    auth_base: https://www.workbuddy.cn
+    default_domain: codebuddy.cn
+  - id: global
+    label: Global
+    chat_base: https://www.workbuddy.ai
+    billing_base: https://www.workbuddy.ai
+    auth_base: https://www.workbuddy.ai
+    default_domain: workbuddy.ai
+default_region: cn
+catalog:
+  source: api
+  path: /v2/plugin/config
+transform_profile: strict
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - workbuddy-oauth-v1
+  - workbuddy-accounts

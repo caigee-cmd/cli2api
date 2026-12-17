@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 )
 
 // Child-process lifecycle. HOME/CLI/daemon spawn live in providers/qoder;
@@ -63,21 +62,22 @@ func (m *Manager) startAccount(ctx context.Context, account Account) error {
 		m.pool.Upsert(Item{
 			ID: account.ID, Provider: descriptor.ID, Region: account.ProviderRegion,
 			Runtime: string(descriptor.Runtime), DropSystemPrompt: account.DropSystemPrompt, NoCooldown: account.NoCooldown,
+			AvailableStart: account.AvailableStart, AvailableEnd: account.AvailableEnd,
+			AvailableTimezone: account.AvailableTimezone, AvailableDays: account.AvailableDays,
 			Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 			EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 			RuntimeState: "starting",
 		})
 		return nil
 	}
-	// Qoder PAT-backed accounts run fully in-process (chat signing, login,
-	// catalog, quota, checkin all live in internal/providers/qoder via the
-	// qauth Bridge). Skip the per-account Node+WASM worker spawn entirely:
-	// it was the unstable, resource-heavy path this account model replaces.
-	// Accounts still carrying the legacy qoder-native-v1 CLI blob (no PAT)
-	// fall through to the worker spawn so they keep working until the
-	// operator re-logs them with a PAT.
-	if descriptor.ID == "qoder" && m.accountHasPAT(ctx, account.ID) {
-		log.Printf("[qoder-pat] account %s: in-process path (PAT stored), skipping worker spawn", account.ID)
+	// Providers that keep a legacy child-process worker can declare a stored
+	// credential format that runs fully in-process instead (Qoder PAT accounts
+	// signing/fetching through the adapter). Skip the per-account Node+WASM
+	// worker spawn for those accounts; legacy blobs fall through to the worker
+	// path until the operator re-logs them.
+	worker := m.workerRuntimeFor(descriptor.ID)
+	if worker != nil && m.accountUsesInProcessCredential(ctx, account.ID, worker) {
+		log.Printf("[%s] account %s: in-process credential stored, skipping worker spawn", descriptor.ID, account.ID)
 		if m.runCtx.Err() != nil {
 			return errManagerClosed
 		}
@@ -85,6 +85,8 @@ func (m *Manager) startAccount(ctx context.Context, account Account) error {
 		m.pool.Upsert(Item{
 			ID: account.ID, Provider: descriptor.ID, Region: account.ProviderRegion,
 			Runtime: string(providers.RuntimeInProcess), DropSystemPrompt: account.DropSystemPrompt, NoCooldown: account.NoCooldown,
+			AvailableStart: account.AvailableStart, AvailableEnd: account.AvailableEnd,
+			AvailableTimezone: account.AvailableTimezone, AvailableDays: account.AvailableDays,
 			Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 			EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 			Ready: &ready, RuntimeState: "ready",
@@ -107,13 +109,18 @@ func (m *Manager) startAccount(ctx context.Context, account Account) error {
 	m.pool.Upsert(Item{
 		ID: account.ID, Provider: descriptor.ID, Region: account.ProviderRegion,
 		Runtime: string(descriptor.Runtime), NoCooldown: account.NoCooldown,
+		AvailableStart: account.AvailableStart, AvailableEnd: account.AvailableEnd,
+		AvailableTimezone: account.AvailableTimezone, AvailableDays: account.AvailableDays,
 		Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 		EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 		Ready: &notReady, RuntimeState: "starting",
 	})
 
+	if worker == nil {
+		return fmt.Errorf("start account %s: no child-process worker runtime registered", account.ID)
+	}
 	home := filepath.Join(m.config.DataDir, "runtime", account.ID)
-	if err := qoder.MaterializeHome(ctx, m.store, account, home); err != nil {
+	if err := worker.MaterializeHome(ctx, nativeCredentialStore{store: m.store}, account.ID, account.ProviderRegion, home); err != nil {
 		return err
 	}
 	process, err := m.starter.Start(ctx, account, home, port)
@@ -137,6 +144,8 @@ func (m *Manager) startAccount(ctx context.Context, account Account) error {
 	m.pool.Upsert(Item{
 		ID: account.ID, URL: process.URL(), Provider: descriptor.ID,
 		Region: account.ProviderRegion, Runtime: string(descriptor.Runtime), Restarts: restarts, NoCooldown: account.NoCooldown,
+		AvailableStart: account.AvailableStart, AvailableEnd: account.AvailableEnd,
+		AvailableTimezone: account.AvailableTimezone, AvailableDays: account.AvailableDays,
 		Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 		EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 		Ready: &notReady, RuntimeState: "starting",
@@ -149,32 +158,25 @@ type ExecStarter struct {
 	mu sync.Mutex
 	// Config is initial configuration; after first use access it through methods.
 	Config ManagerConfig
-	inner  *qoder.Starter
+	inner  providers.WorkerStarter
 }
 
 func NewExecStarter(config ManagerConfig) *ExecStarter {
-	return &ExecStarter{Config: config, inner: &qoder.Starter{Config: starterConfig(config)}}
+	s := &ExecStarter{Config: config}
+	if worker := providers.DefaultWorkerRuntime(); worker != nil {
+		s.inner = worker.NewWorkerStarter(workerStartConfig(config))
+	}
+	return s
 }
 
 // ensureInnerLocked is called with s.mu held.
-func (s *ExecStarter) ensureInnerLocked() *qoder.Starter {
+func (s *ExecStarter) ensureInnerLocked() providers.WorkerStarter {
 	if s.inner == nil {
-		s.inner = &qoder.Starter{Config: starterConfig(s.Config)}
+		if worker := providers.DefaultWorkerRuntime(); worker != nil {
+			s.inner = worker.NewWorkerStarter(workerStartConfig(s.Config))
+		}
 	}
 	return s.inner
-}
-
-func starterConfig(config ManagerConfig) qoder.StarterConfig {
-	return qoder.StarterConfig{
-		NodeBinary:     config.NodeBinary,
-		DaemonPath:     config.DaemonPath,
-		QoderCLIPath:   config.QoderCLIPath,
-		QoderCNCLIPath: config.QoderCNCLIPath,
-		TemplatePath:   config.TemplatePath,
-		ProxyAPIKey:    config.ProxyAPIKey,
-		ProxyURL:       config.ProxyURL,
-		MaxLogWriters:  config.MaxLogWriters,
-	}
 }
 
 func (s *ExecStarter) ConfigSnapshot() ManagerConfig {
@@ -192,8 +194,10 @@ func (s *ExecStarter) SetProxyURL(value string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ensureInnerLocked().SetProxyURL(value)
 	s.Config.ProxyURL = strings.TrimSpace(value)
+	if inner := s.ensureInnerLocked(); inner != nil {
+		inner.SetProxyURL(value)
+	}
 }
 
 func (s *ExecStarter) SetProxyAPIKey(value string) {
@@ -202,8 +206,10 @@ func (s *ExecStarter) SetProxyAPIKey(value string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ensureInnerLocked().SetProxyAPIKey(value)
 	s.Config.ProxyAPIKey = value
+	if inner := s.ensureInnerLocked(); inner != nil {
+		inner.SetProxyAPIKey(value)
+	}
 }
 
 func (s *ExecStarter) Start(ctx context.Context, account Account, home string, port int) (ManagedProcess, error) {
@@ -213,15 +219,30 @@ func (s *ExecStarter) Start(ctx context.Context, account Account, home string, p
 	s.mu.Lock()
 	inner := s.ensureInnerLocked()
 	s.mu.Unlock()
-	return inner.Start(ctx, account, home, port)
+	if inner == nil {
+		return nil, fmt.Errorf("no child-process worker runtime registered")
+	}
+	process, err := inner.Start(ctx, workerAccount(account), home, port)
+	if err != nil {
+		return nil, err
+	}
+	return process, nil
 }
 
 func StarterEnv(config ManagerConfig, account Account, home string, port int) ([]string, error) {
-	return qoder.StarterEnv(starterConfig(config), account, home, port)
+	worker := providers.DefaultWorkerRuntime()
+	if worker == nil {
+		return nil, fmt.Errorf("no child-process worker runtime registered")
+	}
+	return worker.StarterEnv(workerStartConfig(config), workerAccount(account), home, port)
 }
 
 func QoderRuntimeSpec(cfg ManagerConfig, account Account, home string) (cliPath, site, configDir, configEnv string, err error) {
-	spec, err := qoder.RuntimeSpec(cfg.QoderCLIPath, cfg.QoderCNCLIPath, account.ProviderRegion, home)
+	worker := providers.DefaultWorkerRuntime()
+	if worker == nil {
+		return "", "", "", "", fmt.Errorf("no child-process worker runtime registered")
+	}
+	spec, err := worker.RuntimePaths(workerStartConfig(cfg), account.ProviderRegion, home)
 	if err != nil {
 		return "", "", "", "", err
 	}
@@ -298,8 +319,12 @@ func (m *Manager) SyncCredential(ctx context.Context, id, authType string) error
 	if err != nil {
 		return err
 	}
+	worker := m.workerRuntimeFor(account.Provider)
+	if worker == nil {
+		return fmt.Errorf("sync credential account %s: no child-process worker runtime registered", id)
+	}
 	home := filepath.Join(m.config.DataDir, "runtime", id)
-	return qoder.SyncCredential(ctx, m.store, account, home, authType)
+	return worker.SyncCredential(ctx, nativeCredentialStore{store: m.store}, account.ID, account.ProviderRegion, home, authType)
 }
 
 func (m *Manager) stopAccount(id string) error {
@@ -319,19 +344,22 @@ func (m *Manager) AccountURL(id string) (string, bool) {
 	return item.URL, ok
 }
 
-// accountHasPAT reports whether a Qoder account has a stored
-// qoder-pat-v1 credential payload. PAT-backed accounts skip the worker spawn
-// and run fully in-process; accounts without a PAT (legacy CLI blob) keep
-// the worker path until the operator re-logs them with a PAT. A transient
-// store error is treated as "no PAT" so the worker spawns and serves as a
-// fallback, matching the legacy behaviour.
-func (m *Manager) accountHasPAT(ctx context.Context, id string) bool {
-	if m == nil || m.store == nil {
+// accountUsesInProcessCredential reports whether the provider's worker seam
+// declares a stored credential format that should run fully in-process
+// instead of spawning a worker (for example Qoder's qoder-pat-v1 payload). A
+// transient store error is treated as "no" so the worker spawns and serves as
+// a fallback, matching the legacy behaviour.
+func (m *Manager) accountUsesInProcessCredential(ctx context.Context, id string, worker providers.WorkerRuntime) bool {
+	if m == nil || m.store == nil || worker == nil {
 		return false
 	}
-	format, payload, err := m.store.LoadCredentialPayload(ctx, id)
+	format := worker.InProcessCredentialFormat()
+	if format == "" {
+		return false
+	}
+	storedFormat, payload, err := m.store.LoadCredentialPayload(ctx, id)
 	if err != nil {
 		return false
 	}
-	return format == "qoder-pat-v1" && len(payload) > 0
+	return storedFormat == format && len(payload) > 0
 }

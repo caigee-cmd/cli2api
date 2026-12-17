@@ -5,20 +5,30 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
-const (
-	defaultMaxTokens      = 32000
-	defaultMaxInputTokens = 180000
-)
+const defaultMaxInputTokens = 180000
+
+// qwenMaxInputTokens keeps the desktop protocol field. Prefer an explicit
+// client MaxInputTokens; otherwise fill the protocol-required window and log.
+func qwenMaxInputTokens(req translate.ChatRequest) int {
+	if n, ok := rawNumber(req.MaxInputTokens); ok && n > 0 {
+		return n
+	}
+	policy.LogInvent("qwenwork", "max_input_tokens", "protocol_required", "180000")
+	return defaultMaxInputTokens
+}
 
 // buildChatBody is the plaintext agent_chat_generation document the QwenWork
 // desktop sends. System and developer turns are lifted into "system"; the
 // remaining turns go upstream unchanged, so multi-turn history is carried by
 // the caller on every request. maxOutput is the catalog output limit (0 when
-// unknown); max_tokens never exceeds it.
-func buildChatBody(req translate.ChatRequest, modelKey string, maxOutput int) map[string]any {
+// unknown); max_tokens never exceeds it. knownCaps is false when the catalog
+// entry is missing — is_vl is then omitted rather than invented.
+func buildChatBody(req translate.ChatRequest, modelKey string, maxOutput int, caps providers.ModelCapabilities, knownCaps bool) map[string]any {
 	var systemParts []string
 	messages := make([]map[string]any, 0, len(req.Messages))
 	lastUser := ""
@@ -52,27 +62,50 @@ func buildChatBody(req translate.ChatRequest, modelKey string, maxOutput int) ma
 	}
 	systemText := strings.Join(systemParts, "\n\n")
 
-	maxTokens := defaultMaxTokens
+	parameters := map[string]any{}
+	maxTokens := 0
 	if n, ok := rawNumber(req.MaxCompletionTokens); ok && n > 0 {
 		maxTokens = n
 	} else if n, ok := rawNumber(req.MaxTokens); ok && n > 0 {
 		maxTokens = n
 	}
-	if maxOutput > 0 && maxTokens > maxOutput {
-		maxTokens = maxOutput
+	if maxTokens > 0 {
+		if maxOutput > 0 && maxTokens > maxOutput {
+			maxTokens = maxOutput
+		}
+		parameters["max_tokens"] = maxTokens
 	}
-	parameters := map[string]any{"max_tokens": maxTokens}
 	copyRaw(parameters, "temperature", req.Temperature)
 	copyRaw(parameters, "top_p", req.TopP)
 	copyRaw(parameters, "stop", req.Stop)
 
-	tools := rawOrEmpty(req.Tools)
-	if strings.Trim(string(bytes.TrimSpace(req.ToolChoice)), `"`) == "none" {
-		tools = []any{}
+	// Pass-through: omit tools when the client omitted them, sent null/[],
+	// or chose tool_choice=none. Do not invent an empty tools:[] array.
+	var tools any
+	if strings.Trim(string(bytes.TrimSpace(req.ToolChoice)), `"`) != "none" {
+		tools = nonEmptyTools(req.Tools)
+	}
+
+	modelConfig := map[string]any{
+		"key": modelKey, "display_name": modelKey, "model": "", "format": "openai",
+		"api_key": "", "url": "",
+		"source": "system", "max_input_tokens": qwenMaxInputTokens(req),
+	}
+	modelCfgExtra := map[string]any{"key": modelKey}
+	// Pass-through: is_reasoning is only set from an explicit client intent.
+	// Catalog Reasoning ads must not invent true/false onto omit.
+	if flag := qwenIsReasoning(req); flag != nil {
+		modelConfig["is_reasoning"] = *flag
+		modelCfgExtra["is_reasoning"] = *flag
+	}
+	// is_vl is a catalog capability (not a client chat param). Omit when the
+	// catalog entry is unknown rather than inventing true for every model.
+	if knownCaps {
+		modelConfig["is_vl"] = caps.Images
 	}
 
 	requestID := newID()
-	return map[string]any{
+	body := map[string]any{
 		"request_id":     requestID,
 		"request_set_id": requestID,
 		"chat_record_id": requestID,
@@ -84,7 +117,7 @@ func buildChatBody(req translate.ChatRequest, modelKey string, maxOutput int) ma
 			"features": []any{},
 			"extra": map[string]any{
 				"context":         []any{},
-				"modelConfig":     map[string]any{"key": modelKey, "is_reasoning": false},
+				"modelConfig":     modelCfgExtra,
 				"originalContent": lastUser,
 			},
 			"chatPrompt": "",
@@ -98,20 +131,30 @@ func buildChatBody(req translate.ChatRequest, modelKey string, maxOutput int) ma
 		"task_id":          "common",
 		"session_type":     businessProduct,
 		"aliyun_user_type": "",
-		"model_config": map[string]any{
-			"key": modelKey, "display_name": modelKey, "model": "", "format": "openai",
-			"is_vl": true, "is_reasoning": false, "api_key": "", "url": "",
-			"source": "system", "max_input_tokens": defaultMaxInputTokens,
-		},
-		"system":     systemText,
-		"messages":   messages,
-		"tools":      tools,
-		"parameters": parameters,
+		"model_config":     modelConfig,
+		"system":           systemText,
+		"messages":         messages,
+		"parameters":       parameters,
 		"business": map[string]any{
 			"product": businessProduct, "type": businessType, "version": "1",
 			"feature_switches": map[string]any{},
 		},
 	}
+	if tools != nil {
+		body["tools"] = tools
+	}
+	return body
+}
+
+// qwenIsReasoning returns a wire flag only when the client sent an explicit
+// thinking intent. Nil means omit (pass-through).
+func qwenIsReasoning(req translate.ChatRequest) *bool {
+	intent := providers.ParseReasoningIntent(req)
+	if intent.Level == "" && !intent.Disabled {
+		return nil
+	}
+	on := intent.Level != "" && intent.Level != "none"
+	return &on
 }
 
 // normalizeMessageContent sends "" instead of null for an assistant turn that
@@ -142,10 +185,12 @@ func copyRaw(dst map[string]any, key string, raw json.RawMessage) {
 	dst[key] = json.RawMessage(raw)
 }
 
-func rawOrEmpty(raw json.RawMessage) any {
+// nonEmptyTools returns the client tools payload when it declares at least one
+// entry. Omitted, null, and empty arrays are treated as absent (pass-through).
+func nonEmptyTools(raw json.RawMessage) any {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return []any{}
+	if len(trimmed) == 0 || string(trimmed) == "null" || string(trimmed) == "[]" {
+		return nil
 	}
 	return json.RawMessage(raw)
 }

@@ -110,6 +110,48 @@ func TestStreamSameToolTwiceStaysSeparate(t *testing.T) {
 	}
 }
 
+func TestFrameMentionsOpenAIToolArgs(t *testing.T) {
+	cases := []struct {
+		name string
+		data string
+		want bool
+	}{
+		{"content only", `{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}`, false},
+		{"reasoning only", `{"choices":[{"delta":{"reasoning_content":"think"},"finish_reason":null}]}`, false},
+		{"tool_calls", `{"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}`, true},
+		{"arguments fragment", `{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{"}}]}}]}`, true},
+		{"finish stop", `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, true},
+		{"finish spaced", `{"choices":[{"delta":{},"finish_reason": "tool_calls"}]}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := frameMentionsOpenAIToolArgs(tc.data); got != tc.want {
+				t.Fatalf("frameMentionsOpenAIToolArgs(%q)=%v want %v", tc.data, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRelayOpenAIStreamKeepsContentFramesVerbatim(t *testing.T) {
+	// Content deltas must stay byte-for-byte even when a tool-name map is
+	// present: decode/remarsal only runs for tool_calls / arguments / finish.
+	content := `data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`
+	body := content + "\n\n" +
+		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	recorder := httptest.NewRecorder()
+	stats, err := RelayOpenAIStreamWithToolNames(recorder, strings.NewReader(body), map[string]string{"safe_name": "raw.name"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.FirstTokenAt == nil || !stats.SawDone {
+		t.Fatalf("stats=%+v", stats)
+	}
+	if !strings.Contains(recorder.Body.String(), content) {
+		t.Fatalf("content frame must stay verbatim:\n%s", recorder.Body.String())
+	}
+}
+
 func TestRelayOpenAIStreamNormalizesFragmentedToolArguments(t *testing.T) {
 	body := strings.Join([]string{
 		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":"}}]}}]}`,

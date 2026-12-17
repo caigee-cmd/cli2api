@@ -45,7 +45,7 @@ var (
 	cachedLevels  map[string][]string
 	cachedAt      time.Time
 
-	catalogHTTPClient = &http.Client{Timeout: 20 * time.Second}
+	catalogHTTPClient = providers.NewHTTPClient(20 * time.Second)
 )
 
 func ClearCatalog() {

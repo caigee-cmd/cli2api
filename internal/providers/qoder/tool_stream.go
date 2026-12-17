@@ -259,8 +259,8 @@ func rewriteToolTagFrames(w io.Writer, src io.Reader, allowed map[string]struct{
 		}
 	}
 	if !finished {
-		// writeOpenAIChunks salvages missing finish only when upstream never
-		// sent one; nothing else to emit here.
+		// writeOpenAIChunks salvages tool_calls when tools were present and
+		// upstream never sent a finish; it does not invent finish_reason "stop".
 	}
 	return nil
 }

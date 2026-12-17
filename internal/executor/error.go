@@ -97,9 +97,12 @@ func ClassifyError(err error) Classified {
 	// the upstream stopped answering while the client is still waiting. Keep
 	// distinct codes for diagnosis and fail over for both.
 	if errors.Is(err, providers.ErrStreamIdle) {
+		// Local stream guard: fail over without parking the seat. Adaptive
+		// still records the miss; inventing a cooldown would look like an
+		// upstream rate limit the official API never returned.
 		return Classified{
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
-			Failover: true, Cooldown: 5 * time.Second, RetryAfter: 5 * time.Second,
+			Failover: true, Cooldown: 0, RetryAfter: 5 * time.Second,
 			Code: "stream_idle_timeout", Message: err.Error(),
 			Source: CooldownSourceGateway,
 		}
@@ -107,19 +110,18 @@ func ClassifyError(err error) Classified {
 	if errors.Is(err, providers.ErrNonStreamTimeout) {
 		return Classified{
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
-			Failover: true, Cooldown: 5 * time.Second, RetryAfter: 5 * time.Second,
+			Failover: true, Cooldown: 0, RetryAfter: 5 * time.Second,
 			Code: "nonstream_timeout", Message: err.Error(),
 			Source: CooldownSourceGateway,
 		}
 	}
 	// A streaming first-byte timeout is an upstream hang, not a client cancel:
-	// the parent request is still alive, the upstream just never answered. Cool
-	// the account briefly and fail over so the next eligible account serves the
-	// turn instead of hanging until the client gives up.
+	// the parent request is still alive, the upstream just never answered.
+	// Fail over without parking the seat so sibling models keep serving.
 	if errors.Is(err, providers.ErrFirstByteTimeout) {
 		return Classified{
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
-			Failover: true, Cooldown: 10 * time.Second, RetryAfter: 10 * time.Second,
+			Failover: true, Cooldown: 0, RetryAfter: 10 * time.Second,
 			Code: "first_byte_timeout", Message: err.Error(),
 			Source: CooldownSourceGateway,
 		}

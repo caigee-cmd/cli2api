@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "qoder", "live": false, "body": {"model": "qoder-m5", "messages": [{"role": "user", "content": "hi-621"}], "stream": false}}

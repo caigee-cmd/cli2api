@@ -43,6 +43,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/caigee-cmd/cli2api/internal/providers"
+	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/google/uuid"
 )
 
@@ -410,6 +412,10 @@ func (e *AuthError) Error() string {
 	return s
 }
 
+// AuthFailure marks gateway 401/403 so runtime can call providers.IsAuthFailure
+// without importing qoder/qauth.
+func (e *AuthError) AuthFailure() bool { return e != nil }
+
 // --- Gateway busy (queue/concurrency) errors ---
 
 // errBodyCap bounds how much of an upstream error response is read for
@@ -701,6 +707,44 @@ func commonHeaders(machineID, machineToken, machineType, date, sig string) http.
 	return h
 }
 
+type proxyContextKey struct{}
+
+// WithProxyURL attaches an Effective proxy setting for egress HTTP in this package.
+func WithProxyURL(ctx context.Context, raw string) context.Context {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, proxyContextKey{}, raw)
+}
+
+func proxyURLFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	raw, _ := ctx.Value(proxyContextKey{}).(string)
+	return strings.TrimSpace(raw)
+}
+
+var egressTransports proxyutil.TransportCache
+
+// HTTPClient returns a short-lived client. When ctx carries WithProxyURL, the
+// transport comes from TransportCache (Effective account/global proxy).
+func HTTPClient(ctx context.Context, timeout time.Duration) *http.Client {
+	client := providers.NewHTTPClient(timeout)
+	raw := proxyURLFrom(ctx)
+	if raw == "" {
+		return client
+	}
+	transport, err := egressTransports.Get(raw)
+	if err != nil || transport == nil {
+		return client
+	}
+	cloned := *client
+	cloned.Transport = transport
+	return &cloned
+}
+
 func postEncoded(ctx context.Context, urlStr string, obj interface{}, machineID, machineToken, machineType string) (map[string]interface{}, error) {
 	date := CurrentDate()
 	sig := Sign(date)
@@ -718,7 +762,7 @@ func postEncoded(ctx context.Context, urlStr string, obj interface{}, machineID,
 	}
 	req.Header = headers
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := HTTPClient(ctx, 15*time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -921,7 +965,7 @@ func FetchQuotaUsage(ctx context.Context, bearer string, region *RegionConfig) (
 
 	started := time.Now()
 	log.Printf("[auth] OpenAPI request: method=GET url=%s headers={Accept: application/json, Authorization: Bearer [REDACTED]} body=<empty>", urlStr)
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	resp, err := HTTPClient(ctx, 15*time.Second).Do(req)
 	if err != nil {
 		log.Printf("[auth] OpenAPI request failed: method=GET url=%s duration=%s error=%v", urlStr, time.Since(started), err)
 		return nil, err
@@ -1016,7 +1060,7 @@ func openAPITokenRequest(ctx context.Context, urlStr string, payload interface{}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "qoder/"+openAPIUserAgentVersion)
 
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	resp, err := HTTPClient(ctx, 15*time.Second).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1174,7 +1218,7 @@ func call(ctx context.Context, sess *SessionContext, method, fullURL string, jso
 	}
 	req.Header = headers
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := HTTPClient(ctx, 30*time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -1252,7 +1296,7 @@ func SetStreamTimeouts(header, idle time.Duration) {
 	// connection pool from the short-request clients, and lets the header
 	// timeout change without touching them. ResponseHeaderTimeout is the
 	// only deadline: a Client.Timeout here would truncate long generations.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := providers.CloneSharedTransport()
 	transport.ResponseHeaderTimeout = t.Header
 	streamClientVal.Store(&http.Client{Transport: transport})
 	streamTimeoutsVal.Store(&t)
@@ -1422,7 +1466,17 @@ func OpenStreamLines(ctx context.Context, sess *SessionContext, fullURL string, 
 	}
 	req.Header = headers
 
-	resp, err := streamClientVal.Load().Do(req)
+	client := streamClientVal.Load()
+	if raw := proxyURLFrom(ctx); raw != "" {
+		if transport, err := egressTransports.Get(raw); err == nil && transport != nil {
+			cloned := *client
+			tr := transport.Clone()
+			tr.ResponseHeaderTimeout = CurrentStreamTimeouts().Header
+			cloned.Transport = tr
+			client = &cloned
+		}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

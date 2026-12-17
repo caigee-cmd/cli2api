@@ -345,6 +345,25 @@ export function AccountCard({
               <Chip size="sm" variant="soft" color={stateColor}>{stateCopy}</Chip>
             )}
           </span>
+          {account.available_start && account.available_end ? (
+            <Tooltip>
+              <Tooltip.Trigger>
+                <span className="inline-flex cursor-help">
+                  <Chip size="sm" variant="soft">{account.available_start}–{account.available_end}</Chip>
+                </span>
+              </Tooltip.Trigger>
+              <Tooltip.Content>
+                <div className="space-y-1 text-caption">
+                  <div className="font-medium">{t('availableWindowLabel')}</div>
+                  <div>{account.available_start}–{account.available_end}</div>
+                  {account.available_timezone ? <div>{t('availableTimezone')}: {account.available_timezone}</div> : <div>{t('availableTimezoneLocal')}</div>}
+                  {account.available_days ? <div>{t('availableDays')}: {account.available_days}</div> : <div>{t('availableDaysEvery')}</div>}
+                </div>
+              </Tooltip.Content>
+            </Tooltip>
+          ) : account.available_days || account.available_timezone ? (
+            <Chip size="sm" variant="soft">{t('availableScheduleSet')}</Chip>
+          ) : null}
           {modelCooldowns.length && state !== 'cooling' ? (
             // 点击「部分模型冷却」标签直接展开卡片底部的「冷却中的模型」区块，
             // 不用再绕「更多」菜单；再点一次收起。保留 hover Tooltip 预览。

@@ -1,0 +1,149 @@
+// Package providerspec is the declarative Provider Spec (D13): data that
+// describes a supplier. Built-in adapters embed YAML; custom endpoints store
+// the same shape in SQLite. Hooks stay in code; Spec never invents outbound
+// chat parameters (pass-through / ClientParams only).
+package providerspec
+
+import (
+	"fmt"
+	"strings"
+)
+
+// AuthType mirrors providers.AuthType without importing adapters.
+type AuthType string
+
+const (
+	AuthNone   AuthType = "none"
+	AuthOAuth  AuthType = "oauth"
+	AuthPAT    AuthType = "pat"
+	AuthNative AuthType = "native"
+)
+
+// RuntimeKind mirrors providers.RuntimeKind.
+type RuntimeKind string
+
+const (
+	RuntimeInProcess    RuntimeKind = "in_process"
+	RuntimeChildProcess RuntimeKind = "child_process"
+)
+
+// Dialect is the upstream wire format.
+type Dialect string
+
+const (
+	DialectOpenAIChat Dialect = "openai_chat"
+	DialectAnthropic  Dialect = "anthropic"
+	DialectResponses  Dialect = "responses"
+	DialectCOSY       Dialect = "cosy"
+	DialectAuto       Dialect = "auto"
+)
+
+// CatalogSource is how the model list is obtained.
+type CatalogSource string
+
+const (
+	CatalogAPI    CatalogSource = "api"
+	CatalogStatic CatalogSource = "static"
+	CatalogManual CatalogSource = "manual"
+)
+
+// QuotaProbe is how credits/usage are read.
+type QuotaProbe string
+
+const (
+	QuotaAPI    QuotaProbe = "api"
+	QuotaScript QuotaProbe = "script"
+	QuotaNone   QuotaProbe = "none"
+)
+
+// TransformProfile selects a named policy profile (none/compat/strict).
+type TransformProfile string
+
+const (
+	ProfileNone   TransformProfile = "none"
+	ProfileCompat TransformProfile = "compat"
+	ProfileStrict TransformProfile = "strict"
+)
+
+// Spec is one provider's declarative surface.
+type Spec struct {
+	ID                string           `yaml:"id" json:"id"`
+	Label             string           `yaml:"label" json:"label"`
+	Runtime           RuntimeKind      `yaml:"runtime" json:"runtime"`
+	Auth              AuthBlock        `yaml:"auth" json:"auth"`
+	Dialect           Dialect          `yaml:"dialect" json:"dialect"`
+	NativeEntries     []string         `yaml:"native_entries" json:"native_entries,omitempty"`
+	Capabilities      Capabilities     `yaml:"capabilities" json:"capabilities"`
+	Regions           []Region         `yaml:"regions" json:"regions"`
+	DefaultRegion     string           `yaml:"default_region" json:"default_region"`
+	Catalog           CatalogBlock     `yaml:"catalog" json:"catalog"`
+	TransformProfile  TransformProfile `yaml:"transform_profile" json:"transform_profile"`
+	Quota             QuotaBlock       `yaml:"quota" json:"quota"`
+	ErrorMap          string           `yaml:"error_map" json:"error_map"`
+	CredentialFormats []string         `yaml:"credential_formats" json:"credential_formats"`
+}
+
+type AuthBlock struct {
+	Type  AuthType `yaml:"type" json:"type"`
+	Login string   `yaml:"login" json:"login"` // browser | device_code | paste | none
+}
+
+type Capabilities struct {
+	Chat         bool `yaml:"chat" json:"chat"`
+	Stream       bool `yaml:"stream" json:"stream"`
+	Tools        bool `yaml:"tools" json:"tools"`
+	Images       bool `yaml:"images" json:"images"`
+	Reasoning    bool `yaml:"reasoning" json:"reasoning"`
+	ModelCatalog bool `yaml:"model_catalog" json:"model_catalog"`
+	Usage        bool `yaml:"usage" json:"usage"`
+	Login        bool `yaml:"login" json:"login"`
+	BrowserLogin bool `yaml:"browser_login" json:"browser_login"`
+	PATLogin     bool `yaml:"pat_login" json:"pat_login"`
+	ImportExport bool `yaml:"import_export" json:"import_export"`
+}
+
+type Region struct {
+	ID            string `yaml:"id" json:"id"`
+	Label         string `yaml:"label" json:"label"`
+	ChatBase      string `yaml:"chat_base" json:"chat_base,omitempty"`
+	BillingBase   string `yaml:"billing_base" json:"billing_base,omitempty"`
+	AuthBase      string `yaml:"auth_base" json:"auth_base,omitempty"`
+	DefaultDomain string `yaml:"default_domain" json:"default_domain,omitempty"`
+}
+
+type CatalogBlock struct {
+	Source CatalogSource `yaml:"source" json:"source"`
+	Path   string        `yaml:"path" json:"path,omitempty"`
+}
+
+type QuotaBlock struct {
+	Probe QuotaProbe `yaml:"probe" json:"probe"`
+}
+
+// Validate checks required Spec fields.
+func (s Spec) Validate() error {
+	if strings.TrimSpace(s.ID) == "" {
+		return fmt.Errorf("spec.id is required")
+	}
+	if strings.TrimSpace(s.Label) == "" {
+		return fmt.Errorf("spec.label is required")
+	}
+	if s.Runtime == "" {
+		return fmt.Errorf("spec.runtime is required")
+	}
+	if s.Dialect == "" {
+		return fmt.Errorf("spec.dialect is required")
+	}
+	if len(s.Regions) == 0 {
+		return fmt.Errorf("spec.regions must be non-empty")
+	}
+	if s.TransformProfile == "" {
+		return fmt.Errorf("spec.transform_profile is required")
+	}
+	switch s.TransformProfile {
+	case ProfileNone, ProfileCompat, ProfileStrict:
+	default:
+		return fmt.Errorf("spec.transform_profile %q unknown", s.TransformProfile)
+	}
+	return nil
+}

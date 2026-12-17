@@ -43,8 +43,9 @@ func applySoloChatFields(obj map[string]any, req translate.ChatRequest, maxMode 
 	} else {
 		level = requestedReasoningLevel(req)
 		if level == "" {
-			level = storedLevel
+			level = providers.LockedReasoningDefault(caps)
 		}
+		_ = storedLevel // pass-through: console stored effort is not invented
 		level = clampReasoningLevel(level, caps)
 	}
 	if level == "" || level == "none" {
@@ -96,7 +97,8 @@ func resolvedReasoningLevel(req translate.ChatRequest, storedLevel string, caps 
 	}
 	level := requestedReasoningLevel(req)
 	if level == "" {
-		level = storedLevel
+		level = providers.LockedReasoningDefault(caps)
 	}
+	_ = storedLevel
 	return clampReasoningLevel(level, caps)
 }

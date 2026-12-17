@@ -12,8 +12,8 @@ func TestDefaultAccountPolicyValues(t *testing.T) {
 	if DefaultPriorityValue(0) != DefaultPriority || DefaultPriorityValue(80) != 80 {
 		t.Fatal("priority defaults to 50 unless set")
 	}
-	if !DefaultDropSystemPrompt("workbuddy", nil) {
-		t.Fatal("drop system prompt defaults on")
+	if DefaultDropSystemPrompt("workbuddy", nil) {
+		t.Fatal("drop system prompt defaults off (pass-through)")
 	}
 	if DefaultDropSystemPrompt("trae", nil) {
 		t.Fatal("trae must keep caller system prompts by default")

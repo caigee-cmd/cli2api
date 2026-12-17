@@ -103,80 +103,86 @@ type LiveSnapshot struct {
 	Occupancy []LiveJob `json:"occupancy,omitempty"`
 }
 
-// buildLiveSnapshot sums in-flight over all accounts and capacity (the
-// effective max_inflight, default 4) over enabled accounts only, then
-// projects workers / rate_limits / sticky for the Overview card. It is a
-// read-only console projection: Classify→Pool write path is untouched.
-func buildLiveSnapshot(views []accounts.AccountView, rpm int, sticky executor.SessionAffinityStats, now time.Time) LiveSnapshot {
+// buildLiveSnapshotFromMeta joins thin store rows with one pool LiveSlots
+// snapshot and projects the Overview live card. It keeps time.Time values
+// from the pool (no RFC3339 format→parse round-trip) and never builds the
+// heavier AccountView used by the accounts list.
+func buildLiveSnapshotFromMeta(metas []accounts.LiveAccountMeta, slots map[string]executor.LiveSlot, rpm int, sticky executor.SessionAffinityStats, now time.Time) LiveSnapshot {
 	out := LiveSnapshot{
 		Time:       now.Format(time.RFC3339),
 		RPM:        rpm,
-		Accounts:   make([]LiveAccount, 0, len(views)),
-		Workers:    make([]LiveWorker, 0, len(views)),
+		Accounts:   make([]LiveAccount, 0, len(metas)),
+		Workers:    make([]LiveWorker, 0, len(metas)),
 		RateLimits: make([]LiveRateLimit, 0),
 		Queue:      make([]LiveJob, 0),
 		Occupancy:  make([]LiveJob, 0),
 		Sticky:     sticky,
 	}
-	for _, v := range views {
-		maxInFlight := accounts.DefaultMaxInFlightValue(v.MaxInFlight)
-		out.InFlight += v.InFlight
-		if v.Enabled {
+	for _, meta := range metas {
+		maxInFlight := accounts.DefaultMaxInFlightValue(meta.MaxInFlight)
+		slot := slots[meta.ID]
+		out.InFlight += slot.InFlight
+		if meta.Enabled {
 			out.Capacity += maxInFlight
 		}
 		out.Accounts = append(out.Accounts, LiveAccount{
-			ID: v.ID, InFlight: v.InFlight, MaxInFlight: maxInFlight, Enabled: v.Enabled,
+			ID: meta.ID, InFlight: slot.InFlight, MaxInFlight: maxInFlight, Enabled: meta.Enabled,
 		})
 
-		name := strings.TrimSpace(v.Name)
+		name := strings.TrimSpace(meta.Name)
 		if name == "" {
-			name = v.ID
+			name = meta.ID
 		}
-		accountLimited := cooldownActive(v.DownUntil, now)
+		accountLimited := cooldownActiveTime(slot.DownUntil, now)
 		modelLimited := false
-		for model, until := range v.ModelCooldowns {
-			if !cooldownActive(until, now) {
+		for model, until := range slot.ModelDownUntil {
+			if !cooldownActiveTime(until, now) {
 				continue
 			}
 			modelLimited = true
-			remaining := remainingMs(until, now)
+			untilStr := until.UTC().Format(time.RFC3339)
 			label := name
 			if model != "" {
 				label = fmt.Sprintf("%s · %s", name, model)
 			}
 			out.RateLimits = append(out.RateLimits, LiveRateLimit{
-				ID:          fmt.Sprintf("%s:%s", v.ID, model),
+				ID:          fmt.Sprintf("%s:%s", meta.ID, model),
 				Label:       label,
-				AccountID:   v.ID,
+				AccountID:   meta.ID,
 				Model:       model,
-				Until:       until,
-				RemainingMs: remaining,
+				Until:       untilStr,
+				RemainingMs: remainingMsTime(until, now),
 			})
 		}
 		if accountLimited {
+			untilStr := slot.DownUntil.UTC().Format(time.RFC3339)
 			out.RateLimits = append(out.RateLimits, LiveRateLimit{
-				ID:          v.ID,
+				ID:          meta.ID,
 				Label:       name,
-				AccountID:   v.ID,
-				Until:       v.DownUntil,
-				RemainingMs: remainingMs(v.DownUntil, now),
+				AccountID:   meta.ID,
+				Until:       untilStr,
+				RemainingMs: remainingMsTime(slot.DownUntil, now),
 			})
 		}
 
 		progress := 0.0
-		if maxInFlight > 0 && v.InFlight > 0 {
-			progress = float64(v.InFlight) / float64(maxInFlight)
+		if maxInFlight > 0 && slot.InFlight > 0 {
+			progress = float64(slot.InFlight) / float64(maxInFlight)
 			if progress > 1 {
 				progress = 1
 			}
 		}
+		startedAt := ""
+		if !slot.InFlightSince.IsZero() {
+			startedAt = slot.InFlightSince.UTC().Format(time.RFC3339)
+		}
 		out.Workers = append(out.Workers, LiveWorker{
-			ID: v.ID, Name: name, Provider: v.Provider,
-			Busy: v.InFlight > 0, InFlight: v.InFlight, MaxInFlight: maxInFlight,
-			Enabled: v.Enabled, RateLimited: accountLimited,
+			ID: meta.ID, Name: name, Provider: meta.Provider,
+			Busy: slot.InFlight > 0, InFlight: slot.InFlight, MaxInFlight: maxInFlight,
+			Enabled: meta.Enabled, RateLimited: accountLimited,
 			ModelLimited: modelLimited,
-			Progress:     progress, StartedAt: strings.TrimSpace(v.InFlightSince),
-			LastErrorKind: strings.TrimSpace(v.LastErrorKind),
+			Progress:     progress, StartedAt: startedAt,
+			LastErrorKind: strings.TrimSpace(slot.LastKind),
 		})
 	}
 	sort.SliceStable(out.RateLimits, func(i, j int) bool {
@@ -188,24 +194,49 @@ func buildLiveSnapshot(views []accounts.AccountView, rpm int, sticky executor.Se
 	return out
 }
 
-func cooldownActive(until string, now time.Time) bool {
-	until = strings.TrimSpace(until)
-	if until == "" {
-		return false
+// buildLiveSnapshot projects from AccountView rows (tests / legacy callers).
+// Prefer buildLiveSnapshotFromMeta on the /api/live poll path.
+func buildLiveSnapshot(views []accounts.AccountView, rpm int, sticky executor.SessionAffinityStats, now time.Time) LiveSnapshot {
+	metas := make([]accounts.LiveAccountMeta, 0, len(views))
+	slots := make(map[string]executor.LiveSlot, len(views))
+	for _, v := range views {
+		metas = append(metas, accounts.LiveAccountMeta{
+			ID: v.ID, Name: v.Name, Provider: v.Provider,
+			Enabled: v.Enabled, MaxInFlight: v.MaxInFlight,
+		})
+		slot := executor.LiveSlot{InFlight: v.InFlight, LastKind: strings.TrimSpace(v.LastErrorKind)}
+		if since := strings.TrimSpace(v.InFlightSince); since != "" {
+			if t, err := time.Parse(time.RFC3339, since); err == nil {
+				slot.InFlightSince = t
+			}
+		}
+		if until := strings.TrimSpace(v.DownUntil); until != "" {
+			if t, err := time.Parse(time.RFC3339, until); err == nil {
+				slot.DownUntil = t
+			}
+		}
+		if len(v.ModelCooldowns) > 0 {
+			slot.ModelDownUntil = make(map[string]time.Time, len(v.ModelCooldowns))
+			for model, until := range v.ModelCooldowns {
+				if t, err := time.Parse(time.RFC3339, strings.TrimSpace(until)); err == nil {
+					slot.ModelDownUntil[model] = t
+				}
+			}
+		}
+		slots[v.ID] = slot
 	}
-	t, err := time.Parse(time.RFC3339, until)
-	if err != nil {
-		return false
-	}
-	return now.Before(t)
+	return buildLiveSnapshotFromMeta(metas, slots, rpm, sticky, now)
 }
 
-func remainingMs(until string, now time.Time) int64 {
-	t, err := time.Parse(time.RFC3339, strings.TrimSpace(until))
-	if err != nil || !now.Before(t) {
+func cooldownActiveTime(until, now time.Time) bool {
+	return !until.IsZero() && now.Before(until)
+}
+
+func remainingMsTime(until, now time.Time) int64 {
+	if !cooldownActiveTime(until, now) {
 		return 0
 	}
-	return t.Sub(now).Milliseconds()
+	return until.Sub(now).Milliseconds()
 }
 
 func (h *Handler) stickyStats() executor.SessionAffinityStats {
@@ -216,16 +247,20 @@ func (h *Handler) stickyStats() executor.SessionAffinityStats {
 }
 
 func (h *Handler) HandleLive(w http.ResponseWriter, r *http.Request) {
-	views, err := h.Control.Accounts.List(r.Context(), false)
+	metas, err := h.Control.Accounts.ListLiveMeta(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "account_list_failed", err.Error())
 		return
+	}
+	var slots map[string]executor.LiveSlot
+	if h.Pool != nil {
+		slots = h.Pool.LiveSlots()
 	}
 	rpm := 0
 	if h.Recorder != nil {
 		rpm = h.Recorder.RecentRequests()
 	}
-	snap := buildLiveSnapshot(views, rpm, h.stickyStats(), time.Now())
+	snap := buildLiveSnapshotFromMeta(metas, slots, rpm, h.stickyStats(), time.Now())
 	if h.Recorder != nil {
 		for _, c := range h.Recorder.DrainRecentCompletions() {
 			snap.RecentCompletions = append(snap.RecentCompletions, LiveCompletion{

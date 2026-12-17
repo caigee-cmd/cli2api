@@ -68,6 +68,20 @@ func TestAnthropicStopReasonMapsContentFilterToRefusal(t *testing.T) {
 	}
 }
 
+func TestAnthropicMessageResponseOmitsInventedEmptyTextAndStop(t *testing.T) {
+	resp := anthropicMessageResponse("req", "model", "", "", nil, "", 0, 0, nil, nil)
+	content, ok := resp["content"].([]any)
+	if !ok {
+		t.Fatalf("content = %#v", resp["content"])
+	}
+	if len(content) != 0 {
+		t.Fatalf("pass-through must omit invented empty text block: %#v", content)
+	}
+	if resp["stop_reason"] != nil {
+		t.Fatalf("pass-through must omit invented stop_reason: %#v", resp["stop_reason"])
+	}
+}
+
 func TestShouldRectifyAnthropicRequest(t *testing.T) {
 	for _, model := range []string{"codex/gpt-5", "kiro/claude", "meta/llama", "muse/llama"} {
 		raw := []byte(`{"model":"` + model + `"}`)

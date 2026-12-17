@@ -12,6 +12,12 @@ import { FormRow } from '@/components/ui/FormRow'
 import { OptionTiles } from '@/components/ui/OptionTiles'
 import { ProviderTileWall, ProviderTileWallSkeleton } from '@/components/account/ProviderTileWall'
 import { UsageQueryFields, emptyUsageQuery, usageQueryPayload } from '@/components/account/UsageQueryFields'
+import {
+  AvailabilityScheduleFields,
+  emptyAvailabilitySchedule,
+  schedulePayload,
+  type AvailabilityScheduleDraft,
+} from '@/components/account/AvailabilityScheduleFields'
 import { useI18n } from '@/hooks/useI18n'
 import {
   createAccount,
@@ -163,6 +169,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   const [maxInFlight, setMaxInFlight] = useState(4)
   const [priority, setPriority] = useState(50)
   const [proxyUrl, setProxyUrl] = useState('')
+  const [schedule, setSchedule] = useState<AvailabilityScheduleDraft>(() => emptyAvailabilitySchedule())
   const [pat, setPat] = useState('')
   const [json, setJson] = useState('')
   const [zhipuMode, setZhipuMode] = useState<'payg' | 'coding'>('payg')
@@ -261,10 +268,12 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   }
 
   function accountOptions() {
+    const window = schedulePayload(schedule)
     return {
       max_inflight: parsedMaxInFlight(),
       priority: parsedPriority(),
       ...(proxyUrl.trim() ? { proxy_url: proxyUrl.trim() } : {}),
+      ...((!schedule.alwaysOn || window.available_timezone || window.available_days) ? window : {}),
     }
   }
 
@@ -279,6 +288,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
     setMaxInFlight(4)
     setPriority(50)
     setProxyUrl('')
+    setSchedule(emptyAvailabilitySchedule())
     setPat('')
     setJson('')
     setZhipuMode('payg')
@@ -805,6 +815,13 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                           />
                           <Description className="text-caption leading-5 text-muted">{t('accountProxyUrlHint')}</Description>
                         </div>
+                        <AvailabilityScheduleFields
+                          value={schedule}
+                          onChange={setSchedule}
+                          t={t}
+                          disabled={settingsLocked}
+                          compact
+                        />
                       </div>
                     ) : null}
                   </div>

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -29,7 +30,6 @@ type fakeStore struct {
 	secrets  map[string]string
 	settings map[string]accounts.ProviderModelSetting
 	observed []string
-	saves    int
 	// saveErr makes every credential write fail, so a test can prove the
 	// caller surfaces a rotated token it could not persist.
 	saveErr error
@@ -104,7 +104,6 @@ func (s *fakeStore) SaveCredentialPayload(_ context.Context, accountID, format s
 		return s.saveErr
 	}
 	s.creds[accountID] = append([]byte(nil), payload...)
-	s.saves++
 	return nil
 }
 
@@ -126,23 +125,6 @@ func (s *fakeStore) GetProviderModelSetting(_ context.Context, provider, model s
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.settings[provider+"|"+model], nil
-}
-
-func (s *fakeStore) saveCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.saves
-}
-
-func mustCredential(t *testing.T, accountID, token string) Credential {
-	t.Helper()
-	return Credential{
-		Format:       CredentialFormat,
-		AccessToken:  token,
-		RefreshToken: "refresh-" + token,
-		ExpiresAt:    time.Now().Add(2 * time.Hour).Unix(),
-		DeviceID:     "device-" + accountID,
-	}
 }
 
 func TestDecodeCredentialAcceptsKimiCodeCLIFile(t *testing.T) {
@@ -446,6 +428,72 @@ func TestBuildChatBodyThinkingUsesTopLevelObject(t *testing.T) {
 	}
 }
 
+func TestBuildChatBodyStreamIncludeUsageSilentOnOmit(t *testing.T) {
+	t.Setenv("CLI2API_SHADOW_INVENT", "1")
+	policy.RefreshShadowInvent()
+	policy.ResetInvent()
+	t.Cleanup(func() {
+		t.Setenv("CLI2API_SHADOW_INVENT", "")
+		policy.RefreshShadowInvent()
+		policy.ResetInvent()
+	})
+
+	// ChatRequest.Stream omit and false are indistinguishable; omit must not
+	// flood shadow invent when we force the SSE envelope.
+	req := translate.ChatRequest{
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}
+	body, err := buildChatBody(req, "k3", reasoningCaps("low", "high"), "")
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	obj := decodeChatBody(t, body)
+	if obj["stream"] != true {
+		t.Fatalf("stream = %#v", obj["stream"])
+	}
+	options, ok := obj["stream_options"].(map[string]any)
+	if !ok || options["include_usage"] != true {
+		t.Fatalf("stream_options = %#v", obj["stream_options"])
+	}
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "kimi" && (ev.Field == "stream" || ev.Field == "stream_options.include_usage") {
+			t.Fatalf("omit must not LogInvent stream/include_usage, got %+v", policy.RecentInvent())
+		}
+	}
+}
+
+func TestForceKimiStreamOverrideOnly(t *testing.T) {
+	t.Setenv("CLI2API_SHADOW_INVENT", "1")
+	policy.RefreshShadowInvent()
+	policy.ResetInvent()
+	t.Cleanup(func() {
+		t.Setenv("CLI2API_SHADOW_INVENT", "")
+		policy.RefreshShadowInvent()
+		policy.ResetInvent()
+	})
+
+	obj := map[string]any{
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": false},
+	}
+	forceKimiStream(obj)
+	if obj["stream"] != true {
+		t.Fatalf("stream = %#v", obj["stream"])
+	}
+	found := false
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "kimi" && ev.Field == "stream_options.include_usage" && ev.Source == "protocol_override" {
+			found = true
+		}
+		if ev.Provider == "kimi" && ev.Field == "stream" {
+			t.Fatalf("explicit stream=true must not LogInvent, got %+v", policy.RecentInvent())
+		}
+	}
+	if !found {
+		t.Fatalf("explicit include_usage=false must LogInvent protocol_override, got %+v", policy.RecentInvent())
+	}
+}
+
 func TestBuildChatBodyThinkingDisabledOnlyForSwitchableModels(t *testing.T) {
 	req := translate.ChatRequest{Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}}
 	switchable := providers.ModelCapabilities{Reasoning: true, ReasoningOptions: []string{"low", "high"}, CanDisableThinking: true}
@@ -519,6 +567,33 @@ func TestBuildChatBodyTokenLimitAndRoles(t *testing.T) {
 	}
 }
 
+func TestBuildChatBodyOmitsGatewayToolResultFields(t *testing.T) {
+	body, err := buildChatBody(translate.ChatRequest{
+		Messages: []translate.ChatMessage{{
+			Role:       "tool",
+			ToolCallID: "t1",
+			Content:    "caption",
+			ToolResultImages: []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
+			},
+			ToolResultIsError: true,
+		}},
+	}, "k3", providers.ModelCapabilities{}, "")
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if strings.Contains(string(body), "tool_result_images") || strings.Contains(string(body), "tool_result_is_error") {
+		t.Fatalf("gateway-only fields leaked: %s", body)
+	}
+	obj := decodeChatBody(t, body)
+	messages := obj["messages"].([]any)
+	message := messages[0].(map[string]any)
+	parts, ok := message["content"].([]any)
+	if !ok || len(parts) < 2 {
+		t.Fatalf("vision tool image must fold into content parts: %#v", message["content"])
+	}
+}
+
 func TestBuildChatBodyTemperatureRules(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -571,6 +646,81 @@ func TestBuildChatBodyTruncatesToolCallIDs(t *testing.T) {
 	}
 	if messages[1].(map[string]any)["tool_call_id"] != id {
 		t.Fatalf("tool result id = %#v, want %q", messages[1].(map[string]any)["tool_call_id"], id)
+	}
+}
+
+func TestCollectChatStreamLabelsUpstreamUsage(t *testing.T) {
+	body := strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"hi"}}]}`,
+		`data: {"choices":[{"delta":{}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}`,
+		`data: [DONE]`,
+		"",
+	}, "\n"))
+	outcome, err := collectChatStream(body, "kimi-for-coding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.UsageSource != "upstream" || outcome.PromptTokens != 4 || outcome.CompletionTokens != 2 {
+		t.Fatalf("present usage must label source: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+}
+
+func TestCollectChatStreamOmitsInventedUsageSource(t *testing.T) {
+	body := strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"hi"}}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n"))
+	outcome, err := collectChatStream(body, "kimi-for-coding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: omit invented usage.source when upstream sent no usage tokens.
+	if outcome.UsageSource != "" || outcome.PromptTokens != 0 || outcome.CompletionTokens != 0 {
+		t.Fatalf("must not invent usage: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+	// Pass-through: omit invented finish_reason "stop" when upstream omitted it.
+	if outcome.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", outcome.FinishReason)
+	}
+}
+
+func TestChatContentDeltaPayloadGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{"content only", `{"choices":[{"delta":{"content":"hi"}}]}`, true},
+		{"reasoning_content", `{"choices":[{"delta":{"reasoning_content":"think"}}]}`, true},
+		{"reasoning alias", `{"choices":[{"delta":{"reasoning":"think"}}]}`, true},
+		{"null finish", `{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}`, true},
+		{"finish stop", `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, false},
+		{"usage", `{"choices":[{"delta":{}}],"usage":{"prompt_tokens":1}}`, false},
+		{"tool_calls", `{"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := chatContentDeltaPayload(tc.payload); got != tc.want {
+				t.Fatalf("chatContentDeltaPayload=%v want %v", got, tc.want)
+			}
+		})
+	}
+	content, reasoning, ok := chatPlainContentDelta(`{"choices":[{"delta":{"content":"hi","reasoning":"r"}}]}`)
+	if !ok || content != "hi" || reasoning != "r" {
+		t.Fatalf("chatPlainContentDelta content=%q reasoning=%q ok=%v", content, reasoning, ok)
+	}
+	outcome, err := collectChatStream(strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"hi"}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")), "kimi-for-coding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Content != "hi" || outcome.FinishReason != "stop" || outcome.PromptTokens != 2 || outcome.UsageSource != "upstream" {
+		t.Fatalf("collectChatStream via gate: %+v", outcome)
 	}
 }
 

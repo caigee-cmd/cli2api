@@ -40,6 +40,7 @@ func TestRoundRobinKeepsDuplicateSeatIDs(t *testing.T) {
 
 func TestSeatOrderDoesNotFlattenToModelName(t *testing.T) {
 	pool := NewPool(nil, nil)
+	pool.SetAggregationStrategyOverride(true)
 	pool.Upsert(Item{ID: "a", Provider: "qoder", Region: "global", Models: []string{"model-a"}})
 	pool.Upsert(Item{ID: "z", Provider: "qoder", Region: "global", Models: []string{"model-z"}})
 	plan := NewAggregatePlan(accounts.Aggregation{

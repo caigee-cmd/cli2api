@@ -43,7 +43,7 @@ export function normalizeWorkbuddyImportBundle(
     region: options.region,
     max_inflight: options.max_inflight ?? 4,
     priority: options.priority ?? 50,
-    drop_system_prompt: options.drop_system_prompt ?? true,
+    drop_system_prompt: options.drop_system_prompt ?? false,
     ...(options.proxy_url != null && options.proxy_url !== ''
       ? { proxy_url: options.proxy_url }
       : {}),

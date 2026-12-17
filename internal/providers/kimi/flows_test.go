@@ -560,8 +560,8 @@ func TestChatNonStreamCollectsToolCallsAndUsage(t *testing.T) {
 	if outcome.FinishReason != "tool_calls" {
 		t.Fatalf("finish = %q", outcome.FinishReason)
 	}
-	if outcome.PromptTokens != 11 || outcome.CompletionTokens != 7 {
-		t.Fatalf("usage = %d/%d", outcome.PromptTokens, outcome.CompletionTokens)
+	if outcome.UsageSource != "upstream" || outcome.PromptTokens != 11 || outcome.CompletionTokens != 7 {
+		t.Fatalf("present usage must label source: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
 	}
 	if outcome.CacheReadTokens == nil || *outcome.CacheReadTokens != 3 {
 		t.Fatalf("cached tokens = %v", outcome.CacheReadTokens)
@@ -822,21 +822,20 @@ func (r *testRig) bypassPollThrottle() {
 	}
 }
 
-// TestReasoningPriority exercises the order the console relies on: the client
-// value wins, then the saved console default, then the catalog default, and the
-// result is always clamped to the model's declared ladder.
+// TestReasoningPriority: client value wins and is clamped. Console/catalog
+// defaults are not invented when the client omits effort (pass-through).
 func TestReasoningPriority(t *testing.T) {
 	cases := []struct {
 		name      string
 		stored    string
 		requested string
 		want      string
+		wantField bool
 	}{
-		{"catalog default when nothing is saved", "", "", "high"},
-		{"saved console default beats the catalog default", "low", "", "low"},
-		{"client value beats the saved default", "low", "high", "high"},
-		{"saved default is clamped to the declared ladder", "medium", "", "low"},
-		{"client value is clamped to the declared ladder", "", "xhigh", "high"},
+		{"omit invents nothing", "", "", "", false},
+		{"saved console default is ignored when omitted", "low", "", "", false},
+		{"client value beats the saved default", "low", "high", "high", true},
+		{"client value is clamped to the declared ladder", "", "xhigh", "high", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -862,6 +861,12 @@ func TestReasoningPriority(t *testing.T) {
 				t.Fatalf("resolved level = %q, want %q", resolved.ReasoningLevel, tc.want)
 			}
 			thinking, ok := rig.server.lastChat().Body["thinking"].(map[string]any)
+			if !tc.wantField {
+				if ok {
+					t.Fatalf("pass-through must omit thinking, got %#v", thinking)
+				}
+				return
+			}
 			if !ok {
 				t.Fatalf("thinking = %#v", rig.server.lastChat().Body["thinking"])
 			}

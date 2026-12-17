@@ -7,13 +7,34 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 const chatMaxTokens = 128000
+
+// PrepareBody rewrites an OpenAI chat body for the v2 Spec+Hooks path (force
+// SSE + sanitize gateway-only fields). Typed ChatRequest builds use buildChatBody.
+func PrepareBody(src []byte) []byte {
+	if len(src) == 0 {
+		return src
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(src, &obj); err != nil {
+		return src
+	}
+	translate.SanitizeOpenAIWireMessages(obj)
+	policy.ForceStreamTrue("freemilk", obj)
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return src
+	}
+	return out
+}
 
 type chatBody struct {
 	Model           string          `json:"model"`
@@ -91,27 +112,26 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 }
 
 func buildChatBody(req translate.ChatRequest, reasoning bool) (chatBody, string, error) {
-	messages, err := json.Marshal(translate.NormalizeChatMessages(req.Messages))
-	if err != nil {
-		return chatBody{}, "", err
-	}
-	var wireMessages []any
-	if err := json.Unmarshal(messages, &wireMessages); err != nil {
-		return chatBody{}, "", err
-	}
-	translate.SanitizeOpenAIWireMessages(map[string]any{"messages": wireMessages})
-	messages, err = json.Marshal(wireMessages)
+	// Typed sanitize + one marshal: avoid Marshal→[]any→Sanitize→Marshal just to
+	// strip gateway-only tool_result_* fields.
+	messages, err := json.Marshal(translate.SanitizeChatMessages(translate.NormalizeChatMessages(req.Messages)))
 	if err != nil {
 		return chatBody{}, "", err
 	}
 	body := chatBody{
-		Model:     req.Model,
-		Messages:  messages,
-		Stream:    true,
-		MaxTokens: chatMaxTokens,
-		StreamOptions: map[string]bool{
-			"include_usage": true,
-		},
+		Model:    req.Model,
+		Messages: messages,
+		Stream:   true,
+	}
+	// Pass-through: do not invent stream_options.include_usage when the client
+	// omitted it. ChatRequest has no StreamOptions field, so omit stays omit.
+	// Pass-through: only send max_tokens when the client set one. The FreeMilk
+	// ceiling remains chatMaxTokens as a clamp, not an invented default.
+	if n, ok := clientMaxTokens(req); ok {
+		if n > chatMaxTokens {
+			n = chatMaxTokens
+		}
+		body.MaxTokens = n
 	}
 	if len(req.Tools) > 0 && string(req.Tools) != "null" {
 		body.Tools = req.Tools
@@ -126,6 +146,25 @@ func buildChatBody(req translate.ChatRequest, reasoning bool) (chatBody, string,
 	return body, level, nil
 }
 
+func clientMaxTokens(req translate.ChatRequest) (int, bool) {
+	for _, raw := range []json.RawMessage{req.MaxCompletionTokens, req.MaxTokens} {
+		if len(raw) == 0 || string(raw) == "null" {
+			continue
+		}
+		var n int
+		if json.Unmarshal(raw, &n) == nil && n > 0 {
+			return n, true
+		}
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			if parsed, err := strconv.Atoi(strings.TrimSpace(text)); err == nil && parsed > 0 {
+				return parsed, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func reasoningLevel(req translate.ChatRequest, reasoning bool) string {
 	if !reasoning {
 		return ""
@@ -135,10 +174,10 @@ func reasoningLevel(req translate.ChatRequest, reasoning bool) string {
 	switch raw {
 	case "low", "medium", "high":
 		return raw
-	case "":
-		return "high"
 	default:
-		return "high"
+		// Pass-through: omit invents nothing; unknown values are dropped rather
+		// than rewritten to the catalog default.
+		return ""
 	}
 }
 
@@ -156,6 +195,35 @@ type streamChunk struct {
 	} `json:"usage"`
 }
 
+// chatContentDeltaPayload is the cheap gate before the full streamChunk decode.
+// Content/reasoning deltas without usage or a non-null finish_reason take a
+// smaller typed struct (same idea as Zhipu / OpenAI stream tool-args).
+func chatContentDeltaPayload(data string) bool {
+	if strings.Contains(data, `"usage"`) {
+		return false
+	}
+	return !strings.Contains(data, `"finish_reason":"`) && !strings.Contains(data, `"finish_reason": "`)
+}
+
+func chatPlainContentDelta(data string) (content, reasoning string, ok bool) {
+	var chunk struct {
+		Choices []struct {
+			Delta struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal([]byte(data), &chunk) != nil {
+		return "", "", false
+	}
+	for _, choice := range chunk.Choices {
+		content += choice.Delta.Content
+		reasoning += choice.Delta.ReasoningContent
+	}
+	return content, reasoning, true
+}
+
 func collectStream(reader io.Reader, model string) (providers.ChatOutcome, error) {
 	payload, err := io.ReadAll(io.LimitReader(reader, 8<<20))
 	if err != nil {
@@ -171,6 +239,13 @@ func collectStream(reader io.Reader, model string) (providers.ChatOutcome, error
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" || data == "[DONE]" {
 			continue
+		}
+		if chatContentDeltaPayload(data) {
+			if deltaContent, deltaReasoning, ok := chatPlainContentDelta(data); ok {
+				content.WriteString(deltaContent)
+				reasoning.WriteString(deltaReasoning)
+				continue
+			}
 		}
 		var chunk streamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {

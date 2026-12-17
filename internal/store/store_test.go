@@ -376,18 +376,19 @@ func TestStoreDefaultsDropSystemPromptOn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !account.DropSystemPrompt {
-		t.Fatalf("new account must default to dropping system prompts: %+v", account)
+	// Pass-through: DropSystemPrompt defaults off; operator can opt in.
+	if account.DropSystemPrompt {
+		t.Fatalf("new account must default to keeping system prompts: %+v", account)
 	}
 	reloaded, err := store.Get(ctx, account.ID)
-	if err != nil || !reloaded.DropSystemPrompt {
+	if err != nil || reloaded.DropSystemPrompt {
 		t.Fatalf("reloaded=%+v err=%v", reloaded, err)
 	}
-	if err := store.Update(ctx, account.ID, accounts.UpdateAccount{DropSystemPrompt: boolPtr(false)}); err != nil {
+	if err := store.Update(ctx, account.ID, accounts.UpdateAccount{DropSystemPrompt: boolPtr(true)}); err != nil {
 		t.Fatal(err)
 	}
 	updated, err := store.Get(ctx, account.ID)
-	if err != nil || updated.DropSystemPrompt {
+	if err != nil || !updated.DropSystemPrompt {
 		t.Fatalf("updated=%+v err=%v", updated, err)
 	}
 }

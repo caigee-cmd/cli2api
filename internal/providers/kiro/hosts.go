@@ -19,8 +19,6 @@ func chatBaseFor(cred Credential) string {
 	return "https://" + runtimeHost(cred.dataPlaneRegion())
 }
 
-func chatBase() string { return chatBaseFor(Credential{}) }
-
 func restBase(cred Credential) string {
 	hostMu.RLock()
 	override := restOverride

@@ -37,18 +37,10 @@ type WorkerClient struct {
 	AccountID   string
 }
 
-type TransportError struct {
-	Err error
-}
-
-func (e TransportError) Error() string {
-	if e.Err == nil {
-		return "worker transport error"
-	}
-	return e.Err.Error()
-}
-
-func (e TransportError) Unwrap() error { return e.Err }
+// TransportError / HTTPStatusError are aliases of the provider-neutral types so
+// existing qoder call sites and errors.As checks keep working.
+type TransportError = providers.TransportError
+type HTTPStatusError = providers.HTTPStatusError
 
 // defaultFirstByteTimeout mirrors the shared provider policy. Keeping the name
 // local avoids touching the direct-transport call sites while removing the
@@ -74,24 +66,11 @@ func doWithFirstByteTimeout(client *http.Client, req *http.Request, timeout time
 	return resp, err
 }
 
-type HTTPStatusError struct {
-	Op     string
-	Status int
-	Body   string
-}
-
-func (e HTTPStatusError) Error() string {
-	if e.Body != "" {
-		return fmt.Sprintf("worker %s status %d body=%q", e.Op, e.Status, e.Body)
-	}
-	return fmt.Sprintf("worker %s status %d", e.Op, e.Status)
-}
-
 func (c WorkerClient) client() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return http.DefaultClient
+	return providers.DefaultHTTPClient()
 }
 
 func (c WorkerClient) authorize(req *http.Request) {
@@ -274,7 +253,7 @@ func WaitForAuthManager(ctx context.Context, lookup func() (string, bool), timeo
 		interval = 200 * time.Millisecond
 	}
 	deadline := time.Now().Add(timeout)
-	probe := WorkerClient{HTTP: &http.Client{Timeout: 2 * time.Second}}
+	probe := WorkerClient{HTTP: providers.NewHTTPClient(2 * time.Second)}
 	var lastErr error
 	for {
 		if err := ctx.Err(); err != nil {

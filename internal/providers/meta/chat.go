@@ -14,8 +14,11 @@ import (
 func (c *Client) chatRequest(ctx context.Context, credential Credential, req translate.ChatRequest, accountID string) (*http.Request, providers.ResolvedChat, error) {
 	model := strings.TrimSpace(req.Model)
 	caps := capsFor(model)
-	if stored := c.storedReasoning(ctx, model); stored != "" && len(req.ReasoningEffort) == 0 {
-		req.ReasoningEffort = []byte(`"` + stored + `"`)
+	if len(req.ReasoningEffort) == 0 {
+		if locked := providers.LockedReasoningDefault(caps); locked != "" {
+			req.ReasoningEffort = []byte(`"` + locked + `"`)
+		}
+		_ = c.storedReasoning(ctx, model) // pass-through: console store unused
 	}
 	body, resolved, err := buildBody(req, caps)
 	if err != nil {

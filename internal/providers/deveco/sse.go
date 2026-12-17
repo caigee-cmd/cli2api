@@ -24,6 +24,22 @@ var overflowTextPatterns = []string{
 	"request entity too large",
 }
 
+// overflowPayloadMaybe is the cheap gate before a full map unmarshal. Ordinary
+// chat deltas never mention these markers; only overflow / context-limit
+// frames need the rewrite path.
+func overflowPayloadMaybe(text string) bool {
+	if strings.Contains(text, "OverLimitRequestBody") {
+		return true
+	}
+	lower := strings.ToLower(text)
+	for _, pattern := range overflowTextPatterns {
+		if strings.Contains(lower, strings.ToLower(pattern)) {
+			return true
+		}
+	}
+	return false
+}
+
 func isContextOverflowPayload(payload map[string]any) bool {
 	node := payload
 	if nested, ok := payload["error"].(map[string]any); ok && nested != nil {
@@ -122,6 +138,9 @@ func rewriteContextOverflowSseLine(line string) string {
 	if payloadText == "" || payloadText == "[DONE]" {
 		return line + carriage
 	}
+	if !overflowPayloadMaybe(payloadText) {
+		return line + carriage
+	}
 	var payload map[string]any
 	if json.Unmarshal([]byte(payloadText), &payload) != nil {
 		return line + carriage
@@ -140,8 +159,12 @@ func rewriteContextOverflowSseLine(line string) string {
 // rewriteContextOverflowBody rewrites a whole non-stream JSON overflow body;
 // empty string when it is not an overflow.
 func rewriteContextOverflowBody(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if !overflowPayloadMaybe(trimmed) {
+		return ""
+	}
 	var payload map[string]any
-	if json.Unmarshal([]byte(strings.TrimSpace(text)), &payload) != nil {
+	if json.Unmarshal([]byte(trimmed), &payload) != nil {
 		return ""
 	}
 	normalized := normalizeContextOverflowPayload(payload)
@@ -158,8 +181,12 @@ func rewriteContextOverflowBody(text string) string {
 // contextOverflowMessageFromBody returns the overflow message for a raw body,
 // or "" when it is not a context overflow.
 func contextOverflowMessageFromBody(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if !overflowPayloadMaybe(trimmed) {
+		return ""
+	}
 	var payload map[string]any
-	if json.Unmarshal([]byte(strings.TrimSpace(text)), &payload) != nil {
+	if json.Unmarshal([]byte(trimmed), &payload) != nil {
 		return ""
 	}
 	if !isContextOverflowPayload(payload) {

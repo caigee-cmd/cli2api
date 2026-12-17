@@ -321,6 +321,12 @@ ALTER TABLE account_cooldowns_v2 RENAME TO account_cooldowns;
 CREATE INDEX IF NOT EXISTS account_cooldowns_until ON account_cooldowns(down_until);`},
 	{filename: "039_drop_account_model_aliases.sql", sql: `
 DROP TABLE IF EXISTS account_model_aliases;`},
+	{filename: "040_account_available_window.sql", sql: `
+ALTER TABLE accounts ADD COLUMN available_start TEXT NOT NULL DEFAULT '';
+ALTER TABLE accounts ADD COLUMN available_end TEXT NOT NULL DEFAULT '';`},
+	{filename: "041_account_available_schedule.sql", sql: `
+ALTER TABLE accounts ADD COLUMN available_timezone TEXT NOT NULL DEFAULT '';
+ALTER TABLE accounts ADD COLUMN available_days TEXT NOT NULL DEFAULT '';`},
 }
 
 const schemaMigrationsDDL = `

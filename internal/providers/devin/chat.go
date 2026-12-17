@@ -313,6 +313,7 @@ type aggregateResult struct {
 	CompletionTokens int
 	CacheReadTokens  *int
 	CacheWriteTokens *int
+	sawUsage         bool
 }
 
 type toolCallAccumulator struct{ calls []*ToolCallDelta }
@@ -349,7 +350,7 @@ func mergeToolCallDelta(target *ToolCallDelta, delta ToolCallDelta) *ToolCallDel
 
 func aggregateConnectStream(r io.Reader, originalByAlias map[string]string, toolsDiag string) (aggregateResult, error) {
 	var out aggregateResult
-	out.FinishReason = "stop"
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 	var toolAcc toolCallAccumulator
 	sawEOS := false
 	for {
@@ -384,6 +385,7 @@ func aggregateConnectStream(r io.Reader, originalByAlias map[string]string, tool
 			toolAcc.add(delta)
 		}
 		if frame.Usage != nil {
+			out.sawUsage = true
 			cacheRead, cacheWrite := int(frame.Usage.CachedTokens), int(frame.Usage.CacheWriteTokens)
 			out.CacheReadTokens, out.CacheWriteTokens = &cacheRead, &cacheWrite
 			if frame.Usage.PromptTokens > 0 {
@@ -427,12 +429,15 @@ func outcomeFromAggregate(aggregate aggregateResult, fallbackModel string) provi
 		Model:            firstNonEmpty(aggregate.Model, fallbackModel),
 		Content:          aggregate.Content,
 		Reasoning:        aggregate.Reasoning,
-		FinishReason:     firstNonEmpty(aggregate.FinishReason, "stop"),
+		FinishReason:     aggregate.FinishReason,
 		PromptTokens:     aggregate.PromptTokens,
 		CompletionTokens: aggregate.CompletionTokens,
 		CacheReadTokens:  aggregate.CacheReadTokens,
 		CacheWriteTokens: aggregate.CacheWriteTokens,
-		UsageSource:      "upstream",
+	}
+	if aggregate.sawUsage {
+		// Pass-through: only label usage.source when upstream actually sent usage.
+		out.UsageSource = "upstream"
 	}
 	if len(aggregate.ToolCalls) > 0 {
 		raw, _ := json.Marshal(aggregate.ToolCalls)
@@ -476,6 +481,7 @@ func rewriteConnectStream(upstream *http.Response, model string, originalByAlias
 		var toolAcc toolCallAccumulator
 		sawEOS := false
 		var lastUsage any
+		var stopReason uint64
 		roleSent := false
 		for {
 			flag, payload, err := ReadConnectFrame(upstream.Body)
@@ -498,6 +504,9 @@ func rewriteConnectStream(upstream *http.Response, model string, originalByAlias
 			if err != nil {
 				_ = pw.CloseWithError(err)
 				return
+			}
+			if frame.StopReason != 0 {
+				stopReason = frame.StopReason
 			}
 			if !roleSent {
 				roleSent = true
@@ -557,8 +566,13 @@ func rewriteConnectStream(upstream *http.Response, model string, originalByAlias
 			_ = pw.CloseWithError(classifiedErrorWithToolsDiag(502, "devin stream truncated: missing EOS trailer", toolsDiag))
 			return
 		}
-		finish := "stop"
+		// Pass-through: only emit finish_reason from an explicit StopReason or tools.
+		finish := ""
 		if len(toolAcc.calls) > 0 {
+			finish = "tool_calls"
+		} else if stopReason == 2 || stopReason == 4 {
+			finish = "stop"
+		} else if stopReason == 10 {
 			finish = "tool_calls"
 		}
 		if err := writeChunk(map[string]any{}, finish, lastUsage); err != nil {

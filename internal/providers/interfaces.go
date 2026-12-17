@@ -432,6 +432,10 @@ type Adapter struct {
 	CheckinStatus AccountCheckinStatusReader
 	StudentCredit AccountStudentCreditClaimer
 	Overage       AccountOverageController
+	// Worker is the optional seam for providers that spawn a per-account
+	// legacy child-process worker (Qoder native-v1 accounts). Nil for
+	// in-process providers.
+	Worker WorkerRuntime
 	// StreamFormat declares the SSE dialect ChatStream returns (see
 	// StreamFormat* constants). Empty means chat-completions deltas.
 	StreamFormat string

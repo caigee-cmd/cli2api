@@ -65,7 +65,7 @@ Stable support covers **Qoder (Global / CN)**, **WorkBuddy (Global / CN)**, and 
 The Go gateway handles authentication, routing, and request logging. PAT-backed Qoder accounts talk to the upstream in-process. Qoder accounts that still use the legacy CLI credential keep one Node process and HOME each. Other providers use in-process adapters, so no full CLI starts per request.
 
 - **Three APIs**: Chat Completions, Responses, and Anthropic Messages, plus model listing. Streaming and function tools included.
-- **Many accounts**: round-robin, weighted round-robin, fill-first, least/most remaining quota first, and opt-in same-provider earliest-expiry-first (FEFO). Automatic selection, session affinity, concurrency limits, cooldowns, and failover stay on.
+- **Many accounts**: balanced weighted rotation, adaptive (error / latency / load scoring with exploration), fill-first, least-busy, and opt-in same-provider earliest-expiry-first (FEFO). Automatic selection, session affinity, concurrency limits, cooldowns, and failover stay on.
 - **One console**: accounts, models, client keys, proxies, quotas, and request logs.
 - **Docker**: account data persists. An optional host updater downloads, confirms, and rolls back from the console.
 
@@ -79,17 +79,15 @@ Qoder CN, WorkBuddy, and Trae are implemented; live-account acceptance is still 
 
 Readiness and quota sit on the account card. Access copies the Base URL and runs a quick check. Check-in is declared per provider; today that is WorkBuddy CN, QwenWork, Qoder, Trae, MiniMax Code, CodeArts, and Doubao Work, each with a manual check-in on the card. Automatic check-in is enabled per account and off by default, with the default time per provider under System → Automatic check-in. Live-account check-in acceptance is still pending.
 
-## Earliest expiry first
+## Account routing strategy
 
-Choose **Earliest expiry first (FEFO)** under **System → Account routing strategy**, or send `{"routing_strategy":"fefo"}` to `PATCH /api/system/settings`. Round-robin stays the default.
+Choose a strategy under **System → Account routing strategy**, or send `routing_strategy` to `PATCH /api/system/settings`. The default is **Balanced** (`weighted-round-robin`): traffic follows account weight, and equal weights rotate evenly. Also available: **Adaptive** (`adaptive`: recent errors / first-byte latency / in-flight load with an exploration share), **Primary** (`fill-first`), **Least busy** (`least-busy`), and **Earliest expiry first** (`fefo`).
 
-Accounts are ranked only inside one provider, by the nearest credit package that can still be spent. Missing dates are never guessed, and those accounts join only after every dated account is unavailable. Exhausted, cooling, and concurrency-saturated accounts still drop out first. Only WorkBuddy personal accounts currently expose a per-package expiry.
+Each account can set a daily availability window (Edit account → available all day / start–end, server local time). Leave empty for always-on; overnight windows are supported. Outside the window the account is skipped for chat, with Retry-After pointing at the next open time.
 
-## Remaining quota first
+FEFO ranks accounts only inside one provider, by the nearest credit package that can still be spent. Missing dates are never guessed, and those accounts join only after every dated account is unavailable. Exhausted, cooling, and concurrency-saturated accounts still drop out first. Only WorkBuddy personal accounts currently expose a per-package expiry.
 
-Choose **Least remaining quota first** or **Most remaining quota first** under **System → Account routing strategy**, or send `{"routing_strategy":"least-quota-first"}` / `{"routing_strategy":"most-quota-first"}` to `PATCH /api/system/settings`. Aggregation model pools support the same strategy names.
-
-Accounts are ranked by remaining quota ratio: `remaining / total` is preferred, and `100 - percentage` is used when no total exists. Raw remaining values are not comparable across providers with different units, so only ratios are used; accounts with unknown quota sort last.
+Legacy `round-robin` / `least-quota-first` / `most-quota-first` are hard-cut: boot migrates them to balanced or FEFO, and the API rejects those names.
 
 <p>
 <img src="./docs/assets/readme/section-limits-en.svg" width="100%" alt="03 What it will not do">

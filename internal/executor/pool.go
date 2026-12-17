@@ -44,7 +44,12 @@ type Item struct {
 	InFlightSince time.Time
 	// MaxInFlight caps concurrent requests routed to this account. Zero
 	// means unknown and does not block routing.
-	MaxInFlight         int
+	MaxInFlight int
+	// Available* mirror accounts.Account schedule (window + timezone + weekdays).
+	AvailableStart      string
+	AvailableEnd        string
+	AvailableTimezone   string
+	AvailableDays       string
 	Restarts            int
 	RuntimeState        string
 	NextRestartAt       time.Time
@@ -80,7 +85,8 @@ type Item struct {
 	// distinct mapped_key ("qfmodel") behind a friendly public ID, and its
 	// gateway only routes the mapped key; sending the public ID leaves the
 	// gateway waiting without answering. A public ID absent from this map
-	// keeps its own spelling.
+	// keeps its own spelling. Treated as an immutable snapshot: replaced
+	// wholesale by MergeNativeModels / RemoveModel (copy-on-write).
 	NativeModels map[string]string
 	// FreeModels are the public IDs in Models the provider prices at zero.
 	// A zero-price model spends no credits, so an account whose quota is
@@ -237,14 +243,17 @@ func rememberProvenModel(item *Item, model string) {
 	if strings.TrimSpace(native) == "" {
 		native = model
 	}
-	item.ProvenModels = append(item.ProvenModels, native)
+	// Copy-on-write: PickRoute / clone share the prior slice header.
+	next := append([]string(nil), item.ProvenModels...)
+	item.ProvenModels = append(next, native)
 }
 
 func dropProvenModel(item *Item, want string) {
 	if item == nil || want == "" || len(item.ProvenModels) == 0 {
 		return
 	}
-	next := item.ProvenModels[:0]
+	// Copy-on-write: never reuse the shared backing array via [:0].
+	next := make([]string, 0, len(item.ProvenModels))
 	for _, model := range item.ProvenModels {
 		if CanonicalModelID(model) != want {
 			next = append(next, model)
@@ -441,16 +450,29 @@ func routeReadyAndScoped(item Item, q RouteQuery) bool {
 	if !providerAllowed(item.Provider, itemRegion(item), q.AllowedProviders) {
 		return false
 	}
-	if q.ProviderFilter != "" && NormalizeProviderFamily(item.Provider) != NormalizeProviderFamily(q.ProviderFilter) {
+	// PickRoute pre-normalizes query filters once. Item side still runs
+	// Normalize* so empty/legacy spellings ("" region → global) keep matching.
+	if q.ProviderFilter != "" && NormalizeProviderFamily(item.Provider) != q.ProviderFilter {
 		return false
 	}
-	if q.RegionFilter != "" && itemRegion(item) != NormalizeRegion(q.RegionFilter) {
+	if q.RegionFilter != "" && itemRegion(item) != q.RegionFilter {
 		return false
 	}
 	if q.Eligible != nil && !q.Eligible(item) {
 		return false
 	}
 	return true
+}
+
+// normalizeRouteFilters canonicalizes ProviderFilter / RegionFilter once per
+// pick so routeMatches does not re-normalize them on every account.
+func normalizeRouteFilters(q *RouteQuery) {
+	if q.ProviderFilter != "" {
+		q.ProviderFilter = NormalizeProviderFamily(q.ProviderFilter)
+	}
+	if q.RegionFilter != "" {
+		q.RegionFilter = NormalizeRegion(q.RegionFilter)
+	}
 }
 
 // routeBlockedByQuota reports whether an item would match the route except
@@ -521,10 +543,20 @@ type Pool struct {
 	// lastPicked and then by account ID. Only used when weights differ.
 	weightCounter   map[string]map[string]int64
 	routingStrategy string
+	// aggregationStrategyOverride, when true, lets each aggregate model use
+	// its own Strategy field. When false, aggregate routes inherit the global
+	// routingStrategy and ignore per-model Strategy (except failover budgets).
+	aggregationStrategyOverride bool
 	// defaultCreditFloor is the global credit floor applied to accounts that
 	// have no per-account override. Zero disables the floor. Guarded by mu.
 	defaultCreditFloor  float64
 	defaultPercentFloor float64
+	// circuitPolicy + circuitCounts implement soft-open fuses before a
+	// cooldown clock is written (LiteLLM allowed_fails / Portkey CB).
+	circuitPolicy CircuitPolicy
+	circuitCounts map[string]circuitCounter
+	// adaptive holds per-account live health for RoutingStrategyAdaptive.
+	adaptive map[string]*adaptiveSample
 	// stateCounter is the monotonic source for Item.StateVersion. Bumped
 	// under p.mu on every persistable mutation, so the version stamped onto
 	// a snapshot reflects its true production order even though the observer
@@ -534,6 +566,11 @@ type Pool struct {
 	// catalogGeneration bumps whenever any account's L0 catalog is written or
 	// expired. Display projections memoize against this, not a wall-clock TTL.
 	catalogGeneration atomic.Uint64
+	// routeCand / regionTally are PickRoute scratch buffers reused under mu so
+	// candidate build/sort/region tally avoid a fresh alloc and (for sort)
+	// avoid swapping full Item values on every request.
+	routeCand   []int
+	regionTally map[string]int
 }
 
 // PoolObserver receives a cloned Item after a persistable mutation
@@ -587,7 +624,15 @@ func NewPool(urls []string, ids []string) *Pool {
 			ID: id, URL: url, Provider: "qoder", Runtime: "child_process",
 		})
 	}
-	return &Pool{items: items, routingStrategy: RoutingStrategyRoundRobin, defaultCreditFloor: 0, defaultPercentFloor: 0}
+	return &Pool{
+		items:                       items,
+		routingStrategy:             RoutingStrategyWeightedRoundRobin,
+		aggregationStrategyOverride: false,
+		defaultCreditFloor:          0,
+		defaultPercentFloor:         0,
+		circuitPolicy:               DefaultCircuitPolicy(),
+		circuitCounts:               map[string]circuitCounter{},
+	}
 }
 
 // SetDefaultCreditFloor sets the global floor applied to accounts without a
@@ -656,11 +701,33 @@ func (p *Pool) SetRoutingStrategy(strategy string) {
 
 func (p *Pool) RoutingStrategy() string {
 	if p == nil {
-		return RoutingStrategyRoundRobin
+		return RoutingStrategyWeightedRoundRobin
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return NormalizeRoutingStrategy(p.routingStrategy)
+}
+
+// SetAggregationStrategyOverride toggles whether aggregate models may override
+// the global routing strategy. Nil-safe.
+func (p *Pool) SetAggregationStrategyOverride(enabled bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.aggregationStrategyOverride = enabled
+	p.mu.Unlock()
+}
+
+// AggregationStrategyOverride reports whether per-model aggregate strategies
+// replace the global routing strategy for logical model routes.
+func (p *Pool) AggregationStrategyOverride() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.aggregationStrategyOverride
 }
 
 func (p *Pool) SetWeight(id string, weight int) {
@@ -681,25 +748,181 @@ func (p *Pool) Len() int {
 	return p.LenRoute(RouteQuery{})
 }
 
-// LenRoute counts the candidate set for one route query, so retry attempts
-// match the current pool instead of every registered account.
-// ReadyItems returns ready accounts for a route without moving a cursor.
-func (p *Pool) ReadyItems(q RouteQuery) []Item {
+// PoolCounts is a lock-scoped snapshot of live pool occupancy for console
+// summaries. It avoids rebuilding full AccountView rows on every poll.
+type PoolCounts struct {
+	Items    int
+	Ready    int
+	Hot      int
+	Cooling  int
+	InFlight int
+}
+
+// Counts returns ready/hot/cooling/in-flight totals from the live pool.
+func (p *Pool) Counts() PoolCounts {
+	if p == nil {
+		return PoolCounts{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	out := PoolCounts{Items: len(p.items)}
+	for _, item := range p.items {
+		if itemReady(item) {
+			out.Ready++
+		}
+		if item.Hot != nil && *item.Hot {
+			out.Hot++
+		}
+		if itemDown(item, now) {
+			out.Cooling++
+		}
+		out.InFlight += item.InFlight
+	}
+	return out
+}
+
+// LiveSlot is the pool-side occupancy/cooldown slice for one /api/live poll.
+type LiveSlot struct {
+	InFlight       int
+	InFlightSince  time.Time
+	DownUntil      time.Time
+	ModelDownUntil map[string]time.Time
+	LastKind       string
+}
+
+// LiveSlots returns a one-lock occupancy map keyed by account id.
+func (p *Pool) LiveSlots() map[string]LiveSlot {
 	if p == nil {
 		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
+	out := make(map[string]LiveSlot, len(p.items))
+	for _, item := range p.items {
+		slot := LiveSlot{
+			InFlight:      item.InFlight,
+			InFlightSince: item.InFlightSince,
+			LastKind:      item.LastKind,
+		}
+		if !item.DownUntil.IsZero() && now.Before(item.DownUntil) {
+			slot.DownUntil = item.DownUntil
+		}
+		if len(item.ModelDownUntil) > 0 {
+			models := make(map[string]time.Time, len(item.ModelDownUntil))
+			for model, until := range item.ModelDownUntil {
+				if now.Before(until) {
+					models[model] = until
+				}
+			}
+			if len(models) > 0 {
+				slot.ModelDownUntil = models
+			}
+		}
+		out[item.ID] = slot
+	}
+	return out
+}
+
+// ConsoleSlot is the pool slice an AccountView list needs without cloning
+// Catalog / Models / routing maps from Item.clone.
+type ConsoleSlot struct {
+	Ready                  *bool
+	Hot                    *bool
+	InFlight               int
+	InFlightSince          time.Time
+	Restarts               int
+	RuntimeState           string
+	RestartBackoffLevel    int
+	NextRestartAt          time.Time
+	Quota                  *QuotaSnapshot
+	LastError              string
+	LastKind               string
+	DownUntil              time.Time
+	UpstreamDownUntil      time.Time
+	GatewayDownUntil       time.Time
+	ModelDownUntil         map[string]time.Time
+	ModelUpstreamDownUntil map[string]time.Time
+	ModelGatewayDownUntil  map[string]time.Time
+}
+
+// ConsoleSlots returns one-lock console projections keyed by account id.
+func (p *Pool) ConsoleSlots() map[string]ConsoleSlot {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make(map[string]ConsoleSlot, len(p.items))
+	for _, item := range p.items {
+		slot := ConsoleSlot{
+			Ready:               item.Ready,
+			Hot:                 item.Hot,
+			InFlight:            item.InFlight,
+			InFlightSince:       item.InFlightSince,
+			Restarts:            item.Restarts,
+			RuntimeState:        item.RuntimeState,
+			RestartBackoffLevel: item.RestartBackoffLevel,
+			NextRestartAt:       item.NextRestartAt,
+			LastError:           item.LastError,
+			LastKind:            item.LastKind,
+			DownUntil:           item.DownUntil,
+			UpstreamDownUntil:   item.UpstreamDownUntil,
+			GatewayDownUntil:    item.GatewayDownUntil,
+		}
+		if item.Quota != nil {
+			q := *item.Quota
+			slot.Quota = &q
+		}
+		if len(item.ModelDownUntil) > 0 {
+			slot.ModelDownUntil = copyTimeMap(item.ModelDownUntil)
+		}
+		if len(item.ModelUpstreamDownUntil) > 0 {
+			slot.ModelUpstreamDownUntil = copyTimeMap(item.ModelUpstreamDownUntil)
+		}
+		if len(item.ModelGatewayDownUntil) > 0 {
+			slot.ModelGatewayDownUntil = copyTimeMap(item.ModelGatewayDownUntil)
+		}
+		out[item.ID] = slot
+	}
+	return out
+}
+
+func copyTimeMap(in map[string]time.Time) map[string]time.Time {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Time, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// LenRoute counts the candidate set for one route query, so retry attempts
+// match the current pool instead of every registered account.
+// ReadyItems returns ready accounts for a route without moving a cursor.
+// Aggregation seat scans only need identity, catalog snapshots, ProvenModels,
+// Quota, and InFlight after the readiness filters run under p.mu, so this
+// uses cloneReady (clears cooldown maps; shares ProvenModels/Quota).
+func (p *Pool) ReadyItems(q RouteQuery) []Item {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	normalizeRouteFilters(&q)
+	now := time.Now()
 	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
 		q.fefoNow = now
 	}
 	q.creditFloorDefault = p.defaultCreditFloor
 	q.percentFloorDefault = p.defaultPercentFloor
-	out := make([]Item, 0)
+	out := make([]Item, 0, len(p.items))
 	for _, item := range p.items {
-		if routeMatches(item, q) && !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
-			out = append(out, item.clone())
+		if routeMatches(item, q) && !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) && itemScheduleOpen(item, now) {
+			out = append(out, item.cloneReady())
 		}
 	}
 	return out
@@ -743,6 +966,7 @@ func (p *Pool) LenRoute(q RouteQuery) int {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	normalizeRouteFilters(&q)
 	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
 		q.fefoNow = time.Now()
 	}
@@ -767,6 +991,7 @@ func (p *Pool) HasCapacity(q RouteQuery) bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	normalizeRouteFilters(&q)
 	now := time.Now()
 	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
 		q.fefoNow = now
@@ -774,7 +999,7 @@ func (p *Pool) HasCapacity(q RouteQuery) bool {
 	q.creditFloorDefault = p.defaultCreditFloor
 	q.percentFloorDefault = p.defaultPercentFloor
 	for _, item := range p.items {
-		if routeMatches(item, q) && !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
+		if routeMatches(item, q) && !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) && itemScheduleOpen(item, now) {
 			return true
 		}
 	}
@@ -791,6 +1016,7 @@ func (p *Pool) QuotaBlockedForModel(q RouteQuery) (Item, bool) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	normalizeRouteFilters(&q)
 	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
 		q.fefoNow = time.Now()
 	}
@@ -820,18 +1046,6 @@ func (p *Pool) CooldownModelID(id, publicModel string) string {
 		}
 	}
 	return publicModel
-}
-
-func (p *Pool) First() (Item, bool) {
-	if p == nil {
-		return Item{}, false
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.items) == 0 {
-		return Item{}, false
-	}
-	return p.items[0].clone(), true
 }
 
 func (p *Pool) ByID(id string) (Item, bool) {
@@ -877,52 +1091,42 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 
 func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 	now := time.Now()
+	normalizeRouteFilters(&q)
 	strategy := p.effectiveRoutingStrategy(q)
 	if strategy == RoutingStrategyFEFO {
 		q.fefoNow = now
 	}
 	q.creditFloorDefault = p.defaultCreditFloor
 	q.percentFloorDefault = p.defaultPercentFloor
-	// One pass over the pool: routeMatches is the expensive predicate
-	// (provider/region/model/quota/cooldown), so do not build an index slice
-	// and then walk it again just to test readiness.
-	available := make([]Item, 0, len(p.items))
-	for _, item := range p.items {
-		if !routeMatches(item, q) {
-			continue
-		}
-		if !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) {
-			available = append(available, item)
-		}
-	}
+	// PreferAccount can return without scanning the pool. Resolve it first so a
+	// hot pin path skips candidate build/sort entirely.
 	if q.PreferAccount != "" {
-		var pinned *Item
-		for i := range p.items {
-			if p.items[i].ID != q.PreferAccount {
-				continue
-			}
-			copy := p.items[i]
-			pinned = &copy
-			break
-		}
-		if pinned != nil {
-			if _, skip := q.Excluded[pinned.ID]; !skip {
-				if routeModel(q.PublicModel) != "" && !itemCouldServeModel(*pinned, effectiveModel(*pinned, q)) {
-					return Item{}, false
-				}
-				if routeMatches(*pinned, q) && !itemDown(*pinned, now) &&
-					!itemModelDown(*pinned, q, now) && !itemSaturated(*pinned) {
-					return *pinned, true
-				}
-			}
+		if pinned, handled, ok := p.preferAccountLocked(q, now); handled {
+			return pinned, ok
 		}
 		// Historical Qoder clients may pin an unknown account label; fall back
 		// to normal scheduling like the pre-provider pool did. A cooling pin
 		// sticky-escapes among eligible accounts that still serve the model.
 	}
+	// One pass: collect ready candidate *indices* into a reused buffer so we
+	// never allocate a fresh []Item and never swap full Item values in sort.
+	cand := p.routeCand[:0]
+	if cap(cand) < len(p.items) {
+		cand = make([]int, 0, len(p.items))
+	}
+	for i := range p.items {
+		item := p.items[i]
+		if !routeMatches(item, q) {
+			continue
+		}
+		if !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) && itemScheduleOpen(item, now) {
+			cand = append(cand, i)
+		}
+	}
+	p.routeCand = cand
 	// Candidates that are ready right now. Sorted by ID so the rotation
 	// cursor can resume from the previous pick even as the set changes.
-	if len(available) == 0 {
+	if len(cand) == 0 {
 		// Nothing is ready right now. Distinguish the two failure modes so
 		// the caller does not dispatch a request that the worker is
 		// guaranteed to reject: if every eligible account is only
@@ -937,11 +1141,11 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 			if !routeHintMatches(item, q) {
 				continue
 			}
-			if !itemDown(item, now) && !itemModelDown(item, q, now) {
+			if !itemDown(item, now) && !itemModelDown(item, q, now) && itemScheduleOpen(item, now) {
 				// Saturated only — skip; not a candidate for the retry hint.
 				continue
 			}
-			if !found || resumeAt(item, q).Before(resumeAt(best, q)) {
+			if !found || resumeAt(item, q, now).Before(resumeAt(best, q, now)) {
 				best = item
 				found = true
 			}
@@ -952,16 +1156,18 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 	// configured priority (lower first), then ID for a stable tie-break. The
 	// existing failover loop excludes the picked account on error, which
 	// naturally falls through to the next priority.
+	items := p.items
 	if strategy == AggregationStrategyPriority && q.PriorityResolver != nil {
-		sort.SliceStable(available, func(i, j int) bool {
-			pi, pj := q.PriorityResolver(available[i]), q.PriorityResolver(available[j])
+		sort.SliceStable(cand, func(i, j int) bool {
+			a, b := items[cand[i]], items[cand[j]]
+			pi, pj := q.PriorityResolver(a), q.PriorityResolver(b)
 			if pi != pj {
 				return pi < pj
 			}
-			return available[i].ID < available[j].ID
+			return a.ID < b.ID
 		})
 	} else {
-		sort.Slice(available, func(i, j int) bool { return available[i].ID < available[j].ID })
+		sort.Slice(cand, func(i, j int) bool { return items[cand[i]].ID < items[cand[j]].ID })
 	}
 	key := rotationKey(q)
 	p.ensureRotationKey(key)
@@ -979,79 +1185,96 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 	// or an aggregated model whose members carry their own provider/region)
 	// must rank every member; latching one region would silently pin the whole
 	// route to that region's provider and strand the other members.
-	if q.RegionFilter == "" && q.ModelResolver == nil && !crossProviderCandidates(available) && !isQuotaRoutingStrategy(strategy) {
+	if q.RegionFilter == "" && q.ModelResolver == nil && !crossProviderCandidateIdx(items, cand) {
 		if previous, ok := p.lastRegion[key]; ok {
 			// The latch is a hint, not a commitment: the pool can change
 			// underneath it. Keep the remembered region only while it still
 			// carries a fair share of the route; a latch left far behind by
 			// a bulk pool change is dropped so the route re-seats below.
-			if subset := inRegion(available, previous); len(subset) > 0 && !regionLatchStale(len(subset), available) {
-				available = subset
+			latched := countRegionIdx(items, cand, previous)
+			if latched > 0 && !regionLatchStaleIdx(p, items, cand, latched) {
+				cand = filterRegionIdx(items, cand, previous)
 			} else {
 				delete(p.lastRegion, key)
 			}
 		}
 		if _, ok := p.lastRegion[key]; !ok {
-			if preferred := largestRegion(available); preferred != "" {
+			if preferred := largestRegionIdx(p, items, cand); preferred != "" {
 				p.lastRegion[key] = preferred
-				if subset := inRegion(available, preferred); len(subset) > 0 {
-					available = subset
-				}
+				cand = filterRegionIdx(items, cand, preferred)
 			}
 		}
 	} else {
-		p.lastRegion[key] = itemRegion(available[0])
+		p.lastRegion[key] = itemRegion(items[cand[0]])
 	}
 	if strategy == RoutingStrategyFEFO {
-		available = fefoCandidates(available, q.PublicModel, now, q.ModelResolver)
+		cand = fefoCandidateIdx(items, cand, q.PublicModel, now, q.ModelResolver)
 	}
-	// Priority order always uses the highest-priority available member; on
-	// failure the route loop excludes it and the next retry takes the next one.
+	p.routeCand = cand
+	// All strategies pick from candidate indices — no per-request []Item materialize.
 	if strategy == AggregationStrategyPriority {
-		picked := available[0]
+		picked := items[cand[0]]
 		p.lastPicked[key] = picked.ID
 		p.lastRegion[key] = itemRegion(picked)
 		return picked, true
 	}
-	if strategy == RoutingStrategyLeastQuotaFirst || strategy == RoutingStrategyMostQuotaFirst {
-		picked := pickQuotaStrategy(available, strategy == RoutingStrategyMostQuotaFirst, p.lastPicked[key])
-		p.lastPicked[key] = picked.ID
-		p.lastRegion[key] = itemRegion(picked)
-		return picked, true
-	}
-	if strategy == RoutingStrategyFillFirst {
-		picked := pickFillFirstWithWeight(available, q)
-		p.lastPicked[key] = picked.ID
-		p.lastRegion[key] = itemRegion(picked)
-		return picked, true
-	}
-	if strategy == RoutingStrategyWeightedRoundRobin {
-		weighted, ok := p.pickWeighted(available, key, q)
+	var picked Item
+	switch strategy {
+	case RoutingStrategyAdaptive:
+		picked = p.pickAdaptiveIdx(items, cand, q, p.lastPicked[key])
+	case RoutingStrategyLeastBusy:
+		picked = pickLeastBusyIdx(items, cand, p.lastPicked[key])
+	case RoutingStrategyFillFirst:
+		picked = pickFillFirstWithWeightIdx(items, cand, q)
+	case RoutingStrategyWeightedRoundRobin:
+		weighted, ok := p.pickWeightedIdx(items, cand, key, q)
 		if !ok {
-			picked := available[successorIndex(available, p.lastPicked[key])]
-			p.lastPicked[key] = picked.ID
-			p.lastRegion[key] = itemRegion(picked)
-			return picked, true
+			picked = items[cand[successorIndexIdx(items, cand, p.lastPicked[key])]]
+		} else {
+			// Differentiated weights: smooth weighted round-robin keeps the
+			// load proportional without bursting one high-weight account first.
+			picked = weighted
 		}
-		// Differentiated weights: smooth weighted round-robin keeps the load
-		// proportional without bursting one high-weight account first.
-		p.lastPicked[key] = weighted.ID
-		p.lastRegion[key] = itemRegion(weighted)
-		return weighted, true
+	default:
+		picked = items[cand[successorIndexIdx(items, cand, p.lastPicked[key])]]
 	}
-	picked := available[successorIndex(available, p.lastPicked[key])]
 	p.lastPicked[key] = picked.ID
 	p.lastRegion[key] = itemRegion(picked)
 	return picked, true
 }
 
-func pickFillFirst(available []Item) Item {
-	return pickFillFirstWithWeight(available, RouteQuery{})
+// preferAccountLocked resolves PreferAccount under p.mu. handled=true means the
+// pin path decided the outcome (ok may still be false for model-mismatch).
+func (p *Pool) preferAccountLocked(q RouteQuery, now time.Time) (Item, bool, bool) {
+	var pinned *Item
+	for i := range p.items {
+		if p.items[i].ID != q.PreferAccount {
+			continue
+		}
+		copy := p.items[i]
+		pinned = &copy
+		break
+	}
+	if pinned == nil {
+		return Item{}, false, false
+	}
+	if _, skip := q.Excluded[pinned.ID]; skip {
+		return Item{}, false, false
+	}
+	if routeModel(q.PublicModel) != "" && !itemCouldServeModel(*pinned, effectiveModel(*pinned, q)) {
+		return Item{}, true, false
+	}
+	if routeMatches(*pinned, q) && !itemDown(*pinned, now) &&
+		!itemModelDown(*pinned, q, now) && !itemSaturated(*pinned) && itemScheduleOpen(*pinned, now) {
+		return *pinned, true, true
+	}
+	return Item{}, false, false
 }
 
-func pickFillFirstWithWeight(available []Item, q RouteQuery) Item {
-	picked := available[0]
-	for _, item := range available[1:] {
+func pickFillFirstWithWeightIdx(items []Item, cand []int, q RouteQuery) Item {
+	picked := items[cand[0]]
+	for _, idx := range cand[1:] {
+		item := items[idx]
 		if routeItemWeight(item, q) > routeItemWeight(picked, q) ||
 			(routeItemWeight(item, q) == routeItemWeight(picked, q) && item.ID < picked.ID) {
 			picked = item
@@ -1060,90 +1283,44 @@ func pickFillFirstWithWeight(available []Item, q RouteQuery) Item {
 	return picked
 }
 
-func isQuotaRoutingStrategy(strategy string) bool {
-	return strategy == RoutingStrategyLeastQuotaFirst || strategy == RoutingStrategyMostQuotaFirst
-}
-
-// quotaRemainingRatio returns the account's remaining quota as 0..1. Quota
-// units differ across providers, so absolute Remaining values are not
-// comparable; remaining/total is used when available, otherwise the used
-// Percentage is converted to a remaining ratio. Unknown quota sorts last.
-func quotaRemainingRatio(item Item) (float64, bool) {
-	q := item.Quota
-	if q == nil || q.Exceeded {
-		return 0, false
-	}
-	if q.Total > 0 {
-		ratio := q.Remaining / q.Total
-		if ratio < 0 {
-			ratio = 0
-		} else if ratio > 1 {
-			ratio = 1
+// pickLeastBusyIdx chooses the candidate with the fewest in-flight requests.
+// Ties rotate from lastID so a quiet pair does not pin forever.
+// cand is already ID-sorted by PickRoute, so a single forward scan finds the
+// successor among ties without allocating a secondary slice.
+func pickLeastBusyIdx(items []Item, cand []int, lastID string) Item {
+	minInFlight := items[cand[0]].InFlight
+	for _, idx := range cand[1:] {
+		if items[idx].InFlight < minInFlight {
+			minInFlight = items[idx].InFlight
 		}
-		return ratio, true
 	}
-	// Percentage is only meaningful when the provider actually reported one.
-	// A snapshot with neither Total nor Percentage is unknown (zero value means
-	// "unknown" in accounts.QuotaSnapshot), so it must not sort as 100% remaining.
-	if q.Percentage > 0 && q.Percentage <= 100 {
-		return (100 - q.Percentage) / 100, true
-	}
-	return 0, false
-}
-
-func pickQuotaStrategy(available []Item, most bool, lastID string) Item {
-	best := make([]Item, 0, len(available))
-	var bestRatio float64
-	var bestKnown bool
-	started := false
-	for _, item := range available {
-		ratio, known := quotaRemainingRatio(item)
-		if !started {
-			best = append(best, item)
-			bestRatio, bestKnown, started = ratio, known, true
+	first := -1
+	for _, idx := range cand {
+		item := items[idx]
+		if item.InFlight != minInFlight {
 			continue
 		}
-		better := false
-		switch {
-		case known && !bestKnown:
-			better = true
-		case !known && bestKnown:
-			better = false
-		case known == bestKnown:
-			if most {
-				better = ratio > bestRatio
-			} else {
-				better = ratio < bestRatio
-			}
+		if first < 0 {
+			first = idx
 		}
-		switch {
-		case better:
-			best = best[:0]
-			best = append(best, item)
-			bestRatio, bestKnown = ratio, known
-		case known == bestKnown && ratio == bestRatio:
-			best = append(best, item)
+		if lastID == "" || item.ID > lastID {
+			return item
 		}
 	}
-	// A quota strategy ranks by remaining quota first, but equal (or unknown)
-	// quotas must still rotate. Falling back to the lowest ID there pins the
-	// route to one account forever and makes a full account look unavailable
-	// until its quota snapshot catches up.
-	sort.Slice(best, func(i, j int) bool { return best[i].ID < best[j].ID })
-	return best[successorIndex(best, lastID)]
+	return items[first]
 }
 
-// pickWeighted runs smooth weighted round-robin when candidates have differing
+// pickWeightedIdx runs smooth weighted round-robin when candidates have differing
 // weights. It reports false when every candidate shares one weight, which
 // leaves plain round-robin in charge: with a uniform pool the two are
 // equivalent, and the ID cursor is what keeps rotation stable across a
 // changing candidate set.
-func (p *Pool) pickWeighted(available []Item, key string, q RouteQuery) (Item, bool) {
+func (p *Pool) pickWeightedIdx(items []Item, cand []int, key string, q RouteQuery) (Item, bool) {
 	total := int64(0)
 	uniform := true
-	first := routeItemWeight(available[0], q)
-	for _, item := range available {
-		weight := int64(routeItemWeight(item, q))
+	first := routeItemWeight(items[cand[0]], q)
+	for _, idx := range cand {
+		weight := int64(routeItemWeight(items[idx], q))
 		total += weight
 		if weight != int64(first) {
 			uniform = false
@@ -1163,31 +1340,32 @@ func (p *Pool) pickWeighted(available []Item, key string, q RouteQuery) (Item, b
 	// evenly across a window instead of front-loading the heaviest candidate.
 	best := -1
 	var bestCurrent int64
-	for i := range available {
-		current := p.weightCounter[key][available[i].ID] + int64(routeItemWeight(available[i], q))
-		p.weightCounter[key][available[i].ID] = current
+	for _, idx := range cand {
+		item := items[idx]
+		current := p.weightCounter[key][item.ID] + int64(routeItemWeight(item, q))
+		p.weightCounter[key][item.ID] = current
 		if best < 0 || current > bestCurrent {
-			best = i
+			best = idx
 			bestCurrent = current
 		}
 	}
 	if best < 0 {
 		return Item{}, false
 	}
-	p.weightCounter[key][available[best].ID] -= total
-	return available[best], true
+	p.weightCounter[key][items[best].ID] -= total
+	return items[best], true
 }
 
-// successorIndex returns the position of the first candidate ordered after
-// lastID, wrapping to the head. Candidates are sorted by ID, so this resumes
-// rotation at the account following the previous pick even when candidates
-// were filtered out in between. An empty lastID starts at the head.
-func successorIndex(available []Item, lastID string) int {
+// successorIndexIdx returns the position in cand of the first candidate ordered
+// after lastID, wrapping to the head. Candidates are sorted by ID, so this
+// resumes rotation at the account following the previous pick even when
+// candidates were filtered out in between. An empty lastID starts at the head.
+func successorIndexIdx(items []Item, cand []int, lastID string) int {
 	if lastID == "" {
 		return 0
 	}
-	index := sort.Search(len(available), func(i int) bool { return available[i].ID > lastID })
-	if index >= len(available) {
+	index := sort.Search(len(cand), func(i int) bool { return items[cand[i]].ID > lastID })
+	if index >= len(cand) {
 		return 0
 	}
 	return index
@@ -1208,11 +1386,50 @@ func (p *Pool) ensureRotationKey(key string) {
 	}
 }
 
-// largestRegionCount returns how many candidates sit in the biggest region.
-func largestRegionCount(items []Item) int {
-	counts := map[string]int{}
-	for _, item := range items {
-		counts[itemRegion(item)]++
+// regionLatchStaleIdx reports whether a route's remembered region has been
+// left far behind by the rest of its candidates. The factor-of-two hysteresis
+// keeps a roughly balanced pool on its current region instead of thrashing
+// between two comparable regions, while a latch left behind by a bulk pool
+// change is dropped so the route re-seats on the largest region. Must be
+// called with p.mu held.
+func regionLatchStaleIdx(p *Pool, items []Item, cand []int, latchedCount int) bool {
+	return latchedCount*2 < largestRegionCountIdx(p, items, cand)
+}
+
+// crossProviderCandidateIdx reports whether the candidate indices span more
+// than one provider family. A cross-provider route is a shared model route,
+// not a regional pool, so it must not latch onto one region.
+func crossProviderCandidateIdx(items []Item, cand []int) bool {
+	if len(cand) < 2 {
+		return false
+	}
+	first := itemProvider(items[cand[0]])
+	for _, idx := range cand[1:] {
+		if itemProvider(items[idx]) != first {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Pool) resetRegionTally() map[string]int {
+	tally := p.regionTally
+	if tally == nil {
+		tally = make(map[string]int, 4)
+		p.regionTally = tally
+		return tally
+	}
+	for k := range tally {
+		delete(tally, k)
+	}
+	return tally
+}
+
+// largestRegionCountIdx returns how many candidates sit in the biggest region.
+func largestRegionCountIdx(p *Pool, items []Item, cand []int) int {
+	counts := p.resetRegionTally()
+	for _, idx := range cand {
+		counts[itemRegion(items[idx])]++
 	}
 	best := 0
 	for _, count := range counts {
@@ -1223,38 +1440,12 @@ func largestRegionCount(items []Item) int {
 	return best
 }
 
-// regionLatchStale reports whether a route's remembered region has been left
-// far behind by the rest of its candidates. The factor-of-two hysteresis keeps
-// a roughly balanced pool on its current region instead of thrashing between
-// two comparable regions, while a latch left behind by a bulk pool change is
-// dropped so the route re-seats on the largest region. Must be called with
-// p.mu held.
-func regionLatchStale(latchedCount int, available []Item) bool {
-	return latchedCount*2 < largestRegionCount(available)
-}
-
-// crossProviderCandidates reports whether the candidate set spans more than
-// one provider family. A cross-provider route is a shared model route, not a
-// regional pool, so it must not latch onto one region.
-func crossProviderCandidates(items []Item) bool {
-	if len(items) < 2 {
-		return false
-	}
-	first := itemProvider(items[0])
-	for _, item := range items[1:] {
-		if itemProvider(item) != first {
-			return true
-		}
-	}
-	return false
-}
-
-// largestRegion returns the region with the most candidates, breaking ties by
-// name so the choice is stable across restarts rather than map-order random.
-func largestRegion(items []Item) string {
-	counts := map[string]int{}
-	for _, item := range items {
-		counts[itemRegion(item)]++
+// largestRegionIdx returns the region with the most candidates, breaking ties
+// by name so the choice is stable across restarts rather than map-order random.
+func largestRegionIdx(p *Pool, items []Item, cand []int) string {
+	counts := p.resetRegionTally()
+	for _, idx := range cand {
+		counts[itemRegion(items[idx])]++
 	}
 	best := ""
 	bestCount := 0
@@ -1267,16 +1458,26 @@ func largestRegion(items []Item) string {
 	return best
 }
 
-// inRegion narrows candidates to one region. An empty pool means that region
-// has nothing available right now and the caller should fall back to all.
-func inRegion(items []Item, region string) []Item {
-	out := make([]Item, 0, len(items))
-	for _, item := range items {
-		if itemRegion(item) == region {
-			out = append(out, item)
+func countRegionIdx(items []Item, cand []int, region string) int {
+	n := 0
+	for _, idx := range cand {
+		if itemRegion(items[idx]) == region {
+			n++
 		}
 	}
-	return out
+	return n
+}
+
+// filterRegionIdx narrows candidate indices to one region in place.
+func filterRegionIdx(items []Item, cand []int, region string) []int {
+	n := 0
+	for _, idx := range cand {
+		if itemRegion(items[idx]) == region {
+			cand[n] = idx
+			n++
+		}
+	}
+	return cand[:n]
 }
 
 // itemSaturated reports whether the account already serves its configured
@@ -1319,8 +1520,8 @@ func modelScopedCooldown(kind string) bool {
 }
 
 // resumeAt is the moment an item becomes usable again for this route,
-// considering both account-level and model-level cooldowns.
-func resumeAt(item Item, q RouteQuery) time.Time {
+// considering account/model cooldowns and the daily availability window.
+func resumeAt(item Item, q RouteQuery, now time.Time) time.Time {
 	next := item.DownUntil
 	model := cooldownModel(item, effectiveModel(item, q))
 	if model != "" {
@@ -1328,20 +1529,23 @@ func resumeAt(item Item, q RouteQuery) time.Time {
 			next = until
 		}
 	}
+	if sched := accounts.ScheduleNextOpen(itemSchedule(item), now); !sched.IsZero() {
+		if next.IsZero() || sched.After(next) {
+			next = sched
+		}
+	}
 	return next
 }
 
-// CooldownScope identifies whether the retry hint is caused by the whole
-// account or only by the requested model.
-func (p *Pool) CooldownScope(item Item, publicModel string) string {
-	now := time.Now()
-	if itemDown(item, now) {
-		return "account"
+func itemSchedule(item Item) accounts.AvailabilitySchedule {
+	return accounts.AvailabilitySchedule{
+		Start: item.AvailableStart, End: item.AvailableEnd,
+		Timezone: item.AvailableTimezone, Days: item.AvailableDays,
 	}
-	if itemModelDown(item, RouteQuery{PublicModel: publicModel}, now) {
-		return "model"
-	}
-	return ""
+}
+
+func itemScheduleOpen(item Item, now time.Time) bool {
+	return accounts.ScheduleAvailableAt(itemSchedule(item), now)
 }
 
 // RetryAfter reports how long the selected item remains unavailable for a route.
@@ -1355,7 +1559,7 @@ func (p *Pool) RetryAfter(item Item, publicModel string, resolver ...func(Item) 
 	if len(resolver) > 0 && resolver[0] != nil {
 		q.ModelResolver = resolver[0]
 	}
-	until := resumeAt(item, q)
+	until := resumeAt(item, q, time.Now())
 	if until.IsZero() {
 		return 0
 	}
@@ -1390,11 +1594,13 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 		// Auth, quota, and worker readiness stay account-wide; every other
 		// failure that names a model is scoped to that model. A 5xx or timeout
 		// on one model must not park the account for the models that still
-		// work.
+		// work. Adaptive samples use the same scope so a flaky model does not
+		// demote siblings on the same personal account.
 		model := cooldownModelKey(c.Model)
 		if !modelScopedCooldown(c.Kind) {
 			model = ""
 		}
+		p.recordAdaptiveFailureLocked(id, model)
 		var prevKind string
 		source := normalizeCooldownSource(c.Source)
 		if model != "" {
@@ -1412,15 +1618,28 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 		}
 		if c.Kind != KindInvalidRequest {
 			if model != "" {
-				if p.items[i].ModelLastKind == nil {
-					p.items[i].ModelLastKind = map[string]string{}
-				}
+				// Copy-on-write: ModelLastKind is a shared immutable snapshot.
+				p.items[i].ModelLastKind = cowStringMap(p.items[i].ModelLastKind)
 				p.items[i].ModelLastKind[model] = c.Kind
 			} else {
 				p.items[i].LastKind = c.Kind
 			}
 		}
 		if c.Cooldown > 0 && !(p.items[i].NoCooldown && poolModeSkipsCooldown(c.Kind)) {
+			scope := CoolScopeAccount
+			if model != "" {
+				scope = CoolScopeModel
+			}
+			// Soft-open fuse: capacity noise (rate_limit / short 5xx) must not
+			// park the account/model on the first blip. Auth/quota still open
+			// immediately (allowed fails = 0).
+			if !p.circuitShouldOpen(id, model, scope, c.Kind) {
+				p.stateCounter++
+				p.items[i].StateVersion = p.stateCounter
+				snapshot := p.items[i].cloneObserver()
+				changed = &snapshot
+				break
+			}
 			// Repeated failures of the same kind back off exponentially so a
 			// persistently broken account stops consuming attempts at a fixed
 			// interval. A new failure kind starts the ladder over. Backoff is
@@ -1429,9 +1648,8 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 			level := 0
 			if prevKind == c.Kind && c.Kind != KindInvalidRequest {
 				if model != "" {
-					if p.items[i].ModelBackoff == nil {
-						p.items[i].ModelBackoff = map[string]int{}
-					}
+					// Copy-on-write: ModelBackoff is a shared immutable snapshot.
+					p.items[i].ModelBackoff = cowIntMap(p.items[i].ModelBackoff)
 					if p.items[i].ModelBackoff[model] < backoffMaxLevel {
 						p.items[i].ModelBackoff[model]++
 					}
@@ -1445,9 +1663,7 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 			} else {
 				// New kind: reset that ladder so it starts over.
 				if model != "" {
-					if p.items[i].ModelBackoff == nil {
-						p.items[i].ModelBackoff = map[string]int{}
-					}
+					p.items[i].ModelBackoff = cowIntMap(p.items[i].ModelBackoff)
 					p.items[i].ModelBackoff[model] = 0
 				} else {
 					p.items[i].BackoffLevel = 0
@@ -1456,6 +1672,10 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 			cooldown := c.Cooldown
 			if level > 1 {
 				cooldown, _ = nextBackoffCooldown(c.Cooldown, level-1)
+				// Jitter only on escalated repeats so shared outages do not
+				// wake every account together. First cool of a kind stays
+				// exact (quota-to-midnight, Retry-After, tests).
+				cooldown = applyCooldownJitter(cooldown)
 			}
 			until := time.Now().Add(cooldown)
 			if model != "" {
@@ -1470,6 +1690,7 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 					p.items[i].UpstreamKind = c.Kind
 				}
 			}
+			p.clearCircuitCounter(id, model, scope)
 		}
 		// Stamp a monotonic version under the lock so the persistence
 		// drainer can discard a stale snapshot that arrives after a newer
@@ -1477,10 +1698,9 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 		// released, so observer-arrival order is not production order).
 		p.stateCounter++
 		p.items[i].StateVersion = p.stateCounter
-		// Deep-copy the mutable reference fields before handing the snapshot
-		// to the async persistence drainer, which reads them off the pool
-		// lock. A struct copy would alias ModelDownUntil/ModelBackoff/etc.
-		snapshot := p.items[i].clone()
+		// cloneObserver keeps cooldown maps for the persistence drainer and
+		// drops Catalog/Models/Quota so dirty-set entries do not pin them.
+		snapshot := p.items[i].cloneObserver()
 		changed = &snapshot
 		break
 	}
@@ -1547,7 +1767,7 @@ func (p *Pool) ClearAccountQuotaCooldown(id string) {
 		}
 		p.stateCounter++
 		it.StateVersion = p.stateCounter
-		snapshot := it.clone()
+		snapshot := it.cloneObserver()
 		changed = &snapshot
 		break
 	}
@@ -1578,13 +1798,19 @@ func (p *Pool) ClearCooldown(id, model string) bool {
 		}
 		if scoped := cooldownModelKey(model); scoped != "" {
 			clearModelCooldown(&p.items[i], scoped)
-			delete(p.items[i].ModelBackoff, scoped)
-			if len(p.items[i].ModelBackoff) == 0 {
-				p.items[i].ModelBackoff = nil
+			if p.items[i].ModelBackoff != nil {
+				p.items[i].ModelBackoff = cowIntMap(p.items[i].ModelBackoff)
+				delete(p.items[i].ModelBackoff, scoped)
+				if len(p.items[i].ModelBackoff) == 0 {
+					p.items[i].ModelBackoff = nil
+				}
 			}
-			delete(p.items[i].ModelLastKind, scoped)
-			if len(p.items[i].ModelLastKind) == 0 {
-				p.items[i].ModelLastKind = nil
+			if p.items[i].ModelLastKind != nil {
+				p.items[i].ModelLastKind = cowStringMap(p.items[i].ModelLastKind)
+				delete(p.items[i].ModelLastKind, scoped)
+				if len(p.items[i].ModelLastKind) == 0 {
+					p.items[i].ModelLastKind = nil
+				}
 			}
 			if !time.Now().Before(p.items[i].DownUntil) && !hasActiveModelCooldown(p.items[i].ModelDownUntil) {
 				p.items[i].LastError = ""
@@ -1609,7 +1835,7 @@ func (p *Pool) ClearCooldown(id, model string) bool {
 		log.Printf("pool cooldown cleared by operator account=%s model=%s", id, model)
 		p.stateCounter++
 		p.items[i].StateVersion = p.stateCounter
-		snapshot := p.items[i].clone()
+		snapshot := p.items[i].cloneObserver()
 		changed = &snapshot
 		break
 	}
@@ -1654,8 +1880,10 @@ func (p *Pool) MarkOK(id, model string) {
 			continue
 		}
 		stateChanged := false
+		p.recordAdaptiveSuccessLocked(id, model, 0)
 		scoped := cooldownModelKey(model)
 		if scoped != "" {
+			p.clearCircuitCounter(id, scoped, CoolScopeModel)
 			// Model-scoped success: clear only this model's
 			// cooldown/backoff/last-kind.
 			wasCooling := false
@@ -1676,6 +1904,7 @@ func (p *Pool) MarkOK(id, model string) {
 				stateChanged = true
 			}
 			if p.items[i].ModelBackoff != nil {
+				p.items[i].ModelBackoff = cowIntMap(p.items[i].ModelBackoff)
 				delete(p.items[i].ModelBackoff, scoped)
 				if len(p.items[i].ModelBackoff) == 0 {
 					p.items[i].ModelBackoff = nil
@@ -1685,6 +1914,7 @@ func (p *Pool) MarkOK(id, model string) {
 				stateChanged = true
 			}
 			if p.items[i].ModelLastKind != nil {
+				p.items[i].ModelLastKind = cowStringMap(p.items[i].ModelLastKind)
 				delete(p.items[i].ModelLastKind, scoped)
 				if len(p.items[i].ModelLastKind) == 0 {
 					p.items[i].ModelLastKind = nil
@@ -1709,6 +1939,7 @@ func (p *Pool) MarkOK(id, model string) {
 			stateChanged = !p.items[i].DownUntil.IsZero() || p.items[i].LastError != "" ||
 				p.items[i].LastKind != "" || p.items[i].BackoffLevel != 0 ||
 				len(p.items[i].ModelDownUntil) > 0
+			p.clearCircuitCountersForAccount(id)
 			p.items[i].UpstreamDownUntil = time.Time{}
 			p.items[i].GatewayDownUntil = time.Time{}
 			p.items[i].UpstreamKind = ""
@@ -1731,7 +1962,7 @@ func (p *Pool) MarkOK(id, model string) {
 		if stateChanged {
 			p.stateCounter++
 			p.items[i].StateVersion = p.stateCounter
-			snapshot := p.items[i].clone()
+			snapshot := p.items[i].cloneObserver()
 			changed = &snapshot
 		}
 		break
@@ -1795,6 +2026,28 @@ func (p *Pool) SetNoCooldown(id string, noCooldown bool) {
 	p.mu.Unlock()
 	if found && noCooldown {
 		p.ClearCooldown(id, "")
+	}
+}
+
+// SetAvailableWindow updates the availability schedule on a live item.
+func (p *Pool) SetAvailableWindow(id string, schedule accounts.AvailabilitySchedule) {
+	if p == nil || id == "" {
+		return
+	}
+	normalized, err := accounts.NormalizeAvailabilitySchedule(schedule)
+	if err != nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.items {
+		if p.items[i].ID == id {
+			p.items[i].AvailableStart = normalized.Start
+			p.items[i].AvailableEnd = normalized.End
+			p.items[i].AvailableTimezone = normalized.Timezone
+			p.items[i].AvailableDays = normalized.Days
+			return
+		}
 	}
 }
 
@@ -2158,7 +2411,19 @@ func (p *Pool) RemoveModel(id, model string) {
 			p.items[i].FreeModels = nextFree
 		}
 		if p.items[i].NativeModels != nil {
-			delete(p.items[i].NativeModels, want)
+			// Copy-on-write: NativeModels is a shared immutable snapshot for
+			// clone()/PickRoute. In-place delete would mutate older clones.
+			nextNative := make(map[string]string, len(p.items[i].NativeModels))
+			for public, native := range p.items[i].NativeModels {
+				if public != want {
+					nextNative[public] = native
+				}
+			}
+			if len(nextNative) == 0 {
+				p.items[i].NativeModels = nil
+			} else {
+				p.items[i].NativeModels = nextNative
+			}
 		}
 		dropProvenModel(&p.items[i], want)
 		// Force the manager to refresh this account's catalog on the next
@@ -2168,6 +2433,10 @@ func (p *Pool) RemoveModel(id, model string) {
 	}
 }
 
+// MergeQuota publishes a new quota pointer for the account. Callers must pass
+// a fresh *QuotaSnapshot (or nil); never mutate fields of a snapshot that is
+// already live in the pool — PickRoute / clone share that pointer until the
+// next MergeQuota.
 func (p *Pool) MergeQuota(id string, quota *QuotaSnapshot) {
 	if p == nil || id == "" {
 		return
@@ -2282,6 +2551,33 @@ func setAccountCooldownSource(item *Item, source string, until time.Time) {
 	syncAccountDownUntil(item)
 }
 
+// cowTimeMap / cowIntMap / cowStringMap copy-on-write a shared cooldown map
+// before in-place mutation. PickRoute/ByID/Items/clone share these headers
+// until MarkClassified / MarkOK / ClearCooldown publish a replacement.
+func cowTimeMap(in map[string]time.Time) map[string]time.Time {
+	out := make(map[string]time.Time, len(in)+1)
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cowIntMap(in map[string]int) map[string]int {
+	out := make(map[string]int, len(in)+1)
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cowStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in)+1)
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 func syncModelDownUntil(item *Item, model string) {
 	if item == nil || model == "" {
 		return
@@ -2294,15 +2590,17 @@ func syncModelDownUntil(item *Item, model string) {
 		until = laterTime(until, item.ModelGatewayDownUntil[model])
 	}
 	if until.IsZero() {
+		if item.ModelDownUntil == nil {
+			return
+		}
+		item.ModelDownUntil = cowTimeMap(item.ModelDownUntil)
 		delete(item.ModelDownUntil, model)
 		if len(item.ModelDownUntil) == 0 {
 			item.ModelDownUntil = nil
 		}
 		return
 	}
-	if item.ModelDownUntil == nil {
-		item.ModelDownUntil = map[string]time.Time{}
-	}
+	item.ModelDownUntil = cowTimeMap(item.ModelDownUntil)
 	item.ModelDownUntil[model] = until
 }
 
@@ -2311,14 +2609,10 @@ func setModelCooldownSource(item *Item, model, source string, until time.Time) {
 		return
 	}
 	if source == CooldownSourceGateway {
-		if item.ModelGatewayDownUntil == nil {
-			item.ModelGatewayDownUntil = map[string]time.Time{}
-		}
+		item.ModelGatewayDownUntil = cowTimeMap(item.ModelGatewayDownUntil)
 		item.ModelGatewayDownUntil[model] = until
 	} else {
-		if item.ModelUpstreamDownUntil == nil {
-			item.ModelUpstreamDownUntil = map[string]time.Time{}
-		}
+		item.ModelUpstreamDownUntil = cowTimeMap(item.ModelUpstreamDownUntil)
 		item.ModelUpstreamDownUntil[model] = until
 	}
 	syncModelDownUntil(item, model)
@@ -2328,78 +2622,99 @@ func clearModelCooldown(item *Item, model string) {
 	if item == nil || model == "" {
 		return
 	}
-	delete(item.ModelUpstreamDownUntil, model)
-	if len(item.ModelUpstreamDownUntil) == 0 {
-		item.ModelUpstreamDownUntil = nil
+	if item.ModelUpstreamDownUntil != nil {
+		item.ModelUpstreamDownUntil = cowTimeMap(item.ModelUpstreamDownUntil)
+		delete(item.ModelUpstreamDownUntil, model)
+		if len(item.ModelUpstreamDownUntil) == 0 {
+			item.ModelUpstreamDownUntil = nil
+		}
 	}
-	delete(item.ModelGatewayDownUntil, model)
-	if len(item.ModelGatewayDownUntil) == 0 {
-		item.ModelGatewayDownUntil = nil
+	if item.ModelGatewayDownUntil != nil {
+		item.ModelGatewayDownUntil = cowTimeMap(item.ModelGatewayDownUntil)
+		delete(item.ModelGatewayDownUntil, model)
+		if len(item.ModelGatewayDownUntil) == 0 {
+			item.ModelGatewayDownUntil = nil
+		}
 	}
 	syncModelDownUntil(item, model)
 }
 
-// clone returns a copy of item whose mutable reference fields no longer
-// alias the live pool entry. The persistence observer hands the snapshot
-// to an async drainer that reads ModelDownUntil/ModelBackoff/Models/Quota
-// off the pool lock; without a deep copy those maps and slices race
-// against MarkClassified/MergeModels mutations. PickRoute/ByID also return
-// clones so callers that inspect an item after the lock is released cannot
-// trip a concurrent map read/write.
+// clone returns a copy of item whose shared reference fields stay safe to
+// read after the pool lock is released.
+//
+// Cooldown maps (ModelDownUntil / Upstream / Gateway / Backoff / LastKind)
+// are shared immutable snapshots: MarkClassified / MarkOK / ClearCooldown
+// copy-on-write before mutating, so PickRoute / ByID / Items / the observer
+// skip five map allocations on every route while older snapshots keep a
+// consistent view.
+//
+// ProvenModels is shared the same way: rememberProvenModel / dropProvenModel
+// publish a replacement slice. Quota is a shared immutable pointer:
+// MergeQuota replaces the pointer wholesale and must not mutate fields of a
+// published *QuotaSnapshot in place.
+//
+// Catalog / Models / FreeModels / EnabledModels / NativeModels are also
+// shared immutable snapshots: MergeCatalog, MergeNativeModels, RemoveModel,
+// and SetModelRouting replace those maps/slices wholesale under p.mu.
 func (item Item) clone() Item {
+	return item
+}
+
+// cloneObserver is the persistence / account-event snapshot handed to
+// PoolObserver after MarkClassified / MarkOK / ClearCooldown. It keeps the
+// cooldown clocks and runtime identity the drainer and console bus need, but
+// drops Catalog / Models / NativeModels / FreeModels / ProvenModels / Quota /
+// EnabledModels so a dirty-set entry does not pin those large shared headers
+// until the SQLite write finishes.
+func (item Item) cloneObserver() Item {
 	out := item
-	if item.ModelDownUntil != nil {
-		out.ModelDownUntil = make(map[string]time.Time, len(item.ModelDownUntil))
-		for k, v := range item.ModelDownUntil {
-			out.ModelDownUntil[k] = v
-		}
-	}
-	if item.ModelUpstreamDownUntil != nil {
-		out.ModelUpstreamDownUntil = make(map[string]time.Time, len(item.ModelUpstreamDownUntil))
-		for k, v := range item.ModelUpstreamDownUntil {
-			out.ModelUpstreamDownUntil[k] = v
-		}
-	}
-	if item.ModelGatewayDownUntil != nil {
-		out.ModelGatewayDownUntil = make(map[string]time.Time, len(item.ModelGatewayDownUntil))
-		for k, v := range item.ModelGatewayDownUntil {
-			out.ModelGatewayDownUntil[k] = v
-		}
-	}
-	if item.ModelBackoff != nil {
-		out.ModelBackoff = make(map[string]int, len(item.ModelBackoff))
-		for k, v := range item.ModelBackoff {
-			out.ModelBackoff[k] = v
-		}
-	}
-	if item.ModelLastKind != nil {
-		out.ModelLastKind = make(map[string]string, len(item.ModelLastKind))
-		for k, v := range item.ModelLastKind {
-			out.ModelLastKind[k] = v
-		}
-	}
-	if item.Models != nil {
-		out.Models = append([]string(nil), item.Models...)
-	}
-	if item.ProvenModels != nil {
-		out.ProvenModels = append([]string(nil), item.ProvenModels...)
-	}
-	if item.NativeModels != nil {
-		out.NativeModels = make(map[string]string, len(item.NativeModels))
-		for k, v := range item.NativeModels {
-			out.NativeModels[k] = v
-		}
-	}
-	if item.FreeModels != nil {
-		out.FreeModels = append([]string(nil), item.FreeModels...)
-	}
-	if item.EnabledModels != nil {
-		out.EnabledModels = append([]string(nil), item.EnabledModels...)
-	}
-	if item.Quota != nil {
-		q := *item.Quota
-		out.Quota = &q
-	}
+	out.Catalog = nil
+	out.Models = nil
+	out.NativeModels = nil
+	out.FreeModels = nil
+	out.ProvenModels = nil
+	out.Quota = nil
+	out.EnabledModels = nil
+	out.CreditFloor = nil
+	out.PercentFloor = nil
+	return out
+}
+
+// cloneReady is the cheap ReadyItems / aggregation seat-scan snapshot. Cooldown
+// maps were already consulted under Pool.mu and seat scorers do not read them,
+// so they are cleared. ProvenModels and Quota share the same COW / wholesale
+// replacement headers as clone.
+func (item Item) cloneReady() Item {
+	out := item
+	out.ModelDownUntil = nil
+	out.ModelUpstreamDownUntil = nil
+	out.ModelGatewayDownUntil = nil
+	out.ModelBackoff = nil
+	out.ModelLastKind = nil
+	return out
+}
+
+// cloneProbe is the diagnostic RoutableItems snapshot. Route matching already
+// ran under Pool.mu; the probe loop only needs identity, worker URL/runtime,
+// DropSystemPrompt, and Models/NativeModels/ProvenModels for sanitizeForItem.
+// Catalog/Quota/FreeModels/EnabledModels and cooldown maps are cleared so a
+// long probe batch does not pin those headers across upstream round-trips.
+// A detached []Item is still required: probes hold each account across HTTP
+// I/O after releasing the pool lock, so a live ForEach callback cannot retain
+// the entry.
+func (item Item) cloneProbe() Item {
+	out := item
+	out.Catalog = nil
+	out.FreeModels = nil
+	out.EnabledModels = nil
+	out.Quota = nil
+	out.CreditFloor = nil
+	out.PercentFloor = nil
+	out.ModelDownUntil = nil
+	out.ModelUpstreamDownUntil = nil
+	out.ModelGatewayDownUntil = nil
+	out.ModelBackoff = nil
+	out.ModelLastKind = nil
 	return out
 }
 
@@ -2608,15 +2923,38 @@ func (p *Pool) Items() []Item {
 	return items
 }
 
-// RoutableItems returns a snapshot of accounts that can currently serve the
-// route. Unlike PickRoute it never touches rotation cursors, region latches,
-// or weight counters, so diagnostic probes cannot skew live scheduling.
+// ForEach calls fn for each live account under the pool lock without cloning.
+// Use this on failover / refresh scans that only need ID, provider, region, or
+// read-only Models membership — not a detached snapshot. fn must not retain
+// the Item (or its maps) after it returns unless those fields are shared
+// immutable snapshots (Catalog/Models/ProvenModels/Quota); cooldown maps stay
+// live and are unsafe to retain.
+func (p *Pool) ForEach(fn func(Item) bool) {
+	if p == nil || fn == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.items {
+		if !fn(p.items[i]) {
+			return
+		}
+	}
+}
+
+// RoutableItems returns a probe-oriented snapshot of accounts that can
+// currently serve the route. Unlike PickRoute it never touches rotation
+// cursors, region latches, or weight counters, so diagnostic probes cannot
+// skew live scheduling. Matching still consults the live entry under p.mu;
+// the returned slice uses cloneProbe (not a full clone) because the probe
+// loop retains each Item across upstream I/O after the lock is released.
 func (p *Pool) RoutableItems(q RouteQuery) []Item {
 	if p == nil {
 		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	normalizeRouteFilters(&q)
 	// Probe/default probe routes have no FEFO batch; keep the gate consistent
 	// with the caller while never mutating scheduler state.
 	if p.routingStrategy == RoutingStrategyFEFO && q.fefoNow.IsZero() {
@@ -2628,10 +2966,10 @@ func (p *Pool) RoutableItems(q RouteQuery) []Item {
 		if !routeMatches(item, q) {
 			continue
 		}
-		if itemDown(item, now) || itemModelDown(item, q, now) || itemSaturated(item) {
+		if itemDown(item, now) || itemModelDown(item, q, now) || itemSaturated(item) || !itemScheduleOpen(item, now) {
 			continue
 		}
-		items = append(items, item.clone())
+		items = append(items, item.cloneProbe())
 	}
 	return items
 }

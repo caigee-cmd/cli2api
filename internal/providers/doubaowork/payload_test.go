@@ -52,6 +52,56 @@ func TestPrepareEncodesTools(t *testing.T) {
 	if !strings.Contains(prepared.Prompt, "工具传输协议") {
 		t.Fatal("tool protocol instruction missing")
 	}
+	if !strings.Contains(prepared.Prompt, "tool_choice=auto") {
+		t.Fatalf("explicit auto lost from prompt: %s", prepared.Prompt)
+	}
+	if !strings.Contains(prepared.Prompt, `"tool_choice":"auto"`) {
+		t.Fatalf("explicit auto lost from payload JSON: %s", prepared.Prompt)
+	}
+	// Pass-through: omit invents neither the prompt clause nor Parallel.
+	if prepared.Parallel != nil {
+		t.Fatalf("omit must not invent Parallel: %v", *prepared.Parallel)
+	}
+	if strings.Contains(prepared.Prompt, "parallel_tool_calls=") {
+		t.Fatalf("omit must not invent parallel_tool_calls in prompt: %s", prepared.Prompt)
+	}
+	if strings.Contains(prepared.Prompt, `"parallel_tool_calls"`) {
+		t.Fatalf("omit must not invent parallel_tool_calls in payload JSON: %s", prepared.Prompt)
+	}
+}
+
+func TestPrepareToolsOmitToolChoiceInventsNothing(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]`)
+	req := chatRequest("doubao-auto", []translate.ChatMessage{{Role: "user", Content: "weather?"}})
+	req.Tools = tools
+	prepared, err := prepareChatRequest(req)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if strings.Contains(prepared.Prompt, "tool_choice=") {
+		t.Fatalf("omit must not invent tool_choice in prompt: %s", prepared.Prompt)
+	}
+	if strings.Contains(prepared.Prompt, `"tool_choice"`) {
+		t.Fatalf("omit must not invent tool_choice in payload JSON: %s", prepared.Prompt)
+	}
+}
+
+func TestPreparePreservesExplicitParallel(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]`)
+	req := chatRequest("doubao-auto", []translate.ChatMessage{{Role: "user", Content: "weather?"}})
+	req.Tools = tools
+	falseVal := false
+	req.ParallelToolCalls = &falseVal
+	prepared, err := prepareChatRequest(req)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if prepared.Parallel == nil || *prepared.Parallel {
+		t.Fatalf("explicit parallel=false lost: %v", prepared.Parallel)
+	}
+	if !strings.Contains(prepared.Prompt, "parallel_tool_calls=false") {
+		t.Fatalf("explicit parallel missing from prompt: %s", prepared.Prompt)
+	}
 }
 
 func TestPrepareStructured(t *testing.T) {

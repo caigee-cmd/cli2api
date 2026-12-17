@@ -198,7 +198,9 @@ func restoreNativeResponseJSON(raw json.RawMessage, names map[string]translate.R
 	if decoder.Decode(&value) != nil {
 		return raw
 	}
-	translate.RestoreResponseToolNames(value, names)
+	if !translate.RestoreResponseToolNames(value, names) {
+		return raw
+	}
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return raw

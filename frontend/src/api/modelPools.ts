@@ -80,4 +80,11 @@ export function previewAggregation(input: { id?: string; strategy: string; docum
   })
 }
 
-export const AGGREGATION_STRATEGIES = ['priority', 'round-robin', 'fill-first', 'fefo', 'least-quota-first', 'most-quota-first'] as const
+export const AGGREGATION_STRATEGIES = [
+  'priority',
+  'weighted-round-robin',
+  'fill-first',
+  'least-busy',
+  'fefo',
+  'adaptive',
+] as const

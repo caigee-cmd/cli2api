@@ -43,7 +43,10 @@ func applyChatReasoning(obj map[string]any, req translate.ChatRequest, storedLev
 	}
 	level := requestedReasoningLevel(req)
 	if level == "" {
-		level = storedLevel
+		// Pass-through: do not invent console stored effort. onlyReasoning
+		// models still lock to the catalog default (Protocol).
+		_ = storedLevel
+		level = providers.LockedReasoningDefault(caps)
 	}
 	level = providers.ResolveReasoningLevel(level, caps)
 	if level == "" {
@@ -68,14 +71,15 @@ func applyChatReasoning(obj map[string]any, req translate.ChatRequest, storedLev
 	if workbuddyReasoningWire(req.Model) == providers.ReasoningWireFlatEffort || caps.ReasoningWire == providers.ReasoningWireFlatEffort {
 		delete(obj, "reasoning")
 		obj["reasoning_effort"] = level
-		obj["reasoning_summary"] = "auto"
-		obj["verbosity"] = "high"
+		// Pass-through: do not invent summary/verbosity alongside effort.
+		delete(obj, "reasoning_summary")
+		delete(obj, "verbosity")
 		return level
 	}
 	delete(obj, "reasoning_effort")
 	delete(obj, "reasoning_summary")
 	delete(obj, "verbosity")
-	obj["reasoning"] = map[string]any{"effort": level, "summary": "auto"}
+	obj["reasoning"] = map[string]any{"effort": level}
 	return level
 }
 

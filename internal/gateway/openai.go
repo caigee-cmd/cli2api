@@ -255,13 +255,16 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			message["content"] = nil
 		}
 	}
-	finishReason := res.FinishReason
-	if finishReason == "" {
-		if len(res.ToolCalls) > 0 && string(res.ToolCalls) != "null" {
-			finishReason = "tool_calls"
-		} else {
-			finishReason = "stop"
-		}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
+	// tool_calls is derived only when the payload already carries tool calls.
+	var finishReason any
+	switch {
+	case res.FinishReason != "":
+		finishReason = res.FinishReason
+	case len(res.ToolCalls) > 0 && string(res.ToolCalls) != "null":
+		finishReason = "tool_calls"
+	default:
+		finishReason = nil
 	}
 	if res.AccountID != "" {
 		w.Header().Set("X-Qoder-Account", res.AccountID)

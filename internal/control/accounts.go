@@ -61,6 +61,16 @@ func (a *Accounts) List(ctx context.Context, refresh bool) ([]accounts.AccountVi
 	return a.runtime.Accounts(ctx)
 }
 
+// Count returns the number of stored accounts without building console views.
+func (a *Accounts) Count(ctx context.Context) (int, error) {
+	return a.store().CountAccounts(ctx)
+}
+
+// ListLiveMeta returns thin account rows for /api/live without quota or routing.
+func (a *Accounts) ListLiveMeta(ctx context.Context) ([]accounts.LiveAccountMeta, error) {
+	return a.store().ListLiveMeta(ctx)
+}
+
 func (a *Accounts) Get(ctx context.Context, id string) (accounts.AccountView, error) {
 	return a.runtime.AccountView(ctx, id)
 }

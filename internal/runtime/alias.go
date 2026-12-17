@@ -15,6 +15,7 @@ type (
 	AccountView      = accounts.AccountView
 	NativeCredential = accounts.NativeCredential
 	Item             = executor.Item
+	ConsoleSlot      = executor.ConsoleSlot
 	Pool             = executor.Pool
 	Classified       = executor.Classified
 	CooldownRow      = accounts.CooldownRow
@@ -43,10 +44,6 @@ func NormalizeWeight(priority int) int {
 
 func clampBackoffLevel(level int) int {
 	return accounts.ClampBackoffLevel(level)
-}
-
-func NormalizeWorkBuddyCheckinTime(value string) (string, error) {
-	return accounts.NormalizeWorkBuddyCheckinTime(value)
 }
 
 func poolStateFromItem(item Item) accounts.PoolState {

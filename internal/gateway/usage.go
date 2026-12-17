@@ -3,6 +3,7 @@ package gateway
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/executor"
@@ -13,7 +14,10 @@ func BuildChatUsage(res executor.ChatResult) map[string]any {
 		"prompt_tokens":     res.PromptTokens,
 		"completion_tokens": res.CompletionTokens,
 		"total_tokens":      res.PromptTokens + res.CompletionTokens,
-		"source":            firstNonEmpty(res.UsageSource, "estimate"),
+	}
+	// Pass-through: omit usage.source rather than inventing "estimate".
+	if source := strings.TrimSpace(res.UsageSource); source != "" {
+		out["source"] = source
 	}
 	if res.CacheReadTokens != nil {
 		out["cache_read_tokens"] = *res.CacheReadTokens

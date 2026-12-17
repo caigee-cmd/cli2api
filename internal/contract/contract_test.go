@@ -1,0 +1,62 @@
+package contract_test
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestGatewayPathsFrozen(t *testing.T) {
+	root := moduleRoot(t)
+	router := read(t, filepath.Join(root, "internal", "server", "router.go"))
+	for _, needle := range []string{
+		"endpoint.ModelsPath",
+		"endpoint.ChatCompletionsPath",
+		"endpoint.MessagesPath",
+		"endpoint.ResponsesPath",
+	} {
+		if !strings.Contains(router, needle) {
+			t.Fatalf("router missing %s", needle)
+		}
+	}
+}
+
+func TestContractDocExists(t *testing.T) {
+	root := moduleRoot(t)
+	if _, err := os.Stat(filepath.Join(root, "docs", "CONTRACT.md")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "docs", "v2-trichrome.md")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEngineEnvDocumented(t *testing.T) {
+	root := moduleRoot(t)
+	doc := read(t, filepath.Join(root, "docs", "CONTRACT.md"))
+	for _, needle := range []string{"CLI2API_ENGINE", "CLI2API_ENGINE_PCT", "custom-api-v1", "provider-spec-v1"} {
+		if !strings.Contains(doc, needle) {
+			t.Fatalf("CONTRACT.md missing %s", needle)
+		}
+	}
+}
+
+func moduleRoot(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("caller")
+	}
+	return filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -61,7 +62,8 @@ func buildNativeBody(req *translate.NativeResponsesRequest, options providers.Re
 		fields["model"] = encoded
 	}
 	if options.DropSystemPrompt {
-		fields["instructions"] = json.RawMessage(`""`)
+		// Pass-through: omit instructions rather than inventing "".
+		delete(fields, "instructions")
 		input, err := dropNativeSystemInput(fields["input"])
 		if err != nil {
 			return nil, providers.ResolvedChat{}, err
@@ -77,8 +79,8 @@ func buildNativeBody(req *translate.NativeResponsesRequest, options providers.Re
 		fields["reasoning"] = reasoning
 		resolved.ReasoningLevel = level
 	}
-	// Always stream for the relay path.
-	fields["stream"] = json.RawMessage(`true`)
+	// Protocol: Responses relay always streams. Omit silent; false → override.
+	policy.ForceStreamTrueRaw("meta", fields)
 	body, err := json.Marshal(fields)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err

@@ -91,12 +91,9 @@ const catalogTimeout = 15 * time.Second
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 120 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		pending:       map[string]*loginPending{},
 		pendingTraces: map[string]*loginPending{},
 	}
@@ -1077,15 +1074,11 @@ func settingModelKey(model string) string {
 }
 
 func (c *Client) chatRequest(ctx context.Context, credential Credential, req translate.ChatRequest, accountID string) (*http.Request, providers.ResolvedChat, error) {
-	// Marshal the full ChatRequest so top_p/stop/response_format and other
-	// declared members survive when no client raw body is available. Unknown
-	// top-level members still need ChatStreamRaw.
-	payload, err := json.Marshal(req)
+	// Typed sanitize + wire map (no Marshal→map). prepareBodyObj mutates the
+	// same map; unknown top-level members still need ChatStreamRaw.
+	req.Messages = translate.SanitizeChatMessages(req.Messages)
+	obj, err := chatRequestWireMap(req)
 	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(payload, &obj); err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	return c.soloChatHTTPRequest(ctx, credential, obj, req, accountID)
@@ -1156,57 +1149,33 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	return streamResp, resolved, nil
 }
 
-func outcomeFromAggregate(aggregate map[string]any, fallbackModel string) (providers.ChatOutcome, error) {
-	raw, err := json.Marshal(aggregate)
-	if err != nil {
-		return providers.ChatOutcome{}, err
+func outcomeFromAggregate(aggregate soloAggregate, fallbackModel string) (providers.ChatOutcome, error) {
+	out := providers.ChatOutcome{
+		Model:        fallbackModel,
+		Content:      aggregate.Content,
+		Reasoning:    aggregate.Reasoning,
+		ToolCalls:    aggregate.ToolCalls,
+		FinishReason: aggregate.FinishReason,
 	}
-	var parsed struct {
-		Model string `json:"model"`
-		Usage struct {
-			PromptTokens         int  `json:"prompt_tokens"`
-			CompletionTokens     int  `json:"completion_tokens"`
-			CacheReadTokens      *int `json:"cache_read_tokens"`
-			CacheWriteTokens     *int `json:"cache_write_tokens"`
-			PromptCacheHitTokens *int `json:"prompt_cache_hit_tokens"`
-			PromptDetails        struct {
-				CachedTokens *int `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-		} `json:"usage"`
-		Choices []struct {
-			FinishReason string `json:"finish_reason"`
-			Message      struct {
-				Content          string          `json:"content"`
-				ReasoningContent string          `json:"reasoning_content"`
-				ToolCalls        json.RawMessage `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
+	if aggregate.Model != "" {
+		out.Model = aggregate.Model
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return providers.ChatOutcome{}, err
+	// Aggregate already normalized finish_reason (including tool_calls salvage).
+	if aggregate.Usage != nil {
+		// Pass-through: only label usage.source when upstream actually sent usage.
+		out.UsageSource = "upstream"
+		out.PromptTokens = aggregate.Usage.PromptTokens
+		out.CompletionTokens = aggregate.Usage.CompletionTokens
+		cacheRead := aggregate.Usage.CacheReadTokens
+		if cacheRead == nil {
+			cacheRead = aggregate.Usage.CachedTokensDetails
+		}
+		if cacheRead == nil {
+			cacheRead = aggregate.Usage.PromptCacheHitTokens
+		}
+		out.CacheReadTokens = cacheRead
+		out.CacheWriteTokens = aggregate.Usage.CacheWriteTokens
 	}
-	out := providers.ChatOutcome{UsageSource: "upstream", FinishReason: "stop", Model: fallbackModel}
-	if parsed.Model != "" {
-		out.Model = parsed.Model
-	}
-	if len(parsed.Choices) > 0 {
-		out.Content = parsed.Choices[0].Message.Content
-		out.Reasoning = parsed.Choices[0].Message.ReasoningContent
-		out.ToolCalls = parsed.Choices[0].Message.ToolCalls
-		hasTools := len(out.ToolCalls) > 0 && string(out.ToolCalls) != "null"
-		out.FinishReason = normalizeFinishReason(parsed.Choices[0].FinishReason, hasTools)
-	}
-	out.PromptTokens = parsed.Usage.PromptTokens
-	out.CompletionTokens = parsed.Usage.CompletionTokens
-	cacheRead := parsed.Usage.CacheReadTokens
-	if cacheRead == nil {
-		cacheRead = parsed.Usage.PromptDetails.CachedTokens
-	}
-	if cacheRead == nil {
-		cacheRead = parsed.Usage.PromptCacheHitTokens
-	}
-	out.CacheReadTokens = cacheRead
-	out.CacheWriteTokens = parsed.Usage.CacheWriteTokens
 	return out, nil
 }
 

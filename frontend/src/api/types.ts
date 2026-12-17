@@ -186,6 +186,10 @@ export type Overview = {
     percent_floor?: number | null
     drop_system_prompt?: boolean
     no_cooldown?: boolean
+    available_start?: string
+    available_end?: string
+    available_timezone?: string
+    available_days?: string
     enabled_models?: string[]
     models_restricted?: boolean
     workbuddy_auto_checkin?: boolean

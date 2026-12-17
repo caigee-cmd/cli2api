@@ -307,6 +307,28 @@ func TestRewriteJSONModelPreservesUnknownMembers(t *testing.T) {
 	}
 }
 
+func TestRewriteJSONModelSkipsRemarshalWhenUnchanged(t *testing.T) {
+	raw := []byte(`{"id":"chatcmpl_1","model":"public-model","choices":[{"message":{"content":"hi"}}]}`)
+	out, err := RewriteJSONModel(raw, "public-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != string(raw) {
+		t.Fatalf("matching model must keep original bytes, got %s", out)
+	}
+}
+
+func TestRewriteOpenAIChatBodySkipsRemarshalWhenUnchanged(t *testing.T) {
+	raw := []byte(`{"model":"upstream","stream":true,"messages":[{"role":"user","content":"hi"}],"x_keep":1}`)
+	out, err := RewriteOpenAIChatBody(raw, "upstream", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != string(raw) {
+		t.Fatalf("no-op rewrite must keep original bytes, got %s", out)
+	}
+}
+
 func TestRewriteOpenAIChatBodyNonStreamDropsStreamOptions(t *testing.T) {
 	raw := []byte(`{"model":"client","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}],"x_keep":1}`)
 	out, err := RewriteOpenAIChatBody(raw, "upstream", false)

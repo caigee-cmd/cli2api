@@ -55,12 +55,9 @@ type Client struct {
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 0,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		firstByteTimeout:  providers.ResolveStreamFirstByteTimeoutOverride("CLI2API_CUSTOM_TTFB_MS"),
 		streamIdleTimeout: providers.ResolveStreamIdleTimeoutOverride("CLI2API_CUSTOM_STREAM_IDLE_MS"),
 		nonStreamTimeout:  providers.ResolveNonStreamTimeoutOverride("CLI2API_CUSTOM_NONSTREAM_TIMEOUT_MS"),

@@ -127,23 +127,20 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	finish := "stop"
-	if len(toolCalls) > 0 {
-		finish = "tool_calls"
+	// Pass-through: Doubao's proprietary stream never supplies finish_reason or
+	// usage. Prefer omit over inventing "stop" / estimated tokens (tool_calls
+	// still derived when tool payloads are present).
+	outcome := providers.ChatOutcome{
+		Model:          req.Model,
+		Content:        messageContent,
+		Reasoning:      reasoning,
+		ToolCalls:      toolCalls,
+		ReasoningLevel: run.prepared.ReasoningEffort,
 	}
-	promptTokens := estimateTokens(run.prepared.Prompt)
-	completionTokens := estimateTokens(content + reasoning)
-	return providers.ChatOutcome{
-		Model:            req.Model,
-		Content:          messageContent,
-		Reasoning:        reasoning,
-		ToolCalls:        toolCalls,
-		FinishReason:     finish,
-		PromptTokens:     promptTokens,
-		CompletionTokens: completionTokens,
-		UsageSource:      "estimated",
-		ReasoningLevel:   run.prepared.ReasoningEffort,
-	}, nil
+	if len(toolCalls) > 0 {
+		outcome.FinishReason = "tool_calls"
+	}
+	return outcome, nil
 }
 
 // collectStream consumes the translated deltas into full text/reasoning.
@@ -216,19 +213,21 @@ func writeOpenAIStream(ctx context.Context, w io.Writer, run chatRun) error {
 		if len(toolCalls) > 0 {
 			delta["tool_calls"] = indexedToolCalls(toolCalls)
 		}
-		finish := "stop"
+		// Pass-through: omit finish_reason / estimated usage when Doubao never
+		// supplied them (tool_calls still derived from present tool payloads).
+		finish := ""
 		if len(toolCalls) > 0 {
 			finish = "tool_calls"
 		}
-		usage := usageFor(run.prepared.Prompt, contentBuf.String()+reasoningBuf.String())
-		if err := writeSSEChunkWithUsage(w, meta, delta, finish, usage); err != nil {
+		if err := writeSSEChunk(w, meta, delta, finish); err != nil {
 			return err
 		}
 		return writeDone(w)
 	}
 
-	usage := usageFor(run.prepared.Prompt, contentBuf.String()+reasoningBuf.String())
-	if err := writeSSEChunkWithUsage(w, meta, map[string]any{"role": "assistant"}, "stop", usage); err != nil {
+	// Pass-through: final role chunk omits invented finish_reason "stop" and
+	// estimated usage; content already streamed as deltas above.
+	if err := writeSSEChunk(w, meta, map[string]any{"role": "assistant"}, ""); err != nil {
 		return err
 	}
 	return writeDone(w)
@@ -250,15 +249,13 @@ func (m streamMeta) base() map[string]any {
 }
 
 func writeSSEChunk(w io.Writer, meta streamMeta, delta map[string]any, finish string) error {
-	return writeSSEChunkWithUsage(w, meta, delta, finish, nil)
-}
-
-func writeSSEChunkWithUsage(w io.Writer, meta streamMeta, delta map[string]any, finish string, usage map[string]any) error {
 	chunk := meta.base()
-	chunk["choices"] = []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finishOrNull(finish)}}
-	if usage != nil {
-		chunk["usage"] = usage
+	choice := map[string]any{"index": 0, "delta": delta}
+	// Pass-through: omit finish_reason rather than inventing null/"stop".
+	if finish != "" {
+		choice["finish_reason"] = finish
 	}
+	chunk["choices"] = []any{choice}
 	encoded, err := json.Marshal(chunk)
 	if err != nil {
 		return err
@@ -278,13 +275,6 @@ func writeDone(w io.Writer) error {
 	return err
 }
 
-func finishOrNull(finish string) any {
-	if finish == "" {
-		return nil
-	}
-	return finish
-}
-
 func indexedToolCalls(raw json.RawMessage) []any {
 	var calls []any
 	if json.Unmarshal(raw, &calls) != nil {
@@ -298,16 +288,6 @@ func indexedToolCalls(raw json.RawMessage) []any {
 	return calls
 }
 
-func usageFor(prompt, output string) map[string]any {
-	promptTokens := estimateTokens(prompt)
-	completionTokens := estimateTokens(output)
-	return map[string]any{
-		"prompt_tokens":     promptTokens,
-		"completion_tokens": completionTokens,
-		"total_tokens":      promptTokens + completionTokens,
-	}
-}
-
 // isCaptchaError reports whether the error is a manual-verification block.
 func isCaptchaError(err error) bool {
 	if err == nil {
@@ -315,24 +295,4 @@ func isCaptchaError(err error) bool {
 	}
 	text := err.Error()
 	return strings.Contains(text, "人工验证") || strings.Contains(text, "captcha") || strings.Contains(text, "710022004")
-}
-
-// estimateTokens approximates tokens: CJK runes ~1 token each, otherwise 4
-// chars/token. Only for a plausible usage magnitude, never billing.
-func estimateTokens(text string) int {
-	if text == "" {
-		return 0
-	}
-	cjk := 0
-	total := 0
-	for _, r := range text {
-		total++
-		if (r >= 0x3040 && r <= 0x30ff) || (r >= 0x3400 && r <= 0x9fff) ||
-			(r >= 0xac00 && r <= 0xd7af) || (r >= 0xf900 && r <= 0xfaff) ||
-			(r >= 0xff00 && r <= 0xffef) {
-			cjk++
-		}
-	}
-	nonCJK := total - cjk
-	return cjk + (nonCJK+3)/4
 }

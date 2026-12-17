@@ -18,11 +18,6 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
-func TestMain(m *testing.M) {
-	acceptTestEndpoint = true
-	m.Run()
-}
-
 type fakeStore struct {
 	mu       sync.Mutex
 	accounts map[string]accounts.Account
@@ -208,6 +203,132 @@ func TestCatalogHasCPAModels(t *testing.T) {
 	}
 }
 
+func TestBuildBodyToolChoiceOmitInventsNothing(t *testing.T) {
+	tools := json.RawMessage(`[{"type":"function","function":{"name":"get_time","parameters":{"type":"object"}}}]`)
+	caps := capsFor("muse-wonder-1.0")
+	omitCases := []struct {
+		name   string
+		choice json.RawMessage
+	}{
+		{name: "absent", choice: nil},
+		{name: "json null", choice: json.RawMessage(`null`)},
+		{name: "empty string", choice: json.RawMessage(`""`)},
+		{name: "nameless function", choice: json.RawMessage(`{"type":"function","function":{"name":""}}`)},
+	}
+	for _, tc := range omitCases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _, err := buildBody(translate.ChatRequest{
+				Model:      "muse-wonder-1.0",
+				Messages:   []translate.ChatMessage{{Role: "user", Content: "hi"}},
+				Tools:      tools,
+				ToolChoice: tc.choice,
+			}, caps)
+			if err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			var obj map[string]any
+			if err := json.Unmarshal(body, &obj); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if _, ok := obj["tool_choice"]; ok {
+				t.Fatalf("omit must not invent tool_choice: %#v", obj["tool_choice"])
+			}
+		})
+	}
+
+	objectAuto, _, err := buildBody(translate.ChatRequest{
+		Model:      "muse-wonder-1.0",
+		Messages:   []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:      tools,
+		ToolChoice: json.RawMessage(`{"type":"auto"}`),
+	}, caps)
+	if err != nil {
+		t.Fatalf("object auto build: %v", err)
+	}
+	var autoObj map[string]any
+	if err := json.Unmarshal(objectAuto, &autoObj); err != nil {
+		t.Fatalf("object auto unmarshal: %v", err)
+	}
+	if autoObj["tool_choice"] != "auto" {
+		t.Fatalf("object auto must pass through as string, got %#v", autoObj["tool_choice"])
+	}
+
+	named, _, err := buildBody(translate.ChatRequest{
+		Model:      "muse-wonder-1.0",
+		Messages:   []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:      tools,
+		ToolChoice: json.RawMessage(`{"type":"function","function":{"name":"get_time"}}`),
+	}, caps)
+	if err != nil {
+		t.Fatalf("named build: %v", err)
+	}
+	var namedObj map[string]any
+	if err := json.Unmarshal(named, &namedObj); err != nil {
+		t.Fatalf("named unmarshal: %v", err)
+	}
+	choice, ok := namedObj["tool_choice"].(map[string]any)
+	if !ok || choice["type"] != "function" || choice["name"] != "get_time" {
+		t.Fatalf("named tool_choice = %#v", namedObj["tool_choice"])
+	}
+}
+
+func TestUnknownModelOmitDoesNotInventReasoning(t *testing.T) {
+	caps := capsFor("muse-future-9.9")
+	if !caps.CanDisableThinking {
+		t.Fatal("unknown Muse fallback must allow disable so omit stays omit")
+	}
+	if locked := providers.LockedReasoningDefault(caps); locked != "" {
+		t.Fatalf("LockedReasoningDefault invents %q on unknown omit", locked)
+	}
+	body, resolved, err := buildBody(translate.ChatRequest{
+		Model:    "muse-future-9.9",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.ReasoningLevel != "" {
+		t.Fatalf("resolved invents reasoning %q", resolved.ReasoningLevel)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := obj["reasoning"]; ok {
+		t.Fatalf("omit must not invent reasoning: %#v", obj["reasoning"])
+	}
+}
+
+func TestBuildNativeBodyOmitsInstructionsOnDropSystem(t *testing.T) {
+	req, err := translate.ParseNativeResponses([]byte(`{
+		"model":"muse-wonder-1.0",
+		"instructions":"keep?",
+		"input":[
+			{"type":"message","role":"system","content":[{"type":"input_text","text":"sys"}]},
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}
+		],
+		"stream":false
+	}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	body, _, err := buildNativeBody(req, providers.RequestOptions{Model: "muse-wonder-1.0", DropSystemPrompt: true}, capsFor("muse-wonder-1.0"))
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, ok := got["instructions"]; ok {
+		t.Fatalf("pass-through must omit invented empty instructions: %#v", got)
+	}
+	input, _ := got["input"].([]any)
+	if len(input) != 1 {
+		t.Fatalf("system input not dropped: %#v", input)
+	}
+}
+
 func TestChatStreamHeadersAndPath(t *testing.T) {
 	var gotUA, gotClient, gotAuth, gotPath string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -385,5 +506,104 @@ func TestEffectiveProxyGetFailureNotSwallowed(t *testing.T) {
 	client := NewClient(store)
 	if _, err := client.effectiveProxy(context.Background(), "missing"); err == nil {
 		t.Fatal("expected account lookup error")
+	}
+}
+
+func TestAggregateOmitsInventedFinishReason(t *testing.T) {
+	sse := strings.Join([]string{
+		`event: response.output_text.delta`,
+		`data: {"type":"response.output_text.delta","delta":"hi"}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1},"output":[]}}`,
+		``,
+	}, "\n")
+	outcome, err := aggregate(strings.NewReader(sse), "llama-4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Content != "hi" {
+		t.Fatalf("content=%q", outcome.Content)
+	}
+	// Pass-through: Responses completed must not invent finish_reason "stop".
+	if outcome.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", outcome.FinishReason)
+	}
+	if outcome.UsageSource != "upstream" || outcome.PromptTokens != 1 || outcome.CompletionTokens != 1 {
+		t.Fatalf("present usage must pass through: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+}
+
+func TestAggregateOmitsInventedUsageSource(t *testing.T) {
+	sse := strings.Join([]string{
+		`event: response.output_text.delta`,
+		`data: {"type":"response.output_text.delta","delta":"hi"}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[]}}`,
+		``,
+	}, "\n")
+	outcome, err := aggregate(strings.NewReader(sse), "llama-4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: omit invented usage.source when Responses sent no usage.
+	if outcome.UsageSource != "" || outcome.PromptTokens != 0 || outcome.CompletionTokens != 0 {
+		t.Fatalf("must not invent usage: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+}
+
+func TestRewriteStreamOmitsInventedFinishReason(t *testing.T) {
+	sse := strings.Join([]string{
+		`event: response.output_text.delta`,
+		`data: {"type":"response.output_text.delta","delta":"hi"}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1},"output":[]}}`,
+		``,
+	}, "\n")
+	stream, err := rewriteStream(strings.NewReader(sse), "llama-4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(stream.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	if !strings.Contains(text, `"content":"hi"`) {
+		t.Fatalf("missing content: %s", text)
+	}
+	if strings.Contains(text, `"finish_reason":"stop"`) {
+		t.Fatalf("must not invent finish_reason stop: %s", text)
+	}
+}
+
+func TestResponsesTextDeltaPayloadGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		text    bool
+		reason  bool
+	}{
+		{"text tight", `{"type":"response.output_text.delta","delta":"hi"}`, true, false},
+		{"text spaced", `{"type": "response.output_text.delta","delta":"hi"}`, true, false},
+		{"reasoning summary", `{"type":"response.reasoning_summary_text.delta","delta":"think"}`, false, true},
+		{"reasoning text", `{"type":"response.reasoning_text.delta","delta":"think"}`, false, true},
+		{"completed", `{"type":"response.completed","response":{}}`, false, false},
+		{"tool args", `{"type":"response.function_call_arguments.delta","delta":"{"}`, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := responsesTextDeltaPayload(tc.payload); got != tc.text {
+				t.Fatalf("responsesTextDeltaPayload=%v want %v", got, tc.text)
+			}
+			if got := responsesReasoningDeltaPayload(tc.payload); got != tc.reason {
+				t.Fatalf("responsesReasoningDeltaPayload=%v want %v", got, tc.reason)
+			}
+		})
+	}
+	if d, ok := responsesPlainDelta(`{"type":"response.output_text.delta","delta":"hi"}`); !ok || d != "hi" {
+		t.Fatalf("responsesPlainDelta=%q ok=%v", d, ok)
 	}
 }

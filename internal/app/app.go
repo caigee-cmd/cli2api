@@ -98,10 +98,21 @@ func New(cfg config.Config) *App {
 	if err != nil {
 		panic(err)
 	}
+	if _, err := appsvc.MigrateAggregationStrategies(context.Background(), store); err != nil {
+		panic(err)
+	}
+	aggregationStrategyOverride, err := EnsureAggregationStrategyOverride(context.Background(), store)
+	if err != nil {
+		panic(err)
+	}
 	if _, err := EnsureWorkBuddyCheckinTime(context.Background(), store); err != nil {
 		panic(err)
 	}
 	if _, err := EnsureCheckinDisabledAccounts(context.Background(), store); err != nil {
+		panic(err)
+	}
+	reliabilitySettings, err := EnsureReliabilitySettings(context.Background(), store)
+	if err != nil {
 		panic(err)
 	}
 	cfg.ProxyAPIKey = proxyAPIKey
@@ -131,6 +142,7 @@ func New(cfg config.Config) *App {
 	}
 	pool := manager.Pool()
 	pool.SetRoutingStrategy(routingStrategy)
+	pool.SetAggregationStrategyOverride(aggregationStrategyOverride)
 	pool.SetDefaultCreditFloor(cfg.CreditFloor)
 	pool.SetDefaultPercentFloor(cfg.PercentFloor)
 	providerReg := providers.NewRegistry()
@@ -190,6 +202,9 @@ func New(cfg config.Config) *App {
 	chatExecutor.CatalogRefresher = func(ctx context.Context, accountIDs []string) {
 		_ = manager.RefreshAccountCatalogs(ctx, accountIDs)
 	}
+	// Soft-open + retry + wall-clock from persisted reliability settings
+	// (defaults to PersonalReliabilitySettings on first boot).
+	chatExecutor.ApplyReliabilitySettings(reliabilitySettings)
 	a := &App{
 		Cfg:       cfg,
 		Auth:      auth.NewVerifier(proxyAPIKey, store),

@@ -79,17 +79,12 @@ type refreshCall struct {
 	err  error
 }
 
-const catalogTimeout = 15 * time.Second
-
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 120 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		pending:       map[string]*loginPending{},
 		pendingStates: map[string]string{},
 		refresh:       map[string]*refreshCall{},
@@ -741,24 +736,22 @@ func (c *Client) refreshTokens(ctx context.Context, accountID string, stored, ef
 // ---------------------------------------------------------------------------
 
 func (c *Client) chatRequest(ctx context.Context, credential Credential, req translate.ChatRequest, accountID string) (*http.Request, providers.ResolvedChat, error) {
-	body, resolved, err := buildBody(req, reasoningCaps(req.Model))
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
 	// A per-account prompt_cache_key keeps the upstream session cache warm and
 	// satisfies the codex backend's Session-Id expectation (CLIProxyAPI sends a
 	// session UUID; a stable account-scoped id is equivalent here because one
 	// account is one upstream identity).
 	sessionID := sessionIDFor(accountID)
 	if credential.UsesChatGPT() {
-		body = applyChatGPTBody(body)
 		sessionID = ""
-	} else if sessionID != "" {
-		var obj map[string]any
-		if json.Unmarshal(body, &obj) == nil {
-			obj["prompt_cache_key"] = sessionID
-			body, _ = json.Marshal(obj)
-		}
+	}
+	body, resolved, err := buildBody(req, reasoningCaps(req.Model), sessionID)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	if credential.UsesChatGPT() {
+		body = applyChatGPTBody(body)
+	} else {
+		body = ensureCodexInstructions(body)
 	}
 	base := ChatBase
 	if credential.UsesChatGPT() {

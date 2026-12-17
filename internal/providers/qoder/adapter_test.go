@@ -26,6 +26,9 @@ func TestAdapterRegistersProberForInProcessQuota(t *testing.T) {
 	if adapter.Prober == nil {
 		t.Fatal("Qoder Adapter must register a Prober so in-process PAT accounts refresh status/quota")
 	}
+	if _, ok := adapter.Prober.(providers.WorkerLiveness); !ok {
+		t.Fatal("Qoder Prober must implement WorkerLiveness for child-process watchdog")
+	}
 	if adapter.Models == nil || adapter.Login == nil || adapter.Chat == nil {
 		t.Fatal("expected Models, Login, and Chat wrappers")
 	}
@@ -208,6 +211,28 @@ func TestAdapterStartLoginWaitsForAuthManager(t *testing.T) {
 	}
 	if deviceHits.Load() != 1 {
 		t.Fatalf("device hits = %d", deviceHits.Load())
+	}
+}
+
+func TestDecodeChatOutcomeOmitsInventedFinishAndUsageSource(t *testing.T) {
+	outcome, err := decodeChatOutcome("m", []byte(`{
+		"model":"m",
+		"choices":[{"message":{"content":"OK"}}],
+		"usage":{"prompt_tokens":1,"completion_tokens":1}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: upstream omit must not invent finish_reason "stop" or
+	// usage source "estimate".
+	if outcome.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", outcome.FinishReason)
+	}
+	if outcome.UsageSource != "" {
+		t.Fatalf("must not invent usage source: %q", outcome.UsageSource)
+	}
+	if outcome.Content != "OK" || outcome.PromptTokens != 1 || outcome.CompletionTokens != 1 {
+		t.Fatalf("outcome = %+v", outcome)
 	}
 }
 
@@ -500,8 +525,8 @@ func TestModelInfosImagesFollowsIsVL(t *testing.T) {
 	if byID["text"].Capabilities.Images {
 		t.Fatal("is_vl=false must clear Images")
 	}
-	if !byID["undeclared"].Capabilities.Images {
-		t.Fatal("absent is_vl defaults to Images=true")
+	if byID["undeclared"].Capabilities.Images {
+		t.Fatal("absent is_vl must not invent Images=true")
 	}
 }
 

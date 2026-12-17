@@ -180,6 +180,59 @@ func TestOverviewSummaryReturnsLightweightSnapshot(t *testing.T) {
 	}
 }
 
+func TestOverviewReturnsLightweightAccountProjection(t *testing.T) {
+	dir := t.TempDir()
+	srv := New(config.Config{
+		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
+		QoderHome: dir, DataDir: dir,
+	})
+	defer srv.Close()
+
+	account, err := srv.Manager.Store().Create(context.Background(), accounts.CreateAccount{
+		Name: "Overview Light", Provider: "devin", Enabled: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/overview", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Worker struct {
+			AccountCount int `json:"account_count"`
+			CoolingCount int `json:"cooling_count"`
+			InFlight     int `json:"in_flight"`
+		} `json:"worker"`
+		Accounts []map[string]any `json:"accounts"`
+		Models   []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Worker.AccountCount != 1 || len(payload.Accounts) != 1 {
+		t.Fatalf("overview accounts = worker=%+v accounts=%d", payload.Worker, len(payload.Accounts))
+	}
+	row := payload.Accounts[0]
+	if row["id"] != account.ID || row["name"] != "Overview Light" || row["provider"] != "devin" {
+		t.Fatalf("account row = %#v", row)
+	}
+	// Light projection: no quota / enabled_models / proxy blobs on this path.
+	if _, ok := row["quota"]; ok {
+		t.Fatalf("overview must not attach quota: %#v", row)
+	}
+	if _, ok := row["enabled_models"]; ok {
+		t.Fatalf("overview must not attach enabled_models: %#v", row)
+	}
+	if payload.Models == nil {
+		t.Fatal("overview must still include models")
+	}
+}
+
 func TestCanonicalModelIDNormalizesWithoutAliases(t *testing.T) {
 	for input, want := range map[string]string{
 		"MiniMax-M3":   "minimax-m3",
@@ -196,7 +249,7 @@ func TestCanonicalModelIDNormalizesWithoutAliases(t *testing.T) {
 	}
 }
 
-func TestModelContextSettingsApplyMaxInputTokensToQoderChat(t *testing.T) {
+func TestModelContextSettingsDoNotInventMaxInputTokens(t *testing.T) {
 	srv := New(config.Config{
 		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
 		QoderHome: t.TempDir(), DataDir: t.TempDir(),
@@ -209,11 +262,8 @@ func TestModelContextSettingsApplyMaxInputTokensToQoderChat(t *testing.T) {
 	if err := srv.applyModelContextDefaults(context.Background(), &req, "qoder"); err != nil {
 		t.Fatal(err)
 	}
-	if len(req.ContextLength) != 0 {
-		t.Fatalf("qoder chat must not carry a parameters window override: context=%s", req.ContextLength)
-	}
-	if string(req.MaxInputTokens) != "500000" {
-		t.Fatalf("window must go to MaxInputTokens: %s", req.MaxInputTokens)
+	if len(req.MaxInputTokens) != 0 {
+		t.Fatalf("pass-through must not invent MaxInputTokens: %s", req.MaxInputTokens)
 	}
 
 	explicit := translate.ChatRequest{

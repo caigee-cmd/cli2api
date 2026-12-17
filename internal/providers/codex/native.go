@@ -36,6 +36,8 @@ func (c *Client) ResponsesStream(ctx context.Context, accountID string, req *tra
 		body = applyChatGPTBody(body)
 		sessionID = ""
 		base = SIWCBaseURL
+	} else {
+		body = ensureCodexInstructions(body)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+pathResponses, bytes.NewReader(body))
 	if err != nil {
@@ -82,7 +84,9 @@ func buildNativeBody(req *translate.NativeResponsesRequest, options providers.Re
 		model = req.Model()
 	}
 	if options.DropSystemPrompt {
-		fields["instructions"] = json.RawMessage(`""`)
+		// Pass-through: omit instructions rather than inventing "". Non-ChatGPT
+		// re-adds via ensureCodexInstructions when the protocol requires it.
+		delete(fields, "instructions")
 		input, err := dropNativeSystemInput(fields["input"])
 		if err != nil {
 			return nil, providers.ResolvedChat{}, err

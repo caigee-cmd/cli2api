@@ -41,6 +41,25 @@ func TestDecodeChatResultPreservesPromptCacheUsage(t *testing.T) {
 	}
 }
 
+func TestDecodeChatResultOmitsInventedFinishAndUsageSource(t *testing.T) {
+	result, err := decodeChatResult(translate.ChatRequest{Model: "m"}, []byte(`{
+		"model":"m",
+		"choices":[{"message":{"content":"OK"}}],
+		"usage":{"prompt_tokens":1,"completion_tokens":1}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: upstream omit must not invent finish_reason "stop" or
+	// usage source "estimate".
+	if result.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", result.FinishReason)
+	}
+	if result.UsageSource != "" {
+		t.Fatalf("must not invent usage source: %q", result.UsageSource)
+	}
+}
+
 func TestDecodeChatResultFallsBackToPromptCacheHitTokens(t *testing.T) {
 	result, err := decodeChatResult(translate.ChatRequest{Model: "deepseek-v4.1"}, []byte(`{
 			"model":"deepseek-v4.1",
@@ -706,6 +725,9 @@ func TestChatStreamProxyProbeCancelDoesNotMarkAccountHealthy(t *testing.T) {
 	pool := NewPool([]string{srv.URL}, []string{"a"})
 	ex := NewChatExecutor(pool, "")
 	ex.HTTPClient = srv.Client()
+	// Keep the probe idle-guard off so this case exercises the relay handoff
+	// when the client cancels after headers, not the first-byte deadline path.
+	ex.StreamFirstByte = 0
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1084,6 +1106,7 @@ func TestAggregatePriorityFallsThroughToNextProvider(t *testing.T) {
 	defer w1.Close()
 
 	pool := NewPool(nil, nil)
+	pool.SetAggregationStrategyOverride(true)
 	pool.Upsert(Item{ID: "a-q1", URL: q1.URL, Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"model-a"}})
 	pool.Upsert(Item{ID: "b-q2", URL: q2.URL, Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"model-a"}})
 	pool.Upsert(Item{ID: "z-w1", URL: w1.URL, Provider: "workbuddy", Region: "cn", Runtime: "child_process", Models: []string{"model-b"}})
@@ -1134,6 +1157,7 @@ func TestAggregatePinnedMemberFailsOverToNextProvider(t *testing.T) {
 	defer w1.Close()
 
 	pool := NewPool(nil, nil)
+	pool.SetAggregationStrategyOverride(true)
 	pool.Upsert(Item{ID: "a-q1", URL: q1.URL, Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"model-a"}})
 	pool.Upsert(Item{ID: "b-q2", URL: q2.URL, Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"model-a"}})
 	pool.Upsert(Item{ID: "z-w1", URL: w1.URL, Provider: "workbuddy", Region: "cn", Runtime: "child_process", Models: []string{"model-b"}})

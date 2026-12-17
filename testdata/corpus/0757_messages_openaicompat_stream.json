@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "openaicompat", "live": false, "body": {"model": "openaicompat-m2", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-757"}], "stream": true}}

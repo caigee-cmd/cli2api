@@ -51,15 +51,17 @@ internal/api   测试兼容门面：api.New → app.New。生产 cmd 不走这�
 | 边 | 原因 | 删除条件 |
 |---|---|---|
 | `api` → `app` | 测试门面 | 测试全部迁出 `package api` 后可删门面 |
-| `executor` → `qoder` | chat 仍走 worker HTTP `qoder.NewChatRequest` | 生产 chat 切到 Adapter |
-| `runtime` → `qoder` | spawn / HOME / quota / catalog 仍直接调 qoder | 剩余能力切到 Adapter |
+
+`executor` → `qoder` 生产 import 已清除（chat 走注册 Adapter；仅测试包仍引用 qoder helpers）。
+
+`runtime` → `qoder` 生产 import 已清除：子进程 spawn / HOME / login admin / catalog / quota / probe 兜底统一经 `providers.WorkerRuntime` seam（`Adapter.Worker` 注册，`qoder` init 提供默认 seam 供裸注册表与测试使用）；runtime 不再出现任何具体 provider import（`TestImportConstraints` 与 `TestDutyBoundaries` 双重守卫）。
 
 ## 未宣称完成
 
 - 真实账号：Qoder CN L6、WorkBuddy、Trae T5
 - 托管更新 apply；正式发布
 - Restore API；pin 缺失仍回退 pool；Delete 不立刻清 `recovering[]`
-- Qoder quota / login / chat 生产路径仍走 worker HTTP；WorkBuddy / Trae / Devin 走进程内 adapter
+- Qoder legacy `qoder-native-v1` 仍走 worker；PAT (`qoder-pat-v1`) 登录/目录/配额/chat 已进程内 Adapter。runtime 通过 `providers.WorkerRuntime` seam 调用外部 worker（不再 import qoder）
 
 回滚：无 schema 变化时，用同一 SQLite 启动上一验收二进制；共享分支用 revert，不改写历史。
 

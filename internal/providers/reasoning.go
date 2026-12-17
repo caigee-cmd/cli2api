@@ -107,32 +107,50 @@ func ResolveReasoningLevel(level string, caps ModelCapabilities) string {
 		return ""
 	}
 	normalized := NormalizeReasoningLevel(level)
-	if normalized != "" {
-		if containsReasoningOption(caps.ReasoningOptions, normalized) {
-			return normalized
-		}
-		// Declared ladder: a level the model does not advertise degrades to
-		// the nearest lower level it does advertise (CC Switch behavior), and
-		// never upgrades. A request below the model's floor (for example "none"
-		// against low/high/max) lands on the lowest declared level instead of
-		// the model default, so "do not think hard" never becomes "think hard".
-		if rank := reasoningRank(normalized); rank >= 0 {
-			for _, candidate := range reasoningDegradationChain(normalized) {
-				if containsReasoningOption(caps.ReasoningOptions, candidate) {
-					return candidate
-				}
+	if normalized == "" {
+		// Pass-through: a client that omitted reasoning gets no invented catalog
+		// default here. onlyReasoning locks belong in the adapter (it must pass
+		// ReasoningDefault explicitly when CanDisableThinking is false).
+		return ""
+	}
+	if containsReasoningOption(caps.ReasoningOptions, normalized) {
+		return normalized
+	}
+	// Declared ladder: a level the model does not advertise degrades to
+	// the nearest lower level it does advertise (CC Switch behavior), and
+	// never upgrades. A request below the model's floor (for example "none"
+	// against low/high/max) lands on the lowest declared level instead of
+	// the model default, so "do not think hard" never becomes "think hard".
+	if rank := reasoningRank(normalized); rank >= 0 {
+		for _, candidate := range reasoningDegradationChain(normalized) {
+			if containsReasoningOption(caps.ReasoningOptions, candidate) {
+				return candidate
 			}
-			if lowest := lowestReasoningOption(caps); lowest != "" {
-				return lowest
-			}
 		}
+		if lowest := lowestReasoningOption(caps); lowest != "" {
+			return lowest
+		}
+	}
+	return ""
+}
+
+// LockedReasoningDefault is the catalog level for onlyReasoning models when the
+// client omitted effort. Empty when thinking can be disabled or no options exist.
+// CanDisableThinking=false is the onlyReasoning signal; catalog Reasoning ads
+// alone must not invent a level.
+func LockedReasoningDefault(caps ModelCapabilities) string {
+	if caps.CanDisableThinking || len(caps.ReasoningOptions) == 0 {
+		return ""
 	}
 	if fallback := NormalizeReasoningLevel(caps.ReasoningDefault); fallback != "" {
 		if containsReasoningOption(caps.ReasoningOptions, fallback) {
 			return fallback
 		}
 	}
-	return caps.ReasoningOptions[0]
+	if lowest := LowestThinkingOption(caps); lowest != "" {
+		return lowest
+	}
+	return NormalizeReasoningLevel(caps.ReasoningOptions[0])
 }
 
 // lowestReasoningOption returns the cheapest declared level in the neutral

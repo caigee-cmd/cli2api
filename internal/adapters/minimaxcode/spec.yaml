@@ -1,0 +1,41 @@
+id: minimaxcode
+label: MiniMax Code
+runtime: in_process
+auth:
+  type: oauth
+  login: browser
+dialect: openai_chat
+native_entries: [chat]
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: false
+  reasoning: true
+  model_catalog: true
+  usage: true
+  login: true
+  browser_login: true
+  pat_login: false
+  import_export: true
+regions:
+  - id: cn
+    label: cn
+    chat_base: https://agent.minimax.cn
+    billing_base: https://agent.minimax.cn
+    auth_base: https://agent.minimax.cn
+  - id: global
+    label: global
+    chat_base: https://agent.minimax.io
+    billing_base: https://agent.minimax.io
+    auth_base: https://agent.minimax.io
+default_region: cn
+catalog:
+  source: api
+  path: /v1/models
+transform_profile: compat
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - minimaxcode-oauth-v1

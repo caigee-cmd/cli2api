@@ -8,7 +8,6 @@ import (
 	"log"
 	"math"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,6 +36,10 @@ type Bridge struct {
 	// PAT is the long-lived personal access token. Set at construction; never
 	// mutated.
 	PAT string
+	// ProxyURL is the Effective account/global proxy for qauth egress. Updated
+	// when the Bridge is resolved so operator proxy changes apply without
+	// invalidating the PAT cache entry.
+	ProxyURL string
 
 	// machineID / machineToken / machineType are derived from the account uid
 	// so they are stable across restarts. They are read concurrently from
@@ -142,6 +145,14 @@ func NewBridge(pat string, region *qauth.RegionConfig, machineID, machineToken, 
 // authoritative subscription tier BEFORE the session is built (the tier is
 // AES-signed into the bearer payload and cannot be amended afterwards). It is
 // idempotent for an already-bootstrapped bridge.
+
+func (b *Bridge) proxyCtx(ctx context.Context) context.Context {
+	if b == nil {
+		return ctx
+	}
+	return qauth.WithProxyURL(ctx, b.ProxyURL)
+}
+
 func (b *Bridge) Bootstrap(ctx context.Context) error {
 	if b.bootstrapped.Load() {
 		return nil
@@ -155,6 +166,7 @@ func (b *Bridge) Bootstrap(ctx context.Context) error {
 }
 
 func (b *Bridge) bootstrapSession(ctx context.Context) error {
+	ctx = b.proxyCtx(ctx)
 	jt, err := qauth.ExchangeJobToken(ctx, b.PAT, b.machineID, b.machineToken, b.machineType, b.Region)
 	if err != nil {
 		return err
@@ -256,6 +268,7 @@ func (b *Bridge) RefreshAccountStatus(ctx context.Context) (*qauth.AccountStatus
 // authoritative OpenAPI quota/usage cycle. It advances quotaFetchedAt only when
 // the quota fetch succeeds, so a cached snapshot keeps its true timestamp.
 func (b *Bridge) refreshAccountStatus(ctx context.Context) (*qauth.AccountStatus, error) {
+	ctx = b.proxyCtx(ctx)
 	if err := b.EnsureFreshSession(ctx); err != nil {
 		return b.AccountStatus(), err
 	}
@@ -444,6 +457,7 @@ const quotaBearerTTLMargin = 5 * time.Minute
 // region accepts the COSY session token directly; the global region rejects
 // it (401 TOKEN_EXPIRE) and needs a separately-issued OpenAPI token.
 func (b *Bridge) quotaBearer(ctx context.Context) (string, error) {
+	ctx = b.proxyCtx(ctx)
 	if !b.Region.NeedsOpenAPIToken {
 		return b.currentSecurityOauth(), nil
 	}
@@ -488,6 +502,7 @@ func (b *Bridge) invalidateOpenAPIBearer() {
 // doRenew renews the session token via refreshToken. When force is true and
 // the refresh is rejected, it falls back to a fresh PAT exchange.
 func (b *Bridge) doRenew(ctx context.Context, force bool) error {
+	ctx = b.proxyCtx(ctx)
 	b.mu.Lock()
 	rt := b.refreshToken
 	sot := b.securityOath
@@ -518,6 +533,7 @@ func (b *Bridge) doRenew(ctx context.Context, force bool) error {
 
 // EnsureFreshSession proactively rotates the session token before expiry.
 func (b *Bridge) EnsureFreshSession(ctx context.Context) error {
+	ctx = b.proxyCtx(ctx)
 	if b.bootstrapped.Load() && !b.needsRefresh() {
 		return nil
 	}
@@ -535,6 +551,7 @@ func (b *Bridge) EnsureFreshSession(ctx context.Context) error {
 // ForceRefresh forces a session rotation. Used reactively when an auth error
 // is seen on a request before any content was produced.
 func (b *Bridge) ForceRefresh(ctx context.Context) error {
+	ctx = b.proxyCtx(ctx)
 	b.refreshMu.Lock()
 	defer b.refreshMu.Unlock()
 	return b.doRenew(ctx, true)
@@ -545,6 +562,7 @@ func (b *Bridge) ForceRefresh(ctx context.Context) error {
 // response is also available via CatalogRaw for callers that need the
 // Qoder-2API-Go-style ExtractCatalog form.
 func (b *Bridge) CatalogModels(ctx context.Context) ([]map[string]any, error) {
+	ctx = b.proxyCtx(ctx)
 	if cached, ok := b.lookupCatalog(); ok {
 		return cached, nil
 	}
@@ -786,14 +804,3 @@ func (b *Bridge) quotaFetchedAtString() string {
 	}
 	return b.quotaFetchedAt.UTC().Format(time.RFC3339)
 }
-
-// fmtResetTime renders an epoch-millis reset instant for logs, or "unknown".
-func fmtResetTime(ms int64) string {
-	if ms <= 0 {
-		return "unknown"
-	}
-	return time.UnixMilli(ms).Local().Format("2006-01-02 15:04 MST")
-}
-
-// ensure unused imports stay referenced for future checkin/catalog callers.
-var _ = strings.TrimSpace

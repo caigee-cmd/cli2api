@@ -224,10 +224,48 @@ export function RouteChain({ attempts, title = "Request", route, request, respon
   }, [attempts.length]);
 
   const [tick, setTick] = useState(() => Date.now());
+  // Live timer / block fill: rAF while the tab is visible, throttled so we do
+  // not re-render 10×/s. ~200ms keeps the progress blocks and sub-second
+  // labels smooth; CSS still drives the branch light and shimmer.
   useEffect(() => {
     if (nowProp !== undefined || !live) return;
-    const id = window.setInterval(() => setTick(Date.now()), 100);
-    return () => window.clearInterval(id);
+    let raf = 0;
+    let last = 0;
+    const MIN_MS = 200;
+    const loop = (t: number) => {
+      if (document.hidden) {
+        raf = 0;
+        return;
+      }
+      if (t - last >= MIN_MS) {
+        last = t;
+        setTick(Date.now());
+      }
+      raf = requestAnimationFrame(loop);
+    };
+    const start = () => {
+      if (raf || document.hidden) return;
+      last = 0;
+      raf = requestAnimationFrame(loop);
+    };
+    const stop = () => {
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+    };
+    const onVisible = () => {
+      if (document.hidden) {
+        stop();
+        return;
+      }
+      setTick(Date.now());
+      start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [nowProp, live]);
   const now = nowProp ?? tick;
 
