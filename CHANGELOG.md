@@ -3,68 +3,6 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
-## 0.8.20 - 2026-12-16
-
-### English
-
-- Pool-wide model catalog reads (`/api/models`, scheduler/model-pool editors) no longer synchronously refresh the whole pool when any account lacks an L0 snapshot. Missing accounts are filled in the background with one in-flight fill per account and a 30s backoff after failures, so a slow or failing custom `/models` endpoint cannot stall the page or repeatedly probe upstream.
-- Account-scoped reads and explicit `refresh=1` remain synchronous; a successful manual refresh clears the failure backoff.
-- `Catalog.Status().refreshing` now also reflects background L0 fills; `/api/models` returns `catalog_refreshing: true` while a fill is running, and the model-pool editor and providers pages re-read the list until it settles.
-- Catalog projection memo writes now capture the generation before reading the snapshot, so a concurrent L0 merge cannot attach an older projection to a newer generation.
-
-### 中文
-
-- 池级模型目录读取（`/api/models`、调度组/模型池编辑页）在任意账号缺少 L0 快照时不再同步刷新整个账号池；缺失账号改为后台补刷，每个账号同时只跑一个补刷任务，失败后冷却 30 秒，慢或失败的自定义 `/models` 不再卡住页面或反复请求上游。
-- 单账号读取与显式 `refresh=1` 仍同步执行；手动刷新成功后清除失败冷却。
-- `Catalog.Status().refreshing` 现在也反映后台 L0 补刷；补刷期间 `/api/models` 返回 `catalog_refreshing: true`，模型池编辑页和供应商页会自动重新读取列表直到完成。
-- 目录投影 memo 改为先取 generation 再读快照，避免并发 L0 合并时把旧投影记到新的 generation 下。
-
-## 0.8.19 - 2026-12-16
-
-### English
-
-- Rewrote the model-catalog pipeline around a single upstream source of truth: runtime writes each account's rich L0 snapshot through `adapter.Models` (catalog-only client identity from `versionfeed`), and `/api/models` / `/v1/models` only project that snapshot.
-- `catalog=upstream` is the pure provider list (no proven/allowlist rows); the default `allowed` view still applies account enables, key grants, proven models, and aggregation.
-- Dropped the parallel `CatalogSource` network fetch, wall-clock display TTL cache, and SQLite `catalog_snapshot_v1` warm start. After restart the list fills from the first L0 refresh under the current client version.
-- When `versionfeed` promotes a newer catalog client version, accounts on that channel expire and refresh so the console shows the latest upstream models for that identity. Catalog status includes `last_client_version`.
-- Pool runtime Upserts keep the rich L0 snapshot; catalog client-version stamps are taken after `adapter.Models` so a degraded fallback to the pinned CLI identity is recorded correctly.
-- Qoder catalog rows honor `is_vl` for `supports_images` instead of always advertising vision. Account allow projections are shared between console coverage and gateway filters.
-- DevEco Code browser login now completes when the authorization page returns its callback as an `application/x-www-form-urlencoded` POST form body. Previously only the query string was read, so the `tempToken` / `siteId` / `code` fields were dropped and the login failed with a code mismatch.
-- Removed provider/account model aliases end-to-end (API, pool routing, catalog expansion, coverage, and console UI).
-- Cross-provider aggregation keys now expose and accept only enabled logical models from the model pool; same-name alias folding is gone.
-- Incomplete tool rounds keep assistant `tool_calls` and stub empty tool results instead of flattening into user prose.
-- WorkBuddy keeps a real non-empty system prompt after WAF fingerprint rewrites; the generic placeholder is only used when no usable leading system remains.
-- Vision-capable tool images (`http(s)` / `data:`) stay as `image_url` parts; Qoder fills `chat_context.imageUrls` from message images; thinking flags stay aligned.
-- Custom accounts on the Responses wire relay `/v1/responses` natively; WorkBuddy non-stream chat keeps the upstream JSON body.
-- Personal OpenAI-compatible providers (Kimi, Zhipu, CodeArts, OpenCode, FreeMilk, QwenWork, Doubao Work) prefer native chat passthrough when the upstream speaks chat completions.
-- MiniMax Code relays `/v1/messages` on the Anthropic wire without rebuilding through chat.
-- Cross-protocol streams prefer a single hop: OpenAI chat SSE ↔ Anthropic Messages SSE convert directly (no ChatOutcome rebuild). Anthropic-dialect providers return Messages SSE unchanged when the client entry is `/v1/messages`.
-- Remaining gaps still may go via OpenAI chat deltas: Anthropic client ← Responses upstream, Responses client ← Anthropic upstream, and Responses ↔ proprietary (COSY/Solo) beyond rebuild.
-- Trae Solo prefers a raw-ish rebuild: when the client OpenAI chat body is available, Solo field mapping runs on that JSON map so `top_p` / `stop` / unknown members survive; streams keep Solo model, finish, and `token_usage` instead of synthesizing over them.
-- Qoder COSY keeps more multimodal/document parts in `contents` (with `imageUrls` / thinking alignment), and tool-tag recovery / finish salvage run only when the upstream stream did not already send valid tool_calls / finish / usage.
-
-### 中文
-
-- 模型目录链路改为单一上游事实源：runtime 经 `adapter.Models`（`versionfeed` 的目录专用客户端身份）写入每账号富 L0；`/api/models` 与 `/v1/models` 只做投影，不再二次拉取。
-- `catalog=upstream` 为纯上游列表（不含 proven/允许列表行）；默认 `allowed` 视图仍应用账号启用、密钥授权、proven 与聚合。
-- 删除并行的 `CatalogSource` 网络拉取、展示层墙钟 TTL 缓存，以及 SQLite `catalog_snapshot_v1` 暖启动；重启后由当前客户端身份下的首次 L0 刷新填满目录。
-- `versionfeed` 提升到更新的目录客户端版本时，对应账号目录立即过期并重拉，控制台显示该身份下的最新上游模型；目录状态含 `last_client_version`。
-- Pool 运行时 Upsert 会保留富 L0；客户端版本戳在 `adapter.Models` 成功后再读取，降级回钉版 CLI 身份时记录正确。
-- Qoder 目录按 `is_vl` 声明 `supports_images`，不再一律宣称可看图；控制台覆盖率与网关过滤共用同一套账号 allow 投影。
-- DevEco Code 浏览器登录现在能处理授权页以 `application/x-www-form-urlencoded` 表单 POST 提交的回调。此前只读取 query string，`tempToken` / `siteId` / `code` 这些表单字段会被丢掉，登录报 code mismatch。
-- 前后端彻底下线供应商/账号模型别名（API、池路由、目录展开、覆盖率与控制台 UI）。
-- 跨供应商聚合密钥的 `/v1/models` 与请求只认模型池里已启用的逻辑模型；同名别名折叠已移除。
-- 不完整的工具轮次会保留 assistant `tool_calls` 并补空 tool 结果，而不再打成 user 散文。
-- WorkBuddy 在 WAF 指纹就地改写后保留真实非空 system；仅在没有可用 leading system 时才用通用占位提示。
-- 视觉可用的工具图片（`http(s)` / `data:`）保留为 `image_url`；Qoder 从消息图片填充 `chat_context.imageUrls`；thinking 相关标志保持一致。
-- 配置为 Responses 协议的 custom 账号会原生转发 `/v1/responses`；WorkBuddy 非流式 chat 保留上游 JSON 原文。
-- 个人 OpenAI 兼容供应商（Kimi、Zhipu、CodeArts、OpenCode、FreeMilk、QwenWork、豆包工作）在上游为 chat completions 时优先原生透传。
-- MiniMax Code 在 Anthropic 线路上原生转发 `/v1/messages`，不再经 chat 重建。
-- 跨协议流式优先单跳：OpenAI chat SSE ↔ Anthropic Messages SSE 直接转换（不再经 ChatOutcome 重建）。上游为 Anthropic 方言且客户端入口为 `/v1/messages` 时原样返回 Messages SSE。
-- 仍可能经 OpenAI chat deltas 的缺口：Anthropic 客户端 ← Responses 上游、Responses 客户端 ← Anthropic 上游，以及 Responses ↔ 专有协议（COSY/Solo）在重建之外的路径。
-- Trae Solo 优先 raw-ish 重建：有客户端 OpenAI chat 原文时在 JSON map 上做 Solo 字段映射，保留 `top_p` / `stop` / 未知成员；流式优先使用 Solo 已给的 model、finish 与 `token_usage`，不再覆盖合成。
-- Qoder COSY 在 `contents` 中少丢多模态/文档 part（并保持 `imageUrls` / thinking 对齐）；仅当上游未给出合法 tool_calls / finish / usage 时才做 tool-tag 恢复与 finish salvage。
-
 ## 0.8.18 - 2026-12-16
 
 ### English
