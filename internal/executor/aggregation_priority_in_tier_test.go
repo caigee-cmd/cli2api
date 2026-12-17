@@ -237,3 +237,55 @@ func TestPickSeatsWalksSiblingsBeforeNextSeat(t *testing.T) {
 		t.Fatalf("after whole B1 seat excluded = %+v err=%v, want next-seat tr1", item, err)
 	}
 }
+
+// Weight is scoped to the provider seat inside an ordered aggregation. A
+// high-weight account on a later provider seat must not outrank a low-weight
+// account on the earlier provider: canvas tier order wins across providers,
+// and account weight only competes within the same tier/seat.
+func TestAggregatePriorityWeightDoesNotCrossProviderTier(t *testing.T) {
+	p := NewPool(nil, nil)
+	ready := boolPtr(true)
+	p.Upsert(Item{ID: "wb-low", Provider: "workbuddy", Region: "cn", Ready: ready, Weight: 1, Models: []string{"m"}})
+	p.Upsert(Item{ID: "tr-high", Provider: "trae", Region: "cn", Ready: ready, Weight: 100, Models: []string{"m"}})
+	plan := NewAggregatePlan(accounts.Aggregation{
+		ID: "m", Strategy: accounts.AggregationPriority, AllowFallbacks: true,
+		Members: []accounts.AggregationMember{
+			{Provider: "workbuddy", Region: "cn", Model: "m", Priority: 0},
+			{Provider: "trae", Region: "cn", Model: "m", Priority: 1},
+		},
+	})
+	q := aggRouteQuery(plan)
+	for i := 0; i < 50; i++ {
+		item, ok := p.PickRoute(q)
+		if !ok || item.ID != "wb-low" {
+			t.Fatalf("pick %d = %+v ok=%v, want earlier-provider wb-low despite its low weight", i, item, ok)
+		}
+	}
+}
+
+// In a plain (non-aggregated) route there is no provider tier: accounts from
+// different providers share one pool and account weight competes globally.
+// This is the contrast to the scoped behavior above.
+func TestPlainPoolWeightAppliesAcrossProviders(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.SetRoutingStrategy(RoutingStrategyAdaptive)
+	ready := boolPtr(true)
+	p.Upsert(Item{ID: "wb-low", Provider: "workbuddy", Region: "cn", Ready: ready, Weight: 1, Models: []string{"m"}})
+	p.Upsert(Item{ID: "tr-high", Provider: "trae", Region: "cn", Ready: ready, Weight: 100, Models: []string{"m"}})
+
+	// No plan / no PriorityResolver: plain global pool with an empty provider
+	// filter, exactly what the cross-provider pool switch produces for a bare
+	// model request.
+	q := RouteQuery{PublicModel: "m"}
+	counts := map[string]int{}
+	for i := 0; i < 300; i++ {
+		item, ok := p.PickRoute(q)
+		if !ok {
+			t.Fatalf("pick %d: no route", i)
+		}
+		counts[item.ID]++
+	}
+	if counts["tr-high"] <= counts["wb-low"]*2 {
+		t.Fatalf("plain pool must compare weight across providers, counts=%v", counts)
+	}
+}
