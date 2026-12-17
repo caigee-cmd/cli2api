@@ -61,6 +61,10 @@ type pipelineStep struct {
 	Classifier    *pipelineClassifier `json:"classifier,omitempty"`
 	Paths         []pipelinePath      `json:"paths,omitempty"`
 	Fallback      []pipelineStep      `json:"fallback,omitempty"`
+	// SeatGroup tags every account expanded from one canvas seat card with the
+	// same compile-time group number. Recomputed on every parse and never
+	// serialized into the canonical document. Zero means ungrouped.
+	SeatGroup int `json:"-"`
 }
 
 // ClassifierTarget is a concrete model that names the path for one branch.
@@ -170,7 +174,14 @@ func parsePipeline(document string) (pipelineDoc, error) {
 // can serve, or keep only the first checked account and widen the rest of
 // the route to the whole provider.
 func normalizePipelineSteps(steps []pipelineStep) []pipelineStep {
-	steps = expandMemberAccounts(steps)
+	// One counter shared across branch recursion so every canvas seat card in
+	// the document gets a distinct, stable SeatGroup.
+	var groupSeq int
+	return normalizePipelineStepsGrouped(steps, &groupSeq)
+}
+
+func normalizePipelineStepsGrouped(steps []pipelineStep, groupSeq *int) []pipelineStep {
+	steps = expandMemberAccounts(steps, groupSeq)
 	for i := range steps {
 		step := &steps[i]
 		switch step.Kind {
@@ -198,9 +209,9 @@ func normalizePipelineSteps(steps []pipelineStep) []pipelineStep {
 				}
 			}
 			for j := range step.Paths {
-				step.Paths[j].Steps = normalizePipelineSteps(step.Paths[j].Steps)
+				step.Paths[j].Steps = normalizePipelineStepsGrouped(step.Paths[j].Steps, groupSeq)
 			}
-			step.Fallback = normalizePipelineSteps(step.Fallback)
+			step.Fallback = normalizePipelineStepsGrouped(step.Fallback, groupSeq)
 		}
 	}
 	return steps
@@ -208,15 +219,20 @@ func normalizePipelineSteps(steps []pipelineStep) []pipelineStep {
 
 // expandMemberAccounts splits a member that pins several accounts into one
 // step per account, in check order. A single account, or none, stays one step.
-func expandMemberAccounts(steps []pipelineStep) []pipelineStep {
+// Every step produced from one original canvas card shares one SeatGroup so
+// strict first-seat locking can keep all of that card's accounts together.
+func expandMemberAccounts(steps []pipelineStep, groupSeq *int) []pipelineStep {
 	out := make([]pipelineStep, 0, len(steps))
 	for _, step := range steps {
 		if step.Kind != "member" {
 			out = append(out, step)
 			continue
 		}
+		*groupSeq++
+		group := *groupSeq
 		ids := selectedAccountIDs(step)
 		step.AccountIDs = nil
+		step.SeatGroup = group
 		if len(ids) <= 1 {
 			if len(ids) == 1 {
 				step.AccountID = ids[0]
@@ -235,6 +251,7 @@ func expandMemberAccounts(steps []pipelineStep) []pipelineStep {
 			clone.AccountIDs = nil
 			clone.AccountID = id
 			clone.ID = fmt.Sprintf("%s-acct%d", base, index+1)
+			clone.SeatGroup = group
 			out = append(out, clone)
 		}
 	}
@@ -478,6 +495,7 @@ func leafMember(step pipelineStep, seq *int) (AggregationMember, error) {
 		AccountID: strings.TrimSpace(step.AccountID),
 		Priority:  *seq,
 		Weight:    weightOf(step.Weight),
+		SeatGroup: step.SeatGroup,
 	}
 	*seq++
 	return member, nil

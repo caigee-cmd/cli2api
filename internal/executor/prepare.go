@@ -329,9 +329,12 @@ func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver Aggregati
 		}
 		plan := NewAggregatePlan(compiled)
 		plan.Seats = seats
+		plan.EnableStrictSeatLock()
 		return plan, true
 	}
-	return NewAggregatePlan(agg), true
+	plan := NewAggregatePlan(agg)
+	plan.EnableStrictSeatLock()
+	return plan, true
 }
 
 type intentCallKey struct{}

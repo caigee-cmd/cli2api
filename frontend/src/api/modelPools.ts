@@ -73,8 +73,24 @@ export function deleteAggregation(id: string) {
   return api(`/api/aggregations/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
-export function previewAggregation(input: { id?: string; strategy: string; document: object; message: string }) {
-  return api<{ path: string; attempts: AggregationPreviewAttempt[] }>('/api/aggregations/preview', {
+export type AggregationPreviewResult = {
+  path: string
+  attempts: AggregationPreviewAttempt[]
+  allow_fallbacks?: boolean
+  strategy_override?: boolean
+  strategy_effective?: string
+  strict_first_seat?: boolean
+}
+
+export function previewAggregation(input: {
+  id?: string
+  strategy: string
+  document: object
+  message: string
+  allow_fallbacks?: boolean
+  max_attempts?: number
+}) {
+  return api<AggregationPreviewResult>('/api/aggregations/preview', {
     method: 'POST',
     body: JSON.stringify(input),
   })

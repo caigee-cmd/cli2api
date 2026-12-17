@@ -165,3 +165,43 @@ func TestPipelineRejectsCycleDepthAndLogicalClassifier(t *testing.T) {
 		t.Fatal("expected concrete classifier")
 	}
 }
+
+func TestPipelineSeatGroupKeepsCardAccountsTogether(t *testing.T) {
+	doc := `{"version":1,"steps":[
+	  {"id":"b1","kind":"member","provider":"workbuddy","model":"m-b","account_ids":["w1","w2","w3"]},
+	  {"id":"b2","kind":"member","provider":"trae","model":"m-t"},
+	  {"id":"b3","kind":"member","provider":"custom","model":"m-c","account_ids":["c1","c2"]}
+	]}`
+	agg, _, _, err := CompilePipeline(Aggregation{ID: "mine", Document: doc, Strategy: AggregationPriority}, nil, "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agg.Members) != 6 {
+		t.Fatalf("members = %d, want 6 (3+1+2): %+v", len(agg.Members), agg.Members)
+	}
+	// b1's three expanded accounts share one group.
+	g1 := agg.Members[0].SeatGroup
+	if g1 == 0 || agg.Members[1].SeatGroup != g1 || agg.Members[2].SeatGroup != g1 {
+		t.Fatalf("b1 accounts must share one SeatGroup: %+v", agg.Members[:3])
+	}
+	// b2 wildcard is its own distinct group.
+	if agg.Members[3].SeatGroup == 0 || agg.Members[3].SeatGroup == g1 {
+		t.Fatalf("b2 must be a distinct grouped seat: %+v", agg.Members[3])
+	}
+	// b3's two accounts share a third group, distinct from both.
+	g3 := agg.Members[4].SeatGroup
+	if g3 == 0 || g3 == g1 || g3 == agg.Members[3].SeatGroup || agg.Members[5].SeatGroup != g3 {
+		t.Fatalf("b3 accounts must share a distinct SeatGroup: %+v", agg.Members[4:])
+	}
+}
+
+func TestPipelineSeatGroupIsNotSerialized(t *testing.T) {
+	doc := `{"version":1,"steps":[{"id":"b1","kind":"member","provider":"qoder","model":"m-a","account_ids":["a1","a2"]}]}`
+	canonical, _, err := CollectPipeline("mine", doc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(canonical, "seat_group") || strings.Contains(canonical, "SeatGroup") {
+		t.Fatalf("SeatGroup must stay compile-time only, got %s", canonical)
+	}
+}

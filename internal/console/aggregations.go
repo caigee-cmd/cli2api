@@ -46,18 +46,28 @@ func (h *Handler) HandleAggregationPreview(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var input struct {
-		ID       string          `json:"id"`
-		Strategy string          `json:"strategy"`
-		Document json.RawMessage `json:"document"`
-		Message  string          `json:"message"`
+		ID             string          `json:"id"`
+		Strategy       string          `json:"strategy"`
+		AllowFallbacks *bool           `json:"allow_fallbacks"`
+		MaxAttempts    int             `json:"max_attempts"`
+		Document       json.RawMessage `json:"document"`
+		Message        string          `json:"message"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes)).Decode(&input); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	// The editor sends the live failover switch and attempt budget so the
+	// preview reflects the same selection the request path enforces. Older
+	// callers that omit the field keep the historical failover-on default.
+	allowFallbacks := true
+	if input.AllowFallbacks != nil {
+		allowFallbacks = *input.AllowFallbacks
+	}
 	agg := accounts.Aggregation{
 		ID: strings.TrimSpace(input.ID), Strategy: accounts.NormalizeAggregationStrategy(input.Strategy),
-		Document: string(input.Document), Enabled: true, AllowFallbacks: true, MaxAttempts: 0,
+		Document: string(input.Document), Enabled: true,
+		AllowFallbacks: allowFallbacks, MaxAttempts: input.MaxAttempts,
 	}
 	if agg.ID == "" {
 		agg.ID = "preview"
@@ -87,9 +97,24 @@ func (h *Handler) HandleAggregationPreview(w http.ResponseWriter, r *http.Reques
 	}
 	plan := executor.NewAggregatePlan(compiled)
 	plan.Seats = seats
+	plan.EnableStrictSeatLock()
+
+	// Report the strategy that will actually drive selection. When the global
+	// override is off the group's saved strategy is ignored and the global
+	// routing strategy wins, so the console can warn instead of implying the
+	// canvas order is authoritative.
+	overrideOn := h.Pool.AggregationStrategyOverride()
+	effectiveStrategy := string(compiled.Strategy)
+	if !overrideOn {
+		effectiveStrategy = h.Pool.RoutingStrategy()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"path":     path,
-		"attempts": executor.ExplainSeats(h.Pool, plan),
+		"path":               path,
+		"attempts":           executor.ExplainSeats(h.Pool, plan),
+		"allow_fallbacks":    allowFallbacks,
+		"strategy_override":  overrideOn,
+		"strategy_effective": effectiveStrategy,
+		"strict_first_seat":  plan.StrictFirstSeatLocked(),
 	})
 }
 

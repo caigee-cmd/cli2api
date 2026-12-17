@@ -46,6 +46,12 @@ type AggregationMember struct {
 	AccountID string `json:"account_id,omitempty"`
 	Priority  int    `json:"priority"`
 	Weight    int    `json:"weight"`
+	// SeatGroup is the authoring canvas seat card this member belongs to. One
+	// card may expand into several account members (checked accounts), so the
+	// group keeps them together for strict first-seat locking. It is derived at
+	// compile time only: never persisted to aggregation_members and never
+	// serialized to the console API. Zero means an ungrouped legacy member list.
+	SeatGroup int `json:"-"`
 }
 
 type Aggregation struct {

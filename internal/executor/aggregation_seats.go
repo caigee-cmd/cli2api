@@ -13,6 +13,15 @@ import (
 
 func (e ChatExecutor) pickSeats(requestID, prefer, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, plan *AggregatePlan) (Item, error) {
 	order := e.orderedSeats(plan, publicModel, allowed, excluded, eligible, len(excluded) == 0)
+	// Failover disabled locks the route to the first ordered seat. The outer
+	// attempt budget already caps request retries (attempts=1); this closes the
+	// selection-phase cross-seat walk so a primary seat with no ready account
+	// fails fast instead of silently escaping to a later provider/seat (for
+	// example the last "custom API" seat). With failover enabled the ordered
+	// walk below stays the standard ordered-failover behavior.
+	if plan != nil && !plan.AllowFallbacks && len(order) > 1 {
+		order = order[:1]
+	}
 	var first error
 	for _, seat := range order {
 		child := planForSeat(plan, seat)
@@ -348,7 +357,9 @@ type PreviewAttempt struct {
 }
 
 // ExplainSeats lists leaf members in seat order and marks leaves that have no
-// ready account.
+// ready account. When failover is disabled it mirrors the first-seat lock the
+// request path enforces: later seat cards are reported as skipped so the
+// preview cannot imply they will be tried.
 func ExplainSeats(pool *Pool, plan *AggregatePlan) []PreviewAttempt {
 	if plan == nil {
 		return nil
@@ -356,19 +367,29 @@ func ExplainSeats(pool *Pool, plan *AggregatePlan) []PreviewAttempt {
 	var out []PreviewAttempt
 	if len(plan.Seats) == 0 {
 		for _, member := range plan.Members {
-			out = append(out, attemptFor(pool, plan, member))
+			attempt := attemptFor(pool, plan, member)
+			if plan.lockSeatGroup > 0 && member.SeatGroup != plan.lockSeatGroup {
+				attempt.Status = "skipped"
+				attempt.Reason = "locked_first_seat"
+			}
+			out = append(out, attempt)
 		}
 		return out
 	}
-	var walk func(seats []accounts.RouteSeat)
-	walk = func(seats []accounts.RouteSeat) {
-		for _, seat := range seats {
+	locked := !plan.AllowFallbacks
+	var walk func(seats []accounts.RouteSeat, topLevel bool)
+	walk = func(seats []accounts.RouteSeat, topLevel bool) {
+		for index, seat := range seats {
+			if locked && topLevel && index > 0 {
+				out = append(out, lockedSeatAttempt(seat))
+				continue
+			}
 			switch seat.Kind {
 			case "member":
 				out = append(out, attemptFor(pool, plan, seat.Member))
 			case "group":
 				if len(seat.GroupSeats) > 0 {
-					walk(seat.GroupSeats)
+					walk(seat.GroupSeats, false)
 					continue
 				}
 				for _, member := range seat.GroupMembers {
@@ -377,8 +398,25 @@ func ExplainSeats(pool *Pool, plan *AggregatePlan) []PreviewAttempt {
 			}
 		}
 	}
-	walk(plan.Seats)
+	walk(plan.Seats, true)
 	return out
+}
+
+// lockedSeatAttempt renders a seat card that failover-disabled routing will
+// never reach. It deliberately does not inspect the pool: the seat is locked
+// out regardless of account readiness.
+func lockedSeatAttempt(seat accounts.RouteSeat) PreviewAttempt {
+	attempt := PreviewAttempt{Status: "skipped", Reason: "locked_first_seat"}
+	switch seat.Kind {
+	case "member":
+		attempt.ID = seat.Member.Provider + "/" + seat.Member.Model
+		attempt.Model = seat.Member.Model
+		attempt.Provider = seat.Member.Provider
+		attempt.Region = seat.Member.Region
+	default:
+		attempt.ID = seat.ID
+	}
+	return attempt
 }
 
 func attemptFor(pool *Pool, plan *AggregatePlan, member accounts.AggregationMember) PreviewAttempt {

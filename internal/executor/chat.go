@@ -439,6 +439,26 @@ func (e ChatExecutor) routeQuery(prefer, providerFilter, regionFilter, publicMod
 	return q
 }
 
+// applyFirstSeatLock narrows a flat aggregate route to the first canvas seat
+// card when failover is disabled. It wraps the member resolver so accounts
+// belonging to a later seat resolve to no model and are filtered out by
+// routeMatches, without mutating the pool. The lock is a per-request query
+// constraint only; the pool keeps its full candidate set for other requests.
+func applyFirstSeatLock(q RouteQuery, plan *AggregatePlan) RouteQuery {
+	if plan == nil || plan.lockSeatGroup == 0 {
+		return q
+	}
+	group := plan.lockSeatGroup
+	q.ModelResolver = func(item Item) string {
+		member, ok := plan.matchMember(item)
+		if !ok || member.SeatGroup != group {
+			return ""
+		}
+		return member.Model
+	}
+	return q
+}
+
 // effectivePlanStrategy is the strategy PickRoute / seat ordering must obey
 // for one aggregate request. When the override switch is off, the global pool
 // strategy wins and the model's stored Strategy is ignored.
@@ -460,6 +480,9 @@ func (e ChatExecutor) pick(requestID, prefer, providerFilter, regionFilter, publ
 		return e.pickSeats(requestID, prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan)
 	}
 	query := e.routeQuery(prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan)
+	if plan != nil && plan.lockSeatGroup > 0 {
+		query = applyFirstSeatLock(query, plan)
+	}
 	if e.Pool != nil {
 		if item, ok := e.Pool.PickRoute(query); ok {
 			if retryAfter := e.Pool.RetryAfter(item, publicModel, query.ModelResolver); retryAfter > 0 {

@@ -9,11 +9,11 @@ import {
   fetchAggregations,
   AGGREGATION_STRATEGIES,
   type AggregationMember,
-  type AggregationPreviewAttempt,
+  type AggregationPreviewResult,
   type AggregationRecord,
 } from '@/api/modelPools'
 import { fetchAccounts, fetchModels, fetchProviders, watchModelsRefresh, type ProviderDescriptor } from '@/api/overview'
-import { fetchSystemSettings } from '@/api/system'
+import { fetchSystemSettings, updateSystemSettings } from '@/api/system'
 import type { ModelInfo } from '@/api/types'
 import { ProviderMark } from '@/components/ProviderMark'
 import { AccountChoices } from '@/components/model-pool/AccountChoices'
@@ -86,6 +86,7 @@ export function ModelPoolEditorPage() {
   const [enabledFlag, setEnabledFlag] = useState(true)
   const [strategy, setStrategy] = useState('priority')
   const [strategyOverride, setStrategyOverride] = useState(false)
+  const [overrideBusy, setOverrideBusy] = useState(false)
   const [allowFallbacks, setAllowFallbacks] = useState(true)
   const [maxAttempts, setMaxAttempts] = useState(0)
   const [contextLength, setContextLength] = useState(0)
@@ -98,7 +99,7 @@ export function ModelPoolEditorPage() {
   const [message, setMessage] = useState('')
   const [previewBusy, setPreviewBusy] = useState(false)
   const [previewError, setPreviewError] = useState('')
-  const [preview, setPreview] = useState<{ path: string; attempts: AggregationPreviewAttempt[] } | null>(null)
+  const [preview, setPreview] = useState<AggregationPreviewResult | null>(null)
   const previewGen = useRef(0)
 
   const commitDoc = useCallback((recipe: (current: PipelineDocument) => PipelineDocument) => {
@@ -250,6 +251,19 @@ export function ModelPoolEditorPage() {
     }
   }
 
+  async function enableOverride() {
+    setOverrideBusy(true)
+    try {
+      const updated = await updateSystemSettings({ aggregation_strategy_override: true })
+      setStrategyOverride(Boolean(updated.aggregation_strategy_override))
+      toast({ type: 'success', title: t('modelPoolSaved') })
+    } catch (err) {
+      toast({ type: 'error', title: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setOverrideBusy(false)
+    }
+  }
+
   async function save() {
     const invalid = formError()
     if (invalid) {
@@ -292,6 +306,8 @@ export function ModelPoolEditorPage() {
         strategy,
         document: canonicalDocument(doc),
         message: message.trim(),
+        allow_fallbacks: allowFallbacks,
+        max_attempts: maxAttempts,
       })
       if (previewGen.current !== gen) return
       setPreview(result)
@@ -303,7 +319,7 @@ export function ModelPoolEditorPage() {
     } finally {
       if (previewGen.current === gen) setPreviewBusy(false)
     }
-  }, [doc, message, selfId, strategy, t])
+  }, [allowFallbacks, doc, maxAttempts, message, selfId, strategy, t])
 
   // A server preview can call the classifier. Drop it as soon as the draft
   // changes so editing never keeps a stale classification, and never starts
@@ -326,7 +342,11 @@ export function ModelPoolEditorPage() {
         title: accountProviderLabel(attempt.provider, attempt.region || '', t),
         detail: attempt.model ? modelTitle(models, attempt.model) : '',
         note: attempt.status === 'skipped'
-          ? (attempt.reason === 'no ready account' ? t('modelPoolNoReady') : (attempt.reason || t('modelPoolCanvasSkip')))
+          ? (attempt.reason === 'no ready account'
+            ? t('modelPoolNoReady')
+            : attempt.reason === 'locked_first_seat'
+              ? t('modelPoolPreviewLocked')
+              : (attempt.reason || t('modelPoolCanvasSkip')))
           : '',
         provider: attempt.provider,
       }))
@@ -334,6 +354,9 @@ export function ModelPoolEditorPage() {
     return draft.rows
   }, [draft.rows, models, preview, t])
   const previewPath = preview?.path || draft.path
+  const previewStrategyLabel = preview?.strategy_effective
+    ? (strategyOptions.find((option) => option.id === preview.strategy_effective)?.label || preview.strategy_effective)
+    : ''
 
   if (poolLoading) return <SkeletonBlock className="h-64 w-full rounded-xl" />
   if (!enabled) return <Navigate to="/" replace />
@@ -456,6 +479,20 @@ export function ModelPoolEditorPage() {
               </InputGroup>
             </TextField>
             {previewPath ? <p className="mt-1.5 px-1.5 text-caption text-muted">{t('modelPoolPreviewPath')} · {previewPath}</p> : null}
+            {preview && preview.strategy_override === false ? (
+              <div className="mt-1.5">
+                <PageAlert
+                  status="warning"
+                  title={t('modelPoolPreviewOverrideOffTitle')}
+                  description={t('modelPoolPreviewOverrideOffBody', { strategy: previewStrategyLabel })}
+                />
+              </div>
+            ) : null}
+            {preview && preview.strict_first_seat ? (
+              <div className="mt-1.5">
+                <PageAlert status="success" title={t('modelPoolPreviewStrictTitle')} description={t('modelPoolPreviewStrictBody')} />
+              </div>
+            ) : null}
             {previewError ? <div className="mt-1.5"><PageAlert status="danger" title={previewError} /></div> : null}
             {previewRows.length ? (
               <ol className="mt-1.5 flex flex-wrap gap-1.5">
@@ -478,6 +515,23 @@ export function ModelPoolEditorPage() {
               {selected === STRATEGY_ID || selected == null ? (
                 <div className="space-y-4">
                   <h2 className="text-body font-semibold">{t('modelPoolStrategyNode')}</h2>
+                  {!strategyOverride ? (
+                    <div className="space-y-2">
+                      <PageAlert
+                        status="warning"
+                        title={t('modelPoolOverrideOffAlertTitle')}
+                        description={t('modelPoolOverrideOffAlertBody')}
+                      />
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        isPending={overrideBusy}
+                        onPress={() => void enableOverride()}
+                      >
+                        {overrideBusy ? t('modelPoolOverrideEnabling') : t('modelPoolOverrideEnable')}
+                      </Button>
+                    </div>
+                  ) : null}
                   <Field label={t('modelPoolStrategy')} hint={strategyOverride ? t('modelPoolStrategyHint') : t('modelPoolStrategyOverrideOffHint')}>
                     <FilterSelect
                       value={strategy}
@@ -499,7 +553,12 @@ export function ModelPoolEditorPage() {
                         </NumberField.Group>
                       </NumberField>
                     </div>
-                    <p className="text-caption leading-5 text-muted">{t('modelPoolMaxAttemptsHint')}</p>
+                    <p className="text-caption leading-5 text-muted">
+                      {allowFallbacks ? t('modelPoolFailoverOnHint') : t('modelPoolFailoverOffHint')}
+                    </p>
+                    {allowFallbacks ? (
+                      <p className="text-caption leading-5 text-muted">{t('modelPoolMaxAttemptsHint')}</p>
+                    ) : null}
                   </Field>
                 </div>
               ) : null}
