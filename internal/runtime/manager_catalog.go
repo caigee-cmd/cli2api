@@ -59,7 +59,8 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-				m.fetchAccountModels(m.runCtx, it)
+				// Catalog failures are recorded on the account by fetchAccountModels.
+				_ = m.fetchAccountModels(m.runCtx, it)
 			case <-m.runCtx.Done():
 			}
 		}(item)

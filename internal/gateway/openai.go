@@ -126,7 +126,9 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				}
 				h.finishRequestLog(requestID, started, req, publicModel, upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter), upstream.Routing, status, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
 				if status != accounts.RequestStatusCanceled {
-					writeStructuredStreamError(w, err)
+					// The connection is already in its error path; a failed
+					// write here cannot be acted on.
+					_ = writeStructuredStreamError(w, err)
 				}
 				return
 			}

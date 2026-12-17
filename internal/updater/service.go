@@ -87,7 +87,7 @@ func (s *Service) Serve(ctx context.Context) error {
 	}
 	defer listener.Close()
 	if socketPath != "" {
-		defer os.Remove(socketPath)
+		defer func() { _ = os.Remove(socketPath) }()
 		if err := os.Chmod(socketPath, 0o660); err != nil {
 			return err
 		}

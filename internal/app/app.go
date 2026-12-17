@@ -183,7 +183,11 @@ func New(cfg config.Config) *App {
 	providerReg.Register(qoderClient.Adapter())
 	manager.SetProviders(providerReg)
 	manager.SetWorkBuddy(workbuddyClient)
-	go manager.RefreshAll(context.Background(), false)
+	go func() {
+		// Startup refresh is best-effort; per-account failures are recorded
+		// inside RefreshAll and surfaced through account health.
+		_ = manager.RefreshAll(context.Background(), false)
+	}()
 	recorder := applogs.NewRequestRecorder(store)
 	stopLogs := make(chan struct{})
 	go recorder.PurgeLoop(stopLogs, time.Hour)

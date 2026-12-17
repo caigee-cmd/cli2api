@@ -1503,7 +1503,7 @@ func rewriteUpstreamSSE(resp *http.Response, model string, names ...map[string]s
 	// keeps non-idempotent wrappers (cancelOnCloseBody) race-free.
 	closeUpstream := sync.OnceValue(resp.Body.Close)
 	go func() {
-		defer closeUpstream()
+		defer func() { _ = closeUpstream() }()
 		err := writeOpenAIChunks(pw, recoverToolTagStream(resp.Body, names...), model)
 		_ = pw.CloseWithError(err)
 	}()

@@ -432,7 +432,8 @@ func (manager *Manager) refreshCheckinQuota(ctx context.Context, accountID strin
 	if adapter.Prober != nil {
 		manager.fetchProviderQuota(ctx, accountID, adapter.Prober)
 	} else if workerURL, found := manager.AccountURL(accountID); found {
-		manager.fetchQuota(ctx, accountID, workerURL, true)
+		// Background check-in refresh; quota errors are recorded on the account.
+		_ = manager.fetchQuota(ctx, accountID, workerURL, true)
 	}
 }
 
@@ -447,7 +448,9 @@ func (manager *Manager) refreshCheckinCatalog(ctx context.Context, accountID str
 	if !ok {
 		return
 	}
-	manager.fetchAccountModels(ctx, item)
+	// Catalog failures are recorded on the account; the check-in path only
+	// needs the best-effort refresh.
+	_ = manager.fetchAccountModels(ctx, item)
 }
 
 // forcedQuotaSnapshotter is the ungated force-refresh surface used after

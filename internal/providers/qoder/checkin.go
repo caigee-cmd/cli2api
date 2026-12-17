@@ -150,7 +150,8 @@ func (b *Bridge) checkinDoer(ctx context.Context) (checkinRequester, *string, er
 			return nil, 0, fmt.Errorf("qoder check-in: request failed: %w", err)
 		}
 		if resp.StatusCode == http.StatusUnauthorized && !refreshed {
-			io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+			// Best-effort drain so the connection can be reused before close.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 			resp.Body.Close()
 			if b.Region != nil && b.Region.NeedsOpenAPIToken {
 				b.invalidateOpenAPIBearer()

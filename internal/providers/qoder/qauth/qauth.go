@@ -1129,7 +1129,8 @@ func toInt64Ms(v interface{}) int64 {
 // Must be called before resp.Body.Close() on error paths where the body was
 // only partially read.
 func drainBody(body io.Reader) {
-	io.Copy(io.Discard, io.LimitReader(body, 1<<20))
+	// Best-effort drain for connection reuse; the body is closed by the caller.
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 1<<20))
 }
 
 // --- Bearer API Client ---
@@ -1496,7 +1497,9 @@ func OpenStreamLines(ctx context.Context, sess *SessionContext, fullURL string, 
 	cancelRead := func() {
 		// Cancel the body read; scanner.Scan() then returns with an error.
 		if c, ok := resp.Body.(interface{ SetReadDeadline(time.Time) error }); ok {
-			c.SetReadDeadline(time.Now())
+			// Best-effort unblock of the scanner; the deadline error is mapped
+			// to idleErr by the caller.
+			_ = c.SetReadDeadline(time.Now())
 		} else {
 			// Best effort for bodies without deadline support (HTTP/1.1):
 			// closing unblocks the read with a "closed network connection"

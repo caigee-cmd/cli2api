@@ -439,7 +439,7 @@ func writeEnvFileAtomic(path string, mode os.FileMode, data []byte) error {
 		return fmt.Errorf("create env temp file: %w", err)
 	}
 	tempPath := temp.Name()
-	defer os.Remove(tempPath)
+	defer func() { _ = os.Remove(tempPath) }()
 	if mode == 0 {
 		mode = 0o600
 	}

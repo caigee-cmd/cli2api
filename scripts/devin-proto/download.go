@@ -73,7 +73,7 @@ func downloadDesktop(ctx context.Context, version, workDir string) (desktopSourc
 		return desktopSource{}, fmt.Errorf("create binary destination: %w", err)
 	}
 	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	defer func() { _ = os.Remove(tmpPath) }()
 
 	archiveHash := sha256.New()
 	counted := &countingReader{Reader: io.LimitReader(resp.Body, maxArchiveBytes+1)}
@@ -171,7 +171,7 @@ func extractDesktopBinary(tr *tar.Reader, dst io.Writer) ([]byte, error) {
 			continue
 		}
 		//lint:ignore SA1019 legacy V7 tar archives encode regular files as TypeRegA; keep accepting them
-	if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			return nil, fmt.Errorf("%s is not a regular file", desktopBinaryPath)
 		}
 		if hdr.Size < 0 || hdr.Size > maxBinaryBytes {
