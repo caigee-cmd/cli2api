@@ -230,8 +230,8 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   // so the wizard opens on the PAT tab instead of the browser tab.
   const hasBrowserLogin = activeOption?.descriptor.capabilities?.browser_login !== false
   const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts' || activeOption?.provider === 'freemilk' || activeOption?.provider === 'deveco'
-  const callbackLeadKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackLead' : 'wizardCallbackLead'
-  const callbackPhKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackPh' : 'wizardCallbackPh'
+  const callbackLeadKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackLead' : activeOption?.provider === 'deveco' ? 'devecoCallbackLead' : 'wizardCallbackLead'
+  const callbackPhKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackPh' : activeOption?.provider === 'deveco' ? 'devecoCallbackPh' : 'wizardCallbackPh'
   const busy = phase === 'busy' || phase === 'polling'
   const settingsLocked = Boolean(createdId.current) || busy
   const isDone = phase === 'done'
@@ -983,7 +983,14 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                         ) : null}
                         {showCallbackPaste ? (
                           <div className="space-y-2">
-                            <p className="text-caption leading-4 text-muted">{t(callbackLeadKey)}</p>
+                            <div className="space-y-1 text-caption leading-4 text-muted">
+                              <p>{t(callbackLeadKey)}</p>
+                              {activeOption?.provider === 'deveco' ? (
+                                // 这一步是操作者真正要做的动作，加粗成正文色，避免和
+                                // 上面的原因说明一起被当成可忽略的灰字。
+                                <p className="font-semibold text-foreground">{t('devecoCallbackSteps')}</p>
+                              ) : null}
+                            </div>
                             <TextArea
                               className="h-28 w-full resize-none font-mono text-caption leading-5"
                               value={callbackUrl}

@@ -532,15 +532,21 @@ export function AccountCard({
                 <Button size="sm" isPending={busyKind === 'device'} onPress={() => onDeviceLogin()}><ShieldCheck size={14} />{t('startBrowserLogin')}</Button>
               )}
             </div>
-            {(account.provider === 'trae' || account.provider === 'codex' || account.provider === 'devin' || account.provider === 'kiro') && onSubmitCallback && onCallbackChange ? (
+            {(account.provider === 'trae' || account.provider === 'codex' || account.provider === 'devin' || account.provider === 'kiro' || account.provider === 'deveco') && onSubmitCallback && onCallbackChange ? (
               <div className="mt-3 space-y-2">
-                <p className="text-caption leading-4 text-muted">{t('wizardCallbackLead')}</p>
+                <div className="space-y-1 text-caption leading-4 text-muted">
+                  <p>{t(account.provider === 'deveco' ? 'devecoCallbackLead' : 'wizardCallbackLead')}</p>
+                  {account.provider === 'deveco' ? (
+                    // 这一步是操作者真正要做的动作，加粗成正文色，避免和上面的原因说明一起被当成可忽略的灰字。
+                    <p className="font-semibold text-foreground">{t('devecoCallbackSteps')}</p>
+                  ) : null}
+                </div>
                 <TextArea
                   className="h-24 w-full resize-none font-mono text-caption leading-5"
                   value={callbackUrl || ''}
                   onChange={(event) => onCallbackChange(event.target.value)}
-                  placeholder={t('wizardCallbackPh')}
-                  aria-label={t('wizardCallbackPh')}
+                  placeholder={t(account.provider === 'deveco' ? 'devecoCallbackPh' : 'wizardCallbackPh')}
+                  aria-label={t(account.provider === 'deveco' ? 'devecoCallbackPh' : 'wizardCallbackPh')}
                 />
                 <Button size="sm" variant="secondary" isPending={busyKind === 'callback'} onPress={onSubmitCallback}>
                   {t('wizardSubmitCallback')}
