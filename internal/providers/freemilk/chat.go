@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
 	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
@@ -27,13 +28,26 @@ func PrepareBody(src []byte) []byte {
 	if err := json.Unmarshal(src, &obj); err != nil {
 		return src
 	}
-	translate.SanitizeOpenAIWireMessages(obj)
-	policy.ForceStreamTrue("freemilk", obj)
+	prepareBodyObjLegacy(obj)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return src
 	}
 	return out
+}
+
+func prepareBodyObjLegacy(obj map[string]any) {
+	translate.SanitizeOpenAIWireMessages(obj)
+	policy.ForceStreamTrue("freemilk", obj)
+}
+
+func applyEnginePrepare(ctx context.Context, payload []byte) []byte {
+	return engine.MaybePrepareJSON(ctx, "freemilk", payload, func(m map[string]any) bool {
+		if fn := loadEnginePrepare(); fn != nil {
+			return fn(ctx, m)
+		}
+		return false
+	})
 }
 
 type chatBody struct {
@@ -84,6 +98,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	payload = applyEnginePrepare(ctx, payload)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.chatBase+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err

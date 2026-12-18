@@ -43,8 +43,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/google/uuid"
 )
 
@@ -717,23 +717,15 @@ func proxyURLFrom(ctx context.Context) string {
 	return strings.TrimSpace(raw)
 }
 
-var egressTransports proxyutil.TransportCache
-
 // HTTPClient returns a short-lived client. When ctx carries WithProxyURL, the
-// transport comes from TransportCache (Effective account/global proxy).
+// egress proxy comes from core/transport.Factory.
 func HTTPClient(ctx context.Context, timeout time.Duration) *http.Client {
-	client := providers.NewHTTPClient(timeout)
-	raw := proxyURLFrom(ctx)
-	if raw == "" {
-		return client
+	base := providers.NewHTTPClient(timeout)
+	client, err := transport.Default().ClientWithBase(base, proxyURLFrom(ctx))
+	if err != nil || client == nil {
+		return base
 	}
-	transport, err := egressTransports.Get(raw)
-	if err != nil || transport == nil {
-		return client
-	}
-	cloned := *client
-	cloned.Transport = transport
-	return &cloned
+	return client
 }
 
 func postEncoded(ctx context.Context, urlStr string, obj interface{}, machineID, machineToken, machineType string) (map[string]interface{}, error) {
@@ -1286,9 +1278,13 @@ func SetStreamTimeouts(header, idle time.Duration) {
 	// connection pool from the short-request clients, and lets the header
 	// timeout change without touching them. ResponseHeaderTimeout is the
 	// only deadline: a Client.Timeout here would truncate long generations.
-	transport := providers.CloneSharedTransport()
-	transport.ResponseHeaderTimeout = t.Header
-	streamClientVal.Store(&http.Client{Transport: transport})
+	client, err := transport.Default().StreamClient(t.Header, "")
+	if err != nil || client == nil {
+		tr := providers.CloneSharedTransport()
+		tr.ResponseHeaderTimeout = t.Header
+		client = &http.Client{Transport: tr}
+	}
+	streamClientVal.Store(client)
 	streamTimeoutsVal.Store(&t)
 }
 
@@ -1458,12 +1454,16 @@ func OpenStreamLines(ctx context.Context, sess *SessionContext, fullURL string, 
 
 	client := streamClientVal.Load()
 	if raw := proxyURLFrom(ctx); raw != "" {
-		if transport, err := egressTransports.Get(raw); err == nil && transport != nil {
-			cloned := *client
-			tr := transport.Clone()
-			tr.ResponseHeaderTimeout = CurrentStreamTimeouts().Header
-			cloned.Transport = tr
-			client = &cloned
+		if proxied, err := transport.Default().ClientWithBase(client, raw); err == nil && proxied != nil {
+			if tr, ok := proxied.Transport.(*http.Transport); ok && tr != nil {
+				clonedTr := tr.Clone()
+				clonedTr.ResponseHeaderTimeout = CurrentStreamTimeouts().Header
+				cloned := *proxied
+				cloned.Transport = clonedTr
+				client = &cloned
+			} else {
+				client = proxied
+			}
 		}
 	}
 	resp, err := client.Do(req)

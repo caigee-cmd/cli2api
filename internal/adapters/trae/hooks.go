@@ -2,7 +2,7 @@
 package trae
 
 import (
-	"bytes"
+	"context"
 	_ "embed"
 	"encoding/json"
 	"strings"
@@ -11,6 +11,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/core/policy"
 	legacy "github.com/caigee-cmd/cli2api/internal/providers/trae"
 	"github.com/caigee-cmd/cli2api/internal/providerspec"
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 //go:embed spec.yaml
@@ -18,6 +19,22 @@ var specYAML []byte
 
 func init() {
 	registerTransforms()
+	// Production chat goes through providers/trae.prepareBodyObj; install the
+	// exclusive Spec+Hooks seam.
+	legacy.SetEnginePrepare(prepareViaEngine)
+}
+
+// prepareViaEngine is the exclusive Spec+Hooks map-path entry used by live chat.
+// fn is the catalog scene from sceneFor.
+func prepareViaEngine(ctx context.Context, body map[string]any, fn string) bool {
+	if fn == "" {
+		fn = legacy.PrimaryScene
+	}
+	// Seed scene before transforms so set_function keeps catalog routing.
+	body["function"] = fn
+	return engine.ApplyOutboundMap(ctx, "trae", body, TransformIDs(), func(src []byte) []byte {
+		return legacy.PrepareBody(src, fn)
+	})
 }
 
 // Spec returns the embedded Provider Spec.
@@ -26,8 +43,11 @@ func Spec() (providerspec.Spec, error) {
 }
 
 // TransformIDs is the ordered Trae outbound transform list (C8).
+// Order mirrors prepareBodyObjLegacy: sanitize → stream → function → reshape →
+// config_name → tool_choice → tools.
 func TransformIDs() []string {
 	return []string{
+		"trae.sanitize_openai_wire",
 		"trae.force_stream",
 		"trae.set_function",
 		"trae.reshape_messages",
@@ -45,37 +65,32 @@ func Hooks() providerspec.Hooks {
 	}
 }
 
-// PrepareBody applies policy transforms. Legacy returns production PrepareBody.
-// Shadow diffs and prefers legacy on divergence; v2 trusts the transform chain.
+// PrepareBody applies policy transforms. Legacy returns production PrepareBody
+// with PrimaryScene (matches sceneFor default / chat_v3). Shadow diffs and
+// prefers legacy on divergence; v2 trusts the transform chain.
 func PrepareBody(src []byte) ([]byte, []policy.TraceEntry, error) {
-	mode := engine.ForProvider("trae")
-	if mode == engine.ModeLegacy {
-		return legacy.PrepareBody(src, ""), nil, nil
+	scene := legacy.PrimaryScene
+	// Seed scene so set_function keeps PrimaryScene instead of inventing
+	// solo_work_lite (Function), which would drift from live chat.
+	var seeded map[string]any
+	if err := json.Unmarshal(src, &seeded); err == nil && seeded != nil {
+		if existing, _ := seeded["function"].(string); strings.TrimSpace(existing) == "" {
+			seeded["function"] = scene
+			if rewritten, err := json.Marshal(seeded); err == nil {
+				src = rewritten
+			}
+		}
 	}
-	out, trace, err := policy.ApplyJSON(src, TransformIDs())
-	if err != nil {
-		return legacy.PrepareBody(src, ""), nil, err
-	}
-	if mode == engine.ModeV2 {
-		return out, trace, nil
-	}
-	legacyOut := legacy.PrepareBody(src, "")
-	_ = engine.DiffBodies("trae", legacyOut, out)
-	if !bytes.Equal(compactJSON(out), compactJSON(legacyOut)) {
-		return legacyOut, trace, nil
-	}
-	return out, trace, nil
-}
-
-func compactJSON(b []byte) []byte {
-	var buf bytes.Buffer
-	if json.Compact(&buf, b) != nil {
-		return b
-	}
-	return buf.Bytes()
+	return engine.ApplyOutboundJSON(context.Background(), "trae", src, TransformIDs(), func(b []byte) []byte {
+		return legacy.PrepareBody(b, scene)
+	})
 }
 
 func registerTransforms() {
+	policy.MustRegister("trae.sanitize_openai_wire", policy.ClassProtocol, func(body map[string]any) policy.TraceEntry {
+		translate.SanitizeOpenAIWireMessages(body)
+		return policy.TraceEntry{Name: "trae.sanitize_openai_wire", Class: policy.ClassProtocol}
+	})
 	policy.MustRegister("trae.force_stream", policy.ClassProtocol, func(body map[string]any) policy.TraceEntry {
 		detail := "omit→true"
 		if v, ok := body["stream"]; ok && v != true {
@@ -85,12 +100,14 @@ func registerTransforms() {
 		return policy.TraceEntry{Name: "trae.force_stream", Class: policy.ClassProtocol, Detail: detail}
 	})
 	policy.MustRegister("trae.set_function", policy.ClassProtocol, func(body map[string]any) policy.TraceEntry {
-		detail := "protocol"
-		if existing, ok := body["function"].(string); ok && strings.TrimSpace(existing) != "" && existing != legacy.Function {
-			detail = "protocol_override"
+		// Keep a scene seeded by the engine seam / PrepareBody (PrimaryScene or
+		// SecondaryScene). Only fill PrimaryScene when still empty — never force
+		// Function/solo_work_lite over live chat_v3 routing.
+		if existing, ok := body["function"].(string); ok && strings.TrimSpace(existing) != "" {
+			return policy.TraceEntry{Name: "trae.set_function", Class: policy.ClassProtocol, Detail: "kept:" + existing}
 		}
-		body["function"] = legacy.Function
-		return policy.TraceEntry{Name: "trae.set_function", Class: policy.ClassProtocol, Detail: detail}
+		body["function"] = legacy.PrimaryScene
+		return policy.TraceEntry{Name: "trae.set_function", Class: policy.ClassProtocol, Detail: "protocol:" + legacy.PrimaryScene}
 	})
 	policy.MustRegister("trae.reshape_messages", policy.ClassProtocol, func(body map[string]any) policy.TraceEntry {
 		reshapeMessages(body)

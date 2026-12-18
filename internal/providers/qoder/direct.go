@@ -19,10 +19,10 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/providers/qoder/qauth"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -47,9 +47,9 @@ type Direct struct {
 	ttfb time.Duration
 	// guard is the optional per-account traffic limiter (default off).
 	guard *trafficGuard
-	// proxyStore + transports apply Effective account/global proxy on chat egress.
+	// proxyStore applies Effective account/global proxy on chat egress via
+	// core/transport.Factory.
 	proxyStore accountProxyLookup
-	transports proxyutil.TransportCache
 }
 
 func NewDirect(store CredentialStore, region func(context.Context, string) (string, error)) *Direct {
@@ -82,9 +82,8 @@ func (d *Direct) SetHTTP(client *http.Client) {
 }
 
 func (d *Direct) httpClient(ctx context.Context, accountID string) (*http.Client, error) {
-	client := *d.http
 	if d.proxyStore == nil {
-		return &client, nil
+		return transport.Default().ClientWithBase(d.http, "")
 	}
 	account, err := d.proxyStore.Get(ctx, accountID)
 	if err != nil {
@@ -96,15 +95,8 @@ func (d *Direct) httpClient(ctx context.Context, accountID string) (*http.Client
 	} else if found {
 		global = strings.TrimSpace(value)
 	}
-	raw := proxyutil.Effective(account.ProxyURL, global)
-	transport, err := d.transports.Get(raw)
-	if err != nil {
-		return nil, err
-	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	raw := transport.EffectiveProxy(account.ProxyURL, global)
+	return transport.Default().ClientWithBase(d.http, raw)
 }
 
 type directPrepared struct {

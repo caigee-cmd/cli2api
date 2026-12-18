@@ -1294,7 +1294,7 @@ func TestChatRequestWireMapPrepareBodyObjMatchesPrepareBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepareBodyObj(obj, PrimaryScene)
+	prepareBodyObj(context.Background(), obj, PrimaryScene)
 	fromMap, err := json.Marshal(obj)
 	if err != nil {
 		t.Fatal(err)

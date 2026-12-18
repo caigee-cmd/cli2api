@@ -92,11 +92,6 @@ func NormalizeAvailableDays(raw string) (string, error) {
 	return strings.Join(out, ","), nil
 }
 
-// AccountAvailableAt reports whether now falls inside the schedule.
-func AccountAvailableAt(start, end string, now time.Time) bool {
-	return ScheduleAvailableAt(AvailabilitySchedule{Start: start, End: end}, now)
-}
-
 // ScheduleAvailableAt evaluates the full schedule (window + days + timezone).
 func ScheduleAvailableAt(s AvailabilitySchedule, now time.Time) bool {
 	local := scheduleNow(s.Timezone, now)
@@ -126,13 +121,8 @@ func ScheduleAvailableAt(s AvailabilitySchedule, now time.Time) bool {
 	return cur >= sm || cur < em
 }
 
-// NextAvailableAt is the next instant the daily window opens (timezone-aware).
-// Zero means already open (or always-on). Weekday restrictions are respected.
-func NextAvailableAt(start, end string, now time.Time) time.Time {
-	return ScheduleNextOpen(AvailabilitySchedule{Start: start, End: end}, now)
-}
-
 // ScheduleNextOpen returns the next open instant for the full schedule.
+// Zero means already open (or always-on). Weekday restrictions are respected.
 func ScheduleNextOpen(s AvailabilitySchedule, now time.Time) time.Time {
 	if ScheduleAvailableAt(s, now) {
 		return time.Time{}

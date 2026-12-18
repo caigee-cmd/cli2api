@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -143,21 +144,14 @@ type NativeResponseResult struct {
 	CachedTokens   *int
 }
 
-type requestIDKey struct{}
-
+// WithRequestID stores the request id on ctx for logging and for engine.Select /
+// prepare seams (CLI2API_ENGINE_PCT hashing).
 func WithRequestID(ctx context.Context, id string) context.Context {
-	if strings.TrimSpace(id) == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, requestIDKey{}, id)
+	return engine.WithRequestID(ctx, id)
 }
 
 func RequestIDFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	id, _ := ctx.Value(requestIDKey{}).(string)
-	return id
+	return engine.RequestIDFromContext(ctx)
 }
 
 type allowedProvidersKey struct{}

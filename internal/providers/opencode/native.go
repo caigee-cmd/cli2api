@@ -40,6 +40,7 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	payload = applyEnginePrepare(ctx, payload)
 	base, err := chatBase(account.ProviderRegion, credential)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err

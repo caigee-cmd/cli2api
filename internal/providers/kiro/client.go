@@ -12,8 +12,8 @@ import (
 	"sync"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 	"github.com/google/uuid"
 )
@@ -37,9 +37,8 @@ type SecretReader interface {
 
 // Client calls Kiro CreateResponse for one stored credential.
 type Client struct {
-	store      Store
-	http       *http.Client
-	transports proxyutil.TransportCache
+	store Store
+	http  *http.Client
 
 	mu     sync.Mutex
 	models map[string][]providers.ModelInfo
@@ -153,15 +152,7 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(raw)
-	if err != nil {
-		return nil, err
-	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return transport.Default().ClientWithBase(c.http, raw)
 }
 
 func (c *Client) proxyFor(ctx context.Context, accountID string) (string, error) {

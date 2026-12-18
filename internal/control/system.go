@@ -141,7 +141,7 @@ func (h *System) Patch(ctx context.Context, input SystemSettingsPatch) error {
 	if input.RoutingStrategy != nil {
 		canonical, ok := accounts.ParseRoutingStrategyInput(*input.RoutingStrategy)
 		if !ok {
-			return operationError("invalid_routing_strategy", "routing_strategy must be weighted-round-robin, fill-first, fefo, least-busy, or adaptive")
+			return operationError("invalid_routing_strategy", "routing_strategy must be "+strings.Join(accounts.CanonicalRoutingStrategies(), ", "))
 		}
 		strategy = canonical
 	}

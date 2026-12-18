@@ -147,6 +147,10 @@ func forbiddenImport(importer, imp string) (bool, string) {
 		if isAny(imp, "internal/runtime", "internal/executor", "internal/store", "internal/app", "internal/api") {
 			return true, "accounts must not import runtime, executor, store, or app"
 		}
+	case importer == "internal/app" || strings.HasPrefix(importer, "internal/app/"):
+		if isConcreteProvider(imp) {
+			return true, "app must not import a concrete provider; assemble via internal/adapters"
+		}
 	case importer == "cmd/server":
 		if isAny(imp, "internal/api") {
 			return true, "cmd/server must construct app.New, not the api facade"
@@ -170,7 +174,8 @@ func isConcreteProvider(imp string) bool {
 	rest := strings.TrimPrefix(imp, prefix)
 	root, _, _ := strings.Cut(rest, "/")
 	switch root {
-	case "qoder", "workbuddy", "trae", "devin", "command", "codex", "zhipu", "qwenwork", "kimi", "codearts", "meta", "opencode", "deveco":
+	case "qoder", "workbuddy", "trae", "devin", "command", "codex", "zhipu", "qwenwork", "kimi", "codearts", "meta", "opencode", "deveco",
+		"custom", "freemilk", "minimaxcode", "doubaowork", "kiro":
 		return true
 	default:
 		return false

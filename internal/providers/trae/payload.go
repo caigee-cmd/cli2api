@@ -2,6 +2,7 @@ package trae
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 
@@ -23,7 +24,9 @@ func PrepareBody(src []byte, fn string) []byte {
 	if err := json.Unmarshal(src, &obj); err != nil {
 		return src
 	}
-	prepareBodyObj(obj, fn)
+	// Always the legacy mutation: adapter shadow/v2 compares against this
+	// reference and must not re-enter the engine seam.
+	prepareBodyObjLegacy(obj, fn)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return src
@@ -31,13 +34,31 @@ func PrepareBody(src []byte, fn string) []byte {
 	return out
 }
 
+// PrepareBodyObj is the live chat prepare entry (typed wire + raw decode).
+// Exported so adapter tests can exercise the engine seam without an import cycle.
+func PrepareBodyObj(obj map[string]any, fn string) {
+	prepareBodyObj(context.Background(), obj, fn)
+}
+
 // prepareBodyObj mutates an OpenAI chat map into Trae llm_utils_chat form in
 // place. Callers that already have a map (typed wire rebuild or raw decode)
 // use this instead of Marshal→PrepareBody→Unmarshal.
-func prepareBodyObj(obj map[string]any, fn string) {
+//
+// When Spec+Hooks is installed and CLI2API_ENGINE is shadow|v2, the adapter
+// seam owns the mutation; otherwise the legacy path below runs (default).
+func prepareBodyObj(ctx context.Context, obj map[string]any, fn string) {
 	if obj == nil {
 		return
 	}
+	if prep := loadEnginePrepare(); prep != nil && prep(ctx, obj, fn) {
+		return
+	}
+	prepareBodyObjLegacy(obj, fn)
+}
+
+// prepareBodyObjLegacy is the production legacy mutation used when
+// CLI2API_ENGINE=legacy and as the shadow reference body.
+func prepareBodyObjLegacy(obj map[string]any, fn string) {
 	// Raw Solo path has no typed ChatMessage; fold gateway-only tool_result_*
 	// here. Typed chatRequest already called SanitizeChatMessages (idempotent).
 	translate.SanitizeOpenAIWireMessages(obj)

@@ -25,3 +25,6 @@ deploy/docker-compose.override.yml
 *.db
 *.db-*
 .opencode/images/
+
+# Local perf archives (see docs/PERF.md)
+artifacts/perf/

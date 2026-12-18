@@ -121,9 +121,15 @@ func NormalizeRegion(region string) string {
 	return region
 }
 
+// modelIDReplacer folds "_" / " " onto "-" for CanonicalModelID. A package-level
+// Replacer is reused because PickRoute calls CanonicalModelID once per catalog
+// spelling on every candidate; constructing a new Replacer each time dominated
+// route-pick allocations (see BenchmarkPickRouteRoundRobin).
+var modelIDReplacer = strings.NewReplacer("_", "-", " ", "-")
+
 func CanonicalModelID(model string) string {
 	key := strings.ToLower(strings.TrimSpace(model))
-	key = strings.NewReplacer("_", "-", " ", "-").Replace(key)
+	key = modelIDReplacer.Replace(key)
 	// Empty is not a model. Returning "auto" here used to turn a failed alias
 	// lookup into an accidental alias to the auto model, making allowlist
 	// checks treat every catalog entry as served when "auto" was enabled.
@@ -159,11 +165,12 @@ func NormalizeModelName(model string) string {
 	if model == "" {
 		return model
 	}
-	parts := strings.SplitN(model, ":", 2)
-	if len(parts) == 2 {
-		provider := strings.TrimSpace(parts[0])
-		displayName := strings.TrimSpace(parts[1])
-		if !strings.Contains(provider, " ") {
+	// Hot path: most client model IDs have no provider prefix. IndexByte avoids
+	// allocating a SplitN slice on every PickRoute candidate match.
+	if i := strings.IndexByte(model, ':'); i >= 0 {
+		provider := strings.TrimSpace(model[:i])
+		displayName := strings.TrimSpace(model[i+1:])
+		if provider != "" && displayName != "" && !strings.Contains(provider, " ") {
 			model = displayName
 		}
 	}

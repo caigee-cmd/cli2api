@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/core/route"
 )
 
 // Adaptive routing (Bifrost / Kong-inspired): one pick mode that scores live
@@ -23,13 +25,8 @@ import (
 // bare account key and still demote every model on that account.
 
 const (
-	adaptiveEMAAlpha      = 0.35
-	adaptiveErrorWeight   = 0.85
-	adaptiveLatencyWeight = 0.35
-	adaptiveUtilWeight    = 0.25
-	adaptiveExploreFloor  = 0.08 // share of total weight reserved for uniform probe
-	adaptiveLatencySlack  = 1.4  // only penalize when slower than peerMedian * slack
-	adaptiveSampleTTL     = 15 * time.Minute
+	adaptiveEMAAlpha  = 0.35
+	adaptiveSampleTTL = 15 * time.Minute
 )
 
 // adaptiveSample is the live health of one account[/model] for adaptive pick.
@@ -239,95 +236,51 @@ func peerLatencyMedianIdx(items []Item, cand []int, samples map[string]*adaptive
 }
 
 func adaptiveScoreWeight(item Item, sample *adaptiveSample, peerMedian float64, q RouteQuery) float64 {
-	base := float64(routeItemWeight(item, q))
-	if base < 1 {
-		base = 1
-	}
-	errorEMA := 0.0
-	latencyEMA := 0.0
+	var snap *route.AdaptiveSample
 	if sample != nil && sample.samples > 0 {
-		if sample.updatedAt.IsZero() || time.Since(sample.updatedAt) <= adaptiveSampleTTL {
-			errorEMA = sample.errorEMA
-			latencyEMA = sample.latencyEMA
+		fresh := sample.updatedAt.IsZero() || time.Since(sample.updatedAt) <= adaptiveSampleTTL
+		snap = &route.AdaptiveSample{
+			ErrorEMA: sample.errorEMA, LatencyEMA: sample.latencyEMA,
+			Samples: sample.samples, Fresh: fresh,
 		}
 	}
-	// 1) Error demotion
-	w := base * (1 - adaptiveErrorWeight*clamp01(errorEMA))
-
-	// 2) Latency demotion vs peer median (cold start / no peers → no penalty)
-	if peerMedian > 0 && latencyEMA > 0 {
-		ratio := latencyEMA / (peerMedian * adaptiveLatencySlack)
-		if ratio > 1 {
-			penalty := clamp01((ratio - 1) / 2) // 1×slack → 0, 3×slack → ~1
-			w *= 1 - adaptiveLatencyWeight*penalty
-		}
-	}
-
-	// 3) Soft utilization (least-connections preference, not a hard gate)
-	maxIn := item.MaxInFlight
-	if maxIn > 0 && item.InFlight > 0 {
-		util := float64(item.InFlight) / float64(maxIn)
-		w *= 1 - adaptiveUtilWeight*clamp01(util)
-	}
-	if w < 0.01 {
-		w = 0.01
-	}
-	return w
-}
-
-func clamp01(v float64) float64 {
-	if v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	return v
+	return route.AdaptiveScore(routeItemWeight(item, q), item.InFlight, item.MaxInFlight, snap, peerMedian)
 }
 
 // pickAdaptiveIdx chooses among ready candidate indices using live scores.
-// Must be called with p.mu held.
+// Must be called with p.mu held. The [0,1) roll is stored on p.lastAdaptiveRoll
+// so SelectStateful can replay the same AdaptivePickWeighted decision.
 func (p *Pool) pickAdaptiveIdx(items []Item, cand []int, q RouteQuery, lastID string) Item {
+	roll := rand.Float64()
+	p.lastAdaptiveRoll = roll
 	if len(cand) == 1 {
 		return items[cand[0]]
 	}
-	samples := p.adaptive
-	if samples == nil {
-		samples = map[string]*adaptiveSample{}
-	}
-	median := peerLatencyMedianIdx(items, cand, samples, q)
-	type scored struct {
-		idx    int
-		weight float64
-	}
-	scoredItems := make([]scored, 0, len(cand))
-	total := 0.0
+	cands := make([]route.Candidate, 0, len(cand))
+	now := time.Now()
 	for _, idx := range cand {
-		item := items[idx]
-		model := adaptiveRouteModel(item, q)
-		w := adaptiveScoreWeight(item, lookupAdaptiveSample(samples, item.ID, model), median, q)
-		scoredItems = append(scoredItems, scored{idx: idx, weight: w})
-		total += w
+		cands = append(cands, candidateFromItemAdaptive(p, items[idx], q, now))
 	}
-	if total <= 0 {
-		return items[cand[successorIndexIdx(items, cand, lastID)]]
-	}
-	// Exploration floor: reserve a slice of the probability mass and split it
-	// uniformly so recovering / cold accounts keep getting probed.
-	explore := total * adaptiveExploreFloor
-	perExplore := explore / float64(len(scoredItems))
-	adjustedTotal := 0.0
-	for i := range scoredItems {
-		scoredItems[i].weight = scoredItems[i].weight*(1-adaptiveExploreFloor) + perExplore
-		adjustedTotal += scoredItems[i].weight
-	}
-	r := rand.Float64() * adjustedTotal
-	cursor := 0.0
-	for _, s := range scoredItems {
-		cursor += s.weight
-		if r <= cursor {
-			return items[s.idx]
+	// Keep ID order stable like the cand sort in pickRouteLocked.
+	sort.Slice(cands, func(i, j int) bool { return cands[i].ID < cands[j].ID })
+	picked := route.AdaptivePickWeighted(cands, lastID, roll)
+	for _, idx := range cand {
+		if items[idx].ID == picked.ID {
+			return items[idx]
 		}
 	}
-	return items[scoredItems[len(scoredItems)-1].idx]
+	return items[cand[successorIndexIdx(items, cand, lastID)]]
+}
+
+func candidateFromItemAdaptive(p *Pool, item Item, q RouteQuery, now time.Time) route.Candidate {
+	c := candidateFromItem(item, q, now)
+	model := adaptiveRouteModel(item, q)
+	if s := lookupAdaptiveSample(p.adaptive, item.ID, model); s != nil && s.samples > 0 {
+		fresh := s.updatedAt.IsZero() || now.Sub(s.updatedAt) <= adaptiveSampleTTL
+		c.Adaptive = &route.AdaptiveSample{
+			ErrorEMA: s.errorEMA, LatencyEMA: s.latencyEMA,
+			Samples: s.samples, Fresh: fresh,
+		}
+	}
+	return c
 }

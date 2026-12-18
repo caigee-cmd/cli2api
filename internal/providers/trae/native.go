@@ -102,7 +102,7 @@ func (c *Client) soloChatHTTPRequest(ctx context.Context, credential Credential,
 	if model != "" {
 		obj["model"] = model
 	}
-	prepareBodyObj(obj, c.sceneFor(model))
+	prepareBodyObj(ctx, obj, c.sceneFor(model))
 	resolved := providers.ResolvedChat{}
 	// Pass-through: only honor client IsMaxMode / reasoning. Console
 	// max_mode and stored reasoning_effort are catalog/UI only.

@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface the adapter needs.
@@ -28,14 +28,13 @@ type SecretReader interface {
 
 // Client is one FreeMilk adapter. Pending logins are keyed by account id.
 type Client struct {
-	store      Store
-	http       *http.Client
-	apiBase    string
-	chatBase   string
-	pending    map[string]*loginPending
-	mu         sync.Mutex
-	catalogs   catalogCache
-	transports proxyutil.TransportCache
+	store    Store
+	http     *http.Client
+	apiBase  string
+	chatBase string
+	pending  map[string]*loginPending
+	mu       sync.Mutex
+	catalogs catalogCache
 }
 
 func NewClient(store Store) *Client {
@@ -109,15 +108,7 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
-	if err != nil {
-		return nil, err
-	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return transport.Default().ClientWithBase(c.http, rawProxy)
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {

@@ -9,6 +9,40 @@ import (
 	legacy "github.com/caigee-cmd/cli2api/internal/providers/trae"
 )
 
+func TestLivePrepareBodyObjHonorsEngineV2PrimaryScene(t *testing.T) {
+	t.Setenv("CLI2API_ENGINE", "v2")
+	engine.Refresh()
+	t.Cleanup(engine.Refresh)
+
+	body := map[string]any{
+		"model":    "glm-5.3",
+		"stream":   false,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	legacy.PrepareBodyObj(body, legacy.PrimaryScene)
+	if body["stream"] != true {
+		t.Fatalf("live map path must force stream, got %#v", body["stream"])
+	}
+	if body["function"] != legacy.PrimaryScene {
+		t.Fatalf("live map path must keep PrimaryScene, got %#v", body["function"])
+	}
+}
+
+func TestLivePrepareBodyObjHonorsSecondaryScene(t *testing.T) {
+	t.Setenv("CLI2API_ENGINE", "v2")
+	engine.Refresh()
+	t.Cleanup(engine.Refresh)
+
+	body := map[string]any{
+		"model":    "kimi-k2.6",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	legacy.PrepareBodyObj(body, legacy.SecondaryScene)
+	if body["function"] != legacy.SecondaryScene {
+		t.Fatalf("secondary scene must survive v2, got %#v", body["function"])
+	}
+}
+
 func TestPrepareBodyMatchesLegacy(t *testing.T) {
 	t.Setenv("CLI2API_ENGINE", "v2")
 	engine.Refresh()
@@ -23,7 +57,7 @@ func TestPrepareBodyMatchesLegacy(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PrepareBody: %v", err)
 		}
-		want := legacy.PrepareBody([]byte(src), "")
+		want := legacy.PrepareBody([]byte(src), legacy.PrimaryScene)
 		if !bytes.Equal(compact(got), compact(want)) {
 			t.Fatalf("adapter/legacy diverge\nadapter=%s\nlegacy=%s\ntrace=%v", got, want, trace)
 		}

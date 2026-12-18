@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/route"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 )
 
@@ -83,14 +84,14 @@ func (h *Handler) HandleAggregationPreview(w http.ResponseWriter, r *http.Reques
 	}
 	labels := map[string]string{}
 	if h.Executor != nil && strings.TrimSpace(input.Message) != "" {
-		targets, err := accounts.ClassifierTargets(agg.ID, agg.Document, catalog)
+		targets, err := route.ClassifierTargets(agg.ID, agg.Document, catalog)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
 		}
 		labels = h.Executor.ClassifyIntent(r.Context(), targets, input.Message)
 	}
-	compiled, seats, path, err := accounts.CompilePipeline(agg, catalog, input.Message, labels, nil)
+	compiled, seats, path, err := route.CompilePipeline(agg, catalog, input.Message, labels, nil)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return

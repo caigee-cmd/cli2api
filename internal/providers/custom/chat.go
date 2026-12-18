@@ -45,6 +45,7 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	prepared = openaicompat.PrepareLive(ctx, prepared)
 	return c.chatStreamBody(ctx, accountID, req, prepared, options.Model)
 }
 
@@ -69,6 +70,7 @@ func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw jso
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	prepared = openaicompat.PrepareLive(ctx, prepared)
 	upstream, _, _, err := c.doChat(ctx, accountID, req, prepared, options.Model, false)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err

@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface this adapter needs.
@@ -35,8 +35,6 @@ type ModelSettingReader interface {
 type Client struct {
 	store Store
 	http  *http.Client
-
-	transports proxyutil.TransportCache
 
 	nowFn    func() time.Time
 	authHost string // test override for AuthHost
@@ -98,16 +96,12 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	transport, err := c.transports.Get(proxyURL)
+	client, err := transport.Default().ClientWithBase(c.http, proxyURL)
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	if transport != nil {
-		client.Transport = transport
-	}
 	client.Timeout = 0
-	return &client, nil
+	return client, nil
 }
 
 func (c *Client) loadCredential(ctx context.Context, accountID string) (Credential, error) {

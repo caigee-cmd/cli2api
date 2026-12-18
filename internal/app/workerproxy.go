@@ -4,8 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/adapters/qoder"
 	"github.com/caigee-cmd/cli2api/internal/control"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 )
 
 var ErrWorkerNotWarm = qoder.ErrWorkerNotWarm

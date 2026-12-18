@@ -221,11 +221,11 @@ func writeSSEEvent(writer io.Writer, event string, payload any) error {
 	}
 	if event != "" {
 		if _, err := fmt.Fprintf(writer, "event: %s\n", event); err != nil {
-			return &StreamRelayWriteError{err: err}
+			return newStreamWriteError(err)
 		}
 	}
 	if _, err := fmt.Fprintf(writer, "data: %s\n\n", encoded); err != nil {
-		return &StreamRelayWriteError{err: err}
+		return newStreamWriteError(err)
 	}
 	return nil
 }

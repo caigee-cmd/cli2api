@@ -1,7 +1,9 @@
 package deveco
 
 import (
+	"bufio"
 	"encoding/json"
+	"io"
 	"strings"
 )
 
@@ -119,6 +121,37 @@ func normalizeContextOverflowPayload(payload map[string]any) map[string]any {
 			"message": overflowMessage(payload),
 		},
 	}
+}
+
+// wrapOverflowSSE rewrites overflow-shaped SSE frames to OpenAI-compatible
+// context_length_exceeded errors while the stream is relayed (HTTP 200 path).
+func wrapOverflowSSE(body io.ReadCloser) io.ReadCloser {
+	if body == nil {
+		return nil
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		defer body.Close()
+		scanner := bufio.NewScanner(body)
+		scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+		var writeErr error
+		for scanner.Scan() {
+			line := rewriteContextOverflowSseLine(scanner.Text())
+			if _, writeErr = io.WriteString(pw, line+"\n"); writeErr != nil {
+				break
+			}
+		}
+		if writeErr != nil {
+			_ = pw.CloseWithError(writeErr)
+			return
+		}
+		if err := scanner.Err(); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		_ = pw.Close()
+	}()
+	return pr
 }
 
 // rewriteContextOverflowSseLine rewrites one SSE `data:` line carrying a

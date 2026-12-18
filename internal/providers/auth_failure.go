@@ -25,11 +25,14 @@ func IsAuthFailure(err error) bool {
 	return errors.As(err, &af) && af.AuthFailure()
 }
 
-// nativeModelKey mirrors accounts.CanonicalModelID. Keep the fold identical so
-// NativeModelMap keys match pool lookups that already canonicalize via accounts.
+// modelIDReplacer mirrors accounts.CanonicalModelID's fold. providers cannot
+// import accounts (accounts already imports providers); keep the same cached
+// Replacer so NativeModelMap keys match pool lookups.
+var modelIDReplacer = strings.NewReplacer("_", "-", " ", "-")
+
 func nativeModelKey(model string) string {
 	key := strings.ToLower(strings.TrimSpace(model))
-	return strings.NewReplacer("_", "-", " ", "-").Replace(key)
+	return modelIDReplacer.Replace(key)
 }
 
 // NativeModelMap maps each public model ID onto the upstream native key when

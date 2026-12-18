@@ -44,7 +44,8 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	if id := conversationIDFromRequest(r, body); id != "" {
 		r = r.WithContext(WithConversationID(r.Context(), id))
 	}
-	native, err := translate.ParseNativeResponses(body)
+	// Exclusive IR ingress: native validate + DecodeResponses overlay via Rebuild.
+	native, err := translate.ParseResponses(body)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return

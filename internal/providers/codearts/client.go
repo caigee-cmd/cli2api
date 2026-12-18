@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface this adapter needs. It never imports
@@ -42,8 +42,7 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	transports proxyutil.TransportCache
-	nowFn      func() time.Time
+	nowFn func() time.Time
 
 	baseURL     string
 	stsHost     string
@@ -131,15 +130,7 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
-	if err != nil {
-		return nil, err
-	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return transport.Default().ClientWithBase(c.http, rawProxy)
 }
 
 // accountLock serializes refresh per account so a burst cannot burn the

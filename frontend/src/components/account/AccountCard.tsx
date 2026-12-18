@@ -36,6 +36,7 @@ import {
   quotaHasMeter,
   type AccountRow,
 } from '@/lib/account'
+import { accountSchedule, scheduleNextOpen } from '@/lib/schedule'
 import { accountProviderLabel } from '@/lib/provider'
 import { copyText } from '@/lib/clipboard'
 import type { ModelCoverageAccount } from '@/api/types'
@@ -111,10 +112,23 @@ function quotaPlaceholder(state: ReturnType<typeof accountState>, provider: stri
   return t('quotaUnavailable')
 }
 
+function formatScheduleOpenAt(value: Date, timezone: string | undefined) {
+  const zone = (timezone || '').trim()
+  const opts: Intl.DateTimeFormatOptions = {
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }
+  if (zone) opts.timeZone = zone
+  return new Intl.DateTimeFormat(undefined, opts).format(value)
+}
+
 function stateCopyFor(state: ReturnType<typeof accountState>, cooldown: string, t: Translate) {
   if (state === 'hot') return t('signedIn')
   if (state === 'ready') return t('ready')
   if (state === 'cooling') return cooldown ? `${t('cooling')} ${cooldown}` : t('cooling')
+  if (state === 'scheduled') return t('scheduled')
   if (state === 'quota_exhausted') return t('quotaExceeded')
   if (state === 'loading') return t('quotaLoading')
   if (state === 'starting') return t('starting')
@@ -172,9 +186,12 @@ export function AccountCard({
   const restartIn = cooldownLabel(account.next_restart_at)
   const modelCooldowns = modelCooldownEntries(account)
   const hasCooldown = state === 'cooling' || Boolean(cooldown) || modelCooldowns.length > 0
+  const schedule = accountSchedule(account)
+  const nextOpen = state === 'scheduled' ? scheduleNextOpen(schedule) : null
+  const opensAtLabel = nextOpen ? formatScheduleOpenAt(nextOpen, schedule.timezone) : ''
   const coverageIssues = coverage ? (coverage.missing_enabled?.length || 0) : 0
   const coverageWarning = Boolean(coverage && (coverage.unknown_catalog || coverage.empty_catalog || coverage.stale_catalog || coverageIssues > 0))
-  useSharedClock(Boolean(cooldown || restartIn || modelCooldowns.length))
+  useSharedClock(Boolean(cooldown || restartIn || modelCooldowns.length || state === 'scheduled'))
 
   // Transient check-in feedback: a green check / yellow circle / red cross row
   // that the page pushes after a manual check-in. It shows for three seconds
@@ -206,7 +223,7 @@ export function AccountCard({
   const stateCopy = stateCopyFor(state, state === 'dead' ? restartIn : coolingLabel, t)
   const stateColor = state === 'hot' || state === 'ready'
     ? 'success'
-    : state === 'cooling'
+    : state === 'cooling' || state === 'scheduled'
       ? 'warning'
       : state === 'quota_exhausted'
         ? 'danger'
@@ -341,6 +358,18 @@ export function AccountCard({
                   </div>
                 </Tooltip.Content>
               </Tooltip>
+            ) : state === 'scheduled' && opensAtLabel ? (
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="inline-flex cursor-help"><Chip size="sm" variant="soft" color={stateColor}>{stateCopy}</Chip></span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>
+                  <div className="space-y-1 text-caption">
+                    <div className="font-medium">{t('scheduled')}</div>
+                    <div>{t('scheduleOpensAt', { time: opensAtLabel })}</div>
+                  </div>
+                </Tooltip.Content>
+              </Tooltip>
             ) : (
               <Chip size="sm" variant="soft" color={stateColor}>{stateCopy}</Chip>
             )}
@@ -358,6 +387,7 @@ export function AccountCard({
                   <div>{account.available_start}–{account.available_end}</div>
                   {account.available_timezone ? <div>{t('availableTimezone')}: {account.available_timezone}</div> : <div>{t('availableTimezoneLocal')}</div>}
                   {account.available_days ? <div>{t('availableDays')}: {account.available_days}</div> : <div>{t('availableDaysEvery')}</div>}
+                  {state === 'scheduled' && opensAtLabel ? <div>{t('scheduleOpensAt', { time: opensAtLabel })}</div> : null}
                 </div>
               </Tooltip.Content>
             </Tooltip>

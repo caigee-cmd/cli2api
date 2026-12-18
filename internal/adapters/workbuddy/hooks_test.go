@@ -9,6 +9,41 @@ import (
 	legacy "github.com/caigee-cmd/cli2api/internal/providers/workbuddy"
 )
 
+func TestLivePrepareBodyObjHonorsEngineV2(t *testing.T) {
+	t.Setenv("CLI2API_ENGINE", "v2")
+	engine.Refresh()
+	t.Cleanup(engine.Refresh)
+
+	body := map[string]any{
+		"model":    "m",
+		"stream":   false,
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	legacy.PrepareBodyObj(body)
+	if body["stream"] != true {
+		t.Fatalf("live map path under ENGINE=v2 must force stream, got %#v", body["stream"])
+	}
+	msgs, _ := body["messages"].([]any)
+	if len(msgs) < 2 {
+		t.Fatalf("live map path must ensure leading system, msgs=%#v", body["messages"])
+	}
+}
+
+func TestLivePrepareBodyObjLegacyDefault(t *testing.T) {
+	t.Setenv("CLI2API_ENGINE", "legacy")
+	engine.Refresh()
+	t.Cleanup(engine.Refresh)
+
+	body := map[string]any{
+		"model":    "m",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}
+	legacy.PrepareBodyObj(body)
+	if body["stream"] != true {
+		t.Fatalf("legacy live path must still force stream, got %#v", body["stream"])
+	}
+}
+
 func TestPrepareBodyMatchesLegacy(t *testing.T) {
 	t.Setenv("CLI2API_ENGINE", "v2")
 	engine.Refresh()

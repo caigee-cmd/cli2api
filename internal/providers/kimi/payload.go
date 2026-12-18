@@ -1,10 +1,12 @@
 package kimi
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
 	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
@@ -61,7 +63,21 @@ func buildChatBody(req translate.ChatRequest, model string, caps providers.Model
 		Thinking:          thinkingObject(caps, level),
 	}
 	wire.MaxCompletionTokens = wireTokenLimit(req)
-	return json.Marshal(wire)
+	out, err := json.Marshal(wire)
+	if err != nil {
+		return nil, err
+	}
+	// Zero-cost on ENGINE=legacy; shadow|v2 re-applies Spec+Hooks prepare.
+	return out, nil
+}
+
+func applyEnginePrepare(ctx context.Context, payload []byte) []byte {
+	return engine.MaybePrepareJSON(ctx, "kimi", payload, func(m map[string]any) bool {
+		if fn := loadEnginePrepare(); fn != nil {
+			return fn(ctx, m)
+		}
+		return false
+	})
 }
 
 func wireRaw(raw json.RawMessage) json.RawMessage {
@@ -214,7 +230,8 @@ func PrepareBody(src []byte) []byte {
 	if err := json.Unmarshal(src, &obj); err != nil {
 		return src
 	}
-	prepareBodyObj(obj)
+	// Legacy reference for adapter shadow/v2 — do not re-enter the engine seam.
+	prepareBodyObjLegacy(obj)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return src
@@ -222,10 +239,22 @@ func PrepareBody(src []byte) []byte {
 	return out
 }
 
-func prepareBodyObj(obj map[string]any) {
+// PrepareBodyObj is the live map prepare entry (exported for adapter tests).
+func PrepareBodyObj(obj map[string]any) {
+	prepareBodyObj(context.Background(), obj)
+}
+
+func prepareBodyObj(ctx context.Context, obj map[string]any) {
 	if obj == nil {
 		return
 	}
+	if fn := loadEnginePrepare(); fn != nil && fn(ctx, obj) {
+		return
+	}
+	prepareBodyObjLegacy(obj)
+}
+
+func prepareBodyObjLegacy(obj map[string]any) {
 	translate.SanitizeOpenAIWireMessages(obj)
 	rewriteDeveloperRolesWire(obj)
 	sanitizeToolCallIDsWire(obj)
@@ -247,6 +276,12 @@ func rewriteDeveloperRolesWire(obj map[string]any) {
 			m["role"] = "system"
 		}
 	}
+}
+
+// SanitizeToolCallIDsWire caps tool-call ids on a decoded OpenAI chat map.
+// Exported for Spec+Hooks transforms.
+func SanitizeToolCallIDsWire(obj map[string]any) {
+	sanitizeToolCallIDsWire(obj)
 }
 
 func sanitizeToolCallIDsWire(obj map[string]any) {

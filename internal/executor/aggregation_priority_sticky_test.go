@@ -133,7 +133,7 @@ func TestPriorityStrategyWithoutResolverKeepsHotPin(t *testing.T) {
 	p := priorityStickyPool()
 	q := RouteQuery{
 		PublicModel:      "deepseek-v4.1-flash",
-		PreferAccount:     "cu1",
+		PreferAccount:    "cu1",
 		StrategyOverride: string(accounts.AggregationPriority),
 	}
 	item, ok := p.PickRoute(q)

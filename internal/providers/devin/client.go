@@ -11,8 +11,8 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface the adapter needs.
@@ -42,8 +42,6 @@ type loginPending struct {
 type Client struct {
 	store Store
 	http  *http.Client
-
-	transports proxyutil.TransportCache
 
 	appBase    string
 	apiBase    string
@@ -112,15 +110,7 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
-	if err != nil {
-		return nil, err
-	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return transport.Default().ClientWithBase(c.http, rawProxy)
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {

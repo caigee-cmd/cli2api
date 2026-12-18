@@ -61,10 +61,6 @@ func NormalizeWeight(priority int) int {
 	return accounts.NormalizeWeight(priority)
 }
 
-func ProviderAllowed(provider string, allowed []string) bool {
-	return accounts.ProviderAllowed(provider, allowed)
-}
-
 func ProviderRegionAllowed(provider, region string, allowed []string) bool {
 	return accounts.ProviderRegionAllowed(provider, region, allowed)
 }

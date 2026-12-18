@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "test": "node --test scripts/schedule.test.ts",
     "preview": "vite preview",
     "sync": "npm run build && node ./scripts/sync-static.mjs"
   },

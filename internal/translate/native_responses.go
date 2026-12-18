@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 )
 
@@ -130,6 +131,44 @@ func (r *NativeResponsesRequest) Fields() map[string]json.RawMessage {
 		out[key] = append(json.RawMessage(nil), value...)
 	}
 	return out
+}
+
+// RebuildNativeResponses builds a new NativeResponsesRequest from a top-level
+// fields map (typically Fields() after per-attempt or IR overlays). The source
+// request is never mutated, so failover keeps an earlier immutable snapshot.
+// Value bytes are written verbatim (preserves float text / nested whitespace);
+// object keys are sorted for a stable Body().
+func RebuildNativeResponses(fields map[string]json.RawMessage) (*NativeResponsesRequest, error) {
+	if len(fields) == 0 {
+		return nil, errors.New("request body must be a JSON object")
+	}
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var buf bytes.Buffer
+	buf.Grow(256)
+	buf.WriteByte('{')
+	for i, key := range keys {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		keyJSON, err := json.Marshal(key)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(keyJSON)
+		buf.WriteByte(':')
+		value := bytes.TrimSpace(fields[key])
+		if len(value) == 0 {
+			buf.WriteString("null")
+		} else {
+			buf.Write(value)
+		}
+	}
+	buf.WriteByte('}')
+	return ParseNativeResponses(buf.Bytes())
 }
 
 // Compat derives the shared chat form for adapters without native Responses

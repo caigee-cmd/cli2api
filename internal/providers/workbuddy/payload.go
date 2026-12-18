@@ -2,6 +2,7 @@ package workbuddy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"regexp"
@@ -25,7 +26,9 @@ func PrepareBody(src []byte) []byte {
 	if err := json.Unmarshal(src, &body); err != nil {
 		return src
 	}
-	prepareBodyObj(body)
+	// Always the legacy mutation: adapter shadow/v2 compares against this
+	// reference and must not re-enter the engine seam.
+	prepareBodyObjLegacy(body)
 	out, err := json.Marshal(body)
 	if err != nil {
 		return src
@@ -33,13 +36,31 @@ func PrepareBody(src []byte) []byte {
 	return out
 }
 
+// PrepareBodyObj is the live chat prepare entry (typed wire + raw decode).
+// Exported so adapter tests can exercise the engine seam without an import cycle.
+func PrepareBodyObj(body map[string]any) {
+	prepareBodyObj(context.Background(), body)
+}
+
 // prepareBodyObj mutates an OpenAI chat map into WorkBuddy upstream form in
 // place. Callers that already have a map (typed wire rebuild or raw decode)
 // use this instead of Marshal→PrepareBody→Unmarshal.
-func prepareBodyObj(body map[string]any) {
+//
+// When Spec+Hooks is installed and CLI2API_ENGINE is shadow|v2, the adapter
+// seam owns the mutation; otherwise the legacy path below runs (default).
+func prepareBodyObj(ctx context.Context, body map[string]any) {
 	if body == nil {
 		return
 	}
+	if fn := loadEnginePrepare(); fn != nil && fn(ctx, body) {
+		return
+	}
+	prepareBodyObjLegacy(body)
+}
+
+// prepareBodyObjLegacy is the production legacy mutation used when
+// CLI2API_ENGINE=legacy and as the shadow reference body.
+func prepareBodyObjLegacy(body map[string]any) {
 	shadow := policy.ShadowInvent()
 	var clientOnly []byte
 	if shadow {

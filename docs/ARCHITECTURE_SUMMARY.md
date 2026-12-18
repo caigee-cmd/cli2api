@@ -6,7 +6,7 @@ status: canonical
 read-when: 需要快速理解后端分层、请求路径、运行时和 provider 扩展边界时
 summary: 面向贡献者和 AI 的精简架构摘要；详细协议、里程碑和本地运维资料不在本文维护。
 related: [AGENTS.md, CONTRIBUTING.md, docs/DESIGN.md, docs/REFACTORING.md, docs/NATIVE_PROTOCOL_REQUESTS.md]
-last-updated: 2026-12-17
+last-updated: 2026-12-18
 ---
 
 # CLI2API 架构摘要
@@ -95,17 +95,15 @@ cmd/server
 三个公共入口与上游协议的对应关系、双路径分派，见 [原生协议请求的现状与后续](NATIVE_PROTOCOL_REQUESTS.md)。
 该文档状态为 `current`：adapter 声明 `UpstreamDialect` 与可选 `Native*`；同方言优先透传，专有方言（COSY/Solo）重建，跨协议走翻译。`/v1/responses` 在实现 `NativeResponsesStreamer` 时保留原文（Codex/Meta 等）。不要把它读成待实施设计。
 
-## v2 Spec+Hooks 内核（双栈）
+## v2 Spec+Hooks 内核
 
-同仓库 trunk-based 生长 `internal/core` 与 `internal/adapters`；默认仍走 legacy，用环境变量切换：
+同仓库 trunk-based 生长 `internal/core` 与 `internal/adapters`。入站 IR、路由终选、出站 Spec+Hooks prepare 均为独占路径；`CLI2API_ENGINE`（及 `_PCT` / 单供应商覆盖）为兼容旧部署的 no-op，运行时一律 ModeV2（无 DiffBodies / `[route-shadow]`）。
 
-- `CLI2API_ENGINE=legacy|shadow|v2`
-- `CLI2API_ENGINE_<PROVIDER>` 单供应商覆盖
-- `CLI2API_ENGINE_PCT` 请求哈希灰度比例
+`app.New` 启动时调用 `adapters.LoadBuiltins`：注册全部嵌入 Spec，并触发 adapter `init`（transform 注册 + 生产 prepare 接缝）。WorkBuddy/Trae（map prepare）、Kimi/Zhipu/FreeMilk/OpenCode（`MaybePrepareJSON`）、Custom raw（`PrepareLive`）一律走 Spec+Hooks。`CLI2API_ENGINE_CUSTOM` 与 `ENGINE_OPENAICOMPAT` 互为别名。公共入口是 `engine.ApplyOutboundJSON` / `ApplyOutboundMap` / `MaybePrepareJSON`。qoder/codex/meta 等 `IdentityTypedBuilder` 保持 identity PrepareBody（由命名 builder 重建 body，不发明 OpenAI transform；adapter 测试守护）。详见 `docs/MIGRATION.md` 生产接缝表。
 
-供应商 = Provider Spec（`internal/adapters/<id>/spec.yaml`）+ Hooks；内置与 custom 共用 `providerspec` / `conformance`（C1–C8）。出站变形只允许 Protocol/Compat（`internal/core/policy`），禁止 Operator/invent。出站 HTTP 目标入口是 `internal/core/transport.Factory`。迁移卡见 `docs/migration-cards/`，契约见 `docs/CONTRACT.md`，开关与回滚见 `docs/MIGRATION.md`。
+供应商边界（trichrome）：登录 / 配额 / 上游 chat IO 留在 `internal/providers/*`；Spec+Hooks 与 `adapters.RegisterProviders` 装配在 `internal/adapters`（app/console/control 不直连具体 `providers/*`）。出站变形只允许 Protocol/Compat（`internal/core/policy`），禁止 Operator/invent；invent-shadow（`LogInvent`/`CLI2API_SHADOW_INVENT`）已落在 `core/policy`，`internal/policy` 为兼容再导出。出站 HTTP 经 `internal/core/transport.Factory`（`Default().ClientWithBase`；共享 keep-alive 池；Parse/NewTransport/`TransportCache` 同包，`internal/proxy` 为兼容再导出）。`/v1/chat|messages|responses` 入站独占 IR：`translate.ParseChat|ParseMessages|ParseResponses`（`codec.Decode*` + ClientParams overlay；responses 经 `RebuildNativeResponses`，未知顶栏保留 RawMessage）。`codec/legacy` 已删（W22）。Gateway HTTP 壳在 `internal/gateway`；SSE 成帧与 OpenAI delta/usage 解析在 `internal/core/stream`，Relay* 仍由 gateway 编排。路由仍由 `executor.Pool.PickRoute` 权威（过滤）；终选 PreferAccount / least_busy / fill-first / WRR / RR / FEFO / adaptive / 聚合优先级一律走 `core/route.SelectStateful`；跨 seat 聚合排序/游走走 `core/route.OrderSeats` / `WalkSeats`（executor 只注入 Pool 指标）；聚合文档编译走 `core/route.CompilePipeline` / `CollectPipeline`。SSE 出口可用 `transport.Factory.StreamClient`（ResponseHeaderTimeout，无 Client.Timeout）。迁移卡见 `docs/migration-cards/`，契约见 `docs/CONTRACT.md`，开关与回滚见 `docs/MIGRATION.md`。
 
-**身份适配器契约（identity PrepareBody）**：`TransformIDs()` 为空且 `PrepareBody` 逐字节原样返回的 adapter 必须实现 `Identity() *providerspec.IdentityContract` 并由 `Hooks().Identity` 暴露。`Reason=profile_none` 仅用于 `transform_profile=none`（只叠 ClientParams，如 custom）；`Reason=typed_builder` 用于出站 body 由 typed `translate.ChatRequest` builder 重建、没有 `[]byte` 预处理面的 provider（qoder/codex/meta/devin/deveco/doubaowork/kiro/codearts/command/minimaxcode/qwenwork），并在 `Builder` 注明实际 builder。`internal/conformance.CheckIdentityContract` 由 `TestAllTwentyProvidersConformanceFixture` 对全部 19 个 adapter 双向守卫：已声明的必须对有效/非法 JSON 与空输入都逐字节 identity 且无 trace，未声明的必须至少暴露一个 TransformID，因此删除或新增 transform 而不更新契约会直接测试失败。
+**身份适配器契约（identity PrepareBody）**：`TransformIDs()` 为空且 `PrepareBody` 逐字节原样返回的 adapter 必须实现 `Identity() *providerspec.IdentityContract` 并由 `Hooks().Identity` 暴露。`Reason=profile_none` 仅用于 `transform_profile=none`（只叠 ClientParams，如 custom）；`Reason=typed_builder` 用于出站 body 由 typed `translate.ChatRequest` builder 重建、没有 `[]byte` 预处理面的 provider（qoder/codex/meta/devin/deveco/doubaowork/kiro/codearts/command/minimaxcode/qwenwork），并在 `Builder` 注明实际 builder。`internal/conformance.CheckIdentityContract` 由 `TestAllProvidersConformanceFixture` 对全部 19 个 adapter 双向守卫：已声明的必须对有效/非法 JSON 与空输入都逐字节 identity 且无 trace，未声明的必须至少暴露一个 TransformID，因此删除或新增 transform 而不更新契约会直接测试失败。
 
 ## 修改前检查
 

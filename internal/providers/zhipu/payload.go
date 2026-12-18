@@ -1,9 +1,11 @@
 package zhipu
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
 	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
@@ -20,7 +22,7 @@ func PrepareBody(src []byte) []byte {
 	if err := json.Unmarshal(src, &obj); err != nil {
 		return src
 	}
-	prepareBodyObj(obj)
+	prepareBodyObjLegacy(obj)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return src
@@ -28,10 +30,22 @@ func PrepareBody(src []byte) []byte {
 	return out
 }
 
-func prepareBodyObj(obj map[string]any) {
+// PrepareBodyObj is the live map prepare entry (exported for adapter tests).
+func PrepareBodyObj(obj map[string]any) {
+	prepareBodyObj(context.Background(), obj)
+}
+
+func prepareBodyObj(ctx context.Context, obj map[string]any) {
 	if obj == nil {
 		return
 	}
+	if fn := loadEnginePrepare(); fn != nil && fn(ctx, obj) {
+		return
+	}
+	prepareBodyObjLegacy(obj)
+}
+
+func prepareBodyObjLegacy(obj map[string]any) {
 	translate.SanitizeOpenAIWireMessages(obj)
 	policy.ForceStreamTrue("zhipu", obj)
 	rewriteDeveloperRolesWire(obj)
@@ -100,7 +114,20 @@ func buildChatBody(req translate.ChatRequest, model string, level string) ([]byt
 	if isGLMModel(model) && level != "" && level != "none" {
 		wire.ReasoningEffort = zhipuEffort(model, level)
 	}
-	return json.Marshal(wire)
+	out, err := json.Marshal(wire)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func applyEnginePrepare(ctx context.Context, payload []byte) []byte {
+	return engine.MaybePrepareJSON(ctx, "zhipu", payload, func(m map[string]any) bool {
+		if fn := loadEnginePrepare(); fn != nil {
+			return fn(ctx, m)
+		}
+		return false
+	})
 }
 
 func wireRaw(raw json.RawMessage) json.RawMessage {

@@ -49,7 +49,9 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			w.Header().Set("X-CLI2API-Rectified", rectifySummary(rectify))
 		}
 	}
-	if err := json.Unmarshal(rectified, &source); err != nil {
+	var err error
+	source, err = translate.ParseMessages(rectified)
+	if err != nil {
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}

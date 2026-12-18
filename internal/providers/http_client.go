@@ -4,33 +4,19 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 )
 
-// Shared keep-alive pool for in-process provider HTTP. Go's default
-// MaxIdleConnsPerHost is 2; personal multi-account gateways open far more
-// concurrent upstream turns than that.
+// Shared keep-alive pool is owned by core/transport (D7/D10). Providers keep
+// these helpers so call sites stay stable while egress converges on Factory.
 var (
-	sharedTransportOnce sync.Once
-	sharedTransport     http.RoundTripper
-	defaultClientOnce   sync.Once
-	defaultClient       *http.Client
+	defaultClientOnce sync.Once
+	defaultClient     *http.Client
 )
 
 func sharedHTTPTransport() http.RoundTripper {
-	sharedTransportOnce.Do(func() {
-		base, ok := http.DefaultTransport.(*http.Transport)
-		if !ok || base == nil {
-			sharedTransport = http.DefaultTransport
-			return
-		}
-		cloned := base.Clone()
-		cloned.MaxIdleConns = 256
-		cloned.MaxIdleConnsPerHost = 64
-		cloned.IdleConnTimeout = 90 * time.Second
-		cloned.ForceAttemptHTTP2 = true
-		sharedTransport = cloned
-	})
-	return sharedTransport
+	return transport.SharedRoundTripper()
 }
 
 // NewHTTPClient returns an upstream client that reuses the shared transport.
@@ -62,23 +48,5 @@ func NewHTTPClientWithRedirect(timeout time.Duration, checkRedirect func(*http.R
 // keep-alive sizing as the shared pool. Callers that need ResponseHeaderTimeout
 // or other per-client dial settings use this instead of DefaultTransport.
 func CloneSharedTransport() *http.Transport {
-	rt := sharedHTTPTransport()
-	if t, ok := rt.(*http.Transport); ok && t != nil {
-		return t.Clone()
-	}
-	base, ok := http.DefaultTransport.(*http.Transport)
-	if !ok || base == nil {
-		return &http.Transport{
-			MaxIdleConns:        256,
-			MaxIdleConnsPerHost: 64,
-			IdleConnTimeout:     90 * time.Second,
-			ForceAttemptHTTP2:   true,
-		}
-	}
-	cloned := base.Clone()
-	cloned.MaxIdleConns = 256
-	cloned.MaxIdleConnsPerHost = 64
-	cloned.IdleConnTimeout = 90 * time.Second
-	cloned.ForceAttemptHTTP2 = true
-	return cloned
+	return transport.CloneTransport()
 }

@@ -3,139 +3,85 @@ package executor
 import (
 	"errors"
 	"math/rand"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/route"
 )
 
 func (e ChatExecutor) pickSeats(requestID, prefer, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, plan *AggregatePlan) (Item, error) {
 	order := e.orderedSeats(plan, publicModel, allowed, excluded, eligible, len(excluded) == 0)
-	// Failover disabled locks the route to the first ordered seat. The outer
-	// attempt budget already caps request retries (attempts=1); this closes the
-	// selection-phase cross-seat walk so a primary seat with no ready account
-	// fails fast instead of silently escaping to a later provider/seat (for
-	// example the last "custom API" seat). With failover enabled the ordered
-	// walk below stays the standard ordered-failover behavior.
-	if plan != nil && !plan.AllowFallbacks && len(order) > 1 {
-		order = order[:1]
-	}
-	var first error
-	for _, seat := range order {
+	var picked Item
+	err := route.WalkSeats(order, plan == nil || plan.AllowFallbacks, func(seat accounts.RouteSeat) error {
 		child := planForSeat(plan, seat)
-		item, err := e.pick(requestID, prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, child)
-		if err == nil {
-			return item, nil
+		item, pickErr := e.pick(requestID, prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, child)
+		if pickErr != nil {
+			return pickErr
 		}
-		if first == nil {
-			first = err
-		}
-		if !seatMiss(err) {
-			return Item{}, err
-		}
+		picked = item
+		return nil
+	}, seatMiss, noAccountsError("no accounts available"))
+	if err != nil {
+		return Item{}, err
 	}
-	if first != nil {
-		return Item{}, first
-	}
-	return Item{}, noAccountsError("no accounts available")
+	return picked, nil
 }
 
 func (e ChatExecutor) orderedSeats(plan *AggregatePlan, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, advance bool) []accounts.RouteSeat {
 	seats := append([]accounts.RouteSeat(nil), plan.Seats...)
 	strategy := e.effectivePlanStrategy(plan)
-	switch strategy {
-	case accounts.AggregationFillFirst:
-		sort.SliceStable(seats, func(i, j int) bool {
-			if seats[i].Weight != seats[j].Weight {
-				return seats[i].Weight > seats[j].Weight
-			}
-			return seats[i].ID < seats[j].ID
-		})
-	case accounts.AggregationWeightedRoundRobin:
-		// Balanced: weight-order then rotate (uniform weights ≈ round-robin).
-		sort.SliceStable(seats, func(i, j int) bool {
-			if seats[i].Weight != seats[j].Weight {
-				return seats[i].Weight > seats[j].Weight
-			}
-			return seats[i].ID < seats[j].ID
-		})
-		return e.rotateSeats(plan.ID+"|seats", seats, advance)
-	case accounts.AggregationLeastBusy:
-		ready := e.readyFor(plan, publicModel, allowed, excluded, eligible)
-		sort.SliceStable(seats, func(i, j int) bool {
-			left := seatInFlight(seats[i], ready)
-			right := seatInFlight(seats[j], ready)
-			if left != right {
-				return left < right
-			}
-			if seats[i].Priority != seats[j].Priority {
-				return seats[i].Priority < seats[j].Priority
-			}
-			return seats[i].ID < seats[j].ID
-		})
-	case accounts.AggregationFEFOStrategy:
-		ready := e.readyFor(plan, publicModel, allowed, excluded, eligible)
-		now := time.Now()
-		sort.SliceStable(seats, func(i, j int) bool {
-			left, leftOK := seatExpiry(seats[i], ready, now)
-			right, rightOK := seatExpiry(seats[j], ready, now)
-			if leftOK != rightOK {
-				return leftOK
-			}
-			if leftOK && left != right {
-				return left < right
-			}
-			return seats[i].Priority < seats[j].Priority
-		})
-	case accounts.AggregationAdaptive:
-		ready := e.readyFor(plan, publicModel, allowed, excluded, eligible)
-		return orderSeatsAdaptive(seats, ready, e.Pool)
-	default:
-		// priority / ordered: lowest Priority first, then stable id.
-		sort.SliceStable(seats, func(i, j int) bool {
-			if seats[i].Priority != seats[j].Priority {
-				return seats[i].Priority < seats[j].Priority
-			}
-			return seats[i].ID < seats[j].ID
-		})
+	readyNeeded := strategy == accounts.AggregationLeastBusy ||
+		strategy == accounts.AggregationFEFOStrategy ||
+		strategy == accounts.AggregationAdaptive
+	var ready []Item
+	if readyNeeded {
+		ready = e.readyFor(plan, publicModel, allowed, excluded, eligible)
 	}
-	return seats
-}
-
-func (e ChatExecutor) rotateSeats(key string, seats []accounts.RouteSeat, advance bool) []accounts.RouteSeat {
-	// Seat ids come from the editable document and are not guaranteed unique.
-	// Rotate a stable key so a duplicate id cannot collapse two seats onto the
-	// map's last value. The list index is added only when two seats are
-	// otherwise identical, so reordering distinct seats does not move the cursor.
-	base := make([]string, len(seats))
-	count := make(map[string]int, len(seats))
+	now := time.Now()
+	metrics := make([]route.SeatMetric, len(seats))
 	for i, seat := range seats {
-		base[i] = seatRotationKey(seat)
-		count[base[i]]++
-	}
-	keys := make([]string, len(seats))
-	byKey := make(map[string]accounts.RouteSeat, len(seats))
-	dup := make(map[string]int, len(seats))
-	for i, seat := range seats {
-		rotKey := base[i]
-		if count[rotKey] > 1 {
-			n := dup[rotKey]
-			dup[rotKey]++
-			rotKey = rotKey + "#" + strconv.Itoa(n)
+		m := route.SeatMetric{
+			Index:       i,
+			ID:          seat.ID,
+			RotationKey: seatRotationKey(seat),
+			Priority:    seat.Priority,
+			Weight:      seat.Weight,
 		}
-		keys[i] = rotKey
-		byKey[rotKey] = seat
+		switch strategy {
+		case accounts.AggregationLeastBusy:
+			m.InFlight = seatInFlight(seat, ready)
+		case accounts.AggregationFEFOStrategy:
+			m.ExpiryUnix, m.ExpiryOK = seatExpiry(seat, ready, now)
+		case accounts.AggregationAdaptive:
+			m.AdaptiveWeight = seatAdaptiveWeight(seat, ready, e.adaptiveSamples())
+		}
+		metrics[i] = m
+	}
+	opts := route.SeatOrderOptions{
+		RotateKey:   plan.ID + "|seats",
+		Advance:     advance,
+		RandFloat64: rand.Float64,
 	}
 	if e.Pool != nil {
-		keys = e.Pool.RotateIDs(key, keys, advance)
+		opts.RotateIDs = e.Pool.RotateIDs
 	}
-	rotated := make([]accounts.RouteSeat, 0, len(keys))
-	for _, rotKey := range keys {
-		rotated = append(rotated, byKey[rotKey])
+	ordered := route.OrderSeats(route.SeatStrategy(strategy), metrics, opts)
+	out := make([]accounts.RouteSeat, 0, len(ordered))
+	for _, m := range ordered {
+		if m.Index >= 0 && m.Index < len(seats) {
+			out = append(out, seats[m.Index])
+		}
 	}
-	return rotated
+	return out
+}
+
+func (e ChatExecutor) adaptiveSamples() map[string]*adaptiveSample {
+	if e.Pool == nil {
+		return map[string]*adaptiveSample{}
+	}
+	return e.Pool.adaptiveSnapshot()
 }
 
 func seatInFlight(seat accounts.RouteSeat, ready []Item) int {
@@ -147,60 +93,6 @@ func seatInFlight(seat accounts.RouteSeat, ready []Item) int {
 		}
 	}
 	return total
-}
-
-// orderSeatsAdaptive ranks dispatch seats by live health of ready accounts
-// under each seat, then weighted-random orders them with an exploration floor
-// so recovering members keep getting probed.
-func orderSeatsAdaptive(seats []accounts.RouteSeat, ready []Item, pool *Pool) []accounts.RouteSeat {
-	if len(seats) <= 1 {
-		return seats
-	}
-	samples := map[string]*adaptiveSample{}
-	if pool != nil {
-		samples = pool.adaptiveSnapshot()
-	}
-	type scored struct {
-		seat   accounts.RouteSeat
-		weight float64
-	}
-	scoredSeats := make([]scored, 0, len(seats))
-	total := 0.0
-	for _, seat := range seats {
-		w := seatAdaptiveWeight(seat, ready, samples)
-		scoredSeats = append(scoredSeats, scored{seat: seat, weight: w})
-		total += w
-	}
-	if total <= 0 {
-		return seats
-	}
-	explore := total * adaptiveExploreFloor
-	perExplore := explore / float64(len(scoredSeats))
-	for i := range scoredSeats {
-		scoredSeats[i].weight = scoredSeats[i].weight*(1-adaptiveExploreFloor) + perExplore
-	}
-	// Weighted sample without replacement → failover try order.
-	out := make([]accounts.RouteSeat, 0, len(scoredSeats))
-	remaining := scoredSeats
-	for len(remaining) > 0 {
-		sum := 0.0
-		for _, s := range remaining {
-			sum += s.weight
-		}
-		r := rand.Float64() * sum
-		cursor := 0.0
-		pick := 0
-		for i, s := range remaining {
-			cursor += s.weight
-			if r <= cursor {
-				pick = i
-				break
-			}
-		}
-		out = append(out, remaining[pick].seat)
-		remaining = append(remaining[:pick], remaining[pick+1:]...)
-	}
-	return out
 }
 
 func seatAdaptiveWeight(seat accounts.RouteSeat, ready []Item, samples map[string]*adaptiveSample) float64 {

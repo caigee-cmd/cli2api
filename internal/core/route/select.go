@@ -2,22 +2,53 @@ package route
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
 // Candidate is a routable account snapshot (mirrors executor pool item fields
 // needed for selection without importing executor).
 type Candidate struct {
-	ID          string
-	Provider    string
-	Region      string
-	Ready       bool
-	InFlight    int
-	MaxInFlight int
-	DownUntilOK bool // true when not cooled down
-	HasModel    bool
-	Priority    int
+	ID             string
+	Provider       string
+	Region         string
+	Ready          bool
+	InFlight       int
+	MaxInFlight    int
+	DownUntilOK    bool // true when not cooled down
+	ScheduleClosed bool // true when availability window rejects the request
+	HasModel       bool
+	Priority       int // higher wins (maps from account weight / member priority)
+	// ProviderFamily groups FEFO expiry races (executor fills via
+	// accounts.NormalizeProviderFamily). Empty falls back to Provider.
+	ProviderFamily string
+	// FEFOExpiry is the nearest live credit-package EndsAt unix second.
+	// Zero means unknown / untracked (not eligible for earliest-day narrow).
+	FEFOExpiry int64
+	// AggPriority is canvas / member priority for aggregation tiers (lower
+	// wins). Zero with StrategyAggPriority still participates; callers set
+	// explicit values from PriorityResolver.
+	AggPriority int
+	// Adaptive is optional live health for StrategyAdaptive / agg in-tier pick.
+	Adaptive *AdaptiveSample
 }
+
+// Strategy names the subset of executor routing that Select implements.
+type Strategy string
+
+const (
+	StrategyPriority    Strategy = "priority"     // Priority desc, InFlight asc
+	StrategyLeastBusy   Strategy = "least_busy"   // fewest InFlight; ties rotate from LastID
+	StrategyFillFirst   Strategy = "fill_first"   // Priority desc, then ID asc
+	StrategyRoundRobin  Strategy = "round_robin"  // successor of LastID (ID-sorted)
+	StrategyWRR         Strategy = "wrr"          // smooth WRR; uniform → round_robin
+	StrategyFEFO        Strategy = "fefo"         // earliest billing day per family, then RR
+	StrategyAdaptive    Strategy = "adaptive"     // AdaptivePickWeighted (roll in State)
+	StrategyAggPriority Strategy = "agg_priority" // lowest AggPriority tier, then adaptive
+)
+
+// fefoBillingUTCOffsetSeconds matches executor: WorkBuddy CycleEndTime is UTC+8.
+const fefoBillingUTCOffsetSeconds = 8 * 60 * 60
 
 // Query is a route selection query.
 type Query struct {
@@ -25,18 +56,120 @@ type Query struct {
 	Region   string
 	Model    string
 	Prefer   string
+	Strategy Strategy
 }
 
-// Select picks the best ready candidate. Behavior intentionally mirrors the
-// legacy priority+ready filter; full Pool migration continues through W10.
+// State carries rotation cursors for strategies that are not pure functions of
+// the candidate snapshot. Counters is mutated by StrategyWRR (smooth WRR).
+// LatchRegion is the previous region affinity; when empty on a multi-region
+// single-provider set, SelectStateful latches the largest region (Pool parity).
+type State struct {
+	LastID       string
+	Counters     map[string]int64
+	LatchRegion  string
+	AdaptiveRoll float64 // [0,1) for StrategyAdaptive / StrategyAggPriority
+}
+
+// Select picks the best ready candidate. Prefer pin short-circuits when the
+// pinned account is ready/open/has-model. Stateful strategies (WRR / RR) need
+// SelectStateful; calling Select with those strategies uses a zero State.
+//
+// Adaptive / agg-priority need State.AdaptiveRoll for replayable picks.
 func Select(q Query, items []Candidate) (Candidate, error) {
-	var best Candidate
-	found := false
-	for _, it := range items {
-		if q.Prefer != "" && it.ID == q.Prefer && it.Ready && it.DownUntilOK && it.HasModel {
-			return it, nil
+	return SelectStateful(q, items, nil)
+}
+
+// SelectStateful is Select with an optional rotation State.
+func SelectStateful(q Query, items []Candidate, st *State) (Candidate, error) {
+	// Aggregation priority ignores a Prefer pin outside the top canvas tier;
+	// prefer is applied after tier narrow instead.
+	if q.Prefer != "" && q.Strategy != StrategyAggPriority {
+		for _, it := range items {
+			if it.ID == q.Prefer && candidateAdmissible(it) {
+				return it, nil
+			}
 		}
-		if !it.Ready || !it.DownUntilOK || !it.HasModel {
+	}
+	cands := filterCandidates(q, items)
+	if len(cands) == 0 {
+		return Candidate{}, fmt.Errorf("no routable account for provider=%s model=%s", q.Provider, q.Model)
+	}
+	if q.Region == "" {
+		cands = applyRegionLatch(cands, st)
+	}
+	if len(cands) == 0 {
+		return Candidate{}, fmt.Errorf("no routable account for provider=%s model=%s", q.Provider, q.Model)
+	}
+	switch q.Strategy {
+	case StrategyLeastBusy:
+		return pickLeastBusy(cands, st), nil
+	case StrategyFillFirst:
+		return pickBest(cands, StrategyFillFirst), nil
+	case StrategyRoundRobin:
+		return pickRoundRobin(cands, st), nil
+	case StrategyWRR:
+		if picked, ok := pickSmoothWRR(cands, st); ok {
+			return picked, nil
+		}
+		return pickRoundRobin(cands, st), nil
+	case StrategyFEFO:
+		return pickRoundRobin(narrowFEFO(cands), st), nil
+	case StrategyAdaptive:
+		return AdaptivePickWeighted(cands, stateLastID(st), stateRoll(st)), nil
+	case StrategyAggPriority:
+		tier := topAggPriorityTier(cands)
+		if q.Prefer != "" {
+			for _, it := range tier {
+				if it.ID == q.Prefer {
+					return it, nil
+				}
+			}
+		}
+		return AdaptivePickWeighted(tier, stateLastID(st), stateRoll(st)), nil
+	default:
+		return pickBest(cands, StrategyPriority), nil
+	}
+}
+
+func stateLastID(st *State) string {
+	if st == nil {
+		return ""
+	}
+	return st.LastID
+}
+
+func stateRoll(st *State) float64 {
+	if st == nil {
+		return 0
+	}
+	return st.AdaptiveRoll
+}
+
+// topAggPriorityTier keeps the contiguous lowest AggPriority group (canvas
+// seat order). cands should already be sorted by (AggPriority asc, ID asc).
+func topAggPriorityTier(cands []Candidate) []Candidate {
+	if len(cands) == 0 {
+		return cands
+	}
+	sorted := append([]Candidate(nil), cands...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].AggPriority != sorted[j].AggPriority {
+			return sorted[i].AggPriority < sorted[j].AggPriority
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+	top := sorted[0].AggPriority
+	end := 1
+	for end < len(sorted) && sorted[end].AggPriority == top {
+		end++
+	}
+	return sorted[:end]
+}
+
+func filterCandidates(q Query, items []Candidate) []Candidate {
+	out := make([]Candidate, 0, len(items))
+	for _, it := range items {
+		if !candidateAdmissible(it) {
 			continue
 		}
 		if q.Provider != "" && !strings.EqualFold(it.Provider, q.Provider) {
@@ -48,13 +181,283 @@ func Select(q Query, items []Candidate) (Candidate, error) {
 		if it.MaxInFlight > 0 && it.InFlight >= it.MaxInFlight {
 			continue
 		}
-		if !found || it.Priority > best.Priority || (it.Priority == best.Priority && it.InFlight < best.InFlight) {
+		out = append(out, it)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func pickBest(cands []Candidate, strategy Strategy) Candidate {
+	best := cands[0]
+	for _, it := range cands[1:] {
+		if betterCandidate(strategy, it, best) {
 			best = it
-			found = true
 		}
 	}
-	if !found {
-		return Candidate{}, fmt.Errorf("no routable account for provider=%s model=%s", q.Provider, q.Model)
+	return best
+}
+
+func pickRoundRobin(cands []Candidate, st *State) Candidate {
+	lastID := ""
+	if st != nil {
+		lastID = st.LastID
 	}
-	return best, nil
+	idx := successorIndex(cands, lastID)
+	return cands[idx]
+}
+
+// pickLeastBusy mirrors executor.pickLeastBusyIdx: min InFlight, ties rotate
+// from LastID among the ID-sorted candidate set.
+func pickLeastBusy(cands []Candidate, st *State) Candidate {
+	minInFlight := cands[0].InFlight
+	for _, it := range cands[1:] {
+		if it.InFlight < minInFlight {
+			minInFlight = it.InFlight
+		}
+	}
+	lastID := ""
+	if st != nil {
+		lastID = st.LastID
+	}
+	first := -1
+	for i, it := range cands {
+		if it.InFlight != minInFlight {
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+		if lastID == "" || it.ID > lastID {
+			return it
+		}
+	}
+	return cands[first]
+}
+
+func successorIndex(cands []Candidate, lastID string) int {
+	if lastID == "" {
+		return 0
+	}
+	index := sort.Search(len(cands), func(i int) bool { return cands[i].ID > lastID })
+	if index >= len(cands) {
+		return 0
+	}
+	return index
+}
+
+// pickSmoothWRR mirrors executor.pickWeightedIdx. Returns ok=false when every
+// candidate shares one weight (caller falls back to round-robin).
+func pickSmoothWRR(cands []Candidate, st *State) (Candidate, bool) {
+	if len(cands) == 0 {
+		return Candidate{}, false
+	}
+	total := int64(0)
+	uniform := true
+	first := cands[0].Priority
+	for _, it := range cands {
+		w := int64(it.Priority)
+		total += w
+		if it.Priority != first {
+			uniform = false
+		}
+	}
+	if uniform || total <= 0 {
+		return Candidate{}, false
+	}
+	if st == nil {
+		st = &State{}
+	}
+	if st.Counters == nil {
+		st.Counters = map[string]int64{}
+	}
+	best := -1
+	var bestCurrent int64
+	for i, it := range cands {
+		current := st.Counters[it.ID] + int64(it.Priority)
+		st.Counters[it.ID] = current
+		if best < 0 || current > bestCurrent {
+			best = i
+			bestCurrent = current
+		}
+	}
+	if best < 0 {
+		return Candidate{}, false
+	}
+	st.Counters[cands[best].ID] -= total
+	return cands[best], true
+}
+
+func candidateAdmissible(it Candidate) bool {
+	return it.Ready && it.DownUntilOK && it.HasModel && !it.ScheduleClosed
+}
+
+func applyRegionLatch(cands []Candidate, st *State) []Candidate {
+	if crossProvider(cands) {
+		return cands
+	}
+	if singleRegion(cands) {
+		if st != nil && st.LatchRegion == "" {
+			st.LatchRegion = normRegion(cands[0].Region)
+		}
+		return cands
+	}
+	prev := ""
+	if st != nil {
+		prev = st.LatchRegion
+	}
+	if prev != "" {
+		filtered := filterRegion(cands, prev)
+		if len(filtered) > 0 && !regionLatchStale(cands, len(filtered)) {
+			return filtered
+		}
+	}
+	preferred := largestRegion(cands)
+	if preferred == "" {
+		return cands
+	}
+	if st != nil {
+		st.LatchRegion = preferred
+	}
+	return filterRegion(cands, preferred)
+}
+
+func singleRegion(cands []Candidate) bool {
+	if len(cands) <= 1 {
+		return true
+	}
+	first := normRegion(cands[0].Region)
+	for _, it := range cands[1:] {
+		if normRegion(it.Region) != first {
+			return false
+		}
+	}
+	return true
+}
+
+func crossProvider(cands []Candidate) bool {
+	if len(cands) < 2 {
+		return false
+	}
+	first := strings.ToLower(strings.TrimSpace(cands[0].Provider))
+	for _, it := range cands[1:] {
+		if strings.ToLower(strings.TrimSpace(it.Provider)) != first {
+			return true
+		}
+	}
+	return false
+}
+
+func normRegion(region string) string {
+	r := strings.ToLower(strings.TrimSpace(region))
+	if r == "" || r == "gl" {
+		return "global"
+	}
+	return r
+}
+
+func filterRegion(cands []Candidate, region string) []Candidate {
+	want := normRegion(region)
+	out := make([]Candidate, 0, len(cands))
+	for _, it := range cands {
+		if normRegion(it.Region) == want {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func largestRegion(cands []Candidate) string {
+	counts := map[string]int{}
+	for _, it := range cands {
+		counts[normRegion(it.Region)]++
+	}
+	best, n := "", 0
+	for r, c := range counts {
+		if c > n || (c == n && (best == "" || r < best)) {
+			best, n = r, c
+		}
+	}
+	return best
+}
+
+func regionLatchStale(cands []Candidate, latchedCount int) bool {
+	return latchedCount*2 < regionMaxCount(cands)
+}
+
+func regionMaxCount(cands []Candidate) int {
+	counts := map[string]int{}
+	max := 0
+	for _, it := range cands {
+		r := normRegion(it.Region)
+		counts[r]++
+		if counts[r] > max {
+			max = counts[r]
+		}
+	}
+	return max
+}
+
+func providerFamily(it Candidate) string {
+	if it.ProviderFamily != "" {
+		return strings.ToLower(strings.TrimSpace(it.ProviderFamily))
+	}
+	return strings.ToLower(strings.TrimSpace(it.Provider))
+}
+
+func fefoCreditDay(expiry int64) int64 {
+	return (expiry + fefoBillingUTCOffsetSeconds) / (24 * 60 * 60)
+}
+
+// narrowFEFO keeps each provider family's earliest billing-day accounts.
+// Mirrors executor.fefoCandidateIdx over Candidate snapshots.
+func narrowFEFO(cands []Candidate) []Candidate {
+	if len(cands) < 2 {
+		return cands
+	}
+	minDay := map[string]int64{}
+	known := map[string]bool{}
+	for _, it := range cands {
+		if it.FEFOExpiry <= 0 {
+			continue
+		}
+		family := providerFamily(it)
+		day := fefoCreditDay(it.FEFOExpiry)
+		if !known[family] || day < minDay[family] {
+			minDay[family] = day
+			known[family] = true
+		}
+	}
+	if len(known) == 0 {
+		return cands
+	}
+	out := make([]Candidate, 0, len(cands))
+	for _, it := range cands {
+		family := providerFamily(it)
+		if !known[family] {
+			out = append(out, it)
+			continue
+		}
+		if it.FEFOExpiry > 0 && fefoCreditDay(it.FEFOExpiry) == minDay[family] {
+			out = append(out, it)
+		}
+	}
+	if len(out) == 0 {
+		return cands
+	}
+	return out
+}
+
+func betterCandidate(strategy Strategy, cand, best Candidate) bool {
+	switch strategy {
+	case StrategyFillFirst:
+		if cand.Priority != best.Priority {
+			return cand.Priority > best.Priority
+		}
+		return cand.ID < best.ID
+	default:
+		if cand.Priority != best.Priority {
+			return cand.Priority > best.Priority
+		}
+		return cand.InFlight < best.InFlight
+	}
 }

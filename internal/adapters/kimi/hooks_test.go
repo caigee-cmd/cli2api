@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
 	legacy "github.com/caigee-cmd/cli2api/internal/providers/kimi"
 )
 
 func TestPrepareBodyMatchesLegacy(t *testing.T) {
 	t.Setenv("CLI2API_ENGINE", "shadow")
 	t.Setenv("CLI2API_ENGINE_KIMI", "shadow")
+	engine.Refresh()
+	t.Cleanup(engine.Refresh)
 	src := []byte(`{"model":"kimi-k2","messages":[{"role":"developer","content":"sys"},{"role":"user","content":"hi"}],"stream":false}`)
 	got, _, err := PrepareBody(src)
 	if err != nil {

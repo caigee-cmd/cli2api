@@ -55,6 +55,30 @@ func TestParseNativeResponsesKeepsEveryTopLevelMember(t *testing.T) {
 	}
 }
 
+func TestRebuildNativeResponsesPreservesUnknownRaw(t *testing.T) {
+	request, err := ParseNativeResponses([]byte(nativeFixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := request.Fields()
+	fields["model"] = json.RawMessage(`"codex/gpt-5.5"`)
+	rebuilt, err := RebuildNativeResponses(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rebuilt.Model() != "codex/gpt-5.5" || !rebuilt.Stream() {
+		t.Fatalf("model=%q stream=%v", rebuilt.Model(), rebuilt.Stream())
+	}
+	got := rebuilt.Fields()
+	if string(got["x_future_field"]) != `{"nested": [1, 2.50, 3]}` {
+		t.Fatalf("unknown member rewritten: %s", got["x_future_field"])
+	}
+	// Original request stays untouched (exact wire bytes).
+	if string(request.Fields()["x_future_field"]) != `{"nested": [1, 2.50, 3]}` {
+		t.Fatal("source mutated")
+	}
+}
+
 func TestNativeResponsesFieldsAreIsolatedCopies(t *testing.T) {
 	request, err := ParseNativeResponses([]byte(nativeFixture))
 	if err != nil {

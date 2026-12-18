@@ -1,0 +1,46 @@
+package engine_test
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
+	"github.com/caigee-cmd/cli2api/internal/core/policy"
+)
+
+func TestApplyOutboundJSONEmptyTransformsPassthrough(t *testing.T) {
+	t.Setenv("CLI2API_ENGINE", "legacy")
+	engine.Refresh()
+	t.Cleanup(engine.Refresh)
+
+	src := []byte(`{"stream":false}`)
+	got, trace, err := engine.ApplyOutboundJSON(context.Background(), "demo", src, nil, func(b []byte) []byte {
+		return []byte(`{"should":"not-use-legacy"}`)
+	})
+	if err != nil || len(trace) != 0 {
+		t.Fatalf("trace=%v err=%v", trace, err)
+	}
+	// Exclusive Spec+Hooks with empty IDs must keep the body (not call legacy).
+	var obj map[string]any
+	if json.Unmarshal(got, &obj) != nil || obj["stream"] != false {
+		t.Fatalf("got=%s", got)
+	}
+}
+
+func TestApplyOutboundMapMutatesUnderLegacyEnv(t *testing.T) {
+	t.Setenv("CLI2API_ENGINE", "legacy")
+	engine.Refresh()
+	t.Cleanup(engine.Refresh)
+
+	name := "test.apply_outbound.force"
+	_ = policy.Register(name, policy.ClassProtocol, func(body map[string]any) policy.TraceEntry {
+		body["stream"] = true
+		return policy.TraceEntry{Name: name, Class: policy.ClassProtocol}
+	})
+	body := map[string]any{"stream": false}
+	ok := engine.ApplyOutboundMap(context.Background(), "demo", body, []string{name}, func(b []byte) []byte { return b })
+	if !ok || body["stream"] != true {
+		t.Fatalf("ok=%v body=%#v", ok, body)
+	}
+}

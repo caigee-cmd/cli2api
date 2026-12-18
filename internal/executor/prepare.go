@@ -12,7 +12,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
-	"github.com/caigee-cmd/cli2api/internal/core/engine"
+	"github.com/caigee-cmd/cli2api/internal/core/route"
 	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
@@ -245,9 +245,6 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	if policy.ShadowInvent() {
 		shadowPrepareInvent(providerFilter, request, requestedReasoning)
 	}
-	if mode := engine.Select(providerFilter, requestID); mode == engine.ModeShadow || mode == engine.ModeV2 {
-		log.Printf("engine select request_id=%q provider=%q mode=%s", requestID, providerFilter, mode)
-	}
 	return PreparedRequest{
 		Context:        ctx,
 		RequestID:      requestID,
@@ -310,7 +307,7 @@ func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver Aggregati
 		text := latestUserText(request)
 		labels := map[string]string{}
 		if len(text) > 0 {
-			targets, err := accounts.ClassifierTargets(agg.ID, agg.Document, catalog)
+			targets, err := route.ClassifierTargets(agg.ID, agg.Document, catalog)
 			if err == nil {
 				classifyCtx := ctx
 				// Classifiers run before the request-level allowed-provider
@@ -323,7 +320,7 @@ func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver Aggregati
 				labels = e.ClassifyIntent(classifyCtx, targets, text)
 			}
 		}
-		compiled, seats, _, err := accounts.CompilePipeline(agg, catalog, text, labels, allowed)
+		compiled, seats, _, err := route.CompilePipeline(agg, catalog, text, labels, allowed)
 		if err != nil || len(compiled.Members) == 0 {
 			return nil, false
 		}

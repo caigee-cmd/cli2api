@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
@@ -75,8 +75,6 @@ type ModelSettingReader interface {
 type Client struct {
 	store Store
 	http  *http.Client
-
-	transports proxyutil.TransportCache
 
 	mu          sync.Mutex
 	loginStates map[string]string
@@ -162,18 +160,7 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-
-	client := *c.http
-
-	transport, err := c.transports.Get(rawProxy)
-	if err != nil {
-		return nil, err
-	}
-	if transport != nil {
-		client.Transport = transport
-	}
-
-	return &client, nil
+	return transport.Default().ClientWithBase(c.http, rawProxy)
 }
 
 func (c *Client) do(ctx context.Context, accountID, method, rawURL string, body []byte, setHeaders func(http.Header)) ([]byte, int, error) {
@@ -588,7 +575,7 @@ func (c *Client) chatRequest(ctx context.Context, accountID string, credential C
 	}
 	body["model"] = c.upstreamModelID(req.Model)
 	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, storedLevel, caps)}
-	prepareBodyObj(body)
+	prepareBodyObj(ctx, body)
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
@@ -684,7 +671,7 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	body["model"] = model
 	body["stream"] = true
 	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, storedLevel, caps)}
-	prepareBodyObj(body)
+	prepareBodyObj(ctx, body)
 	prepared, err := json.Marshal(body)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
@@ -738,7 +725,7 @@ func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw jso
 	// Upstream always SSE (prepareBodyObj forces stream); do not stamp false
 	// here or every non-stream collect would LogInvent protocol_override.
 	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, storedLevel, caps)}
-	prepareBodyObj(body)
+	prepareBodyObj(ctx, body)
 	prepared, err := json.Marshal(body)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err

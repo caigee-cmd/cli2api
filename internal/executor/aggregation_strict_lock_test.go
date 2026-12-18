@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/route"
 )
 
 // flatStrictPlan builds a flat (no compiled seats) aggregate plan whose
@@ -109,7 +110,7 @@ func TestCompiledDocumentFailoverDisabledDoesNotEscapeToLastSeat(t *testing.T) {
 	agg := accounts.Aggregation{
 		ID: "deepseek", Strategy: accounts.AggregationPriority, AllowFallbacks: false, Document: doc,
 	}
-	compiled, seats, _, err := accounts.CompilePipeline(agg, nil, "", nil, nil)
+	compiled, seats, _, err := route.CompilePipeline(agg, nil, "", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +150,7 @@ func TestCompiledDocumentFailoverEnabledStillWalksToLastSeat(t *testing.T) {
 	agg := accounts.Aggregation{
 		ID: "deepseek", Strategy: accounts.AggregationPriority, AllowFallbacks: true, Document: doc,
 	}
-	compiled, seats, _, err := accounts.CompilePipeline(agg, nil, "", nil, nil)
+	compiled, seats, _, err := route.CompilePipeline(agg, nil, "", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

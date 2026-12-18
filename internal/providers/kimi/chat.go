@@ -67,6 +67,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	payload = applyEnginePrepare(ctx, payload)
 	resp, err := c.postChat(ctx, accountID, credential, payload)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err

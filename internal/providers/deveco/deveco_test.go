@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -261,6 +262,34 @@ func TestContextOverflowSSELine(t *testing.T) {
 	clean := `data: {"choices":[{"delta":{"content":"hi"}}]}`
 	if rewriteContextOverflowSseLine(clean) != clean {
 		t.Fatalf("clean delta must pass through verbatim: %s", rewriteContextOverflowSseLine(clean))
+	}
+}
+
+func TestWrapOverflowSSERewritesStream(t *testing.T) {
+	raw := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n" +
+		"data: {\"error\":{\"type\":\"OverLimitRequestBody\",\"code\":\"400\",\"message\":\"too long\"}}\n" +
+		"data: [DONE]\n"
+	body := wrapOverflowSSE(io.NopCloser(strings.NewReader(raw)))
+	defer body.Close()
+	got, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(got)
+	if !strings.Contains(text, `"content":"hi"`) {
+		t.Fatalf("clean delta lost: %s", text)
+	}
+	if !strings.Contains(text, "context_length_exceeded") {
+		t.Fatalf("overflow frame not rewritten: %s", text)
+	}
+}
+
+func TestCollectChatOutcomeOverflow(t *testing.T) {
+	raw := "data: {\"error\":{\"type\":\"OverLimitRequestBody\",\"code\":\"400\",\"message\":\"too long\"}}\n"
+	_, err := collectChatOutcome(strings.NewReader(raw), "m")
+	var perr *providers.Error
+	if !errors.As(err, &perr) || perr.Code != "context_length_exceeded" {
+		t.Fatalf("err=%v", err)
 	}
 }
 

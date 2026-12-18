@@ -20,7 +20,7 @@ func TestPickRouteRespectsAvailableWindow(t *testing.T) {
 	p := NewPool(nil, nil)
 	now := time.Now()
 	start, end := closedDailyWindow(now)
-	if accounts.AccountAvailableAt(start, end, now) {
+	if accounts.ScheduleAvailableAt(accounts.AvailabilitySchedule{Start: start, End: end}, now) {
 		t.Fatalf("fixture window %s-%s must be closed at %v", start, end, now)
 	}
 	p.Upsert(Item{
@@ -56,6 +56,38 @@ func TestPickRouteScheduleHintWhenAllClosed(t *testing.T) {
 	after := p.RetryAfter(picked, "m")
 	if after <= 0 {
 		t.Fatalf("RetryAfter must point at next open, got %v", after)
+	}
+}
+
+func TestCountsAndSnapshotExcludeClosedSchedule(t *testing.T) {
+	ready := boolPtr(true)
+	p := NewPool(nil, nil)
+	now := time.Now()
+	start, end := closedDailyWindow(now)
+	p.Upsert(Item{
+		ID: "closed", Provider: "qoder", Ready: ready, Models: []string{"m"},
+		AvailableStart: start, AvailableEnd: end, MaxInFlight: 4,
+	})
+	p.Upsert(Item{
+		ID: "open", Provider: "qoder", Ready: ready, Models: []string{"m"},
+		MaxInFlight: 4,
+	})
+	counts := p.Counts()
+	if counts.Ready != 1 {
+		t.Fatalf("ready count = %d, want 1 (closed window excluded)", counts.Ready)
+	}
+	snap := p.Snapshot()
+	byID := map[string]bool{}
+	for _, row := range snap {
+		id, _ := row["id"].(string)
+		readyFlag, _ := row["ready"].(bool)
+		byID[id] = readyFlag
+	}
+	if byID["closed"] {
+		t.Fatal("snapshot ready must be false outside the availability window")
+	}
+	if !byID["open"] {
+		t.Fatal("always-on account must stay ready in snapshot")
 	}
 }
 

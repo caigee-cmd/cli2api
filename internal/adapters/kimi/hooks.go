@@ -1,9 +1,8 @@
 package kimi
 
 import (
-	"bytes"
+	"context"
 	_ "embed"
-	"encoding/json"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/core/engine"
@@ -18,6 +17,11 @@ var specYAML []byte
 
 func init() {
 	registerTransforms()
+	legacy.SetEnginePrepare(prepareViaEngine)
+}
+
+func prepareViaEngine(ctx context.Context, body map[string]any) bool {
+	return engine.ApplyOutboundMap(ctx, "kimi", body, TransformIDs(), legacy.PrepareBody)
 }
 
 func Spec() (providerspec.Spec, error) {
@@ -28,6 +32,7 @@ func TransformIDs() []string {
 	return []string{
 		"kimi.sanitize_openai_wire",
 		"kimi.rewrite_developer_roles",
+		"kimi.sanitize_tool_call_ids",
 		"kimi.force_stream",
 	}
 }
@@ -37,31 +42,7 @@ func Hooks() providerspec.Hooks {
 }
 
 func PrepareBody(src []byte) ([]byte, []policy.TraceEntry, error) {
-	mode := engine.ForProvider("kimi")
-	if mode == engine.ModeLegacy {
-		return legacy.PrepareBody(src), nil, nil
-	}
-	out, trace, err := policy.ApplyJSON(src, TransformIDs())
-	if err != nil {
-		return legacy.PrepareBody(src), nil, err
-	}
-	if mode == engine.ModeV2 {
-		return out, trace, nil
-	}
-	legacyOut := legacy.PrepareBody(src)
-	_ = engine.DiffBodies("kimi", legacyOut, out)
-	if !bytes.Equal(compactJSON(out), compactJSON(legacyOut)) {
-		return legacyOut, trace, nil
-	}
-	return out, trace, nil
-}
-
-func compactJSON(b []byte) []byte {
-	var buf bytes.Buffer
-	if json.Compact(&buf, b) != nil {
-		return b
-	}
-	return buf.Bytes()
+	return engine.ApplyOutboundJSON(context.Background(), "kimi", src, TransformIDs(), legacy.PrepareBody)
 }
 
 func registerTransforms() {
@@ -82,6 +63,10 @@ func registerTransforms() {
 			}
 		}
 		return policy.TraceEntry{Name: "kimi.rewrite_developer_roles", Class: policy.ClassProtocol, Detail: "developer→system"}
+	})
+	policy.MustRegister("kimi.sanitize_tool_call_ids", policy.ClassProtocol, func(body map[string]any) policy.TraceEntry {
+		legacy.SanitizeToolCallIDsWire(body)
+		return policy.TraceEntry{Name: "kimi.sanitize_tool_call_ids", Class: policy.ClassProtocol, Detail: "id<=64"}
 	})
 	policy.MustRegister("kimi.force_stream", policy.ClassProtocol, func(body map[string]any) policy.TraceEntry {
 		detail := "omit→true"

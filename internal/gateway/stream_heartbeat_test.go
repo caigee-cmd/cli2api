@@ -208,7 +208,7 @@ func TestHeartbeatRecordsClientWriteError(t *testing.T) {
 	}
 }
 
-var errWriteClosed = &StreamRelayWriteError{err: http.ErrHandlerTimeout}
+var errWriteClosed = newStreamWriteError(http.ErrHandlerTimeout)
 
 // Identity headers registered in setHeaders must already be on the writer when
 // the timer commits, because WriteHeader is the last chance to send them.

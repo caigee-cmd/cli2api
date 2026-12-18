@@ -43,7 +43,10 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid_request", readErr.Error())
 		return
 	}
-	if err := json.Unmarshal(rawBody, &req); err != nil {
+	// Exclusive IR ingress: wire unmarshal + DecodeChat ClientParams overlay.
+	var err error
+	req, err = translate.ParseChat(rawBody)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}

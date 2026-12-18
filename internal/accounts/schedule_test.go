@@ -22,52 +22,54 @@ func TestNormalizeAvailableWindow(t *testing.T) {
 	}
 }
 
-func TestAccountAvailableAtDayWindow(t *testing.T) {
+func TestScheduleAvailableAtDayWindow(t *testing.T) {
 	loc := time.Local
 	at := func(h, m int) time.Time {
 		return time.Date(2026, 3, 15, h, m, 0, 0, loc)
 	}
-	if !AccountAvailableAt("", "", at(12, 0)) {
+	if !ScheduleAvailableAt(AvailabilitySchedule{}, at(12, 0)) {
 		t.Fatal("always-on")
 	}
-	if !AccountAvailableAt("09:00", "18:00", at(9, 0)) {
+	if !ScheduleAvailableAt(AvailabilitySchedule{Start: "09:00", End: "18:00"}, at(9, 0)) {
 		t.Fatal("start inclusive")
 	}
-	if AccountAvailableAt("09:00", "18:00", at(18, 0)) {
+	if ScheduleAvailableAt(AvailabilitySchedule{Start: "09:00", End: "18:00"}, at(18, 0)) {
 		t.Fatal("end exclusive")
 	}
-	if AccountAvailableAt("09:00", "18:00", at(8, 59)) {
+	if ScheduleAvailableAt(AvailabilitySchedule{Start: "09:00", End: "18:00"}, at(8, 59)) {
 		t.Fatal("before open")
 	}
 }
 
-func TestAccountAvailableAtOvernight(t *testing.T) {
+func TestScheduleAvailableAtOvernight(t *testing.T) {
 	loc := time.Local
 	at := func(h, m int) time.Time {
 		return time.Date(2026, 3, 15, h, m, 0, 0, loc)
 	}
-	if !AccountAvailableAt("22:00", "06:00", at(23, 0)) {
+	s := AvailabilitySchedule{Start: "22:00", End: "06:00"}
+	if !ScheduleAvailableAt(s, at(23, 0)) {
 		t.Fatal("evening")
 	}
-	if !AccountAvailableAt("22:00", "06:00", at(3, 0)) {
+	if !ScheduleAvailableAt(s, at(3, 0)) {
 		t.Fatal("early morning")
 	}
-	if AccountAvailableAt("22:00", "06:00", at(12, 0)) {
+	if ScheduleAvailableAt(s, at(12, 0)) {
 		t.Fatal("midday closed")
 	}
 }
 
-func TestNextAvailableAt(t *testing.T) {
+func TestScheduleNextOpen(t *testing.T) {
 	loc := time.Local
 	now := time.Date(2026, 3, 15, 20, 0, 0, 0, loc)
-	if !NextAvailableAt("09:00", "18:00", now).Equal(time.Date(2026, 3, 16, 9, 0, 0, 0, loc)) {
-		t.Fatalf("next morning = %v", NextAvailableAt("09:00", "18:00", now))
+	s := AvailabilitySchedule{Start: "09:00", End: "18:00"}
+	if !ScheduleNextOpen(s, now).Equal(time.Date(2026, 3, 16, 9, 0, 0, 0, loc)) {
+		t.Fatalf("next morning = %v", ScheduleNextOpen(s, now))
 	}
-	if !NextAvailableAt("", "", now).IsZero() {
+	if !ScheduleNextOpen(AvailabilitySchedule{}, now).IsZero() {
 		t.Fatal("always-on next is zero")
 	}
 	openNow := time.Date(2026, 3, 15, 10, 0, 0, 0, loc)
-	if !NextAvailableAt("09:00", "18:00", openNow).IsZero() {
+	if !ScheduleNextOpen(s, openNow).IsZero() {
 		t.Fatal("already open next is zero")
 	}
 }

@@ -38,6 +38,7 @@ type ClientParams struct {
 	MaxInputTokens        Opt[json.RawMessage]
 	Temperature           Opt[json.RawMessage]
 	TopP                  Opt[json.RawMessage]
+	TopK                  Opt[json.RawMessage]
 	Stop                  Opt[json.RawMessage]
 	Tools                 Opt[json.RawMessage]
 	ToolChoice            Opt[json.RawMessage]

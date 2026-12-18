@@ -8,9 +8,9 @@ import (
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/adapters/custom"
 	"github.com/caigee-cmd/cli2api/internal/control"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/custom"
 )
 
 func (h *Handler) HandleProviders(w http.ResponseWriter, r *http.Request) {

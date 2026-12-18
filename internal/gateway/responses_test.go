@@ -30,7 +30,7 @@ func TestRelayOpenAIStreamDoneSurvivesUsageReplacement(t *testing.T) {
 }
 
 func TestStreamLogStatusKeepsCompletedDisconnectSuccessful(t *testing.T) {
-	disconnect := &StreamRelayWriteError{err: errors.New("client closed")}
+	disconnect := newStreamWriteError(errors.New("client closed"))
 	if got := streamLogStatus(disconnect, true, true); got != accounts.RequestStatusOK {
 		t.Fatalf("completed disconnect status=%s", got)
 	}

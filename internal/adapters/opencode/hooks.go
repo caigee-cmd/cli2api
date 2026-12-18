@@ -1,9 +1,8 @@
 package opencode
 
 import (
-	"bytes"
+	"context"
 	_ "embed"
-	"encoding/json"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/core/engine"
@@ -18,6 +17,11 @@ var specYAML []byte
 
 func init() {
 	registerTransforms()
+	legacy.SetEnginePrepare(prepareViaEngine)
+}
+
+func prepareViaEngine(ctx context.Context, body map[string]any) bool {
+	return engine.ApplyOutboundMap(ctx, "opencode", body, TransformIDs(), legacy.PrepareBody)
 }
 
 func Spec() (providerspec.Spec, error) {
@@ -37,31 +41,7 @@ func Hooks() providerspec.Hooks {
 }
 
 func PrepareBody(src []byte) ([]byte, []policy.TraceEntry, error) {
-	mode := engine.ForProvider("opencode")
-	if mode == engine.ModeLegacy {
-		return legacy.PrepareBody(src), nil, nil
-	}
-	out, trace, err := policy.ApplyJSON(src, TransformIDs())
-	if err != nil {
-		return legacy.PrepareBody(src), nil, err
-	}
-	if mode == engine.ModeV2 {
-		return out, trace, nil
-	}
-	legacyOut := legacy.PrepareBody(src)
-	_ = engine.DiffBodies("opencode", legacyOut, out)
-	if !bytes.Equal(compactJSON(out), compactJSON(legacyOut)) {
-		return legacyOut, trace, nil
-	}
-	return out, trace, nil
-}
-
-func compactJSON(b []byte) []byte {
-	var buf bytes.Buffer
-	if json.Compact(&buf, b) != nil {
-		return b
-	}
-	return buf.Bytes()
+	return engine.ApplyOutboundJSON(context.Background(), "opencode", src, TransformIDs(), legacy.PrepareBody)
 }
 
 func registerTransforms() {

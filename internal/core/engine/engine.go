@@ -1,15 +1,15 @@
-// Package engine selects legacy | shadow | v2 per request (W11 / W20).
+// Package engine owns request-scoped helpers for Spec+Hooks prepare.
+// CLI2API_ENGINE is retained as a no-op env for old deploy files; prepare and
+// route final pick are exclusive (no shadow DiffBodies / [route-shadow]).
 package engine
 
 import (
-	"hash/fnv"
 	"os"
-	"strconv"
 	"strings"
 	"sync/atomic"
 )
 
-// Mode is the process/request engine.
+// Mode is retained for API compatibility with older call sites and tests.
 type Mode string
 
 const (
@@ -24,78 +24,33 @@ func init() {
 	Refresh()
 }
 
-// Refresh re-reads CLI2API_ENGINE.
+// Refresh re-reads CLI2API_ENGINE but does not change runtime behavior —
+// Select / Global / ForProvider always resolve to ModeV2.
 func Refresh() {
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv("CLI2API_ENGINE")))
 	switch Mode(raw) {
-	case ModeShadow, ModeV2:
+	case ModeShadow, ModeV2, ModeLegacy:
 		global.Store(Mode(raw))
 	default:
 		global.Store(ModeLegacy)
 	}
 }
 
-// Global returns the process default mode.
+// Global always returns ModeV2 (exclusive Spec+Hooks / SelectStateful era).
 func Global() Mode {
-	if v := global.Load(); v != nil {
-		return v.(Mode)
-	}
-	return ModeLegacy
+	_ = global.Load()
+	return ModeV2
 }
 
-// ForProvider applies CLI2API_ENGINE_<PROVIDER> override.
+// ForProvider always returns ModeV2. Per-provider ENGINE overrides are ignored.
 func ForProvider(provider string) Mode {
-	key := "CLI2API_ENGINE_" + strings.ToUpper(strings.TrimSpace(provider))
-	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
-	switch Mode(raw) {
-	case ModeLegacy, ModeShadow, ModeV2:
-		return Mode(raw)
-	}
-	return Global()
+	_ = provider
+	return ModeV2
 }
 
-// Select returns the engine for one request using PCT hashing when in v2 gray.
+// Select always returns ModeV2. CLI2API_ENGINE_PCT is ignored.
 func Select(provider, requestID string) Mode {
-	mode := ForProvider(provider)
-	if mode != ModeV2 && mode != ModeShadow {
-		return mode
-	}
-	pct := pctFromEnv()
-	if pct >= 100 {
-		return mode
-	}
-	if pct <= 0 {
-		return ModeLegacy
-	}
-	if hashPct(requestID) < pct {
-		return mode
-	}
-	return ModeLegacy
-}
-
-func pctFromEnv() int {
-	raw := strings.TrimSpace(os.Getenv("CLI2API_ENGINE_PCT"))
-	if raw == "" {
-		if Global() == ModeV2 || Global() == ModeShadow {
-			return 100
-		}
-		return 0
-	}
-	n, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0
-	}
-	if n < 0 {
-		return 0
-	}
-	if n > 100 {
-		return 100
-	}
-	return n
-}
-
-func hashPct(requestID string) int {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(requestID))
-	return int(h.Sum32() % 100)
+	_ = provider
+	_ = requestID
+	return ModeV2
 }

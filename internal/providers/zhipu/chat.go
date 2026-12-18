@@ -65,6 +65,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	payload = applyEnginePrepare(ctx, payload)
 	base, err := credential.ChatBase()
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err

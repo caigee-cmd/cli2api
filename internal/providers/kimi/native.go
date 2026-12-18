@@ -56,6 +56,7 @@ func (c *Client) chatRaw(ctx context.Context, accountID string, raw json.RawMess
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	payload = applyEnginePrepare(ctx, payload)
 	resp, err := c.postChat(ctx, accountID, credential, payload)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err

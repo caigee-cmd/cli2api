@@ -213,6 +213,12 @@ func normalizeAggregationModel(provider, region, model string) string {
 	return model
 }
 
+// NormalizeAggregationMembers validates and canonicalizes aggregation members
+// for CollectPipeline / store writes.
+func NormalizeAggregationMembers(members []AggregationMember) ([]AggregationMember, error) {
+	return normalizeAggregationMembers(members)
+}
+
 func normalizeAggregationMembers(members []AggregationMember) ([]AggregationMember, error) {
 	if len(members) == 0 {
 		return nil, fmt.Errorf("aggregation requires at least one member")

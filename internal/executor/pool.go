@@ -325,13 +325,6 @@ func autoAccountModelID(item Item, publicModel string) string {
 	return strings.TrimSpace(publicModel)
 }
 
-// ItemHasModel reports whether this account can serve publicModel on a live
-// pick. Cooling empty-catalog accounts fail closed here so they do not occupy
-// the route just because a catalog fetch failed.
-func ItemHasModel(item Item, publicModel string) bool {
-	return itemHasModel(item, publicModel)
-}
-
 // ItemCouldServeModel reports whether this account belongs on a model route at
 // all, including cooling unknown-catalog accounts. Sticky routing uses this so
 // a bound cooling account still pins provider/region before PickRoute escapes.
@@ -557,6 +550,9 @@ type Pool struct {
 	circuitCounts map[string]circuitCounter
 	// adaptive holds per-account live health for RoutingStrategyAdaptive.
 	adaptive map[string]*adaptiveSample
+	// lastAdaptiveRoll is the [0,1) draw from the most recent adaptive /
+	// SelectStateful pick under p.mu (replayable AdaptivePickWeighted roll).
+	lastAdaptiveRoll float64
 	// stateCounter is the monotonic source for Item.StateVersion. Bumped
 	// under p.mu on every persistable mutation, so the version stamped onto
 	// a snapshot reflects its true production order even though the observer
@@ -768,7 +764,9 @@ func (p *Pool) Counts() PoolCounts {
 	now := time.Now()
 	out := PoolCounts{Items: len(p.items)}
 	for _, item := range p.items {
-		if itemReady(item) {
+		// Match chat routing: outside the daily availability window does not
+		// count as ready even when the runtime itself is healthy.
+		if itemReady(item) && itemScheduleOpen(item, now) {
 			out.Ready++
 		}
 		if item.Hot != nil && *item.Hot {
@@ -1217,6 +1215,12 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 	}
 	p.routeCand = cand
 	// All strategies pick from candidate indices — no per-request []Item materialize.
+	if useCoreRouteLive(strategy) {
+		picked := p.pickViaCoreLocked(items, cand, q, strategy, key)
+		p.lastPicked[key] = picked.ID
+		p.lastRegion[key] = itemRegion(picked)
+		return picked, true
+	}
 	if strategy == AggregationStrategyPriority && q.PriorityResolver != nil {
 		// Canvas priority defines strict tiers. cand is sorted by
 		// (priority asc, id asc), so the highest-priority ready tier is the
@@ -2524,7 +2528,7 @@ func (p *Pool) Snapshot() []map[string]any {
 	now := time.Now()
 	out := make([]map[string]any, 0, len(p.items))
 	for _, item := range p.items {
-		ready := !itemDown(item, now)
+		ready := !itemDown(item, now) && itemScheduleOpen(item, now)
 		if item.Ready != nil {
 			ready = *item.Ready && ready
 		}

@@ -21,9 +21,12 @@ var reasoningLevels = map[string]string{
 	"ultra":      "max",
 }
 
+// reasoningLevelReplacer folds spaces out and "_" onto "-" for level aliases.
+var reasoningLevelReplacer = strings.NewReplacer(" ", "", "_", "-")
+
 func NormalizeReasoningLevel(raw string) string {
 	key := strings.ToLower(strings.TrimSpace(raw))
-	key = strings.NewReplacer(" ", "", "_", "-").Replace(key)
+	key = reasoningLevelReplacer.Replace(key)
 	if mapped, ok := reasoningLevels[key]; ok {
 		return mapped
 	}

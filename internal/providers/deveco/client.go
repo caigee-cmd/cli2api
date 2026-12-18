@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface the adapter needs. It matches the SQLite
@@ -43,8 +43,6 @@ type Client struct {
 
 	// baseURL is the DevEco origin; tests replace it with an httptest server.
 	baseURL string
-
-	transports proxyutil.TransportCache
 
 	mu       sync.Mutex
 	logins   map[string]*pendingLogin
@@ -138,15 +136,7 @@ func (c *Client) httpClientFor(ctx context.Context, account accounts.Account) (*
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
-	if err != nil {
-		return nil, err
-	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return transport.Default().ClientWithBase(c.http, rawProxy)
 }
 
 func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client, error) {

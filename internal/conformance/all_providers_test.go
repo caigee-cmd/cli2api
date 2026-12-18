@@ -38,7 +38,7 @@ type adapterSurface struct {
 	identity func() *providerspec.IdentityContract
 }
 
-func TestAllTwentyProvidersConformanceFixture(t *testing.T) {
+func TestAllProvidersConformanceFixture(t *testing.T) {
 	adapters := []adapterSurface{
 		{"workbuddy", adapterwb.Spec, adapterwb.TransformIDs, adapterwb.PrepareBody, nil},
 		{"custom", adaptercustom.Spec, adaptercustom.TransformIDs, adaptercustom.PrepareBody, adaptercustom.Identity},

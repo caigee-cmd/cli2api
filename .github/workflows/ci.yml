@@ -98,6 +98,8 @@ jobs:
         working-directory: frontend
       - run: npm run lint
         working-directory: frontend
+      - run: npm test
+        working-directory: frontend
       - name: Build and sync embedded console assets
         run: npm run sync
         working-directory: frontend

@@ -227,7 +227,7 @@ func (c *Client) doSingleChat(ctx context.Context, accountID string, bundle chat
 		}
 		return nil, providers.ResolvedChat{}, &providers.Error{Kind: accounts.KindUnavailable, Status: http.StatusBadGateway, Message: "deveco upstream error"}
 	}
-	resp.Body = c.wrapExitQueue(resp.Body, accountID, bundle, release)
+	resp.Body = wrapOverflowSSE(c.wrapExitQueue(resp.Body, accountID, bundle, release))
 	return resp, providers.ResolvedChat{ReasoningLevel: bundle.level}, nil
 }
 
@@ -357,6 +357,17 @@ func collectChatOutcome(r io.Reader, model string) (providers.ChatOutcome, error
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" || data == "[DONE]" {
 			continue
+		}
+		if overflowPayloadMaybe(data) {
+			var payload map[string]any
+			if json.Unmarshal([]byte(data), &payload) == nil {
+				if normalized := normalizeContextOverflowPayload(payload); normalized != nil {
+					return providers.ChatOutcome{}, &providers.Error{
+						Kind: accounts.KindInvalidRequest, Status: http.StatusBadRequest,
+						Code: "context_length_exceeded", Message: overflowMessage(payload),
+					}
+				}
+			}
 		}
 		var chunk struct {
 			Choices []struct {

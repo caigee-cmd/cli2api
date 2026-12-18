@@ -1,7 +1,8 @@
 import type { AccountQuota, AccountQuotaWindow, Overview } from '@/api/types'
+import { accountScheduleClosed } from '@/lib/schedule'
 
 export type AccountRow = NonNullable<Overview['accounts']>[number]
-export type AccountState = 'disabled' | 'quota_exhausted' | 'cooling' | 'hot' | 'ready' | 'login' | 'loading' | 'starting' | 'unavailable' | 'dead' | 'auth_failed'
+export type AccountState = 'disabled' | 'quota_exhausted' | 'cooling' | 'scheduled' | 'hot' | 'ready' | 'login' | 'loading' | 'starting' | 'unavailable' | 'dead' | 'auth_failed'
 export type QuotaTone = 'ok' | 'warn' | 'danger'
 
 export function cooldownLabel(until?: string | null) {
@@ -48,6 +49,8 @@ export function accountState(account: AccountRow): AccountState {
   if (account.status === 'quota_exhausted' || account.quota?.exceeded) return 'quota_exhausted'
   const cooling = accountCooldownParts(account)
   if (account.status === 'cooling' || cooling.any || cooling.upstream || cooling.gateway) return 'cooling'
+  // Outside the daily / weekday window: still enabled, not routable for chat.
+  if (accountScheduleClosed(account)) return 'scheduled'
   if (account.status === 'dead' || account.runtime_state === 'dead') return 'dead'
   if (account.status === 'auth_failed' || account.runtime_state === 'auth_failed') return 'auth_failed'
   if (account.status === 'login_required') return 'login'
@@ -89,6 +92,7 @@ export function runtimeSegments(state: AccountState) {
   if (state === 'hot') return 12
   if (state === 'ready') return 9
   if (state === 'cooling') return 5
+  if (state === 'scheduled') return 4
   if (state === 'login') return 3
   if (state === 'loading') return 6
   if (state === 'starting') return 6
@@ -100,7 +104,7 @@ export function runtimeSegments(state: AccountState) {
 
 export function runtimeTone(state: AccountState): 'ok' | 'warn' | 'danger' | 'muted' {
   if (state === 'hot' || state === 'ready') return 'ok'
-  if (state === 'cooling' || state === 'quota_exhausted') return 'warn'
+  if (state === 'cooling' || state === 'quota_exhausted' || state === 'scheduled') return 'warn'
   if (state === 'loading' || state === 'starting') return 'warn'
   if (state === 'auth_failed' || state === 'unavailable' || state === 'dead') return 'danger'
   if (state === 'login') return 'danger'

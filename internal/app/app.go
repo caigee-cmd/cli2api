@@ -13,33 +13,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/adapters"
 	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/buildinfo"
 	"github.com/caigee-cmd/cli2api/internal/config"
 	appconsole "github.com/caigee-cmd/cli2api/internal/console"
 	appsvc "github.com/caigee-cmd/cli2api/internal/control"
+	coreregistry "github.com/caigee-cmd/cli2api/internal/core/registry"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	apigateway "github.com/caigee-cmd/cli2api/internal/gateway"
 	applogs "github.com/caigee-cmd/cli2api/internal/logs"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/codearts"
-	"github.com/caigee-cmd/cli2api/internal/providers/codex"
-	"github.com/caigee-cmd/cli2api/internal/providers/command"
-	"github.com/caigee-cmd/cli2api/internal/providers/custom"
-	"github.com/caigee-cmd/cli2api/internal/providers/deveco"
-	"github.com/caigee-cmd/cli2api/internal/providers/devin"
-	"github.com/caigee-cmd/cli2api/internal/providers/doubaowork"
-	"github.com/caigee-cmd/cli2api/internal/providers/freemilk"
-	"github.com/caigee-cmd/cli2api/internal/providers/kimi"
-	"github.com/caigee-cmd/cli2api/internal/providers/kiro"
-	"github.com/caigee-cmd/cli2api/internal/providers/meta"
-	"github.com/caigee-cmd/cli2api/internal/providers/minimaxcode"
-	"github.com/caigee-cmd/cli2api/internal/providers/opencode"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
-	"github.com/caigee-cmd/cli2api/internal/providers/qwenwork"
-	"github.com/caigee-cmd/cli2api/internal/providers/trae"
-	"github.com/caigee-cmd/cli2api/internal/providers/workbuddy"
-	"github.com/caigee-cmd/cli2api/internal/providers/zhipu"
 	accountruntime "github.com/caigee-cmd/cli2api/internal/runtime"
 	httpserver "github.com/caigee-cmd/cli2api/internal/server"
 	sqlstore "github.com/caigee-cmd/cli2api/internal/store"
@@ -57,6 +41,7 @@ type App struct {
 	Manager                *accountruntime.Manager
 	Control                *appsvc.Services
 	Providers              *providers.Registry
+	SpecRegistry           *coreregistry.Registry
 	Recorder               *applogs.RequestRecorder
 	Ring                   *applogs.Ring
 	stopLogs               chan struct{}
@@ -145,44 +130,29 @@ func New(cfg config.Config) *App {
 	pool.SetAggregationStrategyOverride(aggregationStrategyOverride)
 	pool.SetDefaultCreditFloor(cfg.CreditFloor)
 	pool.SetDefaultPercentFloor(cfg.PercentFloor)
-	providerReg := providers.NewRegistry()
-	workbuddyClient := workbuddy.NewClient(store)
-	providerReg.Register(workbuddyClient.Adapter())
-	providerReg.Register(trae.NewClient(store).Adapter())
-	providerReg.Register(devin.NewClient(store).Adapter())
-	providerReg.Register(command.NewClient(store).Adapter())
-	providerReg.Register(codex.NewClient(store).Adapter())
-	providerReg.Register(zhipu.NewClient(store).Adapter())
-	providerReg.Register(qwenwork.NewClient(store).Adapter())
-	providerReg.Register(kimi.NewClient(store).Adapter())
-	providerReg.Register(minimaxcode.NewClient(store).Adapter())
-	providerReg.Register(codearts.NewClient(store).Adapter())
-	providerReg.Register(kiro.NewClient(store).Adapter())
-	providerReg.Register(meta.NewClient(store).Adapter())
-	providerReg.Register(doubaowork.NewClient(store).Adapter())
-	providerReg.Register(opencode.NewClient(store).Adapter())
-	providerReg.Register(custom.NewClient(store).Adapter())
-	providerReg.Register(freemilk.NewClient(store).Adapter())
-	providerReg.Register(deveco.NewClient(store).Adapter())
-	qoderClient := qoder.NewClient()
-	qoderClient.Bind(manager.AccountURL, manager.ProxyAPIKey)
-	qoderClient.SetDirect(qoder.NewDirect(store, func(ctx context.Context, accountID string) (string, error) {
+	// Load Spec+Hooks builtins first so adapter init installs engine prepare
+	// seams before any chat request. Default ENGINE=legacy keeps behavior.
+	specReg := coreregistry.New()
+	if err := adapters.LoadBuiltins(specReg); err != nil {
+		panic(err)
+	}
+	regionOf := func(ctx context.Context, accountID string) (string, error) {
 		account, err := store.Get(ctx, accountID)
 		if err != nil {
 			return "", err
 		}
 		return account.ProviderRegion, nil
-	}))
-	qoderClient.SetPATStore(store, func(ctx context.Context, accountID string) (string, error) {
-		account, err := store.Get(ctx, accountID)
-		if err != nil {
-			return "", err
-		}
-		return account.ProviderRegion, nil
+	}
+	built := adapters.RegisterProviders(store, adapters.QoderWire{
+		Locate:   manager.AccountURL,
+		ProxyKey: manager.ProxyAPIKey,
+		RegionOf: regionOf,
+		PATStore: store,
+		Direct:   adapters.NewQoderDirect(store, regionOf),
 	})
-	providerReg.Register(qoderClient.Adapter())
+	providerReg := built.Registry
 	manager.SetProviders(providerReg)
-	manager.SetWorkBuddy(workbuddyClient)
+	manager.SetWorkBuddy(built.WorkBuddy)
 	go func() {
 		// Startup refresh is best-effort; per-account failures are recorded
 		// inside RefreshAll and surfaced through account health.
@@ -210,16 +180,17 @@ func New(cfg config.Config) *App {
 	// (defaults to PersonalReliabilitySettings on first boot).
 	chatExecutor.ApplyReliabilitySettings(reliabilitySettings)
 	a := &App{
-		Cfg:       cfg,
-		Auth:      auth.NewVerifier(proxyAPIKey, store),
-		Executor:  chatExecutor,
-		Pool:      pool,
-		Manager:   manager,
-		Control:   appsvc.New(manager),
-		Providers: providerReg,
-		Recorder:  recorder,
-		Ring:      ring,
-		stopLogs:  stopLogs,
+		Cfg:          cfg,
+		Auth:         auth.NewVerifier(proxyAPIKey, store),
+		Executor:     chatExecutor,
+		Pool:         pool,
+		Manager:      manager,
+		Control:      appsvc.New(manager),
+		Providers:    providerReg,
+		SpecRegistry: specReg,
+		Recorder:     recorder,
+		Ring:         ring,
+		stopLogs:     stopLogs,
 	}
 	a.CrossProviderModelPool.Store(crossProviderModelPool)
 	a.Control.Catalog = appsvc.NewCatalog(a.accountCatalogSnapshot, a.refreshCatalogL0, a.Pool.CatalogGeneration)

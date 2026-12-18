@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // BaseURL is the Doubao Work origin. The desktop/menu/chat endpoints all live
@@ -45,9 +45,8 @@ type catalogCache struct {
 // Client is the in-process Doubao Work adapter. One client serves every
 // account; per-account session state and catalogs stay keyed by account id.
 type Client struct {
-	store      Store
-	http       *http.Client
-	transports proxyutil.TransportCache
+	store Store
+	http  *http.Client
 
 	baseURL string
 
@@ -134,15 +133,7 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
-	if err != nil {
-		return nil, err
-	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return transport.Default().ClientWithBase(c.http, rawProxy)
 }
 
 // Probe verifies the stored Cookie can read its own identity. It is used for

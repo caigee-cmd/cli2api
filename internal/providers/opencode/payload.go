@@ -1,11 +1,13 @@
 package opencode
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
 	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -73,7 +75,20 @@ func buildChatBody(req translate.ChatRequest, model string) ([]byte, error) {
 	if effort := wireRaw(req.ReasoningEffort); len(effort) > 0 && !rawStringEqualFold(effort, "none") {
 		wire.ReasoningEffort = effort
 	}
-	return json.Marshal(wire)
+	out, err := json.Marshal(wire)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func applyEnginePrepare(ctx context.Context, payload []byte) []byte {
+	return engine.MaybePrepareJSON(ctx, "opencode", payload, func(m map[string]any) bool {
+		if fn := loadEnginePrepare(); fn != nil {
+			return fn(ctx, m)
+		}
+		return false
+	})
 }
 
 func wireRaw(raw json.RawMessage) json.RawMessage {
@@ -109,6 +124,15 @@ func PrepareBody(src []byte) []byte {
 	if err := json.Unmarshal(src, &obj); err != nil {
 		return src
 	}
+	prepareBodyObjLegacy(obj)
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return src
+	}
+	return out
+}
+
+func prepareBodyObjLegacy(obj map[string]any) {
 	translate.SanitizeOpenAIWireMessages(obj)
 	policy.ForceStreamTrue("opencode", obj)
 	if msgs, ok := obj["messages"].([]any); ok {
@@ -123,11 +147,6 @@ func PrepareBody(src []byte) []byte {
 			}
 		}
 	}
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return src
-	}
-	return out
 }
 
 func buildAnthropicBody(req translate.ChatRequest, model string) ([]byte, error) {

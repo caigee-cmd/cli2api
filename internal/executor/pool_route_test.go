@@ -3,6 +3,8 @@ package executor
 import (
 	"testing"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 )
 
 func TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect(t *testing.T) {
@@ -105,29 +107,29 @@ func TestNormalizeProviderRegionAndAllowlist(t *testing.T) {
 	if got := NormalizeRegion(""); got != "global" {
 		t.Fatalf("empty region = %q", got)
 	}
-	if !ProviderAllowed("", []string{"qoder"}) {
+	if !accounts.ProviderAllowed("", []string{"qoder"}) {
 		t.Fatal("empty account provider must match a qoder allowlist")
 	}
-	if ProviderAllowed("trae", []string{"qoder"}) {
+	if accounts.ProviderAllowed("trae", []string{"qoder"}) {
 		t.Fatal("trae must not match a qoder allowlist")
 	}
-	if !ProviderAllowed("workbuddy", nil) {
+	if !accounts.ProviderAllowed("workbuddy", nil) {
 		t.Fatal("empty allowlist must admit every family")
 	}
-	if !ProviderAllowed("Qoder", []string{"qoder"}) || !ProviderAllowed("qoder", []string{"QODER"}) {
+	if !accounts.ProviderAllowed("Qoder", []string{"qoder"}) || !accounts.ProviderAllowed("qoder", []string{"QODER"}) {
 		t.Fatal("provider allowlists must match case-insensitively")
 	}
 
 	ready := Item{ID: "a", Models: []string{"hy3"}, ProvenModels: []string{"glm-5.2"}}
-	if !ItemHasModel(ready, "glm-5.2") {
-		t.Fatal("proven models must satisfy ItemHasModel")
+	if !itemHasModel(ready, "glm-5.2") {
+		t.Fatal("proven models must satisfy itemHasModel")
 	}
-	if ItemHasModel(Item{ID: "b", Models: []string{"hy3"}}, "glm-5.2") {
-		t.Fatal("catalog without the model must fail ItemHasModel")
+	if itemHasModel(Item{ID: "b", Models: []string{"hy3"}}, "glm-5.2") {
+		t.Fatal("catalog without the model must fail itemHasModel")
 	}
 	coolingUnknown := Item{ID: "c", DownUntil: time.Now().Add(time.Hour)}
-	if ItemHasModel(coolingUnknown, "glm-5.2") {
-		t.Fatal("cooling empty catalog must fail ItemHasModel")
+	if itemHasModel(coolingUnknown, "glm-5.2") {
+		t.Fatal("cooling empty catalog must fail itemHasModel")
 	}
 	if !ItemCouldServeModel(coolingUnknown, "glm-5.2") {
 		t.Fatal("cooling empty catalog must still belong on the model route")

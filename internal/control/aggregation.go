@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/route"
 )
 
 // ErrAggregationNotFound is re-exported for the console layer's convenience;
@@ -176,7 +177,7 @@ func (a *Aggregations) bindPipeline(ctx context.Context, document *string, membe
 	for _, agg := range list {
 		catalog[agg.ID] = agg
 	}
-	canonical, collected, err := accounts.CollectPipeline(id, *document, catalog)
+	canonical, collected, err := route.CollectPipeline(id, *document, catalog)
 	if err != nil {
 		return operationError("invalid_request", err.Error())
 	}

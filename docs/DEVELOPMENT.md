@@ -6,7 +6,7 @@ status: canonical
 read-when: 本地构建 / 跑测试 / 发布维护者版本时
 summary: 本地构建与校验命令，以及维护者发布流程（workflow_dispatch、unreleased fragments、归档 PR）。
 related: [CONTRIBUTING.md, docs/ARCHITECTURE_SUMMARY.md]
-last-updated: 2026-09-19
+last-updated: 2026-12-18
 ---
 
 # Development
@@ -25,16 +25,35 @@ Go `1.25.6+`, Node.js `22+`, npm, and Docker for container development.
 # Go API
 go test ./internal/app -run 'TestImportConstraints|TestDutyBoundaries' -count=1
 go test ./...
-go test -race ./...
+go test -race ./...   # needs gcc on PATH (Windows: winget WinLibs; bin often under %LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.*/mingw64/bin)
 go vet ./...
+staticcheck ./...     # expect clean
+# deadcode from cmd/server roots lists adapters/api facade hooks by design — docs/deadcode-allowlist.md
+
+# Hot-path benches (routing + prepare; keep when changing CanonicalModelID / PickRoute / engine prepare)
+go test ./internal/executor -bench=BenchmarkPickRoute -benchmem -count=1
+go test ./internal/core/route -bench=BenchmarkSelect -benchmem -count=1
+go test ./internal/accounts -bench='BenchmarkCanonicalModelID|BenchmarkNormalizeModelName' -benchmem -count=1
+go test ./internal/adapters/workbuddy -bench=BenchmarkPrepareBodyObj -benchmem -count=1
+
+# Reference numbers (windows/amd64, i5-12500, 2026-12-18 local run; re-measure after hot-path edits):
+#   BenchmarkPickRouteRoundRobin     ~60 µs/op   ~19 KB    8 allocs
+#   BenchmarkSelectWRR               ~2.3 µs/op  ~5 KB    4 allocs
+#   BenchmarkCanonicalModelID        ~102 ns/op  72 B     3 allocs
+#   BenchmarkPrepareBodyObjV2        ~3.2 µs/op  ~3.9 KB  30 allocs
+
+# Local pprof archive (gitignored): docs/PERF.md → artifacts/perf/
+# CLI2API_ENGINE is a no-op ModeV2 env: docs/MIGRATION.md
+# codec/legacy removed (W22); remaining checklist: docs/v2-delete-checklist.md
 
 # Qoder child runtime
 (cd worker && npm ci && npm test)
 
 # Console
-(cd frontend && npm ci && npm run build && npm run lint)
+(cd frontend && npm ci && npm test && npm run build && npm run lint)
 git diff --check
 ```
+
 
 After frontend changes, run `npm run sync` to update the static assets embedded by Go:
 

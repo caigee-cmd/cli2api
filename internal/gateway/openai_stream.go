@@ -3,7 +3,6 @@ package gateway
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -15,69 +14,6 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
-const maxSSELineSize = 16 * 1024 * 1024
-
-type StreamFlushWriter struct {
-	W http.ResponseWriter
-	F http.Flusher
-}
-
-func (w StreamFlushWriter) Write(data []byte) (int, error) {
-	n, err := w.W.Write(data)
-	if n > 0 {
-		w.F.Flush()
-	}
-	return n, err
-}
-
-type StreamRelayStats struct {
-	PromptTokens     *int
-	CompletionTokens *int
-	CacheReadTokens  *int
-	CacheWriteTokens *int
-	CachedTokens     *int
-	ReasoningTokens  *int
-	UsageSource      string
-	Credits          *float64
-	ConsumedCredits  *float64
-	Model            string
-	FinishReason     string
-	FirstTokenAt     *time.Time
-	SSEEventCount    int
-	BytesRead        int64
-	LastEvent        string
-	SawDone          bool
-}
-
-type countingReader struct {
-	reader io.Reader
-	bytes  int64
-}
-
-func (r *countingReader) Read(p []byte) (int, error) {
-	n, err := r.reader.Read(p)
-	r.bytes += int64(n)
-	return n, err
-}
-
-type StreamRelayWriteError struct {
-	err error
-}
-
-func (e *StreamRelayWriteError) Error() string {
-	if e == nil || e.err == nil {
-		return "stream write error"
-	}
-	return "stream write error: " + e.err.Error()
-}
-
-func (e *StreamRelayWriteError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.err
-}
-
 func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelayStats, returnErr error) {
 	return RelayOpenAIStreamWithToolNames(w, body, nil)
 }
@@ -86,8 +22,8 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 // function-name restore map. Upstream receives portable names; the client must
 // see the names it declared.
 func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolNames map[string]string) (stats StreamRelayStats, returnErr error) {
-	countedBody := &countingReader{reader: body}
-	defer func() { stats.BytesRead = countedBody.bytes }()
+	countedBody := &countingReader{Reader: body}
+	defer func() { stats.BytesRead = countedBody.Bytes() }()
 	var writer io.Writer = w
 	if flusher, ok := w.(http.Flusher); ok {
 		writer = StreamFlushWriter{W: w, F: flusher}
@@ -119,7 +55,7 @@ func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolN
 				continue
 			}
 			if _, err := io.WriteString(writer, "data: "+string(encoded)+"\n\n"); err != nil {
-				return &StreamRelayWriteError{err: err}
+				return newStreamWriteError(err)
 			}
 		}
 		return nil
@@ -224,7 +160,7 @@ func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolN
 			}
 		}
 		if _, err := io.WriteString(writer, strings.Join(lines, "\n")+"\n\n"); err != nil {
-			return &StreamRelayWriteError{err: err}
+			return newStreamWriteError(err)
 		}
 		frame = nil
 		return nil
@@ -264,7 +200,7 @@ func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolN
 				return stats, err
 			}
 			if _, err := io.WriteString(writer, "data: [DONE]\n\n"); err != nil {
-				return stats, &StreamRelayWriteError{err: err}
+				return stats, newStreamWriteError(err)
 			}
 			return stats, nil
 		}
@@ -346,29 +282,9 @@ func writeStructuredStreamError(writer io.Writer, err error) error {
 		return marshalErr
 	}
 	if _, writeErr := io.WriteString(writer, "data: "+string(payload)+"\n\n"); writeErr != nil {
-		return &StreamRelayWriteError{err: writeErr}
+		return newStreamWriteError(writeErr)
 	}
 	return nil
-}
-
-func parseSSEFrame(lines []string) (eventName, data string) {
-	eventName = "message"
-	dataLines := make([]string, 0, len(lines))
-	for _, line := range lines {
-		line = strings.TrimSuffix(line, "\r")
-		if strings.HasPrefix(line, "event:") {
-			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			if eventName == "" {
-				eventName = "message"
-			}
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			value := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
-			dataLines = append(dataLines, value)
-		}
-	}
-	return eventName, strings.Join(dataLines, "\n")
 }
 
 func classifyStreamSSEError(eventName, data string) error {
@@ -487,147 +403,4 @@ func streamErrorStatus(raw string) int {
 			return 0
 		}
 	}
-}
-
-func IsStreamClientDisconnect(err error) bool {
-	var writeErr *StreamRelayWriteError
-	return errors.As(err, &writeErr)
-}
-
-func SSEDeltaFinishReason(line string) string {
-	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-	if payload == "" || payload == "[DONE]" {
-		return ""
-	}
-	var parsed struct {
-		Choices []struct {
-			FinishReason string `json:"finish_reason"`
-		} `json:"choices"`
-	}
-	if json.Unmarshal([]byte(payload), &parsed) != nil || len(parsed.Choices) == 0 {
-		return ""
-	}
-	return parsed.Choices[0].FinishReason
-}
-
-func SSEDeltaHasToken(line string) bool {
-	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-	if payload == "" || payload == "[DONE]" {
-		return false
-	}
-	var parsed struct {
-		Choices []struct {
-			Delta struct {
-				Content          json.RawMessage `json:"content"`
-				ReasoningContent json.RawMessage `json:"reasoning_content"`
-				ToolCalls        json.RawMessage `json:"tool_calls"`
-			} `json:"delta"`
-		} `json:"choices"`
-	}
-	if json.Unmarshal([]byte(payload), &parsed) != nil || len(parsed.Choices) == 0 {
-		return false
-	}
-	delta := parsed.Choices[0].Delta
-	return jsonHasText(delta.Content) || jsonHasText(delta.ReasoningContent) || jsonHasArray(delta.ToolCalls)
-}
-
-func jsonHasText(raw json.RawMessage) bool {
-	if len(raw) == 0 || string(raw) == "null" {
-		return false
-	}
-	var text string
-	if json.Unmarshal(raw, &text) == nil {
-		return strings.TrimSpace(text) != ""
-	}
-	var parts []any
-	if json.Unmarshal(raw, &parts) == nil {
-		return len(parts) > 0
-	}
-	return true
-}
-
-func jsonHasArray(raw json.RawMessage) bool {
-	if len(raw) == 0 || string(raw) == "null" {
-		return false
-	}
-	var parts []any
-	if json.Unmarshal(raw, &parts) != nil {
-		return false
-	}
-	return len(parts) > 0
-}
-
-func firstInt(values ...*int) *int {
-	for _, value := range values {
-		if value != nil {
-			return value
-		}
-	}
-	return nil
-}
-
-func ParseStreamUsageLine(line string) (StreamRelayStats, bool) {
-	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-	if payload == "" || payload == "[DONE]" {
-		return StreamRelayStats{}, false
-	}
-	var parsed struct {
-		Model string `json:"model"`
-		Usage *struct {
-			PromptTokens             *int     `json:"prompt_tokens"`
-			CompletionTokens         *int     `json:"completion_tokens"`
-			CacheReadTokens          *int     `json:"cache_read_tokens"`
-			CacheReadInputTokens     *int     `json:"cache_read_input_tokens"`
-			CachedTokens             *int     `json:"cached_tokens"`
-			CachedContentTokenCount  *int     `json:"cached_content_token_count"`
-			CacheWriteTokens         *int     `json:"cache_write_tokens"`
-			CacheCreationInputTokens *int     `json:"cache_creation_input_tokens"`
-			PromptCacheHitTokens     *int     `json:"prompt_cache_hit_tokens"`
-			Source                   string   `json:"source"`
-			Credits                  *float64 `json:"credits"`
-			Credit                   *float64 `json:"credit"`
-			PromptDetails            struct {
-				CachedTokens *int `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-			InputDetails struct {
-				CachedTokens     *int `json:"cached_tokens"`
-				CacheWriteTokens *int `json:"cache_write_tokens"`
-			} `json:"input_tokens_details"`
-			OutputDetails struct {
-				ReasoningTokens *int `json:"reasoning_tokens"`
-			} `json:"output_tokens_details"`
-		} `json:"usage"`
-	}
-	if err := json.Unmarshal([]byte(payload), &parsed); err != nil || parsed.Usage == nil {
-		return StreamRelayStats{}, false
-	}
-	credits := parsed.Usage.Credits
-	if credits == nil {
-		credits = parsed.Usage.Credit
-	}
-	cacheRead := firstInt(
-		parsed.Usage.CacheReadTokens,
-		parsed.Usage.CacheReadInputTokens,
-		parsed.Usage.PromptDetails.CachedTokens,
-		parsed.Usage.InputDetails.CachedTokens,
-		parsed.Usage.PromptCacheHitTokens,
-		parsed.Usage.CachedTokens,
-		parsed.Usage.CachedContentTokenCount,
-	)
-	cacheWrite := firstInt(parsed.Usage.CacheWriteTokens, parsed.Usage.CacheCreationInputTokens, parsed.Usage.InputDetails.CacheWriteTokens)
-	cachedTokens := firstInt(parsed.Usage.PromptDetails.CachedTokens, parsed.Usage.InputDetails.CachedTokens, cacheRead)
-	// Pass-through: do not invent usage source "upstream"/"estimate" when the
-	// upstream chunk omitted source (or carried an empty usage object).
-	source := strings.TrimSpace(parsed.Usage.Source)
-	return StreamRelayStats{
-		PromptTokens:     parsed.Usage.PromptTokens,
-		CompletionTokens: parsed.Usage.CompletionTokens,
-		CacheReadTokens:  cacheRead,
-		CacheWriteTokens: cacheWrite,
-		CachedTokens:     cachedTokens,
-		ReasoningTokens:  parsed.Usage.OutputDetails.ReasoningTokens,
-		UsageSource:      source,
-		Credits:          credits,
-		Model:            parsed.Model,
-	}, true
 }

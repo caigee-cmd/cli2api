@@ -35,7 +35,7 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		eventName, data := parseSSEFrame(frame)
 		if _, err := io.WriteString(writer, restoreNativeFrameToolNames(frame, data, names)); err != nil {
 			frame = nil
-			return &StreamRelayWriteError{err: err}
+			return newStreamWriteError(err)
 		}
 		frame = nil
 		if classified := classifyStreamSSEError(eventName, data); classified != nil {
