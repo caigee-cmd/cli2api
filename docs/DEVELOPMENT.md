@@ -34,27 +34,41 @@ staticcheck ./...     # expect clean
 go test ./internal/executor -bench=BenchmarkPickRoute -benchmem -count=1
 go test ./internal/core/route -bench=BenchmarkSelect -benchmem -count=1
 go test ./internal/accounts -bench='BenchmarkCanonicalModelID|BenchmarkNormalizeModelName' -benchmem -count=1
-go test ./internal/adapters/workbuddy -bench=BenchmarkPrepareBodyObj -benchmem -count=1
+go test ./internal/adapters/workbuddy -bench=BenchmarkPrepareBody -benchmem -count=1
 go test ./internal/adapters/kimi -bench=BenchmarkPrepareBodyKimi -benchmem -count=1
 go test ./internal/translate -bench='BenchmarkParse|BenchmarkContentSessionSeed|BenchmarkPrefixSessionSeed' -benchmem -count=1
 go test ./internal/executor -bench='BenchmarkSessionKeyFor|BenchmarkShardKeyFor' -benchmem -count=1
 go test ./internal/gateway -bench='Benchmark(RelayOpenAIStream|AnthropicStreamConversion)' -benchmem -count=1
 
-# Reference numbers (windows/amd64, i5-12500, 2026-12-18 local run; re-measure after hot-path edits):
-#   BenchmarkPickRouteRoundRobin      ~28 µs/op   ~19 KB    8 allocs
-#   BenchmarkPickRouteAdaptive        ~29 µs/op   ~21 KB    11 allocs
-#   BenchmarkSelectWRR                ~2.5 µs/op  ~5 KB     4 allocs
-#   BenchmarkCanonicalModelID         ~110 ns/op  72 B      3 allocs (non-canonical input)
-#   BenchmarkCanonicalModelIDCanonical ~6 ns/op   0 B       0 allocs
-#   BenchmarkPrepareBodyObjV2         ~2.3 µs/op  ~3.3 KB   24 allocs
-#   BenchmarkPrepareBodyKimi          ~16 µs/op    ~7.3 KB   151 allocs (4 transforms)
-#   BenchmarkParseChat                ~46 µs/op    ~25 KB    199 allocs (20-message body)
-#   BenchmarkParseMessages            ~50 µs/op    ~16 KB    99 allocs (20-message body)
-#   BenchmarkParseResponses           ~138 µs/op   ~57 KB    133 allocs (input array, IR overlay no-op fast path)
-#   BenchmarkContentSessionSeed       ~3.1 µs/op   ~1.3 KB   10 allocs
-#   BenchmarkSessionKeyFor            ~195 ns/op   176 B     3 allocs (explicit session header)
-#   BenchmarkShardKeyFor              ~1.8 µs/op   ~840 B    11 allocs
-#   BenchmarkRelayOpenAIStream        ~1.2 ms/op   ~640 KB   9944 allocs (201 SSE events + usage + [DONE])
+# Reference numbers (windows/amd64, i5-12500, 2026-12-19 local run; re-measure after hot-path edits):
+#   BenchmarkPickRouteRoundRobin        ~27 µs/op   ~19.2 KB   8 allocs
+#   BenchmarkPickRoutePreferAccount     ~0.6 µs/op  ~704 B     1 alloc
+#   BenchmarkPickRouteWeightedRoundRobin ~30 µs/op  ~22.8 KB   13 allocs
+#   BenchmarkPickRouteAdaptive          ~30 µs/op   ~20.8 KB   11 allocs
+#   BenchmarkSelectWRR                  ~2.3 µs/op  ~5.1 KB    4 allocs
+#   BenchmarkSelectFEFO                 ~3.9 µs/op  ~9.9 KB    5 allocs
+#   BenchmarkSelectRoundRobin           ~1.5 µs/op  ~5.1 KB    4 allocs
+#   BenchmarkSelectAdaptive             ~2.0 µs/op  ~5.8 KB    7 allocs
+#   BenchmarkSelectLeastBusy            ~1.6 µs/op  ~5.1 KB    4 allocs
+#   BenchmarkCanonicalModelID           ~103 ns/op  72 B       3 allocs (non-canonical input)
+#   BenchmarkCanonicalModelIDCanonical  ~5.6 ns/op  0 B        0 allocs
+#   BenchmarkNormalizeModelName         ~10.7 ns/op 0 B        0 allocs
+#   BenchmarkPrepareBodyLegacy          ~22.5 µs/op ~13.6 KB   276 allocs
+#   BenchmarkPrepareBodyV2              ~24.2 µs/op ~15.4 KB   282 allocs
+#   BenchmarkPrepareBodyObjLegacy       ~3.2 µs/op  ~3.3 KB    24 allocs
+#   BenchmarkPrepareBodyObjV2           ~2.8 µs/op  ~3.3 KB    24 allocs
+#   BenchmarkPrepareBodyKimi            ~14 µs/op   ~7.3 KB    151 allocs (4 transforms)
+#   BenchmarkParseChat                  ~48 µs/op   ~25 KB     199 allocs (20-message body)
+#   BenchmarkParseMessages              ~48 µs/op   ~16 KB     99 allocs (20-message body)
+#   BenchmarkParseResponses             ~127 µs/op  ~57 KB     133 allocs (input array, IR overlay no-op fast path)
+#   BenchmarkContentSessionSeed         ~2.8 µs/op  ~1.3 KB    10 allocs
+#   BenchmarkPrefixSessionSeed          ~2.0 µs/op  ~1.0 KB    9 allocs
+#   BenchmarkSessionKeyFor              ~188 ns/op  176 B      3 allocs (explicit session header)
+#   BenchmarkSessionKeyForHeader        ~194 ns/op  176 B      3 allocs (header-only fast path)
+#   BenchmarkSessionKeyForContentSeed   ~2.1 µs/op  ~1.2 KB    12 allocs (content-derived key)
+#   BenchmarkShardKeyFor                ~1.5 µs/op  ~841 B     11 allocs
+#   BenchmarkRelayOpenAIStream          ~1.2 ms/op  ~643 KB    9944 allocs (201 SSE events + usage + [DONE])
+#   BenchmarkAnthropicStreamConversion  ~1.95 ms/op ~1.10 MB   16411 allocs
 
 # Local pprof archive (gitignored): docs/PERF.md → artifacts/perf/
 # CLI2API_ENGINE is a no-op ModeV2 env: docs/MIGRATION.md

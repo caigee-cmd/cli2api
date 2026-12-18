@@ -1207,3 +1207,27 @@ func TestAttemptsForHonorsRetryBudget(t *testing.T) {
 		t.Fatalf("exhaustive attempt budget = %d, want 8", got)
 	}
 }
+
+func TestAttemptsForCapsExhaustivePool(t *testing.T) {
+	pool := NewPool(nil, nil)
+	for i := 0; i < maxExhaustiveAttempts+24; i++ {
+		pool.Upsert(Item{ID: fmt.Sprintf("e%d", i), Provider: "qoder", Region: "global", Runtime: "child_process"})
+	}
+	ex := NewChatExecutor(pool, "")
+	ex.MaxAttempts = 0
+	if got := ex.attemptsFor("qoder", "global", "", nil, nil); got != maxExhaustiveAttempts {
+		t.Fatalf("exhaustive attempt budget = %d, want %d", got, maxExhaustiveAttempts)
+	}
+	ex.MaxAttempts = -1
+	if got := ex.attemptsFor("qoder", "global", "", nil, nil); got != maxExhaustiveAttempts {
+		t.Fatalf("negative attempt budget = %d, want %d", got, maxExhaustiveAttempts)
+	}
+	ex.MaxAttempts = maxExhaustiveAttempts + 10
+	if got := ex.attemptsFor("qoder", "global", "", nil, nil); got != maxExhaustiveAttempts {
+		t.Fatalf("oversized attempt budget = %d, want %d", got, maxExhaustiveAttempts)
+	}
+	ex.MaxAttempts = 5
+	if got := ex.attemptsFor("qoder", "global", "", nil, nil); got != 5 {
+		t.Fatalf("explicit attempt budget = %d, want 5", got)
+	}
+}

@@ -742,7 +742,12 @@ func (e ChatExecutor) attemptsFor(providerFilter, regionFilter, publicModel stri
 		query.ModelResolver = resolve
 		if n := e.Pool.LenRoute(query); n > 0 {
 			if maxAttempts <= 0 || n < maxAttempts {
-				return n
+				maxAttempts = n
+			}
+			// The exhaustive policy is capped too: LenRoute may report an
+			// arbitrarily large pool, and one request must never walk it all.
+			if maxAttempts > maxExhaustiveAttempts {
+				return maxExhaustiveAttempts
 			}
 			return maxAttempts
 		}
@@ -1259,6 +1264,15 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 		}
 	} else {
 		attempts = e.attemptsFor(providerFilter, regionFilter, req.Model, allowed, nil)
+	}
+	// Applies to aggregated routes as well: exhaustive (MaxAttempts=0) and
+	// priority-tier multiplication both walk candidates, so they share the
+	// same per-request cap as plain routes.
+	if attempts > maxExhaustiveAttempts {
+		attempts = maxExhaustiveAttempts
+	}
+	if tierBudget > attempts {
+		tierBudget = attempts
 	}
 	loop := routeLoop{
 		requestID:      RequestIDFromContext(ctx),
