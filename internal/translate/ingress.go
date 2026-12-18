@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"github.com/caigee-cmd/cli2api/internal/core/codec"
@@ -18,6 +19,10 @@ func ParseChat(body []byte) (ChatRequest, error) {
 	if err != nil {
 		return req, err
 	}
+	// The wire unmarshal above already decoded "messages" into ChatRequest.Messages
+	// from the same bytes, and the IR carries that array verbatim; skip the
+	// duplicate decode of the largest field inside ApplyIRChatParams.
+	irReq.Params.Messages = nil
 	ApplyIRChatParams(&req, irReq)
 	return req, nil
 }
@@ -102,6 +107,9 @@ func ParseMessages(body []byte) (AnthropicMessagesRequest, error) {
 	if err != nil {
 		return req, err
 	}
+	// Messages came from the same bytes in the wire unmarshal above; the IR copy
+	// is byte-identical, so skip re-decoding it inside ApplyIRMessagesParams.
+	irReq.Params.Messages = nil
 	ApplyIRMessagesParams(&req, irReq)
 	return req, nil
 }
@@ -160,9 +168,60 @@ func ParseResponses(body []byte) (*NativeResponsesRequest, error) {
 	if err != nil {
 		return nil, err
 	}
+	overlay := irResponsesOverlay(irReq)
+	changed := false
+	for key, value := range overlay {
+		if !bytes.Equal(bytes.TrimSpace(native.fields[key]), value) {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		// Overlaying the IR would reproduce every wire member byte for byte;
+		// keep the original immutable request instead of copying and rebuilding.
+		return native, nil
+	}
 	fields := native.Fields()
-	ApplyIRResponsesFields(fields, irReq)
+	for key, value := range overlay {
+		fields[key] = value
+	}
 	return RebuildNativeResponses(fields)
+}
+
+// irResponsesOverlay returns the top-level members the IR overlay sets for req.
+func irResponsesOverlay(req ir.Request) map[string]json.RawMessage {
+	out := make(map[string]json.RawMessage, 8)
+	if req.Params.Model != "" {
+		if raw, err := json.Marshal(req.Params.Model); err == nil {
+			out["model"] = raw
+		}
+	}
+	if len(req.Params.Messages) > 0 {
+		out["input"] = req.Params.Messages
+	}
+	if req.Params.Stream.Present {
+		if raw, err := json.Marshal(req.Params.Stream.Value); err == nil {
+			out["stream"] = raw
+		}
+	}
+	if req.Params.MaxTokens.Present {
+		out["max_output_tokens"] = req.Params.MaxTokens.Value
+	}
+	if req.Params.Tools.Present {
+		out["tools"] = req.Params.Tools.Value
+	}
+	if req.Params.ToolChoice.Present {
+		out["tool_choice"] = req.Params.ToolChoice.Value
+	}
+	if req.Params.TopP.Present {
+		out["top_p"] = req.Params.TopP.Value
+	}
+	if req.Params.ParallelToolCalls.Present {
+		if raw, err := json.Marshal(req.Params.ParallelToolCalls.Value); err == nil {
+			out["parallel_tool_calls"] = raw
+		}
+	}
+	return out
 }
 
 // ApplyIRResponsesFields overlays IR ClientParams onto a Responses fields map.
@@ -170,34 +229,7 @@ func ApplyIRResponsesFields(dst map[string]json.RawMessage, req ir.Request) {
 	if dst == nil {
 		return
 	}
-	if req.Params.Model != "" {
-		if raw, err := json.Marshal(req.Params.Model); err == nil {
-			dst["model"] = raw
-		}
-	}
-	if len(req.Params.Messages) > 0 {
-		dst["input"] = append(json.RawMessage(nil), req.Params.Messages...)
-	}
-	if req.Params.Stream.Present {
-		if raw, err := json.Marshal(req.Params.Stream.Value); err == nil {
-			dst["stream"] = raw
-		}
-	}
-	if req.Params.MaxTokens.Present {
-		dst["max_output_tokens"] = append(json.RawMessage(nil), req.Params.MaxTokens.Value...)
-	}
-	if req.Params.Tools.Present {
-		dst["tools"] = append(json.RawMessage(nil), req.Params.Tools.Value...)
-	}
-	if req.Params.ToolChoice.Present {
-		dst["tool_choice"] = append(json.RawMessage(nil), req.Params.ToolChoice.Value...)
-	}
-	if req.Params.TopP.Present {
-		dst["top_p"] = append(json.RawMessage(nil), req.Params.TopP.Value...)
-	}
-	if req.Params.ParallelToolCalls.Present {
-		if raw, err := json.Marshal(req.Params.ParallelToolCalls.Value); err == nil {
-			dst["parallel_tool_calls"] = raw
-		}
+	for key, value := range irResponsesOverlay(req) {
+		dst[key] = append(json.RawMessage(nil), value...)
 	}
 }

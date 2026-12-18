@@ -42,6 +42,16 @@ func ParseNativeResponses(body []byte) (*NativeResponsesRequest, error) {
 	if len(raw) == 0 || raw[0] != '{' {
 		return nil, errors.New("request body must be a JSON object")
 	}
+	fields, err := decodeNativeResponsesFields(raw)
+	if err != nil {
+		return nil, err
+	}
+	return newNativeResponsesRequest(raw, fields)
+}
+
+// decodeNativeResponsesFields parses one top-level JSON object into raw members,
+// rejecting trailing values after it.
+func decodeNativeResponsesFields(raw []byte) (map[string]json.RawMessage, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	var fields map[string]json.RawMessage
 	if err := decoder.Decode(&fields); err != nil {
@@ -50,61 +60,78 @@ func ParseNativeResponses(body []byte) (*NativeResponsesRequest, error) {
 	if _, err := decoder.Token(); err != io.EOF {
 		return nil, errors.New("request body must contain a single JSON object")
 	}
-	request := &NativeResponsesRequest{raw: raw, fields: fields}
+	if fields == nil {
+		return nil, errors.New("request body must be a JSON object")
+	}
+	return fields, nil
+}
 
+// newNativeResponsesRequest validates members and wraps them with owned raw bytes.
+func newNativeResponsesRequest(raw []byte, fields map[string]json.RawMessage) (*NativeResponsesRequest, error) {
+	model, stream, err := validateNativeResponsesFields(fields)
+	if err != nil {
+		return nil, err
+	}
+	return &NativeResponsesRequest{raw: raw, fields: fields, model: model, stream: stream}, nil
+}
+
+// validateNativeResponsesFields applies the Responses request validation rules
+// to already-decoded top-level members.
+func validateNativeResponsesFields(fields map[string]json.RawMessage) (string, bool, error) {
+	var stream bool
 	model, ok := rawJSONString(fields["model"])
 	if !ok || strings.TrimSpace(model) == "" {
-		return nil, errors.New("model required")
+		return "", false, errors.New("model required")
 	}
-	request.model = strings.TrimSpace(model)
+	model = strings.TrimSpace(model)
 
 	if value, present := fields["stream"]; present && !isJSONNull(value) {
-		if err := json.Unmarshal(value, &request.stream); err != nil {
-			return nil, errors.New("stream must be a boolean")
+		if err := json.Unmarshal(value, &stream); err != nil {
+			return "", false, errors.New("stream must be a boolean")
 		}
 	}
 	if previous, _ := rawJSONString(fields["previous_response_id"]); strings.TrimSpace(previous) != "" || !emptyJSON(fields["conversation"]) {
-		return nil, errors.New("previous_response_id and conversation are not supported; send the complete conversation in input")
+		return "", false, errors.New("previous_response_id and conversation are not supported; send the complete conversation in input")
 	}
 	switch jsonKind(fields["input"]) {
 	case '"':
 		if text, _ := rawJSONString(fields["input"]); strings.TrimSpace(text) == "" {
-			return nil, errors.New("input required")
+			return "", false, errors.New("input required")
 		}
 	case '[':
 		var items []json.RawMessage
 		if err := json.Unmarshal(fields["input"], &items); err != nil {
-			return nil, fmt.Errorf("input: %w", err)
+			return "", false, fmt.Errorf("input: %w", err)
 		}
 		if len(items) == 0 {
-			return nil, errors.New("input required")
+			return "", false, errors.New("input required")
 		}
 		for index, item := range items {
 			if jsonKind(item) != '{' {
-				return nil, fmt.Errorf("input[%d] must be an object", index)
+				return "", false, fmt.Errorf("input[%d] must be an object", index)
 			}
 		}
 	case 0:
-		return nil, errors.New("input required")
+		return "", false, errors.New("input required")
 	default:
-		return nil, errors.New("input must be a string or an array")
+		return "", false, errors.New("input must be a string or an array")
 	}
 	if value, present := fields["instructions"]; present && !isJSONNull(value) {
 		if kind := jsonKind(value); kind != '"' && kind != '[' {
-			return nil, errors.New("instructions must be a string or an array")
+			return "", false, errors.New("instructions must be a string or an array")
 		}
 	}
 	for _, key := range []string{"tools", "include"} {
 		if value, present := fields[key]; present && !isJSONNull(value) && jsonKind(value) != '[' {
-			return nil, fmt.Errorf("%s must be an array", key)
+			return "", false, fmt.Errorf("%s must be an array", key)
 		}
 	}
 	for _, key := range []string{"reasoning", "text"} {
 		if value, present := fields[key]; present && !isJSONNull(value) && jsonKind(value) != '{' {
-			return nil, fmt.Errorf("%s must be an object", key)
+			return "", false, fmt.Errorf("%s must be an object", key)
 		}
 	}
-	return request, nil
+	return model, stream, nil
 }
 
 // Body returns the original request bytes. Callers must not retain and mutate
@@ -150,6 +177,7 @@ func RebuildNativeResponses(fields map[string]json.RawMessage) (*NativeResponses
 	var buf bytes.Buffer
 	buf.Grow(256)
 	buf.WriteByte('{')
+	owned := make(map[string]json.RawMessage, len(fields))
 	for i, key := range keys {
 		if i > 0 {
 			buf.WriteByte(',')
@@ -162,13 +190,18 @@ func RebuildNativeResponses(fields map[string]json.RawMessage) (*NativeResponses
 		buf.WriteByte(':')
 		value := bytes.TrimSpace(fields[key])
 		if len(value) == 0 {
-			buf.WriteString("null")
-		} else {
-			buf.Write(value)
+			value = json.RawMessage("null")
 		}
+		buf.Write(value)
+		owned[key] = append(json.RawMessage(nil), value...)
 	}
 	buf.WriteByte('}')
-	return ParseNativeResponses(buf.Bytes())
+	if !json.Valid(buf.Bytes()) {
+		return nil, errors.New("request body must be valid JSON")
+	}
+	// validated members are already in hand: wrap them directly instead of
+	// decoding the rebuilt buffer a second time.
+	return newNativeResponsesRequest(buf.Bytes(), owned)
 }
 
 // Compat derives the shared chat form for adapters without native Responses
