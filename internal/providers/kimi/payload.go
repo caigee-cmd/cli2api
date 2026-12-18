@@ -239,21 +239,6 @@ func PrepareBody(src []byte) []byte {
 	return out
 }
 
-// PrepareBodyObj is the live map prepare entry (exported for adapter tests).
-func PrepareBodyObj(obj map[string]any) {
-	prepareBodyObj(context.Background(), obj)
-}
-
-func prepareBodyObj(ctx context.Context, obj map[string]any) {
-	if obj == nil {
-		return
-	}
-	if fn := loadEnginePrepare(); fn != nil && fn(ctx, obj) {
-		return
-	}
-	prepareBodyObjLegacy(obj)
-}
-
 func prepareBodyObjLegacy(obj map[string]any) {
 	translate.SanitizeOpenAIWireMessages(obj)
 	rewriteDeveloperRolesWire(obj)

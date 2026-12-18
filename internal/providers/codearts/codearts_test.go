@@ -328,7 +328,7 @@ func TestResolveMaxReasoningHonorsRequestedLevel(t *testing.T) {
 	if level != "max" {
 		t.Fatalf("resolved level = %q", level)
 	}
-	body, err := buildChatBody(translate.ChatRequest{
+	body, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
 		Model: "GLM-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
 	}, "GLM-5.2", level, caps.Images)
 	if err != nil {
@@ -390,7 +390,7 @@ func TestBuildChatBodyOmitsToolStreamWithoutTools(t *testing.T) {
 		policy.RefreshShadowInvent()
 	}()
 
-	withTools, err := buildChatBody(translate.ChatRequest{
+	withTools, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
 		Model:    "GLM-5.2",
 		Messages: []translate.ChatMessage{{Role: "user", Content: "weather?"}},
 		Tools:    json.RawMessage(`[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]`),
@@ -415,7 +415,7 @@ func TestBuildChatBodyOmitsToolStreamWithoutTools(t *testing.T) {
 		t.Fatalf("omit must not invent tool_choice: %#v", withTools["tool_choice"])
 	}
 
-	explicitAuto, err := buildChatBody(translate.ChatRequest{
+	explicitAuto, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
 		Model:      "GLM-5.2",
 		Messages:   []translate.ChatMessage{{Role: "user", Content: "weather?"}},
 		Tools:      json.RawMessage(`[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]`),
@@ -428,7 +428,7 @@ func TestBuildChatBodyOmitsToolStreamWithoutTools(t *testing.T) {
 		t.Fatalf("explicit auto lost: %#v", explicitAuto["tool_choice"])
 	}
 
-	objectAuto, err := buildChatBody(translate.ChatRequest{
+	objectAuto, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
 		Model:      "GLM-5.2",
 		Messages:   []translate.ChatMessage{{Role: "user", Content: "weather?"}},
 		Tools:      json.RawMessage(`[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]`),
@@ -448,7 +448,7 @@ func TestBuildChatBodyOmitsToolStreamWithoutTools(t *testing.T) {
 		json.RawMessage(`{"type":"function","function":{}}`),
 		json.RawMessage(`[1]`),
 	} {
-		body, err := buildChatBody(translate.ChatRequest{
+		body, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
 			Model:      "GLM-5.2",
 			Messages:   []translate.ChatMessage{{Role: "user", Content: "weather?"}},
 			Tools:      json.RawMessage(`[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]`),
@@ -463,7 +463,7 @@ func TestBuildChatBodyOmitsToolStreamWithoutTools(t *testing.T) {
 	}
 
 	// No user text → chatIDFor returns ""; omit invents neither cache key nor chat_id.
-	emptyAnchor, err := buildChatBody(translate.ChatRequest{
+	emptyAnchor, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
 		Model:    "GLM-5.2",
 		Messages: []translate.ChatMessage{{Role: "system", Content: "rules only"}},
 	}, "GLM-5.2", "", false)
@@ -478,6 +478,66 @@ func TestBuildChatBodyOmitsToolStreamWithoutTools(t *testing.T) {
 	}
 	if _, ok := emptyAnchor["tool_stream"]; ok {
 		t.Fatalf("no tools must not invent tool_stream: %#v", emptyAnchor["tool_stream"])
+	}
+}
+
+func TestChatIDForPrefersConversationOverFirstUser(t *testing.T) {
+	ctx := providers.WithConversation(context.Background(), "cc-thread-1")
+	first, err := buildChatBody(ctx, "acct-1", translate.ChatRequest{
+		Model:    "GLM-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "turn one"}},
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := buildChatBody(ctx, "acct-1", translate.ChatRequest{
+		Model: "GLM-5.2",
+		Messages: []translate.ChatMessage{
+			{Role: "user", Content: "turn one"},
+			{Role: "assistant", Content: "ok"},
+			{Role: "user", Content: "turn two"},
+		},
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first["prompt_cache_key"] == nil || first["prompt_cache_key"] == "" {
+		t.Fatal("conversation-scoped turn must set prompt_cache_key")
+	}
+	if first["prompt_cache_key"] != second["prompt_cache_key"] {
+		t.Fatalf("multi-turn cache key drifted: %#v vs %#v", first["prompt_cache_key"], second["prompt_cache_key"])
+	}
+	otherAcct, err := buildChatBody(ctx, "acct-2", translate.ChatRequest{
+		Model:    "GLM-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "turn one"}},
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherAcct["prompt_cache_key"] == first["prompt_cache_key"] {
+		t.Fatal("different accounts must not share prompt_cache_key")
+	}
+	// No conversation → first-user hash; must not equal conversation-scoped id.
+	noConv, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
+		Model:    "GLM-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "turn one"}},
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noConv["prompt_cache_key"] == first["prompt_cache_key"] {
+		t.Fatal("user-text fallback must differ from conversation-scoped key")
+	}
+	// System-only + conversation still gets a cache lane.
+	systemOnly, err := buildChatBody(ctx, "acct-1", translate.ChatRequest{
+		Model:    "GLM-5.2",
+		Messages: []translate.ChatMessage{{Role: "system", Content: "rules only"}},
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if systemOnly["prompt_cache_key"] != first["prompt_cache_key"] {
+		t.Fatalf("conversation key must apply without user text: %#v", systemOnly["prompt_cache_key"])
 	}
 }
 

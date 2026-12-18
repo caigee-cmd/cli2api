@@ -172,8 +172,6 @@ func providerPolicySeed(provider, region string, group []accounts.Account) accou
 	first := group[0]
 	policy.CreditFloor = copyFloat(first.CreditFloor)
 	policy.PercentFloor = copyFloat(first.PercentFloor)
-	drop := first.DropSystemPrompt
-	policy.DropSystemPrompt = &drop
 	policy.ProxyURL = providerBaseProxy(accounts.ProviderPolicy{}, false, group, provider, region)
 	policy.EnabledModels = mergeProviderModels(group)
 	policy.ModelsRestricted = len(policy.EnabledModels) > 0
@@ -227,10 +225,6 @@ func providerBaseProxy(existing accounts.ProviderPolicy, found bool, all []accou
 }
 
 func (p *ProviderSettings) ensureDefaults(ctx context.Context, policy *accounts.ProviderPolicy) {
-	if policy.DropSystemPrompt == nil {
-		drop := accounts.DefaultDropSystemPrompt(policy.Provider, nil)
-		policy.DropSystemPrompt = &drop
-	}
 	if policy.CheckinTime == "" {
 		if _, supported := providers.CheckinFor(policy.Provider, policy.Region); supported {
 			if value, err := accounts.CheckinTimeDefault(ctx, p.store(), policy.Provider); err == nil {

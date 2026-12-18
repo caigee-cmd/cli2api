@@ -37,8 +37,6 @@ type Account struct {
 	// Nil defers to the global CLI2API_PERCENT_FLOOR; a non-nil value (including
 	// 0, which disables the percent floor for this account) overrides it.
 	PercentFloor *float64 `json:"percent_floor"`
-	// DropSystemPrompt drops caller system prompts before provider-native chat.
-	DropSystemPrompt bool `json:"drop_system_prompt"`
 	// NoCooldown is pool mode: transient failures (rate limit, unavailable,
 	// not ready, quota) do not take this account out of rotation. Auth
 	// failures still cool down. Quota and floor filtering is unaffected.
@@ -121,7 +119,6 @@ type CreateAccount struct {
 	Priority             int
 	CreditFloor          *float64
 	PercentFloor         *float64
-	DropSystemPrompt     *bool
 	NoCooldown           *bool
 	AvailableStart       string
 	AvailableEnd         string
@@ -151,7 +148,6 @@ type UpdateAccount struct {
 	// a JSON null would be indistinguishable from an omitted field in *float64.
 	SetCreditFloor    bool
 	SetPercentFloor   bool
-	DropSystemPrompt  *bool
 	NoCooldown        *bool
 	AvailableStart    *string
 	AvailableEnd      *string
@@ -185,7 +181,6 @@ type ImportAccount struct {
 	Priority             int
 	CreditFloor          *float64
 	PercentFloor         *float64
-	DropSystemPrompt     *bool
 	NoCooldown           *bool
 	AvailableStart       string
 	AvailableEnd         string

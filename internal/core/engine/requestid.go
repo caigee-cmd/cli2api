@@ -27,8 +27,3 @@ func RequestIDFromContext(ctx context.Context) string {
 	id, _ := ctx.Value(requestIDKey{}).(string)
 	return id
 }
-
-// SelectContext is Select(provider, RequestIDFromContext(ctx)).
-func SelectContext(ctx context.Context, provider string) Mode {
-	return Select(provider, RequestIDFromContext(ctx))
-}

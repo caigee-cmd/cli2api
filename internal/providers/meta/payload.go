@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"context"
 	"encoding/json"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -9,7 +10,7 @@ import (
 )
 
 // buildBody converts ChatRequest into a Meta Muse Responses payload.
-func buildBody(req translate.ChatRequest, caps providers.ModelCapabilities) ([]byte, providers.ResolvedChat, error) {
+func buildBody(ctx context.Context, accountID string, req translate.ChatRequest, caps providers.ModelCapabilities) ([]byte, providers.ResolvedChat, error) {
 	obj := map[string]any{
 		"model":  req.Model,
 		"stream": true,
@@ -43,6 +44,9 @@ func buildBody(req translate.ChatRequest, caps providers.ModelCapabilities) ([]b
 	if level := resolveReasoning(req, caps); level != "" {
 		obj["reasoning"] = map[string]any{"effort": level}
 		resolved.ReasoningLevel = level
+	}
+	if id := sessionIDFor(ctx, accountID); id != "" {
+		obj["prompt_cache_key"] = id
 	}
 
 	body, err := json.Marshal(obj)

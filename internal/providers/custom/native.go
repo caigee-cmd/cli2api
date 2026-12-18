@@ -36,7 +36,7 @@ func (c *Client) ResponsesStream(ctx context.Context, accountID string, req *tra
 	if protocol != translate.UpstreamResponses {
 		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
 	}
-	body, err := buildNativeResponsesBody(req, upstreamModel, options.DropSystemPrompt)
+	body, err := buildNativeResponsesBody(req, upstreamModel)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -69,7 +69,7 @@ func (c *Client) ResponsesStream(ctx context.Context, accountID string, req *tra
 	return resp, providers.ResolvedChat{}, nil
 }
 
-func buildNativeResponsesBody(req *translate.NativeResponsesRequest, model string, dropSystem bool) ([]byte, error) {
+func buildNativeResponsesBody(req *translate.NativeResponsesRequest, model string) ([]byte, error) {
 	fields := req.Fields()
 	if strings.TrimSpace(model) != "" {
 		encoded, err := json.Marshal(model)
@@ -80,40 +80,5 @@ func buildNativeResponsesBody(req *translate.NativeResponsesRequest, model strin
 	}
 	// Protocol: native Responses relay always streams. Omit silent; false → override.
 	policy.ForceStreamTrueRaw("custom", fields)
-	if dropSystem {
-		// Pass-through: omit instructions rather than inventing "".
-		delete(fields, "instructions")
-		input, err := dropNativeSystemInput(fields["input"])
-		if err != nil {
-			return nil, err
-		}
-		fields["input"] = input
-	}
 	return json.Marshal(fields)
-}
-
-func dropNativeSystemInput(raw json.RawMessage) (json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return raw, nil
-	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(trimmed, &items); err != nil {
-		return nil, err
-	}
-	kept := make([]json.RawMessage, 0, len(items))
-	for _, item := range items {
-		var probe struct {
-			Type string `json:"type"`
-			Role string `json:"role"`
-		}
-		if json.Unmarshal(item, &probe) == nil && (probe.Type == "" || probe.Type == "message") {
-			role := strings.ToLower(strings.TrimSpace(probe.Role))
-			if role == "system" || role == "developer" {
-				continue
-			}
-		}
-		kept = append(kept, item)
-	}
-	return json.Marshal(kept)
 }

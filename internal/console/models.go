@@ -1,7 +1,6 @@
 package console
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -174,25 +173,13 @@ func (h *Handler) HandleModelSetting(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, modelSettingResponse(setting))
 	case http.MethodPatch:
-		var input struct {
-			ContextLength   *int    `json:"context_length"`
-			MaxMode         *bool   `json:"max_mode"`
-			ReasoningEffort *string `json:"reasoning_effort"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes)).Decode(&input); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-		setting, err := h.Control.Settings.UpdateModelSetting(r.Context(), provider, modelKey, input.ContextLength, control.ProviderModelSettingPatch{
-			MaxMode: input.MaxMode, ReasoningEffort: input.ReasoningEffort,
-		})
-		if err != nil {
-			writeOperationError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, modelSettingResponse(setting))
+		// Catalog-only: context / max_mode / reasoning_effort overlays no longer
+		// affect chat. Harnesses send levels explicitly; /v1/models still ads
+		// upstream capabilities. Reject writes so the console cannot pretend
+		// to set chat defaults.
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "model settings are catalog-only; chat uses client-sent context and reasoning")
 	default:
-		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or PATCH only")
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
 	}
 }
 

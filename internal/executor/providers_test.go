@@ -261,9 +261,9 @@ func (f *systemObservingChat) ChatStream(ctx context.Context, accountID string, 
 	return nil, providers.ResolvedChat{}, errors.New("stream unsupported in fake")
 }
 
-func TestInProcessDropSystemPromptStripsBeforeProvider(t *testing.T) {
+func TestInProcessHarnessSystemPromptPassesThrough(t *testing.T) {
 	pool := NewPool(nil, nil)
-	pool.Upsert(Item{ID: "wb1", Provider: "workbuddy", Runtime: "in_process", DropSystemPrompt: true})
+	pool.Upsert(Item{ID: "wb1", Provider: "workbuddy", Runtime: "in_process"})
 	registry := providers.NewRegistry()
 	fake := &systemObservingChat{}
 	registry.Register(providers.Adapter{ID: "workbuddy", Chat: fake})
@@ -279,35 +279,12 @@ func TestInProcessDropSystemPromptStripsBeforeProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.AccountID != "wb1" || len(fake.sawSystem) != 1 || fake.sawSystem[0] {
-		t.Fatalf("result=%+v sawSystem=%v", result, fake.sawSystem)
+	if result.AccountID != "wb1" || len(fake.sawSystem) != 1 || !fake.sawSystem[0] {
+		t.Fatalf("harness system must reach provider: result=%+v sawSystem=%v", result, fake.sawSystem)
 	}
 }
 
-func TestInProcessKeepSystemPromptWhenFlagOff(t *testing.T) {
-	pool := NewPool(nil, nil)
-	pool.Upsert(Item{ID: "wb1", Provider: "workbuddy", Runtime: "in_process"})
-	registry := providers.NewRegistry()
-	fake := &systemObservingChat{}
-	registry.Register(providers.Adapter{ID: "workbuddy", Chat: fake})
-
-	ex := NewChatExecutor(pool, "")
-	ex.Providers = registry
-	_, err := ex.ChatNonStream(context.Background(), translate.ChatRequest{
-		Model: "glm-5.2", Messages: []translate.ChatMessage{
-			{Role: "system", Content: "third-party identity"},
-			{Role: "user", Content: "hi"},
-		},
-	}, "", "workbuddy")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(fake.sawSystem) != 1 || !fake.sawSystem[0] {
-		t.Fatalf("system prompt must reach provider when the flag is off: %v", fake.sawSystem)
-	}
-}
-
-func TestInProcessTraeKeepsSystemPromptWhenFlagOff(t *testing.T) {
+func TestInProcessTraeKeepsSystemPrompt(t *testing.T) {
 	pool := NewPool(nil, nil)
 	pool.Upsert(Item{ID: "t1", Provider: "trae", Runtime: "in_process"})
 	registry := providers.NewRegistry()

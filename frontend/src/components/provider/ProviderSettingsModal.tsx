@@ -22,15 +22,6 @@ type Props = {
   onSaved: (policy: ProviderPolicy) => void
 }
 
-function defaultDropSystemPrompt(_provider: string) {
-  return false
-}
-
-function supportsDropSwitch(provider: string) {
-  const value = provider.toLowerCase()
-  return value === 'workbuddy' || value === 'trae'
-}
-
 export function ProviderSettingsModal({
   provider,
   region,
@@ -51,9 +42,6 @@ export function ProviderSettingsModal({
   )
   const [percentFloor, setPercentFloor] = useState<number>(policy.percent_floor ?? 0)
   const [proxyUrl, setProxyUrl] = useState(policy.proxy_url || '')
-  const [dropSystemPrompt, setDropSystemPrompt] = useState(
-    policy.drop_system_prompt ?? defaultDropSystemPrompt(provider),
-  )
   const [restrictModels, setRestrictModels] = useState(
     Boolean(policy.models_restricted) || Boolean((policy.enabled_models || []).length),
   )
@@ -109,7 +97,6 @@ export function ProviderSettingsModal({
         credit_floor: creditFloorMode === 'custom' ? creditFloor : null,
         percent_floor: percentFloorMode === 'custom' ? percentFloor : null,
         proxy_url: proxyUrl.trim(),
-        drop_system_prompt: dropSystemPrompt,
         enabled_models: restrictModels ? enabledModels : [],
         models_restricted: restrictModels,
         checkin_time: checkinSupported ? checkinTime : '',
@@ -261,16 +248,6 @@ export function ProviderSettingsModal({
                       {checkinTimezone ? <p className="text-caption text-muted">{t('checkinServerClock', { timezone: checkinTimezone })}</p> : null}
                       {checkinAuto ? <p className="text-caption text-muted">{t('checkinAutoFallbackHint')}</p> : null}
                     </div>
-                  </FormRow>
-                ) : null}
-                {supportsDropSwitch(provider) ? (
-                  <FormRow label={t('dropSystemPrompt')} hint={t(provider === 'trae' ? 'dropSystemPromptTraeHint' : 'dropSystemPromptHint')}>
-                    <CompactSwitch
-                      isSelected={dropSystemPrompt}
-                      isDisabled={saving}
-                      ariaLabel={t('dropSystemPrompt')}
-                      onChange={setDropSystemPrompt}
-                    />
                   </FormRow>
                 ) : null}
                 <section className="space-y-3 pt-1">

@@ -21,6 +21,7 @@ use `read-when` to decide whether to open it.
 | `docs/DEVELOPMENT.md` | build / test / release | Public build, validation, and maintainer release workflow. |
 | `changelog/unreleased/README.md` | user-facing PR notes / release notes | Per-PR bilingual fragments. `CHANGELOG.md` is the published archive |
 | `docs/REFACTORING.md` | accepted package split | Tracked package-boundary baseline; A–D cleanup is recorded as completed. Do not re-run S00–S15. |
+| `docs/HARNESS_BYPASS.md` | vendor CLI/IDE persona vs direct upstream | Live/static matrix: omit product harness prompts while hitting the same cloud ports |
 | `docs/capture-notes.md` (ignored) | protocol facts | Local redacted protocol facts |
 | `docs/PRIVATE_DEPLOYMENT.md` (ignored) | host ops | Host ops runbook |
 
@@ -31,6 +32,7 @@ Public AI-facing docs are:
 - `docs/DESIGN.md` for console UI work.
 - `docs/DEVELOPMENT.md` for validation and release workflow.
 - `docs/REFACTORING.md` for the accepted package-boundary record.
+- `docs/HARNESS_BYPASS.md` when checking whether outbound bodies re-inject product CLI/IDE personas.
 
 `docs/ARCHITECTURE.md`, `docs/REQUEST.md`, `docs/PLAN.md`, `docs/PROVIDERS*.md`, `docs/capture-notes.md`, and `docs/PRIVATE_DEPLOYMENT.md` are local-only details. They may not exist in a clean checkout and must not be assumed to be available. Do not add new `TODO.md`, `NOTES.md`, or extra plan files.
 `docs/PROVIDERS_TRAE.md` is superseded; do not implement from it. User-facing

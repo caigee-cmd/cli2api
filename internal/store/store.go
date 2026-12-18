@@ -123,7 +123,6 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 		// proxy from the policy without writing that fallback back.
 		input.CreditFloor = nil
 		input.PercentFloor = nil
-		input.DropSystemPrompt = nil
 		input.CheckinTime = ""
 		input.WorkBuddyCheckinTime = ""
 		input.EnabledModels = nil
@@ -141,7 +140,6 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 	maxInFlight := accounts.DefaultMaxInFlightValue(input.MaxInFlight)
 	priority := accounts.DefaultPriorityValue(input.Priority)
 	now := time.Now().UTC()
-	dropSystemPrompt := accounts.DefaultDropSystemPrompt(descriptor.ID, input.DropSystemPrompt)
 	autoCheckin := accounts.DefaultWorkBuddyAutoCheckin(input.WorkBuddyAutoCheckin)
 	checkinTime, err := s.resolveWorkBuddyCheckinTime(ctx, input.WorkBuddyCheckinTime)
 	if err != nil {
@@ -190,7 +188,6 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 		Priority:             priority,
 		CreditFloor:          input.CreditFloor,
 		PercentFloor:         input.PercentFloor,
-		DropSystemPrompt:     dropSystemPrompt,
 		NoCooldown:           input.NoCooldown != nil && *input.NoCooldown,
 		AvailableStart:       availableStart,
 		AvailableEnd:         availableEnd,
@@ -214,7 +211,7 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 	  available_start, available_end, available_timezone, available_days
 	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		account.ID, account.Name, account.Provider, account.ProviderRegion, account.AuthType,
-		account.Enabled, account.MaxInFlight, account.Priority, account.CreditFloor, account.PercentFloor, account.DropSystemPrompt,
+		account.Enabled, account.MaxInFlight, account.Priority, account.CreditFloor, account.PercentFloor, 0,
 		account.WorkBuddyAutoCheckin, account.WorkBuddyCheckinTime, account.ProxyURL, account.Status,
 		formatTime(account.CreatedAt), formatTime(account.UpdatedAt),
 		account.AutoCheckin, account.CheckinTime, account.CheckinAutoTime, account.NoCooldown,
@@ -281,10 +278,11 @@ func scanAccount(row rowScanner) (accounts.Account, error) {
 	var account accounts.Account
 	var cooldown, quotaJSON, created, updated sql.NullString
 	var creditFloor, percentFloor sql.NullFloat64
+	var dropSystemPrompt int
 	err := row.Scan(
 		&account.ID, &account.Name, &account.Provider, &account.ProviderRegion, &account.RemoteUID,
 		&account.AuthType, &account.Enabled, &account.MaxInFlight, &account.Priority, &creditFloor, &percentFloor,
-		&account.DropSystemPrompt, &account.WorkBuddyAutoCheckin, &account.WorkBuddyCheckinTime, &account.ProxyURL, &account.LastCheckinAt, &account.LastCheckinMsg, &account.LastCheckinStatus,
+		&dropSystemPrompt, &account.WorkBuddyAutoCheckin, &account.WorkBuddyCheckinTime, &account.ProxyURL, &account.LastCheckinAt, &account.LastCheckinMsg, &account.LastCheckinStatus,
 		&account.LastCheckinSource, &account.LastCheckinSyncedAt, &account.CheckinAutoTime,
 		&account.Status, &account.LastError, &account.LastErrorKind, &cooldown, &quotaJSON, &created, &updated,
 		&account.AutoCheckin, &account.CheckinTime, &account.NoCooldown,
@@ -477,9 +475,6 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 	} else if input.SetPercentFloor {
 		account.PercentFloor = nil
 	}
-	if input.DropSystemPrompt != nil {
-		account.DropSystemPrompt = *input.DropSystemPrompt
-	}
 	if input.NoCooldown != nil {
 		account.NoCooldown = *input.NoCooldown
 	}
@@ -572,7 +567,7 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 	UPDATE accounts SET name = ?, enabled = ?, max_inflight = ?, priority = ?, credit_floor = ?, percent_floor = ?, drop_system_prompt = ?,
 	                    workbuddy_auto_checkin = ?, workbuddy_checkin_time = ?, proxy_url = ?, updated_at = ?, auto_checkin = ?, checkin_time = ?, no_cooldown = ?,
 	                    available_start = ?, available_end = ?, available_timezone = ?, available_days = ?
-	WHERE id = ?`, account.Name, account.Enabled, account.MaxInFlight, account.Priority, account.CreditFloor, account.PercentFloor, account.DropSystemPrompt,
+	WHERE id = ?`, account.Name, account.Enabled, account.MaxInFlight, account.Priority, account.CreditFloor, account.PercentFloor, 0,
 			account.WorkBuddyAutoCheckin, account.WorkBuddyCheckinTime, account.ProxyURL, formatTime(account.UpdatedAt), account.AutoCheckin, account.CheckinTime, account.NoCooldown,
 			account.AvailableStart, account.AvailableEnd, account.AvailableTimezone, account.AvailableDays, account.ID)
 	}

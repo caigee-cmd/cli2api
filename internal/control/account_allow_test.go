@@ -8,9 +8,20 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
+func accountModelAllowsFromItemsForTest(items []executor.Item) []AccountModelAllow {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]AccountModelAllow, 0, len(items))
+	for _, item := range items {
+		out = append(out, accountModelAllowFromItem(item))
+	}
+	return out
+}
+
 func TestAccountModelAllowsFromItemsCopiesL0(t *testing.T) {
 	at := time.Now()
-	got := AccountModelAllowsFromItems([]executor.Item{{
+	got := accountModelAllowsFromItemsForTest([]executor.Item{{
 		ID: "a1", Provider: "qoder", Region: "cn",
 		ModelsRestricted: true, EnabledModels: []string{"glm-5.2"},
 		ProvenModels: []string{"proven"},

@@ -71,13 +71,6 @@ func applyCooldownJitter(d time.Duration) time.Duration {
 	return d - span + time.Duration(rand.Int63n(int64(2*span)+1))
 }
 
-func ParseRetryAfter(raw string, fallback time.Duration) time.Duration {
-	if parsed := parseRetryAfterValue(raw, time.Now()); parsed > 0 {
-		return clampRetryAfter(parsed)
-	}
-	return clampRetryAfter(fallback)
-}
-
 func ParseRetryAfterHint(body, header string, fallback time.Duration) time.Duration {
 	now := time.Now()
 	if parsed := parseRetryAfterValue(header, now); parsed > 0 {

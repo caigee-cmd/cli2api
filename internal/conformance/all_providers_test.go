@@ -10,7 +10,6 @@ import (
 	adaptercustom "github.com/caigee-cmd/cli2api/internal/adapters/custom"
 	"github.com/caigee-cmd/cli2api/internal/adapters/deveco"
 	"github.com/caigee-cmd/cli2api/internal/adapters/devin"
-	"github.com/caigee-cmd/cli2api/internal/adapters/doubaowork"
 	"github.com/caigee-cmd/cli2api/internal/adapters/freemilk"
 	"github.com/caigee-cmd/cli2api/internal/adapters/kimi"
 	"github.com/caigee-cmd/cli2api/internal/adapters/kiro"
@@ -50,7 +49,6 @@ func TestAllProvidersConformanceFixture(t *testing.T) {
 		{"meta", meta.Spec, meta.TransformIDs, meta.PrepareBody, meta.Identity},
 		{"devin", devin.Spec, devin.TransformIDs, devin.PrepareBody, devin.Identity},
 		{"kiro", kiro.Spec, kiro.TransformIDs, kiro.PrepareBody, kiro.Identity},
-		{"doubaowork", doubaowork.Spec, doubaowork.TransformIDs, doubaowork.PrepareBody, doubaowork.Identity},
 		{"codex", codex.Spec, codex.TransformIDs, codex.PrepareBody, codex.Identity},
 		{"qwenwork", qwenwork.Spec, qwenwork.TransformIDs, qwenwork.PrepareBody, qwenwork.Identity},
 		{"minimaxcode", minimaxcode.Spec, minimaxcode.TransformIDs, minimaxcode.PrepareBody, minimaxcode.Identity},
@@ -60,8 +58,8 @@ func TestAllProvidersConformanceFixture(t *testing.T) {
 		{"zhipu", zhipu.Spec, zhipu.TransformIDs, zhipu.PrepareBody, nil},
 		{"openaicompat", openaicompat.Spec, openaicompat.TransformIDs, openaicompat.PrepareBody, nil},
 	}
-	if len(adapters) != 19 {
-		t.Fatalf("adapter count=%d want 19 (+ catalog completeness checked via specs)", len(adapters))
+	if len(adapters) != 18 {
+		t.Fatalf("adapter count=%d want 18 (+ catalog completeness checked via specs)", len(adapters))
 	}
 	reg := providerspec.NewRegistry()
 	for _, a := range adapters {
@@ -103,7 +101,7 @@ func TestAllProvidersConformanceFixture(t *testing.T) {
 			}
 		})
 	}
-	if len(reg.List()) != 19 {
+	if len(reg.List()) != 18 {
 		t.Fatalf("registry size=%d", len(reg.List()))
 	}
 }

@@ -1,12 +1,9 @@
 # Migration card: meta
 
 - [x] Spec YAML (`internal/adapters/meta/spec.yaml`)
-- [x] Hooks shell (`hooks.go`)
-- [ ] Move transforms into core/policy with Class
-- [ ] Corpus replay
-- [ ] Shadow >=24h
-- [x] Conformance C1–C8 (fixture / live:false)
-- [ ] Gray 1→10→50→100
-- [ ] Observe 48h + diff notes
+- [x] Hooks (`internal/adapters/meta/hooks.go`)
+- [x] Identity contract — `Identity()` declares `typed_builder` (`providers/meta.buildBody`); `TransformIDs()` empty, `PrepareBody` byte-identical
+- [x] Conformance C1–C8 (fixture; live:false until account matrix available, R4)
+- [x] Gray / observe retired — `CLI2API_ENGINE` is a ModeV2 no-op (no DiffBodies)
 
-Status: shell landed (wave migrate). Live:false until account matrix available (R4).
+Status: identity Spec+Hooks adapter (ModeV2); outbound body is rebuilt by the typed builder, not a `[]byte` transform.

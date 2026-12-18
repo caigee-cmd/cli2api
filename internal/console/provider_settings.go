@@ -16,7 +16,6 @@ type providerPolicyInput struct {
 	CreditFloor      *float64 `json:"credit_floor"`
 	PercentFloor     *float64 `json:"percent_floor"`
 	ProxyURL         string   `json:"proxy_url"`
-	DropSystemPrompt *bool    `json:"drop_system_prompt"`
 	EnabledModels    []string `json:"enabled_models"`
 	ModelsRestricted bool     `json:"models_restricted"`
 	CheckinTime      string   `json:"checkin_time"`
@@ -30,7 +29,6 @@ func (input providerPolicyInput) policy() accounts.ProviderPolicy {
 		CreditFloor:      input.CreditFloor,
 		PercentFloor:     input.PercentFloor,
 		ProxyURL:         input.ProxyURL,
-		DropSystemPrompt: input.DropSystemPrompt,
 		EnabledModels:    input.EnabledModels,
 		ModelsRestricted: input.ModelsRestricted,
 		CheckinTime:      input.CheckinTime,

@@ -7,64 +7,6 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/core/policy"
 )
 
-func TestTransformsForProfile(t *testing.T) {
-	none, err := policy.TransformsForProfile(policy.ProfileNone)
-	if err != nil {
-		t.Fatalf("none profile: %v", err)
-	}
-	if len(none) != 0 {
-		t.Fatalf("none profile must list no transforms, got %v", none)
-	}
-
-	compat, err := policy.TransformsForProfile(policy.ProfileCompat)
-	if err != nil {
-		t.Fatalf("compat profile: %v", err)
-	}
-	if len(compat) != 1 || compat[0] != "workbuddy.cache_retention" {
-		t.Fatalf("compat profile mismatch: %v", compat)
-	}
-
-	strict, err := policy.TransformsForProfile(policy.ProfileStrict)
-	if err != nil {
-		t.Fatalf("strict profile: %v", err)
-	}
-	wantStrict := []string{
-		"workbuddy.force_stream",
-		"workbuddy.normalize_tool_choice",
-		"workbuddy.normalize_tools",
-		"workbuddy.drop_empty_tools",
-		"workbuddy.merge_adjacent_tool_calls",
-		"workbuddy.repair_tool_sequence",
-		"workbuddy.normalize_empty_content",
-		"workbuddy.normalize_developer_roles",
-		"workbuddy.ensure_leading_system",
-		"workbuddy.sanitize_openai_wire",
-		"workbuddy.sanitize_waf",
-	}
-	if len(strict) != len(wantStrict) {
-		t.Fatalf("strict profile length = %d, want %d (%v)", len(strict), len(wantStrict), strict)
-	}
-	for i, want := range wantStrict {
-		if strict[i] != want {
-			t.Fatalf("strict[%d] = %q, want %q (full: %v)", i, strict[i], want, strict)
-		}
-	}
-
-	if _, err := policy.TransformsForProfile(policy.Profile("bogus")); err == nil {
-		t.Fatal("unknown profile must error")
-	}
-
-	// The returned slice is a copy: mutating it must not corrupt the registry.
-	strict[0] = "mutated"
-	again, err := policy.TransformsForProfile(policy.ProfileStrict)
-	if err != nil {
-		t.Fatalf("strict profile re-read: %v", err)
-	}
-	if again[0] != wantStrict[0] {
-		t.Fatalf("profile registry mutated through returned slice: %v", again)
-	}
-}
-
 func TestRegisterValidation(t *testing.T) {
 	if err := policy.Register("  ", policy.ClassProtocol, func(map[string]any) policy.TraceEntry {
 		return policy.TraceEntry{}

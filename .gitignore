@@ -28,3 +28,5 @@ deploy/docker-compose.override.yml
 
 # Local perf archives (see docs/PERF.md)
 artifacts/perf/
+# Live harness-bypass probe outputs (tokens/snippets; see docs/HARNESS_BYPASS.md)
+artifacts/probe/

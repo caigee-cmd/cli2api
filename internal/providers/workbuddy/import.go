@@ -30,24 +30,6 @@ func (credentialCodec) PrepareImport(payload []byte) (providers.CredentialImport
 	return prepareOne(chunks[0])
 }
 
-// expandImport unwraps and prepares every entry. Prefer SplitImport + per-item
-// PrepareImport in control when partial success is required. Test helper only.
-func expandImport(payload []byte) ([]providers.CredentialImport, error) {
-	chunks, err := SplitImport(payload)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]providers.CredentialImport, 0, len(chunks))
-	for i, raw := range chunks {
-		prepared, err := prepareOne(raw)
-		if err != nil {
-			return nil, fmt.Errorf("accounts[%d]: %w", i, err)
-		}
-		out = append(out, prepared)
-	}
-	return out, nil
-}
-
 // normalizeAccountsFormat maps format / exportType aliases onto AccountsFormat
 // (case-insensitive). Values that do not alias stay unchanged.
 func normalizeAccountsFormat(raw string) string {

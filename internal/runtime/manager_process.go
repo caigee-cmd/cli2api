@@ -61,7 +61,7 @@ func (m *Manager) startAccount(ctx context.Context, account Account) error {
 		}
 		m.pool.Upsert(Item{
 			ID: account.ID, Provider: descriptor.ID, Region: account.ProviderRegion,
-			Runtime: string(descriptor.Runtime), DropSystemPrompt: account.DropSystemPrompt, NoCooldown: account.NoCooldown,
+			Runtime: string(descriptor.Runtime), NoCooldown: account.NoCooldown,
 			AvailableStart: account.AvailableStart, AvailableEnd: account.AvailableEnd,
 			AvailableTimezone: account.AvailableTimezone, AvailableDays: account.AvailableDays,
 			Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
@@ -84,7 +84,7 @@ func (m *Manager) startAccount(ctx context.Context, account Account) error {
 		ready := true
 		m.pool.Upsert(Item{
 			ID: account.ID, Provider: descriptor.ID, Region: account.ProviderRegion,
-			Runtime: string(providers.RuntimeInProcess), DropSystemPrompt: account.DropSystemPrompt, NoCooldown: account.NoCooldown,
+			Runtime: string(providers.RuntimeInProcess), NoCooldown: account.NoCooldown,
 			AvailableStart: account.AvailableStart, AvailableEnd: account.AvailableEnd,
 			AvailableTimezone: account.AvailableTimezone, AvailableDays: account.AvailableDays,
 			Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,

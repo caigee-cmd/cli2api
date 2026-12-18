@@ -85,8 +85,17 @@ type ModelsMemoryEntry = {
 const modelsMemoryTTL = 30_000
 const modelsMemoryCache = new Map<string, ModelsMemoryEntry>()
 
-function modelsMemoryKey(accountId?: string, view?: 'regional', keepMembers?: boolean, catalog?: string) {
-  return `${accountId || '*'}@${view || 'merged'}${keepMembers ? ':members' : ''}@${catalog || 'allowed'}`
+function modelsMemoryKey(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
+  const page = options?.page != null ? String(options.page) : ''
+  const pageSize = options?.pageSize != null ? String(options.pageSize) : ''
+  return [
+    `${accountId || '*'}@${view || 'merged'}${options?.keepMembers ? ':members' : ''}@${options?.catalog || 'allowed'}`,
+    `${page}x${pageSize}`,
+  ].join('@')
+}
+
+function isPaged(options?: ModelFetchOptions) {
+  return options?.page != null || options?.pageSize != null
 }
 
 export function fetchModels(accountId?: string, refresh = false, view?: 'regional', options?: ModelFetchOptions) {
@@ -103,7 +112,7 @@ export function fetchModels(accountId?: string, refresh = false, view?: 'regiona
 }
 
 export function fetchModelsCached(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
-  const key = modelsMemoryKey(accountId, view, options?.keepMembers, options?.catalog)
+  const key = modelsMemoryKey(accountId, view, options)
   const cached = modelsMemoryCache.get(key)
   if (cached && Date.now() - cached.at < modelsMemoryTTL) {
     return Promise.resolve(cached.data)
@@ -123,10 +132,10 @@ export function fetchModelsCached(accountId?: string, view?: 'regional', options
 }
 
 export function reloadModels(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
-  const key = modelsMemoryKey(accountId, view, options?.keepMembers, options?.catalog)
+  const key = modelsMemoryKey(accountId, view, options)
   modelsMemoryCache.delete(key)
   return fetchModels(accountId, false, view, options).then((data) => {
-    modelsMemoryCache.set(key, { data, at: Date.now() })
+    if (!isPaged(options)) modelsMemoryCache.set(key, { data, at: Date.now() })
     return data
   })
 }
@@ -166,10 +175,10 @@ export function watchModelsRefresh(
 }
 
 export function refreshModels(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
-  const key = modelsMemoryKey(accountId, view, options?.keepMembers, options?.catalog)
+  const key = modelsMemoryKey(accountId, view, options)
   modelsMemoryCache.delete(key)
   return fetchModels(accountId, true, view, options).then((data) => {
-    if (!options?.page && !options?.pageSize) {
+    if (!isPaged(options)) {
       modelsMemoryCache.set(key, { data, at: Date.now() })
     }
     return data
@@ -181,55 +190,6 @@ export function refreshDisplayCatalog() {
   modelsMemoryCache.clear()
   return api<{ synced_at?: string; stale?: boolean; last_error?: string }>('/api/model-catalog', {
     method: 'POST',
-  })
-}
-
-export function updateModelContext(modelKey: string, contextLength: number) {
-  return api<{
-    model: string
-    context_length: number
-    default_context_length: number
-    context_custom: boolean
-  }>(`/api/models/${encodeURIComponent(modelKey)}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ context_length: contextLength }),
-  })
-}
-
-export function updateTraeMaxMode(modelKey: string, maxMode: boolean) {
-  return updateProviderMaxMode('trae', modelKey, maxMode)
-}
-
-export function updateProviderMaxMode(provider: string, modelKey: string, maxMode: boolean, contextWindow?: number | null) {
-  return api<{
-    model: string
-    provider: string
-    max_mode: boolean
-    reasoning_effort?: string
-    context_custom: boolean
-    context_length?: number
-    default_context_length?: number
-  }>(`/api/models/${encodeURIComponent(provider)}/${encodeURIComponent(modelKey)}`, {
-    method: 'PATCH',
-    // Qoder has no is_max_mode upstream: its toggle maps onto the numeric
-    // window, so send the target window explicitly. Trae ignores context_length
-    // and switches on max_mode alone.
-    body: JSON.stringify(
-      provider === 'qoder' && maxMode && contextWindow ? { max_mode: maxMode, context_length: contextWindow } : { max_mode: maxMode },
-    ),
-  })
-}
-
-export function updateProviderReasoning(provider: 'trae' | 'workbuddy' | 'kimi' | 'codearts', modelKey: string, reasoningEffort: string) {
-  return api<{
-    model: string
-    provider: string
-    max_mode?: boolean
-    reasoning_effort?: string
-    context_custom: boolean
-  }>(`/api/models/${provider}/${encodeURIComponent(modelKey)}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ reasoning_effort: reasoningEffort }),
   })
 }
 
@@ -554,7 +514,6 @@ export function createAccount(
   options?: {
     max_inflight?: number
     priority?: number
-    drop_system_prompt?: boolean
     workbuddy_auto_checkin?: boolean
     workbuddy_checkin_time?: string
     auto_checkin?: boolean
@@ -575,7 +534,6 @@ export function createAccount(
       enabled: true,
       max_inflight: options?.max_inflight ?? 4,
       priority: options?.priority ?? 50,
-      drop_system_prompt: options?.drop_system_prompt,
       workbuddy_auto_checkin: options?.workbuddy_auto_checkin,
       workbuddy_checkin_time: options?.workbuddy_checkin_time,
       auto_checkin: options?.auto_checkin,
@@ -689,7 +647,6 @@ export type AccountBundleEntry = {
   enabled: boolean
   max_inflight: number
   priority: number
-  drop_system_prompt?: boolean
   enabled_models?: string[]
   models_restricted?: boolean
   auto_checkin?: boolean

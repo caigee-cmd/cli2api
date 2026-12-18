@@ -194,40 +194,6 @@ func buildLiveSnapshotFromMeta(metas []accounts.LiveAccountMeta, slots map[strin
 	return out
 }
 
-// buildLiveSnapshot projects from AccountView rows (tests / legacy callers).
-// Prefer buildLiveSnapshotFromMeta on the /api/live poll path.
-func buildLiveSnapshot(views []accounts.AccountView, rpm int, sticky executor.SessionAffinityStats, now time.Time) LiveSnapshot {
-	metas := make([]accounts.LiveAccountMeta, 0, len(views))
-	slots := make(map[string]executor.LiveSlot, len(views))
-	for _, v := range views {
-		metas = append(metas, accounts.LiveAccountMeta{
-			ID: v.ID, Name: v.Name, Provider: v.Provider,
-			Enabled: v.Enabled, MaxInFlight: v.MaxInFlight,
-		})
-		slot := executor.LiveSlot{InFlight: v.InFlight, LastKind: strings.TrimSpace(v.LastErrorKind)}
-		if since := strings.TrimSpace(v.InFlightSince); since != "" {
-			if t, err := time.Parse(time.RFC3339, since); err == nil {
-				slot.InFlightSince = t
-			}
-		}
-		if until := strings.TrimSpace(v.DownUntil); until != "" {
-			if t, err := time.Parse(time.RFC3339, until); err == nil {
-				slot.DownUntil = t
-			}
-		}
-		if len(v.ModelCooldowns) > 0 {
-			slot.ModelDownUntil = make(map[string]time.Time, len(v.ModelCooldowns))
-			for model, until := range v.ModelCooldowns {
-				if t, err := time.Parse(time.RFC3339, strings.TrimSpace(until)); err == nil {
-					slot.ModelDownUntil[model] = t
-				}
-			}
-		}
-		slots[v.ID] = slot
-	}
-	return buildLiveSnapshotFromMeta(metas, slots, rpm, sticky, now)
-}
-
 func cooldownActiveTime(until, now time.Time) bool {
 	return !until.IsZero() && now.Before(until)
 }

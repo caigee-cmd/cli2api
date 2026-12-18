@@ -26,11 +26,6 @@ type SecretReader interface {
 	GetSecret(context.Context, string) (string, bool, error)
 }
 
-// ModelSettingReader is optional for console reasoning defaults.
-type ModelSettingReader interface {
-	GetProviderModelSetting(context.Context, string, string) (accounts.ProviderModelSetting, error)
-}
-
 // Client is the in-process Meta Muse adapter.
 type Client struct {
 	store Store
@@ -194,18 +189,6 @@ type classifier struct{}
 
 func (classifier) Classify(status int, body string) providers.ClassifiedError {
 	return Classify(status, body)
-}
-
-func (c *Client) storedReasoning(ctx context.Context, model string) string {
-	reader, ok := c.store.(ModelSettingReader)
-	if !ok {
-		return ""
-	}
-	stored, err := reader.GetProviderModelSetting(ctx, ProviderID, accounts.CanonicalModelID(model))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(stored.ReasoningEffort)
 }
 
 func setChatHeaders(h http.Header, bearer string) {

@@ -36,7 +36,7 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	if protocol != protoChat {
 		return c.ChatStream(ctx, accountID, req)
 	}
-	payload, err := openaicompat.PrepareChatBody(raw, model, true, options.DropSystemPrompt)
+	payload, err := openaicompat.PrepareChatBody(raw, model, true)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}

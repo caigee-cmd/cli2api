@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -1148,5 +1149,68 @@ func TestAdapterExposesCheckin(t *testing.T) {
 	client, _ := newCheckinTestClient(t, "https://agent.minimax.cn", "u-1")
 	if client.Adapter().Checkin == nil {
 		t.Fatal("minimaxcode adapter must expose Checkin")
+	}
+}
+
+func TestSessionIDForStableAcrossTurns(t *testing.T) {
+	first := sessionIDFor("acct-1", "claude-session")
+	second := sessionIDFor("acct-1", "claude-session")
+	if first == "" || first != second {
+		t.Fatalf("stable session = %q / %q", first, second)
+	}
+	if sessionIDFor("acct-2", "claude-session") == first {
+		t.Fatal("different accounts must not share session ids")
+	}
+	if sessionIDFor("acct-1", "other") == first {
+		t.Fatal("different conversations must not share session ids")
+	}
+	if sessionIDFor("acct-1", "") != "" || sessionIDFor("acct-1", "  ") != "" {
+		t.Fatal("empty conversation must not invent a session id")
+	}
+}
+
+func TestChatStreamReusesStableMavisSession(t *testing.T) {
+	var sessions []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case modelsPath:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[{"id":"MiniMax-M3","name":"MiniMax M3","tool_call":true}]}`)
+		case messagesPath:
+			sessions = append(sessions, r.Header.Get("X-Mavis-Session-Id"))
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, _ := newTestClient(t, server.URL, server.URL)
+	ctx := providers.WithConversation(context.Background(), "cc-turn-1")
+	req := translate.ChatRequest{Model: "MiniMax-M3", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}}
+	for i := 0; i < 2; i++ {
+		resp, _, err := client.ChatStream(ctx, "acct-1", req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	if len(sessions) != 2 || sessions[0] == "" || sessions[0] != sessions[1] {
+		t.Fatalf("session headers = %#v", sessions)
+	}
+	want := sessionIDFor("acct-1", "cc-turn-1")
+	if sessions[0] != want {
+		t.Fatalf("session = %q want %q", sessions[0], want)
+	}
+
+	raw := json.RawMessage(`{"model":"MiniMax-M3","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	resp, _, err := client.MessagesStreamRaw(ctx, "acct-1", raw, req, providers.RequestOptions{Model: "MiniMax-M3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(sessions) != 3 || sessions[2] != want {
+		t.Fatalf("native session headers = %#v want %q", sessions, want)
 	}
 }

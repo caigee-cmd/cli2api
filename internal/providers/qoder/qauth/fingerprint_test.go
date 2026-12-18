@@ -10,15 +10,8 @@ import (
 )
 
 func TestUserAgentIsBun(t *testing.T) {
-	if got := UserAgent(CN); got != CosyUserAgent {
-		t.Fatalf("CN UA=%q want %q", got, CosyUserAgent)
-	}
-	if got := UserAgent(Global); got != CosyUserAgent {
-		t.Fatalf("global UA=%q want %q", got, CosyUserAgent)
-	}
-	if UserAgentForURL("https://api2.qoder.sh/algo/x") != CosyUserAgent ||
-		UserAgentForURL("https://gateway.qoder.com.cn/algo/x") != CosyUserAgent {
-		t.Fatal("URL UA must be the Bun fingerprint for both editions")
+	if CosyUserAgent != "Bun/1.4.4" {
+		t.Fatalf("CosyUserAgent=%q want Bun/1.4.4", CosyUserAgent)
 	}
 	if openAPIUserAgentVersion != CosyVersion {
 		t.Fatal("OpenAPI UA version must follow CosyVersion")
@@ -77,14 +70,6 @@ func TestBearerHeadersFingerprint(t *testing.T) {
 	}
 	if got.Get("Cosy-MachineHostname") != "" {
 		t.Fatal("machine hostname must be SSE-only")
-	}
-
-	_ = OpenStreamLines(context.Background(), sess, srv.URL+"/algo/api/chat", []byte(`{}`), nil, func(string) error { return nil })
-	if got.Get("Cosy-MachineOS") != CosyMachineOS || got.Get("Cosy-MachineHostname") != MachineHostname("uid-test") {
-		t.Fatalf("sse headers os=%q host=%q", got.Get("Cosy-MachineOS"), got.Get("Cosy-MachineHostname"))
-	}
-	if got.Get("User-Agent") != CosyUserAgent {
-		t.Fatalf("sse UA=%q", got.Get("User-Agent"))
 	}
 }
 

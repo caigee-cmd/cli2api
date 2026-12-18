@@ -72,7 +72,7 @@ last-updated: 2026-12-16
 | --- | --- | --- |
 | Responses 原文 | `translate.NativeResponsesRequest` | 自有 body。`Fields()` 每次返回副本，failover 不能改到下一次 |
 | 兼容表示 | `translate.ChatRequest` | Chat/Messages 的唯一内容；Responses 仅在没有原生账号且转换成功时使用 |
-| 本次执行决定 | `providers.RequestOptions` | 显式参数，不放进 context。目前是上游模型 id 和 `DropSystemPrompt` |
+| 本次执行决定 | `providers.RequestOptions` | 显式参数，不放进 context。目前是上游模型 id（system 永透传） |
 | 原生能力 | `NativeResponsesStreamer.ResponsesStream` | 入参是原文指针和 `RequestOptions`，返回上游 Responses SSE |
 | 事件判定 | `translate.ParseResponsesEvent` | relay 和 collector 共用。`response.failed` 是终态错误，不再补第二条错误帧 |
 | 工具名还原 | `execution.ResponseToolNames` | 只在 gateway。兼容转换失败时从原文的 tools 声明补 |

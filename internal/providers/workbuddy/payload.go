@@ -190,6 +190,23 @@ func ensureCacheRetention(body map[string]any, def string) {
 	body["cache_retention"] = def
 }
 
+// bridgeAnthropicCacheRetention restores a WorkBuddy cache lane when Claude Code
+// (Anthropic Messages) was translated into OpenAI chat and lost cache_control.
+// Caller and CLI2API_WORKBUDDY_CACHE_RETENTION win: call after prepareBodyObj.
+func bridgeAnthropicCacheRetention(body map[string]any, req translate.ChatRequest) bool {
+	if body == nil || req.Protocol != translate.ClientProtocolAnthropic {
+		return false
+	}
+	if raw, ok := body["cache_retention"]; ok {
+		if value, isString := raw.(string); isString && strings.TrimSpace(value) != "" {
+			return false
+		}
+	}
+	ensureCacheRetention(body, "long")
+	policy.LogInvent("workbuddy", "cache_retention", "compat_anthropic_bridge", "long")
+	return true
+}
+
 func NormalizeTools(body map[string]any) {
 	raw, ok := body["tools"]
 	if !ok || raw == nil {
@@ -509,9 +526,8 @@ func toolResultID(result map[string]any) string {
 // is no leading system message, or when the leading system content is empty
 // after WAF/fingerprint cleanup. A real non-empty system prompt is never
 // replaced — WAF rules rewrite fingerprints in place instead of deleting the
-// whole message and re-injecting the placeholder. DropSystemPrompt still
-// strips caller system/developer messages in the executor/client before this
-// runs; the placeholder then only fills the required leading slot.
+// whole message and re-injecting the placeholder. The placeholder only fills
+// the required leading slot when the caller omitted system entirely.
 func EnsureLeadingSystem(body map[string]any) {
 	raw, ok := body["messages"]
 	if !ok {

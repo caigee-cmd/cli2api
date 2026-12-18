@@ -42,13 +42,6 @@ func (r *Registry) UpsertSpec(s providerspec.Spec) error {
 	return nil
 }
 
-// SetServiceable marks whether a provider can currently serve.
-func (r *Registry) SetServiceable(id string, ok bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.ready[id] = ok
-}
-
 // Snapshot copies current state and logs unserviceable ads.
 func (r *Registry) Snapshot() Snapshot {
 	r.mu.RLock()

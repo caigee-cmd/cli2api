@@ -12,32 +12,6 @@ func TestDefaultAccountPolicyValues(t *testing.T) {
 	if DefaultPriorityValue(0) != DefaultPriority || DefaultPriorityValue(80) != 80 {
 		t.Fatal("priority defaults to 50 unless set")
 	}
-	if DefaultDropSystemPrompt("workbuddy", nil) {
-		t.Fatal("drop system prompt defaults off (pass-through)")
-	}
-	if DefaultDropSystemPrompt("trae", nil) {
-		t.Fatal("trae must keep caller system prompts by default")
-	}
-	if DefaultDropSystemPrompt("kimi", nil) {
-		t.Fatal("kimi must keep caller system prompts by default")
-	}
-	if DefaultDropSystemPrompt("codearts", nil) {
-		t.Fatal("codearts must keep caller system prompts by default")
-	}
-	if DefaultDropSystemPrompt("opencode", nil) {
-		t.Fatal("opencode must keep caller system prompts by default")
-	}
-	if DefaultDropSystemPrompt("deveco", nil) {
-		t.Fatal("deveco must keep caller system prompts by default")
-	}
-	off := false
-	if DefaultDropSystemPrompt("workbuddy", &off) {
-		t.Fatal("explicit drop system prompt false must stick")
-	}
-	on := true
-	if !DefaultDropSystemPrompt("trae", &on) {
-		t.Fatal("explicit trae drop system prompt true must stick")
-	}
 	if DefaultWorkBuddyAutoCheckin(nil) {
 		t.Fatal("auto check-in defaults off")
 	}

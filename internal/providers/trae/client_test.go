@@ -1200,8 +1200,8 @@ func TestSettingModelKeyMatchesConsoleCanonicalForm(t *testing.T) {
 		"glm-5.2":                  "glm-5.2",
 	}
 	for input, want := range cases {
-		if got := settingModelKey(input); got != want {
-			t.Fatalf("settingModelKey(%q)=%q want %q", input, got, want)
+		if got := accounts.CanonicalModelID(input); got != want {
+			t.Fatalf("accounts.CanonicalModelID(%q)=%q want %q", input, got, want)
 		}
 	}
 }

@@ -16,4 +16,4 @@ Each supplier is **Spec (YAML data) + Hooks (code)**. Built-ins embed Spec in `i
 
 - New suppliers prefer Spec-only (R2).
 - Custom upgrades `custom-api-v1` → `provider-spec-v1` without breaking imports.
-- Dual-stack `CLI2API_ENGINE` enables gray and one-line rollback.
+- Dual-stack `CLI2API_ENGINE` enables gray and one-line rollback. (Superseded 2026-12-18: the dual-stack was retired; `CLI2API_ENGINE*` is a no-op and Spec+Hooks prepare plus `SelectStateful` are exclusive ModeV2 — see `docs/MIGRATION.md`.)

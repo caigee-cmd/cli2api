@@ -68,10 +68,14 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicCompatibilityError(w, err)
 		return
 	}
-	// Keep the exact Messages body (after the optional thinking rectifier) for
-	// same-protocol adapters. A native relay must not rebuild the message list
-	// from ChatRequest, which drops cache_control, metadata, and unknown blocks.
-	execution.Context = executor.WithRawRequest(execution.Context, translate.ClientProtocolAnthropic, rectified)
+	// Keep the client's exact Messages body for same-protocol adapters. A native
+	// relay must not rebuild the message list from ChatRequest, which drops
+	// cache_control, metadata, and unknown blocks — and it must not receive the
+	// rectified copy either: Anthropic-wire upstreams (MiniMax Code, custom
+	// Anthropic) require previous thinking blocks to be replayed verbatim so
+	// prefix caches and tool-call chains stay intact. The rectified copy only
+	// feeds the ChatRequest parsed for translated/OpenAI-compatible providers.
+	execution.Context = executor.WithRawRequest(execution.Context, translate.ClientProtocolAnthropic, rawBody)
 	releaseKey, ok := h.reserveKeySlot(r)
 	if !ok {
 		writeAnthropicKeyConcurrencyLimited(w)
@@ -89,12 +93,25 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicCompatibilityError(w, err)
 		return
 	}
-	h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusOK, 0, &StreamRelayStats{
+	stats := &StreamRelayStats{
 		PromptTokens: ptrInt(result.PromptTokens), CompletionTokens: ptrInt(result.CompletionTokens),
 		CacheReadTokens: result.CacheReadTokens, CacheWriteTokens: result.CacheWriteTokens,
 		CachedTokens: result.CachedTokens, UsageSource: result.UsageSource, Credits: result.Credits,
 		ConsumedCredits: result.ConsumedCredits, Model: result.Model,
-	}, nil, result.AttemptCount, result.ReasoningLevel)
+	}
+	if len(result.NativeAnthropicJSON) > 0 {
+		// A native Messages reply is relayed as-is; read its usage so request
+		// logs and cache-hit metrics are not zero for non-stream calls.
+		if prompt, completion, cacheRead, cacheWrite, ok := nativeAnthropicUsage(result.NativeAnthropicJSON); ok {
+			stats.PromptTokens = ptrInt(prompt)
+			stats.CompletionTokens = ptrInt(completion)
+			stats.CacheReadTokens = cacheRead
+			stats.CacheWriteTokens = cacheWrite
+			stats.CachedTokens = cacheRead
+			stats.UsageSource = "native"
+		}
+	}
+	h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusOK, 0, stats, nil, result.AttemptCount, result.ReasoningLevel)
 	if len(result.NativeAnthropicJSON) > 0 {
 		body := translate.RestoreAnthropicMessageToolNames(result.NativeAnthropicJSON, execution.ToolNames)
 		w.Header().Set("Content-Type", "application/json")

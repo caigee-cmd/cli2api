@@ -31,9 +31,6 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
 	}
-	if options.DropSystemPrompt {
-		dropRawSystemMessages(obj)
-	}
 	model := strings.TrimSpace(options.Model)
 	if model == "" {
 		model = strings.TrimSpace(req.Model)
@@ -65,27 +62,6 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 		return nil, providers.ResolvedChat{}, err
 	}
 	return streamResp, resolved, nil
-}
-
-func dropRawSystemMessages(body map[string]any) {
-	messages, ok := body["messages"].([]any)
-	if !ok {
-		return
-	}
-	kept := make([]any, 0, len(messages))
-	for _, item := range messages {
-		message, ok := item.(map[string]any)
-		if !ok {
-			kept = append(kept, item)
-			continue
-		}
-		role, _ := message["role"].(string)
-		if strings.EqualFold(strings.TrimSpace(role), "system") || strings.EqualFold(strings.TrimSpace(role), "developer") {
-			continue
-		}
-		kept = append(kept, item)
-	}
-	body["messages"] = kept
 }
 
 // soloChatHTTPRequest applies Solo prepareBodyObj + applySoloChatFields on a

@@ -52,7 +52,7 @@ func (c *Client) chatRaw(ctx context.Context, accountID string, raw json.RawMess
 	if model == "" {
 		return nil, providers.ResolvedChat{}, newProviderError(400, "kimi model is required")
 	}
-	payload, err := openaicompat.PrepareChatBody(raw, model, stream, options.DropSystemPrompt)
+	payload, err := openaicompat.PrepareChatBody(raw, model, stream)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}

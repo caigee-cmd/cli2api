@@ -8,7 +8,6 @@ import (
 	adaptercustom "github.com/caigee-cmd/cli2api/internal/adapters/custom"
 	"github.com/caigee-cmd/cli2api/internal/adapters/deveco"
 	"github.com/caigee-cmd/cli2api/internal/adapters/devin"
-	"github.com/caigee-cmd/cli2api/internal/adapters/doubaowork"
 	"github.com/caigee-cmd/cli2api/internal/adapters/freemilk"
 	"github.com/caigee-cmd/cli2api/internal/adapters/kimi"
 	"github.com/caigee-cmd/cli2api/internal/adapters/kiro"
@@ -38,7 +37,6 @@ func LoadBuiltins(r *registry.Registry) error {
 		meta.Spec,
 		devin.Spec,
 		kiro.Spec,
-		doubaowork.Spec,
 		codex.Spec,
 		qwenwork.Spec,
 		minimaxcode.Spec,

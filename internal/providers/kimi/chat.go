@@ -149,7 +149,6 @@ func (c *Client) resolveLevel(ctx context.Context, accountID, reqModel, requeste
 	}
 	level := requested
 	if level == "" {
-		_ = c.storedReasoning(ctx, reqModel) // pass-through: console store unused
 		level = providers.LockedReasoningDefault(caps)
 	}
 	return providers.ResolveReasoningLevel(level, caps), caps

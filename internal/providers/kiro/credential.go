@@ -451,17 +451,6 @@ func (c Credential) requestProfileArn() string {
 	return ""
 }
 
-func (c Credential) tokenType() string {
-	switch {
-	case c.isAPIKey():
-		return "API_KEY"
-	case c.isExternal():
-		return "EXTERNAL_IDP"
-	default:
-		return ""
-	}
-}
-
 func parseExpires(value any) int64 {
 	switch v := value.(type) {
 	case float64:

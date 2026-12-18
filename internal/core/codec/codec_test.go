@@ -1,40 +1,36 @@
 package codec_test
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/caigee-cmd/cli2api/internal/core/codec"
-	"github.com/caigee-cmd/cli2api/internal/core/ir"
 )
 
-func TestDecodeEncodeIdentity(t *testing.T) {
+func TestDecodeChatKeepsRawBodyAndExtras(t *testing.T) {
 	src := []byte(`{"model":"m","stream":false,"messages":[{"role":"user","content":"hi"}],"foo":1}`)
 	req, err := codec.DecodeChat(src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if req.Params.Model != "m" || !req.Params.Presence.Stream {
+	if req.Params.Model != "m" || !req.Params.Presence.Stream || req.Params.Stream.Value {
 		t.Fatalf("params=%+v", req.Params)
 	}
-	out, err := codec.EncodeChat(req, codec.TierIdentity)
-	if err != nil {
-		t.Fatal(err)
+	if string(req.RawBody) != string(src) {
+		t.Fatalf("raw body changed: %s", req.RawBody)
 	}
-	if string(out) != string(src) {
-		t.Fatalf("identity changed body: %s", out)
+	if string(req.Extras["foo"]) != "1" {
+		t.Fatalf("extras=%v", req.Extras)
 	}
 }
 
-func TestEncodeTranslateOmitsExtras(t *testing.T) {
-	req := ir.Request{Protocol: "chat", Params: ir.ClientParams{Model: "m"}, Extras: ir.VendorExtras{"foo": json.RawMessage(`1`)}}
-	out, err := codec.EncodeChat(req, codec.TierTranslate)
-	if err != nil {
-		t.Fatal(err)
+func TestDecodeRejectsMalformedJSON(t *testing.T) {
+	if _, err := codec.DecodeChat([]byte(`{`)); err == nil {
+		t.Fatal("DecodeChat accepted malformed JSON")
 	}
-	var obj map[string]any
-	_ = json.Unmarshal(out, &obj)
-	if _, ok := obj["foo"]; ok {
-		t.Fatalf("translate should drop extras: %v", obj)
+	if _, err := codec.DecodeMessages([]byte(`{`)); err == nil {
+		t.Fatal("DecodeMessages accepted malformed JSON")
+	}
+	if _, err := codec.DecodeResponses([]byte(`{`)); err == nil {
+		t.Fatal("DecodeResponses accepted malformed JSON")
 	}
 }

@@ -195,13 +195,11 @@ func TestProviderSettingsSeedMissingMigratesExistingGroup(t *testing.T) {
 	}
 	defer st.Close()
 
-	drop := false
 	account, err := st.Create(context.Background(), accounts.CreateAccount{
 		Name: "existing", Provider: "trae", Region: "cn",
-		CreditFloor:      floatPtr(5),
-		PercentFloor:     floatPtr(10),
-		ProxyURL:         "http://user:secret@example.test:8080",
-		DropSystemPrompt: &drop,
+		CreditFloor:  floatPtr(5),
+		PercentFloor: floatPtr(10),
+		ProxyURL:     "http://user:secret@example.test:8080",
 	})
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -228,7 +226,6 @@ func TestProviderSettingsSeedMissingMigratesExistingGroup(t *testing.T) {
 	if policy.CreditFloor == nil || *policy.CreditFloor != 5 ||
 		policy.PercentFloor == nil || *policy.PercentFloor != 10 ||
 		policy.ProxyURL != "http://user:secret@example.test:8080" ||
-		policy.DropSystemPrompt == nil || *policy.DropSystemPrompt ||
 		len(policy.EnabledModels) != 1 || policy.EnabledModels[0] != "trae-fast" {
 		t.Fatalf("unexpected seeded policy: %#v", policy)
 	}
@@ -241,7 +238,6 @@ func TestProviderSettingsSeedMissingMigratesExistingGroup(t *testing.T) {
 	if after.ProxyURL != before.ProxyURL ||
 		!sameOptionalFloat(after.CreditFloor, before.CreditFloor) ||
 		!sameOptionalFloat(after.PercentFloor, before.PercentFloor) ||
-		after.DropSystemPrompt != before.DropSystemPrompt ||
 		after.CheckinTime != before.CheckinTime ||
 		len(after.EnabledModels) != 1 || after.EnabledModels[0] != "trae-fast" {
 		t.Fatalf("seeding rewrote account row: before=%#v after=%#v", before, after)

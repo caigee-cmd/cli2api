@@ -37,10 +37,12 @@ go test ./internal/accounts -bench='BenchmarkCanonicalModelID|BenchmarkNormalize
 go test ./internal/adapters/workbuddy -bench=BenchmarkPrepareBodyObj -benchmem -count=1
 
 # Reference numbers (windows/amd64, i5-12500, 2026-12-18 local run; re-measure after hot-path edits):
-#   BenchmarkPickRouteRoundRobin     ~60 µs/op   ~19 KB    8 allocs
-#   BenchmarkSelectWRR               ~2.3 µs/op  ~5 KB    4 allocs
-#   BenchmarkCanonicalModelID        ~102 ns/op  72 B     3 allocs
-#   BenchmarkPrepareBodyObjV2        ~3.2 µs/op  ~3.9 KB  30 allocs
+#   BenchmarkPickRouteRoundRobin      ~28 µs/op   ~19 KB    8 allocs
+#   BenchmarkPickRouteAdaptive        ~29 µs/op   ~21 KB    11 allocs
+#   BenchmarkSelectWRR                ~2.5 µs/op  ~5 KB     4 allocs
+#   BenchmarkCanonicalModelID         ~110 ns/op  72 B      3 allocs (non-canonical input)
+#   BenchmarkCanonicalModelIDCanonical ~6 ns/op   0 B       0 allocs
+#   BenchmarkPrepareBodyObjV2         ~2.3 µs/op  ~3.3 KB   24 allocs
 
 # Local pprof archive (gitignored): docs/PERF.md → artifacts/perf/
 # CLI2API_ENGINE is a no-op ModeV2 env: docs/MIGRATION.md

@@ -18,9 +18,8 @@ func (c *Client) chatRequest(ctx context.Context, credential Credential, req tra
 		if locked := providers.LockedReasoningDefault(caps); locked != "" {
 			req.ReasoningEffort = []byte(`"` + locked + `"`)
 		}
-		_ = c.storedReasoning(ctx, model) // pass-through: console store unused
 	}
-	body, resolved, err := buildBody(req, caps)
+	body, resolved, err := buildBody(ctx, accountID, req, caps)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -30,7 +29,6 @@ func (c *Client) chatRequest(ctx context.Context, credential Credential, req tra
 		return nil, providers.ResolvedChat{}, err
 	}
 	setChatHeaders(httpReq.Header, credential.Bearer())
-	_ = accountID
 	return httpReq, resolved, nil
 }
 

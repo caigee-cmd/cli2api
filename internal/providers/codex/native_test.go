@@ -29,7 +29,7 @@ func TestBuildNativeBodyPreservesFieldsAndAppliesAccountPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, resolved, err := buildNativeBody(req, providers.RequestOptions{Model: "gpt-5.5", DropSystemPrompt: true}, providers.ModelCapabilities{ReasoningOptions: []string{"low", "medium", "high"}}, "session-key")
+	body, resolved, err := buildNativeBody(req, providers.RequestOptions{Model: "gpt-5.5"}, providers.ModelCapabilities{ReasoningOptions: []string{"low", "medium", "high"}}, "session-key")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,8 +40,8 @@ func TestBuildNativeBodyPreservesFieldsAndAppliesAccountPolicy(t *testing.T) {
 	if string(got["model"]) != `"gpt-5.5"` || string(got["stream"]) != "true" || string(got["store"]) != "false" {
 		t.Fatalf("rewrites = model:%s stream:%s store:%s", got["model"], got["stream"], got["store"])
 	}
-	if _, ok := got["instructions"]; ok {
-		t.Fatalf("DropSystemPrompt must omit invented empty instructions: %s", got["instructions"])
+	if string(got["instructions"]) != `"keep?"` {
+		t.Fatalf("caller instructions must pass through: %s", got["instructions"])
 	}
 	// Pass-through: client include entries are kept; the protocol-required
 	// encrypted reasoning member is only merged in when absent.
@@ -61,8 +61,9 @@ func TestBuildNativeBodyPreservesFieldsAndAppliesAccountPolicy(t *testing.T) {
 		t.Fatalf("reasoning level = %q", resolved.ReasoningLevel)
 	}
 	input := string(got["input"])
-	if strings.Contains(input, `"role":"system"`) || !strings.Contains(input, `"encrypted_content":"opaque"`) || !strings.Contains(input, `"x_item":7`) {
-		t.Fatalf("input policy/preservation failed: %s", input)
+	// Codex may normalize system→developer; harness text must still survive.
+	if !strings.Contains(input, `"content":"drop"`) || !strings.Contains(input, `"encrypted_content":"opaque"`) || !strings.Contains(input, `"x_item":7`) {
+		t.Fatalf("system/input preservation failed: %s", input)
 	}
 	for _, field := range []string{"tools", "tool_choice", "text", "x_future"} {
 		if _, ok := got[field]; !ok {

@@ -102,10 +102,3 @@ func (h *Handler) cfgProxyAPIKey() string {
 	}
 	return h.Cfg.ProxyAPIKey
 }
-
-func (h *Handler) StatsCacheSize() int {
-	if h == nil || h.Recorder == nil {
-		return 0
-	}
-	return h.Recorder.StatsCacheSize()
-}

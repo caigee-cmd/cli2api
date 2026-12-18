@@ -94,6 +94,12 @@ func NormalizeAvailableDays(raw string) (string, error) {
 
 // ScheduleAvailableAt evaluates the full schedule (window + days + timezone).
 func ScheduleAvailableAt(s AvailabilitySchedule, now time.Time) bool {
+	// Always-on fast path: without a window or weekday restriction the answer
+	// is independent of the clock and timezone, so skip the timezone load and
+	// local conversion that PickRoute would otherwise pay per candidate.
+	if strings.TrimSpace(s.Start) == "" && strings.TrimSpace(s.End) == "" && strings.TrimSpace(s.Days) == "" {
+		return true
+	}
 	local := scheduleNow(s.Timezone, now)
 	if !dayAllowed(s.Days, local.Weekday()) {
 		return false

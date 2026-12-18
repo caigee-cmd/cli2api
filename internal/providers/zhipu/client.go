@@ -27,12 +27,6 @@ type SecretReader interface {
 	GetSecret(context.Context, string) (string, bool, error)
 }
 
-// ModelSettingReader is optional. Missing it means the console reasoning
-// default is skipped and the catalog default is used.
-type ModelSettingReader interface {
-	GetProviderModelSetting(context.Context, string, string) (accounts.ProviderModelSetting, error)
-}
-
 type catalogCache struct {
 	models []providers.ModelInfo
 	at     time.Time
@@ -155,18 +149,6 @@ func (classifier) Classify(status int, body string) providers.ClassifiedError {
 	return Classify(status, body)
 }
 
-func (c *Client) storedReasoning(ctx context.Context, model string) string {
-	reader, ok := c.store.(ModelSettingReader)
-	if !ok {
-		return ""
-	}
-	stored, err := reader.GetProviderModelSetting(ctx, "zhipu", accounts.CanonicalModelID(model))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(stored.ReasoningEffort)
-}
-
 func (c *Client) resolveLevel(ctx context.Context, accountID string, reqModel, requested string) (string, providers.ModelCapabilities) {
 	caps := reasoningCaps(reqModel)
 	if info, ok := c.lookupModel(accountID, reqModel); ok && len(info.Capabilities.ReasoningOptions) > 0 {
@@ -174,7 +156,6 @@ func (c *Client) resolveLevel(ctx context.Context, accountID string, reqModel, r
 	}
 	level := requested
 	if level == "" {
-		_ = c.storedReasoning(ctx, reqModel) // pass-through: console store unused
 		level = providers.LockedReasoningDefault(caps)
 	}
 	return providers.ResolveReasoningLevel(level, caps), caps

@@ -130,19 +130,6 @@ func (c WorkerClient) Models(ctx context.Context, workerURL string, refresh bool
 	return parsed.Data, resp.StatusCode, rawBody, nil
 }
 
-func CatalogIDs(entries []map[string]any, extras []string) []string {
-	ids := append([]string{}, extras...)
-	for _, entry := range entries {
-		for _, key := range []string{"id", "mapped_key", "native_model", "display_name"} {
-			value, _ := entry[key].(string)
-			if strings.TrimSpace(value) != "" {
-				ids = append(ids, value)
-			}
-		}
-	}
-	return ids
-}
-
 func (c WorkerClient) Quota(ctx context.Context, workerURL string, force bool) (*accounts.QuotaSnapshot, error) {
 	path := strings.TrimRight(workerURL, "/") + "/admin/quota"
 	if force {

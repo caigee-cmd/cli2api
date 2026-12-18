@@ -66,12 +66,6 @@ type SecretReader interface {
 	GetSecret(context.Context, string) (string, bool, error)
 }
 
-// ModelSettingReader is optional. Missing it means console-saved reasoning
-// defaults are skipped, matching the previous anonymous type assertion.
-type ModelSettingReader interface {
-	GetProviderModelSetting(context.Context, string, string) (accounts.ProviderModelSetting, error)
-}
-
 type Client struct {
 	store Store
 	http  *http.Client
@@ -551,14 +545,6 @@ func parseProductConfig(body []byte) ([]providers.ModelInfo, error) {
 
 func (c *Client) chatRequest(ctx context.Context, accountID string, credential Credential, req translate.ChatRequest) (*http.Request, providers.ResolvedChat, error) {
 	caps := c.capsFor(req.Model)
-	storedLevel := ""
-	if setter, ok := c.store.(ModelSettingReader); ok {
-		// CanonicalModelID must match control.ModelContextKey
-		// so console-saved reasoning levels are found at chat time.
-		if stored, err := setter.GetProviderModelSetting(ctx, "workbuddy", accounts.CanonicalModelID(req.Model)); err == nil {
-			storedLevel = stored.ReasoningEffort
-		}
-	}
 	// Warm the live catalog before resolving the upstream model id and
 	// reasoning caps. Catalog entries are authoritative; we do not invent
 	// aliases when a requested id is missing.
@@ -574,8 +560,9 @@ func (c *Client) chatRequest(ctx context.Context, accountID string, credential C
 		return nil, providers.ResolvedChat{}, err
 	}
 	body["model"] = c.upstreamModelID(req.Model)
-	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, storedLevel, caps)}
+	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, "", caps)}
 	prepareBodyObj(ctx, body)
+	bridgeAnthropicCacheRetention(body, req)
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
@@ -646,12 +633,6 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 		return nil, providers.ResolvedChat{}, err
 	}
 	caps := c.capsFor(req.Model)
-	storedLevel := ""
-	if setter, ok := c.store.(ModelSettingReader); ok {
-		if stored, err := setter.GetProviderModelSetting(ctx, "workbuddy", accounts.CanonicalModelID(req.Model)); err == nil {
-			storedLevel = stored.ReasoningEffort
-		}
-	}
 	if (!c.hasCatalogEntry(req.Model) || len(caps.ReasoningOptions) == 0) && accountID != "" {
 		_, _ = c.Models(ctx, accountID)
 		caps = c.capsFor(req.Model)
@@ -661,17 +642,15 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	if options.DropSystemPrompt {
-		dropRawSystemMessages(body)
-	}
 	model := strings.TrimSpace(options.Model)
 	if model == "" {
 		model = c.upstreamModelID(req.Model)
 	}
 	body["model"] = model
 	body["stream"] = true
-	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, storedLevel, caps)}
+	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, "", caps)}
 	prepareBodyObj(ctx, body)
+	bridgeAnthropicCacheRetention(body, req)
 	prepared, err := json.Marshal(body)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
@@ -699,12 +678,6 @@ func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw jso
 		return nil, providers.ResolvedChat{}, err
 	}
 	caps := c.capsFor(req.Model)
-	storedLevel := ""
-	if setter, ok := c.store.(ModelSettingReader); ok {
-		if stored, err := setter.GetProviderModelSetting(ctx, "workbuddy", accounts.CanonicalModelID(req.Model)); err == nil {
-			storedLevel = stored.ReasoningEffort
-		}
-	}
 	if (!c.hasCatalogEntry(req.Model) || len(caps.ReasoningOptions) == 0) && accountID != "" {
 		_, _ = c.Models(ctx, accountID)
 		caps = c.capsFor(req.Model)
@@ -714,9 +687,6 @@ func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw jso
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	if options.DropSystemPrompt {
-		dropRawSystemMessages(body)
-	}
 	model := strings.TrimSpace(options.Model)
 	if model == "" {
 		model = c.upstreamModelID(req.Model)
@@ -724,8 +694,9 @@ func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw jso
 	body["model"] = model
 	// Upstream always SSE (prepareBodyObj forces stream); do not stamp false
 	// here or every non-stream collect would LogInvent protocol_override.
-	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, storedLevel, caps)}
+	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, "", caps)}
 	prepareBodyObj(ctx, body)
+	bridgeAnthropicCacheRetention(body, req)
 	prepared, err := json.Marshal(body)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
@@ -764,27 +735,6 @@ func (c *Client) newChatHTTPRequest(ctx context.Context, credential Credential, 
 	}
 	SetChatHeaders(httpReq.Header, credential, providers.ConversationFromContext(ctx))
 	return httpReq, nil
-}
-
-func dropRawSystemMessages(body map[string]any) {
-	messages, ok := body["messages"].([]any)
-	if !ok {
-		return
-	}
-	kept := make([]any, 0, len(messages))
-	for _, item := range messages {
-		message, ok := item.(map[string]any)
-		if !ok {
-			kept = append(kept, item)
-			continue
-		}
-		role, _ := message["role"].(string)
-		if strings.EqualFold(strings.TrimSpace(role), "system") || strings.EqualFold(strings.TrimSpace(role), "developer") {
-			continue
-		}
-		kept = append(kept, item)
-	}
-	body["messages"] = kept
 }
 
 // sendChat performs one chat round trip and returns a 2xx response with an

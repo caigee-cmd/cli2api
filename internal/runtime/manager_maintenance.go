@@ -542,10 +542,6 @@ func checkinSlot(value, accountID string, now time.Time) (time.Time, error) {
 	return time.Date(now.Year(), now.Month(), now.Day(), parsed.Hour(), parsed.Minute(), int(hash.Sum32()%60), 0, now.Location()), nil
 }
 
-func checkinDue(account Account, configuredTime string, now time.Time) bool {
-	return checkinDueFor(account, configuredTime, now, false)
-}
-
 func checkinDueFor(account Account, configuredTime string, now time.Time, allowDisabled bool) bool {
 	if (!account.Enabled && !allowDisabled) || !account.AutoCheckin {
 		return false

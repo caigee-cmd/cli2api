@@ -27,7 +27,14 @@ export async function api<T = any>(path: string, opts: RequestInit = {}, keyOver
   if (key && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${key}`)
   }
-  const res = await fetch(path, { ...opts, headers })
+  let res: Response
+  try {
+    res = await fetch(path, { ...opts, headers })
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err
+    const detail = err instanceof Error ? err.message : String(err || '')
+    throw new ApiError(detail ? `network error: ${detail}` : 'network error', 0)
+  }
   const text = await res.text()
   let data: any
   try {

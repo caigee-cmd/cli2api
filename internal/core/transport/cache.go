@@ -82,16 +82,3 @@ func (c *TransportCache) evictLocked() {
 		entry.transport.CloseIdleConnections()
 	}
 }
-
-// CloseIdleConnections closes idle connections on every cached transport.
-func (c *TransportCache) CloseIdleConnections() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.order == nil {
-		return
-	}
-	for element := c.order.Front(); element != nil; element = element.Next() {
-		element.Value.(*transportEntry).transport.CloseIdleConnections()
-	}
-}

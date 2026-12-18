@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -111,7 +112,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 		reqHTTP.Header.Set("X-Mavis-Agent-Id", AgentID)
 		_, zoneOffset := time.Now().Zone()
 		reqHTTP.Header.Set("X-Mavis-Timezone-Offset", fmt.Sprintf("%d", -zoneOffset))
-		reqHTTP.Header.Set("X-Mavis-Session-Id", randomUUID())
+		reqHTTP.Header.Set("X-Mavis-Session-Id", sessionHeader(ctx, accountID))
 		return reqHTTP, nil
 	}
 	client, err := c.httpClient(ctx, accountID)
@@ -292,6 +293,36 @@ func parseNonStream(raw []byte, model string) (providers.ChatOutcome, error) {
 		}
 	}
 	return outcome, nil
+}
+
+// sessionHeader returns a stable MiniMax session id for one account + gateway
+// conversation so prompt-cache prefixes stay warm across turns. Without a
+// conversation key (one-shot probes) it falls back to a fresh UUID.
+func sessionHeader(ctx context.Context, accountID string) string {
+	if id := sessionIDFor(accountID, providers.ConversationFromContext(ctx)); id != "" {
+		return id
+	}
+	return randomUUID()
+}
+
+// sessionIDFor derives X-Mavis-Session-Id the way Qoder keys COSY: one stable
+// UUID per account+conversation. Minting a new id every request forces cache
+// misses on repeated Claude Code / MiniMax Code prefixes.
+func sessionIDFor(accountID, session string) string {
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return ""
+	}
+	owner := strings.TrimSpace(accountID)
+	if owner == "" {
+		owner = "anon"
+	}
+	sum := sha256.Sum256([]byte("minimaxcode-session|" + owner + "|" + session))
+	raw := sum[:16]
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	encoded := hex.EncodeToString(raw)
+	return encoded[0:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:32]
 }
 
 func randomUUID() string {

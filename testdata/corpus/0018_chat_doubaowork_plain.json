@@ -1,1 +1,0 @@
-{"protocol": "chat", "provider": "doubaowork", "live": false, "body": {"model": "doubaowork-m4", "messages": [{"role": "user", "content": "hi-18"}], "stream": false}}

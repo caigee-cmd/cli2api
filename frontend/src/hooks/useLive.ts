@@ -68,10 +68,12 @@ export function useLive(opts?: { intervalMs?: number }) {
 
   useEffect(() => {
     let cancelled = false
+    let inflight = false
     let timer: ReturnType<typeof setInterval> | null = null
     const keep = Math.max(LIVE_SAMPLES, Math.round(60_000 / intervalMs))
     const tick = () => {
-      if (document.hidden) return
+      if (document.hidden || inflight) return
+      inflight = true
       void fetchLive()
         .then((data) => {
           if (cancelled) return
@@ -79,6 +81,7 @@ export function useLive(opts?: { intervalMs?: number }) {
           publishSample(data.in_flight, keep)
         })
         .catch(() => { /* keep last good snapshot */ })
+        .finally(() => { inflight = false })
     }
     const start = () => {
       if (timer || document.hidden) return

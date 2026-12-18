@@ -184,7 +184,6 @@ export type Overview = {
     priority?: number
     credit_floor?: number | null
     percent_floor?: number | null
-    drop_system_prompt?: boolean
     no_cooldown?: boolean
     available_start?: string
     available_end?: string

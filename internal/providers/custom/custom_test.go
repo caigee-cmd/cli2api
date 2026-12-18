@@ -532,7 +532,7 @@ func TestChatStreamRawPreservesOpenAIBody(t *testing.T) {
 	}
 }
 
-func TestBuildNativeResponsesBodyOmitsInstructionsOnDropSystem(t *testing.T) {
+func TestBuildNativeResponsesBodyKeepsCallerSystem(t *testing.T) {
 	req, err := translate.ParseNativeResponses([]byte(`{
 		"model":"client",
 		"instructions":"keep?",
@@ -545,7 +545,7 @@ func TestBuildNativeResponsesBodyOmitsInstructionsOnDropSystem(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	body, err := buildNativeResponsesBody(req, "upstream", true)
+	body, err := buildNativeResponsesBody(req, "upstream")
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -556,12 +556,12 @@ func TestBuildNativeResponsesBodyOmitsInstructionsOnDropSystem(t *testing.T) {
 	if got["model"] != "upstream" || got["stream"] != true {
 		t.Fatalf("rewrites = %#v", got)
 	}
-	if _, ok := got["instructions"]; ok {
-		t.Fatalf("pass-through must omit invented empty instructions: %#v", got)
+	if got["instructions"] != "keep?" {
+		t.Fatalf("caller instructions must pass through: %#v", got["instructions"])
 	}
 	input, _ := got["input"].([]any)
-	if len(input) != 1 {
-		t.Fatalf("system input not dropped: %#v", input)
+	if len(input) != 2 {
+		t.Fatalf("system input must pass through: %#v", input)
 	}
 }
 
@@ -586,8 +586,7 @@ func TestChatStreamRawOmitsNullAndGatewayOnly(t *testing.T) {
 		]
 	}`)
 	resp, _, err := client.ChatStreamRaw(context.Background(), accountID, raw, chatRequest("client-model"), providers.RequestOptions{
-		Model:            "upstream-model",
-		DropSystemPrompt: true,
+		Model: "upstream-model",
 	})
 	if err != nil {
 		t.Fatalf("native stream: %v", err)
@@ -600,8 +599,8 @@ func TestChatStreamRawOmitsNullAndGatewayOnly(t *testing.T) {
 		}
 	}
 	messages, _ := got["messages"].([]any)
-	if len(messages) != 1 {
-		t.Fatalf("DropSystemPrompt must omit system: %#v", messages)
+	if len(messages) != 2 {
+		t.Fatalf("harness system must pass through: %#v", messages)
 	}
 }
 

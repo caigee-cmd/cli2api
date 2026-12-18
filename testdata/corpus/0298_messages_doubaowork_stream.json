@@ -1,1 +1,0 @@
-{"protocol": "messages", "provider": "doubaowork", "live": false, "body": {"model": "doubaowork-m3", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-298"}], "stream": true}}

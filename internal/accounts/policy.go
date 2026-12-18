@@ -47,19 +47,6 @@ func DefaultPriorityValue(value int) int {
 	return value
 }
 
-// DefaultDropSystemPrompt is the create-time default. Pass-through policy keeps
-// caller system prompts unless the operator explicitly opts into stripping.
-// WorkBuddy still injects a leading placeholder when the body has no system
-// (upstream 11128); Command sends "" so /alpha/generate does not inject the
-// CLI mega-prompt. An explicit value always wins.
-func DefaultDropSystemPrompt(provider string, value *bool) bool {
-	_ = provider
-	if value != nil {
-		return *value
-	}
-	return false
-}
-
 func DefaultWorkBuddyAutoCheckin(value *bool) bool {
 	if value == nil {
 		return false

@@ -120,9 +120,6 @@ type Item struct {
 	// on success, so a persistently failing account backs off instead of
 	// being retried at a fixed interval.
 	BackoffLevel int
-	// DropSystemPrompt mirrors the stored account flag so the executor can
-	// sanitize requests per account without a store lookup per chat.
-	DropSystemPrompt bool
 	// NoCooldown is pool mode: MarkClassified records the failure but does not
 	// write a cooldown for transient kinds, so the account stays in rotation.
 	NoCooldown bool
@@ -1561,6 +1558,11 @@ func itemSaturated(item Item) bool {
 // itemModelDown applies the per-model cooldown: one model hitting a limit
 // must not take the whole account offline for other models.
 func itemModelDown(item Item, q RouteQuery, now time.Time) bool {
+	// Empty cooldown map is the common case; checking it before resolving the
+	// model skips the normalization/allocations PickRoute would pay per candidate.
+	if len(item.ModelDownUntil) == 0 {
+		return false
+	}
 	model := cooldownModel(item, effectiveModel(item, q))
 	if model == "" {
 		return false
@@ -2042,9 +2044,7 @@ func (p *Pool) MarkOK(id, model string) {
 	}
 }
 
-// SetDropSystemPrompt updates only the request-sanitization flag on a live
-// item. Routing and runtime state stay untouched so the change applies to the
-// next request without disturbing cooldowns or health.
+// SetModelRouting updates the enabled-model allowlist on a live item.
 func (p *Pool) SetModelRouting(id string, enabled []string, restricted bool) {
 	if p == nil || id == "" {
 		return
@@ -2114,20 +2114,6 @@ func (p *Pool) SetAvailableWindow(id string, schedule accounts.AvailabilitySched
 			p.items[i].AvailableEnd = normalized.End
 			p.items[i].AvailableTimezone = normalized.Timezone
 			p.items[i].AvailableDays = normalized.Days
-			return
-		}
-	}
-}
-
-func (p *Pool) SetDropSystemPrompt(id string, drop bool) {
-	if p == nil || id == "" {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID == id {
-			p.items[i].DropSystemPrompt = drop
 			return
 		}
 	}
@@ -2764,7 +2750,7 @@ func (item Item) cloneReady() Item {
 
 // cloneProbe is the diagnostic RoutableItems snapshot. Route matching already
 // ran under Pool.mu; the probe loop only needs identity, worker URL/runtime,
-// DropSystemPrompt, and Models/NativeModels/ProvenModels for sanitizeForItem.
+// Models/NativeModels/ProvenModels for sanitizeForItem.
 // Catalog/Quota/FreeModels/EnabledModels and cooldown maps are cleared so a
 // long probe batch does not pin those headers across upstream round-trips.
 // A detached []Item is still required: probes hold each account across HTTP

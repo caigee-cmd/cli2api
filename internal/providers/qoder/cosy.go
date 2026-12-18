@@ -214,29 +214,6 @@ func EncodeBody(plain []byte) string {
 	return b.String()
 }
 
-func DecodeBody(encoded string) ([]byte, error) {
-	var b strings.Builder
-	b.Grow(len(encoded))
-	for i := 0; i < len(encoded); i++ {
-		c := encoded[i]
-		if c == '$' {
-			b.WriteByte('=')
-			continue
-		}
-		if idx := strings.IndexByte(cosyCustomAlphabet, c); idx >= 0 {
-			b.WriteByte(cosyStdAlphabet[idx])
-			continue
-		}
-		b.WriteByte(c)
-	}
-	std := b.String()
-	n := len(std)
-	a := n / 3
-	r1, r2, r3 := std[:a], std[a:n-a], std[n-a:]
-	original := r3 + r2 + r1
-	return base64.StdEncoding.DecodeString(original)
-}
-
 // ChatEndpointHook replaces the signed chat URL in tests. Production leaves it nil.
 var ChatEndpointHook func(region string) string
 

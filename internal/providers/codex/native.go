@@ -22,7 +22,7 @@ func (c *Client) ResponsesStream(ctx context.Context, accountID string, req *tra
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	sessionID := sessionIDFor(accountID)
+	sessionID := sessionIDFor(ctx, accountID)
 	model := strings.TrimSpace(options.Model)
 	if model == "" {
 		model = req.Model()
@@ -83,16 +83,6 @@ func buildNativeBody(req *translate.NativeResponsesRequest, options providers.Re
 	if model == "" {
 		model = req.Model()
 	}
-	if options.DropSystemPrompt {
-		// Pass-through: omit instructions rather than inventing "". Non-ChatGPT
-		// re-adds via ensureCodexInstructions when the protocol requires it.
-		delete(fields, "instructions")
-		input, err := dropNativeSystemInput(fields["input"])
-		if err != nil {
-			return nil, providers.ResolvedChat{}, err
-		}
-		fields["input"] = input
-	}
 	resolved := providers.ResolvedChat{}
 	if level := providers.ResolveReasoningLevel(req.RequestedReasoningEffort(), caps); level != "" {
 		reasoning, err := withReasoningEffort(fields["reasoning"], level)
@@ -107,31 +97,6 @@ func buildNativeBody(req *translate.NativeResponsesRequest, options providers.Re
 	}
 	body, err := json.Marshal(fields)
 	return body, resolved, err
-}
-
-func dropNativeSystemInput(raw json.RawMessage) (json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return raw, nil
-	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(trimmed, &items); err != nil {
-		return nil, err
-	}
-	kept := make([]json.RawMessage, 0, len(items))
-	for _, item := range items {
-		var probe struct {
-			Type string `json:"type"`
-			Role string `json:"role"`
-		}
-		if json.Unmarshal(item, &probe) == nil && (probe.Type == "" || probe.Type == "message") {
-			if role := strings.ToLower(strings.TrimSpace(probe.Role)); role == "system" || role == "developer" {
-				continue
-			}
-		}
-		kept = append(kept, item)
-	}
-	return json.Marshal(kept)
 }
 
 // withReasoningEffort sets reasoning.effort and keeps every other member

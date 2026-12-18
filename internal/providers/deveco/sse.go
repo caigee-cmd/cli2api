@@ -189,28 +189,6 @@ func rewriteContextOverflowSseLine(line string) string {
 	return line[:idx] + prefix + " " + string(encoded) + carriage
 }
 
-// rewriteContextOverflowBody rewrites a whole non-stream JSON overflow body;
-// empty string when it is not an overflow.
-func rewriteContextOverflowBody(text string) string {
-	trimmed := strings.TrimSpace(text)
-	if !overflowPayloadMaybe(trimmed) {
-		return ""
-	}
-	var payload map[string]any
-	if json.Unmarshal([]byte(trimmed), &payload) != nil {
-		return ""
-	}
-	normalized := normalizeContextOverflowPayload(payload)
-	if normalized == nil {
-		return ""
-	}
-	encoded, err := json.Marshal(normalized)
-	if err != nil {
-		return ""
-	}
-	return string(encoded)
-}
-
 // contextOverflowMessageFromBody returns the overflow message for a raw body,
 // or "" when it is not a context overflow.
 func contextOverflowMessageFromBody(text string) string {

@@ -4,19 +4,6 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/executor"
 )
 
-// AccountModelAllowsFromItems projects Pool items into the shared allow /
-// catalog shape used by L1 projection, L2 filters, and coverage reports.
-func AccountModelAllowsFromItems(items []executor.Item) []AccountModelAllow {
-	if len(items) == 0 {
-		return nil
-	}
-	out := make([]AccountModelAllow, 0, len(items))
-	for _, item := range items {
-		out = append(out, accountModelAllowFromItem(item))
-	}
-	return out
-}
-
 // AccountModelAllowsFromPool projects live pool members without an Items()
 // clone. Catalog / Models / EnabledModels / ProvenModels are shared immutable
 // snapshots (pool copy-on-write / wholesale replace before mutation).

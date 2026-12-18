@@ -37,7 +37,6 @@ type AccountBundleEntry struct {
 	Enabled              bool                     `json:"enabled"`
 	MaxInFlight          int                      `json:"max_inflight"`
 	Priority             int                      `json:"priority"`
-	DropSystemPrompt     *bool                    `json:"drop_system_prompt,omitempty"`
 	NoCooldown           bool                     `json:"no_cooldown,omitempty"`
 	EnabledModels        []string                 `json:"enabled_models,omitempty"`
 	ModelsRestricted     bool                     `json:"models_restricted,omitempty"`
@@ -91,8 +90,6 @@ func (a *Accounts) ExportBundle(ctx context.Context) (AccountBundle, error) {
 			// provider policy, and writing that back would pin every account.
 			ProxyURL: account.StoredProxyURL,
 		}
-		drop := account.DropSystemPrompt
-		entry.DropSystemPrompt = &drop
 		// A missing credential is not fatal: keep the account configuration so
 		// the operator can sign in again after the move.
 		if exported, exportErr := a.Export(ctx, account.ID); exportErr == nil {
@@ -152,7 +149,6 @@ func (a *Accounts) importBundleEntry(ctx context.Context, entry AccountBundleEnt
 		Enabled:              false,
 		MaxInFlight:          entry.MaxInFlight,
 		Priority:             entry.Priority,
-		DropSystemPrompt:     entry.DropSystemPrompt,
 		NoCooldown:           boolPtr(entry.NoCooldown),
 		WorkBuddyAutoCheckin: boolPtr(entry.WorkBuddyAutoCheckin),
 		WorkBuddyCheckinTime: entry.WorkBuddyCheckinTime,

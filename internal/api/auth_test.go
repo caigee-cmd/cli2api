@@ -279,56 +279,23 @@ func TestModelContextSettingsDoNotInventMaxInputTokens(t *testing.T) {
 	}
 }
 
-func TestModelContextSettingsAPI(t *testing.T) {
+func TestModelContextSettingsAPIRejectsPatch(t *testing.T) {
 	srv := New(config.Config{
 		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
 		QoderHome: t.TempDir(), DataDir: t.TempDir(),
 	})
 	defer srv.Close()
 
-	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// App startup may probe the pool after this fake worker is registered.
-		// Handle background traffic separately from the catalog assertions.
-		if r.URL.Path == "/health" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ready": true, "hot": true})
-			return
-		}
-		if r.URL.Path == "/admin/quota" {
-			http.NotFound(w, r)
-			return
-		}
-		if r.URL.Path != "/admin/models" {
-			t.Errorf("worker path = %s", r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{
-			"id": "minimax-m3", "display_name": "MiniMax-M3", "mapped_key": "mmodel",
-		}}})
-	}))
-	defer worker.Close()
-	srv.Pool.Upsert(executor.Item{ID: "test", URL: worker.URL})
-
 	req := httptest.NewRequest(http.MethodPatch, "/api/models/minimax-m3", bytes.NewBufferString(`{"context_length":500000}`))
 	req.Header.Set("Authorization", "Bearer secret")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
+	if rec.Code != http.StatusMethodNotAllowed || !bytes.Contains(rec.Body.Bytes(), []byte(`catalog-only`)) {
 		t.Fatalf("PATCH model context: %d %s", rec.Code, rec.Body.String())
-	}
-
-	// Pool-wide reads no longer block on missing L0 (they fill in the
-	// background); refresh=1 is the synchronous path that ensures the catalog.
-	req = httptest.NewRequest(http.MethodGet, "/api/models?refresh=1", nil)
-	req.Header.Set("Authorization", "Bearer secret")
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"context_length":500000`)) {
-		t.Fatalf("GET models: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
-func TestTraeMaxModeSettingDoesNotChangeQoderContext(t *testing.T) {
+func TestModelSettingPatchIsCatalogOnly(t *testing.T) {
 	srv := New(config.Config{
 		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
 		QoderHome: t.TempDir(), DataDir: t.TempDir(),
@@ -342,7 +309,7 @@ func TestTraeMaxModeSettingDoesNotChangeQoderContext(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"max_mode":true`)) {
+	if rec.Code != http.StatusMethodNotAllowed || !bytes.Contains(rec.Body.Bytes(), []byte(`"code":"method_not_allowed"`)) {
 		t.Fatalf("PATCH trae max mode: %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -357,54 +324,13 @@ func TestTraeMaxModeSettingDoesNotChangeQoderContext(t *testing.T) {
 	if len(traeReq.ContextLength) != 0 || len(traeReq.MaxInputTokens) != 0 {
 		t.Fatalf("trae request received qoder context defaults: %+v", traeReq)
 	}
-}
 
-func TestWorkBuddyReasoningSettingDoesNotChangeQoderContext(t *testing.T) {
-	srv := New(config.Config{
-		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
-		QoderHome: t.TempDir(), DataDir: t.TempDir(),
-	})
-	defer srv.Close()
-	if err := srv.Manager.Store().SetModelContext(context.Background(), "glm-5.3", 250000); err != nil {
-		t.Fatal(err)
-	}
-	req := httptest.NewRequest(http.MethodPatch, "/api/models/workbuddy/glm-5.3", bytes.NewBufferString(`{"reasoning_effort":"xhigh"}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"reasoning_effort":"xhigh"`)) {
-		t.Fatalf("PATCH workbuddy reasoning: %d %s", rec.Code, rec.Body.String())
-	}
-	got, ok, err := srv.Manager.Store().GetModelContext(context.Background(), "glm-5.3")
-	if err != nil || !ok || got != 250000 {
-		t.Fatalf("qoder context mutated: %d %v %v", got, ok, err)
-	}
-}
-
-func TestProviderModelSettingFailuresStayBadRequest(t *testing.T) {
-	srv := New(config.Config{
-		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
-		QoderHome: t.TempDir(), DataDir: t.TempDir(),
-	})
-	defer srv.Close()
-
-	req := httptest.NewRequest(http.MethodPatch, "/api/models/workbuddy/glm-5.3", bytes.NewBufferString(`{"max_mode":true}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte(`"code":"invalid_request"`)) {
-		t.Fatalf("workbuddy max PATCH: %d %s", rec.Code, rec.Body.String())
-	}
-
-	if err := srv.Manager.Store().Close(); err != nil {
-		t.Fatal(err)
-	}
-	req = httptest.NewRequest(http.MethodPatch, "/api/models/trae/glm-5.2", bytes.NewBufferString(`{"max_mode":true}`))
+	req = httptest.NewRequest(http.MethodPatch, "/api/models/workbuddy/glm-5.3", bytes.NewBufferString(`{"reasoning_effort":"xhigh"}`))
 	req.Header.Set("Authorization", "Bearer secret")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte(`"code":"model_setting_failed"`)) {
-		t.Fatalf("closed-store PATCH: %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusMethodNotAllowed || !bytes.Contains(rec.Body.Bytes(), []byte(`catalog-only`)) {
+		t.Fatalf("PATCH workbuddy reasoning: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -695,7 +621,7 @@ func TestAccountsAPICreatesAndListsDisabledAccount(t *testing.T) {
 		DataDir:     dataDir,
 	})
 	defer srv.Close()
-	body := bytes.NewBufferString(`{"name":"Work","enabled":false,"max_inflight":5,"drop_system_prompt":false}`)
+	body := bytes.NewBufferString(`{"name":"Work","enabled":false,"max_inflight":5}`)
 	req := httptest.NewRequest(http.MethodPost, "/api/accounts", body)
 	req.Header.Set("Authorization", "Bearer secret")
 	req.Header.Set("Content-Type", "application/json")
@@ -714,16 +640,15 @@ func TestAccountsAPICreatesAndListsDisabledAccount(t *testing.T) {
 	}
 	var payload struct {
 		Data []struct {
-			Name             string `json:"name"`
-			Enabled          bool   `json:"enabled"`
-			MaxInFlight      int    `json:"max_inflight"`
-			DropSystemPrompt bool   `json:"drop_system_prompt"`
+			Name        string `json:"name"`
+			Enabled     bool   `json:"enabled"`
+			MaxInFlight int    `json:"max_inflight"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if len(payload.Data) != 1 || payload.Data[0].Name != "Work" || payload.Data[0].Enabled || payload.Data[0].MaxInFlight != 5 || payload.Data[0].DropSystemPrompt {
+	if len(payload.Data) != 1 || payload.Data[0].Name != "Work" || payload.Data[0].Enabled || payload.Data[0].MaxInFlight != 5 {
 		t.Fatalf("accounts payload = %+v", payload.Data)
 	}
 }

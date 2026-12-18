@@ -57,15 +57,3 @@ func trimRightSlash(value string) string {
 	}
 	return value
 }
-
-func setTestHosts(base string) func() {
-	hostMu.Lock()
-	prevChat, prevRest := chatOverride, restOverride
-	chatOverride, restOverride = base, base
-	hostMu.Unlock()
-	return func() {
-		hostMu.Lock()
-		chatOverride, restOverride = prevChat, prevRest
-		hostMu.Unlock()
-	}
-}

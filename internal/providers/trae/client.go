@@ -1053,13 +1053,6 @@ func (c *Client) lookupCatalogModel(model string) (providers.ModelInfo, bool) {
 	return info, ok
 }
 
-// settingModelKey mirrors control.ModelContextKey so provider settings saved by
-// the console are found again at chat time. Trae config_name is mixed-case and
-// may contain underscores; both sides must canonicalize identically.
-func settingModelKey(model string) string {
-	return accounts.CanonicalModelID(model)
-}
-
 func (c *Client) chatRequest(ctx context.Context, credential Credential, req translate.ChatRequest, accountID string) (*http.Request, providers.ResolvedChat, error) {
 	// Typed sanitize + wire map (no Marshal→map). prepareBodyObj mutates the
 	// same map; unknown top-level members still need ChatStreamRaw.
@@ -1359,12 +1352,6 @@ type entitlementBucket struct {
 	remain int64
 	used   int64
 	total  int64
-}
-
-// parseEntitlementUsage sums every credit pack (both buckets).
-func parseEntitlementUsage(body []byte) (remain, used, total int64) {
-	general, work := parseEntitlementBuckets(body)
-	return general.remain + work.remain, general.used + work.used, general.total + work.total
 }
 
 // parseEntitlementBuckets splits the credit packs into the General bucket

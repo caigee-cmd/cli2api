@@ -40,7 +40,6 @@ func (h *Handler) HandleAccounts(w http.ResponseWriter, r *http.Request) {
 			Priority             int      `json:"priority"`
 			CreditFloor          *float64 `json:"credit_floor,omitempty"`
 			PercentFloor         *float64 `json:"percent_floor,omitempty"`
-			DropSystemPrompt     *bool    `json:"drop_system_prompt"`
 			NoCooldown           *bool    `json:"no_cooldown"`
 			AvailableStart       string   `json:"available_start"`
 			AvailableEnd         string   `json:"available_end"`
@@ -64,9 +63,9 @@ func (h *Handler) HandleAccounts(w http.ResponseWriter, r *http.Request) {
 			AutoCheckin: input.AutoCheckin, CheckinTime: input.CheckinTime,
 			Name: input.Name, Provider: input.Provider, Region: input.Region,
 			Enabled: input.Enabled, MaxInFlight: input.MaxInFlight, Priority: input.Priority,
-			CreditFloor:      input.CreditFloor,
-			PercentFloor:     input.PercentFloor,
-			DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown,
+			CreditFloor:    input.CreditFloor,
+			PercentFloor:   input.PercentFloor,
+			NoCooldown:     input.NoCooldown,
 			AvailableStart: input.AvailableStart, AvailableEnd: input.AvailableEnd,
 			AvailableTimezone: input.AvailableTimezone, AvailableDays: input.AvailableDays,
 			WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
@@ -214,7 +213,6 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 				Priority             *int     `json:"priority"`
 				CreditFloor          *float64 `json:"credit_floor"`
 				PercentFloor         *float64 `json:"percent_floor"`
-				DropSystemPrompt     *bool    `json:"drop_system_prompt"`
 				NoCooldown           *bool    `json:"no_cooldown"`
 				AvailableStart       *string  `json:"available_start"`
 				AvailableEnd         *string  `json:"available_end"`
@@ -235,12 +233,12 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 			account, err := h.Control.Accounts.Update(r.Context(), accountID, accounts.UpdateAccount{
 				AutoCheckin: input.AutoCheckin, CheckinTime: input.CheckinTime,
 				Name: input.Name, Enabled: input.Enabled, MaxInFlight: input.MaxInFlight, Priority: input.Priority,
-				CreditFloor:      input.CreditFloor,
-				PercentFloor:     input.PercentFloor,
-				SetCreditFloor:   hasJSONField(raw, "credit_floor"),
-				SetPercentFloor:  hasJSONField(raw, "percent_floor"),
-				DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown,
-				AvailableStart: input.AvailableStart, AvailableEnd: input.AvailableEnd,
+				CreditFloor:     input.CreditFloor,
+				PercentFloor:    input.PercentFloor,
+				SetCreditFloor:  hasJSONField(raw, "credit_floor"),
+				SetPercentFloor: hasJSONField(raw, "percent_floor"),
+				NoCooldown:      input.NoCooldown,
+				AvailableStart:  input.AvailableStart, AvailableEnd: input.AvailableEnd,
 				AvailableTimezone: input.AvailableTimezone, AvailableDays: input.AvailableDays,
 				SetAvailableWindow: hasJSONField(raw, "available_start") || hasJSONField(raw, "available_end") ||
 					hasJSONField(raw, "available_timezone") || hasJSONField(raw, "available_days"),

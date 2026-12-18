@@ -726,11 +726,10 @@ func (c *Client) refreshTokens(ctx context.Context, accountID string, stored, ef
 // ---------------------------------------------------------------------------
 
 func (c *Client) chatRequest(ctx context.Context, credential Credential, req translate.ChatRequest, accountID string) (*http.Request, providers.ResolvedChat, error) {
-	// A per-account prompt_cache_key keeps the upstream session cache warm and
-	// satisfies the codex backend's Session-Id expectation (CLIProxyAPI sends a
-	// session UUID; a stable account-scoped id is equivalent here because one
-	// account is one upstream identity).
-	sessionID := sessionIDFor(accountID)
+	// prompt_cache_key / Session-Id: prefer the gateway conversation key so
+	// multi-turn Codex harness prefixes stay warm on one cache lane; fall back
+	// to a stable account-scoped id when the request has no conversation.
+	sessionID := sessionIDFor(ctx, accountID)
 	if credential.UsesChatGPT() {
 		sessionID = ""
 	}
@@ -759,11 +758,24 @@ func (c *Client) chatRequest(ctx context.Context, credential Credential, req tra
 	return httpReq, resolved, nil
 }
 
-// sessionIDFor derives a deterministic UUID-shaped session id from the account
-// id, matching the upstream's prompt_cache_key/Session-Id convention.
-func sessionIDFor(accountID string) string {
+// sessionIDFor derives a deterministic UUID-shaped session id for Codex
+// prompt_cache_key / Session-Id. Conversation-scoped when the gateway has a
+// sticky key; otherwise account-scoped so one-shot traffic still caches.
+func sessionIDFor(ctx context.Context, accountID string) string {
+	accountID = strings.TrimSpace(accountID)
+	if conv := strings.TrimSpace(providers.ConversationFromContext(ctx)); conv != "" {
+		sum := sha256.Sum256([]byte("cli2api:codex:" + accountID + "|" + conv))
+		return uuidFromSum(sum[:])
+	}
 	sum := sha256.Sum256([]byte("cli2api:codex:" + accountID))
-	hexSum := hex.EncodeToString(sum[:])
+	return uuidFromSum(sum[:])
+}
+
+func uuidFromSum(sum []byte) string {
+	if len(sum) < 16 {
+		sum = append(sum, make([]byte, 16-len(sum))...)
+	}
+	hexSum := hex.EncodeToString(sum[:16])
 	return fmt.Sprintf("%s-%s-%s-%s-%s", hexSum[0:8], hexSum[8:12], hexSum[12:16], hexSum[16:20], hexSum[20:32])
 }
 

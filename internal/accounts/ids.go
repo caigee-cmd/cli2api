@@ -128,12 +128,39 @@ func NormalizeRegion(region string) string {
 var modelIDReplacer = strings.NewReplacer("_", "-", " ", "-")
 
 func CanonicalModelID(model string) string {
+	// Fast path: already canonical ASCII (no trimming, no uppercase, no
+	// separators to fold). PickRoute calls this for every catalog spelling on
+	// every candidate, and the common catalog id is already canonical, so
+	// skipping ToLower + Replacer avoids three allocations per call.
+	if isCanonicalModelASCII(model) {
+		return model
+	}
 	key := strings.ToLower(strings.TrimSpace(model))
 	key = modelIDReplacer.Replace(key)
 	// Empty is not a model. Returning "auto" here used to turn a failed alias
 	// lookup into an accidental alias to the auto model, making allowlist
 	// checks treat every catalog entry as served when "auto" was enabled.
 	return key
+}
+
+// isCanonicalModelASCII reports whether strings.ToLower(strings.TrimSpace(s))
+// + modelIDReplacer.Replace would be a no-op. Non-ASCII input falls through to
+// the slow path so Unicode case folding and whitespace trimming stay exact.
+func isCanonicalModelASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return false
+		}
+		if c >= 'A' && c <= 'Z' {
+			return false
+		}
+		switch c {
+		case '_', ' ', '\t', '\n', '\v', '\f', '\r':
+			return false
+		}
+	}
+	return true
 }
 
 // NormalizeEnabledModels canonicalizes the catalog models an account may

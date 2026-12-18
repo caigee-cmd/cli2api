@@ -2,6 +2,7 @@ package codearts
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,7 +17,7 @@ import (
 // buildChatBody maps the internal request to the native CodeArts
 // chat-completions shape. The upstream accepts the OpenAI wire format, with two
 // deviations: tool_choice must be a string, and max_tokens is the only cap.
-func buildChatBody(req translate.ChatRequest, model, level string, allowImages bool) (map[string]any, error) {
+func buildChatBody(ctx context.Context, accountID string, req translate.ChatRequest, model, level string, allowImages bool) (map[string]any, error) {
 	tools, choice, err := nativeTools(req.Tools, req.ToolChoice)
 	if err != nil {
 		return nil, err
@@ -28,7 +29,7 @@ func buildChatBody(req translate.ChatRequest, model, level string, allowImages b
 	if len(messages) == 0 {
 		return nil, fmt.Errorf("codearts request has no messages")
 	}
-	chatID := chatIDFor(req.Messages)
+	chatID := chatIDFor(accountID, providers.ConversationFromContext(ctx), req.Messages)
 	// stream is protocol scaffolding on this rebuilt body (client stream is not
 	// read). Fill silently — no per-request LogInvent.
 	body := map[string]any{
@@ -72,10 +73,20 @@ func buildChatBody(req translate.ChatRequest, model, level string, allowImages b
 	return body, nil
 }
 
-// chatIDFor derives a stable upstream chat id from the first user message. The
-// V2 endpoint does not keep semantic context (the full message list is replayed
+// chatIDFor derives a stable upstream chat / prompt-cache id. Prefer the
+// gateway conversation key so multi-turn harnesses stay on one cache lane;
+// without a session, fall back to a hash of the first user message. The V2
+// endpoint does not keep semantic context (the full message list is replayed
 // on every turn); the id only drives prompt-cache affinity.
-func chatIDFor(messages []translate.ChatMessage) string {
+func chatIDFor(accountID, session string, messages []translate.ChatMessage) string {
+	if session = strings.TrimSpace(session); session != "" {
+		owner := strings.TrimSpace(accountID)
+		if owner == "" {
+			owner = "codearts"
+		}
+		sum := sha256.Sum256([]byte("codearts-session|" + owner + "|" + session))
+		return hex.EncodeToString(sum[:16])
+	}
 	for _, message := range messages {
 		if !strings.EqualFold(strings.TrimSpace(message.Role), "user") {
 			continue

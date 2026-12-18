@@ -761,7 +761,10 @@ func catalogInt(value any) (int, bool) {
 	}
 }
 
-func decorateProviderSettings(ctx context.Context, settings *Settings, item map[string]any, provider, settingsKey string) {
+// decorateProviderSettings advertises catalog capabilities only. Console-stored
+// max_mode / reasoning_effort no longer overlay the display or chat path;
+// harnesses send effort/max explicitly and ResolveReasoningLevel maps them.
+func decorateProviderSettings(_ context.Context, _ *Settings, item map[string]any, provider, _ string) {
 	dev, _ := catalogInt(item["catalog_context_length"])
 	max, _ := catalogInt(item["catalog_context_length_max"])
 	// A Trae model truly supports max mode only when it declares a second
@@ -777,75 +780,41 @@ func decorateProviderSettings(ctx context.Context, settings *Settings, item map[
 	if provider == "trae" {
 		item["supports_max_mode"] = supportsMax
 	}
-	var setting accounts.ProviderModelSetting
-	if settings != nil {
-		setting, _ = settings.GetProviderModelSetting(ctx, provider, settingsKey)
-	}
-	maxMode := setting.MaxMode && supportsMax && provider == "trae"
-	item["max_mode"] = maxMode
-	window := dev
-	if maxMode && max > 0 {
-		window = max
-	}
-	if window > 0 {
-		item["context_length"] = window
+	item["max_mode"] = false
+	if dev > 0 {
+		item["context_length"] = dev
 		item["default_context_length"] = dev
 	}
-	// The prompt/output ceilings deliberately stay at the default tier here. The
-	// console selects the Max tier from prompt_max_tokens_max / max_output_tokens_max
-	// at render time based on the toggle, so turning max mode off always restores
-	// the default tier instead of leaving the mutated Max value in place.
-	defaultLevel, _ := item["reasoning_default"].(string)
-	selected := defaultLevel
-	if setting.ReasoningEffort != "" {
-		selected = setting.ReasoningEffort
+	if defaultLevel, _ := item["reasoning_default"].(string); defaultLevel != "" {
+		item["reasoning_effort"] = defaultLevel
 	}
-	if selected != "" {
-		item["reasoning_effort"] = selected
-	}
-	item["context_custom"] = maxMode || (setting.ReasoningEffort != "" && setting.ReasoningEffort != defaultLevel)
+	item["context_custom"] = false
 }
 
-// DecorateModelsWithContext applies console settings without mutating the
-// shared catalog snapshot.
-// decorateQoderContext presents Qoder's context like Trae's Max-context switch:
-// a default window and a larger selectable window, with a boolean toggle. Qoder
-// has no is_max_mode flag upstream, so the toggle maps onto the numeric window
-// the adapter already forwards: on stores the larger window, off clears it and
-// the request falls back to the model's default. An explicitly stored window
-// still wins for display so the settings PATCH round-trips. `supports_max_mode`
-// is true only when the catalog advertises a strictly larger window.
-func decorateQoderContext(settings *Settings, item map[string]any, settingsKey string, stored int, hasStored bool) {
+// DecorateModelsWithContext copies catalog capability ads onto the console
+// model list without mutating the shared snapshot. Operator overlays (stored
+// context windows / max_mode / reasoning_effort) are ignored: they do not
+// affect chat, and the console no longer edits them.
+//
+// decorateQoderContext advertises default vs Max window tiers from the
+// upstream catalog. Qoder has no is_max_mode flag upstream; clients that want
+// the larger window send it themselves.
+func decorateQoderContext(settings *Settings, item map[string]any, settingsKey string, _ int, _ bool) {
 	dev, _ := catalogInt(item["catalog_context_length"])
 	if dev <= 0 && settings != nil {
 		dev = settings.DefaultContextLength(settingsKey)
 	}
 	maxWindow, _ := catalogInt(item["catalog_context_length_max"])
-	supportsMax := maxWindow > dev
-	item["supports_max_mode"] = supportsMax
-	maxMode := supportsMax && hasStored && stored >= maxWindow
-	item["max_mode"] = maxMode
-	window := dev
-	if hasStored && stored > 0 {
-		window = stored
-	}
-	if window > 0 {
-		item["context_length"] = window
-	}
+	item["supports_max_mode"] = maxWindow > dev
+	item["max_mode"] = false
 	if dev > 0 {
+		item["context_length"] = dev
 		item["default_context_length"] = dev
 	}
-	item["context_custom"] = hasStored
+	item["context_custom"] = false
 }
 
 func DecorateModelsWithContext(ctx context.Context, settings *Settings, models []map[string]any) []map[string]any {
-	configured := map[string]int{}
-	if settings != nil {
-		listed, err := settings.ListModelContexts(ctx)
-		if err == nil {
-			configured = listed
-		}
-	}
 	decorated := make([]map[string]any, 0, len(models))
 	for _, model := range models {
 		item := make(map[string]any, len(model)+4)
@@ -860,7 +829,7 @@ func DecorateModelsWithContext(ctx context.Context, settings *Settings, models [
 		provider = strings.ToLower(strings.TrimSpace(provider))
 		settingsKey := ModelContextKey(id)
 		item["settings_key"] = settingsKey
-		item["context_editable"] = provider == "" || provider == "qoder"
+		item["context_editable"] = false
 		if catalogWindow, ok := catalogInt(item["catalog_context_length"]); ok && catalogWindow > 0 {
 			item["catalog_context_length"] = catalogWindow
 		}
@@ -868,8 +837,7 @@ func DecorateModelsWithContext(ctx context.Context, settings *Settings, models [
 		case "trae", "workbuddy", "kimi", "codearts":
 			decorateProviderSettings(ctx, settings, item, provider, settingsKey)
 		case "qoder":
-			stored, hasStored := configured[settingsKey]
-			decorateQoderContext(settings, item, settingsKey, stored, hasStored)
+			decorateQoderContext(settings, item, settingsKey, 0, false)
 		default:
 			// Prefer the window the provider actually reports for this model over
 			// the hardcoded fallback, so the console never mis-sizes a model.
@@ -879,13 +847,9 @@ func DecorateModelsWithContext(ctx context.Context, settings *Settings, models [
 			} else if settings != nil {
 				defaultValue = settings.DefaultContextLength(settingsKey)
 			}
-			value, custom := configured[settingsKey]
-			if !custom {
-				value = defaultValue
-			}
-			item["context_length"] = value
+			item["context_length"] = defaultValue
 			item["default_context_length"] = defaultValue
-			item["context_custom"] = custom
+			item["context_custom"] = false
 		}
 		decorated = append(decorated, item)
 	}

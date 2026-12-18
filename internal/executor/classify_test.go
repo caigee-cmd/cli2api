@@ -237,14 +237,14 @@ func TestClassifyContentScreeningStaysRequestLevel(t *testing.T) {
 }
 
 func TestParseRetryAfterSupportsDurationAndDateFormats(t *testing.T) {
-	got := ParseRetryAfter("708.717057ms", time.Minute)
+	got := ParseRetryAfterHint("", "708.717057ms", time.Minute)
 	if got < 708*time.Millisecond || got > 709*time.Millisecond {
 		t.Fatalf("duration=%v", got)
 	}
 
 	future := time.Now().Add(45 * time.Second).UTC()
 	for _, raw := range []string{future.Format(time.RFC3339), future.Format(http.TimeFormat)} {
-		got = ParseRetryAfter(raw, 0)
+		got = ParseRetryAfterHint("", raw, 0)
 		if got < 40*time.Second || got > 46*time.Second {
 			t.Fatalf("raw=%q date duration=%v", raw, got)
 		}
@@ -257,7 +257,7 @@ func TestParseRetryAfterSupportsUnixSecondsAndMilliseconds(t *testing.T) {
 		strconv.FormatInt(future.Unix(), 10),
 		strconv.FormatInt(future.UnixMilli(), 10),
 	} {
-		got := ParseRetryAfter(raw, 0)
+		got := ParseRetryAfterHint("", raw, 0)
 		if got < 40*time.Second || got > 46*time.Second {
 			t.Fatalf("raw=%q duration=%v", raw, got)
 		}

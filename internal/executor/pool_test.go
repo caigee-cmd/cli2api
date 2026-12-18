@@ -845,7 +845,7 @@ func TestRoutableItemsUsesCloneProbe(t *testing.T) {
 	p.Upsert(Item{
 		ID: "a", Provider: "qoder", Region: "global",
 		URL: "http://worker", Runtime: "worker",
-		Models: []string{"glm-5.3"}, DropSystemPrompt: true,
+		Models:         []string{"glm-5.3"},
 		NativeModels:   map[string]string{"glm-5.3": "qf-glm-5.3"},
 		ProvenModels:   []string{"glm-5.3"},
 		Catalog:        []providers.ModelInfo{{PublicModel: "glm-5.3"}},
@@ -869,7 +869,7 @@ func TestRoutableItemsUsesCloneProbe(t *testing.T) {
 		t.Fatalf("cloneProbe must clear cooldown maps: down=%v backoff=%v kind=%v",
 			item.ModelDownUntil, item.ModelBackoff, item.ModelLastKind)
 	}
-	if item.ID != "a" || item.URL == "" || !item.DropSystemPrompt {
+	if item.ID != "a" || item.URL == "" {
 		t.Fatalf("probe identity lost: %+v", item)
 	}
 	if len(item.Models) != 1 || item.NativeModels["glm-5.3"] != "qf-glm-5.3" || len(item.ProvenModels) != 1 {

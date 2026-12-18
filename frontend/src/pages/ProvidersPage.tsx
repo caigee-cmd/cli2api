@@ -112,10 +112,6 @@ function groupModelsByProvider(models: ModelInfo[], t: Translate): ModelGroup[] 
   return Array.from(groups.values())
 }
 
-function defaultDropSystemPrompt(_provider: string) {
-  return false
-}
-
 function settingsRegionFor(group: ModelGroup, options: ProviderRegionOption[]) {
   // Prefer an exact provider+region option so the modal can also resolve the
   // region's check-in policy. A model can report a region the descriptor does
@@ -147,7 +143,6 @@ function providerPolicyFor(policies: ProviderPolicy[], provider: string, region:
     credit_floor: null,
     percent_floor: null,
     proxy_url: '',
-    drop_system_prompt: defaultDropSystemPrompt(provider),
     enabled_models: [],
     models_restricted: false,
     checkin_time: '',

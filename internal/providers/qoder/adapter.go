@@ -430,21 +430,6 @@ func floatField(entry map[string]any, key string) (float64, bool) {
 	}
 }
 
-func CatalogIDsFromInfos(models []providers.ModelInfo) []string {
-	ids := make([]string, 0, len(models)*3)
-	for _, model := range models {
-		ids = append(ids, model.PublicModel, model.NativeModel, model.DisplayName)
-	}
-	return ids
-}
-
-// NativeCatalogIDsFromInfos maps each public model ID onto the key Qoder's
-// gateway actually routes. Prefer providers.NativeModelMap at new call sites;
-// this name stays for in-package tests and older callers.
-func NativeCatalogIDsFromInfos(models []providers.ModelInfo) map[string]string {
-	return providers.NativeModelMap(models)
-}
-
 func (c *Client) Probe(ctx context.Context, accountID string) (providers.AccountHealth, error) {
 	// PAT-backed accounts run fully in-process and have no worker URL: probe the
 	// Bridge session directly so the console reflects real readiness/identity.
@@ -503,13 +488,6 @@ func (c *Client) WorkerAlive(ctx context.Context, accountID string) (bool, error
 		return false, nil
 	}
 	return true, nil
-}
-
-// IsAuthError reports whether an error is a Qoder gateway authentication
-// rejection (HTTP 401/403). Prefer providers.IsAuthFailure at new call sites;
-// this stays for in-package tests.
-func IsAuthError(err error) bool {
-	return providers.IsAuthFailure(err)
 }
 
 func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaInfo, error) {

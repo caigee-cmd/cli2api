@@ -55,9 +55,6 @@ func (m *Manager) RemoveAccount(id string) error {
 func (m *Manager) SyncAccount(ctx context.Context, before, after Account) error {
 	// Request sanitization applies per request, so sync it into the pool
 	// without restarting anything.
-	if before.DropSystemPrompt != after.DropSystemPrompt {
-		m.pool.SetDropSystemPrompt(after.ID, after.DropSystemPrompt)
-	}
 	if before.NoCooldown != after.NoCooldown {
 		m.pool.SetNoCooldown(after.ID, after.NoCooldown)
 	}
@@ -175,7 +172,7 @@ func (m *Manager) Import(ctx context.Context, input ImportAccount) (Account, err
 	account, err := m.store.Create(ctx, CreateAccount{
 		AutoCheckin: input.AutoCheckin, CheckinTime: input.CheckinTime,
 		Name: input.Name, Provider: input.Provider, Region: input.Region, Enabled: false,
-		MaxInFlight: input.MaxInFlight, Priority: input.Priority, CreditFloor: input.CreditFloor, PercentFloor: input.PercentFloor, DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown,
+		MaxInFlight: input.MaxInFlight, Priority: input.Priority, CreditFloor: input.CreditFloor, PercentFloor: input.PercentFloor, NoCooldown: input.NoCooldown,
 		WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
 		WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
 	})

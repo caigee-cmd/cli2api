@@ -217,7 +217,7 @@ func TestBuildBodyToolChoiceOmitInventsNothing(t *testing.T) {
 	}
 	for _, tc := range omitCases {
 		t.Run(tc.name, func(t *testing.T) {
-			body, _, err := buildBody(translate.ChatRequest{
+			body, _, err := buildBody(context.Background(), "acct", translate.ChatRequest{
 				Model:      "muse-wonder-1.0",
 				Messages:   []translate.ChatMessage{{Role: "user", Content: "hi"}},
 				Tools:      tools,
@@ -236,7 +236,7 @@ func TestBuildBodyToolChoiceOmitInventsNothing(t *testing.T) {
 		})
 	}
 
-	objectAuto, _, err := buildBody(translate.ChatRequest{
+	objectAuto, _, err := buildBody(context.Background(), "acct", translate.ChatRequest{
 		Model:      "muse-wonder-1.0",
 		Messages:   []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		Tools:      tools,
@@ -253,7 +253,7 @@ func TestBuildBodyToolChoiceOmitInventsNothing(t *testing.T) {
 		t.Fatalf("object auto must pass through as string, got %#v", autoObj["tool_choice"])
 	}
 
-	named, _, err := buildBody(translate.ChatRequest{
+	named, _, err := buildBody(context.Background(), "acct", translate.ChatRequest{
 		Model:      "muse-wonder-1.0",
 		Messages:   []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		Tools:      tools,
@@ -280,7 +280,7 @@ func TestUnknownModelOmitDoesNotInventReasoning(t *testing.T) {
 	if locked := providers.LockedReasoningDefault(caps); locked != "" {
 		t.Fatalf("LockedReasoningDefault invents %q on unknown omit", locked)
 	}
-	body, resolved, err := buildBody(translate.ChatRequest{
+	body, resolved, err := buildBody(context.Background(), "acct", translate.ChatRequest{
 		Model:    "muse-future-9.9",
 		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
 	}, caps)
@@ -299,7 +299,63 @@ func TestUnknownModelOmitDoesNotInventReasoning(t *testing.T) {
 	}
 }
 
-func TestBuildNativeBodyOmitsInstructionsOnDropSystem(t *testing.T) {
+func TestPromptCacheKeyConversationScoped(t *testing.T) {
+	accountOnly := sessionIDFor(context.Background(), "acct-1")
+	if accountOnly == "" {
+		t.Fatal("account-scoped prompt_cache_key required")
+	}
+	ctx := providers.WithConversation(context.Background(), "muse-thread")
+	withConv := sessionIDFor(ctx, "acct-1")
+	if withConv == "" || withConv == accountOnly {
+		t.Fatalf("conversation-scoped = %q account-only = %q", withConv, accountOnly)
+	}
+
+	req, err := translate.ParseNativeResponses([]byte(`{"model":"muse-wonder-1.0","input":"hi","stream":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _, err := buildNativeBody(ctx, "acct-1", req, providers.RequestOptions{}, capsFor("muse-wonder-1.0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["prompt_cache_key"] != withConv {
+		t.Fatalf("prompt_cache_key = %#v want %q", got["prompt_cache_key"], withConv)
+	}
+
+	reqKeep, err := translate.ParseNativeResponses([]byte(`{"model":"muse-wonder-1.0","input":"hi","prompt_cache_key":"caller-key","stream":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, _, err := buildNativeBody(ctx, "acct-1", reqKeep, providers.RequestOptions{}, capsFor("muse-wonder-1.0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(kept, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["prompt_cache_key"] != "caller-key" {
+		t.Fatalf("caller prompt_cache_key overwritten: %#v", got["prompt_cache_key"])
+	}
+
+	chatBody, _, err := buildBody(ctx, "acct-1", translate.ChatRequest{
+		Model: "muse-wonder-1.0", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, capsFor("muse-wonder-1.0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(chatBody, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["prompt_cache_key"] != withConv {
+		t.Fatalf("chat rebuild prompt_cache_key = %#v want %q", got["prompt_cache_key"], withConv)
+	}
+}
+
+func TestBuildNativeBodyKeepsCallerSystem(t *testing.T) {
 	req, err := translate.ParseNativeResponses([]byte(`{
 		"model":"muse-wonder-1.0",
 		"instructions":"keep?",
@@ -312,7 +368,7 @@ func TestBuildNativeBodyOmitsInstructionsOnDropSystem(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	body, _, err := buildNativeBody(req, providers.RequestOptions{Model: "muse-wonder-1.0", DropSystemPrompt: true}, capsFor("muse-wonder-1.0"))
+	body, _, err := buildNativeBody(context.Background(), "acct", req, providers.RequestOptions{Model: "muse-wonder-1.0"}, capsFor("muse-wonder-1.0"))
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -320,12 +376,12 @@ func TestBuildNativeBodyOmitsInstructionsOnDropSystem(t *testing.T) {
 	if err := json.Unmarshal(body, &got); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if _, ok := got["instructions"]; ok {
-		t.Fatalf("pass-through must omit invented empty instructions: %#v", got)
+	if got["instructions"] != "keep?" {
+		t.Fatalf("caller instructions must pass through: %#v", got["instructions"])
 	}
 	input, _ := got["input"].([]any)
-	if len(input) != 1 {
-		t.Fatalf("system input not dropped: %#v", input)
+	if len(input) != 2 {
+		t.Fatalf("system input must pass through: %#v", input)
 	}
 }
 

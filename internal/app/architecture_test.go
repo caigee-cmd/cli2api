@@ -175,7 +175,7 @@ func isConcreteProvider(imp string) bool {
 	root, _, _ := strings.Cut(rest, "/")
 	switch root {
 	case "qoder", "workbuddy", "trae", "devin", "command", "codex", "zhipu", "qwenwork", "kimi", "codearts", "meta", "opencode", "deveco",
-		"custom", "freemilk", "minimaxcode", "doubaowork", "kiro":
+		"custom", "freemilk", "minimaxcode", "kiro":
 		return true
 	default:
 		return false

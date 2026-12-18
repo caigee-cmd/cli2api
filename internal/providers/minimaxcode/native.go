@@ -76,12 +76,6 @@ func (c *Client) messagesRaw(ctx context.Context, accountID string, raw json.Raw
 	if err != nil {
 		return nil, "", err
 	}
-	if options.DropSystemPrompt {
-		payload, err = dropAnthropicSystem(payload)
-		if err != nil {
-			return nil, "", err
-		}
-	}
 	endpoint := credential.agentBase() + messagesPath
 	makeRequest := func(token string) (*http.Request, error) {
 		reqHTTP, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
@@ -97,7 +91,7 @@ func (c *Client) messagesRaw(ctx context.Context, accountID string, raw json.Raw
 		reqHTTP.Header.Set("X-Mavis-Agent-Id", AgentID)
 		_, zoneOffset := time.Now().Zone()
 		reqHTTP.Header.Set("X-Mavis-Timezone-Offset", fmt.Sprintf("%d", -zoneOffset))
-		reqHTTP.Header.Set("X-Mavis-Session-Id", randomUUID())
+		reqHTTP.Header.Set("X-Mavis-Session-Id", sessionHeader(ctx, accountID))
 		return reqHTTP, nil
 	}
 	client, err := c.httpClient(ctx, accountID)
@@ -137,13 +131,4 @@ func (c *Client) messagesRaw(ctx context.Context, accountID string, raw json.Raw
 		return nil, "", newProviderError(resp.StatusCode, string(payloadErr))
 	}
 	return resp, model, nil
-}
-
-func dropAnthropicSystem(raw json.RawMessage) (json.RawMessage, error) {
-	var body map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, err
-	}
-	delete(body, "system")
-	return json.Marshal(body)
 }

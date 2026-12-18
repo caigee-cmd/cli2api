@@ -125,9 +125,6 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 		model = bundle.model
 	}
 	bundle.model = model
-	if options.DropSystemPrompt {
-		dropSystemMessages(obj)
-	}
 	for _, key := range gatewayOnlyFields {
 		delete(obj, key)
 	}
@@ -135,24 +132,6 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	obj["stream"] = true
 	bundle.level = normalizeDevecoBody(obj, bundle.caps)
 	return c.doSingleChat(ctx, accountID, bundle, obj)
-}
-
-func dropSystemMessages(obj map[string]any) {
-	messages, ok := obj["messages"].([]any)
-	if !ok {
-		return
-	}
-	kept := make([]any, 0, len(messages))
-	for _, item := range messages {
-		if m, ok := item.(map[string]any); ok {
-			role, _ := m["role"].(string)
-			if strings.EqualFold(role, "system") || strings.EqualFold(role, "developer") {
-				continue
-			}
-		}
-		kept = append(kept, item)
-	}
-	obj["messages"] = kept
 }
 
 // doSingleChat runs the gate, the upstream call (with one 401 refresh retry),

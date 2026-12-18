@@ -1206,6 +1206,27 @@ func TestPrepareBodyForcesStreamAndStringToolChoice(t *testing.T) {
 	}
 }
 
+func TestBridgeAnthropicCacheRetention(t *testing.T) {
+	body := map[string]any{"model": "m"}
+	if !bridgeAnthropicCacheRetention(body, translate.ChatRequest{Protocol: translate.ClientProtocolAnthropic}) {
+		t.Fatal("anthropic bridge must fill cache_retention")
+	}
+	if body["cache_retention"] != "long" {
+		t.Fatalf("cache_retention=%v", body["cache_retention"])
+	}
+	chatOnly := map[string]any{"model": "m"}
+	if bridgeAnthropicCacheRetention(chatOnly, translate.ChatRequest{Protocol: translate.ClientProtocolChat}) {
+		t.Fatal("openai chat must not invent cache_retention")
+	}
+	kept := map[string]any{"model": "m", "cache_retention": "short"}
+	if bridgeAnthropicCacheRetention(kept, translate.ChatRequest{Protocol: translate.ClientProtocolAnthropic}) {
+		t.Fatal("explicit cache_retention must win")
+	}
+	if kept["cache_retention"] != "short" {
+		t.Fatalf("explicit overwritten: %v", kept["cache_retention"])
+	}
+}
+
 func TestPrepareBodyEmptyFunctionToolChoiceOmits(t *testing.T) {
 	// Pass-through: nameless forced choice must not invent string "auto".
 	out := PrepareBody([]byte(`{"model":"m","tool_choice":{"type":"function","function":{"name":""}}}`))

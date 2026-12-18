@@ -22,7 +22,7 @@ func TestPrepareChatBodyOmitsNullAndGatewayOnly(t *testing.T) {
 			{"role":"user","content":"hi"}
 		]
 	}`)
-	out, err := PrepareChatBody(raw, "upstream", true, true)
+	out, err := PrepareChatBody(raw, "upstream", true)
 	if err != nil {
 		t.Fatalf("PrepareChatBody: %v", err)
 	}
@@ -45,12 +45,12 @@ func TestPrepareChatBodyOmitsNullAndGatewayOnly(t *testing.T) {
 		}
 	}
 	messages, _ := got["messages"].([]any)
-	if len(messages) != 1 {
-		t.Fatalf("DropSystemPrompt must omit system turn: %#v", messages)
+	if len(messages) != 2 {
+		t.Fatalf("harness system must pass through: %#v", messages)
 	}
 	first, _ := messages[0].(map[string]any)
-	if first["role"] != "user" {
-		t.Fatalf("kept message = %#v", first)
+	if first["role"] != "system" || first["content"] != "rules" {
+		t.Fatalf("system message lost: %#v", first)
 	}
 }
 
@@ -61,7 +61,7 @@ func TestPrepareChatBodyPreservesClientStreamOptions(t *testing.T) {
 		"stream_options":{"include_usage":true},
 		"messages":[{"role":"user","content":"hi"}]
 	}`)
-	out, err := PrepareChatBody(raw, "upstream", true, false)
+	out, err := PrepareChatBody(raw, "upstream", true)
 	if err != nil {
 		t.Fatalf("PrepareChatBody: %v", err)
 	}
@@ -72,16 +72,5 @@ func TestPrepareChatBodyPreservesClientStreamOptions(t *testing.T) {
 	opts, ok := got["stream_options"].(map[string]any)
 	if !ok || opts["include_usage"] != true {
 		t.Fatalf("stream_options not preserved: %#v", got)
-	}
-}
-
-func TestDropSystemPromptSkipsRemarshalWhenUnchanged(t *testing.T) {
-	raw := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"x_keep":1}`)
-	out, err := DropSystemPrompt(raw)
-	if err != nil {
-		t.Fatalf("DropSystemPrompt: %v", err)
-	}
-	if string(out) != string(raw) {
-		t.Fatalf("no system/developer turns must keep original bytes, got %s", out)
 	}
 }

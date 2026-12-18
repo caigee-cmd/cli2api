@@ -54,7 +54,7 @@ func (c *Client) chatRaw(ctx context.Context, accountID string, raw json.RawMess
 			Message: "codearts model is required",
 		}
 	}
-	payload, err := openaicompat.PrepareChatBody(raw, model, stream, options.DropSystemPrompt)
+	payload, err := openaicompat.PrepareChatBody(raw, model, stream)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}

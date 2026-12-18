@@ -142,7 +142,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if providers.RequestsDisabledThinking(req) {
 		level = "none"
 	}
-	body, err := buildChatBody(req, model, level, caps.Images)
+	body, err := buildChatBody(ctx, accountID, req, model, level, caps.Images)
 	if err != nil {
 		return nil, "", err
 	}
@@ -266,7 +266,6 @@ func (c *Client) resolveLevel(ctx context.Context, accountID, model, requested s
 	caps := c.modelCapabilities(accountID, model)
 	level := requested
 	if level == "" {
-		_ = c.storedReasoning(ctx, model) // pass-through: console store unused
 		level = providers.LockedReasoningDefault(caps)
 	}
 	return providers.ResolveReasoningLevel(level, caps), caps
@@ -289,24 +288,6 @@ func requestedLevel(req translate.ChatRequest) string {
 		return "none"
 	}
 	return intent.Level
-}
-
-// ModelSettingReader is optional. Missing it means the console reasoning
-// default is skipped and the catalog default is used.
-type ModelSettingReader interface {
-	GetProviderModelSetting(context.Context, string, string) (accounts.ProviderModelSetting, error)
-}
-
-func (c *Client) storedReasoning(ctx context.Context, model string) string {
-	reader, ok := c.store.(ModelSettingReader)
-	if !ok {
-		return ""
-	}
-	stored, err := reader.GetProviderModelSetting(ctx, ProviderID, accounts.CanonicalModelID(model))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(stored.ReasoningEffort)
 }
 
 func numberFrom(values map[string]any, key string) float64 {

@@ -91,13 +91,15 @@ func relayOpenAIClientStream(w http.ResponseWriter, upstream executor.StreamResu
 // translating it back to chat-completions. It only restores request-local tool
 // names in content_block_start events; every other member and block type stays
 // byte-for-byte what the provider sent. The stream is scanned rather than
-// copied blindly so request logs still see message_stop and byte counts.
+// copied blindly so request logs still see message_stop, first-token timing,
+// token usage (including cache_read_input_tokens / cache_creation_input_tokens)
+// and byte counts.
 //
 // Decode/remarsal runs only when a sanitized tool name appears in the frame
-// (same gate as RelayNativeResponsesStream). Message_stop is detected with a
-// cheap substring check so content deltas never pay json.Unmarshal.
+// (same gate as RelayNativeResponsesStream). Usage and stop frames are parsed
+// with a tiny struct so content deltas never pay a full json.Unmarshal.
 func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]string) (StreamRelayStats, error) {
-	stats := StreamRelayStats{UsageSource: "upstream"}
+	stats := StreamRelayStats{}
 	scanner := bufio.NewScanner(src)
 	scanner.Buffer(make([]byte, 64*1024), 2<<20)
 	for scanner.Scan() {
@@ -107,8 +109,12 @@ func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]s
 			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if payload != "" && payload != "[DONE]" {
 				stats.SSEEventCount++
-				if anthropicMessageStopPayload(payload) {
-					stats.SawDone = true
+				if stats.FirstTokenAt == nil && strings.Contains(payload, "content_block_delta") {
+					now := time.Now()
+					stats.FirstTokenAt = &now
+				}
+				if anthropicFrameNeedsObservation(payload) {
+					observeAnthropicStreamFrame(payload, &stats)
 				}
 				if len(names) > 0 && frameMentionsChatToolName(payload, names) {
 					var event map[string]any
@@ -130,8 +136,73 @@ func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]s
 	return stats, nil
 }
 
-func anthropicMessageStopPayload(payload string) bool {
-	return strings.Contains(payload, `"type":"message_stop"`) || strings.Contains(payload, `"type": "message_stop"`)
+type anthropicSSEUsage struct {
+	InputTokens              int  `json:"input_tokens"`
+	OutputTokens             int  `json:"output_tokens"`
+	CacheReadInputTokens     *int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int `json:"cache_creation_input_tokens"`
+}
+
+// anthropicFrameNeedsObservation gates JSON parsing to the only three frame
+// types that carry accounting facts; content deltas stay zero-copy.
+func anthropicFrameNeedsObservation(payload string) bool {
+	return strings.Contains(payload, "message_start") ||
+		strings.Contains(payload, "message_delta") ||
+		strings.Contains(payload, "message_stop")
+}
+
+func observeAnthropicStreamFrame(payload string, stats *StreamRelayStats) {
+	var frame struct {
+		Type    string `json:"type"`
+		Message struct {
+			Usage *anthropicSSEUsage `json:"usage"`
+		} `json:"message"`
+		Usage *anthropicSSEUsage `json:"usage"`
+		Delta struct {
+			StopReason string `json:"stop_reason"`
+		} `json:"delta"`
+	}
+	if json.Unmarshal([]byte(payload), &frame) != nil {
+		return
+	}
+	switch frame.Type {
+	case "message_start":
+		if frame.Message.Usage != nil {
+			applyAnthropicSSEUsage(stats, *frame.Message.Usage)
+		}
+	case "message_delta":
+		if frame.Usage != nil {
+			applyAnthropicSSEUsage(stats, *frame.Usage)
+		}
+		if frame.Delta.StopReason != "" {
+			stats.FinishReason = frame.Delta.StopReason
+		}
+	case "message_stop":
+		stats.SawDone = true
+	}
+}
+
+// applyAnthropicSSEUsage converts Anthropic's split usage fields into the
+// gateway's OpenAI-style totals (prompt includes cached tokens, mirroring
+// anthropicUsage's inverse). Counts on message_delta are cumulative totals, so
+// last-write-wins is correct.
+func applyAnthropicSSEUsage(stats *StreamRelayStats, usage anthropicSSEUsage) {
+	if usage.CacheReadInputTokens != nil {
+		value := *usage.CacheReadInputTokens
+		stats.CacheReadTokens = &value
+		stats.CachedTokens = &value
+	}
+	if usage.CacheCreationInputTokens != nil {
+		value := *usage.CacheCreationInputTokens
+		stats.CacheWriteTokens = &value
+	}
+	if usage.InputTokens > 0 || usage.CacheReadInputTokens != nil || usage.CacheCreationInputTokens != nil {
+		stats.PromptTokens = ptrInt(usage.InputTokens + derefInt(stats.CacheReadTokens) + derefInt(stats.CacheWriteTokens))
+	}
+	if usage.OutputTokens > 0 {
+		stats.CompletionTokens = ptrInt(usage.OutputTokens)
+	}
+	stats.UsageSource = "upstream"
 }
 
 // frameMentionsChatToolName is the cheap gate before unmarshaling an Anthropic

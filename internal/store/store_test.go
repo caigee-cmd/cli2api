@@ -365,97 +365,7 @@ func TestStoreListsUpdatesAndDeletesAccounts(t *testing.T) {
 	}
 }
 
-func TestStoreDefaultsDropSystemPromptOn(t *testing.T) {
-	ctx := context.Background()
-	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	account, err := store.Create(ctx, accounts.CreateAccount{Name: "wb", Provider: "workbuddy", Region: "cn"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Pass-through: DropSystemPrompt defaults off; operator can opt in.
-	if account.DropSystemPrompt {
-		t.Fatalf("new account must default to keeping system prompts: %+v", account)
-	}
-	reloaded, err := store.Get(ctx, account.ID)
-	if err != nil || reloaded.DropSystemPrompt {
-		t.Fatalf("reloaded=%+v err=%v", reloaded, err)
-	}
-	if err := store.Update(ctx, account.ID, accounts.UpdateAccount{DropSystemPrompt: boolPtr(true)}); err != nil {
-		t.Fatal(err)
-	}
-	updated, err := store.Get(ctx, account.ID)
-	if err != nil || !updated.DropSystemPrompt {
-		t.Fatalf("updated=%+v err=%v", updated, err)
-	}
-}
-
-func TestStoreDefaultsTraeKeepsSystemPrompt(t *testing.T) {
-	ctx := context.Background()
-	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	account, err := store.Create(ctx, accounts.CreateAccount{Name: "trae", Provider: "trae", Region: "cn"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if account.DropSystemPrompt {
-		t.Fatalf("new trae account must keep system prompts: %+v", account)
-	}
-	on := true
-	explicit, err := store.Create(ctx, accounts.CreateAccount{
-		Name: "trae-drop", Provider: "trae", Region: "cn", DropSystemPrompt: &on,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !explicit.DropSystemPrompt {
-		t.Fatalf("explicit trae drop must stick: %+v", explicit)
-	}
-}
-
-func TestStoreMigratesExistingTraeToKeepSystemPrompt(t *testing.T) {
-	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "qoder.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	account, err := store.Create(ctx, accounts.CreateAccount{
-		Name: "legacy-trae", Provider: "trae", Region: "cn", DropSystemPrompt: boolPtr(true),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.DB().ExecContext(ctx, `UPDATE accounts SET drop_system_prompt = 1 WHERE id = ?`, account.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE filename = ?`, "024_trae_keep_system_prompt.sql"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	got, err := reopened.Get(ctx, account.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.DropSystemPrompt {
-		t.Fatalf("migration 024 must keep existing trae system prompts: %+v", got)
-	}
-}
-
-func TestStoreCreateHonorsDropSystemPromptAndInFlight(t *testing.T) {
+func TestStoreCreateHonorsInFlightAndPriority(t *testing.T) {
 	ctx := context.Background()
 	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
 	if err != nil {
@@ -464,17 +374,24 @@ func TestStoreCreateHonorsDropSystemPromptAndInFlight(t *testing.T) {
 	defer store.Close()
 	account, err := store.Create(ctx, accounts.CreateAccount{
 		Name: "wb", Provider: "workbuddy", Region: "cn",
-		MaxInFlight: 6, Priority: 80, DropSystemPrompt: boolPtr(false),
+		MaxInFlight: 6, Priority: 80,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if account.MaxInFlight != 6 || account.Priority != 80 || account.DropSystemPrompt {
+	if account.MaxInFlight != 6 || account.Priority != 80 {
 		t.Fatalf("created=%+v", account)
 	}
 	reloaded, err := store.Get(ctx, account.ID)
-	if err != nil || reloaded.MaxInFlight != 6 || reloaded.Priority != 80 || reloaded.DropSystemPrompt {
+	if err != nil || reloaded.MaxInFlight != 6 || reloaded.Priority != 80 {
 		t.Fatalf("reloaded=%+v err=%v", reloaded, err)
+	}
+	var drop int
+	if err := store.DB().QueryRowContext(ctx, `SELECT drop_system_prompt FROM accounts WHERE id = ?`, account.ID).Scan(&drop); err != nil {
+		t.Fatal(err)
+	}
+	if drop != 0 {
+		t.Fatalf("legacy column must stay 0, got %d", drop)
 	}
 }
 

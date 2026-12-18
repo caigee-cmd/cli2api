@@ -42,38 +42,3 @@ func DecodeResponses(body []byte) (ir.Request, error) {
 	}
 	return req, nil
 }
-
-// EncodeResponses Identity returns RawBody when present.
-func EncodeResponses(req ir.Request, tier Tier) ([]byte, error) {
-	if tier == TierIdentity && len(req.RawBody) > 0 {
-		return req.RawBody, nil
-	}
-	out := map[string]any{}
-	if req.Params.Model != "" {
-		out["model"] = req.Params.Model
-	}
-	if len(req.Params.Messages) > 0 {
-		var inp any
-		_ = json.Unmarshal(req.Params.Messages, &inp)
-		out["input"] = inp
-	}
-	if req.Params.Stream.Present {
-		out["stream"] = req.Params.Stream.Value
-	}
-	putOptRaw(out, "max_output_tokens", req.Params.MaxTokens)
-	putOptRaw(out, "tools", req.Params.Tools)
-	putOptRaw(out, "tool_choice", req.Params.ToolChoice)
-	putOptRaw(out, "top_p", req.Params.TopP)
-	if req.Params.ParallelToolCalls.Present {
-		out["parallel_tool_calls"] = req.Params.ParallelToolCalls.Value
-	}
-	if tier == TierRaw || tier == TierIdentity {
-		for k, v := range req.Extras {
-			var decoded any
-			if json.Unmarshal(v, &decoded) == nil {
-				out[k] = decoded
-			}
-		}
-	}
-	return json.Marshal(out)
-}

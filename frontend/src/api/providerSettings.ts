@@ -6,7 +6,6 @@ export type ProviderPolicy = {
   credit_floor?: number | null
   percent_floor?: number | null
   proxy_url?: string
-  drop_system_prompt?: boolean
   enabled_models?: string[]
   models_restricted?: boolean
   checkin_time?: string

@@ -28,6 +28,22 @@ func TestApplyOutboundJSONEmptyTransformsPassthrough(t *testing.T) {
 	}
 }
 
+func TestMaybePrepareJSONRunsUnderLegacyEnv(t *testing.T) {
+	// Outbound prepare is exclusive Spec+Hooks; ENGINE env is ignored.
+	t.Setenv("CLI2API_ENGINE", "legacy")
+	engine.Refresh()
+	t.Cleanup(engine.Refresh)
+	src := []byte(`{"stream":false}`)
+	got := engine.MaybePrepareJSON(context.Background(), "kimi", src, func(m map[string]any) bool {
+		m["stream"] = true
+		return true
+	})
+	var obj map[string]any
+	if json.Unmarshal(got, &obj) != nil || obj["stream"] != true {
+		t.Fatalf("got=%s", got)
+	}
+}
+
 func TestApplyOutboundMapMutatesUnderLegacyEnv(t *testing.T) {
 	t.Setenv("CLI2API_ENGINE", "legacy")
 	engine.Refresh()

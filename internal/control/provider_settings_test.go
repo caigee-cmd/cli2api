@@ -65,19 +65,17 @@ func TestStripProviderOwnedSettingsKeepsIdentityFields(t *testing.T) {
 	enabled := true
 	credit := 3.0
 	proxyURL := "http://user:pass@example.test:8080"
-	drop := true
 	checkin := "18:30"
 	input := accounts.UpdateAccount{
-		Name:             "kept",
-		Enabled:          &enabled,
-		MaxInFlight:      &maxInFlight,
-		CreditFloor:      &credit,
-		SetCreditFloor:   true,
-		ProxyURL:         &proxyURL,
-		DropSystemPrompt: &drop,
-		EnabledModels:    []string{"m"},
-		SetModelRouting:  true,
-		CheckinTime:      &checkin,
+		Name:            "kept",
+		Enabled:         &enabled,
+		MaxInFlight:     &maxInFlight,
+		CreditFloor:     &credit,
+		SetCreditFloor:  true,
+		ProxyURL:        &proxyURL,
+		EnabledModels:   []string{"m"},
+		SetModelRouting: true,
+		CheckinTime:     &checkin,
 	}
 	got := accounts.StripProviderOwnedSettings(input)
 	if got.Name != "kept" || got.Enabled == nil || !*got.Enabled || got.MaxInFlight == nil || *got.MaxInFlight != 7 {
@@ -86,7 +84,7 @@ func TestStripProviderOwnedSettingsKeepsIdentityFields(t *testing.T) {
 	if got.ProxyURL == nil || *got.ProxyURL != proxyURL {
 		t.Fatalf("proxy override stripped: %#v", got.ProxyURL)
 	}
-	if got.CreditFloor != nil || got.DropSystemPrompt != nil || got.SetModelRouting || got.EnabledModels != nil {
+	if got.CreditFloor != nil || got.SetModelRouting || got.EnabledModels != nil {
 		t.Fatalf("provider-owned fields not stripped: %#v", got)
 	}
 	if got.CheckinTime != nil {

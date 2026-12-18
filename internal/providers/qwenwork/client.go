@@ -592,7 +592,8 @@ func (c *Client) chatRequest(ctx context.Context, accountID string, credential C
 	if known {
 		caps = info.Capabilities
 	}
-	encoded, err := json.Marshal(buildChatBody(req, modelKey, maxOutput, caps, known))
+	sessionID := sessionIDFor(accountID, credential.UID, providers.ConversationFromContext(ctx))
+	encoded, err := json.Marshal(buildChatBody(req, modelKey, maxOutput, caps, known, sessionID))
 	if err != nil {
 		return nil, "", err
 	}

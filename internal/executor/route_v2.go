@@ -13,10 +13,22 @@ import (
 // strategies (exclusive core/route; no dual-stack observe).
 func (p *Pool) pickViaCoreLocked(items []Item, cand []int, q RouteQuery, strategy, key string) Item {
 	now := time.Now()
+	coreStrat, ok := coreRouteStrategy(strategy)
+	if !ok {
+		coreStrat = route.StrategyRoundRobin
+	}
+	// Fill only the fields this strategy consumes: FEFO expiry/family are FEFO
+	// only, live health samples are Adaptive / AggPriority only. Both cost a
+	// per-candidate scan or map lookup that the other strategies never read.
+	needFEFO := coreStrat == route.StrategyFEFO
+	needAdaptive := coreStrat == route.StrategyAdaptive || coreStrat == route.StrategyAggPriority
 	cands := make([]route.Candidate, 0, len(cand))
 	for _, idx := range cand {
 		item := items[idx]
-		c := candidateFromItemAdaptive(p, item, q, now)
+		c := candidateFromRoutableItem(item, q, now, needFEFO)
+		if needAdaptive {
+			attachAdaptiveSample(&c, p, item, q, now)
+		}
 		if strategy == AggregationStrategyPriority && q.PriorityResolver != nil {
 			c.AggPriority = q.PriorityResolver(item)
 			// Match in-tier adaptive: drop WeightResolver so Priority is account weight.
@@ -26,10 +38,6 @@ func (p *Pool) pickViaCoreLocked(items []Item, cand []int, q RouteQuery, strateg
 			})
 		}
 		cands = append(cands, c)
-	}
-	coreStrat, ok := coreRouteStrategy(strategy)
-	if !ok {
-		coreStrat = route.StrategyRoundRobin
 	}
 	roll := rand.Float64()
 	p.lastAdaptiveRoll = roll

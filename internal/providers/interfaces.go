@@ -178,9 +178,6 @@ type RequestOptions struct {
 	// Model is the upstream model id resolved for this account (its catalog
 	// spelling), not the public id the client sent.
 	Model string
-	// DropSystemPrompt removes caller system/developer prompts before send
-	// (account policy for upstreams with content screening).
-	DropSystemPrompt bool
 }
 
 // NativeChatStreamer is the optional native OpenAI chat-completions capability.

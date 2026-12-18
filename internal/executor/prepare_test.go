@@ -398,7 +398,6 @@ func TestProviderPrefixRecognizesCommand(t *testing.T) {
 		"command/moonshotai/Kimi-K3":       "command",
 		"codearts/GLM-5.2":                 "codearts",
 		"kiro/claude-sonnet-4.5":           "kiro",
-		"doubaowork/doubao-auto":           "doubaowork",
 		"opencode/glm-5.3":                 "opencode",
 		"deveco/GLM-5.3":                   "deveco",
 		"custom/gpt-4o":                    "custom",

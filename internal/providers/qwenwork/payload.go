@@ -2,6 +2,8 @@ package qwenwork
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 
@@ -28,7 +30,8 @@ func qwenMaxInputTokens(req translate.ChatRequest) int {
 // the caller on every request. maxOutput is the catalog output limit (0 when
 // unknown); max_tokens never exceeds it. knownCaps is false when the catalog
 // entry is missing — is_vl is then omitted rather than invented.
-func buildChatBody(req translate.ChatRequest, modelKey string, maxOutput int, caps providers.ModelCapabilities, knownCaps bool) map[string]any {
+// sessionID pins prompt-cache prefixes across turns; empty mints a one-shot id.
+func buildChatBody(req translate.ChatRequest, modelKey string, maxOutput int, caps providers.ModelCapabilities, knownCaps bool, sessionID string) map[string]any {
 	var systemParts []string
 	messages := make([]map[string]any, 0, len(req.Messages))
 	lastUser := ""
@@ -105,11 +108,15 @@ func buildChatBody(req translate.ChatRequest, modelKey string, maxOutput int, ca
 	}
 
 	requestID := newID()
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		sid = newID()
+	}
 	body := map[string]any{
 		"request_id":     requestID,
 		"request_set_id": requestID,
 		"chat_record_id": requestID,
-		"session_id":     newID(),
+		"session_id":     sid,
 		"stream":         true,
 		"chat_task":      "FREE_INPUT",
 		"chat_context": map[string]any{
@@ -193,4 +200,27 @@ func nonEmptyTools(raw json.RawMessage) any {
 		return nil
 	}
 	return json.RawMessage(raw)
+}
+
+// sessionIDFor derives a stable agent_chat session_id for one account/uid and
+// gateway conversation. Empty session returns "" so buildChatBody can mint a
+// one-shot id for probes.
+func sessionIDFor(accountID, uid, session string) string {
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return ""
+	}
+	owner := strings.TrimSpace(uid)
+	if owner == "" {
+		owner = strings.TrimSpace(accountID)
+	}
+	if owner == "" {
+		owner = "anon"
+	}
+	sum := sha256.Sum256([]byte("qwenwork-session|" + owner + "|" + session))
+	raw := sum[:16]
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	encoded := hex.EncodeToString(raw)
+	return encoded[0:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:32]
 }

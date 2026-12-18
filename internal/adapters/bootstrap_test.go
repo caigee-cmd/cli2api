@@ -13,7 +13,7 @@ func TestLoadBuiltins(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap := r.Snapshot()
-	if len(snap.Specs) != 19 {
-		t.Fatalf("specs=%d want 19", len(snap.Specs))
+	if len(snap.Specs) != 18 {
+		t.Fatalf("specs=%d want 18", len(snap.Specs))
 	}
 }

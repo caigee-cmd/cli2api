@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -34,7 +35,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	resp, err := c.doGenerate(ctx, client, credential, req, model)
+	resp, err := c.doGenerate(ctx, accountID, client, credential, req, model)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
@@ -63,7 +64,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	resp, err := c.doGenerate(ctx, client, credential, req, model)
+	resp, err := c.doGenerate(ctx, accountID, client, credential, req, model)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -76,7 +77,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	return streamResp, providers.ResolvedChat{}, nil
 }
 
-func (c *Client) doGenerate(ctx context.Context, client *http.Client, credential Credential, req translate.ChatRequest, model string) (*http.Response, error) {
+func (c *Client) doGenerate(ctx context.Context, accountID string, client *http.Client, credential Credential, req translate.ChatRequest, model string) (*http.Response, error) {
 	payload, err := buildGenerateRequest(req, model)
 	if err != nil {
 		return nil, err
@@ -90,7 +91,7 @@ func (c *Client) doGenerate(ctx context.Context, client *http.Client, credential
 	httpReq.Header.Set("Accept", "application/x-ndjson")
 	httpReq.Header.Set("x-cli-environment", CLIEnvironment)
 	httpReq.Header.Set("x-command-code-version", c.cliVersion())
-	httpReq.Header.Set("x-session-id", newSessionID())
+	httpReq.Header.Set("x-session-id", sessionIDFor(accountID, providers.ConversationFromContext(ctx)))
 	// Identity headers the official CLI sends on the generate request itself.
 	// Only documented, per-request values belong here: no background calls and no
 	// synthesised device profile.
@@ -104,6 +105,22 @@ func (c *Client) doGenerate(ctx context.Context, client *http.Client, credential
 		httpReq.Header.Set("x-cmd-zdr", "1")
 	}
 	return client.Do(httpReq)
+}
+
+// sessionIDFor derives a stable x-session-id for one account and gateway
+// conversation so multi-turn prefixes can share a Command cache lane. Without
+// a conversation key, mint a one-shot id (probes / one-offs).
+func sessionIDFor(accountID, session string) string {
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return newSessionID()
+	}
+	owner := strings.TrimSpace(accountID)
+	if owner == "" {
+		owner = "command"
+	}
+	sum := sha256.Sum256([]byte("command-session|" + owner + "|" + session))
+	return hex.EncodeToString(sum[:16])
 }
 
 // resolveModel normalizes the requested model to a catalog id. The executor has

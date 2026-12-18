@@ -45,20 +45,6 @@ func applyCosyBusinessHeaders(h http.Header) {
 	h.Set("cosy-clientip", CosyClientIP)
 }
 
-// UserAgent returns the COSY reasoning User-Agent. Official qodercli does not
-// set UA itself; its Bun fetch supplies "Bun/1.4.4". Edition no longer splits
-// the UA. Region is accepted for call-site compatibility.
-func UserAgent(region *RegionConfig) string {
-	_ = region
-	return CosyUserAgent
-}
-
-// UserAgentForURL returns the COSY User-Agent for a request URL.
-func UserAgentForURL(rawURL string) string {
-	_ = rawURL
-	return CosyUserAgent
-}
-
 // MachineHostname derives a stable, header-safe hostname for an account so
 // every request from one account looks like one machine, and different
 // accounts look like different machines.

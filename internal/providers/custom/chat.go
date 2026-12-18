@@ -39,9 +39,9 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	if protocol != translate.UpstreamOpenAI {
 		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
 	}
-	// PrepareChatBody applies DropSystemPrompt and invent-omit strips; doChat
-	// still rewrites model/stream for the resolved upstream id.
-	prepared, err := openaicompat.PrepareChatBody(raw, "", true, options.DropSystemPrompt)
+	// PrepareChatBody applies invent-omit strips; doChat still rewrites
+	// model/stream for the resolved upstream id.
+	prepared, err := openaicompat.PrepareChatBody(raw, "", true)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -66,7 +66,7 @@ func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw jso
 	if protocol != translate.UpstreamOpenAI {
 		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
 	}
-	prepared, err := openaicompat.PrepareChatBody(raw, "", false, options.DropSystemPrompt)
+	prepared, err := openaicompat.PrepareChatBody(raw, "", false)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}

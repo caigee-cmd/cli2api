@@ -10,7 +10,6 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providers/custom"
 	"github.com/caigee-cmd/cli2api/internal/providers/deveco"
 	"github.com/caigee-cmd/cli2api/internal/providers/devin"
-	"github.com/caigee-cmd/cli2api/internal/providers/doubaowork"
 	"github.com/caigee-cmd/cli2api/internal/providers/freemilk"
 	"github.com/caigee-cmd/cli2api/internal/providers/kimi"
 	"github.com/caigee-cmd/cli2api/internal/providers/kiro"
@@ -59,7 +58,6 @@ func RegisterProviders(store any, qoderWire QoderWire) RuntimeProviders {
 	reg.Register(codearts.NewClient(store.(codearts.Store)).Adapter())
 	reg.Register(kiro.NewClient(store.(kiro.Store)).Adapter())
 	reg.Register(meta.NewClient(store.(meta.Store)).Adapter())
-	reg.Register(doubaowork.NewClient(store.(doubaowork.Store)).Adapter())
 	reg.Register(opencode.NewClient(store.(opencode.Store)).Adapter())
 	reg.Register(custom.NewClient(store.(custom.Store)).Adapter())
 	reg.Register(freemilk.NewClient(store.(freemilk.Store)).Adapter())

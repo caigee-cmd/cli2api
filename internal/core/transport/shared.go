@@ -24,13 +24,6 @@ func SharedRoundTripper() http.RoundTripper {
 	return sharedRT
 }
 
-// CloneTransport returns a private *http.Transport with the shared keep-alive
-// sizing. Callers that need ResponseHeaderTimeout (SSE streams) use this
-// instead of mutating the process-wide pool.
-func CloneTransport() *http.Transport {
-	return cloneKeepAliveTransport(SharedRoundTripper())
-}
-
 func cloneKeepAliveTransport(rt http.RoundTripper) *http.Transport {
 	if t, ok := rt.(*http.Transport); ok && t != nil {
 		cloned := t.Clone()

@@ -1469,7 +1469,7 @@ func TestChatBodyClampsMaxTokensToCatalog(t *testing.T) {
 	body := buildChatBody(translate.ChatRequest{
 		Messages:  []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		MaxTokens: json.RawMessage(`100000`),
-	}, "qwork-advanced", 32768, providers.ModelCapabilities{}, false)
+	}, "qwork-advanced", 32768, providers.ModelCapabilities{}, false, "")
 	parameters, _ := body["parameters"].(map[string]any)
 	if parameters["max_tokens"] != 32768 {
 		t.Fatalf("max_tokens=%v", parameters["max_tokens"])
@@ -1479,7 +1479,7 @@ func TestChatBodyClampsMaxTokensToCatalog(t *testing.T) {
 func TestChatBodyOmitsEmptyTools(t *testing.T) {
 	omit := buildChatBody(translate.ChatRequest{
 		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
-	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false)
+	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false, "")
 	if _, ok := omit["tools"]; ok {
 		t.Fatalf("omit must not invent tools:[]: %#v", omit["tools"])
 	}
@@ -1487,7 +1487,7 @@ func TestChatBodyOmitsEmptyTools(t *testing.T) {
 	empty := buildChatBody(translate.ChatRequest{
 		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		Tools:    json.RawMessage(`[]`),
-	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false)
+	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false, "")
 	if _, ok := empty["tools"]; ok {
 		t.Fatalf("empty tools:[] must be omitted: %#v", empty["tools"])
 	}
@@ -1496,7 +1496,7 @@ func TestChatBodyOmitsEmptyTools(t *testing.T) {
 		Messages:   []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		Tools:      json.RawMessage(`[{"type":"function","function":{"name":"lookup"}}]`),
 		ToolChoice: json.RawMessage(`"none"`),
-	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false)
+	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false, "")
 	if _, ok := none["tools"]; ok {
 		t.Fatalf("tool_choice=none must omit tools: %#v", none["tools"])
 	}
@@ -1504,7 +1504,7 @@ func TestChatBodyOmitsEmptyTools(t *testing.T) {
 	present := buildChatBody(translate.ChatRequest{
 		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		Tools:    json.RawMessage(`[{"type":"function","function":{"name":"lookup"}}]`),
-	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false)
+	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false, "")
 	if _, ok := present["tools"]; !ok {
 		t.Fatal("non-empty tools must be kept")
 	}
@@ -1513,7 +1513,7 @@ func TestChatBodyOmitsEmptyTools(t *testing.T) {
 func TestChatBodyOmitsInventedReasoningAndVL(t *testing.T) {
 	omit := buildChatBody(translate.ChatRequest{
 		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
-	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false)
+	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false, "")
 	cfg, _ := omit["model_config"].(map[string]any)
 	if _, ok := cfg["is_reasoning"]; ok {
 		t.Fatalf("omit must not invent is_reasoning: %#v", cfg["is_reasoning"])
@@ -1532,7 +1532,7 @@ func TestChatBodyOmitsInventedReasoningAndVL(t *testing.T) {
 	enabled := buildChatBody(translate.ChatRequest{
 		Messages:       []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		EnableThinking: &on,
-	}, "qwork-advanced", 0, providers.ModelCapabilities{Images: true}, true)
+	}, "qwork-advanced", 0, providers.ModelCapabilities{Images: true}, true, "")
 	cfg, _ = enabled["model_config"].(map[string]any)
 	if cfg["is_reasoning"] != true {
 		t.Fatalf("explicit thinking must set is_reasoning true, got %#v", cfg["is_reasoning"])
@@ -1545,7 +1545,7 @@ func TestChatBodyOmitsInventedReasoningAndVL(t *testing.T) {
 	disabled := buildChatBody(translate.ChatRequest{
 		Messages:       []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		EnableThinking: &off,
-	}, "qwork-text", 0, providers.ModelCapabilities{Images: false}, true)
+	}, "qwork-text", 0, providers.ModelCapabilities{Images: false}, true, "")
 	cfg, _ = disabled["model_config"].(map[string]any)
 	if cfg["is_reasoning"] != false {
 		t.Fatalf("explicit off must set is_reasoning false, got %#v", cfg["is_reasoning"])

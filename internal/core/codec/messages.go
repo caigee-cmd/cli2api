@@ -48,32 +48,3 @@ func DecodeMessages(body []byte) (ir.Request, error) {
 	}
 	return req, nil
 }
-
-// EncodeMessages Identity returns RawBody when present.
-func EncodeMessages(req ir.Request, tier Tier) ([]byte, error) {
-	if tier == TierIdentity && len(req.RawBody) > 0 {
-		return req.RawBody, nil
-	}
-	out := map[string]any{}
-	if req.Params.Model != "" {
-		out["model"] = req.Params.Model
-	}
-	putRawJSON(out, "messages", req.Params.Messages)
-	putOptRaw(out, "max_tokens", req.Params.MaxTokens)
-	if req.Params.Stream.Present {
-		out["stream"] = req.Params.Stream.Value
-	}
-	putOptRaw(out, "temperature", req.Params.Temperature)
-	putOptRaw(out, "top_p", req.Params.TopP)
-	putOptRaw(out, "tools", req.Params.Tools)
-	putOptRaw(out, "tool_choice", req.Params.ToolChoice)
-	if tier == TierRaw || tier == TierIdentity {
-		for k, v := range req.Extras {
-			var decoded any
-			if json.Unmarshal(v, &decoded) == nil {
-				out[k] = decoded
-			}
-		}
-	}
-	return json.Marshal(out)
-}

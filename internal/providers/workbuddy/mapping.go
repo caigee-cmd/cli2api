@@ -43,7 +43,7 @@ func applyChatReasoning(obj map[string]any, req translate.ChatRequest, storedLev
 	}
 	level := requestedReasoningLevel(req)
 	if level == "" {
-		// Pass-through: do not invent console stored effort. onlyReasoning
+		// Pass-through: console stored effort is retired. onlyReasoning
 		// models still lock to the catalog default (Protocol).
 		_ = storedLevel
 		level = providers.LockedReasoningDefault(caps)

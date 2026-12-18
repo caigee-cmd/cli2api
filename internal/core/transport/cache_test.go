@@ -100,18 +100,6 @@ func TestTransportCacheGetInvalidProxyDoesNotCache(t *testing.T) {
 	}
 }
 
-// Regression: the zero-value cache is usable via Get, so CloseIdleConnections
-// must not panic before any Get has lazily initialized order/transports.
-func TestTransportCacheCloseIdleConnectionsOnZeroValue(t *testing.T) {
-	var cache TransportCache
-	cache.CloseIdleConnections() // must not panic
-
-	if _, err := cache.Get("http://proxy.example:8080"); err != nil {
-		t.Fatalf("Get: %v", err)
-	}
-	cache.CloseIdleConnections() // and still safe once populated
-}
-
 func TestTransportCacheConcurrentGet(t *testing.T) {
 	var cache TransportCache
 

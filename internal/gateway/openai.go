@@ -326,7 +326,14 @@ func (h *Handler) finishRequestLog(requestID string, started time.Time, req tran
 	if stats != nil {
 		entry.PromptTokens = stats.PromptTokens
 		entry.CompletionTokens = stats.CompletionTokens
-		entry.CacheReadTokens = stats.CacheReadTokens
+		// Native relays and several OpenAI-compatible providers only populate
+		// CachedTokens; the request log's cache column reads CacheReadTokens.
+		// Falling back keeps the cache-hit metric honest instead of showing 0.
+		cacheRead := stats.CacheReadTokens
+		if cacheRead == nil {
+			cacheRead = stats.CachedTokens
+		}
+		entry.CacheReadTokens = cacheRead
 		entry.CacheWriteTokens = stats.CacheWriteTokens
 		entry.UsageSource = stats.UsageSource
 		consumed := stats.ConsumedCredits
@@ -459,22 +466,42 @@ func optionalInt(value *int) any {
 func nativeChatUsage(raw []byte) (prompt, completion, cached *int) {
 	var body struct {
 		Usage *struct {
-			PromptTokens        *int `json:"prompt_tokens"`
-			CompletionTokens    *int `json:"completion_tokens"`
-			PromptTokensDetails *struct {
+			PromptTokens         *int `json:"prompt_tokens"`
+			CompletionTokens     *int `json:"completion_tokens"`
+			CacheReadTokens      *int `json:"cache_read_tokens"`
+			CacheReadInputTokens *int `json:"cache_read_input_tokens"`
+			PromptCacheHitTokens *int `json:"prompt_cache_hit_tokens"`
+			CachedTokens         *int `json:"cached_tokens"`
+			PromptTokensDetails  *struct {
 				CachedTokens *int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
+			InputTokensDetails *struct {
+				CachedTokens *int `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil || body.Usage == nil {
 		return nil, nil, nil
 	}
-	prompt = body.Usage.PromptTokens
-	completion = body.Usage.CompletionTokens
-	if body.Usage.PromptTokensDetails != nil {
-		cached = body.Usage.PromptTokensDetails.CachedTokens
+	u := body.Usage
+	prompt = u.PromptTokens
+	completion = u.CompletionTokens
+	cached = firstNonNilInt(u.CacheReadTokens, u.CacheReadInputTokens, u.PromptCacheHitTokens, u.CachedTokens)
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil {
+		cached = u.PromptTokensDetails.CachedTokens
+	} else if u.InputTokensDetails != nil && u.InputTokensDetails.CachedTokens != nil {
+		cached = u.InputTokensDetails.CachedTokens
 	}
 	return prompt, completion, cached
+}
+
+func firstNonNilInt(values ...*int) *int {
+	for _, value := range values {
+		if value != nil {
+			return value
+		}
+	}
+	return nil
 }
 
 func affinityDebugOn() bool {

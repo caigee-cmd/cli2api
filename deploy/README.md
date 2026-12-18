@@ -62,7 +62,6 @@ Use **Accounts** to add an account with its supported login method:
 | CodeArts | CN | Browser OAuth, `codearts-oauth-v1` | Experimental |
 | Kiro | US East / EU Central | Browser OAuth, API key, `kiro-oauth-v1` | Experimental |
 | Muse (Meta) | Global | Browser OAuth, API key, `meta-oauth-v1` / `meta-key-v1` | Experimental |
-| Doubao Work | CN | Cookie import, `doubaowork-cookie-v1` | Experimental |
 | MiniMax Code | Global / CN | Browser OAuth, `minimaxcode-oauth-v1` | Experimental |
 | OpenCode | Go / Zen | API key, `opencode-key-v1` | Experimental |
 | DevEco Code | CN | Browser OAuth, `deveco-oauth-v1` | Experimental |
@@ -81,8 +80,8 @@ with a PAT. Every other provider uses a Go in-process adapter. All durable
 credentials stay in SQLite.
 
 Check-in is declared per provider and per region. Providers that declare it
-today are WorkBuddy, QwenWork, Qoder, Trae, MiniMax Code, CodeArts, and Doubao
-Work, and each offers a manual check-in on the account card. Automatic check-in
+today are WorkBuddy, QwenWork, Qoder, Trae, MiniMax Code, and CodeArts, and each
+offers a manual check-in on the account card. Automatic check-in
 is opt-in per account and disabled by default; the default time for each
 provider is set under **System → Automatic check-in**, and an account can
 override it. WorkBuddy also has a per-account token keepalive, disabled by

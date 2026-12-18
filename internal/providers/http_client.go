@@ -43,10 +43,3 @@ func NewHTTPClientWithRedirect(timeout time.Duration, checkRedirect func(*http.R
 		CheckRedirect: checkRedirect,
 	}
 }
-
-// CloneSharedTransport returns a private *http.Transport with the same
-// keep-alive sizing as the shared pool. Callers that need ResponseHeaderTimeout
-// or other per-client dial settings use this instead of DefaultTransport.
-func CloneSharedTransport() *http.Transport {
-	return transport.CloneTransport()
-}

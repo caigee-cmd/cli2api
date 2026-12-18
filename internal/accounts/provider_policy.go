@@ -21,7 +21,6 @@ type ProviderPolicy struct {
 	CreditFloor      *float64 `json:"credit_floor"`
 	PercentFloor     *float64 `json:"percent_floor"`
 	ProxyURL         string   `json:"proxy_url,omitempty"`
-	DropSystemPrompt *bool    `json:"drop_system_prompt,omitempty"`
 	EnabledModels    []string `json:"enabled_models,omitempty"`
 	ModelsRestricted bool     `json:"models_restricted,omitempty"`
 	CheckinTime      string   `json:"checkin_time,omitempty"`
@@ -92,7 +91,6 @@ func ApplyProviderPolicy(account *Account, policy ProviderPolicy) {
 	if strings.TrimSpace(account.ProxyURL) == "" {
 		account.ProxyURL = strings.TrimSpace(policy.ProxyURL)
 	}
-	account.DropSystemPrompt = DefaultDropSystemPrompt(account.Provider, policy.DropSystemPrompt)
 	account.EnabledModels = cloneStrings(policy.EnabledModels)
 	account.ModelsRestricted = len(policy.EnabledModels) > 0
 	// The effective check-in time is resolved for provider+region, not copied
@@ -118,7 +116,6 @@ func StripProviderOwnedSettings(input UpdateAccount) UpdateAccount {
 	input.SetCreditFloor = false
 	input.PercentFloor = nil
 	input.SetPercentFloor = false
-	input.DropSystemPrompt = nil
 	input.EnabledModels = nil
 	input.SetModelRouting = false
 	input.CheckinTime = nil

@@ -274,6 +274,14 @@ func (p *Pool) pickAdaptiveIdx(items []Item, cand []int, q RouteQuery, lastID st
 
 func candidateFromItemAdaptive(p *Pool, item Item, q RouteQuery, now time.Time) route.Candidate {
 	c := candidateFromItem(item, q, now)
+	attachAdaptiveSample(&c, p, item, q, now)
+	return c
+}
+
+// attachAdaptiveSample adds the live health sample. Only Adaptive and
+// AggPriority consume Candidate.Adaptive; other strategies skip the model
+// normalization and map lookups entirely.
+func attachAdaptiveSample(c *route.Candidate, p *Pool, item Item, q RouteQuery, now time.Time) {
 	model := adaptiveRouteModel(item, q)
 	if s := lookupAdaptiveSample(p.adaptive, item.ID, model); s != nil && s.samples > 0 {
 		fresh := s.updatedAt.IsZero() || now.Sub(s.updatedAt) <= adaptiveSampleTTL
@@ -282,5 +290,4 @@ func candidateFromItemAdaptive(p *Pool, item Item, q RouteQuery, now time.Time) 
 			Samples: s.samples, Fresh: fresh,
 		}
 	}
-	return c
 }

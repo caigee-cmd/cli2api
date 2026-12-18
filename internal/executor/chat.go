@@ -1832,16 +1832,13 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 
 // sanitizeForItem applies the account-level system-prompt policy. Provider
 // families with upstream content screening (WorkBuddy) strip caller system
-// prompts when the account opts in; Qoder workers intentionally preserve them.
-// WorkBuddy still needs a leading system slot after the strip (code 11128);
-// the adapter inserts an empty placeholder, this helper only drops caller text.
+// prompts. caller/harness system text always
+// passes through. WorkBuddy still needs a leading system slot when the body
+// has none (code 11128); that placeholder is added in the adapter, not here.
 func sanitizeForItem(item Item, req translate.ChatRequest) translate.ChatRequest {
 	req.Model = AccountModelID(item, req.Model)
 	if native := NativeModelID(item, req.Model); native != "" {
 		req.Model = native
-	}
-	if item.DropSystemPrompt && itemProvider(item) != "qoder" {
-		return translate.DropSystemMessages(req)
 	}
 	return req
 }
@@ -1883,8 +1880,7 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 	if req.Protocol == translate.ClientProtocolAnthropic && adapter.NativeAnthropicNonStream != nil {
 		if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
 			options := providers.RequestOptions{
-				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+				Model: NativeModelID(item, AccountModelID(item, req.Model)),
 			}
 			nativeJSON, resolved, err = adapter.NativeAnthropicNonStream.MessagesNonStreamRaw(attemptCtx, item.ID, raw, req, options)
 			if errors.Is(err, providers.ErrUnsupported) {
@@ -1903,8 +1899,7 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 	} else if adapter.PreferNativeChatNonStream() {
 		if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
 			options := providers.RequestOptions{
-				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+				Model: NativeModelID(item, AccountModelID(item, req.Model)),
 			}
 			nativeJSON, resolved, err = adapter.NativeChatNonStream.ChatNonStreamRaw(attemptCtx, item.ID, raw, req, options)
 			if errors.Is(err, providers.ErrUnsupported) {
@@ -2035,8 +2030,7 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 	useChatDispatch := true
 	if nativeMode != nativeResponsesOff && native != nil && adapter.NativeResponses != nil {
 		options := providers.RequestOptions{
-			Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-			DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+			Model: NativeModelID(item, AccountModelID(item, req.Model)),
 		}
 		resp, resolved, err = adapter.NativeResponses.ResponsesStream(headCtx, item.ID, native, options)
 		if err == nil {
@@ -2056,8 +2050,7 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 		if req.Protocol == translate.ClientProtocolAnthropic && adapter.NativeAnthropic != nil {
 			if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
 				options := providers.RequestOptions{
-					Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-					DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+					Model: NativeModelID(item, AccountModelID(item, req.Model)),
 				}
 				resp, resolved, err = adapter.NativeAnthropic.MessagesStreamRaw(headCtx, item.ID, raw, req, options)
 				if errors.Is(err, providers.ErrUnsupported) {
@@ -2077,8 +2070,7 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 			// with a raw body is a hard miss except for custom (multi-protocol).
 			if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
 				options := providers.RequestOptions{
-					Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-					DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+					Model: NativeModelID(item, AccountModelID(item, req.Model)),
 				}
 				resp, resolved, err = adapter.NativeChat.ChatStreamRaw(headCtx, item.ID, raw, req, options)
 				if errors.Is(err, providers.ErrUnsupported) && adapter.ID == "custom" {
@@ -2093,8 +2085,7 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 			// falls back to the slim ChatRequest path.
 			if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
 				options := providers.RequestOptions{
-					Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-					DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+					Model: NativeModelID(item, AccountModelID(item, req.Model)),
 				}
 				resp, resolved, err = adapter.NativeChat.ChatStreamRaw(headCtx, item.ID, raw, req, options)
 				if errors.Is(err, providers.ErrUnsupported) {

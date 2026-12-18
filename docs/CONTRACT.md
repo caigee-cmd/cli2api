@@ -40,8 +40,8 @@ All existing `CredentialFormats` remain readable. `custom-api-v1` is dual-read w
 
 ## Config
 
-`.env` variable names, Docker volume layout, and admin key bootstrap stay stable. Engine switches (additive):
+`.env` variable names, Docker volume layout, and admin key bootstrap stay stable. Engine switches are accepted for old deploy files but are no-ops: runtime is always ModeV2 (see `docs/MIGRATION.md`):
 
-- `CLI2API_ENGINE=legacy|shadow|v2` (default `legacy` until gray complete)
-- `CLI2API_ENGINE_<PROVIDER>` per-provider override
-- `CLI2API_ENGINE_PCT` request-hash percentage for v2
+- `CLI2API_ENGINE=legacy|shadow|v2` (accepted, always ModeV2)
+- `CLI2API_ENGINE_<PROVIDER>` (ignored, always ModeV2)
+- `CLI2API_ENGINE_PCT` (ignored, always ModeV2)
