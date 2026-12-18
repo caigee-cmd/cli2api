@@ -3,40 +3,6 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
-## 0.8.19 - 2026-12-18
-
-### English
-
-- Account cards keep the enable switch on outside the daily availability window, but show “Not open yet” instead of Ready, and overview ready counts exclude those accounts from chat routing the same way.
-- Provider Adapter assembly now goes through `adapters.RegisterProviders` (app/console/control no longer import concrete `providers/*`). Cross-seat aggregation order/walk lives in `core/route.OrderSeats` / `WalkSeats`; executor only injects Pool metrics.
-- DevEco streaming now rewrites overflow-shaped SSE frames to OpenAI-compatible `context_length_exceeded` errors (the helpers existed but were only covered by unit tests). Aggregated non-stream collection returns the same classified error.
-- Removed `CLI2API_ENGINE` DiffBodies / `[route-shadow]` dual-stack observe. Env vars remain accepted for old deploy files but always resolve to ModeV2; Spec+Hooks prepare and `SelectStateful` stay exclusive.
-- Spec+Hooks prepare is wired into live chat for WorkBuddy, Trae, Kimi, Zhipu, FreeMilk, OpenCode, and Custom/OpenAI-compat via `engine.ApplyOutbound*` / `MaybePrepareJSON`. `CLI2API_ENGINE_CUSTOM` aliases `ENGINE_OPENAICOMPAT`. Gateway ingress is exclusive IR; upstream HTTP uses `core/transport.Factory`; route final pick uses `core/route.SelectStateful`. Adaptive scoring lives in `core/route`.
-- Moved SSE framing and OpenAI chat delta/usage parsers into `internal/core/stream`. Gateway keeps HTTP auth and Relay* orchestration (tool-name restore, hop selection, executor error classify) as a thin protocol shell.
-- Optimization closeout: exclusive IR / `SelectStateful` / Spec+Hooks; `CLI2API_ENGINE` is a no-op ModeV2 (no DiffBodies / `[route-shadow]`); SSE framing + OpenAI delta/usage parsers live in `internal/core/stream` (gateway stays HTTP + Relay* orchestration); providers keep login/quota/chat IO with adapters owning Spec+Hooks/`RegisterProviders`; bench baselines in `docs/DEVELOPMENT.md`; local pprof archive under `artifacts/perf/` (`docs/PERF.md`); `deadcode` allowlist semantics in `docs/deadcode-allowlist.md`.
-- Outbound Spec+Hooks prepare is exclusive: `engine.ApplyOutbound*` / `MaybePrepareJSON` always run transforms (empty IDs stay identity). `CLI2API_ENGINE` is ignored for prepare (always ModeV2). Ingress IR and route `SelectStateful` remain exclusive.
-- Moved aggregation document compile (`CompilePipeline`, `CollectPipeline`, `ClassifierTargets`) into `internal/core/route`. Seat/classifier types and pipeline version constants stay in `accounts`; call sites (executor/control/console) use `route.*`.
-- Merged invent-shadow helpers (`LogInvent` / `DiffOutboundBodies` / `ForceStreamTrue`) into `internal/core/policy`. `internal/policy` remains a thin compatibility re-export for existing call sites.
-- Moved proxy Parse / NewTransport / Effective / Redact into `internal/core/transport`. `internal/proxy` is now a thin compatibility re-export. Removed unused schedule wrappers and executor allowlist re-exports that only served tests.
-- Moved the egress `TransportCache` LRU into `internal/core/transport` (Factory-owned). `internal/proxy` keeps URL parse/dial helpers (`Parse` / `NewTransport` / `Effective`).
-- Removed the `internal/core/codec/legacy` dual-stack bridge (W22). Gateway `/v1/chat/completions`, `/v1/messages`, and `/v1/responses` now always ingress through `translate.ParseChat` / `ParseMessages` / `ParseResponses` (`codec.Decode*` + IR ClientParams overlay); `CLI2API_ENGINE` is a no-op env and runtime stays ModeV2.
-
-### 中文
-
-- 账号在可用时段之外仍保持启用，卡片显示「未到开启时间」而不再显示就绪；概览就绪计数与聊天选号一致，窗外账号不再计入 ready。
-- Provider Adapter 装配统一走 `adapters.RegisterProviders`（app/console/control 不再直连具体 `providers/*`）。跨 seat 聚合排序/游走抽到 `core/route.OrderSeats` / `WalkSeats`；executor 只注入 Pool 指标。
-- DevEco 流式路径会把 overflow 形态的 SSE 帧改写为 OpenAI 兼容的 `context_length_exceeded` 错误（此前辅助函数仅有单测、未接入生产）。聚合非流式收集同样返回该分类错误。
-- 删除 `CLI2API_ENGINE` 的 DiffBodies / `[route-shadow]` 观察双栈。旧部署仍可读这些环境变量，但运行时一律 ModeV2；Spec+Hooks prepare 与 `SelectStateful` 保持独占。
-- Spec+Hooks prepare 经 `engine.ApplyOutbound*` / `MaybePrepareJSON` 接到 WorkBuddy、Trae、Kimi、Zhipu、FreeMilk、OpenCode 与 Custom/OpenAI-compat。`CLI2API_ENGINE_CUSTOM` 与 `ENGINE_OPENAICOMPAT` 互为别名。Gateway 入站独占 IR；上游 HTTP 走 `core/transport.Factory`；路由终选走 `core/route.SelectStateful`。Adaptive 打分在 `core/route`。
-- SSE 成帧与 OpenAI chat delta/usage 解析迁入 `internal/core/stream`。Gateway 保留 HTTP 鉴权与 Relay* 编排（工具名还原、hop 选择、executor 错误分类），作为更薄的协议壳。
-- 优化收口：入站 IR / `SelectStateful` / Spec+Hooks 独占；`CLI2API_ENGINE` 为 no-op ModeV2（无 DiffBodies / `[route-shadow]`）；SSE 成帧与 OpenAI delta/usage 解析在 `internal/core/stream`（gateway 保留 HTTP + Relay* 编排）；providers 保留登录/配额/上游 chat IO，adapters 负责 Spec+Hooks/`RegisterProviders`；bench 基线见 `docs/DEVELOPMENT.md`；本地 pprof 归档 `artifacts/perf/`（`docs/PERF.md`）；`deadcode` 语义见 `docs/deadcode-allowlist.md`。
-- 出站 Spec+Hooks prepare 改为独占：`engine.ApplyOutbound*` / `MaybePrepareJSON` 始终跑 transform（空 ID 仍为 identity）。`CLI2API_ENGINE` 不再影响 prepare（一律 ModeV2）。入站 IR 与路由 `SelectStateful` 保持独占。
-- 将聚合文档编译（`CompilePipeline` / `CollectPipeline` / `ClassifierTargets`）迁入 `internal/core/route`。Seat/分类器类型与 pipeline 版本常量仍在 `accounts`；调用方（executor/control/console）改用 `route.*`。
-- 将 invent-shadow 辅助（`LogInvent` / `DiffOutboundBodies` / `ForceStreamTrue`）合并进 `internal/core/policy`。`internal/policy` 仍作为现有调用方的薄兼容再导出。
-- 将 proxy 的 Parse / NewTransport / Effective / Redact 迁入 `internal/core/transport`。`internal/proxy` 现为薄兼容再导出。删除仅服务测试的 schedule 薄封装与 executor allowlist 再导出。
-- 将出站 `TransportCache` LRU 迁入 `internal/core/transport`（由 Factory 持有）。`internal/proxy` 仍负责 URL 解析/拨号辅助（`Parse` / `NewTransport` / `Effective`）。
-- 删除 `internal/core/codec/legacy` 双栈桥（W22）。Gateway `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 入站统一走 `translate.ParseChat` / `ParseMessages` / `ParseResponses`（`codec.Decode*` + IR ClientParams overlay）；`CLI2API_ENGINE` 为 no-op 环境变量，运行时保持 ModeV2。
-
 ## 0.8.18 - 2026-12-16
 
 ### English
