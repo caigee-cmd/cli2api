@@ -252,8 +252,25 @@ type usageProgram struct {
 	extractor    goja.Callable
 }
 
+const (
+	maxUsageResponseBytes = 1 << 20
+	usageScriptMaxStack   = 1024
+)
+
+// usageScriptTimeout bounds both compile-time evaluation and extractor calls.
+// The goja runtime exposes no host objects (no filesystem, process, timers or
+// network), so a script can only consume CPU; Interrupt stops even a tight
+// infinite loop.
+var usageScriptTimeout = 2 * time.Second
+
+func newUsageRuntime() *goja.Runtime {
+	vm := goja.New()
+	vm.SetMaxCallStackSize(usageScriptMaxStack)
+	return vm
+}
+
 func (p usageProgram) extract(primary, usage []byte, quotaPerUnit float64) (usageExtraction, error) {
-	timer := time.AfterFunc(2*time.Second, func() { p.vm.Interrupt("usage extractor timed out") })
+	timer := time.AfterFunc(usageScriptTimeout, func() { p.vm.Interrupt("usage extractor timed out") })
 	defer timer.Stop()
 	if err := p.vm.Set("quotaPerUnit", quotaPerUnit); err != nil {
 		return usageExtraction{}, err
@@ -273,8 +290,8 @@ func (p usageProgram) extract(primary, usage []byte, quotaPerUnit float64) (usag
 }
 
 func compileUsageProgram(source string) (usageProgram, error) {
-	vm := goja.New()
-	timer := time.AfterFunc(2*time.Second, func() { vm.Interrupt("usage script timed out") })
+	vm := newUsageRuntime()
+	timer := time.AfterFunc(usageScriptTimeout, func() { vm.Interrupt("usage script timed out") })
 	defer timer.Stop()
 	value, err := vm.RunString("var __usageSpec = (" + source + "); __usageSpec")
 	if err != nil {
@@ -405,9 +422,12 @@ func usageSend(ctx context.Context, client *http.Client, request usageRequest) (
 		return usageHTTPResult{}, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxUsageResponseBytes+1))
 	if err != nil {
 		return usageHTTPResult{}, err
+	}
+	if len(raw) > maxUsageResponseBytes {
+		return usageHTTPResult{}, fmt.Errorf("custom usage response exceeds %d bytes", maxUsageResponseBytes)
 	}
 	return usageHTTPResult{status: resp.StatusCode, statusText: http.StatusText(resp.StatusCode), body: raw}, nil
 }

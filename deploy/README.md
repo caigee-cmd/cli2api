@@ -165,6 +165,7 @@ console; environment variables cannot replace it.
 | `CLI2API_HTTP_MAX_IDLE_CONNS_PER_HOST` | `64` | Shared egress idle connections per upstream host |
 | `CLI2API_HTTP_IDLE_CONN_TIMEOUT` | `90s` | Idle keep-alive connection expiry |
 | `TZ` | `Asia/Shanghai` | Container/log timezone |
+| `CLI2API_IMAGE_FETCH_ALLOW_PRIVATE` | unset | Client-supplied remote image URLs (CodeArts inlining) normally must resolve to public addresses only; set `1` to also allow LAN/loopback attachment hosts |
 | `SSL_CERT_FILE` | unset | Standard Go custom root CA bundle for an internal/self-signed upstream; use instead of disabling TLS verification |
 | `QODER_SSE_DIAGNOSTIC_MODELS` | empty | Comma-separated Qoder model IDs for redacted SSE diagnostics in Runtime Logs; `*` enables all |
 | `QODER_WORKER_BASE_PORT` | `32100` | Internal child-runtime port range |
