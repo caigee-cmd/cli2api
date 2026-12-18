@@ -78,11 +78,17 @@ type Manager struct {
 	checkinRunning        map[string]bool
 	checkinStatusRunning  bool
 	mu                    sync.Mutex
-	processes             map[string]ManagedProcess
-	restarts              map[string]int
-	restartBackoff        map[string]int
-	recovering            map[string]bool
-	recoverPending        map[string]string
+	// bgClosed/bgWG track auxiliary goroutines (check-in status sync, model
+	// catalog refresh) that touch the pool or store. Close stops new ones,
+	// cancels runCtx, and waits for them before the backing store closes so
+	// SQLite never has an in-flight query during shutdown.
+	bgClosed       bool
+	bgWG           sync.WaitGroup
+	processes      map[string]ManagedProcess
+	restarts       map[string]int
+	restartBackoff map[string]int
+	recovering     map[string]bool
+	recoverPending map[string]string
 	// recoverUnwindHook runs (tests only) as a recovery goroutine starts unwinding.
 	recoverUnwindHook func(id string)
 	recoverDone       sync.WaitGroup
@@ -620,8 +626,10 @@ func (m *Manager) Close() error {
 	m.persistMu.Unlock()
 	m.persistDone.Wait()
 	m.mu.Lock()
+	m.bgClosed = true
 	m.cancel()
 	m.mu.Unlock()
+	m.bgWG.Wait()
 	m.recoverDone.Wait()
 	m.quotaAfterUseDone.Wait()
 	m.mu.Lock()
@@ -636,6 +644,26 @@ func (m *Manager) Close() error {
 		joined = errors.Join(joined, process.Stop())
 	}
 	return joined
+}
+
+// goBackground runs fn on a goroutine owned by the Manager lifecycle. Tasks
+// admitted before Close are waited for by Close; tasks arriving after Close
+// are dropped instead of starting against a closing store.
+func (m *Manager) goBackground(fn func()) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.bgClosed {
+		m.mu.Unlock()
+		return
+	}
+	m.bgWG.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.bgWG.Done()
+		fn()
+	}()
 }
 
 const persistRetryBackoff = 500 * time.Millisecond

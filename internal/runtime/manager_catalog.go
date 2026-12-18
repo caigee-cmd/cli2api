@@ -52,19 +52,35 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	if ctx.Err() != nil {
 		return
 	}
-	const maxConcurrent = 4
-	sem := make(chan struct{}, maxConcurrent)
-	for _, item := range stale {
-		go func(it Item) {
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-				// Catalog failures are recorded on the account by fetchAccountModels.
-				_ = m.fetchAccountModels(m.runCtx, it)
-			case <-m.runCtx.Done():
+	// Keep the caller non-blocking (request prepare calls this on the hot path)
+	// but run the fan-out under the Manager lifecycle so Close waits for the
+	// fetch goroutines before the store closes.
+	m.goBackground(func() {
+		runCtx := m.runCtx
+		if runCtx == nil {
+			runCtx = ctx
+		}
+		const maxConcurrent = 4
+		sem := make(chan struct{}, maxConcurrent)
+		var wg sync.WaitGroup
+		for _, item := range stale {
+			if runCtx.Err() != nil {
+				break
 			}
-		}(item)
-	}
+			wg.Add(1)
+			go func(it Item) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+					// Catalog failures are recorded on the account by fetchAccountModels.
+					_ = m.fetchAccountModels(runCtx, it)
+				case <-runCtx.Done():
+				}
+			}(item)
+		}
+		wg.Wait()
+	})
 }
 
 // RefreshAccountCatalogs refreshes the named accounts synchronously. Empty
@@ -138,7 +154,9 @@ func (m *Manager) ExpireCatalogsForChannels(channels ...string) {
 	if n := m.pool.ExpireCatalogs(channels...); n == 0 {
 		return
 	}
-	go m.EnsureModelCatalogs(m.runCtx, true)
+	// EnsureModelCatalogs dispatches its own tracked background task and
+	// returns without waiting for the upstream fetches.
+	m.EnsureModelCatalogs(m.runCtx, true)
 }
 
 func (m *Manager) catalogHealth() CatalogHealthRecorder {

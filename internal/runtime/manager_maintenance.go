@@ -115,8 +115,13 @@ loop:
 	}
 	// Verify the claims against upstream after the pass; this refreshes the
 	// true today flag and the derived auto schedule without delaying the UI.
-	syncCtx := context.WithoutCancel(ctx)
-	go manager.SyncCheckinStatuses(syncCtx)
+	syncCtx, cancelSync := context.WithCancel(context.WithoutCancel(ctx))
+	stopSync := context.AfterFunc(manager.runCtx, cancelSync)
+	manager.goBackground(func() {
+		defer stopSync()
+		defer cancelSync()
+		manager.SyncCheckinStatuses(syncCtx)
+	})
 	return results, nil
 }
 
@@ -740,7 +745,7 @@ func (manager *Manager) RunMaintenanceLoop(stop <-chan struct{}) {
 		now := time.Now()
 		if now.Sub(lastCheckinStatusSync) >= checkinStatusInterval {
 			lastCheckinStatusSync = now
-			go manager.SyncCheckinStatuses(ctx)
+			manager.goBackground(func() { manager.SyncCheckinStatuses(ctx) })
 		}
 		manager.runScheduledCheckins(ctx, now)
 		day := now.Format("2006-01-02")

@@ -46,6 +46,8 @@ type App struct {
 	Ring                   *applogs.Ring
 	stopLogs               chan struct{}
 	stopLogsOnce           sync.Once
+	bgCancel               context.CancelFunc
+	bgWG                   sync.WaitGroup
 	SettingsMu             sync.Mutex
 	CrossProviderModelPool atomic.Bool
 	Gateway                *apigateway.Handler
@@ -153,15 +155,9 @@ func New(cfg config.Config) *App {
 	providerReg := built.Registry
 	manager.SetProviders(providerReg)
 	manager.SetWorkBuddy(built.WorkBuddy)
-	go func() {
-		// Startup refresh is best-effort; per-account failures are recorded
-		// inside RefreshAll and surfaced through account health.
-		_ = manager.RefreshAll(context.Background(), false)
-	}()
 	recorder := applogs.NewRequestRecorder(store)
 	stopLogs := make(chan struct{})
-	go recorder.PurgeLoop(stopLogs, time.Hour)
-	go manager.RunMaintenanceLoop(stopLogs)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	checker := appupdate.NewChecker(buildinfo.Version, appupdate.NewGitHubReleaseSource("caigee-cmd/cli2api", cfg.UpdateGitHubToken))
 	var agent appupdate.Agent = appupdate.NewUnixAgentClient(cfg.UpdateSocketPath)
 	if strings.TrimSpace(cfg.UpdateAgentURL) != "" {
@@ -191,6 +187,7 @@ func New(cfg config.Config) *App {
 		Recorder:     recorder,
 		Ring:         ring,
 		stopLogs:     stopLogs,
+		bgCancel:     bgCancel,
 	}
 	a.CrossProviderModelPool.Store(crossProviderModelPool)
 	a.Control.Catalog = appsvc.NewCatalog(a.accountCatalogSnapshot, a.refreshCatalogL0, a.Pool.CatalogGeneration)
@@ -200,10 +197,20 @@ func New(cfg config.Config) *App {
 	versionfeed.SetPromoteHook(func(channel, _ string) {
 		a.Manager.ExpireCatalogsForChannels(channel)
 	})
+	// Background loops share one lifecycle: Close closes stopLogs, cancels
+	// bgCtx and waits for them before Manager/store teardown so no goroutine
+	// still touches SQLite while the store closes.
+	a.goBackground(func() {
+		// Startup refresh is best-effort; per-account failures are recorded
+		// inside RefreshAll and surfaced through account health.
+		_ = manager.RefreshAll(bgCtx, false)
+	})
+	a.goBackground(func() { recorder.PurgeLoop(stopLogs, time.Hour) })
+	a.goBackground(func() { manager.RunMaintenanceLoop(stopLogs) })
 	// Fill L0 from upstream using the current catalog client identity. There is
 	// no SQLite display snapshot: restart serves models after the first refresh.
-	go a.Manager.EnsureModelCatalogs(context.Background(), true)
-	go a.Control.Catalog.RunRefresher(stopLogs)
+	a.goBackground(func() { a.Manager.EnsureModelCatalogs(bgCtx, true) })
+	a.goBackground(func() { a.Control.Catalog.RunRefresher(stopLogs) })
 	if a.Control.Settings != nil {
 		a.Control.Settings.BindCatalog(a.Control.Catalog)
 	}
@@ -222,9 +229,24 @@ func (a *App) Close() error {
 	if a.stopLogs != nil {
 		a.stopLogsOnce.Do(func() { close(a.stopLogs) })
 	}
+	if a.bgCancel != nil {
+		a.bgCancel()
+	}
 	managerErr := a.Manager.Close()
+	a.bgWG.Wait()
 	a.Recorder.Close()
 	return errors.Join(managerErr, a.Manager.Store().Close())
+}
+
+func (a *App) goBackground(fn func()) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.bgWG.Add(1)
+	go func() {
+		defer a.bgWG.Done()
+		fn()
+	}()
 }
 
 func (a *App) Handler() http.Handler {
