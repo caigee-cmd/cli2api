@@ -1,0 +1,74 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestReadyProbeChecksDependency(t *testing.T) {
+	down := errors.New("sqlite down")
+	s := New(Server{Ready: func(ctx context.Context) error { return down }})
+	req := httptest.NewRequest(http.MethodGet, "/ready", nil)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ready with failed dependency = %d, want 503", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "dependency_unavailable") {
+		t.Fatalf("body = %s", rec.Body.String())
+	}
+}
+
+func TestReadyProbeFlipsDuringDrainingWhileHealthStaysUp(t *testing.T) {
+	s := New(Server{Ready: func(ctx context.Context) error { return nil }})
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ready = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	s.MarkDraining()
+
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"draining"`) {
+		t.Fatalf("draining ready = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("liveness must stay 200 while draining, got %d", rec.Code)
+	}
+}
+
+func TestMiddlewareEchoesOrGeneratesTraceID(t *testing.T) {
+	s := New(Server{})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	s.Handler().ServeHTTP(rec, req)
+	if got := rec.Header().Get("X-Trace-Id"); got != "4bf92f3577b34da6a3ce929d0e0e4736" {
+		t.Fatalf("X-Trace-Id = %q", got)
+	}
+
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if got := rec.Header().Get("X-Trace-Id"); len(got) != 32 {
+		t.Fatalf("generated X-Trace-Id = %q, want 32 hex chars", got)
+	}
+}
+
+func TestServerErrorsCarryGatewaySourceHeader(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeErr(rec, http.StatusUnauthorized, "invalid_api_key", "missing")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if got := rec.Header().Get("X-CLI2API-Error-Source"); got != "gateway" {
+		t.Fatalf("error source = %q, want gateway", got)
+	}
+}

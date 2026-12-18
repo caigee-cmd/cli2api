@@ -6,7 +6,7 @@ import (
 )
 
 func TestConversationIDFromHeaderAliases(t *testing.T) {
-	for _, name := range []string{"X-CLI2API-Session", "X-Conversation-Id", "X-Session-ID", "X-Thread-Id"} {
+	for _, name := range []string{"X-CLI2API-Session", "X-Conversation-Id", "X-Session-ID", "X-Thread-Id", "Thread-Id", "Thread_id", "X-OpenCode-Session"} {
 		req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 		req.Header.Set(name, "chat-42")
 		if got := conversationIDFromRequest(req, nil); got != "chat-42" {

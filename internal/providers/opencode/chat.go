@@ -100,7 +100,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream, application/json")
 	httpReq.Header.Set("User-Agent", userAgent())
-	httpReq.Header.Set(headerSession, sessionID(accountID, &req))
+	httpReq.Header.Set(headerSession, sessionID(ctx, accountID, &req))
 	if protocol == protoAnthropic {
 		httpReq.Header.Set(headerAPIKey, credential.APIKey)
 		httpReq.Header.Set(headerAnthropicVersion, anthropicVersion)

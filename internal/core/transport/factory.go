@@ -50,7 +50,7 @@ func (f *Factory) ClientWithBase(base *http.Client, rawProxy string) (*http.Clie
 		return nil, err
 	}
 	if tr != nil {
-		client.Transport = tr
+		client.Transport = withTrace(tr)
 	}
 	return &client, nil
 }

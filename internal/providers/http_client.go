@@ -19,6 +19,12 @@ func sharedHTTPTransport() http.RoundTripper {
 	return transport.SharedRoundTripper()
 }
 
+// UnwrapTransport exposes the concrete egress transport behind the trace
+// decorator for diagnostics and transport-level tests.
+func UnwrapTransport(rt http.RoundTripper) http.RoundTripper {
+	return transport.UnwrapRoundTripper(rt)
+}
+
 // NewHTTPClient returns an upstream client that reuses the shared transport.
 // timeout 0 means no whole-call deadline (streaming / long chat).
 func NewHTTPClient(timeout time.Duration) *http.Client {

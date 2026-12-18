@@ -43,14 +43,18 @@ var conversationHeaders = []string{
 	"X-Task-ID", "X-Task-Id",
 	"X-Conversation-Id", "X-Conversation-ID",
 	"X-Thread-Id", "X-Thread-ID",
+	"X-OpenCode-Session",
+	"X-Merge-Thread-Id",
 	"X-Client-Request-Id",
 }
 
-// sessionHeaderNames are checked before body inspection (after the Claude
-// Code header and body metadata), mirroring the harness precedence used by
-// mature proxies (CC Switch, CLIProxyAPI).
+// sessionHeaderNames are the Codex CLI turn/thread headers. Codex sends both
+// `session-id` (derived from the root agent session) and `thread-id` (the
+// durable conversation thread); the thread id is the prompt-cache affinity
+// anchor, so both are recognized before the generic harness header list.
 var sessionHeaderNames = []string{
 	"Session-Id", "Session_id",
+	"Thread-Id", "Thread_id",
 }
 
 // conversationBodyKeys are the payload aliases for session identity. The list
@@ -205,19 +209,30 @@ func cleanID(value string) string {
 	return value
 }
 
-// readConversationBody consumes a request body reader and returns the bytes so
-// handlers can both decode JSON and derive the conversation id. It is only used
-// for the request body, never the upstream response stream.
+// readConversationBody consumes a bounded request body and returns the bytes
+// so handlers can both decode JSON and derive the conversation id. It is only
+// used for the request body, never the upstream response stream.
 //
-// Decoding goes through json.Decoder, not json.Unmarshal, so a truncated body
-// such as "{" reports "unexpected EOF" — the same error json.Decoder.Decode
-// produced before the body was buffered for conversation-id extraction.
+// The body is read up to limit+1 bytes first so an oversized body is still
+// reported as too large (413) rather than being disguised as a truncated JSON
+// "unexpected EOF" by a silent LimitReader cut. Decoding then goes through
+// json.Decoder on the buffered bytes to keep the historical error text for
+// malformed bodies such as "{".
 func readConversationBody(reader io.Reader, limit int64) ([]byte, error) {
-	var buf bytes.Buffer
-	dec := json.NewDecoder(io.TeeReader(io.LimitReader(reader, limit), &buf))
+	if limit <= 0 {
+		limit = maxChatRequestBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, ErrInflatedBodyTooLarge
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
 	var raw json.RawMessage
 	if err := dec.Decode(&raw); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	return data, nil
 }

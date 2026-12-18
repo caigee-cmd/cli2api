@@ -546,7 +546,7 @@ func TestAccountProxyOverridesGlobal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport, ok := httpClient.Transport.(*http.Transport)
+	transport, ok := providers.UnwrapTransport(httpClient.Transport).(*http.Transport)
 	if !ok || transport.Proxy == nil {
 		t.Fatalf("transport=%#v", httpClient.Transport)
 	}

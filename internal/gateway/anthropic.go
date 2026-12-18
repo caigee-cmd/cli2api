@@ -21,13 +21,13 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var source translate.AnthropicMessagesRequest
-	body := decodeRequestBody(w, r, maxChatRequestBytes, maxChatRequestBytes)
+	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()
 	if body.err != nil {
 		writeAnthropicRequestBodyError(w, body.err)
 		return
 	}
-	rawBody, readErr := readConversationBody(body, maxChatRequestBytes)
+	rawBody, readErr := readConversationBody(body, h.maxInflatedBodyBytes())
 	if readErr != nil {
 		if isRequestBodyTooLarge(readErr) {
 			writeAnthropicRequestBodyError(w, readErr)
@@ -174,6 +174,7 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 func writeAnthropicCompatibilityError(w http.ResponseWriter, err error) {
 	var requestErr *chatHTTPError
 	if errors.As(err, &requestErr) {
+		setErrorSourceHeader(w, executor.CooldownSourceGateway)
 		writeAnthropicError(w, requestErr.Status, "invalid_request_error", requestErr.Message)
 		return
 	}
@@ -188,10 +189,14 @@ func writeAnthropicCompatibilityError(w http.ResponseWriter, err error) {
 		}
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", seconds))
 	}
+	setClassifiedErrorHeaders(w, classified)
 	writeAnthropicError(w, classified.Status, anthropicErrorType(classified.Kind), classified.Message)
 }
 
 func writeAnthropicError(w http.ResponseWriter, status int, errorType, message string) {
+	if w.Header().Get(ErrorSourceHeader) == "" {
+		setErrorSourceHeader(w, executor.CooldownSourceGateway)
+	}
 	if status < 400 {
 		status = http.StatusBadGateway
 	}

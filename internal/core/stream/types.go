@@ -43,6 +43,51 @@ type RelayStats struct {
 	SawDone          bool
 }
 
+// MergeUsage copies the non-nil accounting fields from incoming onto stats,
+// keeping values an earlier usage frame already captured when a later frame
+// leaves those fields absent. SSE usage frames are cumulative, but some
+// upstreams emit an early frame carrying cache tokens and a final frame that
+// omits them; replacing the whole struct would silently drop the earlier
+// cache-hit reading.
+func (s *RelayStats) MergeUsage(incoming RelayStats) {
+	if s == nil {
+		return
+	}
+	if incoming.PromptTokens != nil {
+		s.PromptTokens = incoming.PromptTokens
+	}
+	if incoming.CompletionTokens != nil {
+		s.CompletionTokens = incoming.CompletionTokens
+	}
+	if incoming.CacheReadTokens != nil {
+		s.CacheReadTokens = incoming.CacheReadTokens
+	}
+	if incoming.CacheWriteTokens != nil {
+		s.CacheWriteTokens = incoming.CacheWriteTokens
+	}
+	if incoming.CachedTokens != nil {
+		s.CachedTokens = incoming.CachedTokens
+	}
+	if incoming.ReasoningTokens != nil {
+		s.ReasoningTokens = incoming.ReasoningTokens
+	}
+	if incoming.Credits != nil {
+		s.Credits = incoming.Credits
+	}
+	if incoming.ConsumedCredits != nil {
+		s.ConsumedCredits = incoming.ConsumedCredits
+	}
+	if incoming.UsageSource != "" {
+		s.UsageSource = incoming.UsageSource
+	}
+	if incoming.Model != "" {
+		s.Model = incoming.Model
+	}
+	if incoming.FinishReason != "" {
+		s.FinishReason = incoming.FinishReason
+	}
+}
+
 // CountingReader tallies bytes read from an upstream body.
 type CountingReader struct {
 	Reader io.Reader

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -54,6 +55,8 @@ type App struct {
 	Console                *appconsole.Handler
 	Update                 *appupdate.Coordinator
 	HTTP                   *httpserver.Server
+
+	store *sqlstore.Store
 }
 
 func New(cfg config.Config) *App {
@@ -188,6 +191,7 @@ func New(cfg config.Config) *App {
 		Ring:         ring,
 		stopLogs:     stopLogs,
 		bgCancel:     bgCancel,
+		store:        store,
 	}
 	a.CrossProviderModelPool.Store(crossProviderModelPool)
 	a.Control.Catalog = appsvc.NewCatalog(a.accountCatalogSnapshot, a.refreshCatalogL0, a.Pool.CatalogGeneration)
@@ -226,16 +230,57 @@ func New(cfg config.Config) *App {
 }
 
 func (a *App) Close() error {
+	if a == nil {
+		return nil
+	}
 	if a.stopLogs != nil {
 		a.stopLogsOnce.Do(func() { close(a.stopLogs) })
 	}
 	if a.bgCancel != nil {
 		a.bgCancel()
 	}
-	managerErr := a.Manager.Close()
+	var managerErr error
+	if a.Manager != nil {
+		managerErr = a.Manager.Close()
+	}
 	a.bgWG.Wait()
-	a.Recorder.Close()
-	return errors.Join(managerErr, a.Manager.Store().Close())
+	if a.Recorder != nil {
+		a.Recorder.Close()
+	}
+	if a.store != nil {
+		return errors.Join(managerErr, a.store.Close())
+	}
+	if a.Manager != nil {
+		return errors.Join(managerErr, a.Manager.Store().Close())
+	}
+	return managerErr
+}
+
+// SetDraining flips the readiness endpoint to 503 before the HTTP server stops
+// accepting new connections.
+func (a *App) SetDraining() {
+	if a != nil && a.HTTP != nil {
+		a.HTTP.MarkDraining()
+	}
+}
+
+// checkReady verifies the dependencies /ready promises. The server package
+// does not import store; the closure is injected here.
+func (a *App) checkReady(ctx context.Context) error {
+	if a == nil || a.store == nil {
+		return errors.New("sqlite store unavailable")
+	}
+	if a.Manager == nil {
+		return errors.New("account manager unavailable")
+	}
+	db := a.store.DB()
+	if db == nil {
+		return errors.New("sqlite handle unavailable")
+	}
+	if err := db.PingContext(ctx); err != nil {
+		return fmt.Errorf("sqlite ping: %w", err)
+	}
+	return nil
 }
 
 func (a *App) goBackground(fn func()) {
@@ -302,6 +347,7 @@ func (a *App) newHTTP() *httpserver.Server {
 		Console:       a.Console,
 		Update:        a.Update,
 		CrossProvider: &a.CrossProviderModelPool,
+		Ready:         a.checkReady,
 		TouchKey: func(ctx context.Context, keyID string) {
 			if a.Control != nil && a.Control.Keys != nil {
 				_ = a.Control.Keys.Touch(ctx, keyID)

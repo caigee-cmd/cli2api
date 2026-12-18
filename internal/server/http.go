@@ -12,6 +12,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
+	// Server-level failures (auth, maintenance, routing) are gateway-originated
+	// and distinguishable from upstream provider errors.
+	w.Header().Set("X-CLI2API-Error-Source", "gateway")
 	writeJSON(w, status, map[string]any{
 		"error": map[string]any{
 			"message": msg,

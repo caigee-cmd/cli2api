@@ -53,7 +53,7 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream, application/json")
 	httpReq.Header.Set("User-Agent", userAgent())
-	httpReq.Header.Set(headerSession, sessionID(accountID, &req))
+	httpReq.Header.Set(headerSession, sessionID(ctx, accountID, &req))
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err

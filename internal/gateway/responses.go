@@ -22,13 +22,14 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
-	bodyReader := decodeRequestBody(w, r, translate.MaxNativeRequestBytes, translate.MaxNativeRequestBytes)
+	maxBody := h.maxInflatedBodyBytes()
+	bodyReader := decodeRequestBody(w, r, h.maxRequestBodyBytes(), maxBody)
 	defer bodyReader.Close()
 	if bodyReader.err != nil {
 		writeRequestBodyError(w, bodyReader.err)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(bodyReader, translate.MaxNativeRequestBytes+1))
+	body, err := io.ReadAll(io.LimitReader(bodyReader, maxBody+1))
 	if err != nil {
 		if isRequestBodyTooLarge(err) {
 			writeRequestBodyError(w, err)
@@ -37,7 +38,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if len(body) > translate.MaxNativeRequestBytes {
+	if int64(len(body)) > maxBody {
 		writeErr(w, http.StatusRequestEntityTooLarge, "invalid_request", "request body too large")
 		return
 	}

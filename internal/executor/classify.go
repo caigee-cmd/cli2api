@@ -195,6 +195,13 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 			kind = KindRateLimit
 		case status == 401 || status == 403:
 			kind = KindAuth
+		case status >= 400 && status < 500 &&
+			status != 401 && status != 403 && status != 408 && status != 409 && status != 429:
+			// A bare 4xx other than auth/rate/timeout/conflict means the
+			// request shape or content is wrong. Retrying another account or
+			// cooling this one down would misreport provider health and may
+			// trip shared failover for a deterministic client error.
+			kind = KindInvalidRequest
 		default:
 			kind = KindUnavailable
 		}

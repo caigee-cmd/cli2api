@@ -154,9 +154,12 @@ func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolN
 				usage.SSEEventCount = stats.SSEEventCount
 				usage.BytesRead = stats.BytesRead
 				usage.LastEvent = stats.LastEvent
-				usage.SawDone = stats.SawDone
-				usage.FinishReason = stats.FinishReason
-				stats = usage
+				stats.MergeUsage(usage)
+				stats.FirstTokenAt = usage.FirstTokenAt
+				stats.SSEEventCount = usage.SSEEventCount
+				stats.BytesRead = usage.BytesRead
+				stats.LastEvent = usage.LastEvent
+				stats.FinishReason = usage.FinishReason
 			}
 		}
 		if _, err := io.WriteString(writer, strings.Join(lines, "\n")+"\n\n"); err != nil {

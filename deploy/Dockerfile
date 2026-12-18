@@ -25,7 +25,7 @@ COPY --from=frontend /web/dist/ ./internal/webui/static/
 # ---- single runtime ----
 FROM node:20-bookworm-slim
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl tini \
+  && apt-get install -y --no-install-recommends ca-certificates curl tini tzdata \
   && rm -rf /var/lib/apt/lists/* \
 	  && npm install -g @qoder-ai/qodercli@1.1.32 @qodercn-ai/qoderclicn@1.1.32
 WORKDIR /app
@@ -40,7 +40,8 @@ RUN test -f /app/worker/daemon.mjs \
   && test -f /app/worker/compat.mjs \
   && test -d /app/worker/node_modules/undici
 RUN mkdir -p /data && chmod 700 /data
-ENV HOST=0.0.0.0 \
+ENV TZ=Asia/Shanghai \
+    HOST=0.0.0.0 \
     PORT=3010 \
     QODER_DATA_DIR=/data \
     QODER_RUNTIME_DIR=/run/cli2api \

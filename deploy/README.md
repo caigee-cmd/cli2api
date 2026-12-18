@@ -158,6 +158,14 @@ console; environment variables cannot replace it.
 | `QODER_DATA_DIR` | `/data` | SQLite database and durable account credentials |
 | `QODER_RUNTIME_DIR` | `/run/cli2api` | Ephemeral per-account runtime homes for providers that use child processes |
 | `QODER_MAX_RETRY_ACCOUNTS` | `4` | Maximum accounts attempted for one request (1–256). Set 0 to try all eligible accounts, up to 256. |
+| `CLI2API_MAX_BODY_BYTES` | `67108864` (64 MiB) | Wire request body cap; over-limit returns 413 |
+| `CLI2API_MAX_DECOMPRESSED_BODY_BYTES` | same as `CLI2API_MAX_BODY_BYTES` | Decompressed gzip body cap; over-limit returns 413 instead of buffering a zip bomb |
+| `CLI2API_SHUTDOWN_TIMEOUT` | `5m` | Graceful drain window for in-flight requests/SSE streams after SIGTERM; keep Compose `stop_grace_period` above it |
+| `CLI2API_HTTP_MAX_IDLE_CONNS` | `256` | Shared egress keep-alive idle connection pool total |
+| `CLI2API_HTTP_MAX_IDLE_CONNS_PER_HOST` | `64` | Shared egress idle connections per upstream host |
+| `CLI2API_HTTP_IDLE_CONN_TIMEOUT` | `90s` | Idle keep-alive connection expiry |
+| `TZ` | `Asia/Shanghai` | Container/log timezone |
+| `SSL_CERT_FILE` | unset | Standard Go custom root CA bundle for an internal/self-signed upstream; use instead of disabling TLS verification |
 | `QODER_SSE_DIAGNOSTIC_MODELS` | empty | Comma-separated Qoder model IDs for redacted SSE diagnostics in Runtime Logs; `*` enables all |
 | `QODER_WORKER_BASE_PORT` | `32100` | Internal child-runtime port range |
 | `QODER_STREAM_TTFB_MS` | `60000` | Qoder stream first-byte deadline in ms (response head + first meaningful SSE data line after 200), Go side and worker; min `5000`; timeout fails over to the next account |
@@ -186,7 +194,8 @@ not prompts, responses, tool arguments, or credentials.
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `GET` | `/health` | Health probe; no API key required |
+| `GET` | `/health` | Liveness probe: process alive; no API key required |
+| `GET` | `/ready` | Readiness probe: SQLite reachable and not draining (503 otherwise); no API key required |
 | `GET` | `/v1/models` | Model catalog |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat |
 | `POST` | `/v1/messages` | Anthropic-compatible messages |
@@ -194,8 +203,31 @@ not prompts, responses, tool arguments, or credentials.
 | `GET/POST/PATCH/DELETE` | `/api/*` | Console management API |
 
 Console `/api/*` requires the administrator key. `/v1/*` accepts that key or an
-enabled client key. `/health`, static frontend resources, and `/v1/*` CORS
+enabled client key. `/health`, `/ready`, static frontend resources, and `/v1/*` CORS
 preflight `OPTIONS` do not require authentication.
+
+Every gateway response carries `X-Trace-Id`. A caller's valid W3C
+`traceparent` is joined; otherwise a new trace id is generated. Structured
+request logs record `request_id`, latency, TTFB, attempt count, provider/account,
+and error kind; outbound provider calls receive a child `traceparent`.
+Gateway-originated errors (auth, body limit, routing, maintenance) return
+`X-CLI2API-Error-Source: gateway`; upstream provider errors return
+`X-CLI2API-Error-Source: upstream` alongside `X-Qoder-Error-Kind` and
+`X-Qoder-Failover`.
+
+Graceful shutdown: on SIGTERM the process flips `/ready` to 503, stops
+accepting connections, and drains in-flight requests for
+`CLI2API_SHUTDOWN_TIMEOUT` (default 5 minutes). Compose sets
+`stop_grace_period: 5m30s` so Docker does not SIGKILL long SSE streams first.
+
+### Streaming through Nginx
+
+See [`nginx.conf.example`](nginx.conf.example) for a copy-ready location block
+that disables buffering, gzip, and proxy caching for SSE, keeps HTTP/1.1
+chunked transfer, and extends read timeouts. Verify with
+`curl -N --http1.1` and compare `time_starttransfer` against `time_total` with
+and without the proxy. `X-Accel-Buffering: no` only covers the nginx layer; an
+outer CDN/load balancer must also disable response buffering.
 
 Messages / Responses are stateless compatibility APIs, not full official API
 implementations. They do not store server-side conversations or execute

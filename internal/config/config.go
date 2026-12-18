@@ -14,6 +14,14 @@ import (
 // minutes); 0 disables the loop and leaves only manual/console refreshes.
 const DefaultCatalogRefreshInterval = 10 * time.Minute
 
+// Default request-body and shutdown limits. The 64 MiB body cap matches the
+// historical gateway constant; the 5 minute shutdown drain covers long SSE
+// generations that the former 10 second timeout cut off.
+const (
+	DefaultMaxRequestBodyBytes int64 = 64 << 20
+	DefaultShutdownTimeout           = 5 * time.Minute
+)
+
 type Config struct {
 	Host                   string
 	Port                   int
@@ -34,6 +42,9 @@ type Config struct {
 	UpdateAgentToken       string
 	UpdateGitHubToken      string
 	CatalogRefreshInterval time.Duration
+	MaxRequestBodyBytes    int64
+	MaxInflatedBodyBytes   int64
+	ShutdownTimeout        time.Duration
 	// CreditFloor is the global default credit floor. Zero disables the gate;
 	// per-account credit_floor overrides it when set.
 	CreditFloor float64
@@ -49,6 +60,18 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	percentFloor, err := parseFloorEnv("CLI2API_PERCENT_FLOOR", os.Getenv("CLI2API_PERCENT_FLOOR"))
+	if err != nil {
+		return Config{}, err
+	}
+	maxBody, err := parsePositiveInt64Env("CLI2API_MAX_BODY_BYTES", os.Getenv("CLI2API_MAX_BODY_BYTES"), DefaultMaxRequestBodyBytes)
+	if err != nil {
+		return Config{}, err
+	}
+	maxInflated, err := parsePositiveInt64Env("CLI2API_MAX_DECOMPRESSED_BODY_BYTES", os.Getenv("CLI2API_MAX_DECOMPRESSED_BODY_BYTES"), maxBody)
+	if err != nil {
+		return Config{}, err
+	}
+	shutdownTimeout, err := parseDurationEnv("CLI2API_SHUTDOWN_TIMEOUT", os.Getenv("CLI2API_SHUTDOWN_TIMEOUT"), DefaultShutdownTimeout)
 	if err != nil {
 		return Config{}, err
 	}
@@ -115,9 +138,50 @@ func Load() (Config, error) {
 		UpdateAgentToken:       strings.TrimSpace(os.Getenv("UPDATE_AGENT_TOKEN")),
 		UpdateGitHubToken:      strings.TrimSpace(os.Getenv("UPDATE_GITHUB_TOKEN")),
 		CatalogRefreshInterval: catalogRefreshInterval(os.Getenv("CLI2API_CATALOG_REFRESH_INTERVAL")),
+		MaxRequestBodyBytes:    maxBody,
+		MaxInflatedBodyBytes:   maxInflated,
+		ShutdownTimeout:        shutdownTimeout,
 		CreditFloor:            creditFloor,
 		PercentFloor:           percentFloor,
 	}, nil
+}
+
+// parsePositiveInt64Env parses a positive byte limit. Unset keeps the fallback;
+// malformed or non-positive values fail closed so a typo cannot disable the
+// cap or silently keep a stale default.
+func parsePositiveInt64Env(name, raw string, fallback int64) (int64, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return fallback, nil
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer number of bytes, got %q", name, value)
+	}
+	return n, nil
+}
+
+// parseDurationEnv accepts a Go duration ("5m", "90s") or a bare number of
+// seconds. Unset keeps the fallback; malformed or non-positive values fail
+// closed.
+func parseDurationEnv(name, raw string, fallback time.Duration) (time.Duration, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return fallback, nil
+	}
+	if d, err := time.ParseDuration(value); err == nil {
+		if d <= 0 {
+			return 0, fmt.Errorf("%s must be positive, got %q", name, value)
+		}
+		return d, nil
+	}
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds <= 0 {
+			return 0, fmt.Errorf("%s must be positive, got %q", name, value)
+		}
+		return time.Duration(seconds) * time.Second, nil
+	}
+	return 0, fmt.Errorf("%s must be a duration such as 5m or a number of seconds, got %q", name, value)
 }
 
 // parseFloorEnv parses a unit-specific floor environment variable. Unset means

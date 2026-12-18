@@ -212,17 +212,27 @@ func catalogUserAgent() (version, agent string, explicit bool) {
 }
 
 // sessionID is stable for one account and one transcript so upstream prompt
-// cache can stick to the conversation.
-func sessionID(accountID string, req *translate.ChatRequest) string {
-	sum := sha256.New()
-	_, _ = sum.Write([]byte(strings.TrimSpace(accountID)))
-	if req != nil {
-		for _, message := range req.Messages {
-			_, _ = sum.Write([]byte{0})
-			_, _ = sum.Write([]byte(message.Role))
-			_, _ = sum.Write([]byte{0})
-			_, _ = sum.Write([]byte(translate.ContentToString(message.Content)))
-		}
+// cache can stick to the conversation. It anchors on the gateway conversation
+// key (header/body session id); when the client sends none it falls back to a
+// stable content seed (model + tools + system prefix + first user turn).
+// Hashing the whole history here would rotate the id on every appended turn
+// and split the cache lane, which is what this replaces.
+func sessionID(ctx context.Context, accountID string, req *translate.ChatRequest) string {
+	owner := strings.TrimSpace(accountID)
+	if conv := strings.TrimSpace(providers.ConversationFromContext(ctx)); conv != "" {
+		return hashSession(owner, conv)
 	}
-	return hex.EncodeToString(sum.Sum(nil))[:32]
+	seed := ""
+	if req != nil {
+		seed = translate.ContentSessionSeed(*req)
+	}
+	if seed == "" {
+		return hashSession(owner, owner)
+	}
+	return hashSession(owner, seed)
+}
+
+func hashSession(owner, seed string) string {
+	sum := sha256.Sum256([]byte("opencode-session|" + owner + "|" + seed))
+	return hex.EncodeToString(sum[:])[:32]
 }

@@ -57,12 +57,7 @@ func WriteClassifiedErr(w http.ResponseWriter, err error) {
 		}
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", seconds))
 	}
-	w.Header().Set("X-Qoder-Error-Kind", classified.Kind)
-	if classified.Failover {
-		w.Header().Set("X-Qoder-Failover", "1")
-	} else {
-		w.Header().Set("X-Qoder-Failover", "0")
-	}
+	setClassifiedErrorHeaders(w, classified)
 	// Prefer the classified upstream message/code subset already sanitized by
 	// the executor; fall back to the wrapped error text only when Message is
 	// empty so clients still see actionable detail.

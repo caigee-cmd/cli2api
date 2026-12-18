@@ -511,7 +511,9 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 		if usage, ok := ParseStreamUsageLine("data: " + string(payload)); ok {
 			usage.FirstTokenAt = stats.FirstTokenAt
 			usage.SawDone = stats.SawDone
-			stats = usage
+			stats.MergeUsage(usage)
+			stats.FirstTokenAt = usage.FirstTokenAt
+			stats.SawDone = usage.SawDone
 		}
 		beforeContent := output.content.Len()
 		output.add(payload)

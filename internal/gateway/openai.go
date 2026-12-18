@@ -28,13 +28,13 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req translate.ChatRequest
-	body := decodeRequestBody(w, r, maxChatRequestBytes, maxChatRequestBytes)
+	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()
 	if body.err != nil {
 		writeRequestBodyError(w, body.err)
 		return
 	}
-	rawBody, readErr := readConversationBody(body, maxChatRequestBytes)
+	rawBody, readErr := readConversationBody(body, h.maxInflatedBodyBytes())
 	if readErr != nil {
 		if isRequestBodyTooLarge(readErr) {
 			writeRequestBodyError(w, readErr)

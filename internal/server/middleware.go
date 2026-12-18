@@ -5,12 +5,16 @@ import (
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/tracectx"
 	"github.com/caigee-cmd/cli2api/internal/endpoint"
 	appupdate "github.com/caigee-cmd/cli2api/internal/update"
 )
 
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, trace := tracectx.WithRequest(r.Context(), r.Header.Get("traceparent"))
+		r = r.WithContext(ctx)
+		w.Header().Set("X-Trace-Id", trace.TraceID)
 		if isOpenAIEndpoint(r.URL.Path) {
 			setOpenAICORSHeaders(w, r)
 			if r.Method == http.MethodOptions {
@@ -44,7 +48,7 @@ func setOpenAICORSHeaders(w http.ResponseWriter, r *http.Request) {
 		requestedHeaders = "Authorization, Content-Type, X-API-Key, X-Requested-With"
 	}
 	header.Set("Access-Control-Allow-Headers", requestedHeaders)
-	header.Set("Access-Control-Expose-Headers", "X-Request-Id, X-Qoder-Account, X-CLI2API-Account, X-CLI2API-Provider")
+	header.Set("Access-Control-Expose-Headers", "X-Request-Id, X-Trace-Id, X-Qoder-Account, X-CLI2API-Account, X-CLI2API-Provider, X-Qoder-Error-Kind, X-CLI2API-Error-Source")
 	header.Set("Access-Control-Max-Age", "600")
 }
 
