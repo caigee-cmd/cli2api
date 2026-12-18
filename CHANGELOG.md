@@ -3,46 +3,6 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
-## 0.8.19 - 2026-12-18
-
-### English
-
-- Console model context / Max / reasoning settings are catalog-only: PATCH is rejected, display no longer overlays stored values, and chat keeps using client-sent levels plus protocol invents.
-- Removed the `drop_system_prompt` account/provider switch and strip path end-to-end. Downstream harness system prompts always pass through; empty-system protocol placeholders (e.g. WorkBuddy 11128) remain. Legacy SQLite column stays unused at `0`.
-- Expanded harness-bypass matrix across the full provider registry: live Codex A/B still passes; other families get LIVE_SKIP + static/code conclusions (Command empty-system upstream invent, WorkBuddy 11128 placeholder). Docs: `docs/HARNESS_BYPASS.md`; probe: `scripts/harness-bypass-probe -provider=all`.
-- Harness session ids now survive compaction: the gateway also reads `X-Claude-Code-Session-Id`, the session id inside Claude Code `metadata.user_id`, Codex `Session-Id`/`X-Http-Session-Id` style headers, and `prompt_cache_key`, so follow-up turns stay on the same account and keep the provider prompt cache warm.
-- Native Anthropic relays now forward the client's original Messages body instead of the internally rebuilt copy, preserving `cache_control`, `metadata`, thinking blocks, and tool-use history byte-for-byte for prefix caching.
-- Anthropic stream and non-stream replies now report real input, output, cache-read, and cache-write usage in the request log, and native OpenAI chat / Responses replies fall back to cached-token aliases so cache-hit metrics no longer show zero.
-- Routing picks are about twice as fast: the hot path only builds the candidate fields the selected strategy reads, skips model-cooldown normalization when no cooldown exists, and canonicalizes already-lowercase ASCII model ids without allocating.
-- Console web UI hardening: API keys stay in sync across tabs, stale overview / model-catalog responses can no longer overwrite newer state or leak paged results into the unpaged cache, the live poller skips overlapping requests, and network failures surface a readable error message.
-- Dead-code cleanup: retired shadow-engine and legacy SSE/qoder helpers plus provider test shims were removed or moved into `_test.go` files; the remaining `deadcode` inventory is documented in `docs/deadcode-allowlist.md` and covered by package tests.
-- MiniMax Code now reuses a stable `X-Mavis-Session-Id` per account and conversation so Claude Code / MiniMax multi-turn prefixes can hit prompt cache instead of minting a new session every request.
-- Codex and Meta Muse `prompt_cache_key` / session ids now prefer the gateway conversation key (falling back to account-scoped) so multi-turn harness prefixes stay on one cache lane.
-- When Claude Code hits WorkBuddy through `/v1/messages` (Anthropic→chat rebuild), WorkBuddy fills `cache_retention=long` if still unset so the lost Anthropic `cache_control` still gets a cache lane; explicit client/env values win.
-- QwenWork now pins `session_id` to the account/conversation instead of minting a new id every request.
-- CodeArts `prompt_cache_key` / `chat_id` now prefer the gateway conversation key (falling back to the first-user hash) so multi-turn prefixes stay on one cache lane.
-- Command Code now reuses a stable `x-session-id` per account and conversation instead of minting a new id every request.
-- Remove the experimental Doubao Work (`doubaowork`) provider end-to-end: adapter, registry, console import/cookie UI, corpus fixtures, and docs. Existing `doubaowork` accounts will no longer route or appear as a supported login option.
-
-### 中文
-
-- 控制台模型上下文 / Max / 思考档改为仅目录：拒绝 PATCH，展示不再叠存库覆盖，聊天仍用客户端档位与协议兜底。
-- 彻底删除「丢弃系统提示词」开关与剥离链路。下游 harness 的 system 永远透传；请求本身无 system 时仍保留协议占位（如 WorkBuddy 11128）。SQLite 遗留列固定写 `0`，不再对外暴露。
-- 扩展 harness 绕过矩阵至 registry 全部供应商：Codex 实机 A/B 仍通过；其余无本机凭证记 LIVE_SKIP，并以静态/代码审计给结论（Command 空 system 上游自注入、WorkBuddy 11128 占位）。见 `docs/HARNESS_BYPASS.md` 与 `go run ./scripts/harness-bypass-probe -provider=all`。
-- 会话标识在压缩后仍能延续：网关新增识别 `X-Claude-Code-Session-Id`、Claude Code `metadata.user_id` 里的 session id、Codex `Session-Id`/`X-Http-Session-Id` 等请求头以及 `prompt_cache_key`，让后续轮次继续落在同一账号，保住供应商侧 prompt 缓存。
-- 原生 Anthropic 转发改为原样发送客户端的 Messages 请求体，而不再发送内部重建的副本，`cache_control`、`metadata`、thinking block 与多轮 tool-use 历史逐字节保留，避免前缀缓存被打断。
-- Anthropic 流式与非流式响应现在会把真实的输入、输出、缓存读取与缓存写入用量写入请求日志；原生 OpenAI chat / Responses 响应也会回退读取各种 cached token 字段，缓存命中指标不再显示为 0。
-- 选号热路径提速约一倍：只构造当前策略实际读取的候选字段；没有冷却记录时跳过模型冷却归一化；已规范化的小写 ASCII 模型 ID 直接返回、不再分配内存。
-- 控制台前端加固：API 密钥在多个标签页之间自动同步；过期的概览 / 模型目录响应不会覆盖更新的状态，分页结果也不会污染未分页缓存；实时轮询在上一次请求未返回时跳过本轮；网络故障会显示更清晰的错误提示。
-- 死代码清理：移除已退役的 shadow 引擎、旧版 qoder SSE 读取器及供应商测试桩（或迁入 `_test.go`），剩余 `deadcode` 清单已在 `docs/deadcode-allowlist.md` 中逐类说明并由各包测试覆盖。
-- MiniMax Code 现在按账号与会话复用稳定的 `X-Mavis-Session-Id`，让 Claude Code / MiniMax 多轮前缀能命中 prompt cache，而不再每次请求换新 session。
-- Codex 与 Meta Muse 的 `prompt_cache_key` / session id 优先使用网关会话键（否则回退账号作用域），让多轮 harness 前缀落在同一缓存道。
-- Claude Code 经 `/v1/messages` 打到 WorkBuddy（Anthropic→chat 重建）时，若仍未设置则补 `cache_retention=long`，弥补丢失的 Anthropic `cache_control`；客户端/环境变量显式值优先。
-- QwenWork 现在按账号/会话固定 `session_id`，不再每次请求换新 id。
-- CodeArts 的 `prompt_cache_key` / `chat_id` 优先使用网关会话键（否则回退首条 user 哈希），让多轮前缀落在同一缓存道。
-- Command Code 现在按账号与会话复用稳定的 `x-session-id`，不再每次请求换新 id。
-- 彻底移除实验性供应商豆包工作（`doubaowork`）：适配器、注册表、控制台 Cookie 导入 UI、语料夹具与文档一并删除。已有 `doubaowork` 账号将无法再路由，也不再作为可登录选项出现。
-
 ## 0.8.18 - 2026-12-16
 
 ### English
