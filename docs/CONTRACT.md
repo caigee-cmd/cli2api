@@ -6,7 +6,7 @@ status: canonical
 read-when: changing public HTTP surfaces, model ID syntax, credentials, or env names
 summary: Frozen external contract for the v2 dual-stack rewrite. Paths and shapes must not break without a migration note.
 related: [docs/ARCHITECTURE_SUMMARY.md, docs/MIGRATION.md, AGENTS.md]
-last-updated: 2026-12-17
+last-updated: 2026-12-19
 ---
 
 # Public Contract Freeze
@@ -36,7 +36,12 @@ Frozen path prefixes: `/api/overview`, `/api/live`, `/api/system/*`, `/api/keys`
 
 ## Credentials
 
-All existing `CredentialFormats` remain readable. `custom-api-v1` is dual-read with `provider-spec-v1` (write upgrades). Export/import bundles must round-trip.
+Existing credential formats remain readable by their owning adapters. Custom
+endpoints use `custom-api-v1` for production read/write;
+`providers/custom.LoadCredentialPayload` can also decode `provider-spec-v1`
+envelopes (original bytes preserved under `legacy`), but the production custom
+adapter and save path do not yet write or load that format. Export/import
+bundles must round-trip.
 
 ## Config
 

@@ -6,7 +6,7 @@ status: canonical
 read-when: 本地构建 / 跑测试 / 发布维护者版本时
 summary: 本地构建与校验命令，以及维护者发布流程（workflow_dispatch、unreleased fragments、归档 PR）。
 related: [CONTRIBUTING.md, docs/ARCHITECTURE_SUMMARY.md]
-last-updated: 2026-12-18
+last-updated: 2026-12-19
 ---
 
 # Development
@@ -50,23 +50,23 @@ go test ./internal/gateway -bench='Benchmark(RelayOpenAIStream|AnthropicStreamCo
 #   BenchmarkSelectRoundRobin           ~0.72 µs/op  0 B       0 allocs
 #   BenchmarkSelectAdaptive             ~1.05 µs/op  0 B       0 allocs
 #   BenchmarkSelectLeastBusy            ~0.88 µs/op  0 B       0 allocs
-#   BenchmarkCanonicalModelID           ~103 ns/op  72 B       3 allocs (non-canonical input)
+#   BenchmarkCanonicalModelID           ~105 ns/op  72 B       3 allocs (non-canonical input)
 #   BenchmarkCanonicalModelIDCanonical  ~5.6 ns/op  0 B        0 allocs
-#   BenchmarkNormalizeModelName         ~10.7 ns/op 0 B        0 allocs
+#   BenchmarkNormalizeModelName         ~11.4 ns/op 0 B        0 allocs
 #   BenchmarkPrepareBodyLegacy          ~23 µs/op   ~13.6 KB   276 allocs
 #   BenchmarkPrepareBodyV2              ~22 µs/op   ~14.3 KB   278 allocs
 #   BenchmarkPrepareBodyObjLegacy       ~5.0 µs/op  ~3.8 KB    58 allocs
 #   BenchmarkPrepareBodyObjV2           ~4.9 µs/op  ~3.8 KB    58 allocs
 #   BenchmarkPrepareBodyKimi            ~13.5 µs/op ~7.2 KB    149 allocs (4 transforms)
-#   BenchmarkParseChat                  ~48 µs/op   ~25 KB     199 allocs (20-message body)
-#   BenchmarkParseMessages              ~48 µs/op   ~16 KB     99 allocs (20-message body)
-#   BenchmarkParseResponses             ~127 µs/op  ~57 KB     133 allocs (input array, IR overlay no-op fast path)
-#   BenchmarkContentSessionSeed         ~2.8 µs/op  ~1.3 KB    10 allocs
-#   BenchmarkPrefixSessionSeed          ~2.0 µs/op  ~1.0 KB    9 allocs
-#   BenchmarkSessionKeyFor              ~188 ns/op  176 B      3 allocs (explicit session header)
-#   BenchmarkSessionKeyForHeader        ~194 ns/op  176 B      3 allocs (header-only fast path)
-#   BenchmarkSessionKeyForContentSeed   ~2.1 µs/op  ~1.2 KB    12 allocs (content-derived key)
-#   BenchmarkShardKeyFor                ~1.5 µs/op  ~841 B     11 allocs
+#   BenchmarkParseChat                  ~49 µs/op   ~25 KB     199 allocs (20-message body)
+#   BenchmarkParseMessages              ~46 µs/op   ~16 KB     99 allocs (20-message body)
+#   BenchmarkParseResponses             ~125 µs/op  ~57 KB     133 allocs (input array, IR overlay no-op fast path)
+#   BenchmarkContentSessionSeed         ~2.7 µs/op  ~1.3 KB    10 allocs
+#   BenchmarkPrefixSessionSeed          ~1.9 µs/op  ~1.0 KB    9 allocs
+#   BenchmarkSessionKeyFor              ~243 ns/op  176 B      3 allocs (explicit session header)
+#   BenchmarkSessionKeyForHeader        ~223 ns/op  176 B      3 allocs (header-only fast path)
+#   BenchmarkSessionKeyForContentSeed   ~2.2 µs/op  ~1.2 KB    12 allocs (content-derived key)
+#   BenchmarkShardKeyFor                ~1.6 µs/op  ~841 B     11 allocs
 #   BenchmarkRelayOpenAIStream          ~1.2 ms/op  ~643 KB    9944 allocs (201 SSE events + usage + [DONE])
 #   BenchmarkAnthropicStreamConversion  ~1.95 ms/op ~1.10 MB   16411 allocs
 

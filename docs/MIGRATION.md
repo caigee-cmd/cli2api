@@ -6,7 +6,7 @@ status: canonical
 read-when: enabling CLI2API_ENGINE, rolling back, or reading migration cards
 summary: Spec+Hooks exclusive cutover notes; CLI2API_ENGINE retained as a no-op compatibility env.
 related: [docs/CONTRACT.md, docs/v2-trichrome.md, docs/migration-cards/]
-last-updated: 2026-12-18
+last-updated: 2026-12-19
 ---
 
 # v2 Migration
@@ -38,7 +38,7 @@ Routing: `executor.Pool.PickRoute` still owns candidate filtering (cooldown / re
 |----------|--------------------|------------|-------|
 | workbuddy | `prepareBodyObj` (typed + raw) | exclusive via `ApplyOutboundMap` | Gate0 |
 | trae | `prepareBodyObj` + `sceneFor` | exclusive; scene preserved | Gate0+; PrimaryScene default |
-| custom | OpenAI raw + identity Spec | `openaicompat.PrepareLive` | transform_profile=none; `CLI2API_ENGINE_CUSTOM` aliases `ENGINE_OPENAICOMPAT` |
+| custom | OpenAI raw + identity Spec | `openaicompat.PrepareLive` | transform_profile=none; `openaicompat` Spec+Hooks reused for the OpenAI raw path |
 | kimi / zhipu / freemilk / opencode | typed `buildChatBody` + raw | `MaybePrepareJSON` after marshal (always) | Seams installed via adapter init |
 | openaicompat package | shared PrepareChatBody | exclusive PrepareLive / per-provider | |
 | qoder / codex / meta / codearts / … | typed builders / COSY | identity by contract | Empty `TransformIDs` + `IdentityTypedBuilder`; no invent OpenAI transforms |
@@ -61,6 +61,7 @@ C1–C8 fixture mode marks `live:false` when no account matrix is available (R4)
 
 ## Custom credentials
 
-- Read: `custom-api-v1` and `provider-spec-v1`
-- Write: prefer `provider-spec-v1` (legacy payload preserved under `legacy`)
-- Save path runs light conformance (`C1`/`C5`/`C8`)
+- Read (production): `custom-api-v1`; the custom client decodes the credential payload directly.
+- `providers/custom.LoadCredentialPayload` can also decode `provider-spec-v1` envelopes (original bytes preserved under `legacy`), but this helper is currently exercised by `spec_upgrade_test.go` only; the production custom client and save path still use `custom-api-v1`.
+- Write (production): `custom-api-v1` via `Credential.Encode()`. `upgradeCredentialPayload` is unexported and test-only.
+- `conformance.LightSave` (`C1`/`C5`/`C8`) exists and is tested, but the production save path does not call it.

@@ -6,7 +6,7 @@ status: canonical
 read-when: capturing hot-path bench or pprof evidence after routing / prepare / stream changes
 summary: How to record bench baselines and local pprof archives; profiles stay out of git.
 related: [docs/DEVELOPMENT.md]
-last-updated: 2026-12-18
+last-updated: 2026-12-19
 ---
 
 # Perf archive
@@ -46,4 +46,4 @@ Keep `*.prof` / `*.top.txt` local. Paste a short top-N summary into a PR only wh
 
 ## deadcode semantics
 
-`deadcode -test=false ./...` from `cmd/server` roots will list adapters Hooks, `internal/api` test-facade aliases, and other intentionally unreachable symbols. That is **not** deleted-package debt. Expected prefixes: see [`docs/deadcode-allowlist.md`](deadcode-allowlist.md). Prefer `staticcheck ./...` (must stay clean) for unused production code.
+`deadcode -test=false ./cmd/...` (production roots from `cmd/server`) will list adapters Hooks, `internal/api` test-facade aliases, and other intentionally unreachable symbols. That is **not** deleted-package debt. Expected prefixes: see [`docs/deadcode-allowlist.md`](deadcode-allowlist.md). Prefer `staticcheck ./...` (must stay clean) for unused production code.

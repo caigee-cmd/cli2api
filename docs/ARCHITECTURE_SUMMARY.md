@@ -6,7 +6,7 @@ status: canonical
 read-when: 需要快速理解后端分层、请求路径、运行时和 provider 扩展边界时
 summary: 面向贡献者和 AI 的精简架构摘要；详细协议、里程碑和本地运维资料不在本文维护。
 related: [AGENTS.md, CONTRIBUTING.md, docs/DESIGN.md, docs/REFACTORING.md, docs/NATIVE_PROTOCOL_REQUESTS.md]
-last-updated: 2026-12-18
+last-updated: 2026-12-19
 ---
 
 # CLI2API 架构摘要
@@ -36,8 +36,11 @@ cmd/server
         ├── internal/control  控制面编排与目录展示缓存
         ├── internal/runtime  账号生命周期、Qoder worker、刷新与维护循环
         ├── internal/executor 选号、请求准备、分类、冷却与 failover
+        ├── internal/adapters Spec+Hooks 装配、RegisterProviders
+        ├── internal/core     入站 IR/codec、engine、policy、route、stream、transport、tracectx
+        ├── internal/translate 入站解析与公共协议转换
         ├── internal/store    SQLite、迁移、持久化请求记录
-        ├── internal/providers provider 注册、协议客户端、adapter
+        ├── internal/providers provider 注册、协议客户端、adapter 实现
         └── internal/update   托管更新协调器
 ```
 
@@ -64,6 +67,9 @@ cmd/server
 | `control` | 账号/密钥/设置/登录/导入/目录 L1/L2 投影 | 公有协议转换、provider payload、上游目录拉取 |
 | `runtime` | 账号生命周期、进程表、刷新、维护循环、目录 L0 写入 | 公共协议和选号策略 |
 | `executor` | Pool（含每账号目录 L0）、选号、prepare、分类、冷却、failover | SQLite、HTTP handler、具体 provider policy |
+| `adapters` | Provider Spec+Hooks、transform 注册、`RegisterProviders` | 具体 provider 登录/配额/协议客户端 |
+| `core` | 入站 IR/codec、engine prepare、policy、route、stream、transport、tracectx | SQLite、HTTP handler、provider 业务 |
+| `translate` | 入站解析（IR overlay）与公共协议转换 | provider 上游协议、HTTP handler |
 | `gateway` | `/v1/*` 校验、转换、SSE 和公共错误 | store、runtime Manager、具体 provider |
 | `console` | `/api/*` 解码、授权、错误映射 | store、runtime Manager、具体 provider |
 | `server` | 路由和 web UI | 业务策略、store、runtime Manager |
@@ -101,11 +107,11 @@ cmd/server
 
 同仓库 trunk-based 生长 `internal/core` 与 `internal/adapters`。入站 IR、路由终选、出站 Spec+Hooks prepare 均为独占路径；`CLI2API_ENGINE`（及 `_PCT` / 单供应商覆盖）为兼容旧部署的 no-op，运行时一律 ModeV2（无 DiffBodies / `[route-shadow]`）。
 
-`app.New` 启动时调用 `adapters.LoadBuiltins`：注册全部嵌入 Spec，并触发 adapter `init`（transform 注册 + 生产 prepare 接缝）。WorkBuddy/Trae（map prepare）、Kimi/Zhipu/FreeMilk/OpenCode（`MaybePrepareJSON`）、Custom raw（`PrepareLive`）一律走 Spec+Hooks。`CLI2API_ENGINE_CUSTOM` 与 `ENGINE_OPENAICOMPAT` 互为别名。公共入口是 `engine.ApplyOutboundJSON` / `ApplyOutboundMap` / `MaybePrepareJSON`。`ApplyOutboundMap` 在克隆上执行变换、仅成功后写回；接缝返回 false 时 WorkBuddy/Trae 聊天路径错误关闭，不发送半成品 body。qoder/codex/meta 等 `IdentityTypedBuilder` 保持 identity PrepareBody（由命名 builder 重建 body，不发明 OpenAI transform；adapter 测试守护）。详见 `docs/MIGRATION.md` 生产接缝表。
+`app.New` 启动时调用 `adapters.LoadBuiltins`：注册全部嵌入 Spec，并触发 adapter `init`（transform 注册 + 生产 prepare 接缝）。WorkBuddy/Trae（map prepare）、Kimi/Zhipu/FreeMilk/OpenCode（`MaybePrepareJSON`）、Custom raw（`PrepareLive`）一律走 Spec+Hooks。`openaicompat` 的 Spec+Hooks（`PrepareLive`）供 custom OpenAI raw 路径复用；`CLI2API_ENGINE*` 全部是 no-op 兼容环境变量，代码不读取 `CLI2API_ENGINE_CUSTOM` 之类的别名。公共入口是 `engine.ApplyOutboundJSON` / `ApplyOutboundMap` / `MaybePrepareJSON`。`ApplyOutboundMap` 在克隆上执行变换、仅成功后写回；接缝返回 false 时 WorkBuddy/Trae 聊天路径错误关闭，不发送半成品 body。qoder/codex/meta 等 `IdentityTypedBuilder` 保持 identity PrepareBody（由命名 builder 重建 body，不发明 OpenAI transform；adapter 测试守护）。详见 `docs/MIGRATION.md` 生产接缝表。
 
-供应商边界（trichrome）：登录 / 配额 / 上游 chat IO 留在 `internal/providers/*`；Spec+Hooks 与 `adapters.RegisterProviders` 装配在 `internal/adapters`（app/console/control 不直连具体 `providers/*`）。出站变形只允许 Protocol/Compat（`internal/core/policy`），禁止 Operator/invent；invent-shadow（`LogInvent`/`CLI2API_SHADOW_INVENT`）已落在 `core/policy`，`internal/policy` 为兼容再导出。出站 HTTP 经 `internal/core/transport.Factory`（`Default().ClientWithBase`；共享 keep-alive 池含 `MaxIdleConns` / `MaxIdleConnsPerHost` / `MaxConnsPerHost`；Parse/NewTransport/`TransportCache` 同包，`internal/proxy` 为兼容再导出）。`/v1/chat|messages|responses` 入站独占 IR：`translate.ParseChat|ParseMessages|ParseResponses`（`codec.Decode*` + ClientParams overlay；responses 经 `RebuildNativeResponses`，未知顶栏保留 RawMessage）。`codec/legacy` 已删（W22）。Gateway HTTP 壳在 `internal/gateway`；SSE 成帧与 OpenAI delta/usage 解析在 `internal/core/stream`，Relay* 仍由 gateway 编排。路由仍由 `executor.Pool.PickRoute` 权威（过滤）；终选 PreferAccount / least_busy / fill-first / WRR / RR / FEFO / adaptive / 聚合优先级一律走 `core/route.SelectStateful`；跨 seat 聚合排序/游走走 `core/route.OrderSeats` / `WalkSeats`（executor 只注入 Pool 指标）；聚合文档编译走 `core/route.CompilePipeline` / `CollectPipeline`。SSE 出口沿用同一 egress 客户端并把 `Client.Timeout` 归零（executor 派生），避免截断长生成，默认 `ResponseHeaderTimeout` 仍由 transport 层控制。迁移卡见 `docs/migration-cards/`，契约见 `docs/CONTRACT.md`，开关与回滚见 `docs/MIGRATION.md`。轻量 W3C trace 在 `internal/core/tracectx` 建立（入站 `server` 接受或生成 `traceparent`，回写 `X-Trace-Id`；出站经 `core/transport` 的 `traceRoundTripper` 为每次调用注入子 span），不引入 OTel 导出依赖。`server` 提供 `/health`（liveness）与 `/ready`（SQLite 探测 + draining / managed-update Maintenance 状态；Maintenance 时 `/ready` 503 而 `/health` 仍 200），`cmd/server` 收到 SIGTERM 后先 `App.SetDraining()`、短暂 ReadyDrainDelay，再按 `CLI2API_SHUTDOWN_TIMEOUT`（默认 5m）排空；SQLite 经 DSN 启用 WAL + `synchronous=NORMAL`；`CLI2API_MAX_BODY_BYTES` / `CLI2API_MAX_DECOMPRESSED_BODY_BYTES` 由 `config` 注入 `gateway.Handler`，出站 keep-alive 池参数由 `core/transport` 环境变量读取。
+供应商边界（trichrome）：登录 / 配额 / 上游 chat IO 留在 `internal/providers/*`；Spec+Hooks 与 `adapters.RegisterProviders` 装配在 `internal/adapters`（app/console/control 不直连具体 `providers/*`）。出站变形只允许 Protocol/Compat（`internal/core/policy`），禁止 Operator/invent；invent-shadow（`LogInvent`/`CLI2API_SHADOW_INVENT`）已落在 `core/policy`，`internal/policy` 为兼容再导出。出站 HTTP 经 `internal/core/transport.Factory`（`Default().ClientWithBase`；共享 keep-alive 池含 `MaxIdleConns` / `MaxIdleConnsPerHost` / `MaxConnsPerHost`；Parse/NewTransport/`TransportCache` 同包，`internal/proxy` 为兼容再导出）。`/v1/chat|messages|responses` 入站独占 IR：`translate.ParseChat|ParseMessages|ParseResponses`（`codec.Decode*` + ClientParams overlay；responses 经 `RebuildNativeResponses`，未知顶栏保留 RawMessage）。`codec/legacy` 已删（W22）。Gateway HTTP 壳在 `internal/gateway`；SSE 成帧与 OpenAI delta/usage 解析在 `internal/core/stream`，Relay* 仍由 gateway 编排。路由仍由 `executor.Pool.PickRoute` 权威（过滤）；终选 PreferAccount / least_busy / fill-first / WRR / RR / FEFO / adaptive / 聚合优先级一律走 `core/route.SelectStateful`；跨 seat 聚合排序/游走走 `core/route.OrderSeats` / `WalkSeats`（executor 只注入 Pool 指标）；聚合文档编译走 `core/route.CompilePipeline` / `CollectPipeline`。SSE 出口沿用同一 egress 客户端并把 `Client.Timeout` 归零（executor 派生），避免截断长生成；流首字节/空闲截止由 `providers.HeadDeadline` / `IdleBody` 与 executor 的 `CLI2API_STREAM_*` 控制。迁移卡见 `docs/migration-cards/`，契约见 `docs/CONTRACT.md`，开关与回滚见 `docs/MIGRATION.md`。轻量 W3C trace 在 `internal/core/tracectx` 建立（入站 `server` 接受或生成 `traceparent`，回写 `X-Trace-Id`；出站经 `core/transport` 的 `traceRoundTripper` 为每次调用注入子 span），不引入 OTel 导出依赖。`server` 提供 `/health`（liveness）与 `/ready`（SQLite 探测 + draining / managed-update Maintenance 状态；Maintenance 时 `/ready` 503 而 `/health` 仍 200），`cmd/server` 收到 SIGTERM 后先 `App.SetDraining()`、短暂 ReadyDrainDelay，再按 `CLI2API_SHUTDOWN_TIMEOUT`（默认 5m）排空；SQLite 经 DSN 启用 WAL + `synchronous=NORMAL`；`CLI2API_MAX_BODY_BYTES` / `CLI2API_MAX_DECOMPRESSED_BODY_BYTES` 由 `config` 注入 `gateway.Handler`，出站 keep-alive 池参数由 `core/transport` 环境变量读取。
 
-**身份适配器契约（identity PrepareBody）**：`TransformIDs()` 为空且 `PrepareBody` 逐字节原样返回的 adapter 必须实现 `Identity() *providerspec.IdentityContract` 并由 `Hooks().Identity` 暴露。`Reason=profile_none` 仅用于 `transform_profile=none`（只叠 ClientParams，如 custom）；`Reason=typed_builder` 用于出站 body 由 typed `translate.ChatRequest` builder 重建、没有 `[]byte` 预处理面的 provider（qoder/codex/meta/devin/deveco/kiro/codearts/command/minimaxcode/qwenwork），并在 `Builder` 注明实际 builder。`internal/conformance.CheckIdentityContract` 由 `TestAllProvidersConformanceFixture` 对全部 18 个 adapter 双向守卫：已声明的必须对有效/非法 JSON 与空输入都逐字节 identity 且无 trace，未声明的必须至少暴露一个 TransformID，因此删除或新增 transform 而不更新契约会直接测试失败。
+**身份适配器契约（identity PrepareBody）**：`TransformIDs()` 为空且 `PrepareBody` 逐字节原样返回的 adapter 必须实现 `Identity() *providerspec.IdentityContract` 并由 `Hooks().Identity` 暴露。`Reason=profile_none` 仅用于 `transform_profile=none`（只叠 ClientParams，如 custom）；`Reason=typed_builder` 用于出站 body 由 typed `translate.ChatRequest` builder 重建、没有 `[]byte` 预处理面的 provider（qoder/codex/meta/devin/deveco/kiro/codearts/command/minimaxcode/qwenwork），并在 `Builder` 注明实际 builder。`internal/conformance.CheckIdentityContract` 由 `TestAllProvidersConformanceFixture` 对全部 18 个 adapter（17 个生产 provider + spec-only openaicompat）双向守卫：已声明的必须对有效/非法 JSON 与空输入都逐字节 identity 且无 trace，未声明的必须至少暴露一个 TransformID，因此删除或新增 transform 而不更新契约会直接测试失败。
 
 ## 修改前检查
 
