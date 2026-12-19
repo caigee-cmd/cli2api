@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	control "github.com/caigee-cmd/cli2api/internal/update"
 )
 
@@ -95,11 +97,26 @@ func NewExecutor(config ExecutorConfig) *Executor {
 		config.GitHubRepo = "caigee-cmd/cli2api"
 	}
 	return &Executor{
-		config:   config,
-		runner:   execCommandRunner{},
-		client:   &http.Client{Timeout: 3 * time.Second},
-		download: &http.Client{Timeout: 10 * time.Minute},
+		config: config,
+		runner: execCommandRunner{},
+		client: providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(3*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		})),
+		// Asset downloads 302 to objects.githubusercontent.com; follow redirects
+		// but strip Authorization off api.github.com and pin public-IP dials.
+		download: providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(10*time.Minute, stripGitHubAuthOnRedirect)),
 	}
+}
+
+func stripGitHubAuthOnRedirect(req *http.Request, via []*http.Request) error {
+	if req != nil && !isTrustedGitHubAPIHost(req.URL) {
+		req.Header.Del("Authorization")
+	}
+	return nil
+}
+
+func isTrustedGitHubAPIHost(value *url.URL) bool {
+	return value != nil && value.Scheme == "https" && value.User == nil && strings.EqualFold(value.Host, "api.github.com")
 }
 
 func (e *Executor) Prepare(ctx context.Context, _ string, request control.PrepareRequest, progress func(string)) error {
