@@ -101,14 +101,12 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	// Direct dials (no account/global proxy) get a link-local dial guard so a
-	// hostname that DNS-rebounds to cloud metadata cannot receive the API key.
-	// Proxied traffic dials the proxy instead; BaseURLValue still blocks
-	// literal metadata hosts at credential save time.
-	if strings.TrimSpace(rawProxy) == "" {
-		client = withCustomBaseDialGuard(client)
-	}
-	return client, nil
+	// Always install the dial / CONNECT pin guard. Direct and SOCKS check the
+	// concrete dialed IP; HTTP(S) proxies IP-pin each request so CONNECT cannot
+	// DNS-rebind to link-local metadata. RFC1918 and loopback stay allowed for
+	// admin LAN gateways. BaseURLValue still blocks literal metadata hosts at
+	// credential save time.
+	return withCustomBaseDialGuard(client), nil
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
