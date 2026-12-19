@@ -608,6 +608,61 @@ func TestChatNonStreamSessionAffinityEscapesSaturatedProvider(t *testing.T) {
 	}
 }
 
+func TestChatNonStreamSessionAffinityEscapesCooledProvider(t *testing.T) {
+	server := func(id string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"model":"glm-5.2","choices":[{"message":{"content":"`+id+`"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
+		}))
+	}
+	trae := server("trae")
+	defer trae.Close()
+	other := server("qoder")
+	defer other.Close()
+
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "trae", URL: trae.URL, Provider: "trae", Region: "cn", Runtime: "child_process"})
+	pool.Upsert(Item{ID: "qoder", URL: other.URL, Provider: "qoder", Region: "global", Runtime: "child_process"})
+	pool.MarkDown("trae", time.Hour, "cooling")
+	executor := NewChatExecutor(pool, "")
+	executor.SessionAffinity.Bind("session-cool", "trae")
+
+	result, err := executor.ChatNonStream(WithSessionKey(context.Background(), "session-cool"), translate.ChatRequest{
+		Model: "glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "", "")
+	if err != nil || result.AccountID != "qoder" || result.Routing != routingPool {
+		t.Fatalf("result = %+v, err=%v", result, err)
+	}
+	if reason := executor.SessionAffinity.Stats().LastEscapeReason; reason != "provider_exhausted" && reason != "account_cooldown" {
+		t.Fatalf("escape reason = %q, want provider_exhausted or account_cooldown", reason)
+	}
+	if bound, ok := executor.SessionAffinity.Get("session-cool"); !ok || bound != "qoder" {
+		t.Fatalf("binding = %q, %v", bound, ok)
+	}
+}
+
+func TestChatNonStreamSessionAffinityStaysWhenEveryProviderIsCooling(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "trae", URL: "http://127.0.0.1:1", Provider: "trae", Region: "cn", Runtime: "child_process"})
+	pool.Upsert(Item{ID: "qoder", URL: "http://127.0.0.1:2", Provider: "qoder", Region: "global", Runtime: "child_process"})
+	pool.MarkDown("trae", time.Hour, "cooling")
+	pool.MarkDown("qoder", time.Hour, "cooling")
+	executor := NewChatExecutor(pool, "")
+	executor.SessionAffinity.Bind("session-all-cool", "trae")
+
+	_, err := executor.ChatNonStream(WithSessionKey(context.Background(), "session-all-cool"), translate.ChatRequest{
+		Model: "glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "", "")
+	if err == nil {
+		t.Fatal("expected cooling / no-accounts error")
+	}
+	if reason := executor.SessionAffinity.Stats().LastEscapeReason; reason != "" {
+		t.Fatalf("escape reason = %q, want none", reason)
+	}
+	if bound, ok := executor.SessionAffinity.Get("session-all-cool"); !ok || bound != "trae" {
+		t.Fatalf("binding = %q, %v", bound, ok)
+	}
+}
+
 func TestChatNonStreamSessionAffinityStaysWhenEveryProviderIsFull(t *testing.T) {
 	pool := NewPool(nil, nil)
 	pool.Upsert(Item{ID: "trae", URL: "http://127.0.0.1:1", Provider: "trae", Region: "cn", Runtime: "child_process", MaxInFlight: 1})

@@ -402,15 +402,37 @@ func newExecutorHTTPClient() *http.Client {
 }
 
 // capacityError reports the pick result for a route whose accounts all sit
-// at their concurrency cap. Cooldown and quota results are not this error:
-// those stay pinned so failover does not change for a provider that is
-// waiting rather than full.
+// at their concurrency cap.
 func capacityError(err error) bool {
 	var execution *ExecutionError
 	if !errors.As(err, &execution) {
 		return false
 	}
 	return execution.Classified.Code == "rate_limit" && execution.Classified.Message == "all accounts at capacity"
+}
+
+// stickyPinnedProviderExhausted reports a sticky first pick that cannot serve
+// under the bound provider/region pin: concurrency saturation, cooling with
+// no ready sibling, or zero matching accounts. Quota exhaustion stays
+// terminal (Failover=false) and is not treated as escape fuel.
+func stickyPinnedProviderExhausted(err error) (ok bool, escapeReason string) {
+	if capacityError(err) {
+		return true, "concurrency_saturated"
+	}
+	var execution *ExecutionError
+	if !errors.As(err, &execution) || execution == nil {
+		return false, ""
+	}
+	c := execution.Classified
+	switch {
+	case c.Code == "no_accounts":
+		return true, "provider_exhausted"
+	case c.Code == "rate_limit" && (c.Message == "all accounts are cooling down" ||
+		strings.Contains(c.Message, "cooling down on all available accounts")):
+		return true, "account_cooldown"
+	default:
+		return false, ""
+	}
 }
 
 // providerHasCapacity reports whether any provider other than the pinned one
@@ -1383,22 +1405,24 @@ func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, err
 	}
 	if err != nil {
 		// Sticky routing pins the bound provider and region before this pick.
-		// A capacity check made before the pick races the slot: another request
-		// can fill the last one in between, and the pin then turns a full
-		// provider into rate_limit while another provider still has room.
-		// Drop the pin only after the pick itself reports saturation, and only
-		// when this request did not ask for that provider.
-		if l.routing.Source == routingSticky && l.index == 0 && l.pinned == "" && capacityError(err) && e.providerHasCapacity(l.providerFilter, l.regionFilter, publicModel, l.allowed, l.eligible) {
-			if e.SessionAffinity != nil {
-				e.SessionAffinity.RecordEscape("concurrency_saturated")
+		// When that pin has no ready seat (concurrency full, cooling, or zero
+		// matching accounts) but another provider can serve the model, drop the
+		// pin so cross-provider pools can escape the same way saturation already
+		// did. Explicit provider pins (l.pinned) and quota-blocked pools stay put.
+		if l.routing.Source == routingSticky && l.index == 0 && l.pinned == "" {
+			if exhausted, escapeReason := stickyPinnedProviderExhausted(err); exhausted &&
+				e.providerHasCapacity(l.providerFilter, l.regionFilter, publicModel, l.allowed, l.eligible) {
+				if e.SessionAffinity != nil {
+					e.SessionAffinity.RecordEscape(escapeReason)
+				}
+				l.routing.Source = routingPool
+				l.prefer = ""
+				l.providerFilter = ""
+				l.regionFilter = ""
+				l.regionPinned = false
+				l.attempts = e.attemptsFor(l.providerFilter, l.regionFilter, publicModel, l.allowed, l.eligible, l.resolver)
+				item, err = e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan)
 			}
-			l.routing.Source = routingPool
-			l.prefer = ""
-			l.providerFilter = ""
-			l.regionFilter = ""
-			l.regionPinned = false
-			l.attempts = e.attemptsFor(l.providerFilter, l.regionFilter, publicModel, l.allowed, l.eligible, l.resolver)
-			item, err = e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan)
 		}
 		if err != nil {
 			return Item{}, l.index, err
