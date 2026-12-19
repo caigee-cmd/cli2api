@@ -186,8 +186,6 @@ func legacyEndpoints(cred Credential) []legacyEndpoint {
 	}
 }
 
-func trimSpaceString(value string) string { return string(trimSpace([]byte(value))) }
-
 func joinText(parts ...string) string {
 	out := ""
 	for _, part := range parts {
@@ -196,17 +194,6 @@ func joinText(parts ...string) string {
 		}
 		if out != "" {
 			out += "\n\n"
-		}
-		out += part
-	}
-	return out
-}
-
-func joinLines(parts []string) string {
-	out := ""
-	for _, part := range parts {
-		if out != "" {
-			out += "\n"
 		}
 		out += part
 	}

@@ -170,7 +170,7 @@ func TestFEFODepletedExpiredAndFreeModels(t *testing.T) {
 	assertFEFOPick(t, p, RouteQuery{PublicModel: "paid"}, "z")
 }
 
-func TestFEFOUnknownScopeMixedBucketsAndAliasesStayUnknown(t *testing.T) {
+func TestFEFOUnknownScopeMixedBucketsStayUnknown(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		edit func(*Item)
@@ -192,15 +192,6 @@ func TestFEFOUnknownScopeMixedBucketsAndAliasesStayUnknown(t *testing.T) {
 			assertFEFOPick(t, p, RouteQuery{PublicModel: "paid", Excluded: map[string]struct{}{"z": {}}}, "a")
 		})
 	}
-
-	a := fefoItem("a", fefoPack(10, fefoTime(3, 12)))
-	z := fefoItem("z", fefoPack(10, fefoTime(1, 12)))
-	a.ModelAliases = map[string]string{"free-alias": "free", "paid-alias": "paid"}
-	z.ModelAliases = map[string]string{"free-alias": "free", "paid-alias": "paid"}
-	p := fefoPool(a, z)
-	assertFEFOPick(t, p, RouteQuery{PublicModel: "free-alias"}, "a")
-	assertFEFOPick(t, p, RouteQuery{PublicModel: "free-alias"}, "z")
-	assertFEFOPick(t, p, RouteQuery{PublicModel: "paid-alias"}, "z")
 }
 
 func TestFEFORespectsPinCooldownSaturationAndExclusion(t *testing.T) {
@@ -236,6 +227,7 @@ func TestFEFORespectsPinCooldownSaturationAndExclusion(t *testing.T) {
 }
 
 func TestFEFOLeavesHistoricalStrategiesUnchanged(t *testing.T) {
+	// round-robin is an alias of balanced (weighted-round-robin) after the hard cut.
 	for _, strategy := range []string{RoutingStrategyRoundRobin, RoutingStrategyWeightedRoundRobin, RoutingStrategyFillFirst} {
 		t.Run(strategy, func(t *testing.T) {
 			a := fefoItem("a", fefoPack(0, fefoTime(-1, 12)))
@@ -251,10 +243,7 @@ func TestFEFOLeavesHistoricalStrategiesUnchanged(t *testing.T) {
 				}
 				counts[item.ID]++
 			}
-			want := 5
-			if strategy == RoutingStrategyWeightedRoundRobin {
-				want = 9
-			}
+			want := 9
 			if strategy == RoutingStrategyFillFirst {
 				want = 10
 			}

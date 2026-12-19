@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	control "github.com/caigee-cmd/cli2api/internal/update"
 )
 
@@ -75,6 +77,27 @@ type dataMount struct {
 	Source string
 }
 
+func newDownloadHTTPClient() *http.Client {
+	// Asset downloads 302 to objects.githubusercontent.com; follow redirects
+	// but validate every redirect target against the trusted GitHub release
+	// hosts, strip Authorization off api.github.com, and pin public-IP dials.
+	return providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(10*time.Minute, func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("too many download redirects")
+		}
+		if req == nil || req.URL == nil {
+			return fmt.Errorf("invalid download redirect")
+		}
+		if err := validateHostBinaryURL(req.URL.String()); err != nil {
+			return err
+		}
+		if !isTrustedGitHubAPIHost(req.URL) {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}))
+}
+
 func NewExecutor(config ExecutorConfig) *Executor {
 	if config.ServiceName == "" {
 		config.ServiceName = "qoder-api-proxy"
@@ -95,11 +118,21 @@ func NewExecutor(config ExecutorConfig) *Executor {
 		config.GitHubRepo = "caigee-cmd/cli2api"
 	}
 	return &Executor{
-		config:   config,
-		runner:   execCommandRunner{},
-		client:   &http.Client{Timeout: 3 * time.Second},
-		download: &http.Client{Timeout: 10 * time.Minute},
+		config: config,
+		runner: execCommandRunner{},
+		// Health checks dial the local container/loopback endpoint, so this
+		// client refuses redirects but is intentionally not public-IP pinned.
+		client: providers.NewHTTPClientWithRedirect(3*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		// Asset downloads 302 to objects.githubusercontent.com; follow redirects
+		// but strip Authorization off api.github.com and pin public-IP dials.
+		download: newDownloadHTTPClient(),
 	}
+}
+
+func isTrustedGitHubAPIHost(value *url.URL) bool {
+	return value != nil && value.Scheme == "https" && value.User == nil && strings.EqualFold(value.Host, "api.github.com")
 }
 
 func (e *Executor) Prepare(ctx context.Context, _ string, request control.PrepareRequest, progress func(string)) error {
@@ -439,7 +472,7 @@ func writeEnvFileAtomic(path string, mode os.FileMode, data []byte) error {
 		return fmt.Errorf("create env temp file: %w", err)
 	}
 	tempPath := temp.Name()
-	defer os.Remove(tempPath)
+	defer func() { _ = os.Remove(tempPath) }()
 	if mode == 0 {
 		mode = 0o600
 	}

@@ -1,16 +1,15 @@
-import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Button, Card, Chip, Table, Tooltip } from '@heroui/react'
 import { ArrowClockwise, CaretRight, MagnifyingGlass, Info, Lightning, GearSix } from '@phosphor-icons/react'
 import { useCollapse } from '@/hooks/useCollapse'
 import { useI18n } from '@/hooks/useI18n'
 import { useOverview } from '@/hooks/useOverview'
-import { checkModels, fetchAccounts, fetchModelsCached, fetchProviders, reloadModels, refreshModels, updateProviderMaxMode, type ModelProbeResponse, type ModelProbeResult, type ProviderDescriptor } from '@/api/overview'
+import { checkModels, fetchAccounts, fetchModelsCached, fetchProvidersCached, reloadModels, refreshModels, watchModelsRefresh, type ModelProbeResponse, type ModelProbeResult, type ProviderDescriptor } from '@/api/overview'
 import { fetchProviderPolicies, type ProviderPolicy } from '@/api/providerSettings'
 import type { Overview } from '@/api/types'
 import { ProviderMark } from '@/components/ProviderMark'
 import { ModelDetailsModal, formatTokens } from '@/components/ModelDetailsModal'
 import { ProviderSettingsModal } from '@/components/provider/ProviderSettingsModal'
-import { CompactSwitch } from '@/components/ui/CompactSwitch'
 import { EmptyPanel } from '@/components/ui/EmptyPanel'
 import { FilterSelect } from '@/components/ui/FilterSelect'
 import { ListPager, type PageSize } from '@/components/ui/ListPager'
@@ -18,6 +17,7 @@ import { PageAlert } from '@/components/ui/PageAlert'
 import { ProvidersPageSkeleton, ProvidersTableSkeleton } from '@/components/ui/PageSkeletons'
 import { SearchBar } from '@/components/ui/SearchBar'
 import { modelCreditsText, modelIsFree } from '@/lib/format'
+import { chunkModelIds, mergeProbeResponses } from '@/lib/modelProbe'
 import { accountProviderLabel } from '@/lib/provider'
 
 type ModelInfo = NonNullable<Overview['models']>[number]
@@ -58,10 +58,6 @@ function connectedProviderValues(accounts: AccountInfo[], options: ProviderRegio
     if (option) values.add(option.value)
   }
   return Array.from(values)
-}
-
-function modelSettingsKey(model: ModelInfo) {
-  return model.settings_key || model.id
 }
 
 function modelProvider(model: ModelInfo) {
@@ -117,11 +113,6 @@ function groupModelsByProvider(models: ModelInfo[], t: Translate): ModelGroup[] 
   return Array.from(groups.values())
 }
 
-function defaultDropSystemPrompt(provider: string) {
-  const value = provider.toLowerCase()
-  return !['trae', 'kimi', 'codearts', 'minimaxcode', 'opencode', 'deveco'].includes(value)
-}
-
 function settingsRegionFor(group: ModelGroup, options: ProviderRegionOption[]) {
   // Prefer an exact provider+region option so the modal can also resolve the
   // region's check-in policy. A model can report a region the descriptor does
@@ -153,8 +144,6 @@ function providerPolicyFor(policies: ProviderPolicy[], provider: string, region:
     credit_floor: null,
     percent_floor: null,
     proxy_url: '',
-    drop_system_prompt: defaultDropSystemPrompt(provider),
-    model_aliases: {},
     enabled_models: [],
     models_restricted: false,
     checkin_time: '',
@@ -164,25 +153,19 @@ function providerPolicyFor(policies: ProviderPolicy[], provider: string, region:
 
 function ModelContextControls({
   model,
-  saving,
   t,
   variant = 'table',
-  onToggleTraeMax,
 }: {
   model: ModelInfo
-  saving: boolean
   t: Translate
   /** table: stacked inside a stable-width cell; card: mobile label-above */
   variant?: 'table' | 'card'
-  onToggleTraeMax: (model: ModelInfo, selected: boolean) => void
 }) {
-  const provider = modelProvider(model)
   const isCard = variant === 'card'
   const defaultWindow = model.catalog_context_length || model.context_length
   const maxWindow = model.catalog_context_length_max
   const hasMaxWindow = Boolean(maxWindow && maxWindow !== defaultWindow)
   const reasoningOptions = model.reasoning_options || []
-  const canToggleMax = (provider === 'trae' || provider === 'qoder') && model.supports_max_mode
   const reasoningText = reasoningOptions.length
     ? reasoningOptions.join(' / ')
     : model.reasoning_type
@@ -191,17 +174,9 @@ function ModelContextControls({
   return (
     <div className={isCard ? 'flex min-w-0 flex-col gap-2' : 'flex min-w-0 flex-col gap-1'}>
       <div className="flex min-w-0 items-center gap-2">
-        <span className="mono text-caption font-medium">
+        <span className="mono text-caption font-medium" title={t('catalogWindowHint')}>
           {formatTokens(defaultWindow)}{hasMaxWindow ? ` → ${formatTokens(maxWindow)}` : ''}
         </span>
-        {canToggleMax ? (
-          <CompactSwitch
-            isSelected={Boolean(model.max_mode)}
-            isDisabled={saving}
-            ariaLabel={`${model.id} ${t('maxMode')}`}
-            onChange={(selected) => onToggleTraeMax(model, selected)}
-          />
-        ) : null}
       </div>
       <div className="min-w-0 truncate text-caption text-muted" title={reasoningText}>
         {reasoningText}
@@ -248,10 +223,8 @@ function ProviderGroupCard({
   onToggle,
   onSettings,
   settingsDisabled,
-  savingKey,
   modelCheckChip,
-  onToggleTraeMax,
-  onDetails,
+    onDetails,
 }: {
   group: ModelGroup
   t: Translate
@@ -260,9 +233,7 @@ function ProviderGroupCard({
   onToggle: () => void
   onSettings: () => void
   settingsDisabled: boolean
-  savingKey: string
   modelCheckChip: (model: ModelInfo) => ReactNode
-  onToggleTraeMax: (model: ModelInfo, selected: boolean) => void
   onDetails: (model: ModelInfo) => void
 }) {
   const bodyId = useId()
@@ -307,8 +278,6 @@ function ProviderGroupCard({
               <>
                 <div className="divide-y divide-separator lg:hidden">
                   {group.models.map((model) => {
-                    const key = modelSettingsKey(model)
-                    const saving = savingKey === key
                     const credits = modelCreditsText(model)
                     const free = modelIsFree(model)
                     return (
@@ -331,10 +300,8 @@ function ProviderGroupCard({
                         <div className="mono break-all text-caption text-muted">{model.mapped_key || model.native_model || model.id}</div>
                         <ModelContextControls
                           model={model}
-                          saving={saving}
                           t={t}
                           variant="card"
-                          onToggleTraeMax={onToggleTraeMax}
                         />
                         <ModelActions
                           model={model}
@@ -358,8 +325,6 @@ function ProviderGroupCard({
                       </Table.Header>
                       <Table.Body>
                         {group.models.map((model) => {
-                          const key = modelSettingsKey(model)
-                          const saving = savingKey === key
                           const credits = modelCreditsText(model)
                           const free = modelIsFree(model)
                           return (
@@ -382,10 +347,8 @@ function ProviderGroupCard({
                               <Table.Cell>
                                 <ModelContextControls
                                   model={model}
-                                  saving={saving}
                                   t={t}
                                   variant="table"
-                                  onToggleTraeMax={onToggleTraeMax}
                                 />
                               </Table.Cell>
                               <Table.Cell>{modelCheckChip(model)}</Table.Cell>
@@ -429,7 +392,6 @@ export function ProvidersPage() {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState<PageSize>(50)
   const [busy, setBusy] = useState(false)
-  const [savingKey, setSavingKey] = useState('')
   const [message, setMessage] = useState('')
   const [messageError, setMessageError] = useState(false)
   const [detailModel, setDetailModel] = useState<ModelInfo | null>(null)
@@ -437,17 +399,33 @@ export function ProvidersPage() {
   const [modelsLoading, setModelsLoading] = useState(true)
   const [checking, setChecking] = useState(false)
   const [probeResult, setProbeResult] = useState<ModelProbeResponse | null>(null)
+  const stopPollRef = useRef<(() => void) | null>(null)
   useEffect(() => {
     let cancelled = false
     void fetchModelsCached(undefined, 'regional', { keepMembers: true })
-      .then((data) => { if (!cancelled) setModels(data.data || []) })
-      .catch(() => undefined)
+      .then((data) => {
+        if (cancelled) return
+        setModels(data.data || [])
+        if (data.catalog_refreshing) {
+          stopPollRef.current?.()
+          stopPollRef.current = watchModelsRefresh((next) => setModels(next.data || []), undefined, 'regional', { keepMembers: true })
+        }
+      })
+      .catch((error) => {
+        if (cancelled) return
+        setMessageError(true)
+        setMessage(error instanceof Error ? error.message : String(error))
+      })
       .finally(() => { if (!cancelled) setModelsLoading(false) })
-    void fetchProviders()
+    void fetchProvidersCached()
       .then((result) => {
         if (!cancelled) setProviderOptions(providerRegionOptions(result.data || []))
       })
-      .catch(() => undefined)
+      .catch((error) => {
+        if (cancelled) return
+        setMessageError(true)
+        setMessage(error instanceof Error ? error.message : String(error))
+      })
       .finally(() => { if (!cancelled) setProvidersLoading(false) })
     void fetchAccounts(false)
       .then((result) => { if (!cancelled) setAccountList(result.data || []) })
@@ -464,7 +442,11 @@ export function ProvidersPage() {
         setMessage(error instanceof Error ? error.message : String(error))
       })
       .finally(() => { if (!cancelled) setPoliciesLoading(false) })
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      stopPollRef.current?.()
+      stopPollRef.current = null
+    }
   }, [])
 
   const connectedValues = useMemo(
@@ -602,28 +584,6 @@ export function ProvidersPage() {
   if ((loading && !overview) || modelsLoading || accountsLoading || providersLoading) return <ProvidersPageSkeleton />
 
 
-  function updateTraeInOverview(model: ModelInfo, maxMode: boolean) {
-    const key = modelSettingsKey(model)
-    const provider = modelProvider(model)
-    const nextModels = models.map((item) => {
-      if (modelSettingsKey(item) !== key || modelProvider(item) !== provider) return item
-      const effort = item.reasoning_effort || item.reasoning_default || ''
-      const itemDev = item.catalog_context_length || item.default_context_length || item.context_length || 0
-      const itemMax = item.catalog_context_length_max || 0
-      return {
-        ...item,
-        max_mode: maxMode,
-        // Only the toggle and its window change here. The prompt/output ceilings
-        // stay at their catalog defaults; the views pick the Max tier from
-        // *_max at render time, so turning max mode off restores the default.
-        context_length: maxMode && itemMax ? itemMax : itemDev,
-        default_context_length: itemDev,
-        context_custom: provider === 'qoder' ? maxMode : maxMode || Boolean(effort && effort !== item.reasoning_default),
-      }
-    })
-    setModels(nextModels)
-  }
-
   function toggleProviderGroup(key: string) {
     setCollapsedGroups((current) => {
       const next = new Set(current)
@@ -640,6 +600,11 @@ export function ProvidersPage() {
     try {
       const data = await refreshModels(undefined, 'regional', { keepMembers: true })
       setModels(data.data || [])
+      stopPollRef.current?.()
+      stopPollRef.current = null
+      if (data.catalog_refreshing) {
+        stopPollRef.current = watchModelsRefresh((next) => setModels(next.data || []), undefined, 'regional', { keepMembers: true })
+      }
     } catch (error) {
       setMessageError(true)
       setMessage(error instanceof Error ? error.message : String(error))
@@ -670,7 +635,8 @@ export function ProvidersPage() {
   }
 
   async function onCheckAllModels() {
-    if (!models.length) {
+    const batches = chunkModelIds(models.map((model) => model.id))
+    if (!batches.length) {
       setMessage(t('checkModelsEmpty'))
       setMessageError(false)
       return
@@ -679,8 +645,16 @@ export function ProvidersPage() {
     setProbeResult(null)
     setMessage('')
     setMessageError(false)
+    const parts: ModelProbeResponse[] = []
     try {
-      const result = await checkModels(models.map((model) => model.id))
+      // The backend accepts at most 100 unique ids per probe request; walk
+      // batches sequentially and merge them into one result table.
+      for (const batch of batches) {
+        const part = await checkModels(batch)
+        parts.push(part)
+        setProbeResult(mergeProbeResponses(parts))
+      }
+      const result = mergeProbeResponses(parts)
       setProbeResult(result)
       setMessage(t('checkModelsSummary', {
         passed: result.summary.passed,
@@ -691,33 +665,12 @@ export function ProvidersPage() {
     } catch (error) {
       setMessageError(true)
       setMessage(error instanceof Error ? error.message : String(error))
+      if (parts.length) setProbeResult(mergeProbeResponses(parts))
     } finally {
       setChecking(false)
     }
   }
 
-  async function onToggleTraeMax(model: ModelInfo, maxMode: boolean) {
-    if (!model.supports_max_mode) {
-      setMessageError(true)
-      setMessage(t('contextMaxUnavailable'))
-      return
-    }
-    const key = modelSettingsKey(model)
-    const provider = modelProvider(model)
-    setSavingKey(key)
-    setMessage('')
-    setMessageError(false)
-    try {
-      await updateProviderMaxMode(provider, key, maxMode, model.catalog_context_length_max)
-      updateTraeInOverview(model, maxMode)
-      setMessage(maxMode ? t('contextMaxOn', { model: model.id }) : t('contextMaxOff', { model: model.id }))
-    } catch (error) {
-      setMessageError(true)
-      setMessage(error instanceof Error ? error.message : String(error))
-    } finally {
-      setSavingKey('')
-    }
-  }
 
   function openProviderSettings(group: ModelGroup) {
     if (policiesLoading || policyError) {
@@ -917,9 +870,7 @@ export function ProvidersPage() {
               onToggle={() => toggleProviderGroup(group.key)}
               onSettings={() => openProviderSettings(group)}
               settingsDisabled={policiesLoading || policyError}
-              savingKey={savingKey}
               modelCheckChip={modelCheckChip}
-              onToggleTraeMax={(item, selected) => void onToggleTraeMax(item, selected)}
               onDetails={setDetailModel}
             />
           ))}

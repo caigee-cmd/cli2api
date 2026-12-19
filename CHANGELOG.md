@@ -3,15 +3,47 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.19 - 2026-12-19
+
+### English
+
+- Overnight availability windows now keep the early-morning hours on the weekday that started the shift (for example Fri 22:00–Sat 06:00 still follows Friday), and accounts waiting for their window no longer count as “Needs attention.”
+- Codex requests present the official stable CLI identity, `codex_cli_rs/0.179.0`.
+- Preserve prompt-cache usage readings and stable OpenCode conversation sessions so cache-hit counts and account affinity survive long sessions.
+- Add GET /ready (SQLite readiness plus draining state), keep GET /health liveness-only, and drain in-flight streams for CLI2API_SHUTDOWN_TIMEOUT (default 5m).
+- Make inbound body limits (wire and decompressed) and shared egress keep-alive pool sizes configurable by environment; oversized requests now reliably return 413.
+- Classify bare upstream 4xx responses as non-retryable invalid requests instead of cooling down accounts, and add X-CLI2API-Error-Source plus W3C trace propagation (X-Trace-Id / traceparent).
+- Set the container timezone to Asia/Shanghai and document an SSE-safe Nginx reverse-proxy example.
+- Harden client-supplied remote image fetching (CodeArts inlining): only public addresses are dialed, every redirect hop and resolved IP is validated (DNS rebinding is checked at dial time), and non-image responses are rejected; set `CLI2API_IMAGE_FETCH_ALLOW_PRIVATE=1` for LAN/loopback attachment hosts.
+- Bound custom usage scripts further: oversized usage responses are rejected instead of truncated, and the goja runtime now caps call-stack depth alongside the existing timeout interrupt.
+- Enforce the 256-account per-request ceiling for exhaustive failover and aggregated priority routes, so an oversized pool can never turn one request into an unbounded account walk.
+
+### 中文
+
+- 跨午夜可用时段的凌晨段归入开窗那天的星期（例如周五 22:00–周六 06:00 仍按周五判断）；未到开启时间的账号不再计入「需要关注」。
+- Codex 请求使用官方稳定版 CLI 身份 `codex_cli_rs/0.179.0`。
+- 保留 prompt 缓存用量读数与稳定的 OpenCode 会话，让长会话中的缓存命中统计与账号粘性不丢失。
+- 新增 GET /ready（检查 SQLite 与排空状态），GET /health 仅表示存活；SIGTERM 后按 CLI2API_SHUTDOWN_TIMEOUT（默认 5 分钟）排空在途流。
+- 入站请求体限制（原始字节与解压后字节）和共享出站 keep-alive 连接池支持环境变量配置；超限请求稳定返回 413。
+- 上游裸 4xx 归类为不可重试的无效请求，不再冷却账号；新增 X-CLI2API-Error-Source 与 W3C trace 贯穿（X-Trace-Id / traceparent）。
+- 容器时区默认 Asia/Shanghai，并补充 SSE 安全的 Nginx 反向代理示例。
+- 加固客户端提交的远程图片抓取（CodeArts 内联）：仅允许拨号公网地址，逐跳校验重定向与解析出的所有 IP（拨号时再次校验以防 DNS rebinding），并拒绝非图片响应；如需访问局域网/回环附件主机可设置 `CLI2API_IMAGE_FETCH_ALLOW_PRIVATE=1`。
+- 进一步约束自定义用量脚本：超限的用量响应直接拒绝而非截断，goja 运行时在既有超时中断之外新增调用栈深度上限。
+- 普通路由与聚合优先级路由的单请求穷举重试统一封顶 256 个账号，账号池再大也不会让一次请求无界遍历全部账号。
+
 ## 0.8.18 - 2026-12-16
 
 ### English
 
-- DevEco Code browser login now completes when the authorization page returns its callback as an `application/x-www-form-urlencoded` POST form body. Previously only the query string was read, so the `tempToken` / `siteId` / `code` fields were dropped and the login failed with a code mismatch.
+- Split the model catalog into an upstream list and a gateway-allowed list (`catalog=upstream|allowed`); account model views and provider pickers use upstream, while `/v1/models` and other console lists stay gateway-allowed.
+- Replace Accounts “Refresh credits” with “Update account status”, which refreshes quota and upstream catalogs then rebuilds the shared display catalog.
+- Tag account cooldowns as upstream or gateway and show both clocks on the account card.
 
 ### 中文
 
-- DevEco Code 浏览器登录现在能处理授权页以 `application/x-www-form-urlencoded` 表单 POST 提交的回调。此前只读取 query string，`tempToken` / `siteId` / `code` 这些表单字段会被丢掉，登录报 code mismatch。
+- 模型目录拆成上游可用与网关允许（`catalog=upstream|allowed`）；账号模型与供应商勾选用上游，`/v1/models` 与其它控制台列表用网关允许。
+- 账号页「刷新积分」改为「更新账号状态」：刷新积分与上游目录后重建展示目录。
+- 账号冷却区分上游 / 网关，并在账号卡分别展示。
 
 ## 0.8.17 - 2026-12-16
 

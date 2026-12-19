@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "kiro", "live": false, "body": {"model": "kiro-m4", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-169"}], "stream": true}}

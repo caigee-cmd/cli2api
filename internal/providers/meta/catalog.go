@@ -78,12 +78,15 @@ func capsFor(model string) providers.ModelCapabilities {
 		}
 	}
 	// Unknown model: allow common Muse reasoning levels so clamp still works.
+	// CanDisableThinking matches known Muse rows — LockedReasoningDefault must
+	// not invent ReasoningDefault onto client omit for an unrecognized id.
 	levels := []string{"minimal", "low", "medium", "high", "xhigh", "max"}
 	return providers.ModelCapabilities{
 		Reasoning:             true,
 		ReasoningOptions:      levels,
 		ReasoningOptionValues: levels,
 		ReasoningDefault:      "high",
+		CanDisableThinking:    true,
 		Tools:                 true,
 		Images:                true,
 	}

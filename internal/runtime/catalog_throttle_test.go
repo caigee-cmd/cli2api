@@ -1,0 +1,152 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/providers"
+)
+
+type countingModelsProvider struct {
+	calls  atomic.Int32
+	fail   atomic.Bool
+	models []providers.ModelInfo
+}
+
+func (p *countingModelsProvider) Models(context.Context, string) ([]providers.ModelInfo, error) {
+	p.calls.Add(1)
+	if p.fail.Load() {
+		return nil, errors.New(`{"code":"GROUP_CLOSED","message":"API key group is not open yet"}`)
+	}
+	return p.models, nil
+}
+
+type countingCatalogHealth struct {
+	failures int
+	lastErr  error
+}
+
+func (h *countingCatalogHealth) Attempt(string)              {}
+func (h *countingCatalogHealth) Success(string, int, string) {}
+func (h *countingCatalogHealth) Failure(_ string, err error) { h.failures++; h.lastErr = err }
+
+func newCatalogTestManager(now *time.Time) *Manager {
+	return &Manager{
+		pool:           NewPool(nil, nil),
+		catalogRetryAt: map[string]time.Time{},
+		catalogLogs:    map[string]catalogLogState{},
+		catalogClock:   func() time.Time { return *now },
+	}
+}
+
+func TestEnsureModelCatalogsBacksOffFailedAutomaticRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	manager := newCatalogTestManager(&now)
+	fake := &countingModelsProvider{models: []providers.ModelInfo{{PublicModel: "m", NativeModel: "m"}}}
+	fake.fail.Store(true)
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "custom", Models: fake})
+	manager.providers = registry
+	manager.pool.Upsert(executor.Item{ID: "acc-custom", Provider: "custom", Runtime: string(providers.RuntimeInProcess)})
+	ctx := context.Background()
+
+	manager.EnsureModelCatalogs(ctx, false)
+	manager.bgWG.Wait()
+	if got := fake.calls.Load(); got != 1 {
+		t.Fatalf("initial refresh calls = %d, want 1", got)
+	}
+
+	// Automatic refreshes inside the failure backoff must not re-probe.
+	manager.EnsureModelCatalogs(ctx, false)
+	manager.bgWG.Wait()
+	if got := fake.calls.Load(); got != 1 {
+		t.Fatalf("immediate automatic retry calls = %d, want 1", got)
+	}
+	now = now.Add(catalogFailureBackoff - time.Second)
+	manager.EnsureModelCatalogs(ctx, false)
+	manager.bgWG.Wait()
+	if got := fake.calls.Load(); got != 1 {
+		t.Fatalf("retry before backoff expiry calls = %d, want 1", got)
+	}
+
+	// Forced refresh (startup/manual) bypasses the automatic backoff.
+	manager.EnsureModelCatalogs(ctx, true)
+	manager.bgWG.Wait()
+	if got := fake.calls.Load(); got != 2 {
+		t.Fatalf("forced refresh calls = %d, want 2", got)
+	}
+
+	// Once the backoff expires the next automatic refresh runs and succeeds,
+	// clearing the failure state.
+	fake.fail.Store(false)
+	now = now.Add(catalogFailureBackoff + time.Second)
+	manager.EnsureModelCatalogs(ctx, false)
+	manager.bgWG.Wait()
+	if got := fake.calls.Load(); got != 3 {
+		t.Fatalf("post-backoff automatic refresh calls = %d, want 3", got)
+	}
+	item, ok := manager.pool.ByID("acc-custom")
+	if !ok || len(item.Models) == 0 {
+		t.Fatalf("catalog not populated after success: %+v", item)
+	}
+
+	// Success cleared the retry gate: invalidating the catalog allows an
+	// immediate automatic refresh instead of waiting another backoff window.
+	manager.pool.RemoveModel("acc-custom", "m")
+	fake.fail.Store(true)
+	manager.EnsureModelCatalogs(ctx, false)
+	manager.bgWG.Wait()
+	if got := fake.calls.Load(); got != 4 {
+		t.Fatalf("refresh after success calls = %d, want 4", got)
+	}
+}
+
+func TestCatalogFailureLogThrottlesIdenticalErrorsAndKeepsHealth(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	manager := newCatalogTestManager(&now)
+	item := executor.Item{ID: "acc-custom", Provider: "custom"}
+	health := &countingCatalogHealth{}
+	manager.catalogHealthRecorder = health
+
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	groupClosed := errors.New(`{"code":"GROUP_CLOSED","message":"API key group is not open yet"}`)
+	manager.recordCatalogFailure(item, groupClosed)
+	manager.logCatalogErr(item, groupClosed)
+	manager.recordCatalogFailure(item, groupClosed)
+	manager.logCatalogErr(item, groupClosed)
+	if health.failures != 2 || health.lastErr != groupClosed {
+		t.Fatalf("health failures=%d last=%v, want 2 and last error retained", health.failures, health.lastErr)
+	}
+	if lines := strings.Count(output.String(), "catalog refresh failed"); lines != 1 {
+		t.Fatalf("log lines = %d, want 1 (identical failure throttled): %q", lines, output.String())
+	}
+
+	now = now.Add(catalogFailureLogInterval)
+	manager.logCatalogErr(item, groupClosed)
+	if lines := strings.Count(output.String(), "catalog refresh failed"); lines != 2 {
+		t.Fatalf("log lines after interval = %d, want 2: %q", lines, output.String())
+	}
+
+	other := errors.New("catalog endpoint returned 500")
+	manager.logCatalogErr(item, other)
+	if lines := strings.Count(output.String(), "catalog refresh failed"); lines != 3 {
+		t.Fatalf("different failure must log immediately, lines=%d: %q", lines, output.String())
+	}
+
+	manager.noteCatalogSuccess(item.ID)
+	manager.logCatalogErr(item, groupClosed)
+	if lines := strings.Count(output.String(), "catalog refresh failed"); lines != 4 {
+		t.Fatalf("failure after success must log immediately, lines=%d: %q", lines, output.String())
+	}
+}

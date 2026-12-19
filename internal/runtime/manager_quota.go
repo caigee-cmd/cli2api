@@ -4,14 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net/http"
 	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 )
 
 // QuotaRefreshError reports an upstream quota refresh failure without
@@ -166,12 +164,7 @@ func (m *Manager) clearRecoveredDevinQuota(ctx context.Context, accountID string
 		return
 	}
 	item, ok := m.pool.ByID(accountID)
-	if !ok || item.DownUntil.IsZero() || time.Now().After(item.DownUntil) {
-		return
-	}
-	// Probe success clears LastKind while leaving DownUntil. Recover
-	// quota cooldown unless a non-quota failure still owns the account.
-	if item.LastKind != "" && item.LastKind != accounts.KindQuota {
+	if !ok || !item.AccountUpstreamQuotaCooling(time.Now()) {
 		return
 	}
 	m.pool.ClearAccountQuotaCooldown(accountID)
@@ -279,17 +272,20 @@ func (m *Manager) fetchQuota(ctx context.Context, accountID, workerURL string, f
 	if strings.TrimSpace(workerURL) == "" {
 		return fmt.Errorf("quota worker URL is empty")
 	}
-	client := qoder.WorkerClient{
-		HTTP:        &http.Client{Timeout: 5 * time.Second},
-		ProxyAPIKey: m.ProxyAPIKey(),
+	worker := m.workerRuntimeFor("")
+	if item, ok := m.pool.ByID(accountID); ok {
+		worker = m.workerRuntimeFor(item.Provider)
 	}
-	quota, err := client.Quota(ctx, workerURL, force)
+	if worker == nil {
+		return &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: no child-process worker runtime registered", accountID)}
+	}
+	quota, err := worker.WorkerQuota(ctx, workerURL, m.ProxyAPIKey(), force)
 	if err != nil || quota == nil {
 		if err != nil {
 			return &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: %w", accountID, err)}
 		}
 		return &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: empty response", accountID)}
 	}
-	m.persistQuota(ctx, accountID, quota)
+	m.persistQuota(ctx, accountID, workerQuotaSnapshot(quota))
 	return nil
 }

@@ -686,6 +686,38 @@ WHERE detail_expired = 0 AND created_at < ?`, cutoff)
 	return expired, nil
 }
 
+// ReconcileOpenRequestLogs marks request rows left in an in-flight status by a
+// previous process as terminal. It runs once during single-process startup,
+// before serving traffic, so crash/replacement leftovers cannot keep inflating
+// open/streaming views. Detail-expired totals rows are intentionally untouched
+// (retention clears their finished_at); child detail rows and aggregate
+// columns are left intact. The update is idempotent.
+func (s *Store) ReconcileOpenRequestLogs(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	result, err := s.db.ExecContext(ctx, `
+UPDATE request_logs SET
+  status = ?,
+  finished_at = ?,
+  error_kind = ?,
+  error_code = ?,
+  error_message = ?
+WHERE detail_expired = 0
+  AND finished_at IS NULL
+  AND status IN (?, ?)`,
+		accounts.RequestStatusError, formatTime(now), accounts.KindUnavailable,
+		accounts.RequestErrorCodeGatewayRestart, accounts.RequestErrorMessageGatewayRestart,
+		accounts.RequestStatusStarted, accounts.RequestStatusStreaming)
+	if err != nil {
+		return 0, fmt.Errorf("reconcile open request logs: %w", err)
+	}
+	reconciled, _ := result.RowsAffected()
+	return reconciled, nil
+}
+
 func (s *Store) PurgeRequestLogs(ctx context.Context, olderThan time.Duration, maxRows int) (int64, error) {
 	if olderThan <= 0 {
 		olderThan = 7 * 24 * time.Hour

@@ -4,19 +4,24 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 type memoryStore struct {
+	mu          sync.Mutex
 	accounts    map[string]accounts.Account
 	credentials map[string][]byte
 	secrets     map[string]string
@@ -24,6 +29,8 @@ type memoryStore struct {
 }
 
 func (s *memoryStore) Get(_ context.Context, id string) (accounts.Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	account, ok := s.accounts[id]
 	if !ok {
 		return accounts.Account{}, context.Canceled
@@ -32,14 +39,18 @@ func (s *memoryStore) Get(_ context.Context, id string) (accounts.Account, error
 }
 
 func (s *memoryStore) LoadCredentialPayload(_ context.Context, accountID string) (string, []byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	payload, ok := s.credentials[accountID]
 	if !ok {
 		return "", nil, context.Canceled
 	}
-	return CredentialFormat, payload, nil
+	return CredentialFormat, append([]byte(nil), payload...), nil
 }
 
 func (s *memoryStore) SaveCredentialPayload(_ context.Context, accountID, format string, payload []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if format != CredentialFormat {
 		return context.Canceled
 	}
@@ -48,11 +59,15 @@ func (s *memoryStore) SaveCredentialPayload(_ context.Context, accountID, format
 }
 
 func (s *memoryStore) Observe(_ context.Context, id, remoteUID, status, _, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.observed = id + ":" + remoteUID + ":" + status
 	return nil
 }
 
 func (s *memoryStore) GetSecret(_ context.Context, key string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	value, ok := s.secrets[key]
 	return value, ok, nil
 }
@@ -69,8 +84,7 @@ func TestCallbackReadsAuthorizationCode(t *testing.T) {
 
 func TestGoogleExchangeStoresRefreshableSession(t *testing.T) {
 	var gotHeader, gotBody string
-	var server *httptest.Server
-	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/token") {
 			_ = json.NewEncoder(w).Encode(map[string]string{"id_token": testIdentityToken("a@example.com", "Ada")})
 			return
@@ -149,6 +163,68 @@ func TestGoogleExchangeStoresRefreshableSession(t *testing.T) {
 	}
 }
 
+func TestBuildChatBodyOmitsInventedStreamOptions(t *testing.T) {
+	body, level, err := buildChatBody(translate.ChatRequest{
+		Model:    "deepseek-v4.1-flash",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if level != "" {
+		t.Fatalf("omit effort must not invent reasoning level, got %q", level)
+	}
+	if body.StreamOptions != nil {
+		t.Fatalf("pass-through must not invent stream_options: %#v", body.StreamOptions)
+	}
+	if body.MaxTokens != 0 {
+		t.Fatalf("pass-through must not invent max_tokens: %d", body.MaxTokens)
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "stream_options") || strings.Contains(string(raw), "include_usage") {
+		t.Fatalf("wire must omit stream_options: %s", raw)
+	}
+}
+
+func TestBuildChatBodyOmitsGatewayToolResultFields(t *testing.T) {
+	// Full tool round so NormalizeChatMessages keeps the tool role (orphan tool
+	// results are rewritten to user prose and drop images).
+	body, _, err := buildChatBody(translate.ChatRequest{
+		Model: "deepseek-v4.1-flash",
+		Messages: []translate.ChatMessage{
+			{Role: "user", Content: "look"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"t1","type":"function","function":{"name":"shot","arguments":"{}"}}]`)},
+			{
+				Role:       "tool",
+				ToolCallID: "t1",
+				Content:    "caption",
+				ToolResultImages: []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
+				},
+				ToolResultIsError: true,
+			},
+		},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body.Messages), "tool_result_images") || strings.Contains(string(body.Messages), "tool_result_is_error") {
+		t.Fatalf("gateway-only fields leaked: %s", body.Messages)
+	}
+	var messages []map[string]any
+	if err := json.Unmarshal(body.Messages, &messages); err != nil {
+		t.Fatal(err)
+	}
+	tool := messages[len(messages)-1]
+	parts, ok := tool["content"].([]any)
+	if !ok || len(parts) < 2 {
+		t.Fatalf("vision tool image must fold into content parts: %#v", tool["content"])
+	}
+}
+
 func TestChatSendsModeHeader(t *testing.T) {
 	var mode, model string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -202,6 +278,89 @@ func TestChatSendsModeHeader(t *testing.T) {
 	}
 }
 
+func TestChatNonStreamStalledCollectFailsStreamIdle(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{{
+				"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash", "mode": "m10",
+				"api_format": "chat_completions", "tier": "free", "context_window": 983040,
+			}}})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+
+	raw, _ := (Credential{AccessToken: "access-1", DeviceID: "device-1"}).Encode()
+	store := &memoryStore{
+		accounts:    map[string]accounts.Account{"acc": {}},
+		credentials: map[string][]byte{"acc": raw},
+	}
+	client := NewClient(store)
+	client.chatBase = server.URL
+	client.apiBase = server.URL
+	client.http = server.Client()
+	client.streamIdleTimeout = 60 * time.Millisecond
+
+	started := time.Now()
+	_, err := client.ChatNonStream(context.Background(), "acc", translate.ChatRequest{
+		Model:    "deepseek-v4.1-flash",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if !errors.Is(err, providers.ErrStreamIdle) {
+		t.Fatalf("err=%v, want ErrStreamIdle", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("stalled collect took %s; idle guard did not fire", elapsed)
+	}
+}
+
+func TestChatContentDeltaPayloadGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{"content only", `{"choices":[{"delta":{"content":"hi"}}]}`, true},
+		{"reasoning only", `{"choices":[{"delta":{"reasoning_content":"think"}}]}`, true},
+		{"null finish", `{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}`, true},
+		{"finish stop", `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, false},
+		{"usage", `{"choices":[{"delta":{}}],"usage":{"prompt_tokens":1}}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := chatContentDeltaPayload(tc.payload); got != tc.want {
+				t.Fatalf("chatContentDeltaPayload=%v want %v", got, tc.want)
+			}
+		})
+	}
+	content, reasoning, ok := chatPlainContentDelta(`{"choices":[{"delta":{"content":"hi","reasoning_content":"r"}}]}`)
+	if !ok || content != "hi" || reasoning != "r" {
+		t.Fatalf("chatPlainContentDelta content=%q reasoning=%q ok=%v", content, reasoning, ok)
+	}
+	outcome, err := collectStream(strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"hi"}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")), "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Content != "hi" || outcome.FinishReason != "stop" || outcome.PromptTokens != 2 || outcome.UsageSource != "upstream" {
+		t.Fatalf("collectStream via gate: %+v", outcome)
+	}
+}
+
 func TestRefreshReplacesExpiredAccessToken(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/auth/refresh" {
@@ -232,6 +391,71 @@ func TestRefreshReplacesExpiredAccessToken(t *testing.T) {
 	}
 	if credential.AccessToken != "access-2" || credential.RefreshToken != "refresh-1" {
 		t.Fatalf("credential %+v", credential)
+	}
+}
+
+func TestRefreshSingleFlightCoalescesConcurrentCallers(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/auth/refresh" {
+			http.NotFound(w, r)
+			return
+		}
+		if hits.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "access-shared",
+			"refresh_token": "refresh-2",
+			"expires_in":    1800,
+		})
+	}))
+	defer server.Close()
+
+	raw, _ := (Credential{
+		AccessToken:  "access-old",
+		RefreshToken: "refresh-1",
+		ExpiresAt:    time.Now().Add(-time.Minute),
+		DeviceID:     "device-1",
+	}).Encode()
+	store := &memoryStore{
+		accounts:    map[string]accounts.Account{"acc": {}},
+		credentials: map[string][]byte{"acc": raw},
+	}
+	client := NewClient(store)
+	client.apiBase = server.URL
+	client.http = server.Client()
+
+	var wg sync.WaitGroup
+	results := make([]Credential, 2)
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = client.credential(context.Background(), "acc")
+		}(i)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not start")
+	}
+	close(release)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d: %v", i, err)
+		}
+		if results[i].AccessToken != "access-shared" || results[i].RefreshToken != "refresh-2" {
+			t.Fatalf("caller %d credential %+v", i, results[i])
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("refresh hits=%d, want 1 singleflight exchange", hits.Load())
 	}
 }
 

@@ -14,7 +14,6 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 )
 
 func (manager *Manager) CheckinAccount(ctx context.Context, accountID string) (Account, error) {
@@ -116,8 +115,13 @@ loop:
 	}
 	// Verify the claims against upstream after the pass; this refreshes the
 	// true today flag and the derived auto schedule without delaying the UI.
-	syncCtx := context.WithoutCancel(ctx)
-	go manager.SyncCheckinStatuses(syncCtx)
+	syncCtx, cancelSync := context.WithCancel(context.WithoutCancel(ctx))
+	stopSync := context.AfterFunc(manager.runCtx, cancelSync)
+	manager.goBackground(func() {
+		defer stopSync()
+		defer cancelSync()
+		manager.SyncCheckinStatuses(syncCtx)
+	})
 	return results, nil
 }
 
@@ -419,13 +423,13 @@ func (manager *Manager) refreshCheckinQuota(ctx context.Context, accountID strin
 		return
 	}
 	// Qoder check-in lands its reward in the OpenAPI add-on bucket. Refresh the
-	// real upstream OpenAPI quota in-process explicitly (the same force path the
-	// adapter Prober uses) so the grant shows up even if the generic probe ever
-	// changes shape.
+	// real upstream OpenAPI quota in-process explicitly (ungated QuotaSnapshot)
+	// so the grant shows up even when a concurrent fetchProviderQuota holds the
+	// per-account gate — without type-asserting *qoder.Client.
 	if account.Provider == "qoder" {
 		if registered, ok := manager.providers.Get(account.Provider); ok {
-			if q, ok := registered.Chat.(*qoder.Client); ok {
-				manager.refreshQoderQuota(ctx, accountID, q)
+			if snapper, ok := registered.Chat.(forcedQuotaSnapshotter); ok {
+				manager.refreshForcedQuotaSnapshot(ctx, accountID, snapper)
 				return
 			}
 		}
@@ -433,7 +437,8 @@ func (manager *Manager) refreshCheckinQuota(ctx context.Context, accountID strin
 	if adapter.Prober != nil {
 		manager.fetchProviderQuota(ctx, accountID, adapter.Prober)
 	} else if workerURL, found := manager.AccountURL(accountID); found {
-		manager.fetchQuota(ctx, accountID, workerURL, true)
+		// Background check-in refresh; quota errors are recorded on the account.
+		_ = manager.fetchQuota(ctx, accountID, workerURL, true)
 	}
 }
 
@@ -448,15 +453,22 @@ func (manager *Manager) refreshCheckinCatalog(ctx context.Context, accountID str
 	if !ok {
 		return
 	}
-	manager.fetchAccountModels(ctx, item)
+	// Catalog failures are recorded on the account; the check-in path only
+	// needs the best-effort refresh.
+	_ = manager.fetchAccountModels(ctx, item)
 }
 
-// refreshQoderQuota pulls the real upstream OpenAPI quota (which includes the
-// daily check-in add-on grant) and persists it. It never synthesizes a number.
-func (manager *Manager) refreshQoderQuota(ctx context.Context, accountID string, client *qoder.Client) {
-	// quotaSnapshot already refreshes upstream itself; do not take the shared
-	// quota-fetch gate here, or a concurrent fetchProviderQuotaErr (manual
-	// refresh) would deadlock until this returns.
+// forcedQuotaSnapshotter is the ungated force-refresh surface used after
+// Qoder check-in. *qoder.Client satisfies it; runtime must not import the
+// concrete type just to pull add-on credits.
+type forcedQuotaSnapshotter interface {
+	QuotaSnapshot(ctx context.Context, accountID string, force bool) (*accounts.QuotaSnapshot, error)
+}
+
+// refreshForcedQuotaSnapshot pulls a forced upstream quota snapshot and
+// persists it. It never synthesizes a number. Callers must not hold the
+// shared quota-fetch gate (see refreshCheckinQuota).
+func (manager *Manager) refreshForcedQuotaSnapshot(ctx context.Context, accountID string, client forcedQuotaSnapshotter) {
 	snapshot, err := client.QuotaSnapshot(ctx, accountID, true)
 	if err != nil || snapshot == nil {
 		return
@@ -528,10 +540,6 @@ func checkinSlot(value, accountID string, now time.Time) (time.Time, error) {
 	hash := fnv.New32a()
 	_, _ = hash.Write([]byte(accountID))
 	return time.Date(now.Year(), now.Month(), now.Day(), parsed.Hour(), parsed.Minute(), int(hash.Sum32()%60), 0, now.Location()), nil
-}
-
-func checkinDue(account Account, configuredTime string, now time.Time) bool {
-	return checkinDueFor(account, configuredTime, now, false)
 }
 
 func checkinDueFor(account Account, configuredTime string, now time.Time, allowDisabled bool) bool {
@@ -733,7 +741,7 @@ func (manager *Manager) RunMaintenanceLoop(stop <-chan struct{}) {
 		now := time.Now()
 		if now.Sub(lastCheckinStatusSync) >= checkinStatusInterval {
 			lastCheckinStatusSync = now
-			go manager.SyncCheckinStatuses(ctx)
+			manager.goBackground(func() { manager.SyncCheckinStatuses(ctx) })
 		}
 		manager.runScheduledCheckins(ctx, now)
 		day := now.Format("2006-01-02")
@@ -834,8 +842,7 @@ func quotaNeedsRevalidation(item Item, now time.Time) bool {
 	if item.Quota != nil && item.Quota.Exceeded {
 		return true
 	}
-	return item.Provider == "devin" && item.LastKind == accounts.KindQuota &&
-		!item.DownUntil.IsZero() && now.Before(item.DownUntil)
+	return item.Provider == "devin" && item.AccountUpstreamQuotaCooling(now)
 }
 
 // quotaNeedsRevalidationFor adds the FEFO-only case: a trustworthy package set
@@ -868,14 +875,32 @@ func (manager *Manager) refreshStaleQuota(ctx context.Context) {
 	}
 	now := time.Now()
 	seen := make(map[string]struct{})
-	for _, item := range manager.pool.Items() {
+	// Collect lightweight snaps under the pool lock. quotaNeedsRevalidationFor
+	// may call FEFOQuotaDepleted (which re-locks), so decisions run outside.
+	type snap struct {
+		item  Item
+		quota *QuotaSnapshot
+	}
+	candidates := make([]snap, 0, manager.pool.Counts().Items)
+	manager.pool.ForEach(func(item Item) bool {
+		seen[item.ID] = struct{}{}
+		if item.RuntimeState == "dead" {
+			return true
+		}
+		s := snap{item: quotaSweepTarget(item)}
+		if item.Quota != nil {
+			q := *item.Quota
+			s.quota = &q
+			s.item.Quota = s.quota
+		}
+		candidates = append(candidates, s)
+		return true
+	})
+	for _, candidate := range candidates {
 		if ctx.Err() != nil {
 			return
 		}
-		seen[item.ID] = struct{}{}
-		if item.RuntimeState == "dead" {
-			continue
-		}
+		item := candidate.item
 		if !manager.quotaNeedsRevalidationFor(item, now) {
 			// Recovered (or never exhausted): the next exhaustion is a new
 			// episode and starts from the 5-minute probes again.
@@ -907,6 +932,22 @@ func (manager *Manager) refreshStaleQuota(ctx context.Context) {
 		}
 	}
 	manager.pruneQuotaProbeLevels(seen)
+}
+
+// quotaSweepTarget keeps the scalars refreshQuotaOnly / quotaNeedsRevalidation
+// read after ForEach returns. Cooldown maps and catalogs stay on the live entry.
+func quotaSweepTarget(item Item) Item {
+	return Item{
+		ID:                item.ID,
+		Provider:          item.Provider,
+		URL:               item.URL,
+		RuntimeState:      item.RuntimeState,
+		DownUntil:         item.DownUntil,
+		UpstreamDownUntil: item.UpstreamDownUntil,
+		GatewayDownUntil:  item.GatewayDownUntil,
+		LastKind:          item.LastKind,
+		UpstreamKind:      item.UpstreamKind,
+	}
 }
 
 // refreshQuotaOnly fetches quota for one account without a health probe or
@@ -980,8 +1021,22 @@ const workerLivenessThreshold = 3
 // In-process accounts are skipped by probeHealthOnly and never enter the
 // failure counter, so WorkBuddy / Trae / Devin are unaffected.
 func (manager *Manager) probeWorkerLiveness(ctx context.Context) {
-	for _, item := range manager.pool.Items() {
+	if manager == nil || manager.pool == nil {
+		return
+	}
+	// Identity-only scan first; ByID clones outside the pool lock and skips
+	// dead accounts that Items() would still deep-copy.
+	ids := make([]string, 0, manager.pool.Counts().Items)
+	manager.pool.ForEach(func(item Item) bool {
 		if item.RuntimeState == "dead" {
+			return true
+		}
+		ids = append(ids, item.ID)
+		return true
+	})
+	for _, id := range ids {
+		item, ok := manager.pool.ByID(id)
+		if !ok {
 			continue
 		}
 		ready, err := manager.probeHealthOnly(ctx, item)
@@ -1095,6 +1150,9 @@ func (manager *Manager) restartStuckWorker(id string, probeErr error) {
 			log.Printf("worker liveness: stop %s failed: %v", id, perr)
 		}
 	}
+	manager.mu.Lock()
+	manager.releasePortLocked(id)
+	manager.mu.Unlock()
 	reason := "worker liveness probe failed"
 	if probeErr != nil {
 		reason = "worker liveness probe failed: " + probeErr.Error()

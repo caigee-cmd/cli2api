@@ -61,6 +61,7 @@ export type ModelPagination = {
 export type ModelsResponse = {
   data?: Overview['models']
   pagination?: ModelPagination
+  catalog_refreshing?: boolean
 }
 
 type ModelFetchOptions = {
@@ -68,6 +69,11 @@ type ModelFetchOptions = {
   pageSize?: number
   /** Keep provider rows whose id is already an aggregation member. */
   keepMembers?: boolean
+  /**
+   * upstream = raw provider catalog before enabled_models filtering.
+   * allowed (default) = gateway-allowed catalog after operator settings.
+   */
+  catalog?: 'upstream' | 'allowed'
 }
 
 type ModelsMemoryEntry = {
@@ -79,8 +85,17 @@ type ModelsMemoryEntry = {
 const modelsMemoryTTL = 30_000
 const modelsMemoryCache = new Map<string, ModelsMemoryEntry>()
 
-function modelsMemoryKey(accountId?: string, view?: 'regional', keepMembers?: boolean) {
-  return `${accountId || '*'}@${view || 'merged'}${keepMembers ? ':members' : ''}`
+function modelsMemoryKey(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
+  const page = options?.page != null ? String(options.page) : ''
+  const pageSize = options?.pageSize != null ? String(options.pageSize) : ''
+  return [
+    `${accountId || '*'}@${view || 'merged'}${options?.keepMembers ? ':members' : ''}@${options?.catalog || 'allowed'}`,
+    `${page}x${pageSize}`,
+  ].join('@')
+}
+
+function isPaged(options?: ModelFetchOptions) {
+  return options?.page != null || options?.pageSize != null
 }
 
 export function fetchModels(accountId?: string, refresh = false, view?: 'regional', options?: ModelFetchOptions) {
@@ -91,12 +106,13 @@ export function fetchModels(accountId?: string, refresh = false, view?: 'regiona
   if (options?.page != null) q.set('page', String(options.page))
   if (options?.pageSize != null) q.set('page_size', String(options.pageSize))
   if (options?.keepMembers) q.set('keep_members', '1')
+  if (options?.catalog) q.set('catalog', options.catalog)
   const query = q.toString()
   return api<ModelsResponse>(`/api/models${query ? `?${query}` : ''}`)
 }
 
 export function fetchModelsCached(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
-  const key = modelsMemoryKey(accountId, view, options?.keepMembers)
+  const key = modelsMemoryKey(accountId, view, options)
   const cached = modelsMemoryCache.get(key)
   if (cached && Date.now() - cached.at < modelsMemoryTTL) {
     return Promise.resolve(cached.data)
@@ -116,71 +132,64 @@ export function fetchModelsCached(accountId?: string, view?: 'regional', options
 }
 
 export function reloadModels(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
-  const key = modelsMemoryKey(accountId, view, options?.keepMembers)
+  const key = modelsMemoryKey(accountId, view, options)
   modelsMemoryCache.delete(key)
   return fetchModels(accountId, false, view, options).then((data) => {
-    modelsMemoryCache.set(key, { data, at: Date.now() })
+    if (!isPaged(options)) modelsMemoryCache.set(key, { data, at: Date.now() })
     return data
   })
 }
 
+/**
+ * While the backend fills missing L0 catalogs in the background, re-read the
+ * pool list until the refresh settles. Returns a stop function.
+ */
+export function watchModelsRefresh(
+  onData: (data: ModelsResponse) => void,
+  accountId?: string,
+  view?: 'regional',
+  options?: ModelFetchOptions,
+) {
+  let stopped = false
+  let timer: number | undefined
+  const tick = async (attempt: number) => {
+    if (stopped || attempt >= 20) return
+    await new Promise<void>((resolve) => {
+      timer = window.setTimeout(resolve, 1500)
+    })
+    if (stopped) return
+    try {
+      const data = await reloadModels(accountId, view, options)
+      if (stopped) return
+      onData(data)
+      if (data.catalog_refreshing) void tick(attempt + 1)
+    } catch {
+      // Keep the last good list; the operator can still refresh manually.
+    }
+  }
+  void tick(0)
+  return () => {
+    stopped = true
+    if (timer != null) window.clearTimeout(timer)
+  }
+}
+
 export function refreshModels(accountId?: string, view?: 'regional', options?: ModelFetchOptions) {
-  const key = modelsMemoryKey(accountId, view, options?.keepMembers)
+  const key = modelsMemoryKey(accountId, view, options)
   modelsMemoryCache.delete(key)
   return fetchModels(accountId, true, view, options).then((data) => {
-    if (!options?.page && !options?.pageSize) {
+    if (!isPaged(options)) {
       modelsMemoryCache.set(key, { data, at: Date.now() })
     }
     return data
   })
 }
 
-export function updateModelContext(modelKey: string, contextLength: number) {
-  return api<{
-    model: string
-    context_length: number
-    default_context_length: number
-    context_custom: boolean
-  }>(`/api/models/${encodeURIComponent(modelKey)}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ context_length: contextLength }),
-  })
-}
-
-export function updateTraeMaxMode(modelKey: string, maxMode: boolean) {
-  return updateProviderMaxMode('trae', modelKey, maxMode)
-}
-
-export function updateProviderMaxMode(provider: string, modelKey: string, maxMode: boolean, contextWindow?: number | null) {
-  return api<{
-    model: string
-    provider: string
-    max_mode: boolean
-    reasoning_effort?: string
-    context_custom: boolean
-    context_length?: number
-    default_context_length?: number
-  }>(`/api/models/${encodeURIComponent(provider)}/${encodeURIComponent(modelKey)}`, {
-    method: 'PATCH',
-    // Qoder has no is_max_mode upstream: its toggle maps onto the numeric
-    // window, so send the target window explicitly. Trae ignores context_length
-    // and switches on max_mode alone.
-    body: JSON.stringify(
-      provider === 'qoder' && maxMode && contextWindow ? { max_mode: maxMode, context_length: contextWindow } : { max_mode: maxMode },
-    ),
-  })
-}
-
-export function updateProviderReasoning(provider: 'trae' | 'workbuddy' | 'kimi' | 'codearts', modelKey: string, reasoningEffort: string) {
-  return api<{
-    model: string
-    provider: string
-    max_mode?: boolean
-    reasoning_effort?: string
-    context_custom: boolean
-  }>(`/api/models/${provider}/${encodeURIComponent(modelKey)}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ reasoning_effort: reasoningEffort }),
+/** Force-reload the shared upstream display catalog after account status updates. */
+export function refreshDisplayCatalog() {
+  modelsMemoryCache.clear()
+  return api<{ synced_at?: string; stale?: boolean; last_error?: string }>('/api/model-catalog', {
+    method: 'POST',
   })
 }
 
@@ -498,6 +507,32 @@ export function fetchProviders() {
   return api<{ data?: ProviderDescriptor[] }>('/api/providers')
 }
 
+type ProvidersResponse = { data?: ProviderDescriptor[] }
+let providersMemory: { data: ProvidersResponse; at: number } | null = null
+let providersPending: Promise<ProvidersResponse> | null = null
+const PROVIDERS_TTL_MS = 5 * 60_000
+
+/**
+ * Provider descriptors are fixed for a server process (registered at boot).
+ * Share one request across pages/modals for a few minutes instead of
+ * re-fetching the registry on every navigation.
+ */
+export function fetchProvidersCached() {
+  if (providersMemory && Date.now() - providersMemory.at < PROVIDERS_TTL_MS) {
+    return Promise.resolve(providersMemory.data)
+  }
+  if (providersPending) return providersPending
+  providersPending = fetchProviders()
+    .then((data) => {
+      providersMemory = { data, at: Date.now() }
+      return data
+    })
+    .finally(() => {
+      providersPending = null
+    })
+  return providersPending
+}
+
 export function createAccount(
   name: string,
   provider = 'qoder',
@@ -505,12 +540,15 @@ export function createAccount(
   options?: {
     max_inflight?: number
     priority?: number
-    drop_system_prompt?: boolean
     workbuddy_auto_checkin?: boolean
     workbuddy_checkin_time?: string
     auto_checkin?: boolean
     checkin_time?: string
     proxy_url?: string
+    available_start?: string
+    available_end?: string
+    available_timezone?: string
+    available_days?: string
   },
 ) {
   return api('/api/accounts', {
@@ -522,12 +560,15 @@ export function createAccount(
       enabled: true,
       max_inflight: options?.max_inflight ?? 4,
       priority: options?.priority ?? 50,
-      drop_system_prompt: options?.drop_system_prompt,
       workbuddy_auto_checkin: options?.workbuddy_auto_checkin,
       workbuddy_checkin_time: options?.workbuddy_checkin_time,
       auto_checkin: options?.auto_checkin,
       checkin_time: options?.checkin_time,
       proxy_url: options?.proxy_url,
+      available_start: options?.available_start,
+      available_end: options?.available_end,
+      available_timezone: options?.available_timezone,
+      available_days: options?.available_days,
     }),
   })
 }
@@ -632,8 +673,6 @@ export type AccountBundleEntry = {
   enabled: boolean
   max_inflight: number
   priority: number
-  drop_system_prompt?: boolean
-  model_aliases?: Record<string, string>
   enabled_models?: string[]
   models_restricted?: boolean
   auto_checkin?: boolean

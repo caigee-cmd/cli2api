@@ -29,6 +29,10 @@ var (
 	bearerRe         = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*`)
 	apiKeyAssignRe   = regexp.MustCompile(`(?i)((?:PROXY_API_KEY|api[_-]?key|token)\s*[=:]\s*)(\S+)`)
 	initializedKeyRe = regexp.MustCompile(`(?i)(initialized API key(?: and stored it in SQLite)?:\s*)(\S+)`)
+	skKeyRe          = regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9_-]{8,}`)
+	patKeyRe         = regexp.MustCompile(`(?i)\bpat_[A-Za-z0-9_-]{8,}`)
+	userKeyRe        = regexp.MustCompile(`(?i)\buser_[A-Za-z0-9._-]{8,}`)
+	jwtRe            = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b`)
 )
 
 func NewRing(size int) *Ring {
@@ -184,5 +188,9 @@ func redactSecrets(line string) string {
 	line = bearerRe.ReplaceAllString(line, "${1}***")
 	line = apiKeyAssignRe.ReplaceAllString(line, "${1}***")
 	line = initializedKeyRe.ReplaceAllString(line, "${1}***")
+	line = skKeyRe.ReplaceAllString(line, "sk-[redacted]")
+	line = patKeyRe.ReplaceAllString(line, "pat_[redacted]")
+	line = userKeyRe.ReplaceAllString(line, "user_[redacted]")
+	line = jwtRe.ReplaceAllString(line, "[redacted-jwt]")
 	return line
 }

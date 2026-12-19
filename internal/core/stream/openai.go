@@ -1,0 +1,160 @@
+package stream
+
+import (
+	"encoding/json"
+	"strings"
+)
+
+// DeltaFinishReason parses finish_reason from an OpenAI chat SSE data line.
+func DeltaFinishReason(line string) string {
+	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if payload == "" || payload == "[DONE]" {
+		return ""
+	}
+	var parsed struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal([]byte(payload), &parsed) != nil || len(parsed.Choices) == 0 {
+		return ""
+	}
+	return parsed.Choices[0].FinishReason
+}
+
+// DeltaHasToken reports whether an OpenAI chat SSE data line carries visible
+// content, reasoning, or tool_calls tokens.
+func DeltaHasToken(line string) bool {
+	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if payload == "" || payload == "[DONE]" {
+		return false
+	}
+	var parsed struct {
+		Choices []struct {
+			Delta struct {
+				Content          json.RawMessage `json:"content"`
+				ReasoningContent json.RawMessage `json:"reasoning_content"`
+				ToolCalls        json.RawMessage `json:"tool_calls"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal([]byte(payload), &parsed) != nil || len(parsed.Choices) == 0 {
+		return false
+	}
+	delta := parsed.Choices[0].Delta
+	return jsonHasText(delta.Content) || jsonHasText(delta.ReasoningContent) || jsonHasArray(delta.ToolCalls)
+}
+
+func jsonHasText(raw json.RawMessage) bool {
+	if len(raw) == 0 || string(raw) == "null" {
+		return false
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return strings.TrimSpace(text) != ""
+	}
+	var parts []any
+	if json.Unmarshal(raw, &parts) == nil {
+		return len(parts) > 0
+	}
+	return true
+}
+
+func jsonHasArray(raw json.RawMessage) bool {
+	if len(raw) == 0 || string(raw) == "null" {
+		return false
+	}
+	var parts []any
+	if json.Unmarshal(raw, &parts) != nil {
+		return false
+	}
+	return len(parts) > 0
+}
+
+func firstInt(values ...*int) *int {
+	for _, value := range values {
+		if value != nil {
+			return value
+		}
+	}
+	return nil
+}
+
+// ParseUsageLine extracts token usage from an OpenAI chat SSE data line.
+func ParseUsageLine(line string) (RelayStats, bool) {
+	return ParseUsageLineWithSource(line, "")
+}
+
+// ParseUsageLineWithSource is ParseUsageLine plus a default source for usage
+// frames that carry token accounting but omit source. An explicit source always
+// wins; empty usage objects stay sourceless so estimation paths keep their
+// existing semantics.
+func ParseUsageLineWithSource(line, defaultSource string) (RelayStats, bool) {
+	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if payload == "" || payload == "[DONE]" {
+		return RelayStats{}, false
+	}
+	var parsed struct {
+		Model string `json:"model"`
+		Usage *struct {
+			PromptTokens             *int     `json:"prompt_tokens"`
+			CompletionTokens         *int     `json:"completion_tokens"`
+			CacheReadTokens          *int     `json:"cache_read_tokens"`
+			CacheReadInputTokens     *int     `json:"cache_read_input_tokens"`
+			CachedTokens             *int     `json:"cached_tokens"`
+			CachedContentTokenCount  *int     `json:"cached_content_token_count"`
+			CacheWriteTokens         *int     `json:"cache_write_tokens"`
+			CacheCreationInputTokens *int     `json:"cache_creation_input_tokens"`
+			PromptCacheHitTokens     *int     `json:"prompt_cache_hit_tokens"`
+			Source                   string   `json:"source"`
+			Credits                  *float64 `json:"credits"`
+			Credit                   *float64 `json:"credit"`
+			PromptDetails            struct {
+				CachedTokens *int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			InputDetails struct {
+				CachedTokens     *int `json:"cached_tokens"`
+				CacheWriteTokens *int `json:"cache_write_tokens"`
+			} `json:"input_tokens_details"`
+			OutputDetails struct {
+				ReasoningTokens *int `json:"reasoning_tokens"`
+			} `json:"output_tokens_details"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(payload), &parsed); err != nil || parsed.Usage == nil {
+		return RelayStats{}, false
+	}
+	credits := parsed.Usage.Credits
+	if credits == nil {
+		credits = parsed.Usage.Credit
+	}
+	cacheRead := firstInt(
+		parsed.Usage.CacheReadTokens,
+		parsed.Usage.CacheReadInputTokens,
+		parsed.Usage.PromptDetails.CachedTokens,
+		parsed.Usage.InputDetails.CachedTokens,
+		parsed.Usage.PromptCacheHitTokens,
+		parsed.Usage.CachedTokens,
+		parsed.Usage.CachedContentTokenCount,
+	)
+	cacheWrite := firstInt(parsed.Usage.CacheWriteTokens, parsed.Usage.CacheCreationInputTokens, parsed.Usage.InputDetails.CacheWriteTokens)
+	cachedTokens := firstInt(parsed.Usage.PromptDetails.CachedTokens, parsed.Usage.InputDetails.CachedTokens, cacheRead)
+	source := strings.TrimSpace(parsed.Usage.Source)
+	hasUsage := parsed.Usage.PromptTokens != nil || parsed.Usage.CompletionTokens != nil ||
+		cacheRead != nil || cacheWrite != nil || cachedTokens != nil ||
+		parsed.Usage.OutputDetails.ReasoningTokens != nil || credits != nil
+	if source == "" && hasUsage {
+		source = strings.TrimSpace(defaultSource)
+	}
+	return RelayStats{
+		PromptTokens:     parsed.Usage.PromptTokens,
+		CompletionTokens: parsed.Usage.CompletionTokens,
+		CacheReadTokens:  cacheRead,
+		CacheWriteTokens: cacheWrite,
+		CachedTokens:     cachedTokens,
+		ReasoningTokens:  parsed.Usage.OutputDetails.ReasoningTokens,
+		UsageSource:      source,
+		Credits:          credits,
+		Model:            parsed.Model,
+	}, true
+}

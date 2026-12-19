@@ -16,6 +16,9 @@ type CatalogProviderHealth struct {
 	LastAttemptAt string `json:"last_attempt_at,omitempty"`
 	LastSuccessAt string `json:"last_success_at,omitempty"`
 	LastError     string `json:"last_error,omitempty"`
+	// LastClientVersion is the catalog-only client identity used on the last
+	// successful L0 refresh (versionfeed Get or explicit pin).
+	LastClientVersion string `json:"last_client_version,omitempty"`
 	// Stale is true while the last attempt failed and the model list below
 	// still describes the last successful sync.
 	Stale bool `json:"stale"`
@@ -78,7 +81,8 @@ func (h *CatalogHealth) Attempt(provider string) {
 }
 
 // Success records a served catalog and clears the provider's failure state.
-func (h *CatalogHealth) Success(provider string, models int) {
+// clientVersion may be empty when the provider has no versionfeed channel.
+func (h *CatalogHealth) Success(provider string, models int, clientVersion string) {
 	if h == nil {
 		return
 	}
@@ -90,6 +94,7 @@ func (h *CatalogHealth) Success(provider string, models int) {
 	entry.LastSuccessAt = at
 	entry.LastError = ""
 	entry.Stale = false
+	entry.LastClientVersion = strings.TrimSpace(clientVersion)
 }
 
 // Failure records a failed catalog request. The previous model count and last

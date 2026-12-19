@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -146,9 +148,10 @@ func (c Credential) Bearer() string {
 	return ""
 }
 
-// ChatBaseURL returns the Responses origin for this credential.
+// ChatBaseURL returns the Responses origin for this credential. A poisoned or
+// http override is ignored so chat never follows it; official ChatBase wins.
 func (c Credential) ChatBaseURL() string {
-	if base := normalizeBase(c.BaseURL); base != "" {
+	if base, ok, err := c.explicitBase(); err == nil && ok {
 		return base
 	}
 	return ChatBase
@@ -174,6 +177,9 @@ func ValidateCredential(payload []byte) error {
 		}
 		return errNoAPIKey
 	}
+	if _, _, err := cred.explicitBase(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -181,6 +187,70 @@ func normalizeBase(raw string) string {
 	raw = strings.TrimSpace(raw)
 	raw = strings.TrimRight(raw, "/")
 	return raw
+}
+
+// acceptChatBase reports whether an explicit base URL may be used. Tests in
+// this package replace it to allow httptest's local http origin. Production
+// keeps https-only and rejects link-local / metadata / multicast hosts.
+var acceptChatBase = func(parsed *url.URL) bool {
+	if parsed == nil || parsed.Host == "" || !strings.EqualFold(parsed.Scheme, "https") {
+		return false
+	}
+	return rejectOverrideHost(parsed.Hostname()) == nil
+}
+
+func rejectOverrideHost(host string) error {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return fmt.Errorf("meta base_url host is required")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("meta base_url must not target loopback hosts")
+	}
+	if host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
+		return fmt.Errorf("meta base_url must not target cloud metadata")
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() || isSharedAddressSpace(ip) {
+		return fmt.Errorf("meta base_url must not target loopback, private, link-local, multicast, or unspecified addresses")
+	}
+	return nil
+}
+
+// isSharedAddressSpace reports RFC 6598 CGNAT (100.64.0.0/10).
+func isSharedAddressSpace(ip net.IP) bool {
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+}
+
+// explicitBase returns a validated override. ok is false when the credential
+// does not set one.
+func (c Credential) explicitBase() (string, bool, error) {
+	raw := normalizeBase(c.BaseURL)
+	if raw == "" {
+		return "", false, nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || !acceptChatBase(parsed) {
+		return "", false, fmt.Errorf("meta base_url must be an https URL")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false, fmt.Errorf("meta base_url must not carry credentials, a query, or a fragment")
+	}
+	return raw, true, nil
+}
+
+// safeMintBase keeps only a validated mint/override origin; bad values are "".
+func safeMintBase(raw string) string {
+	base, ok, err := (Credential{BaseURL: raw}).explicitBase()
+	if err != nil || !ok {
+		return ""
+	}
+	return base
 }
 
 func firstNonEmpty(values ...string) string {
@@ -197,19 +267,4 @@ func formatRFC3339(t time.Time) string {
 		return ""
 	}
 	return t.UTC().Format(time.RFC3339)
-}
-
-// acceptTestEndpoint lets package tests drive the adapter against an httptest
-// origin. Production keeps HTTPS-only base URLs.
-var acceptTestEndpoint = false
-
-func allowBaseURL(raw string) bool {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return true
-	}
-	if strings.HasPrefix(strings.ToLower(raw), "https://") {
-		return true
-	}
-	return acceptTestEndpoint && strings.HasPrefix(strings.ToLower(raw), "http://")
 }

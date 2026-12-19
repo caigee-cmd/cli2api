@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -15,7 +16,7 @@ type aggResolverStub struct {
 	hit int
 }
 
-func (s *aggResolverStub) Resolve(_ context.Context, id string, _ map[string]bool) (accounts.Aggregation, error) {
+func (s *aggResolverStub) Resolve(_ context.Context, id string, _ []string) (accounts.Aggregation, error) {
 	s.hit++
 	if id != s.agg.ID {
 		return accounts.Aggregation{}, accounts.ErrAggregationNotFound
@@ -83,6 +84,48 @@ func TestAggregateFailoverSettingsDriveAttempts(t *testing.T) {
 	loop = e.newRouteLoop(prepared.Context, "", "", prepared.Request)
 	if loop.attempts < 2 {
 		t.Fatalf("max_attempts=0 must try every candidate, got %d", loop.attempts)
+	}
+}
+
+func TestAggregateExhaustiveAttemptsCapped(t *testing.T) {
+	pool := NewPool(nil, nil)
+	for i := 0; i < maxExhaustiveAttempts+24; i++ {
+		pool.Upsert(Item{
+			ID: fmt.Sprintf("q%d", i), Provider: "qoder", Region: "global",
+			Runtime: "child_process", Models: []string{"model-a"},
+		})
+	}
+	pool.Upsert(Item{
+		ID: "wb0", Provider: "workbuddy", Region: "cn",
+		Runtime: "child_process", Models: []string{"model-b"},
+	})
+	resolver := &aggResolverStub{agg: accounts.Aggregation{
+		ID: "my-model", Enabled: true, Strategy: accounts.AggregationPriority,
+		AllowFallbacks: true, MaxAttempts: 0,
+		Members: []accounts.AggregationMember{
+			{Provider: "qoder", Model: "model-a", Priority: 0},
+			{Provider: "workbuddy", Model: "model-b", Priority: 1},
+		},
+	}}
+	e := ChatExecutor{Pool: pool}
+	pool.SetAggregationStrategyOverride(true)
+	prepared, err := e.Prepare(PrepareInput{
+		Context:           context.Background(),
+		Request:           translate.ChatRequest{Model: "my-model", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
+		Identity:          auth.ConsoleIdentity(),
+		CrossProviderPool: true,
+		Aggregations:      resolver,
+		Now:               time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	loop := e.newRouteLoop(prepared.Context, "", "", prepared.Request)
+	if loop.attempts != maxExhaustiveAttempts {
+		t.Fatalf("exhaustive aggregate attempts = %d, want %d", loop.attempts, maxExhaustiveAttempts)
+	}
+	if loop.tierBudget != maxExhaustiveAttempts {
+		t.Fatalf("exhaustive aggregate tier budget = %d, want %d", loop.tierBudget, maxExhaustiveAttempts)
 	}
 }
 

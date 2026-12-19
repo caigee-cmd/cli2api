@@ -46,7 +46,7 @@ type aggregationCapabilities struct {
 // first member's (already decorated) catalog row, so these either describe one
 // member or duplicate a field this function re-derives.
 var inheritedAggregationFields = []string{
-	"alias_of", "native_model", "mapped_key", "region", "regions", "credits", "free",
+	"native_model", "mapped_key", "alias_of", "region", "regions", "credits", "free",
 	"catalog_context_length", "catalog_context_length_max",
 	"max_output_tokens", "max_output_tokens_max",
 	"prompt_max_tokens", "prompt_max_tokens_max",

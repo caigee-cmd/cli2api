@@ -68,6 +68,55 @@ func TestAnthropicStopReasonMapsContentFilterToRefusal(t *testing.T) {
 	}
 }
 
+func TestAnthropicMessageResponseOmitsInventedEmptyTextAndStop(t *testing.T) {
+	resp := anthropicMessageResponse("req", "model", "", "", nil, "", 0, 0, nil, nil)
+	content, ok := resp["content"].([]any)
+	if !ok {
+		t.Fatalf("content = %#v", resp["content"])
+	}
+	if len(content) != 0 {
+		t.Fatalf("pass-through must omit invented empty text block: %#v", content)
+	}
+	if resp["stop_reason"] != nil {
+		t.Fatalf("pass-through must omit invented stop_reason: %#v", resp["stop_reason"])
+	}
+}
+
+func TestNativeAnthropicUsageAddsCachedShareToPrompt(t *testing.T) {
+	raw := []byte(`{"id":"msg_1","type":"message","usage":{"input_tokens":10,"output_tokens":7,"cache_read_input_tokens":100,"cache_creation_input_tokens":5}}`)
+	prompt, completion, cacheRead, cacheWrite, ok := nativeAnthropicUsage(raw)
+	if !ok || prompt != 115 || completion != 7 {
+		t.Fatalf("usage = %d/%d ok=%v", prompt, completion, ok)
+	}
+	if cacheRead == nil || *cacheRead != 100 || cacheWrite == nil || *cacheWrite != 5 {
+		t.Fatalf("cache = %v/%v", cacheRead, cacheWrite)
+	}
+	if _, _, _, _, ok := nativeAnthropicUsage([]byte(`{"id":"msg_1"}`)); ok {
+		t.Fatal("missing usage must report ok=false")
+	}
+}
+
+func TestNativeChatUsageReadsProviderCacheAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string
+		cached int
+	}{
+		{"openai details", `{"usage":{"prompt_tokens":120,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":90}}}`, 90},
+		{"deepseek qwen alias", `{"usage":{"prompt_tokens":120,"completion_tokens":8,"prompt_cache_hit_tokens":80}}`, 80},
+		{"anthropic-style alias", `{"usage":{"prompt_tokens":120,"completion_tokens":8,"cache_read_input_tokens":70}}`, 70},
+		{"input details", `{"usage":{"prompt_tokens":120,"completion_tokens":8,"input_tokens_details":{"cached_tokens":60}}}`, 60},
+	} {
+		prompt, completion, cached := nativeChatUsage([]byte(tc.body))
+		if prompt == nil || *prompt != 120 || completion == nil || *completion != 8 {
+			t.Fatalf("%s: tokens = %v/%v", tc.name, prompt, completion)
+		}
+		if cached == nil || *cached != tc.cached {
+			t.Fatalf("%s: cached = %v, want %d", tc.name, cached, tc.cached)
+		}
+	}
+}
+
 func TestShouldRectifyAnthropicRequest(t *testing.T) {
 	for _, model := range []string{"codex/gpt-5", "kiro/claude", "meta/llama", "muse/llama"} {
 		raw := []byte(`{"model":"` + model + `"}`)

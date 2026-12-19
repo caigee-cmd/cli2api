@@ -98,7 +98,12 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 		fmt.Fprint(w, "data: {\"body\":{\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}}\n\n")
 	}))
 	defer worker.Close()
-	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{Name: "fake-worker", Enabled: false})
+	// Keep Enabled true: a disabled row can be stripped from routing by recovery
+	// after the placeholder child_process URL fails health, which flakes CI as
+	// no_accounts after the first chat.
+	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{
+		Name: "fake-worker", Provider: "qoder", Enabled: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,6 +117,7 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 	qoder.ChatEndpointHook = func(string) string { return worker.URL + "/algo/api/v2/service/pro/sse/agent_chat_generation?Encode=1" }
 	t.Cleanup(func() { qoder.ChatEndpointHook = original })
 	a.Pool.Upsert(executor.Item{ID: account.ID, Provider: "qoder", Runtime: "child_process", URL: "http://127.0.0.1:1", Models: []string{"glm-5.2"}})
+	a.Pool.MergeHealth(account.ID, true, true, 0, 0, "")
 	// Catalog probing is tested separately; keep the fake worker deterministic.
 	a.Gateway.Catalogs = nil
 	for _, path := range []string{"/v1/chat/completions", "/api/chat", "/v1/messages", "/v1/responses"} {
@@ -141,12 +147,39 @@ func TestSaturatedPoolKeepsFiveSecondRetryAfter(t *testing.T) {
 	a := regressionApp(t)
 	h := a.Handler()
 	var calls atomic.Int32
-	worker := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		calls.Add(1)
-		t.Error("saturated pool must not call upstream")
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// App startup background loops may probe the worker's admin endpoints
+		// while this test sets up its saturated pool item. Answer those probes
+		// deterministically so they never mark the account unready or get
+		// mistaken for a chat request.
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "ready": true, "hot": true, "uid": "u-saturated",
+			})
+		case "/admin/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": "glm-5.2", "native_model": "glm-5.2"}},
+			})
+		case "/admin/quota":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"quota": map[string]any{
+					"isQuotaExceeded": false,
+					"fetchedAt":       "now",
+					"userQuota":       map[string]any{"total": 100.0, "used": 10.0, "remaining": 90.0, "unit": "credits"},
+				},
+			})
+		default:
+			calls.Add(1)
+			t.Error("saturated pool must not call upstream")
+		}
 	}))
 	defer worker.Close()
-	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{Name: "saturated", Enabled: false})
+	// Keep Enabled true: a disabled store row can be stripped from the pool by
+	// recovery, which flakes CI as no_accounts instead of capacity Retry-After.
+	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{
+		Name: "saturated", Provider: "qoder", Enabled: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

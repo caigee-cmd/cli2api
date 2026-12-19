@@ -40,7 +40,7 @@ import { RequestTimeline } from '@/components/logview/RequestTimeline'
 import { LatencyStats } from '@/components/ui/LatencyStats'
 import { computeOutputTokensPerSecond, formatBytes, formatLatency, formatTokensPerSecond } from '@/lib/format'
 import { SearchBar } from '@/components/ui/SearchBar'
-import { dateValueToISO, isoToDateValue, TimeRangePicker, type DateRangeValue } from '@/components/ui/TimeRangePicker'
+import { dateValueToISO, isoToDateValue, defaultRangeValue, TimeRangePicker, type DateRangeValue } from '@/components/ui/TimeRangePicker'
 import { useI18n } from '@/hooks/useI18n'
 import { useApiKeyOptions } from '@/hooks/useApiKeyOptions'
 import { accountProviderFamilyLabel, accountProviderLabel } from '@/lib/provider'
@@ -70,6 +70,14 @@ function runtimeLevelColor(level?: string): 'success' | 'warning' | 'danger' | '
   if (level === 'warn') return 'warning'
   if (level === 'info') return 'success'
   return 'default'
+}
+
+/** Cheap page fingerprint so quiet polls can skip setState when nothing moved. */
+function runtimeListKey(items: RuntimeLogEntry[]) {
+  if (!items.length) return '0'
+  const head = items[0]
+  const tail = items[items.length - 1]
+  return `${items.length}:${head.id}:${head.time}:${tail.id}:${tail.time}`
 }
 
 function formatTime(value?: string | null, lang: 'en' | 'zh' = 'zh') {
@@ -299,6 +307,8 @@ export function LogsPage() {
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState('')
   const detailRequestRef = useRef(0)
+  const requestListSeq = useRef(0)
+  const runtimeListSeq = useRef(0)
   const [clearOpen, setClearOpen] = useState(false)
   const [busy, setBusy] = useState(false)
 
@@ -459,6 +469,7 @@ export function LogsPage() {
   }
 
   const loadRequests = useCallback(async (quiet = false) => {
+    const seq = ++requestListSeq.current
     if (!quiet) setLoading(true)
     try {
       const range = requestId
@@ -480,20 +491,26 @@ export function LogsPage() {
         limit: pageSize,
         offset: (currentPage - 1) * pageSize,
       })
+      if (seq !== requestListSeq.current) return
       setRequests(result.items || [])
       setTotal(result.total || 0)
       setError('')
     } catch (err) {
+      if (seq !== requestListSeq.current) return
       if (!quiet) setError(err instanceof Error ? err.message : String(err))
     } finally {
-      if (!quiet) {
+      if (seq === requestListSeq.current && !quiet) {
         setLoading(false)
         setBooted(true)
       }
     }
   }, [requestFilter, requestId, accountFilter, apiKeyFilter, modelFilter, providerFilter, streamFilter, errorKind, timeRange, customRange, currentPage, pageSize])
 
+  const runtimeSnapshotRef = useRef({ items: runtime, total: runtimeTotal })
+  runtimeSnapshotRef.current = { items: runtime, total: runtimeTotal }
+
   const loadRuntime = useCallback(async (quiet = false) => {
+    const seq = ++runtimeListSeq.current
     if (!quiet) setLoading(true)
     try {
       const result = await fetchRuntimeLogs({
@@ -503,13 +520,25 @@ export function LogsPage() {
         limit: runtimePageSize,
         offset: (currentRuntimePage - 1) * runtimePageSize,
       })
-      setRuntime(result.items || [])
-      setRuntimeTotal(result.total ?? 0)
+      if (seq !== runtimeListSeq.current) return
+      const items = result.items || []
+      const total = result.total ?? 0
+      // Quiet polls: skip setState when the page fingerprint is unchanged.
+      if (quiet) {
+        const prev = runtimeSnapshotRef.current
+        if (prev.total === total && runtimeListKey(prev.items) === runtimeListKey(items)) {
+          setError('')
+          return
+        }
+      }
+      setRuntime(items)
+      setRuntimeTotal(total)
       setError('')
     } catch (err) {
+      if (seq !== runtimeListSeq.current) return
       if (!quiet) setError(err instanceof Error ? err.message : String(err))
     } finally {
-      if (!quiet) {
+      if (seq === runtimeListSeq.current && !quiet) {
         setLoading(false)
         setBooted(true)
       }
@@ -528,10 +557,44 @@ export function LogsPage() {
     return () => window.clearTimeout(timer)
   }, [load, tab, runtimeQuery])
 
+  // Auto-refresh page 1 only while the tab is visible; stop the interval when
+  // hidden, catch up once it is shown again, and never overlap in-flight polls.
   useEffect(() => {
     if (tab !== 'runtime' || currentRuntimePage !== 1) return
-    const timer = window.setInterval(() => { if (!document.hidden) void loadRuntime(true) }, 3000)
-    return () => window.clearInterval(timer)
+    let timer: number | null = null
+    let inFlight = false
+    let last = 0
+    const RUNTIME_POLL_MS = 3000
+    const tick = () => {
+      if (document.hidden || inFlight) return
+      inFlight = true
+      last = Date.now()
+      void loadRuntime(true).finally(() => { inFlight = false })
+    }
+    const start = () => {
+      if (timer !== null || document.hidden) return
+      timer = window.setInterval(tick, RUNTIME_POLL_MS)
+    }
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer)
+        timer = null
+      }
+    }
+    const onVisible = () => {
+      if (document.hidden) {
+        stop()
+        return
+      }
+      if (Date.now() - last >= RUNTIME_POLL_MS) tick()
+      start()
+    }
+    start()
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      stop()
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [tab, currentRuntimePage, loadRuntime])
 
   const shownFrom = total === 0 ? 0 : (currentPage - 1) * pageSize + 1
@@ -738,7 +801,11 @@ export function LogsPage() {
               <span className="text-xs font-medium text-muted">{t('logsTimeRange')}</span>
               <FilterToggle
                 value={timeRange}
-                onChange={(next) => setTimeRange(next as TimeRange)}
+                onChange={(next) => {
+                  const range = next as TimeRange
+                  if (range === 'custom' && !customRange) setCustomRange(defaultRangeValue())
+                  setTimeRange(range)
+                }}
                 ariaLabel={t('logsTimeRange')}
                 options={[
                   { id: 'all', label: t('logsTimeAll') },
@@ -752,7 +819,7 @@ export function LogsPage() {
                 <TimeRangePicker
                   className="w-[min(100%,42rem)]"
                   value={customRange}
-                  onChange={setCustomRange}
+                  onChange={(next) => { if (next) setCustomRange(next) }}
                   ariaLabel={t('logsTimeRange')}
                   fromLabel={t('logsTimeFrom')}
                   toLabel={t('logsTimeTo')}

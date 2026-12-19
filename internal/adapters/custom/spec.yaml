@@ -1,0 +1,35 @@
+id: custom
+label: Custom API
+runtime: in_process
+auth:
+  type: pat
+  login: paste
+auth_types: [pat]
+dialect: auto
+native_entries: [chat, messages, responses]
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: true
+  reasoning: false
+  model_catalog: true
+  usage: true
+  login: false
+  browser_login: false
+  pat_login: true
+  import_export: true
+regions:
+  - id: api
+    label: API
+default_region: api
+catalog:
+  source: manual
+  path: /models
+transform_profile: none
+quota:
+  probe: script
+error_map: openai
+credential_formats:
+  - custom-api-v1
+  - provider-spec-v1

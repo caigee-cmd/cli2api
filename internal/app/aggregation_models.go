@@ -9,10 +9,9 @@ import (
 )
 
 // aggregationKeyModels is the final /v1/models view for an aggregation key:
-// enabled logical model-pool entries plus the provider-neutral account aliases
-// the key can reach. Real catalog rows never appear, so the client cannot see
-// which provider serves a name. Routing is unchanged and still resolves both
-// kinds through the account pool / aggregation plan.
+// only enabled logical model-pool entries. Real catalog rows never appear, so
+// the client cannot see which provider serves a name. Routing still resolves
+// each logical ID through its aggregation plan and the account pool.
 func (a *App) aggregationKeyModels(ctx context.Context, r *http.Request, models []map[string]any) []map[string]any {
 	if a == nil {
 		return models
@@ -21,26 +20,17 @@ func (a *App) aggregationKeyModels(ctx context.Context, r *http.Request, models 
 	if !identity.ModelAggregation {
 		return models
 	}
-	aliases := control.AggregateModelEntries(models, identity, a.accountModelAllows())
 	var lister control.AggregationLister
 	if a.Control != nil {
 		lister = a.Control.Aggregations
 	}
 	merged := control.MergeAggregationModels(ctx, lister, models)
-	out := make([]map[string]any, 0, len(merged)+len(aliases))
-	seen := make(map[string]bool, len(merged)+len(aliases))
+	out := make([]map[string]any, 0, len(merged))
+	seen := make(map[string]bool, len(merged))
 	for _, model := range merged {
 		if provider, _ := model["provider"].(string); provider != "aggregation" {
 			continue
 		}
-		id, _ := model["id"].(string)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, model)
-	}
-	for _, model := range aliases {
 		id, _ := model["id"].(string)
 		if id == "" || seen[id] {
 			continue

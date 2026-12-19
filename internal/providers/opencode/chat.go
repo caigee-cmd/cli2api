@@ -46,6 +46,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	upstream = providers.CollectedBody(upstream, c.streamIdleTimeout)
 	var reader io.Reader
 	if protocol == protoChat {
 		normalized, err := ensureChatSSE(upstream, model)
@@ -66,12 +67,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		defer pr.Close()
 		reader = pr
 	}
-	outcome, err := collectChatSSE(reader, model)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	outcome.UsageSource = "upstream"
-	return outcome, nil
+	return collectChatSSE(reader, model)
 }
 
 func (c *Client) doChat(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, string, string, error) {
@@ -92,6 +88,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if err != nil {
 		return nil, "", "", err
 	}
+	payload = applyEnginePrepare(ctx, payload)
 	base, err := chatBase(account.ProviderRegion, credential)
 	if err != nil {
 		return nil, "", "", err
@@ -104,7 +101,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream, application/json")
 	httpReq.Header.Set("User-Agent", userAgent())
-	httpReq.Header.Set(headerSession, sessionID(accountID, &req))
+	httpReq.Header.Set(headerSession, sessionID(ctx, accountID, &req))
 	if protocol == protoAnthropic {
 		httpReq.Header.Set(headerAPIKey, credential.APIKey)
 		httpReq.Header.Set(headerAnthropicVersion, anthropicVersion)

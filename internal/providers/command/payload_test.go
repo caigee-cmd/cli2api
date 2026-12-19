@@ -143,6 +143,39 @@ func TestBuildGenerateRequestEnvelopeAndMessages(t *testing.T) {
 	}
 }
 
+func TestToolResultOmitsUnknownToolName(t *testing.T) {
+	_, messages := buildMessages([]translate.ChatMessage{
+		{Role: "tool", ToolCallID: "orphan", Content: "result"},
+	})
+	if len(messages) != 1 || messages[0].Role != "tool" || len(messages[0].Content) != 1 {
+		t.Fatalf("messages = %+v", messages)
+	}
+	part, ok := messages[0].Content[0].(map[string]any)
+	if !ok {
+		t.Fatalf("part = %#v", messages[0].Content[0])
+	}
+	if _, present := part["toolName"]; present {
+		t.Fatalf("pass-through must not invent toolName unknown: %#v", part)
+	}
+	if part["toolCallId"] != "orphan" {
+		t.Fatalf("toolCallId = %#v", part["toolCallId"])
+	}
+}
+
+func TestToolResultDropsIdLess(t *testing.T) {
+	_, messages := buildMessages([]translate.ChatMessage{
+		{Role: "tool", Content: "orphan-no-id"},
+		{Role: "tool", ToolCallID: "call_2", Content: "done"},
+	})
+	if len(messages) != 1 || messages[0].Role != "tool" || len(messages[0].Content) != 1 {
+		t.Fatalf("must drop id-less tool_result: %+v", messages)
+	}
+	part, ok := messages[0].Content[0].(map[string]any)
+	if !ok || part["toolCallId"] != "call_2" {
+		t.Fatalf("kept tool_result = %#v", messages[0].Content[0])
+	}
+}
+
 func TestBuildMessagesMergesConsecutiveToolResults(t *testing.T) {
 	_, messages := buildMessages([]translate.ChatMessage{
 		{Role: "assistant", ToolCalls: rawMessage([]map[string]any{

@@ -133,7 +133,11 @@ func TestEmptyToolsAreNotToolCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := output.String()
-	if strings.Contains(text, `"tool_calls"`) || !strings.Contains(text, `"finish_reason":"stop"`) {
-		t.Fatalf("empty tool array emitted a tool event or terminal: %s", text)
+	if strings.Contains(text, `"tool_calls"`) {
+		t.Fatalf("empty tool array emitted a tool event: %s", text)
+	}
+	// Pass-through: truncated omit must not invent finish_reason "stop".
+	if strings.Contains(text, `"finish_reason":"stop"`) {
+		t.Fatalf("must not invent finish_reason stop: %s", text)
 	}
 }

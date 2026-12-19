@@ -2,9 +2,10 @@ package app
 
 import (
 	"context"
-	"github.com/caigee-cmd/cli2api/internal/control"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/adapters/qoder"
+	"github.com/caigee-cmd/cli2api/internal/control"
 )
 
 var ErrWorkerNotWarm = qoder.ErrWorkerNotWarm
@@ -12,40 +13,31 @@ var ErrWorkerNotWarm = qoder.ErrWorkerNotWarm
 func WaitForWorkerAuthManager(ctx context.Context, lookup func() (string, bool), timeout, interval time.Duration) (string, error) {
 	return qoder.WaitForAuthManager(ctx, lookup, timeout, interval)
 }
-func EntryModelRegions(entry map[string]any) []string { return control.EntryModelRegions(entry) }
-func (a *App) catalogSource() *control.CatalogSource {
-	worker := qoder.DisplayCatalog{Key: a.Auth.ConsoleKey, Lookup: func(id string) (string, bool) {
-		if id != "" {
-			item, ok := a.Pool.ByID(id)
-			return item.URL, ok
-		}
-		item, ok := a.Pool.First()
-		return item.URL, ok
-	}}
-	return &control.CatalogSource{Providers: a.Providers, WorkerModels: worker.Models, Health: a.catalogHealth(), Accounts: func() []control.CatalogAccount {
-		var out []control.CatalogAccount
-		for _, item := range a.Pool.Items() {
-			out = append(out, control.CatalogAccount{ID: item.ID, Provider: item.Provider, Region: item.Region, Worker: item.URL != ""})
-		}
-		return out
-	}}
-}
 
-// catalogHealth exposes the display catalog's per-provider recorder so a
-// provider-level catalog fetch lands in the same status the console serves.
-func (a *App) catalogHealth() *control.CatalogHealth {
-	if a == nil || a.Control == nil || a.Control.Catalog == nil {
+func EntryModelRegions(entry map[string]any) []string { return control.EntryModelRegions(entry) }
+
+// accountCatalogSnapshot projects Pool L0 into the shared allow/catalog shape.
+func (a *App) accountCatalogSnapshot() []control.AccountModelAllow {
+	if a == nil {
 		return nil
 	}
-	return a.Control.Catalog.Health
+	return control.AccountModelAllowsFromPool(a.Pool)
 }
-func (a *App) FetchWorkerModelsFor(refresh bool, accountID string) ([]map[string]any, error) {
-	return a.FetchWorkerModelsForMode(refresh, accountID, control.CatalogModeMerge)
+
+// refreshCatalogL0 forces runtime to rewrite Pool L0. Empty accountIDs refreshes all.
+func (a *App) refreshCatalogL0(ctx context.Context, accountIDs []string) error {
+	if a == nil || a.Manager == nil {
+		return nil
+	}
+	return a.Manager.RefreshAccountCatalogs(ctx, accountIDs)
 }
-func (a *App) FetchWorkerModelsForMode(refresh bool, accountID string, mode control.CatalogMode) ([]map[string]any, error) {
-	return a.catalogSource().Fetch(refresh, accountID, mode)
+
+// FetchDisplayModelsFor is the test/compat alias for the merged L1 projection.
+func (a *App) FetchDisplayModelsFor(refresh bool, accountID string) ([]map[string]any, error) {
+	return a.FetchDisplayModelsForMode(refresh, accountID, control.CatalogModeMerge)
 }
-func (a *App) fetchWorkerModels(refresh bool) []map[string]any {
-	models, _ := a.FetchWorkerModelsFor(refresh, "")
-	return models
+
+// FetchDisplayModelsForMode projects L1 from Pool L0 (after an optional refresh).
+func (a *App) FetchDisplayModelsForMode(refresh bool, accountID string, mode control.CatalogMode) ([]map[string]any, error) {
+	return a.fetchDisplayModels(refresh, accountID, mode)
 }

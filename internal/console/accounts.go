@@ -1,6 +1,7 @@
 package console
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -8,9 +9,9 @@ import (
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/adapters/custom"
 	"github.com/caigee-cmd/cli2api/internal/control"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/custom"
 )
 
 func (h *Handler) HandleProviders(w http.ResponseWriter, r *http.Request) {
@@ -40,8 +41,11 @@ func (h *Handler) HandleAccounts(w http.ResponseWriter, r *http.Request) {
 			Priority             int      `json:"priority"`
 			CreditFloor          *float64 `json:"credit_floor,omitempty"`
 			PercentFloor         *float64 `json:"percent_floor,omitempty"`
-			DropSystemPrompt     *bool    `json:"drop_system_prompt"`
 			NoCooldown           *bool    `json:"no_cooldown"`
+			AvailableStart       string   `json:"available_start"`
+			AvailableEnd         string   `json:"available_end"`
+			AvailableTimezone    string   `json:"available_timezone"`
+			AvailableDays        string   `json:"available_days"`
 			WorkBuddyAutoCheckin *bool    `json:"workbuddy_auto_checkin"`
 			WorkBuddyCheckinTime string   `json:"workbuddy_checkin_time"`
 			AutoCheckin          *bool    `json:"auto_checkin"`
@@ -60,9 +64,12 @@ func (h *Handler) HandleAccounts(w http.ResponseWriter, r *http.Request) {
 			AutoCheckin: input.AutoCheckin, CheckinTime: input.CheckinTime,
 			Name: input.Name, Provider: input.Provider, Region: input.Region,
 			Enabled: input.Enabled, MaxInFlight: input.MaxInFlight, Priority: input.Priority,
-			CreditFloor:      input.CreditFloor,
-			PercentFloor:     input.PercentFloor,
-			DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown, WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
+			CreditFloor:    input.CreditFloor,
+			PercentFloor:   input.PercentFloor,
+			NoCooldown:     input.NoCooldown,
+			AvailableStart: input.AvailableStart, AvailableEnd: input.AvailableEnd,
+			AvailableTimezone: input.AvailableTimezone, AvailableDays: input.AvailableDays,
+			WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
 			WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
 		})
 		if err != nil {
@@ -108,9 +115,9 @@ func (h *Handler) HandleAccountImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
-	raw, err := io.ReadAll(r.Body)
+	raw, err := readConsoleBody(w, r, maxConsoleBodyBytes)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeConsoleBodyError(w, err)
 		return
 	}
 	var input control.AccountImportInput
@@ -146,6 +153,7 @@ func (h *Handler) HandleAccountBundleExport(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusInternalServerError, "account_export_failed", err.Error())
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, bundle)
 }
 
@@ -154,9 +162,9 @@ func (h *Handler) HandleAccountBundleImport(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes))
+	raw, err := readConsoleBody(w, r, maxConsoleBodyBytes)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeConsoleBodyError(w, err)
 		return
 	}
 	var bundle control.AccountBundle
@@ -201,22 +209,24 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var input struct {
-				Name                 string            `json:"name"`
-				Enabled              *bool             `json:"enabled"`
-				MaxInFlight          *int              `json:"max_inflight"`
-				Priority             *int              `json:"priority"`
-				CreditFloor          *float64          `json:"credit_floor"`
-				PercentFloor         *float64          `json:"percent_floor"`
-				DropSystemPrompt     *bool             `json:"drop_system_prompt"`
-				NoCooldown           *bool             `json:"no_cooldown"`
-				WorkBuddyAutoCheckin *bool             `json:"workbuddy_auto_checkin"`
-				WorkBuddyCheckinTime *string           `json:"workbuddy_checkin_time"`
-				AutoCheckin          *bool             `json:"auto_checkin"`
-				CheckinTime          *string           `json:"checkin_time"`
-				ProxyURL             *string           `json:"proxy_url"`
-				ModelAliases         map[string]string `json:"model_aliases"`
-				EnabledModels        []string          `json:"enabled_models"`
-				SetModelRouting      bool              `json:"set_model_routing"`
+				Name                 string   `json:"name"`
+				Enabled              *bool    `json:"enabled"`
+				MaxInFlight          *int     `json:"max_inflight"`
+				Priority             *int     `json:"priority"`
+				CreditFloor          *float64 `json:"credit_floor"`
+				PercentFloor         *float64 `json:"percent_floor"`
+				NoCooldown           *bool    `json:"no_cooldown"`
+				AvailableStart       *string  `json:"available_start"`
+				AvailableEnd         *string  `json:"available_end"`
+				AvailableTimezone    *string  `json:"available_timezone"`
+				AvailableDays        *string  `json:"available_days"`
+				WorkBuddyAutoCheckin *bool    `json:"workbuddy_auto_checkin"`
+				WorkBuddyCheckinTime *string  `json:"workbuddy_checkin_time"`
+				AutoCheckin          *bool    `json:"auto_checkin"`
+				CheckinTime          *string  `json:"checkin_time"`
+				ProxyURL             *string  `json:"proxy_url"`
+				EnabledModels        []string `json:"enabled_models"`
+				SetModelRouting      bool     `json:"set_model_routing"`
 			}
 			if err := json.Unmarshal(raw, &input); err != nil {
 				writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -225,13 +235,18 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 			account, err := h.Control.Accounts.Update(r.Context(), accountID, accounts.UpdateAccount{
 				AutoCheckin: input.AutoCheckin, CheckinTime: input.CheckinTime,
 				Name: input.Name, Enabled: input.Enabled, MaxInFlight: input.MaxInFlight, Priority: input.Priority,
-				CreditFloor:      input.CreditFloor,
-				PercentFloor:     input.PercentFloor,
-				SetCreditFloor:   hasJSONField(raw, "credit_floor"),
-				SetPercentFloor:  hasJSONField(raw, "percent_floor"),
-				DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown, WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
+				CreditFloor:     input.CreditFloor,
+				PercentFloor:    input.PercentFloor,
+				SetCreditFloor:  hasJSONField(raw, "credit_floor"),
+				SetPercentFloor: hasJSONField(raw, "percent_floor"),
+				NoCooldown:      input.NoCooldown,
+				AvailableStart:  input.AvailableStart, AvailableEnd: input.AvailableEnd,
+				AvailableTimezone: input.AvailableTimezone, AvailableDays: input.AvailableDays,
+				SetAvailableWindow: hasJSONField(raw, "available_start") || hasJSONField(raw, "available_end") ||
+					hasJSONField(raw, "available_timezone") || hasJSONField(raw, "available_days"),
+				WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin,
 				WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
-				ModelAliases: input.ModelAliases, EnabledModels: input.EnabledModels, SetModelRouting: input.SetModelRouting,
+				EnabledModels: input.EnabledModels, SetModelRouting: input.SetModelRouting,
 			})
 			if err != nil {
 				writeErr(w, http.StatusBadRequest, "account_update_failed", err.Error())
@@ -324,28 +339,31 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 		} else {
 			payload["credential"] = json.RawMessage(exported.Credential)
 		}
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, payload)
 		return
 	}
 	var callbackURL, loginMethod, loginStartURL string
-	if action == "login/device" || action == "login/callback" {
-		var input struct {
-			CallbackURL string `json:"callback_url"`
-			LoginMethod string `json:"login_method"`
-			StartURL    string `json:"start_url"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes)).Decode(&input); err != nil && err != io.EOF {
-			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-		callbackURL = input.CallbackURL
-		loginMethod = input.LoginMethod
-		loginStartURL = input.StartURL
-	}
-	body, err := io.ReadAll(r.Body)
+	body, err := readConsoleBody(w, r, maxConsoleBodyBytes)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeConsoleBodyError(w, err)
 		return
+	}
+	if action == "login/device" || action == "login/callback" {
+		if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
+			var input struct {
+				CallbackURL string `json:"callback_url"`
+				LoginMethod string `json:"login_method"`
+				StartURL    string `json:"start_url"`
+			}
+			if err := json.Unmarshal(trimmed, &input); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			callbackURL = input.CallbackURL
+			loginMethod = input.LoginMethod
+			loginStartURL = input.StartURL
+		}
 	}
 	result, err := h.Control.Accounts.Admin(r.Context(), control.AccountAdminAction{
 		AccountID: accountID, Action: action, Method: r.Method, ContentType: r.Header.Get("Content-Type"), Body: body, CallbackURL: callbackURL, LoginMethod: loginMethod, LoginStartURL: loginStartURL,
@@ -376,15 +394,34 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 	case "login_complete":
 		writeJSON(w, http.StatusOK, map[string]any{"login": map[string]any{"status": result.LoginStatus, "message": result.LoginMsg}})
 	case "worker":
-		for key, values := range result.Worker.Header {
-			for _, value := range values {
-				w.Header().Add(key, value)
-			}
-		}
+		copyWorkerResponseHeaders(w.Header(), result.Worker.Header)
 		w.WriteHeader(result.Worker.Status)
 		_, _ = w.Write(result.Worker.Body)
 	default:
 		writeErr(w, http.StatusNotFound, "not_found", "unknown account action")
+	}
+}
+
+// copyWorkerResponseHeaders forwards only safe response headers from a
+// child-process worker admin reply. Hop-by-hop headers, Content-Length, Date
+// and Set-Cookie are dropped so a worker cannot desync or inject console
+// cookies through the authenticated console proxy.
+func copyWorkerResponseHeaders(dst, src http.Header) {
+	for key, values := range src {
+		canonical := http.CanonicalHeaderKey(key)
+		switch canonical {
+		case "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade", "Content-Length", "Set-Cookie", "Date":
+			continue
+		}
+		if canonical != "Content-Type" && canonical != "Retry-After" && canonical != "Cache-Control" && !strings.HasPrefix(canonical, "X-") {
+			continue
+		}
+		for _, value := range values {
+			if strings.ContainsAny(value, "\r\n") {
+				continue
+			}
+			dst.Add(canonical, value)
+		}
 	}
 }
 

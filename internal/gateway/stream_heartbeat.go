@@ -139,8 +139,9 @@ func newStreamHeartbeatWith(w http.ResponseWriter, after, interval time.Duration
 
 // Arm starts the early-commit timer. setHeaders runs just before WriteHeader so
 // the committed response still carries the SSE content type and cache
-// directives.
-func (h *streamHeartbeat) Arm(setHeaders func()) {
+// directives. onCommitted runs after WriteHeader+Flush so failover guards see
+// headers only once they are on the wire (may be nil).
+func (h *streamHeartbeat) Arm(setHeaders, onCommitted func()) {
 	if h == nil {
 		return
 	}
@@ -164,6 +165,11 @@ func (h *streamHeartbeat) Arm(setHeaders func()) {
 		setHeaders()
 		h.w.WriteHeader(http.StatusOK)
 		h.flusher.Flush()
+		// Mark committed before releasing writeMu so failover guards cannot
+		// observe flushed identity headers while headersCommitted is still false.
+		if onCommitted != nil {
+			onCommitted()
+		}
 		h.writeMu.Unlock()
 
 		h.mu.Lock()

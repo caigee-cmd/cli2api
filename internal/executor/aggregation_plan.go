@@ -28,6 +28,11 @@ type AggregatePlan struct {
 	// The outer strategy orders seats; a group seat keeps its own strategy.
 	// Nil means the flat member list is the whole route.
 	Seats []accounts.RouteSeat
+	// lockSeatGroup restricts a flat (Seats==nil) route to one canvas seat
+	// card when failover is disabled. Zero means no lock. It is set only on
+	// the top-level prepared plan; seat child plans leave it zero so the
+	// locked card can still schedule across its own accounts.
+	lockSeatGroup int
 	// byProvider is a prebuilt index so resolver lookup is O(1) per item
 	// instead of scanning all members for every account (O(N*M)).
 	byProvider map[string][]accounts.AggregationMember
@@ -50,6 +55,30 @@ func NewAggregatePlan(agg accounts.Aggregation) *AggregatePlan {
 		plan.byProvider[key] = append(plan.byProvider[key], member)
 	}
 	return plan
+}
+
+// EnableStrictSeatLock makes a failover-disabled top-level plan stay on its
+// first canvas seat card during flat Pool.PickRoute selection. It is a
+// no-op for failover-enabled plans, nested-seat plans (pickSeats already
+// truncates to the first ordered seat), and legacy member lists that carry
+// no compile-time seat groups.
+func (p *AggregatePlan) EnableStrictSeatLock() {
+	if p == nil || p.AllowFallbacks || len(p.Seats) > 0 {
+		return
+	}
+	for _, member := range p.Members {
+		if member.SeatGroup > 0 {
+			p.lockSeatGroup = member.SeatGroup
+			return
+		}
+	}
+}
+
+// StrictFirstSeatLocked reports whether the plan is locked to its first
+// canvas seat card. The console preview uses it to label seats that will not
+// be tried.
+func (p *AggregatePlan) StrictFirstSeatLocked() bool {
+	return p != nil && p.lockSeatGroup > 0
 }
 
 // aggregateMemberProvider gives the same provider family for stored legacy

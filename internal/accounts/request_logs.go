@@ -20,6 +20,12 @@ const (
 	AttemptStatusOK       = "ok"
 	AttemptStatusError    = "error"
 	AttemptStatusFailover = "failover"
+
+	// RequestErrorCodeGatewayRestart marks an in-flight request abandoned by a
+	// process restart/replacement. Startup reconciliation writes this terminal
+	// reason so open rows from the previous process do not linger forever.
+	RequestErrorCodeGatewayRestart    = "gateway_restart"
+	RequestErrorMessageGatewayRestart = "gateway restarted before request completed"
 )
 
 var ErrRequestLogNotFound = errors.New("request log not found")

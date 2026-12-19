@@ -34,6 +34,13 @@ type AccountStore interface {
 	Create(ctx context.Context, input CreateAccount) (Account, error)
 	Get(ctx context.Context, id string) (Account, error)
 	List(ctx context.Context) ([]Account, error)
+	// CountAccounts returns the number of account rows without loading quota or
+	// credential blobs. Hot console paths use it instead of List for headcounts.
+	CountAccounts(ctx context.Context) (int, error)
+	// ListLiveMeta returns id/name/provider/enabled/max_inflight only. /api/live
+	// polls this instead of List so quota JSON and routing tables stay off the
+	// hot path.
+	ListLiveMeta(ctx context.Context) ([]LiveAccountMeta, error)
 	// ListRaw returns the stored account rows without overlaying provider
 	// policies. Console code uses it to compare the old effective policy with a
 	// new one; runtime and account views must keep using List/Get.

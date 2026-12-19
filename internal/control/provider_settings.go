@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -14,11 +15,34 @@ import (
 
 // ProviderSettings keeps the console's provider-wide routing and limit
 // settings. The JSON secret is the source of truth for floors, prompt
-// handling, aliases, enabled models, and check-in time. Account rows keep
-// identity, scheduling, and an optional proxy override. Store.Get/List overlay
-// the policy, leaving a non-empty account proxy in place.
+// handling, enabled models, and check-in time. Account rows keep identity,
+// scheduling, and an optional proxy override. Store.Get/List overlay the
+// policy, leaving a non-empty account proxy in place.
 type ProviderSettings struct {
 	runtime Runtime
+
+	// locksMu guards locks, a per-provider-region mutex table. Update performs
+	// a read-modify-write across several store calls plus live SyncAccount
+	// application; two console PATCHes for the same provider must not interleave
+	// or one can save a stale proxy/policy and apply syncs out of order.
+	locksMu sync.Mutex
+	locks   map[string]*sync.Mutex
+}
+
+// lockProvider returns the mutex serializing updates for one provider region.
+func (p *ProviderSettings) lockProvider(provider, region string) *sync.Mutex {
+	key := accounts.ProviderPolicyKey(provider, region)
+	p.locksMu.Lock()
+	defer p.locksMu.Unlock()
+	if p.locks == nil {
+		p.locks = map[string]*sync.Mutex{}
+	}
+	lock := p.locks[key]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		p.locks[key] = lock
+	}
+	return lock
 }
 
 func NewProviderSettings(runtime Runtime) *ProviderSettings {
@@ -63,8 +87,8 @@ func (p *ProviderSettings) List(ctx context.Context) ([]accounts.ProviderPolicy,
 			if !ok {
 				// No policy has been saved yet (for example a provider with no
 				// accounts). Seed the form from the oldest account so the first
-				// save is a migration, then union routing across the same provider
-				// region to avoid silently dropping aliases or model access from
+				// save is a migration, then union enabled models across the same
+				// provider region to avoid silently dropping model access from
 				// younger accounts.
 				policy = providerPolicySeed(descriptor.ID, region.ID, accountsByKey[key])
 			}
@@ -169,13 +193,13 @@ func providerPolicySeed(provider, region string, group []accounts.Account) accou
 	if len(group) == 0 {
 		return policy
 	}
-	first := group[0]
+	// Same-second creates can reorder under ORDER BY created_at, id when IDs
+	// are random; always seed from the oldest account for a stable migration.
+	ordered := accountsOldestFirst(group)
+	first := ordered[0]
 	policy.CreditFloor = copyFloat(first.CreditFloor)
 	policy.PercentFloor = copyFloat(first.PercentFloor)
-	drop := first.DropSystemPrompt
-	policy.DropSystemPrompt = &drop
-	policy.ProxyURL = providerBaseProxy(accounts.ProviderPolicy{}, false, group, provider, region)
-	policy.ModelAliases = mergeProviderAliases(group)
+	policy.ProxyURL = providerBaseProxy(accounts.ProviderPolicy{}, false, ordered, provider, region)
 	policy.EnabledModels = mergeProviderModels(group)
 	policy.ModelsRestricted = len(policy.EnabledModels) > 0
 	policy.CheckinTime = first.CheckinTime
@@ -185,19 +209,15 @@ func providerPolicySeed(provider, region string, group []accounts.Account) accou
 	return policy
 }
 
-func mergeProviderAliases(group []accounts.Account) map[string]string {
-	merged := map[string]string{}
-	for _, account := range group {
-		for alias, model := range account.ModelAliases {
-			if _, exists := merged[alias]; !exists {
-				merged[alias] = model
-			}
+func accountsOldestFirst(group []accounts.Account) []accounts.Account {
+	out := append([]accounts.Account(nil), group...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
 		}
-	}
-	if len(merged) == 0 {
-		return nil
-	}
-	return merged
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 func mergeProviderModels(group []accounts.Account) []string {
@@ -232,9 +252,10 @@ func providerBaseProxy(existing accounts.ProviderPolicy, found bool, all []accou
 		return existing.ProxyURL
 	}
 	// First save migrates the existing account values; the form was seeded from
-	// an account whose proxy may have been redacted by List. Prefer the first
-	// non-empty account proxy so a younger account's configuration is not lost.
-	for _, account := range all {
+	// an account whose proxy may have been redacted by List. Prefer the oldest
+	// non-empty account proxy so SeedMissing / Reconcile stay deterministic
+	// when several accounts share a provider region and created_at ties.
+	for _, account := range accountsOldestFirst(all) {
 		if account.Provider == provider && account.ProviderRegion == region && account.ProxyURL != "" {
 			return account.ProxyURL
 		}
@@ -243,10 +264,6 @@ func providerBaseProxy(existing accounts.ProviderPolicy, found bool, all []accou
 }
 
 func (p *ProviderSettings) ensureDefaults(ctx context.Context, policy *accounts.ProviderPolicy) {
-	if policy.DropSystemPrompt == nil {
-		drop := accounts.DefaultDropSystemPrompt(policy.Provider, nil)
-		policy.DropSystemPrompt = &drop
-	}
 	if policy.CheckinTime == "" {
 		if _, supported := providers.CheckinFor(policy.Provider, policy.Region); supported {
 			if value, err := accounts.CheckinTimeDefault(ctx, p.store(), policy.Provider); err == nil {
@@ -265,6 +282,9 @@ func (p *ProviderSettings) Update(ctx context.Context, input accounts.ProviderPo
 	if err != nil {
 		return accounts.ProviderPolicy{}, err
 	}
+	lock := p.lockProvider(policy.Provider, policy.Region)
+	lock.Lock()
+	defer lock.Unlock()
 	store := p.store()
 	existing, found, err := store.GetProviderPolicy(ctx, policy.Provider, policy.Region)
 	if err != nil {
@@ -311,20 +331,12 @@ func (p *ProviderSettings) Update(ctx context.Context, input accounts.ProviderPo
 }
 
 // providerPolicyAllowsModel applies a provider's enabled-model list to one
-// member. An empty list means the provider is unrestricted. A configured
-// alias stays allowed when its target is unchecked; a direct request for
-// that target does not.
+// member. An empty list means the provider is unrestricted.
 func providerPolicyAllowsModel(policy accounts.ProviderPolicy, model string) bool {
 	if len(policy.EnabledModels) == 0 {
 		return true
 	}
 	key := modelAllowKey(model)
-	if target := policy.ModelAliases[key]; target != "" {
-		target = modelAllowKey(target)
-		if target != "" && target != "auto" && target != key {
-			return true
-		}
-	}
 	for _, enabled := range policy.EnabledModels {
 		if modelAllowKey(enabled) == key {
 			return true
@@ -464,7 +476,6 @@ func validateAggregationMember(
 func copyPolicy(policy accounts.ProviderPolicy) accounts.ProviderPolicy {
 	policy.CreditFloor = copyFloat(policy.CreditFloor)
 	policy.PercentFloor = copyFloat(policy.PercentFloor)
-	policy.ModelAliases = copyAliases(policy.ModelAliases)
 	policy.EnabledModels = copyStrings(policy.EnabledModels)
 	return policy
 }
@@ -475,17 +486,6 @@ func copyFloat(value *float64) *float64 {
 	}
 	copied := *value
 	return &copied
-}
-
-func copyAliases(value map[string]string) map[string]string {
-	if len(value) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(value))
-	for key, item := range value {
-		out[key] = item
-	}
-	return out
 }
 
 func copyStrings(value []string) []string {

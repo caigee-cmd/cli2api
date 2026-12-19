@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -21,6 +22,19 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	upstream, model, level, err := c.doChat(ctx, accountID, req, true)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
+	}
+	// Anthropic client entry + Anthropic upstream: return Messages SSE as-is so
+	// the gateway can native-relay (single hop). OpenAI/Responses clients still
+	// get one Anthropic→OpenAI conversion here.
+	if req.Protocol == translate.ClientProtocolAnthropic {
+		if upstream.Header == nil {
+			upstream.Header = http.Header{}
+		}
+		upstream.Header.Set(translate.HeaderStreamFormat, translate.StreamFormatAnthropic)
+		if !strings.Contains(strings.ToLower(upstream.Header.Get("Content-Type")), "text/event-stream") {
+			upstream.Header.Set("Content-Type", "text/event-stream")
+		}
+		return upstream, providers.ResolvedChat{ReasoningLevel: level}, nil
 	}
 	pr, pw := io.Pipe()
 	go func() {
@@ -44,6 +58,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	upstream = providers.CollectedBody(upstream, c.streamIdleTimeout)
 	defer upstream.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(upstream.Body, 8<<20))
 	if err != nil {
@@ -53,7 +68,6 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	outcome.UsageSource = "upstream"
 	outcome.ReasoningLevel = level
 	return outcome, nil
 }
@@ -99,7 +113,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 		reqHTTP.Header.Set("X-Mavis-Agent-Id", AgentID)
 		_, zoneOffset := time.Now().Zone()
 		reqHTTP.Header.Set("X-Mavis-Timezone-Offset", fmt.Sprintf("%d", -zoneOffset))
-		reqHTTP.Header.Set("X-Mavis-Session-Id", randomUUID())
+		reqHTTP.Header.Set("X-Mavis-Session-Id", sessionHeader(ctx, accountID))
 		return reqHTTP, nil
 	}
 	client, err := c.httpClient(ctx, accountID)
@@ -123,7 +137,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 		if Classify(resp.StatusCode, string(payload)).Kind == accounts.KindModelNotAvailable {
 			return nil, "", "", newProviderError(resp.StatusCode, string(payload))
 		}
-		refreshed, refreshErr := c.forceRefresh(ctx, accountID)
+		refreshed, refreshErr := c.forceRefresh(ctx, accountID, credential.AccessToken)
 		if refreshErr != nil {
 			return nil, "", "", refreshErr
 		}
@@ -201,10 +215,8 @@ func relayStream(dst io.Writer, src io.Reader, model string) error {
 			}
 		}
 		if done {
+			// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 			finish = decoder.finish
-			if finish == "" {
-				finish = "stop"
-			}
 			return true, nil
 		}
 		return false, nil
@@ -212,9 +224,7 @@ func relayStream(dst io.Writer, src io.Reader, model string) error {
 	if err != nil && err != io.EOF {
 		return err
 	}
-	if finish == "" {
-		finish = "stop"
-	}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 	if err := emit(map[string]any{}, finish, decoder.usageMap()); err != nil {
 		return err
 	}
@@ -235,7 +245,7 @@ func parseNonStream(raw []byte, model string) (providers.ChatOutcome, error) {
 			Name     string          `json:"name"`
 			Input    json.RawMessage `json:"input"`
 		} `json:"content"`
-		Usage struct {
+		Usage *struct {
 			InputTokens          int `json:"input_tokens"`
 			OutputTokens         int `json:"output_tokens"`
 			CacheReadInputTokens int `json:"cache_read_input_tokens"`
@@ -269,17 +279,51 @@ func parseNonStream(raw []byte, model string) (providers.ChatOutcome, error) {
 		outcome.ToolCalls = encoded
 		outcome.FinishReason = "tool_calls"
 	}
-	outcome.PromptTokens = payload.Usage.InputTokens
-	outcome.CompletionTokens = payload.Usage.OutputTokens
-	if payload.Usage.CacheReadInputTokens > 0 {
-		value := payload.Usage.CacheReadInputTokens
-		outcome.CacheReadTokens = &value
-	}
-	if payload.Usage.CacheCreationTokens > 0 {
-		value := payload.Usage.CacheCreationTokens
-		outcome.CacheWriteTokens = &value
+	if payload.Usage != nil {
+		// Pass-through: only label usage.source when upstream actually sent usage.
+		outcome.UsageSource = "upstream"
+		outcome.PromptTokens = payload.Usage.InputTokens
+		outcome.CompletionTokens = payload.Usage.OutputTokens
+		if payload.Usage.CacheReadInputTokens > 0 {
+			value := payload.Usage.CacheReadInputTokens
+			outcome.CacheReadTokens = &value
+		}
+		if payload.Usage.CacheCreationTokens > 0 {
+			value := payload.Usage.CacheCreationTokens
+			outcome.CacheWriteTokens = &value
+		}
 	}
 	return outcome, nil
+}
+
+// sessionHeader returns a stable MiniMax session id for one account + gateway
+// conversation so prompt-cache prefixes stay warm across turns. Without a
+// conversation key (one-shot probes) it falls back to a fresh UUID.
+func sessionHeader(ctx context.Context, accountID string) string {
+	if id := sessionIDFor(accountID, providers.ConversationFromContext(ctx)); id != "" {
+		return id
+	}
+	return randomUUID()
+}
+
+// sessionIDFor derives X-Mavis-Session-Id the way Qoder keys COSY: one stable
+// UUID per account+conversation. Minting a new id every request forces cache
+// misses on repeated Claude Code / MiniMax Code prefixes.
+func sessionIDFor(accountID, session string) string {
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return ""
+	}
+	owner := strings.TrimSpace(accountID)
+	if owner == "" {
+		owner = "anon"
+	}
+	sum := sha256.Sum256([]byte("minimaxcode-session|" + owner + "|" + session))
+	raw := sum[:16]
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	encoded := hex.EncodeToString(raw)
+	return encoded[0:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:32]
 }
 
 func randomUUID() string {
@@ -293,5 +337,3 @@ func randomHex(size int) string {
 	_, _ = rand.Read(buf)
 	return hex.EncodeToString(buf)
 }
-
-var _ = strings.TrimSpace

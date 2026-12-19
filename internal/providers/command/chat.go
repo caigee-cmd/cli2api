@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -34,10 +35,11 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	resp, err := c.doGenerate(ctx, client, credential, req, model)
+	resp, err := c.doGenerate(ctx, accountID, client, credential, req, model)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -63,7 +65,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	resp, err := c.doGenerate(ctx, client, credential, req, model)
+	resp, err := c.doGenerate(ctx, accountID, client, credential, req, model)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -76,7 +78,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	return streamResp, providers.ResolvedChat{}, nil
 }
 
-func (c *Client) doGenerate(ctx context.Context, client *http.Client, credential Credential, req translate.ChatRequest, model string) (*http.Response, error) {
+func (c *Client) doGenerate(ctx context.Context, accountID string, client *http.Client, credential Credential, req translate.ChatRequest, model string) (*http.Response, error) {
 	payload, err := buildGenerateRequest(req, model)
 	if err != nil {
 		return nil, err
@@ -90,7 +92,7 @@ func (c *Client) doGenerate(ctx context.Context, client *http.Client, credential
 	httpReq.Header.Set("Accept", "application/x-ndjson")
 	httpReq.Header.Set("x-cli-environment", CLIEnvironment)
 	httpReq.Header.Set("x-command-code-version", c.cliVersion())
-	httpReq.Header.Set("x-session-id", newSessionID())
+	httpReq.Header.Set("x-session-id", sessionIDFor(accountID, providers.ConversationFromContext(ctx)))
 	// Identity headers the official CLI sends on the generate request itself.
 	// Only documented, per-request values belong here: no background calls and no
 	// synthesised device profile.
@@ -104,6 +106,22 @@ func (c *Client) doGenerate(ctx context.Context, client *http.Client, credential
 		httpReq.Header.Set("x-cmd-zdr", "1")
 	}
 	return client.Do(httpReq)
+}
+
+// sessionIDFor derives a stable x-session-id for one account and gateway
+// conversation so multi-turn prefixes can share a Command cache lane. Without
+// a conversation key, mint a one-shot id (probes / one-offs).
+func sessionIDFor(accountID, session string) string {
+	session = strings.TrimSpace(session)
+	if session == "" {
+		return newSessionID()
+	}
+	owner := strings.TrimSpace(accountID)
+	if owner == "" {
+		owner = "command"
+	}
+	sum := sha256.Sum256([]byte("command-session|" + owner + "|" + session))
+	return hex.EncodeToString(sum[:16])
 }
 
 // resolveModel normalizes the requested model to a catalog id. The executor has
@@ -121,11 +139,10 @@ func resolveModel(model string) (string, error) {
 
 // toolCallState accumulates one streamed tool call keyed by its gateway id.
 type toolCallState struct {
-	index   int
-	id      string
-	name    string
-	args    strings.Builder
-	started bool
+	index int
+	id    string
+	name  string
+	args  strings.Builder
 }
 
 // aggregate collects a full NDJSON response into a non-stream outcome.
@@ -138,13 +155,15 @@ type aggregate struct {
 	outputTokens     int
 	cacheReadTokens  int
 	finishReason     string
+	sawUsage         bool
 	sawTerminalEvent bool
 	sawError         error
 	stats            streamStats
 }
 
 func newAggregate() *aggregate {
-	return &aggregate{tools: map[string]*toolCallState{}, finishReason: "stop"}
+	// Pass-through: leave finish empty until a terminal event reports one.
+	return &aggregate{tools: map[string]*toolCallState{}}
 }
 
 func (a *aggregate) apply(event generateEvent) {
@@ -190,6 +209,7 @@ func (a *aggregate) toolEvent(event generateEvent) {
 func (a *aggregate) terminal(event generateEvent) {
 	a.sawTerminalEvent = true
 	if usage := event.usage(); usage != nil {
+		a.sawUsage = true
 		a.inputTokens = usage.InputTokens
 		a.outputTokens = usage.OutputTokens
 		a.cacheReadTokens = usage.cacheReadTokens()
@@ -245,17 +265,20 @@ func aggregateResponse(body io.Reader, model string) (providers.ChatOutcome, err
 
 func outcomeFromAggregate(agg *aggregate, model string) providers.ChatOutcome {
 	out := providers.ChatOutcome{
-		Model:            model,
-		Content:          agg.content.String(),
-		Reasoning:        agg.reasoning.String(),
-		FinishReason:     normalizeFinishReason(agg.finishReason, len(agg.toolOrder) > 0),
-		PromptTokens:     agg.inputTokens,
-		CompletionTokens: agg.outputTokens,
-		UsageSource:      "upstream",
+		Model:        model,
+		Content:      agg.content.String(),
+		Reasoning:    agg.reasoning.String(),
+		FinishReason: normalizeFinishReason(agg.finishReason, len(agg.toolOrder) > 0),
 	}
-	if agg.cacheReadTokens > 0 {
-		cacheRead := agg.cacheReadTokens
-		out.CacheReadTokens = &cacheRead
+	if agg.sawUsage {
+		// Pass-through: only label usage.source when upstream actually sent usage.
+		out.UsageSource = "upstream"
+		out.PromptTokens = agg.inputTokens
+		out.CompletionTokens = agg.outputTokens
+		if agg.cacheReadTokens > 0 {
+			cacheRead := agg.cacheReadTokens
+			out.CacheReadTokens = &cacheRead
+		}
 	}
 	if calls := agg.toolCalls(); len(calls) > 0 {
 		raw, _ := json.Marshal(calls)
@@ -272,11 +295,17 @@ func normalizeFinishReason(reason string, hasToolCalls bool) string {
 		return "length"
 	case "tool-calls", "tool_calls", "tool_use", "tool-use":
 		return "tool_calls"
+	case "stop":
+		if hasToolCalls {
+			return "tool_calls"
+		}
+		return "stop"
 	}
 	if hasToolCalls {
 		return "tool_calls"
 	}
-	return "stop"
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
+	return ""
 }
 
 func fullToolInput(event generateEvent) string {

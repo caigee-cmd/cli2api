@@ -3,7 +3,9 @@ package control
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -12,6 +14,7 @@ import (
 
 type providerTestRuntime struct {
 	store accounts.AccountStore
+	mu    sync.Mutex
 	syncs []providerSync
 }
 
@@ -24,7 +27,9 @@ func (r *providerTestRuntime) StartAccount(context.Context, accounts.Account) er
 func (r *providerTestRuntime) StopAccount(string) error                             { return nil }
 func (r *providerTestRuntime) RemoveAccount(string) error                           { return nil }
 func (r *providerTestRuntime) SyncAccount(_ context.Context, before, after accounts.Account) error {
+	r.mu.Lock()
 	r.syncs = append(r.syncs, providerSync{before: before, after: after})
+	r.mu.Unlock()
 	return nil
 }
 func (r *providerTestRuntime) AccountView(context.Context, string) (accounts.AccountView, error) {
@@ -68,15 +73,12 @@ func TestProviderSettingsPolicyIsEffectiveWithoutAccountWriteback(t *testing.T) 
 
 	first, err := st.Create(context.Background(), accounts.CreateAccount{
 		Name: "first", Provider: "trae", Region: "cn",
-		ProxyURL:      "http://user:secret@example.test:8080",
-		ModelAliases:  map[string]string{"alias-one": "trae-model-one"},
-		EnabledModels: []string{"trae-model-one"},
+		ProxyURL: "http://user:secret@example.test:8080",
 	})
 	if err != nil {
 		t.Fatalf("create first: %v", err)
 	}
 	if err := st.Update(context.Background(), first.ID, accounts.UpdateAccount{
-		ModelAliases:    map[string]string{"alias-one": "trae-model-one"},
 		EnabledModels:   []string{"trae-model-one"},
 		SetModelRouting: true,
 	}); err != nil {
@@ -128,7 +130,7 @@ func TestProviderSettingsPolicyIsEffectiveWithoutAccountWriteback(t *testing.T) 
 	}
 	if synced.after.CreditFloor == nil || *synced.after.CreditFloor != 12 ||
 		synced.after.CheckinTime != "10:30" ||
-		synced.after.ModelAliases["alias-one"] != "trae-model-one" {
+		len(synced.after.EnabledModels) != 1 || synced.after.EnabledModels[0] != "trae-model-one" {
 		t.Fatalf("sync after state should be the effective policy: %#v", synced.after)
 	}
 
@@ -142,7 +144,7 @@ func TestProviderSettingsPolicyIsEffectiveWithoutAccountWriteback(t *testing.T) 
 		!sameOptionalFloat(firstRaw.CreditFloor, firstBefore.CreditFloor) ||
 		!sameOptionalFloat(firstRaw.PercentFloor, firstBefore.PercentFloor) ||
 		firstRaw.CheckinTime != firstBefore.CheckinTime ||
-		firstRaw.ModelAliases["alias-one"] != "trae-model-one" {
+		len(firstRaw.EnabledModels) != 1 || firstRaw.EnabledModels[0] != "trae-model-one" {
 		t.Fatalf("provider save wrote account row: before=%#v after=%#v", firstBefore, firstRaw)
 	}
 
@@ -162,8 +164,7 @@ func TestProviderSettingsPolicyIsEffectiveWithoutAccountWriteback(t *testing.T) 
 
 	second, err := st.Create(context.Background(), accounts.CreateAccount{
 		Name: "second", Provider: "trae", Region: "cn",
-		ProxyURL:     "direct",
-		ModelAliases: map[string]string{"old": "old-model"},
+		ProxyURL: "direct",
 	})
 	if err != nil {
 		t.Fatalf("create second: %v", err)
@@ -174,7 +175,7 @@ func TestProviderSettingsPolicyIsEffectiveWithoutAccountWriteback(t *testing.T) 
 	}
 	secondRaw := findAccount(secondRawList, second.ID)
 	if secondRaw.ProxyURL != "direct" || secondRaw.CreditFloor != nil || secondRaw.CheckinTime != "" ||
-		len(secondRaw.ModelAliases) != 0 || len(secondRaw.EnabledModels) != 0 {
+		len(secondRaw.EnabledModels) != 0 {
 		t.Fatalf("new account persisted provider-owned fields: %#v", secondRaw)
 	}
 	secondAfter, err := st.Get(context.Background(), second.ID)
@@ -187,8 +188,8 @@ func TestProviderSettingsPolicyIsEffectiveWithoutAccountWriteback(t *testing.T) 
 	if secondAfter.CheckinTime != "10:30" {
 		t.Fatalf("second account check-in time not effective: %q", secondAfter.CheckinTime)
 	}
-	if secondAfter.ModelAliases["alias-one"] != "trae-model-one" || len(secondAfter.ModelAliases) != 1 {
-		t.Fatalf("second account routing did not inherit effective provider policy: %#v", secondAfter.ModelAliases)
+	if len(secondAfter.EnabledModels) != 1 || secondAfter.EnabledModels[0] != "trae-model-one" {
+		t.Fatalf("second account routing did not inherit effective provider policy: %#v", secondAfter.EnabledModels)
 	}
 }
 
@@ -199,19 +200,16 @@ func TestProviderSettingsSeedMissingMigratesExistingGroup(t *testing.T) {
 	}
 	defer st.Close()
 
-	drop := false
 	account, err := st.Create(context.Background(), accounts.CreateAccount{
 		Name: "existing", Provider: "trae", Region: "cn",
-		CreditFloor:      floatPtr(5),
-		PercentFloor:     floatPtr(10),
-		ProxyURL:         "http://user:secret@example.test:8080",
-		DropSystemPrompt: &drop,
+		CreditFloor:  floatPtr(5),
+		PercentFloor: floatPtr(10),
+		ProxyURL:     "http://user:secret@example.test:8080",
 	})
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	if err := st.Update(context.Background(), account.ID, accounts.UpdateAccount{
-		ModelAliases:    map[string]string{"fast": "trae-fast"},
 		EnabledModels:   []string{"trae-fast"},
 		SetModelRouting: true,
 	}); err != nil {
@@ -233,8 +231,6 @@ func TestProviderSettingsSeedMissingMigratesExistingGroup(t *testing.T) {
 	if policy.CreditFloor == nil || *policy.CreditFloor != 5 ||
 		policy.PercentFloor == nil || *policy.PercentFloor != 10 ||
 		policy.ProxyURL != "http://user:secret@example.test:8080" ||
-		policy.DropSystemPrompt == nil || *policy.DropSystemPrompt ||
-		policy.ModelAliases["fast"] != "trae-fast" ||
 		len(policy.EnabledModels) != 1 || policy.EnabledModels[0] != "trae-fast" {
 		t.Fatalf("unexpected seeded policy: %#v", policy)
 	}
@@ -247,9 +243,8 @@ func TestProviderSettingsSeedMissingMigratesExistingGroup(t *testing.T) {
 	if after.ProxyURL != before.ProxyURL ||
 		!sameOptionalFloat(after.CreditFloor, before.CreditFloor) ||
 		!sameOptionalFloat(after.PercentFloor, before.PercentFloor) ||
-		after.DropSystemPrompt != before.DropSystemPrompt ||
 		after.CheckinTime != before.CheckinTime ||
-		after.ModelAliases["fast"] != "trae-fast" {
+		len(after.EnabledModels) != 1 || after.EnabledModels[0] != "trae-fast" {
 		t.Fatalf("seeding rewrote account row: before=%#v after=%#v", before, after)
 	}
 
@@ -259,7 +254,7 @@ func TestProviderSettingsSeedMissingMigratesExistingGroup(t *testing.T) {
 	}
 	if effective.CreditFloor == nil || *effective.CreditFloor != 5 ||
 		effective.ProxyURL != "http://user:secret@example.test:8080" ||
-		effective.ModelAliases["fast"] != "trae-fast" {
+		len(effective.EnabledModels) != 1 || effective.EnabledModels[0] != "trae-fast" {
 		t.Fatalf("account did not read seeded provider policy: %#v", effective)
 	}
 }
@@ -278,6 +273,9 @@ func TestReconcileAccountProxyOverridesRunsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Seed picks the oldest account; same-second creates can tie on created_at
+	// when IDs are random, so separate the timestamps.
+	time.Sleep(2 * time.Millisecond)
 	distinct, err := st.Create(ctx, accounts.CreateAccount{
 		Name: "distinct", Provider: "trae", Region: "cn", Enabled: false,
 		ProxyURL: "http://distinct.example:9090",
@@ -285,6 +283,7 @@ func TestReconcileAccountProxyOverridesRunsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(2 * time.Millisecond)
 	inherited, err := st.Create(ctx, accounts.CreateAccount{
 		Name: "inherited", Provider: "trae", Region: "cn", Enabled: false,
 	})
@@ -425,7 +424,6 @@ func TestValidateAggregationMembersHonorsProviderPolicy(t *testing.T) {
 	if _, err := ps.Update(ctx, accounts.ProviderPolicy{
 		Provider: "qoder", Region: "cn",
 		EnabledModels: []string{"deepseek-flash", "glm-5.3-flash"},
-		ModelAliases:  map[string]string{"fast": "deepseek-flash"},
 	}); err != nil {
 		t.Fatalf("save policy: %v", err)
 	}
@@ -436,7 +434,6 @@ func TestValidateAggregationMembersHonorsProviderPolicy(t *testing.T) {
 	for _, member := range []accounts.AggregationMember{
 		{Provider: "qoder", Region: "cn", Model: "deepseek-flash"},
 		{Provider: "qoder", Region: "cn", Model: "GLM-5.3-Flash"},
-		{Provider: "qoder", Region: "cn", Model: "fast"},
 		{Provider: "qoder", Model: "deepseek-flash"},
 		{Provider: "qoder", Region: "cn", Model: "deepseek-flash", AccountID: account.ID},
 	} {

@@ -7,12 +7,13 @@ import (
 	"encoding/json"
 	"log"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/route"
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -41,8 +42,11 @@ type CatalogPreparer interface {
 // AggregationResolver resolves a logical model ID to a read-only snapshot of
 // its provider/model members. Implemented by control.Aggregations and injected
 // by the gateway. The executor never imports control directly.
+// allowedGrants is the caller's API key grant list (e.g. "workbuddy:cn");
+// nil/empty means no member filtering. Region-scoped entries must drop
+// out-of-region members, not collapse to a family-only allow map.
 type AggregationResolver interface {
-	Resolve(ctx context.Context, id string, allowedProviders map[string]bool) (accounts.Aggregation, error)
+	Resolve(ctx context.Context, id string, allowedGrants []string) (accounts.Aggregation, error)
 }
 
 // AggregationCatalog is implemented by the control facade. Prepare uses it to
@@ -75,9 +79,8 @@ type PrepareInput struct {
 	SessionHeader     string
 	ConversationID    string
 	CrossProviderPool bool
-	// ModelAggregation lets a key call provider-neutral names even when the
-	// cross-provider pool setting is off: account-defined aliases or logical
-	// models configured in the model pool.
+	// ModelAggregation lets a key call logical model-pool IDs even when the
+	// cross-provider pool setting is off.
 	ModelAggregation bool
 	Now              time.Time
 	NewRequestID     func() string
@@ -116,9 +119,9 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	// Resolve a logical aggregation model into an immutable per-request plan.
 	// This happens once, before any Pool lock, and the plan is carried in the
 	// context so routing uses a stable snapshot (no DB/facade access under lock,
-	// no cross-request mutable state). An aggregation key accepts both its
-	// provider-neutral account aliases and the logical models configured in the
-	// model pool, so the plan must exist before the key contract is checked.
+	// no cross-request mutable state). An aggregation key accepts only logical
+	// models from the model pool, so the plan must exist before the key
+	// contract is checked.
 	var aggregatePlan *AggregatePlan
 	if in.Aggregations != nil && (in.CrossProviderPool || in.ModelAggregation) && ProviderPrefix(publicModel) == "" {
 		if plan, ok := e.resolveAggregation(in.Context, in.Aggregations, publicModel, in.Identity.AllowedProviders, request); ok {
@@ -127,11 +130,9 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	}
 	if in.ModelAggregation {
 		// An aggregation key's contract is stricter than the shared pool: it may
-		// only call the provider-neutral names it exposes — an account alias or a
-		// configured logical model. A real catalog id or a provider-prefixed id
-		// would leak the split view back.
-		if strings.Contains(strings.TrimSpace(publicModel), "/") ||
-			(aggregatePlan == nil && !e.servesAggregationAlias(publicModel, in.Identity)) {
+		// only call configured logical model-pool IDs. A real catalog id or a
+		// provider-prefixed id would leak the split view back.
+		if strings.Contains(strings.TrimSpace(publicModel), "/") || aggregatePlan == nil {
 			return PreparedRequest{}, &PrepareError{
 				Status:  400,
 				Code:    "model_not_aggregated",
@@ -148,7 +149,16 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 
 	providerFilter, modelRegion := ResolveProviderFilter(&request, in.CrossProviderPool || in.ModelAggregation)
 	prefer := strings.TrimSpace(in.PreferAccount)
+	baseProviderFilter := providerFilter
 	providerFilter = ApplyPinnedProviderFilter(e.Pool, providerFilter, publicModel, prefer)
+	if providerFilter != baseProviderFilter && !in.Identity.AllowsProvider(providerFilter) {
+		// Account pinning is a routing preference, not an authorization
+		// boundary. Ignore a pin that names a provider outside the key's
+		// grants and continue with the caller's original provider scope; the
+		// pool's grant filter still prevents touching the denied account.
+		prefer = ""
+		providerFilter = baseProviderFilter
+	}
 	if providerFilter != "" && !in.Identity.AllowsProvider(providerFilter) {
 		return PreparedRequest{}, &PrepareError{
 			Status:  403,
@@ -156,11 +166,8 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 			Message: "This API key cannot use provider " + providerFilter,
 		}
 	}
-	if in.NativeRequest == nil {
-		if err := ApplyModelContextDefaults(in.Context, in.ModelContexts, &request, providerFilter); err != nil {
-			return PreparedRequest{}, &PrepareError{Status: 500, Code: "model_setting_failed", Message: err.Error()}
-		}
-	}
+	// Pass-through: do not invent Qoder max_input_tokens from model_settings.
+	// Client MaxInputTokens (when present) still flows to the adapter.
 	if in.Catalogs != nil {
 		in.Catalogs.EnsureModelCatalogs(in.Context, false)
 	}
@@ -181,19 +188,8 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 			requestedReasoning = level
 		}
 	}
-	if requestedReasoning == "" && aggregatePlan != nil && aggregatePlan.ReasoningEffort != "" &&
-		!providers.RequestsDisabledThinking(request) {
-		// The logical model's configured default fills a request that carried no
-		// reasoning intent at all. Each member's adapter still clamps the level
-		// to that model's own vocabulary, so the default never invents a level a
-		// provider cannot honor; an explicit client level is never overridden.
-		level := aggregatePlan.ReasoningEffort
-		if in.NativeRequest != nil {
-			in.NativeRequest = in.NativeRequest.WithDefaultReasoning(level)
-		}
-		request.ReasoningEffort = json.RawMessage(strconv.Quote(level))
-		requestedReasoning = level
-	}
+	// Pass-through: aggregation reasoning_effort is catalog advertisement only.
+	// Do not invent a level when the client sent none.
 	if in.Logs != nil {
 		in.Logs.Start(accounts.RequestLog{
 			ID:                  requestID,
@@ -215,6 +211,10 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		effectiveAllow = nil
 	}
 	ctx := WithAllowedProviders(WithRequestID(in.Context, requestID), effectiveAllow)
+	// Session affinity is on by default: header/conversation id when present,
+	// otherwise ContentSessionSeed for multi-turn without client headers.
+	// Providers read ConversationFromContext to pin Trae conversation_id and
+	// Qoder session_id across turns so prefix cache stays warm.
 	sessionKey := sessionKeyFor(in.SessionHeader, in.ConversationID, in.Identity, request)
 	if sessionKey == "" && in.NativeRequest != nil {
 		sessionKey = NativeSessionKeyFor(in.NativeRequest, in.Identity)
@@ -254,6 +254,9 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		log.Printf("session affinity request_id=%q source=%q key=%q model=%q tools=%t msgs=%d",
 			requestID, source, shortSessionKey(sessionKey), request.Model, len(request.Tools) > 0, len(request.Messages))
 	}
+	if policy.ShadowInvent() {
+		shadowPrepareInvent(providerFilter, request, requestedReasoning)
+	}
 	return PreparedRequest{
 		Context:        ctx,
 		RequestID:      requestID,
@@ -266,28 +269,33 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	}, nil
 }
 
+// shadowPrepareInvent records prepare-time fields that older builds would invent
+// from catalog/aggregation/store. Live prepare no longer fills them; this is
+// observability for CLI2API_SHADOW_INVENT only.
+func shadowPrepareInvent(provider string, request translate.ChatRequest, requestedReasoning string) {
+	if provider == "" {
+		provider = "prepare"
+	}
+	if len(request.MaxInputTokens) == 0 || strings.TrimSpace(string(request.MaxInputTokens)) == "null" {
+		policy.LogInvent(provider, "max_input_tokens", "would_invent_model_settings", "")
+	}
+	if requestedReasoning == "" {
+		policy.LogInvent(provider, "reasoning_effort", "would_invent_aggregation_or_catalog", "")
+	}
+}
+
 // resolveAggregation attempts to resolve a bare public model ID as a logical
 // aggregation model. It returns false for ordinary models so the normal route
-// path is unchanged. Provider grants are reduced to a family set used to
-// filter members; an empty allowlist means "all providers allowed" (nil map).
+// path is unchanged. Grants are passed through with region scope intact so
+// "workbuddy:cn" cannot keep a global member in the plan; an empty allowlist
+// means "all providers allowed" (nil grants).
 func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver AggregationResolver, model string, grants []string, request translate.ChatRequest) (*AggregatePlan, bool) {
-	allowed := map[string]bool(nil)
+	var allowed []string
 	// An aggregation-only key must not filter members by its own sentinel
 	// grant (that would drop every real provider). nil means "no member
 	// filtering"; the pool-level allowlist is cleared for these requests too.
-	if accounts.IsAggregationOnly(grants) {
-		allowed = nil
-	} else if len(grants) > 0 {
-		allowed = make(map[string]bool, len(grants))
-		for _, entry := range grants {
-			// ParseProviderGrant already lowercases and trims; do not pre-fold
-			// here so malformed entries keep their strict fail-closed behavior.
-			grant, err := accounts.ParseProviderGrant(entry)
-			if err != nil || grant.Provider == accounts.AggregationProvider {
-				continue
-			}
-			allowed[grant.Provider] = true
-		}
+	if !accounts.IsAggregationOnly(grants) && len(grants) > 0 {
+		allowed = grants
 	}
 	agg, err := resolver.Resolve(ctx, model, allowed)
 	if err != nil || (strings.TrimSpace(agg.Document) == "" && len(agg.Members) == 0) {
@@ -301,28 +309,31 @@ func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver Aggregati
 		text := latestUserText(request)
 		labels := map[string]string{}
 		if len(text) > 0 {
-			targets, err := accounts.ClassifierTargets(agg.ID, agg.Document, catalog)
+			targets, err := route.ClassifierTargets(agg.ID, agg.Document, catalog)
 			if err == nil {
 				classifyCtx := ctx
 				// Classifiers run before the request-level allowed-provider
 				// context is installed. Give them the same non-aggregation
 				// grants so a provider-scoped key cannot send the user's text
 				// to an out-of-scope provider named in the pipeline.
-				if !accounts.IsAggregationOnly(grants) && len(grants) > 0 {
+				if allowed != nil {
 					classifyCtx = WithAllowedProviders(ctx, grants)
 				}
 				labels = e.ClassifyIntent(classifyCtx, targets, text)
 			}
 		}
-		compiled, seats, _, err := accounts.CompilePipeline(agg, catalog, text, labels, allowed)
+		compiled, seats, _, err := route.CompilePipeline(agg, catalog, text, labels, allowed)
 		if err != nil || len(compiled.Members) == 0 {
 			return nil, false
 		}
 		plan := NewAggregatePlan(compiled)
 		plan.Seats = seats
+		plan.EnableStrictSeatLock()
 		return plan, true
 	}
-	return NewAggregatePlan(agg), true
+	plan := NewAggregatePlan(agg)
+	plan.EnableStrictSeatLock()
+	return plan, true
 }
 
 type intentCallKey struct{}
@@ -449,31 +460,6 @@ func RejectsBareModel(model string, crossProviderPool bool) bool {
 	return strings.TrimSpace(model) != "" && !crossProviderPool && ProviderPrefix(model) == ""
 }
 
-// servesAggregationAlias reports whether a granted account defines this public
-// alias and can actually serve its target. The model list uses the same
-// account view, so an aggregation key cannot call a name it cannot see.
-func (e ChatExecutor) servesAggregationAlias(model string, identity auth.Identity) bool {
-	if e.Pool == nil {
-		return false
-	}
-	want := routeModel(model)
-	if want == "" || want == "auto" {
-		return false
-	}
-	for _, item := range e.Pool.Items() {
-		if !identity.AllowsProvider(item.Provider) || !identity.AllowsProviderRegion(item.Provider, item.Region) {
-			continue
-		}
-		if strings.TrimSpace(item.ModelAliases[want]) == "" {
-			continue
-		}
-		if itemHasModel(item, want) {
-			return true
-		}
-	}
-	return false
-}
-
 // ResolveProviderFilter parses the provider prefix (and an optional region
 // qualifier) from the model id, strips both from req.Model, and returns the
 // provider family and the canonical region ("" when no region was specified).
@@ -530,31 +516,15 @@ func ApplyPinnedProviderFilter(pool *Pool, providerFilter, publicModel, prefer s
 	return pinned
 }
 
+// ApplyModelContextDefaults is a no-op retained for the test-only api facade.
+// Pass-through policy forbids inventing max_input_tokens from model_settings;
+// clients must send MaxInputTokens explicitly when they want a window switch.
 func ApplyModelContextDefaults(ctx context.Context, store ModelContextStore, req *translate.ChatRequest, providerFilter string) error {
-	if store == nil || req == nil || strings.TrimSpace(req.Model) == "" {
-		return nil
-	}
-	if providerFilter != "" && providerFilter != "qoder" {
-		return nil
-	}
-	// Qoder chat must not carry a window switch in `parameters`: the gateway
-	// rejects `contextWindow`/`context_length` there with a context-length error.
-	// The selected window is forwarded as `model_config.max_input_tokens`
-	// instead, which the Qoder chat body already accepts (so 1M is honoured),
-	// so only that field is populated here.
-	contextLength, ok, err := store.GetModelContext(ctx, modelContextKey(req.Model))
-	if err != nil || !ok {
-		return err
-	}
-	value := json.RawMessage(strconv.Itoa(contextLength))
-	if len(req.MaxInputTokens) == 0 {
-		req.MaxInputTokens = append(json.RawMessage(nil), value...)
-	}
+	_ = ctx
+	_ = store
+	_ = req
+	_ = providerFilter
 	return nil
-}
-
-func modelContextKey(model string) string {
-	return accounts.CanonicalModelID(model)
 }
 
 func NativeSessionKeyFor(req *translate.NativeResponsesRequest, identity auth.Identity) string {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 // ExecutionError is the executor's final classified result. HTTP layers format
@@ -24,7 +25,13 @@ func (e *ExecutionError) Error() string {
 		return ""
 	}
 	if e.Err != nil {
-		return e.Err.Error()
+		// Prefer the sanitized classified message when present; otherwise
+		// redact credential shapes from the wrapped error before it reaches
+		// attempt history or console logs.
+		if e.Classified.Message != "" {
+			return e.Classified.Message
+		}
+		return truncateErr(e.Err.Error())
 	}
 	if e.Classified.Message != "" {
 		return e.Classified.Message
@@ -43,7 +50,15 @@ func NewExecutionError(classified Classified, err error) *ExecutionError {
 	if classified.RetryAfter <= 0 {
 		classified.RetryAfter = classified.Cooldown
 	}
-	return &ExecutionError{Classified: classified, Err: err}
+	return &ExecutionError{Classified: sanitizeClassified(classified), Err: err}
+}
+
+// sanitizeClassified strips credential shapes from Message before the value
+// reaches API clients, request logs, or attempt history. Applied at the
+// executor boundary so every provider Classify path is covered once.
+func sanitizeClassified(classified Classified) Classified {
+	classified.Message = providers.RedactUpstreamBody(classified.Message, 500)
+	return classified
 }
 
 // ClassifyUpstreamBody classifies an upstream HTTP/SSE error body once.
@@ -86,6 +101,10 @@ func newUnavailableStreamError(code, message string, status int, cause error) er
 
 // ClassifyError is the single adapter-error policy used by execution and HTTP reporting.
 func ClassifyError(err error) Classified {
+	return sanitizeClassified(classifyErrorRaw(err))
+}
+
+func classifyErrorRaw(err error) Classified {
 	if err == nil {
 		return Classify(0, "", "", accounts.KindUnavailable, "")
 	}
@@ -97,34 +116,68 @@ func ClassifyError(err error) Classified {
 	// the upstream stopped answering while the client is still waiting. Keep
 	// distinct codes for diagnosis and fail over for both.
 	if errors.Is(err, providers.ErrStreamIdle) {
+		// Local stream guard: fail over without parking the seat. Adaptive
+		// still records the miss; inventing a cooldown would look like an
+		// upstream rate limit the official API never returned.
 		return Classified{
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
-			Failover: true, Cooldown: 5 * time.Second, RetryAfter: 5 * time.Second,
+			Failover: true, Cooldown: 0, RetryAfter: 5 * time.Second,
 			Code: "stream_idle_timeout", Message: err.Error(),
+			Source: CooldownSourceGateway,
 		}
 	}
 	if errors.Is(err, providers.ErrNonStreamTimeout) {
 		return Classified{
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
-			Failover: true, Cooldown: 5 * time.Second, RetryAfter: 5 * time.Second,
+			Failover: true, Cooldown: 0, RetryAfter: 5 * time.Second,
 			Code: "nonstream_timeout", Message: err.Error(),
+			Source: CooldownSourceGateway,
 		}
 	}
 	// A streaming first-byte timeout is an upstream hang, not a client cancel:
-	// the parent request is still alive, the upstream just never answered. Cool
-	// the account briefly and fail over so the next eligible account serves the
-	// turn instead of hanging until the client gives up.
+	// the parent request is still alive, the upstream just never answered.
+	// Fail over without parking the seat so sibling models keep serving.
 	if errors.Is(err, providers.ErrFirstByteTimeout) {
 		return Classified{
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
-			Failover: true, Cooldown: 10 * time.Second, RetryAfter: 10 * time.Second,
+			Failover: true, Cooldown: 0, RetryAfter: 10 * time.Second,
 			Code: "first_byte_timeout", Message: err.Error(),
+			Source: CooldownSourceGateway,
 		}
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return Classified{
 			Kind: accounts.KindCanceled, Status: 499, Failover: false,
 			Code: "request_canceled", Message: err.Error(),
+			Source: CooldownSourceGateway,
+		}
+	}
+	if errors.Is(err, providers.ErrUnsupported) {
+		// Capability gap on this adapter/path — not account health. Match the
+		// stream special-case: no cooldown, no failover stampede.
+		return Classified{
+			Kind: accounts.KindInvalidRequest, Status: http.StatusBadRequest,
+			Failover: false, Cooldown: 0, RetryAfter: 0,
+			Code: "unsupported", Message: err.Error(),
+			Source: CooldownSourceGateway,
+		}
+	}
+	// A non-stream Responses collection surfaces a terminal response.failed
+	// event as this typed error carrying the raw event payload. Classify the
+	// nested response.error payload instead of treating the whole event text
+	// as an opaque message (which loses kind, status, code, and cooldown).
+	var responsesFailure *translate.ResponsesStreamFailure
+	if errors.As(err, &responsesFailure) && responsesFailure != nil {
+		return Classify(0, responsesFailure.Body, "", "", "")
+	}
+	if errors.Is(err, translate.ErrResponsesIncomplete) {
+		// Same semantic as the stream relay's missing terminator: an upstream
+		// cut, not an account fault. Fail over without parking the account.
+		return Classified{
+			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
+			Failover: true, Cooldown: 0, RetryAfter: 0,
+			Code: "upstream_stream_incomplete", Type: "api_error",
+			Message: err.Error(), Source: CooldownSourceUpstream,
 		}
 	}
 	if isTransportFailure(err) {
@@ -158,7 +211,20 @@ func ClassifyError(err error) Classified {
 	if message == "" {
 		message = providerErr.Error()
 	}
+	if providerErr.Kind == accounts.KindCanceled {
+		// An upstream 499/canceled answer is not an account failure: never
+		// cool or rotate for it, and attribute the cancellation locally.
+		return Classified{
+			Kind: accounts.KindCanceled, Status: 499, Failover: false,
+			Code: firstNonEmpty(providerErr.Code, "request_canceled"),
+			Type: firstNonEmpty(providerErr.Type, "api_error"),
+			Message: message, Source: CooldownSourceGateway,
+		}
+	}
 	classified := Classify(providerErr.Status, message, "", providerErr.Kind, "")
+	if classified.Source == "" {
+		classified.Source = CooldownSourceUpstream
+	}
 	if providerErr.Code != "" {
 		classified.Code = providerErr.Code
 	}
@@ -177,7 +243,7 @@ func ClassifyError(err error) Classified {
 		classified.Status = http.StatusTooManyRequests
 		classified.Failover = false
 		classified.Cooldown = 0
-		classified.RetryAfter = providerErr.RetryAfter
+		classified.RetryAfter = clampRetryAfter(providerErr.RetryAfter)
 		return classified
 	case providers.CodeClientVersionTooLow:
 		classified.Failover = false
@@ -222,7 +288,7 @@ func ClassifyError(err error) Classified {
 		case providerErr.Code == "4011" && providerErr.RetryAfter <= 0:
 			classified.Cooldown = 5 * time.Minute
 		case providerErr.RetryAfter > 0:
-			classified.Cooldown = providerErr.RetryAfter
+			classified.Cooldown = clampRetryAfter(providerErr.RetryAfter)
 			if classified.Cooldown < 30*time.Second {
 				classified.Cooldown = 30 * time.Second
 			}
@@ -232,6 +298,9 @@ func ClassifyError(err error) Classified {
 		// Quota stays account-wide; Classify already marks it for failover.
 		if providerErr.RetryAfter > 0 {
 			classified.Cooldown = providerErr.RetryAfter
+			if classified.Cooldown > maxQuotaRetryAfter {
+				classified.Cooldown = maxQuotaRetryAfter
+			}
 		}
 	}
 	classified.RetryAfter = classified.Cooldown

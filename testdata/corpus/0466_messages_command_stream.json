@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "command", "live": false, "body": {"model": "command-m1", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-466"}], "stream": true}}

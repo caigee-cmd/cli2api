@@ -300,6 +300,33 @@ ALTER TABLE aggregation_models ADD COLUMN document TEXT NOT NULL DEFAULT '';`},
 ALTER TABLE accounts ADD COLUMN no_cooldown INTEGER NOT NULL DEFAULT 0;`},
 	{filename: "037_api_key_secret.sql", sql: `
 ALTER TABLE api_keys ADD COLUMN secret_ciphertext TEXT NOT NULL DEFAULT '';`},
+	{filename: "038_account_cooldown_source.sql", sql: `
+CREATE TABLE account_cooldowns_v2 (
+  account_id TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'upstream',
+  down_until TEXT NOT NULL,
+  backoff_level INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT '',
+  message TEXT NOT NULL DEFAULT '',
+  model_kind TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (account_id, model, source)
+);
+INSERT INTO account_cooldowns_v2 (account_id, model, source, down_until, backoff_level, kind, message, model_kind, updated_at)
+SELECT account_id, model, 'upstream', down_until, backoff_level, kind, message, model_kind, updated_at
+FROM account_cooldowns;
+DROP TABLE account_cooldowns;
+ALTER TABLE account_cooldowns_v2 RENAME TO account_cooldowns;
+CREATE INDEX IF NOT EXISTS account_cooldowns_until ON account_cooldowns(down_until);`},
+	{filename: "039_drop_account_model_aliases.sql", sql: `
+DROP TABLE IF EXISTS account_model_aliases;`},
+	{filename: "040_account_available_window.sql", sql: `
+ALTER TABLE accounts ADD COLUMN available_start TEXT NOT NULL DEFAULT '';
+ALTER TABLE accounts ADD COLUMN available_end TEXT NOT NULL DEFAULT '';`},
+	{filename: "041_account_available_schedule.sql", sql: `
+ALTER TABLE accounts ADD COLUMN available_timezone TEXT NOT NULL DEFAULT '';
+ALTER TABLE accounts ADD COLUMN available_days TEXT NOT NULL DEFAULT '';`},
 }
 
 const schemaMigrationsDDL = `

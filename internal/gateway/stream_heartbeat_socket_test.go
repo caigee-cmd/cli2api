@@ -21,7 +21,7 @@ func TestHeartbeatOverRealSocketDeliversBytesBeforeBody(t *testing.T) {
 		heartbeat.Arm(func() {
 			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-cache")
-		})
+		}, nil)
 
 		// Stand-in for "blocked inside ChatStreamProxy waiting for the upstream
 		// response head".

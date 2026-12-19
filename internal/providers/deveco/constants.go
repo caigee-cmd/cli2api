@@ -57,8 +57,6 @@ const (
 	// catalogRetryCooldown is how long a failed refresh keeps the last
 	// successful catalog before the next attempt.
 	catalogRetryCooldown = 30 * time.Second
-	// catalogTimeout bounds one modelConfig fetch.
-	catalogTimeout = 15 * time.Second
 
 	// maxChatBody bounds a buffered non-stream upstream body.
 	maxChatBody = 16 << 20

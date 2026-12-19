@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -64,6 +65,9 @@ type cmdTool struct {
 func buildGenerateRequest(req translate.ChatRequest, model string) ([]byte, error) {
 	systemParts, messages := buildMessages(req.Messages)
 	tools := buildTools(req.Tools)
+	// Protocol scaffolding: config/memory/permissionMode/stream are always
+	// required envelope fields (not client chat params). Fill silently — do not
+	// LogInvent per request (would flood shadow invent on every generate).
 	envelope := generateRequest{
 		Config:         staticConfig(),
 		Memory:         "",
@@ -110,6 +114,7 @@ func wireSystem(parts []string) any {
 	if len(blocks) == 0 {
 		// params.system is required and upstream rejects null outright ("expected
 		// string, received null"). "" is what the CLI sends with no system.
+		policy.LogInvent("command", "system", "protocol_required", "")
 		return ""
 	}
 	return blocks
@@ -151,7 +156,11 @@ func buildMessages(messages []translate.ChatMessage) ([]string, []cmdMessage) {
 				out = append(out, cmdMessage{Role: "assistant", Content: parts})
 			}
 		case "tool":
-			part := toolResultPart(msg, toolNameByID)
+			// Pass-through: drop id-less tool_result rather than invent "".
+			part, ok := toolResultPart(msg, toolNameByID)
+			if !ok {
+				continue
+			}
 			if last := len(out) - 1; last >= 0 && out[last].Role == "tool" {
 				out[last].Content = append(out[last].Content, part)
 			} else {
@@ -250,18 +259,23 @@ func assistantContent(msg translate.ChatMessage, toolNameByID map[string]string)
 	return parts
 }
 
-func toolResultPart(msg translate.ChatMessage, toolNameByID map[string]string) map[string]any {
+func toolResultPart(msg translate.ChatMessage, toolNameByID map[string]string) (map[string]any, bool) {
 	callID := strings.TrimSpace(msg.ToolCallID)
-	name := toolNameByID[callID]
-	if name == "" {
-		name = "unknown"
+	if callID == "" {
+		// Pass-through: drop id-less tool_result rather than invent "".
+		return nil, false
 	}
-	return map[string]any{
+	part := map[string]any{
 		"type":       "tool-result",
 		"toolCallId": callID,
-		"toolName":   name,
 		"output":     map[string]any{"type": "text", "value": translate.ContentToString(msg.Content)},
 	}
+	// Pass-through: do not invent toolName "unknown" when the prior assistant
+	// turn never declared this call id.
+	if name := strings.TrimSpace(toolNameByID[callID]); name != "" {
+		part["toolName"] = name
+	}
+	return part, true
 }
 
 type openAIToolCall struct {
@@ -349,6 +363,7 @@ func parseMaxTokens(req translate.ChatRequest) int {
 			}
 		}
 	}
+	policy.LogInvent("command", "max_tokens", "protocol_required", fmt.Sprintf("%d", DefaultMaxTokens))
 	return DefaultMaxTokens
 }
 

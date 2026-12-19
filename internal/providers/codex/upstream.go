@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/caigee-cmd/cli2api/internal/policy"
 )
 
 // Codex Responses rejects these top-level members outright. CLIProxyAPI strips
@@ -71,6 +73,26 @@ func applyChatGPTBody(body []byte) []byte {
 	return encoded
 }
 
+// ensureCodexInstructions keeps a present non-null instructions member and
+// invents "" only for the non-ChatGPT Codex backend, which rejects omit/null
+// with instructions_required. ChatGPT uses applyChatGPTBody to omit empty.
+func ensureCodexInstructions(body []byte) []byte {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
+		return body
+	}
+	if raw, ok := fields["instructions"]; ok && !isNullJSON(raw) {
+		return body
+	}
+	policy.LogInvent("codex", "instructions", "protocol_required", "")
+	fields["instructions"] = json.RawMessage(`""`)
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return body
+	}
+	return encoded
+}
+
 // normalizeCodexUpstream applies the ChatGPT Codex backend constraints that
 // CLIProxyAPI applies on every /responses call. It edits one attempt's field
 // copy. Item bytes that need no change are left untouched.
@@ -78,15 +100,26 @@ func applyChatGPTBody(body []byte) []byte {
 // lite is the catalog's responses-lite flag for the resolved model.
 func normalizeCodexUpstream(fields map[string]json.RawMessage, model string, lite bool, sessionID string) error {
 	fields["model"] = mustJSON(model)
-	fields["stream"] = json.RawMessage(`true`)
+	// Protocol: Codex Responses relay always streams. Omit fills silently;
+	// explicit stream:false logs protocol_override.
+	policy.ForceStreamTrueRaw("codex", fields)
+	// Protocol: ChatGPT Codex Responses reject store=true / omit-as-persist.
+	if raw, ok := fields["store"]; ok {
+		if string(bytes.TrimSpace(raw)) != "false" {
+			policy.LogInvent("codex", "store", "protocol_override", "false")
+		}
+	} else {
+		policy.LogInvent("codex", "store", "protocol_required", "false")
+	}
 	fields["store"] = json.RawMessage(`false`)
 	for _, key := range codexRejectedFields {
 		delete(fields, key)
 	}
 	normalizeServiceTier(fields)
-	fields["include"] = json.RawMessage(`["reasoning.encrypted_content"]`)
+	ensureCodexInclude(fields)
+	// Pass-through: JSON null instructions omit rather than invent "".
 	if isNullJSON(fields["instructions"]) {
-		fields["instructions"] = json.RawMessage(`""`)
+		delete(fields, "instructions")
 	}
 
 	input, err := normalizeCodexInput(fields["input"])
@@ -105,11 +138,18 @@ func normalizeCodexUpstream(fields map[string]json.RawMessage, model string, lit
 	}
 
 	// Lite models reject parallel_tool_calls=true, so the field is forced false.
-	// Non-lite with tools: preserve the caller's explicit value (including false),
-	// matching CLIProxyAPI normalizeCodexParallelToolCallsForTools; default true
-	// only when the member is absent. Without tools the member is omitted, except
-	// on lite where the backend still expects the explicit false.
+	// Non-lite with tools: preserve an explicit client value (true or false);
+	// omit invents nothing when the member is absent so upstream applies its
+	// own default. Without tools the member is omitted, except on lite where
+	// the backend still expects the explicit false.
 	if lite {
+		if raw, ok := fields["parallel_tool_calls"]; ok {
+			if string(bytes.TrimSpace(raw)) != "false" {
+				policy.LogInvent("codex", "parallel_tool_calls", "protocol_override", "false")
+			}
+		} else {
+			policy.LogInvent("codex", "parallel_tool_calls", "protocol_required", "false")
+		}
 		fields["parallel_tool_calls"] = json.RawMessage(`false`)
 		// The lite header also requires reasoning.context=all_turns (#300).
 		reasoning, err := withReasoningContextAllTurns(fields["reasoning"])
@@ -117,11 +157,7 @@ func normalizeCodexUpstream(fields map[string]json.RawMessage, model string, lit
 			return err
 		}
 		fields["reasoning"] = reasoning
-	} else if !emptyJSONArray(fields["tools"]) {
-		if _, ok := fields["parallel_tool_calls"]; !ok {
-			fields["parallel_tool_calls"] = json.RawMessage(`true`)
-		}
-	} else {
+	} else if emptyJSONArray(fields["tools"]) {
 		delete(fields, "parallel_tool_calls")
 	}
 
@@ -129,6 +165,39 @@ func normalizeCodexUpstream(fields map[string]json.RawMessage, model string, lit
 		fields["prompt_cache_key"] = mustJSON(sessionID)
 	}
 	return nil
+}
+
+const codexIncludeEncryptedContent = "reasoning.encrypted_content"
+
+// ensureCodexInclude keeps every client include entry and only adds the
+// protocol-required encrypted reasoning member when it is missing. A missing
+// or unparsable include becomes the singleton required list.
+func ensureCodexInclude(fields map[string]json.RawMessage) {
+	raw, ok := fields["include"]
+	if !ok || string(bytes.TrimSpace(raw)) == "" || string(raw) == "null" {
+		policy.LogInvent("codex", "include", "protocol_required", codexIncludeEncryptedContent)
+		fields["include"] = json.RawMessage(`["reasoning.encrypted_content"]`)
+		return
+	}
+	var entries []string
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		policy.LogInvent("codex", "include", "protocol_override", codexIncludeEncryptedContent)
+		fields["include"] = json.RawMessage(`["reasoning.encrypted_content"]`)
+		return
+	}
+	for _, entry := range entries {
+		if entry == codexIncludeEncryptedContent {
+			return
+		}
+	}
+	policy.LogInvent("codex", "include", "protocol_required", codexIncludeEncryptedContent)
+	entries = append([]string{codexIncludeEncryptedContent}, entries...)
+	encoded, err := json.Marshal(entries)
+	if err != nil {
+		fields["include"] = json.RawMessage(`["reasoning.encrypted_content"]`)
+		return
+	}
+	fields["include"] = encoded
 }
 
 // withReasoningContextAllTurns sets reasoning.context to all_turns and keeps

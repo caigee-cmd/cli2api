@@ -10,10 +10,11 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 	"github.com/google/uuid"
 )
@@ -37,9 +38,8 @@ type SecretReader interface {
 
 // Client calls Kiro CreateResponse for one stored credential.
 type Client struct {
-	store      Store
-	http       *http.Client
-	transports proxyutil.TransportCache
+	store Store
+	http  *http.Client
 
 	mu     sync.Mutex
 	models map[string][]providers.ModelInfo
@@ -48,23 +48,39 @@ type Client struct {
 	// cache estimates prompt-cache reads and writes Kiro does not report.
 	// A nil cache (tests build Client directly) estimates nothing.
 	cache *promptCache
+	// streamIdleTimeout bounds silence while ChatNonStream collects the
+	// streamed chat response. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
-	return &Client{store: store, http: &http.Client{}, cache: newPromptCache()}
+	return &Client{
+		store: store,
+		// Redirects must not become SSRF: a 302 to link-local would otherwise
+		// be followed and treated as a successful upstream body.
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		cache:             newPromptCache(),
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
+	}
 }
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           "kiro",
-		Credential:   credentialCodec{},
-		Login:        c,
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{store: c.store},
-		Prober:       c,
-		Overage:      c,
+		ID:              "kiro",
+		Credential:      credentialCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{store: c.store},
+		Prober:          c,
+		Overage:         c,
+		UpstreamDialect: providers.DialectPrivate,
+		// Kiro derives token counts locally when upstream omits them; its
+		// streamUsage() emits explicit source "provider" only for stated counts.
+		LocalUsageEstimate: true,
 	}
 }
 
@@ -152,18 +168,17 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(raw)
+	client, err := transport.Default().ClientWithBase(c.http, raw)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) proxyFor(ctx context.Context, accountID string) (string, error) {
+	if c.store == nil {
+		return "", nil
+	}
 	if strings.TrimSpace(accountID) != "" {
 		account, err := c.store.Get(ctx, accountID)
 		if err != nil {
@@ -251,6 +266,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 	defer resp.Body.Close()
 	return collectOutcome(resp.Body, resolved.ReasoningLevel)
 }
@@ -359,6 +375,7 @@ func (c *Client) postLegacy(ctx context.Context, client *http.Client, accountID 
 	endpoints := legacyEndpoints(cred)
 	var last error
 	narrated := false
+	authRetried := false
 	for _, endpoint := range endpoints {
 		body := payload.legacyBody(endpoint.Origin, cred.isAPIKey())
 		encoded, err := json.Marshal(body)
@@ -408,6 +425,20 @@ func (c *Client) postLegacy(ctx context.Context, client *http.Client, accountID 
 				if c.recheckResponses(ctx, accountID, cred) {
 					body, err := c.postResponses(ctx, client, cred, payload)
 					return body, streamResponses, err
+				}
+			}
+			if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+				!authRetried && !cred.isAPIKey() && strings.TrimSpace(cred.RefreshToken) != "" {
+				authRetried = true
+				fresh, refreshErr := c.forceRefresh(ctx, accountID, cred.AccessToken)
+				if refreshErr == nil {
+					cred = fresh
+					body = payload.legacyBody(endpoint.Origin, cred.isAPIKey())
+					if encoded, err = json.Marshal(body); err != nil {
+						return nil, 0, err
+					}
+					attempt--
+					continue
 				}
 			}
 			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusPaymentRequired {
@@ -481,7 +512,7 @@ func writeEventStream(body io.ReadCloser, model string, names map[string]string,
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-		Body:       io.NopCloser(pr),
+		Body:       pr,
 	}
 }
 
@@ -493,7 +524,8 @@ func collectOutcome(body io.Reader, level string) (providers.ChatOutcome, error)
 		id, name, args string
 	}
 	var calls []call
-	finish := "stop"
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
+	finish := ""
 	var prompt, completion int
 	var cacheRead, cacheWrite *int
 	var credits float64
@@ -590,44 +622,4 @@ func collectOutcome(body io.Reader, level string) (providers.ChatOutcome, error)
 		outcome.ToolCalls = encoded
 	}
 	return outcome, nil
-}
-
-// withAdvertisedModels supplements a short upstream catalog with model IDs
-// documented by Kiro's own effort configuration. It never replaces live rows;
-// an account-specific response remains the source of truth for capabilities.
-func withAdvertisedModels(live []providers.ModelInfo) []providers.ModelInfo {
-	seen := make(map[string]struct{}, len(live))
-	for _, model := range live {
-		key := strings.ToLower(strings.TrimSpace(model.PublicModel))
-		if key != "" {
-			seen[key] = struct{}{}
-		}
-	}
-	out := append([]providers.ModelInfo(nil), live...)
-	for _, model := range documentedModels() {
-		key := strings.ToLower(model.PublicModel)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, model)
-	}
-	return out
-}
-
-func documentedModels() []providers.ModelInfo {
-	return []providers.ModelInfo{
-		documentedModel("claude-sonnet-4.6", "Claude Sonnet 4.6", []string{"low", "medium", "high", "max"}, "high"),
-		documentedModel("gpt-5.6-sol", "GPT 5.6 Sol", []string{"none", "low", "medium", "high", "xhigh", "max"}, "high"),
-		documentedModel("gpt-5.6-terra", "GPT 5.6 Terra", []string{"none", "low", "medium", "high", "xhigh", "max"}, "high"),
-	}
-}
-
-func documentedModel(id, display string, reasoning []string, defaultReasoning string) providers.ModelInfo {
-	return providers.ModelInfo{
-		NativeModel: id, PublicModel: id, DisplayName: display,
-		Capabilities: providers.ModelCapabilities{
-			Reasoning: true, ReasoningOptions: reasoning, ReasoningDefault: defaultReasoning,
-		},
-	}
 }

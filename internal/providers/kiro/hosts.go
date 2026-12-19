@@ -19,8 +19,6 @@ func chatBaseFor(cred Credential) string {
 	return "https://" + runtimeHost(cred.dataPlaneRegion())
 }
 
-func chatBase() string { return chatBaseFor(Credential{}) }
-
 func restBase(cred Credential) string {
 	hostMu.RLock()
 	override := restOverride
@@ -58,16 +56,4 @@ func trimRightSlash(value string) string {
 		value = value[:len(value)-1]
 	}
 	return value
-}
-
-func setTestHosts(base string) func() {
-	hostMu.Lock()
-	prevChat, prevRest := chatOverride, restOverride
-	chatOverride, restOverride = base, base
-	hostMu.Unlock()
-	return func() {
-		hostMu.Lock()
-		chatOverride, restOverride = prevChat, prevRest
-		hostMu.Unlock()
-	}
 }

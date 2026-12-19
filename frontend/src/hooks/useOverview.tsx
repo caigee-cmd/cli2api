@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { fetchOverviewSummary } from '@/api/overview'
 import { isUnauthorized } from '@/api/client'
 import { useApiKey } from '@/hooks/useApiKey'
@@ -6,7 +6,6 @@ import type { Overview } from '@/api/types'
 
 type RefreshOptions = {
   silent?: boolean
-  refreshQuota?: boolean
 }
 
 type OverviewContextValue = {
@@ -24,41 +23,58 @@ export function OverviewProvider({ children }: { children: ReactNode }) {
   const [overview, setOverview] = useState<Overview | null>(null)
   const [loading, setLoading] = useState(Boolean(apiKey))
   const [error, setError] = useState<string | null>(null)
+  const requestSeq = useRef(0)
+  // Key whose summary is already loaded or in flight. Lets the login flow
+  // validate with refresh(keyOverride) and then setApiKey without the effect
+  // firing a second identical /api/overview/summary request.
+  const loadedKeyRef = useRef('')
 
   const refresh = useCallback(async (keyOverride?: string, options?: RefreshOptions) => {
-    const key = keyOverride ?? apiKey
+    const key = (keyOverride ?? apiKey).trim()
+    const seq = ++requestSeq.current
     if (!key) {
+      loadedKeyRef.current = ''
       setOverview(null)
       setError(null)
       setLoading(false)
       throw new Error('missing_api_key')
     }
+    loadedKeyRef.current = key
     const silent = Boolean(options?.silent)
     if (!silent) setLoading(true)
     try {
       const data = await fetchOverviewSummary(key)
-      setOverview(data)
-      setError(null)
+      if (seq === requestSeq.current) {
+        loadedKeyRef.current = key
+        setOverview(data)
+        setError(null)
+      }
       return data
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (!silent) setOverview(null)
-      setError(msg)
-      if (isUnauthorized(err)) signOut()
+      if (seq === requestSeq.current) {
+        if (loadedKeyRef.current === key) loadedKeyRef.current = ''
+        const msg = err instanceof Error ? err.message : String(err)
+        if (!silent) setOverview(null)
+        setError(msg)
+        if (isUnauthorized(err)) signOut()
+      }
       throw err
     } finally {
-      if (!silent) setLoading(false)
+      if (seq === requestSeq.current && !silent) setLoading(false)
     }
   }, [apiKey, signOut])
 
   useEffect(() => {
     if (!apiKey) {
+      requestSeq.current += 1
+      loadedKeyRef.current = ''
       setOverview(null)
       setLoading(false)
       setError(null)
       return
     }
-    void refresh(undefined, { refreshQuota: false }).catch(() => undefined)
+    if (loadedKeyRef.current === apiKey) return
+    void refresh().catch(() => undefined)
   }, [apiKey, refresh])
 
   const value = useMemo(

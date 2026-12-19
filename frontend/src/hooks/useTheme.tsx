@@ -12,9 +12,21 @@ const STORAGE_KEY = 'cli2api_theme'
 const ThemeContext = createContext<ThemeContextValue | null>(null)
 
 function initialTheme(): Theme {
-  const saved = localStorage.getItem(STORAGE_KEY)
-  if (saved === 'light' || saved === 'dark') return saved
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY)
+    if (saved === 'light' || saved === 'dark') return saved
+  } catch {
+    /* storage disabled */
+  }
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+}
+
+function persistTheme(theme: Theme) {
+  try {
+    localStorage.setItem(STORAGE_KEY, theme)
+  } catch {
+    /* storage disabled: keep the in-memory theme */
+  }
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
@@ -37,13 +49,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const value = useMemo<ThemeContextValue>(() => ({
     theme,
     setTheme: (next) => {
-      localStorage.setItem(STORAGE_KEY, next)
+      persistTheme(next)
       setThemeState(next)
     },
     toggleTheme: () => {
       setThemeState((current) => {
         const next = current === 'dark' ? 'light' : 'dark'
-        localStorage.setItem(STORAGE_KEY, next)
+        persistTheme(next)
         return next
       })
     },

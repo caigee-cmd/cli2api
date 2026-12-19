@@ -20,9 +20,12 @@ type Execution struct {
 	Request            translate.ChatRequest
 	NativeRequest      *translate.NativeResponsesRequest
 	UseNativeResponses bool
-	PublicModel        string
-	ProviderFilter     string
-	Prefer             string
+	// RequireNativeResponses marks a Responses request whose body the chat form
+	// cannot carry. Only then may native capability restrict routing candidates.
+	RequireNativeResponses bool
+	PublicModel            string
+	ProviderFilter         string
+	Prefer                 string
 	// ResponseToolNames restores namespaced Responses tool identities on the
 	// reply. Gateway-local: it is never handed to the executor or a provider.
 	ResponseToolNames map[string]translate.ResponseToolName

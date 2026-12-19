@@ -63,42 +63,72 @@ func (f upstreamFrame) providerError() *providers.Error {
 // it wraps. ok is false for blanks, [DONE], heartbeat frames, and empty
 // bodies. A frame status of 400+ survives the unwrap so the walker can
 // classify the frame as an error.
+//
+// The outer envelope is decoded with a typed struct (not map[string]any) so
+// every heartbeat / content delta skips allocating headers and unused keys.
 func parseUpstreamLine(data string) (body map[string]any, frameStatus int, ok bool) {
-	var outer map[string]any
+	var outer struct {
+		Body            json.RawMessage `json:"body"`
+		StatusCodeValue *float64        `json:"statusCodeValue"`
+	}
 	if json.Unmarshal([]byte(data), &outer) != nil {
 		return nil, 0, false
 	}
-	if status, isNumber := numberField(outer["statusCodeValue"]); isNumber {
-		frameStatus = status
+	if outer.StatusCodeValue != nil {
+		frameStatus = int(*outer.StatusCodeValue)
 	}
-	body = outer
-	if nested, present := outer["body"]; present {
-		switch typed := nested.(type) {
-		case string:
-			trimmed := strings.TrimSpace(typed)
-			if trimmed == "" || trimmed == "[DONE]" || trimmed == "null" || trimmed == "{}" {
-				return nil, 0, false
-			}
-			var inner map[string]any
-			if json.Unmarshal([]byte(trimmed), &inner) == nil {
-				if len(inner) == 0 {
-					return nil, 0, false
-				}
-				body = inner
-			} else if frameStatus >= 400 || errorMarkerText(trimmed) {
-				// Bare text body carries meaning only as an error message.
-				body = map[string]any{"message": trimmed}
-			} else {
-				return nil, 0, false
-			}
-		case map[string]any:
-			if len(typed) == 0 {
-				return nil, 0, false
-			}
-			body = typed
+	nested := bytes.TrimSpace(outer.Body)
+	if len(nested) == 0 || string(nested) == "null" {
+		// No nested body: treat the payload itself as the OpenAI chunk (rare
+		// non-envelope frames). Drop wrapper-only keys when present.
+		var whole map[string]any
+		if json.Unmarshal([]byte(data), &whole) != nil || len(whole) == 0 {
+			return nil, 0, false
 		}
+		delete(whole, "headers")
+		delete(whole, "body")
+		delete(whole, "statusCodeValue")
+		if len(whole) == 0 {
+			if frameStatus >= 400 {
+				// Wrapper-only error frame (no nested body): keep a message so
+				// upstreamError still classifies the status.
+				return map[string]any{"message": "qwenwork upstream error"}, frameStatus, true
+			}
+			return nil, 0, false
+		}
+		return whole, frameStatus, true
 	}
-	return body, frameStatus, true
+	switch nested[0] {
+	case '"':
+		var text string
+		if json.Unmarshal(nested, &text) != nil {
+			return nil, 0, false
+		}
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" || trimmed == "[DONE]" || trimmed == "null" || trimmed == "{}" {
+			return nil, 0, false
+		}
+		var inner map[string]any
+		if json.Unmarshal([]byte(trimmed), &inner) == nil {
+			if len(inner) == 0 {
+				return nil, 0, false
+			}
+			return inner, frameStatus, true
+		}
+		if frameStatus >= 400 || errorMarkerText(trimmed) {
+			// Bare text body carries meaning only as an error message.
+			return map[string]any{"message": trimmed}, frameStatus, true
+		}
+		return nil, 0, false
+	case '{':
+		var typed map[string]any
+		if json.Unmarshal(nested, &typed) != nil || len(typed) == 0 {
+			return nil, 0, false
+		}
+		return typed, frameStatus, true
+	default:
+		return nil, 0, false
+	}
 }
 
 func numberField(value any) (int, bool) {
@@ -490,22 +520,18 @@ func outcomeFromUpstreamSSE(model string, raw []byte) (providers.ChatOutcome, er
 		Reasoning:    frame.reasoning,
 		ToolCalls:    frame.tools,
 		FinishReason: frame.finish,
-		UsageSource:  "upstream",
 	}
-	if out.FinishReason == "" {
-		if len(out.ToolCalls) > 0 {
-			out.FinishReason = "tool_calls"
-		} else {
-			out.FinishReason = "stop"
-		}
+	if out.FinishReason == "" && len(out.ToolCalls) > 0 {
+		out.FinishReason = "tool_calls"
 	}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 	applyUsage(&out, frame.usage)
 	return out, nil
 }
 
 func applyUsage(out *providers.ChatOutcome, raw json.RawMessage) {
 	if len(raw) == 0 {
-		out.UsageSource = "estimate"
+		// Pass-through: omit usage.source rather than inventing "estimate".
 		return
 	}
 	var usage struct {
@@ -516,9 +542,10 @@ func applyUsage(out *providers.ChatOutcome, raw json.RawMessage) {
 		Credits          *float64 `json:"credits"`
 	}
 	if json.Unmarshal(raw, &usage) != nil {
-		out.UsageSource = "estimate"
+		// Pass-through: unparseable usage stays sourceless rather than "estimate".
 		return
 	}
+	out.UsageSource = "upstream"
 	out.PromptTokens = usage.PromptTokens
 	out.CompletionTokens = usage.CompletionTokens
 	out.CacheReadTokens = usage.CacheReadTokens
@@ -541,7 +568,7 @@ func rewriteUpstreamSSE(resp *http.Response, model string) *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     headers,
-		Body:       io.NopCloser(pr),
+		Body:       pr,
 		Request:    resp.Request,
 	}
 }
@@ -601,18 +628,15 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 	}
 	if !sawFinish {
 		if sawPayload && !sawError {
-			// Upstream streamed real content but was cut before the terminal
-			// finish_reason. The bytes are already on the wire, so salvage the
-			// completion with a synthesized terminal chunk instead of leaving
-			// strict OpenAI clients with "Stream ended without finish_reason".
+			// Upstream streamed real content but was cut before a terminal
+			// finish_reason. Derive tool_calls from present tool payloads;
+			// otherwise omit finish_reason rather than inventing "stop".
 			// After an error chunk the error object is the terminal event, so
 			// no synthetic finish is appended.
-			finish := "stop"
 			if sawTools {
-				finish = "tool_calls"
-			}
-			if err := writeChunk(map[string]any{}, finish, nil); err != nil {
-				return err
+				if err := writeChunk(map[string]any{}, "tool_calls", nil); err != nil {
+					return err
+				}
 			}
 		} else if !sawError {
 			// Empty upstream stream that slipped past the pre-relay guard:

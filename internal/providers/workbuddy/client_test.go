@@ -10,16 +10,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 type memStore struct {
+	mu         sync.Mutex
 	items      map[string][]byte
 	region     string
 	observed   []string
@@ -35,6 +38,8 @@ type memStore struct {
 }
 
 func (s *memStore) Get(ctx context.Context, id string) (accounts.Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	region := s.region
 	if region == "" {
 		region = "cn"
@@ -42,6 +47,8 @@ func (s *memStore) Get(ctx context.Context, id string) (accounts.Account, error)
 	return accounts.Account{ID: id, Provider: "workbuddy", ProviderRegion: region, ProxyURL: s.accountProxyURL}, nil
 }
 func (s *memStore) GetSecret(ctx context.Context, key string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.secretCalls++
 	if s.secretErr != nil {
 		return "", false, s.secretErr
@@ -49,26 +56,34 @@ func (s *memStore) GetSecret(ctx context.Context, key string) (string, bool, err
 	return s.secretValue, s.secretFound, nil
 }
 func (s *memStore) LoadCredentialPayload(ctx context.Context, accountID string) (string, []byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	payload, ok := s.items[accountID]
 	if !ok {
 		return "", nil, accounts.ErrAccountNotFound
 	}
-	return CredentialFormat, payload, nil
+	return CredentialFormat, append([]byte(nil), payload...), nil
 }
 func (s *memStore) SaveCredentialPayload(ctx context.Context, accountID, format string, payload []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.items == nil {
 		s.items = map[string][]byte{}
 	}
-	s.items[accountID] = payload
+	s.items[accountID] = append([]byte(nil), payload...)
 	return nil
 }
 func (s *memStore) Observe(ctx context.Context, id, remoteUID, status, lastError, lastKind string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.observed = append(s.observed, id)
 	s.lastStatus = status
 	s.lastKind = lastKind
 	return nil
 }
 func (s *memStore) GetProviderModelSetting(ctx context.Context, provider, modelID string) (accounts.ProviderModelSetting, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.settings == nil {
 		return accounts.ProviderModelSetting{}, nil
 	}
@@ -151,6 +166,53 @@ func TestLoginStatePollAndStore(t *testing.T) {
 	}
 }
 
+// Regression: WorkBuddy rotates refresh tokens, so concurrent near-expiry
+// callers must share one refresh round-trip. A second exchange with the
+// consumed token reads as session-dead and disables the account.
+func TestConcurrentCredentialRefreshSingleFlights(t *testing.T) {
+	expiring := Credential{
+		AccessToken: "at", RefreshToken: "rt", UID: "u1",
+		Domain: DomainCN, ExpiresAt: time.Now().Unix(),
+	}
+	payload, _ := expiring.Encode()
+	var refreshCalls int32
+	client, store := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != pathTokenRefresh {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		atomic.AddInt32(&refreshCalls, 1)
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0,
+			"data": map[string]any{
+				"accessToken": "at2", "refreshToken": "rt2", "expiresIn": 7200, "domain": DomainCN,
+			},
+		})
+	}))
+	store.items = map[string][]byte{"acc1": payload}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			credential, err := client.credential(context.Background(), "acc1")
+			if err != nil {
+				t.Errorf("goroutine %d: %v", slot, err)
+				return
+			}
+			if credential.AccessToken != "at2" || credential.RefreshToken != "rt2" {
+				t.Errorf("goroutine %d got stale credential %+v", slot, credential)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if got := atomic.LoadInt32(&refreshCalls); got != 1 {
+		t.Fatalf("refresh calls=%d, want 1: the rotated refresh token is single-use", got)
+	}
+}
+
 func TestChatNonStreamAggregatesToolsAndReasoning(t *testing.T) {
 	payload, _ := Credential{AccessToken: "at", UID: "u1", Domain: "codebuddy.cn", ExpiresAt: 4102444800}.Encode()
 	store := &memStore{items: map[string][]byte{"acc1": payload}}
@@ -207,6 +269,50 @@ func TestChatNonStreamAggregatesToolsAndReasoning(t *testing.T) {
 	}
 }
 
+func TestChatNonStreamStalledCollectFailsStreamIdle(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	payload, _ := Credential{AccessToken: "at", UID: "u1", Domain: "codebuddy.cn", ExpiresAt: 4102444800}.Encode()
+	store := &memStore{items: map[string][]byte{"acc1": payload}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == pathProductConfig {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+				"models": []map[string]any{{"id": "glm-5.2", "name": "GLM", "maxInputTokens": 128000}},
+				"agents": []map[string]any{{"name": "cli", "models": []string{"glm-5.2"}}},
+			}})
+			return
+		}
+		if r.URL.Path != pathChat {
+			t.Fatalf("path=%s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	client := NewClient(store)
+	client.http = server.Client()
+	client.http.Transport = rewriteTransport{server: server.URL, round: server.Client().Transport}
+	client.streamIdleTimeout = 60 * time.Millisecond
+
+	started := time.Now()
+	_, err := client.ChatNonStream(context.Background(), "acc1", translate.ChatRequest{
+		Model:    "glm-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if !errors.Is(err, providers.ErrStreamIdle) {
+		t.Fatalf("err=%v, want ErrStreamIdle", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("stalled collect took %s; idle guard did not fire", elapsed)
+	}
+}
+
 func TestChatNonStreamSendsSingleAndMultiTurnHistories(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -240,7 +346,9 @@ func TestChatNonStreamSendsSingleAndMultiTurnHistories(t *testing.T) {
 				{Role: "assistant", Content: "", ToolCalls: json.RawMessage(`[{"id":"call_interrupted","type":"function","function":{"name":"search","arguments":"{}"}}]`)},
 				{Role: "user", Content: "stop and answer me"},
 			},
-			wantRoles: "system,user,user",
+			wantRoles:     "system,user,assistant,tool,user",
+			wantToolCalls: 1,
+			wantToolID:    "call_interrupted",
 		},
 	}
 
@@ -551,13 +659,13 @@ func TestChatRequestSendsOfficialReasoningFieldsForDeepseekFlash(t *testing.T) {
 	if _, ok := got["reasoning"]; ok {
 		t.Fatalf("deepseek kept nested reasoning: %v", got["reasoning"])
 	}
-	if got["reasoning_effort"] != "high" || got["reasoning_summary"] != "auto" || got["verbosity"] != "high" {
+	if got["reasoning_effort"] != "high" {
 		t.Fatalf("deepseek fields=%v", got)
 	}
 }
 
-// Regression: the console stores provider settings under the canonical model
-// key (lowercase, _ folded to -); chat-time lookups must use the same form.
+// Pass-through: console stored reasoning_effort is catalog/UI only and must
+// not be invented into the outbound chat body.
 func TestChatRequestFindsStoredReasoningByCanonicalKey(t *testing.T) {
 	payload, _ := Credential{AccessToken: "at", UID: "u1", Domain: "codebuddy.cn", ExpiresAt: 4102444800}.Encode()
 	store := &memStore{
@@ -592,9 +700,11 @@ func TestChatRequestFindsStoredReasoningByCanonicalKey(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	reasoning, _ := got["reasoning"].(map[string]any)
-	if reasoning["effort"] != "xhigh" {
-		t.Fatalf("stored reasoning not applied via canonical key: %v", got["reasoning"])
+	if _, ok := got["reasoning"]; ok {
+		t.Fatalf("pass-through must not invent stored reasoning: %v", got["reasoning"])
+	}
+	if _, ok := got["reasoning_effort"]; ok {
+		t.Fatalf("pass-through must not invent stored reasoning_effort: %v", got["reasoning_effort"])
 	}
 }
 
@@ -709,7 +819,7 @@ func TestChatRequestKeepsNativeDeepseekWhenCatalogHasIt(t *testing.T) {
 	if got["model"] != "deepseek-v4.1-flash" {
 		t.Fatalf("upstream model=%v body=%v", got["model"], got)
 	}
-	if got["reasoning_effort"] != "high" || got["reasoning_summary"] != "auto" || got["verbosity"] != "high" {
+	if got["reasoning_effort"] != "high" {
 		t.Fatalf("reasoning fields=%v", got)
 	}
 }
@@ -1042,6 +1152,40 @@ func TestCopySanitizedSSEDropsEmptyThinkingDeltas(t *testing.T) {
 	}
 }
 
+func TestSSEPayloadNeedsSanitize(t *testing.T) {
+	cases := []struct {
+		name      string
+		payload   string
+		stripRole bool
+		want      bool
+	}{
+		{"content only", `{"choices":[{"delta":{"content":"hi"}}]}`, false, false},
+		{"reasoning only", `{"choices":[{"delta":{"reasoning_content":"think"}}]}`, false, false},
+		{"empty content", `{"choices":[{"delta":{"content":""}}]}`, false, true},
+		{"null finish", `{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}`, false, true},
+		{"usage", `{"choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":1}}`, false, true},
+		{"role first", `{"choices":[{"delta":{"role":"assistant","content":"hi"}}]}`, false, false},
+		{"role again", `{"choices":[{"delta":{"role":"assistant","content":"hi"}}]}`, true, true},
+		{"tool_calls junk", `{"choices":[{"delta":{"tool_calls":[]}}]}`, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ssePayloadNeedsSanitize(tc.payload, tc.stripRole); got != tc.want {
+				t.Fatalf("ssePayloadNeedsSanitize=%v want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeSSEPayloadKeepsCleanContentVerbatim(t *testing.T) {
+	const clean = `{"id":"c1","choices":[{"index":0,"delta":{"content":"hello"}}]}`
+	sentRole := true
+	got, ok := sanitizeSSEPayload(clean, &sentRole)
+	if !ok || got != clean {
+		t.Fatalf("clean content must stay verbatim: ok=%v got=%q", ok, got)
+	}
+}
+
 func TestChatStreamStripsEmptyWorkBuddyDeltas(t *testing.T) {
 	payload, _ := Credential{AccessToken: "at", UID: "u1", Domain: "codebuddy.cn", ExpiresAt: 4102444800}.Encode()
 	store := &memStore{items: map[string][]byte{"acc1": payload}}
@@ -1082,14 +1226,80 @@ func TestChatStreamStripsEmptyWorkBuddyDeltas(t *testing.T) {
 	}
 }
 
+func TestChatRequestWireMapPrepareBodyObjMatchesPrepareBody(t *testing.T) {
+	req := translate.ChatRequest{
+		Model:       "m",
+		Messages:    []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:       json.RawMessage(`[{"type":"function","function":{"name":"get_time","parameters":{"type":"object"}}}]`),
+		ToolChoice:  json.RawMessage(`{"type":"function","function":{"name":"get_time"}}`),
+		Temperature: json.RawMessage(`0.2`),
+		MaxTokens:   json.RawMessage(`128`),
+	}
+	req.Messages = translate.SanitizeChatMessages(req.Messages)
+	obj, err := chatRequestWireMap(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareBodyObj(context.Background(), obj)
+	fromMap, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Byte PrepareBody path (adapters) must stay equivalent for the OpenAI subset.
+	legacySrc, _ := json.Marshal(map[string]any{
+		"model": "m", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		"tools":       []any{map[string]any{"type": "function", "function": map[string]any{"name": "get_time", "parameters": map[string]any{"type": "object"}}}},
+		"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": "get_time"}},
+		"temperature": json.Number("0.2"), "max_tokens": json.Number("128"),
+	})
+	fromBytes := PrepareBody(legacySrc)
+	var want, got map[string]any
+	if err := json.Unmarshal(fromBytes, &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(fromMap, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"stream", "model", "tool_choice"} {
+		if got[key] != want[key] {
+			t.Fatalf("%s: got %#v want %#v", key, got[key], want[key])
+		}
+	}
+	if _, ok := got["messages"].([]any); !ok {
+		t.Fatalf("messages missing from map path: %#v", got["messages"])
+	}
+	if _, ok := want["messages"].([]any); !ok {
+		t.Fatalf("messages missing from byte path: %#v", want["messages"])
+	}
+}
+
+func TestPrepareBodyInvalidJSONReturnsSrc(t *testing.T) {
+	src := []byte(`not-json`)
+	if out := PrepareBody(src); string(out) != string(src) {
+		t.Fatalf("invalid JSON must stay identity, got %q", out)
+	}
+}
+
 func TestPrepareBodyForcesStreamAndStringToolChoice(t *testing.T) {
 	out := PrepareBody([]byte(`{"model":"m","stream":false,"tool_choice":{"type":"function","function":{"name":"get_time"}}}`))
 	var body map[string]any
 	if err := json.Unmarshal(out, &body); err != nil {
 		t.Fatal(err)
 	}
-	if body["stream"] != true || body["tool_choice"] != "get_time" || body["cache_retention"] != "long" {
+	if body["stream"] != true || body["tool_choice"] != "get_time" {
 		t.Fatalf("body=%v", body)
+	}
+	if _, ok := body["cache_retention"]; ok {
+		t.Fatalf("cache_retention must stay absent by default: %v", body["cache_retention"])
+	}
+	t.Setenv("CLI2API_WORKBUDDY_CACHE_RETENTION", "long")
+	withCompat := PrepareBody([]byte(`{"model":"m"}`))
+	var compat map[string]any
+	if err := json.Unmarshal(withCompat, &compat); err != nil {
+		t.Fatal(err)
+	}
+	if compat["cache_retention"] != "long" {
+		t.Fatalf("compat env cache_retention=%v", compat["cache_retention"])
 	}
 	kept := PrepareBody([]byte(`{"model":"m","cache_retention":"short"}`))
 	var explicit map[string]any
@@ -1098,6 +1308,47 @@ func TestPrepareBodyForcesStreamAndStringToolChoice(t *testing.T) {
 	}
 	if explicit["cache_retention"] != "short" {
 		t.Fatalf("explicit cache_retention overwritten: %v", explicit["cache_retention"])
+	}
+}
+
+func TestBridgeAnthropicCacheRetention(t *testing.T) {
+	body := map[string]any{"model": "m"}
+	if !bridgeAnthropicCacheRetention(body, translate.ChatRequest{Protocol: translate.ClientProtocolAnthropic}) {
+		t.Fatal("anthropic bridge must fill cache_retention")
+	}
+	if body["cache_retention"] != "long" {
+		t.Fatalf("cache_retention=%v", body["cache_retention"])
+	}
+	chatOnly := map[string]any{"model": "m"}
+	if bridgeAnthropicCacheRetention(chatOnly, translate.ChatRequest{Protocol: translate.ClientProtocolChat}) {
+		t.Fatal("openai chat must not invent cache_retention")
+	}
+	kept := map[string]any{"model": "m", "cache_retention": "short"}
+	if bridgeAnthropicCacheRetention(kept, translate.ChatRequest{Protocol: translate.ClientProtocolAnthropic}) {
+		t.Fatal("explicit cache_retention must win")
+	}
+	if kept["cache_retention"] != "short" {
+		t.Fatalf("explicit overwritten: %v", kept["cache_retention"])
+	}
+}
+
+func TestPrepareBodyEmptyFunctionToolChoiceOmits(t *testing.T) {
+	// Pass-through: nameless forced choice must not invent string "auto".
+	out := PrepareBody([]byte(`{"model":"m","tool_choice":{"type":"function","function":{"name":""}}}`))
+	var body map[string]any
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["tool_choice"]; ok {
+		t.Fatalf("omit must not invent tool_choice: %#v", body["tool_choice"])
+	}
+	missingFn := PrepareBody([]byte(`{"model":"m","tool_choice":{"type":"function","function":{}}}`))
+	var missing map[string]any
+	if err := json.Unmarshal(missingFn, &missing); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := missing["tool_choice"]; ok {
+		t.Fatalf("missing name must not invent tool_choice: %#v", missing["tool_choice"])
 	}
 }
 
@@ -1170,6 +1421,14 @@ func TestPrepareBodyKeepsImageParts(t *testing.T) {
 }
 
 func TestPrepareBodyInsertsNonEmptyLeadingSystem(t *testing.T) {
+	t.Setenv("CLI2API_SHADOW_INVENT", "1")
+	policy.RefreshShadowInvent()
+	policy.ResetInvent()
+	defer func() {
+		t.Setenv("CLI2API_SHADOW_INVENT", "")
+		policy.RefreshShadowInvent()
+	}()
+
 	out := PrepareBody([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
 	var body map[string]any
 	if err := json.Unmarshal(out, &body); err != nil {
@@ -1183,6 +1442,16 @@ func TestPrepareBodyInsertsNonEmptyLeadingSystem(t *testing.T) {
 	second, _ := messages[1].(map[string]any)
 	if first["role"] != "system" || first["content"] != "You are a helpful assistant." || second["role"] != "user" {
 		t.Fatalf("messages=%v", body["messages"])
+	}
+	found := false
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "workbuddy" && ev.Field == "messages.system" && ev.Source == "protocol_required" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("protocol leading system must LogInvent, got %+v", policy.RecentInvent())
 	}
 
 	kept := PrepareBody([]byte(`{"model":"m","messages":[{"role":"system","content":"keep me"},{"role":"user","content":"hi"}]}`))
@@ -1221,12 +1490,8 @@ func TestPrepareBodyNormalizesEmptyMessageContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	toolMessages, _ := toolBody["messages"].([]any)
-	if len(toolMessages) != 1 {
-		t.Fatalf("unmatched tool_calls should be dropped: %v", toolMessages)
-	}
-	first, _ := toolMessages[0].(map[string]any)
-	if first["role"] != "system" {
-		t.Fatalf("messages=%v", toolMessages)
+	if strings.Join(messageRoles(toolBody), ",") != "system,assistant,tool" {
+		t.Fatalf("unmatched tool_calls should keep calls and stub a tool result: %v", toolMessages)
 	}
 }
 
@@ -1259,22 +1524,36 @@ func TestPrepareBodyRepairsInterruptedToolSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 	roles := messageRoles(body)
-	if strings.Join(roles, ",") != "system,user,user" {
-		t.Fatalf("interrupted tool_calls should be dropped: %v", body["messages"])
+	if strings.Join(roles, ",") != "system,user,assistant,tool,user" {
+		t.Fatalf("interrupted tool_calls should keep calls and stub results: %v", body["messages"])
 	}
 
 	paired := PrepareBody([]byte(`{"model":"m","messages":[
 			{"role":"user","content":"look this up"},
 			{"role":"assistant","content":"","tool_calls":[{"id":"call_abc","type":"function","function":{"name":"search","arguments":"{}"}},{"id":"call_def","type":"function","function":{"name":"search","arguments":"{}"}}]},
-			{"role":"tool","tool_call_id":"call_abc","content":""},
+			{"role":"tool","tool_call_id":"call_abc","content":"partial"},
 			{"role":"user","content":"go on"}
 		]}`))
 	if err := json.Unmarshal(paired, &body); err != nil {
 		t.Fatal(err)
 	}
 	roles = messageRoles(body)
-	if strings.Join(roles, ",") != "system,user,user" {
-		t.Fatalf("partial tool round should be dropped as a unit: %v", body["messages"])
+	if strings.Join(roles, ",") != "system,user,assistant,tool,tool,user" {
+		t.Fatalf("partial tool round should stub missing results: %v", body["messages"])
+	}
+	toolContents := map[string]string{}
+	for _, item := range body["messages"].([]any) {
+		message, _ := item.(map[string]any)
+		if messageRole(message) != "tool" {
+			continue
+		}
+		toolContents[toolResultID(message)] = stringField(message, "content")
+	}
+	if toolContents["call_abc"] != "partial" {
+		t.Fatalf("existing tool result lost: %v", toolContents)
+	}
+	if _, ok := toolContents["call_def"]; !ok {
+		t.Fatalf("missing tool result was not stubbed: %v", toolContents)
 	}
 
 	complete := PrepareBody([]byte(`{"model":"m","messages":[
@@ -2387,7 +2666,7 @@ func TestHTTPClientUsesGlobalProxyWhenAccountIsBlank(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport, ok := httpClient.Transport.(*http.Transport)
+	transport, ok := providers.UnwrapTransport(httpClient.Transport).(*http.Transport)
 	if !ok || transport == nil {
 		t.Fatalf("transport = %#v", httpClient.Transport)
 	}
@@ -2555,5 +2834,15 @@ func TestOutcomeFromAggregateExplicitZeroCredit(t *testing.T) {
 	}
 	if outcome.Credits == nil || *outcome.Credits != 0 {
 		t.Fatalf("explicit zero credit should be recorded, got %v", outcome.Credits)
+	}
+}
+
+func TestClassifyRedactsCredentialShapesInMessage(t *testing.T) {
+	got := Classify(500, `upstream boom Authorization: Bearer sk-live-ABCDEFGHijklmnop`)
+	if strings.Contains(got.Message, "sk-live-ABCDEFGHijklmnop") {
+		t.Fatalf("Classify leaked credential: %q", got.Message)
+	}
+	if !strings.Contains(got.Message, "Bearer [redacted]") && !strings.Contains(got.Message, "sk-[redacted]") {
+		t.Fatalf("Classify missing redaction: %q", got.Message)
 	}
 }

@@ -1,0 +1,1 @@
+{"protocol": "responses", "provider": "openaicompat", "live": false, "body": {"model": "openaicompat-m2", "input": "hi-677", "stream": false}}

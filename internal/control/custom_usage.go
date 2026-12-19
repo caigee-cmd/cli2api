@@ -3,7 +3,7 @@ package control
 import (
 	"context"
 
-	"github.com/caigee-cmd/cli2api/internal/providers/custom"
+	"github.com/caigee-cmd/cli2api/internal/adapters/custom"
 )
 
 func (a *Accounts) CustomUsageQuery(ctx context.Context, id string) (custom.UsageQueryView, error) {

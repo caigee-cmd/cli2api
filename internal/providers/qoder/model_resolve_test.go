@@ -93,8 +93,12 @@ func TestApplyCatalogEntryFillsModelConfig(t *testing.T) {
 	plain := BuildPlainChatBody(req, time.Unix(1700000000, 0))
 	applyCatalogEntry(plain, req, resolveTestCatalog()[1])
 	cfg := plain["model_config"].(map[string]any)
-	if cfg["key"] != "qmodel_38max" || cfg["display_name"] != "Qwen3.8-Max" || cfg["is_vl"] != false || cfg["max_input_tokens"] != 256000 || cfg["is_reasoning"] != true {
+	if cfg["key"] != "qmodel_38max" || cfg["display_name"] != "Qwen3.8-Max" || cfg["is_vl"] != false || cfg["max_input_tokens"] != 256000 {
 		t.Fatalf("model_config = %v", cfg)
+	}
+	// Pass-through: catalog is_reasoning is not invented onto omit.
+	if cfg["is_reasoning"] == true {
+		t.Fatalf("omit must not invent is_reasoning: %v", cfg["is_reasoning"])
 	}
 	none := translate.ChatRequest{Model: "qmodel_38max", ReasoningEffort: []byte(`"none"`)}
 	plain = BuildPlainChatBody(none, time.Unix(1700000000, 0))

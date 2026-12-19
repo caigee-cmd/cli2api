@@ -6,10 +6,12 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
@@ -29,6 +31,10 @@ type ManagerConfig struct {
 	MaxLogWriters   io.Writer
 	RestartDelay    time.Duration
 	RestartMaxDelay time.Duration
+	// StartupTimeout bounds how long a freshly spawned child-process worker may
+	// stay unreachable before the watchdog restarts it with backoff. Zero uses
+	// defaultWorkerStartupTimeout.
+	StartupTimeout time.Duration
 }
 
 type ManagedProcess interface {
@@ -66,25 +72,41 @@ type WorkBuddyMaintainer interface {
 }
 
 type Manager struct {
-	config               ManagerConfig
-	store                AccountStore
-	poolState            PoolStateStore
-	starter              ProcessStarter
-	pool                 *Pool
-	providers            *providers.Registry
-	workbuddy            WorkBuddyMaintainer
-	checkinRunning       map[string]bool
-	checkinStatusRunning bool
-	mu                   sync.Mutex
-	processes            map[string]ManagedProcess
-	restarts             map[string]int
-	restartBackoff       map[string]int
-	recovering           map[string]bool
-	recoverPending       map[string]string
+	config                ManagerConfig
+	store                 AccountStore
+	poolState             PoolStateStore
+	starter               ProcessStarter
+	pool                  *Pool
+	providers             *providers.Registry
+	workbuddy             WorkBuddyMaintainer
+	catalogHealthRecorder CatalogHealthRecorder
+	checkinRunning        map[string]bool
+	checkinStatusRunning  bool
+	mu                    sync.Mutex
+	// bgClosed/bgWG track auxiliary goroutines (check-in status sync, model
+	// catalog refresh) that touch the pool or store. Close stops new ones,
+	// cancels runCtx, and waits for them before the backing store closes so
+	// SQLite never has an in-flight query during shutdown.
+	bgClosed       bool
+	bgWG           sync.WaitGroup
+	processes      map[string]ManagedProcess
+	restarts       map[string]int
+	restartBackoff map[string]int
+	recovering     map[string]bool
+	recoverPending map[string]string
+	// startEpoch increments whenever an external start claims an account. A
+	// recovery goroutine captures the epoch when launched and abandons its
+	// state writes once the epoch moves, so a re-enable cannot be clobbered
+	// by the previous recovery pass. Guarded by mu.
+	startEpoch map[string]uint64
 	// recoverUnwindHook runs (tests only) as a recovery goroutine starts unwinding.
 	recoverUnwindHook func(id string)
 	recoverDone       sync.WaitGroup
 	nextPort          int
+	ports             map[string]int
+	usedPorts         map[int]string
+	freePorts         []int
+	watchWG           sync.WaitGroup
 	httpClient        *http.Client
 	runCtx            context.Context
 	cancel            context.CancelFunc
@@ -166,6 +188,15 @@ type Manager struct {
 	// that stays legitimately unready — waiting for login, for example — from
 	// being re-probed on every 30s tick. Guarded by mu.
 	reconcileAt map[string]time.Time
+
+	// catalogMu guards automatic catalog-refresh backoff and repeated-failure
+	// log throttling. A failed L0 refresh (for example a custom account whose
+	// upstream group is closed) must not be retried on every incoming request
+	// or log the same line continuously. catalogClock is a test seam.
+	catalogMu      sync.Mutex
+	catalogRetryAt map[string]time.Time
+	catalogLogs    map[string]catalogLogState
+	catalogClock   func() time.Time
 }
 
 func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter) *Manager {
@@ -196,8 +227,11 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 		restartBackoff:    map[string]int{},
 		recovering:        map[string]bool{},
 		recoverPending:    map[string]string{},
+		startEpoch:        map[string]uint64{},
 		nextPort:          config.BasePort,
-		httpClient:        &http.Client{Timeout: 2 * time.Second},
+		ports:             map[string]int{},
+		usedPorts:         map[int]string{},
+		httpClient:        providers.NewHTTPClient(2 * time.Second),
 		runCtx:            runCtx,
 		cancel:            cancel,
 		persistDirty:      map[string]Item{},
@@ -207,6 +241,9 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 		quotaProbeLevels:  map[string]int{},
 		healthFailures:    map[string]int{},
 		reconcileAt:       map[string]time.Time{},
+		catalogRetryAt:    map[string]time.Time{},
+		catalogLogs:       map[string]catalogLogState{},
+		catalogClock:      time.Now,
 		events:            events.NewBus(),
 	}
 	manager.persistCond = sync.NewCond(&manager.persistMu)
@@ -258,6 +295,13 @@ func (m *Manager) publishAccount(item Item) {
 	}
 	if !item.DownUntil.IsZero() {
 		state.CooldownUntil = item.DownUntil.UTC().Format(time.RFC3339)
+	}
+	now := time.Now()
+	if !item.UpstreamDownUntil.IsZero() && now.Before(item.UpstreamDownUntil) {
+		state.UpstreamDownUntil = item.UpstreamDownUntil.UTC().Format(time.RFC3339)
+	}
+	if !item.GatewayDownUntil.IsZero() && now.Before(item.GatewayDownUntil) {
+		state.GatewayDownUntil = item.GatewayDownUntil.UTC().Format(time.RFC3339)
 	}
 	m.events.Publish(events.TypeAccount, item.ID, "", state)
 }
@@ -385,38 +429,56 @@ func (m *Manager) Flush() {
 // cooldownRows flattens one pool item into persisted cooldown rows: the
 // account-wide cooldown plus any model-scoped ones. Each row carries the
 // backoff ladder and previous kind for its own scope so per-model backoff
-// and last-kind survive restart without cross-model confusion.
+// and last-kind survive restart without cross-model confusion. Upstream and
+// gateway clocks are stored as separate rows (source column).
 func cooldownRows(item Item) []CooldownRow {
-	rows := make([]CooldownRow, 0, 1+len(item.ModelDownUntil))
-	if !item.DownUntil.IsZero() {
+	rows := make([]CooldownRow, 0, 2+len(item.ModelUpstreamDownUntil)+len(item.ModelGatewayDownUntil))
+	appendAccount := func(source string, until time.Time, kind string) {
+		if until.IsZero() {
+			return
+		}
+		if kind == "" {
+			// Legacy snapshots only populated LastKind.
+			kind = item.LastKind
+		}
 		rows = append(rows, CooldownRow{
-			AccountID: item.ID, DownUntil: item.DownUntil,
-			BackoffLevel: item.BackoffLevel, Kind: item.LastKind, Message: item.LastError,
+			AccountID: item.ID, Source: source, DownUntil: until,
+			BackoffLevel: item.BackoffLevel, Kind: kind, Message: item.LastError,
 		})
 	}
-	for model, until := range item.ModelDownUntil {
-		if until.IsZero() {
-			continue
-		}
-		// Model-scoped rows carry only that model's own backoff ladder,
-		// not the account-wide BackoffLevel. Persisting the account-wide
-		// level here would, on restore, write it into item.BackoffLevel
-		// and pollute the account-level ladder for every other model.
-		level := 0
-		if item.ModelBackoff != nil {
-			level = item.ModelBackoff[model]
-		}
-		kind := item.LastKind
-		if item.ModelLastKind != nil {
-			if mk, ok := item.ModelLastKind[model]; ok && mk != "" {
-				kind = mk
+	appendAccount(accounts.CooldownSourceUpstream, item.UpstreamDownUntil, item.UpstreamKind)
+	appendAccount(accounts.CooldownSourceGateway, item.GatewayDownUntil, item.GatewayKind)
+	// Legacy single DownUntil without split clocks: persist as upstream.
+	if item.UpstreamDownUntil.IsZero() && item.GatewayDownUntil.IsZero() && !item.DownUntil.IsZero() {
+		appendAccount(accounts.CooldownSourceUpstream, item.DownUntil, "")
+	}
+	appendModel := func(source string, byModel map[string]time.Time) {
+		for model, until := range byModel {
+			if until.IsZero() {
+				continue
 			}
+			level := 0
+			if item.ModelBackoff != nil {
+				level = item.ModelBackoff[model]
+			}
+			kind := item.LastKind
+			if item.ModelLastKind != nil {
+				if mk, ok := item.ModelLastKind[model]; ok && mk != "" {
+					kind = mk
+				}
+			}
+			rows = append(rows, CooldownRow{
+				AccountID: item.ID, Model: model, Source: source, DownUntil: until,
+				BackoffLevel: level, Kind: kind, Message: item.LastError,
+				ModelKind: kind,
+			})
 		}
-		rows = append(rows, CooldownRow{
-			AccountID: item.ID, Model: model, DownUntil: until,
-			BackoffLevel: level, Kind: kind, Message: item.LastError,
-			ModelKind: kind,
-		})
+	}
+	appendModel(accounts.CooldownSourceUpstream, item.ModelUpstreamDownUntil)
+	appendModel(accounts.CooldownSourceGateway, item.ModelGatewayDownUntil)
+	// Legacy ModelDownUntil-only rows (tests / mid-upgrade snapshots).
+	if len(item.ModelUpstreamDownUntil) == 0 && len(item.ModelGatewayDownUntil) == 0 {
+		appendModel(accounts.CooldownSourceUpstream, item.ModelDownUntil)
 	}
 	return rows
 }
@@ -425,6 +487,10 @@ func cooldownRows(item Item) []CooldownRow {
 // are registered. Managed updates recreate the container regularly, and
 // without this a rate-limited account would be retried immediately on boot.
 func (m *Manager) restoreCooldowns(ctx context.Context) {
+	m.restoreCooldownsAt(ctx, time.Now().UTC())
+}
+
+func (m *Manager) restoreCooldownsAt(ctx context.Context, now time.Time) {
 	rows, err := m.poolState.LoadCooldowns(ctx)
 	if err != nil {
 		log.Printf("restore cooldowns: %v", err)
@@ -436,12 +502,25 @@ func (m *Manager) restoreCooldowns(ctx context.Context) {
 		if !ok {
 			continue
 		}
+		source := accounts.NormalizeCooldownSource(row.Source)
 		if row.Model == "" {
 			level := clampBackoffLevel(row.BackoffLevel)
 			if level > item.BackoffLevel {
 				item.BackoffLevel = level
 			}
-			item.DownUntil = row.DownUntil
+			until := clampRestoredCooldown(row.DownUntil, row.Kind, now)
+			if source == accounts.CooldownSourceGateway {
+				item.GatewayDownUntil = until
+				if row.Kind != "" {
+					item.GatewayKind = row.Kind
+				}
+			} else {
+				item.UpstreamDownUntil = until
+				if row.Kind != "" {
+					item.UpstreamKind = row.Kind
+				}
+			}
+			item.DownUntil = laterCooldownTime(item.UpstreamDownUntil, item.GatewayDownUntil)
 		} else {
 			// Model-scoped row: restore only the model's own backoff,
 			// not the account-wide ladder. Writing the model's level into
@@ -449,10 +528,33 @@ func (m *Manager) restoreCooldowns(ctx context.Context) {
 			// that a later account-wide failure starts at the model's
 			// level instead of 0. The account-wide BackoffLevel is
 			// restored exclusively from the account-wide row above.
+			kind := row.ModelKind
+			if strings.TrimSpace(kind) == "" {
+				kind = row.Kind
+			}
+			until := clampRestoredCooldown(row.DownUntil, kind, now)
+			if source == accounts.CooldownSourceGateway {
+				if item.ModelGatewayDownUntil == nil {
+					item.ModelGatewayDownUntil = map[string]time.Time{}
+				}
+				item.ModelGatewayDownUntil[row.Model] = until
+			} else {
+				if item.ModelUpstreamDownUntil == nil {
+					item.ModelUpstreamDownUntil = map[string]time.Time{}
+				}
+				item.ModelUpstreamDownUntil[row.Model] = until
+			}
 			if item.ModelDownUntil == nil {
 				item.ModelDownUntil = map[string]time.Time{}
 			}
-			item.ModelDownUntil[row.Model] = row.DownUntil
+			var up, gw time.Time
+			if item.ModelUpstreamDownUntil != nil {
+				up = item.ModelUpstreamDownUntil[row.Model]
+			}
+			if item.ModelGatewayDownUntil != nil {
+				gw = item.ModelGatewayDownUntil[row.Model]
+			}
+			item.ModelDownUntil[row.Model] = laterCooldownTime(up, gw)
 			if level := clampBackoffLevel(row.BackoffLevel); level > 0 {
 				if item.ModelBackoff == nil {
 					item.ModelBackoff = map[string]int{}
@@ -476,6 +578,30 @@ func (m *Manager) restoreCooldowns(ctx context.Context) {
 	if restored > 0 {
 		log.Printf("restored %d cooldown(s) from SQLite", restored)
 	}
+}
+
+// clampRestoredCooldown bounds a restored rate_limit deadline to the same
+// maximum used for a fresh rate-limit classification. Other kinds keep their
+// persisted semantics (quota may legitimately wait until the next window).
+func clampRestoredCooldown(until time.Time, kind string, now time.Time) time.Time {
+	if !strings.EqualFold(strings.TrimSpace(kind), accounts.KindRateLimit) {
+		return until
+	}
+	limit := now.Add(accounts.MaxRateLimitCooldown)
+	if until.After(limit) {
+		return limit
+	}
+	return until
+}
+
+func laterCooldownTime(a, b time.Time) time.Time {
+	if a.IsZero() {
+		return b
+	}
+	if b.IsZero() || a.After(b) {
+		return a
+	}
+	return b
 }
 
 func (m *Manager) Start(ctx context.Context) error {
@@ -516,6 +642,17 @@ func (m *Manager) SetProviders(registry *providers.Registry) {
 	m.providers = registry
 }
 
+// SetCatalogHealth wires the shared per-provider catalog health recorder so L0
+// refresh outcomes surface on /api/model-catalog.
+func (m *Manager) SetCatalogHealth(health CatalogHealthRecorder) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.catalogHealthRecorder = health
+	m.mu.Unlock()
+}
+
 // SetWorkBuddy wires Phase N check-in / keepalive without a second scheduler package.
 func (m *Manager) SetWorkBuddy(ops WorkBuddyMaintainer) {
 	if m == nil {
@@ -542,8 +679,11 @@ func (m *Manager) Close() error {
 	m.persistMu.Unlock()
 	m.persistDone.Wait()
 	m.mu.Lock()
+	m.bgClosed = true
 	m.cancel()
 	m.mu.Unlock()
+	m.watchWG.Wait()
+	m.bgWG.Wait()
 	m.recoverDone.Wait()
 	m.quotaAfterUseDone.Wait()
 	m.mu.Lock()
@@ -552,12 +692,35 @@ func (m *Manager) Close() error {
 		processes = append(processes, process)
 	}
 	m.processes = map[string]ManagedProcess{}
+	m.ports = map[string]int{}
+	m.usedPorts = map[int]string{}
+	m.freePorts = nil
 	m.mu.Unlock()
 	var joined error
 	for _, process := range processes {
 		joined = errors.Join(joined, process.Stop())
 	}
 	return joined
+}
+
+// goBackground runs fn on a goroutine owned by the Manager lifecycle. Tasks
+// admitted before Close are waited for by Close; tasks arriving after Close
+// are dropped instead of starting against a closing store.
+func (m *Manager) goBackground(fn func()) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.bgClosed {
+		m.mu.Unlock()
+		return
+	}
+	m.bgWG.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.bgWG.Done()
+		fn()
+	}()
 }
 
 const persistRetryBackoff = 500 * time.Millisecond
@@ -631,6 +794,10 @@ func (m *Manager) TestCheckinOptedIn(ctx context.Context, now time.Time, schedul
 
 func (m *Manager) TestRestoreCooldowns(ctx context.Context) {
 	m.restoreCooldowns(ctx)
+}
+
+func (m *Manager) TestRestoreCooldownsAt(ctx context.Context, now time.Time) {
+	m.restoreCooldownsAt(ctx, now)
 }
 
 func (m *Manager) TestStartAccount(ctx context.Context, account Account) error {

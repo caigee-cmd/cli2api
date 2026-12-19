@@ -1,6 +1,6 @@
 import { copyText } from '@/lib/clipboard'
 import { useEffect, useMemo, useState } from 'react'
-import { Button, Card, Chip, Description, Input, Label, ListBox, Modal, Select, Tab, Tabs } from '@heroui/react'
+import { Button, Card, Chip, Description, Input, Label, ListBox, Modal, NumberField, Select, Tab, Tabs } from '@heroui/react'
 import { useSearchParams } from 'react-router-dom'
 import {
   ArrowClockwise,
@@ -9,14 +9,16 @@ import {
   CheckCircle,
   Copy,
   Database,
+  ChartBar,
   GearSix,
   Key,
+  Lightning,
   ShieldCheck,
   SlidersHorizontal,
   X,
 } from '@phosphor-icons/react'
 import { fetchConsoleKey, rotateConsoleKey, type ConsoleKeyView } from '@/api/keys'
-import { fetchSystemSettings, updateSystemSettings, type SystemSettings } from '@/api/system'
+import { fetchSystemSettings, updateSystemSettings, type ReliabilitySettings, type SystemSettings } from '@/api/system'
 import { useApiKey } from '@/hooks/useApiKey'
 import { useOverview } from '@/hooks/useOverview'
 import { PageAlert } from '@/components/ui/PageAlert'
@@ -34,8 +36,28 @@ import { buildVersionHistory } from '@/lib/versionHistory'
 type SettingsTab = 'general' | 'routing' | 'security' | 'updates'
 const SETTINGS_TABS: readonly SettingsTab[] = ['general', 'routing', 'security', 'updates']
 
+// Session-affinity escape reason codes emitted by the executor. Unknown codes
+// fall back to the raw code so a newer backend never renders a blank label.
+const ESCAPE_REASON_KEYS: Record<string, string> = {
+  account_missing: 'sessionEscapeReasonAccountMissing',
+  provider_mismatch: 'sessionEscapeReasonProviderMismatch',
+  provider_not_allowed: 'sessionEscapeReasonProviderNotAllowed',
+  model_unavailable: 'sessionEscapeReasonModelUnavailable',
+  concurrency_saturated: 'sessionEscapeReasonSaturated',
+  not_ready: 'sessionEscapeReasonNotReady',
+  account_cooldown: 'sessionEscapeReasonAccountCooldown',
+  model_cooldown: 'sessionEscapeReasonModelCooldown',
+  priority_preempted: 'sessionEscapeReasonPriorityPreempted',
+  upstream_failover: 'sessionEscapeReasonUpstreamFailover',
+}
+
 export function SystemPage() {
   const { t } = useI18n()
+  const escapeReasonLabel = (reason?: string) => {
+    if (!reason) return ''
+    const key = ESCAPE_REASON_KEYS[reason]
+    return key ? t(key) : reason
+  }
   const [searchParams, setSearchParams] = useSearchParams()
   const tabParam = searchParams.get('tab') as SettingsTab | null
   const tab: SettingsTab = tabParam && SETTINGS_TABS.includes(tabParam) ? tabParam : 'general'
@@ -44,6 +66,7 @@ export function SystemPage() {
   const { refresh: refreshOverview } = useOverview()
   const [consoleKey, setConsoleKey] = useState<ConsoleKeyView | null>(null)
   const [settings, setSettings] = useState<SystemSettings | null>(null)
+  const [settingsLoading, setSettingsLoading] = useState(true)
   const [proxyDraft, setProxyDraft] = useState('')
   const [settingsBusy, setSettingsBusy] = useState(false)
   const [consoleBusy, setConsoleBusy] = useState(false)
@@ -61,14 +84,23 @@ export function SystemPage() {
 
 
   useEffect(() => {
+    let active = true
     const timer = window.setTimeout(() => {
-      void fetchConsoleKey().then(setConsoleKey).catch(() => undefined)
+      void fetchConsoleKey().then((result) => { if (active) setConsoleKey(result) }).catch(() => undefined)
       void fetchSystemSettings().then((result) => {
+        if (!active) return
         setSettings(result)
         setProxyDraft(result.proxy_url || '')
-      }).catch((err) => setError(err instanceof Error ? err.message : String(err)))
+      }).catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : String(err))
+      }).finally(() => {
+        if (active) setSettingsLoading(false)
+      })
     }, 0)
-    return () => window.clearTimeout(timer)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
   }, [setError])
 
 
@@ -132,7 +164,7 @@ export function SystemPage() {
   }
 
   async function updateRoutingStrategy(strategy: SystemSettings['routing_strategy']) {
-    const previous = settings?.routing_strategy || 'round-robin'
+    const previous = settings?.routing_strategy || 'weighted-round-robin'
     setSettings((current) => current ? { ...current, routing_strategy: strategy } : current)
     setSettingsBusy(true)
     setError('')
@@ -146,7 +178,52 @@ export function SystemPage() {
     }
   }
 
-  if (loading && !info) return <SystemPageSkeleton />
+  async function updateReliability(patch: (current: ReliabilitySettings) => ReliabilitySettings) {
+    const previous = settings?.reliability
+    if (!previous) return
+    const next = patch(previous)
+    setSettings((current) => current ? { ...current, reliability: next } : current)
+    setSettingsBusy(true)
+    setError('')
+    try {
+      setSettings(await updateSystemSettings({ reliability: next }))
+    } catch (err) {
+      setSettings((current) => current ? { ...current, reliability: previous } : current)
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSettingsBusy(false)
+    }
+  }
+
+  function reliabilityNumber(
+    label: string,
+    value: number,
+    onCommit: (n: number) => void,
+    opts?: { min?: number; max?: number; hint?: string },
+  ) {
+    return (
+      <FormRow label={label} hint={opts?.hint}>
+        <NumberField
+          value={value}
+          onChange={(next) => {
+            if (next == null || !Number.isFinite(next)) return
+            onCommit(Math.round(next))
+          }}
+          minValue={opts?.min ?? 0}
+          maxValue={opts?.max ?? 256}
+          isDisabled={settingsBusy || !settings?.reliability}
+        >
+          <NumberField.Group className="w-full">
+            <NumberField.DecrementButton />
+            <NumberField.Input aria-label={label} />
+            <NumberField.IncrementButton />
+          </NumberField.Group>
+        </NumberField>
+      </FormRow>
+    )
+  }
+
+  if ((loading && !info) || (settingsLoading && !settings)) return <SystemPageSkeleton />
 
   return (
     <div className="space-y-6">
@@ -162,19 +239,19 @@ export function SystemPage() {
         <Tabs.ListContainer className="w-fit max-w-full overflow-x-auto">
           <Tabs.List aria-label={t('systemSettingsTitle')}>
             <Tab id="general" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
+              <Tabs.Indicator className="transition-none" />
               <GearSix size={13} />{t('settingsTabGeneral')}
             </Tab>
             <Tab id="routing" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
+              <Tabs.Indicator className="transition-none" />
               <ArrowsSplit size={13} />{t('settingsTabRouting')}
             </Tab>
             <Tab id="security" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
+              <Tabs.Indicator className="transition-none" />
               <ShieldCheck size={13} />{t('settingsTabSecurity')}
             </Tab>
             <Tab id="updates" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
+              <Tabs.Indicator className="transition-none" />
               <ArrowCircleUp size={13} />{t('settingsTabUpdates')}
             </Tab>
           </Tabs.List>
@@ -239,7 +316,7 @@ export function SystemPage() {
                 <Select
                   fullWidth
                   aria-label={t('routingStrategy')}
-                  value={settings?.routing_strategy || 'round-robin'}
+                  value={settings?.routing_strategy || 'weighted-round-robin'}
                   isDisabled={settingsBusy || !settings}
                   onChange={(value) => {
                     if (typeof value === 'string' && value) void updateRoutingStrategy(value as SystemSettings['routing_strategy'])
@@ -251,12 +328,11 @@ export function SystemPage() {
                   </Select.Trigger>
                   <Select.Popover>
                     <ListBox>
-                      <ListBox.Item id="round-robin" textValue="round-robin"><Label>{t('routingRoundRobin')}</Label><ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="weighted-round-robin" textValue="weighted-round-robin"><Label>{t('routingWeightedRoundRobin')}</Label><ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="fill-first" textValue="fill-first"><Label>{t('routingFillFirst')}</Label><ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="weighted-round-robin" textValue="weighted-round-robin"><Label>{t('routingBalanced')}</Label><ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="adaptive" textValue="adaptive"><Label>{t('routingAdaptive')}</Label><ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="least-busy" textValue="least-busy"><Label>{t('routingLeastBusy')}</Label><ListBox.ItemIndicator /></ListBox.Item>
+                      <ListBox.Item id="fill-first" textValue="fill-first"><Label>{t('routingPrimary')}</Label><ListBox.ItemIndicator /></ListBox.Item>
                       <ListBox.Item id="fefo" textValue="fefo"><Label>{t('routingFEFO')}</Label><ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="least-quota-first" textValue="least-quota-first"><Label>{t('routingLeastQuotaFirst')}</Label><ListBox.ItemIndicator /></ListBox.Item>
-                      <ListBox.Item id="most-quota-first" textValue="most-quota-first"><Label>{t('routingMostQuotaFirst')}</Label><ListBox.ItemIndicator /></ListBox.Item>
                     </ListBox>
                   </Select.Popover>
                 </Select>
@@ -268,7 +344,7 @@ export function SystemPage() {
               <div><span className="mono block text-body font-medium text-foreground">{settings?.session_affinity?.misses ?? 0}</span>{t('sessionAffinityMisses')}</div>
               <div><span className="mono block text-body font-medium text-foreground">{settings?.session_affinity?.escapes ?? 0}</span>{t('sessionAffinityEscapes')}</div>
             </div>
-            {settings?.session_affinity?.last_escape_reason ? <Description className="mt-3 text-caption">{t('lastSessionEscape')}: {settings.session_affinity.last_escape_reason}</Description> : null}
+            {settings?.session_affinity?.last_escape_reason ? <Description className="mt-3 text-caption">{t('lastSessionEscape')}: {escapeReasonLabel(settings.session_affinity.last_escape_reason)}</Description> : null}
             {settings?.session_affinity?.last_miss_reason ? <Description className="mt-1 text-caption">{t('lastSessionMiss')}: {settings.session_affinity.last_miss_reason}</Description> : null}
           </Card>
           <Card data-gsap-reveal>
@@ -291,6 +367,119 @@ export function SystemPage() {
               <span>{t('crossProviderModelPoolStatus')}</span>
               <span className="font-medium text-foreground">{settings?.cross_provider_model_pool ? t('enabled') : t('disabled')}</span>
             </div>
+          </Card>
+          <Card data-gsap-reveal className="xl:col-span-2">
+            <div className="flex items-start gap-3">
+              <div className="grid size-8 shrink-0 place-items-center rounded-lg bg-surface-secondary text-foreground"><Lightning size={15} /></div>
+              <div>
+                <h3 className="font-semibold">{t('reliabilityTitle')}</h3>
+                <p className="mt-1 text-caption leading-5 text-muted">{t('reliabilityHint')}</p>
+              </div>
+            </div>
+            {settings?.reliability ? (
+              <div className="mt-4 space-y-5">
+                <div>
+                  <h4 className="text-body font-medium">{t('reliabilityCircuitTitle')}</h4>
+                  <p className="mt-1 text-caption text-muted">{t('reliabilityCircuitHint')}</p>
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    {reliabilityNumber(t('reliabilityRateLimit'), settings.reliability.circuit.rate_limit, (n) => void updateReliability((r) => ({ ...r, circuit: { ...r.circuit, rate_limit: n } })), { max: 32 })}
+                    {reliabilityNumber(t('reliabilityUnavailable'), settings.reliability.circuit.unavailable, (n) => void updateReliability((r) => ({ ...r, circuit: { ...r.circuit, unavailable: n } })), { max: 32 })}
+                    {reliabilityNumber(t('reliabilityAuth'), settings.reliability.circuit.auth, (n) => void updateReliability((r) => ({ ...r, circuit: { ...r.circuit, auth: n } })), { max: 32 })}
+                    {reliabilityNumber(t('reliabilityQuota'), settings.reliability.circuit.quota, (n) => void updateReliability((r) => ({ ...r, circuit: { ...r.circuit, quota: n } })), { max: 32 })}
+                    {reliabilityNumber(t('reliabilityWindow'), settings.reliability.circuit.window_seconds, (n) => void updateReliability((r) => ({ ...r, circuit: { ...r.circuit, window_seconds: n } })), { min: 1, max: 86400, hint: t('reliabilityWindowHint') })}
+                  </div>
+                </div>
+                <div>
+                  <h4 className="text-body font-medium">{t('reliabilityRetryTitle')}</h4>
+                  <p className="mt-1 text-caption text-muted">{t('reliabilityRetryHint')}</p>
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    {reliabilityNumber(t('reliabilityRetryTimeout'), settings.reliability.retry.timeout, (n) => void updateReliability((r) => ({ ...r, retry: { ...r.retry, timeout: n } })))}
+                    {reliabilityNumber(t('reliabilityRetryUnavailable'), settings.reliability.retry.unavailable, (n) => void updateReliability((r) => ({ ...r, retry: { ...r.retry, unavailable: n } })))}
+                    {reliabilityNumber(t('reliabilityRetryAuth'), settings.reliability.retry.auth, (n) => void updateReliability((r) => ({ ...r, retry: { ...r.retry, auth: n } })))}
+                    {reliabilityNumber(t('reliabilityRetryQuota'), settings.reliability.retry.quota, (n) => void updateReliability((r) => ({ ...r, retry: { ...r.retry, quota: n } })))}
+                    {reliabilityNumber(t('reliabilityWallClock'), settings.reliability.wall_clock_seconds, (n) => void updateReliability((r) => ({ ...r, wall_clock_seconds: n })), { max: 3600, hint: t('reliabilityWallClockHint') })}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <p className="mt-4 text-caption text-muted">—</p>
+            )}
+          </Card>
+          <Card data-gsap-reveal className="xl:col-span-2">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="grid size-8 shrink-0 place-items-center rounded-lg bg-surface-secondary text-foreground"><ChartBar size={15} /></div>
+                <div>
+                  <h3 className="font-semibold">{t('routingHealthTitle')}</h3>
+                  <p className="mt-1 text-caption leading-5 text-muted">{t('routingHealthHint')}</p>
+                </div>
+              </div>
+              <Button size="sm" variant="ghost" isDisabled={settingsBusy} onPress={() => {
+                void fetchSystemSettings().then((result) => {
+                  setSettings(result)
+                  setProxyDraft(result.proxy_url || '')
+                }).catch((err) => setError(err instanceof Error ? err.message : String(err)))
+              }}>
+                <ArrowClockwise size={14} />{t('refresh')}
+              </Button>
+            </div>
+            <div className="mt-4 grid gap-3 sm:grid-cols-3 text-caption text-muted">
+              <div>
+                <span className="mono block text-body font-medium text-foreground">{settings?.routing_health?.adaptive?.length ?? 0}</span>
+                {t('routingHealthAdaptiveSamples')}
+              </div>
+              <div>
+                <span className="mono block text-body font-medium text-foreground">{settings?.routing_health?.circuits?.length ?? 0}</span>
+                {t('routingHealthOpenCircuits')}
+              </div>
+              <div>
+                <span className="mono block text-body font-medium text-foreground">
+                  {settings?.reliability?.wall_clock_seconds
+                    ? `${settings.reliability.wall_clock_seconds}s`
+                    : t('reliabilityWallClockAuto')}
+                </span>
+                {t('reliabilityWallClock')}
+              </div>
+            </div>
+            {(settings?.routing_health?.adaptive?.length ?? 0) > 0 ? (
+              <div className="mt-4 overflow-x-auto rounded-lg bg-surface-secondary">
+                <table className="w-full min-w-[28rem] text-left text-caption">
+                  <thead className="text-muted">
+                    <tr>
+                      <th className="px-3 py-2 font-medium">{t('routingHealthKey')}</th>
+                      <th className="px-3 py-2 font-medium">{t('routingHealthErrorEMA')}</th>
+                      <th className="px-3 py-2 font-medium">{t('routingHealthLatencyEMA')}</th>
+                      <th className="px-3 py-2 font-medium">{t('routingHealthSamples')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[...(settings?.routing_health?.adaptive || [])]
+                      .sort((a, b) => b.error_ema - a.error_ema)
+                      .slice(0, 12)
+                      .map((row) => (
+                        <tr key={row.key} className="border-t border-separator">
+                          <td className="mono px-3 py-1.5 text-foreground">{row.key}</td>
+                          <td className="mono px-3 py-1.5">{row.error_ema.toFixed(3)}</td>
+                          <td className="mono px-3 py-1.5">{Math.round(row.latency_ema_ms)}ms</td>
+                          <td className="mono px-3 py-1.5">{row.samples}</td>
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="mt-4 text-caption text-muted">{t('routingHealthEmpty')}</p>
+            )}
+            {(settings?.routing_health?.circuits?.length ?? 0) > 0 ? (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {(settings?.routing_health?.circuits || []).slice(0, 16).map((row) => (
+                  <Chip key={row.key} size="sm" variant="soft" color="warning">
+                    <span className="mono">{row.key}</span>
+                    <span className="ml-1.5">×{row.count}</span>
+                  </Chip>
+                ))}
+              </div>
+            ) : null}
           </Card>
           </div>
         </Tabs.Panel>

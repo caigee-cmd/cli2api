@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface this adapter needs.
@@ -26,17 +26,10 @@ type SecretReader interface {
 	GetSecret(context.Context, string) (string, bool, error)
 }
 
-// ModelSettingReader is optional for console reasoning defaults.
-type ModelSettingReader interface {
-	GetProviderModelSetting(context.Context, string, string) (accounts.ProviderModelSetting, error)
-}
-
 // Client is the in-process Meta Muse adapter.
 type Client struct {
 	store Store
 	http  *http.Client
-
-	transports proxyutil.TransportCache
 
 	nowFn    func() time.Time
 	authHost string // test override for AuthHost
@@ -44,19 +37,20 @@ type Client struct {
 
 	mu     sync.Mutex
 	logins map[string]*loginState
+	// streamIdleTimeout bounds silence while ChatNonStream collects the
+	// Responses SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 0,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		logins: map[string]*loginState{},
-		nowFn:  time.Now,
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		logins:            map[string]*loginState{},
+		nowFn:             time.Now,
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -101,16 +95,13 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	transport, err := c.transports.Get(proxyURL)
+	client, err := transport.Default().ClientWithBase(c.http, proxyURL)
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	if transport != nil {
-		client.Transport = transport
-	}
+	client = providers.ApplyCloudDialGuard(client)
 	client.Timeout = 0
-	return &client, nil
+	return client, nil
 }
 
 func (c *Client) loadCredential(ctx context.Context, accountID string) (Credential, error) {
@@ -189,6 +180,8 @@ func (c *Client) Adapter() providers.Adapter {
 		ImportExport:    importer{},
 		Prober:          c,
 		StreamFormat:    providers.StreamFormatResponses,
+		UpstreamDialect: providers.DialectOpenAIResponses,
+		NativeEntries:   []providers.NativeEntry{providers.NativeEntryResponses},
 		NativeResponses: c,
 	}
 }
@@ -201,18 +194,6 @@ type classifier struct{}
 
 func (classifier) Classify(status int, body string) providers.ClassifiedError {
 	return Classify(status, body)
-}
-
-func (c *Client) storedReasoning(ctx context.Context, model string) string {
-	reader, ok := c.store.(ModelSettingReader)
-	if !ok {
-		return ""
-	}
-	stored, err := reader.GetProviderModelSetting(ctx, ProviderID, accounts.CanonicalModelID(model))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(stored.ReasoningEffort)
 }
 
 func setChatHeaders(h http.Header, bearer string) {

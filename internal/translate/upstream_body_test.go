@@ -2,6 +2,7 @@ package translate
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -14,16 +15,48 @@ func decodeBody(t *testing.T, raw []byte) map[string]any {
 	return body
 }
 
-func TestBuildOpenAIChatBodyAsksForStreamUsage(t *testing.T) {
+func TestBuildOpenAIChatBodyOmitsInventedStreamOptions(t *testing.T) {
 	req := ChatRequest{Model: "gpt-4o", Messages: []ChatMessage{{Role: "user", Content: "hi"}}}
 	raw, err := BuildUpstreamBody(UpstreamOpenAI, req, "gpt-4o")
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
 	body := decodeBody(t, raw)
-	options, ok := body["stream_options"].(map[string]any)
-	if !ok || options["include_usage"] != true {
-		t.Fatalf("stream_options must request usage: %s", raw)
+	if _, ok := body["stream_options"]; ok {
+		t.Fatalf("pass-through must not invent stream_options: %s", raw)
+	}
+}
+
+func TestBuildAnthropicBodyToolChoiceOmitInventsNothing(t *testing.T) {
+	falseVal := false
+	req := ChatRequest{
+		Model:             "claude-sonnet-4",
+		Messages:          []ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:             json.RawMessage(`[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]`),
+		ParallelToolCalls: &falseVal,
+	}
+	raw, err := BuildUpstreamBody(UpstreamAnthropic, req, "claude-sonnet-4")
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	body := decodeBody(t, raw)
+	// Pass-through: omit tool_choice invents neither type:"auto" nor
+	// disable_parallel_tool_use when the client only set parallel=false.
+	if _, ok := body["tool_choice"]; ok {
+		t.Fatalf("omit must not invent tool_choice: %#v", body["tool_choice"])
+	}
+	if _, ok := body["tools"]; !ok {
+		t.Fatal("tools must still be forwarded")
+	}
+	req.ToolChoice = json.RawMessage(`"auto"`)
+	raw, err = BuildUpstreamBody(UpstreamAnthropic, req, "claude-sonnet-4")
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	body = decodeBody(t, raw)
+	choice, _ := body["tool_choice"].(map[string]any)
+	if choice["type"] != "auto" || choice["disable_parallel_tool_use"] != true {
+		t.Fatalf("explicit auto+parallel=false = %#v", choice)
 	}
 }
 
@@ -125,3 +158,57 @@ func TestBuildOpenAIBodyDropsAnthropicTopK(t *testing.T) {
 		t.Fatalf("OpenAI body must not carry Anthropic top_k: %s", raw)
 	}
 }
+
+func TestBuildOpenAIChatBodyTypedSanitizeAndDeveloperRole(t *testing.T) {
+	// Full tool round so normalize keeps the tool role (orphans flatten to user prose).
+	req := ChatRequest{
+		Model: "gpt-4o",
+		Messages: []ChatMessage{
+			{Role: "developer", Content: "rules"},
+			{Role: "user", Content: "look"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"t1","type":"function","function":{"name":"shot","arguments":"{}"}}]`)},
+			{
+				Role:       "tool",
+				ToolCallID: "t1",
+				Content:    "caption",
+				ToolResultImages: []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
+				},
+				ToolResultIsError: true,
+			},
+		},
+		IsReasoning:     boolPtr(true),
+		EnableThinking:  boolPtr(true),
+		ReasoningEffort: json.RawMessage(`"none"`),
+		Temperature:     json.RawMessage(`null`),
+	}
+	raw, err := BuildUpstreamBody(UpstreamOpenAI, req, "gpt-4o")
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if strings.Contains(string(raw), "tool_result_images") || strings.Contains(string(raw), "tool_result_is_error") {
+		t.Fatalf("gateway-only fields leaked: %s", raw)
+	}
+	if strings.Contains(string(raw), "is_reasoning") || strings.Contains(string(raw), "enable_thinking") {
+		t.Fatalf("gateway switches leaked: %s", raw)
+	}
+	if strings.Contains(string(raw), "reasoning_effort") {
+		t.Fatalf("none effort must be omitted: %s", raw)
+	}
+	body := decodeBody(t, raw)
+	if _, ok := body["temperature"]; ok {
+		t.Fatalf("null temperature must be omitted: %s", raw)
+	}
+	messages := body["messages"].([]any)
+	first := messages[0].(map[string]any)
+	if first["role"] != "system" {
+		t.Fatalf("developer role was not rewritten: %#v", first["role"])
+	}
+	tool := messages[len(messages)-1].(map[string]any)
+	parts, ok := tool["content"].([]any)
+	if !ok || len(parts) < 2 {
+		t.Fatalf("vision tool image must fold into content parts: %#v", tool["content"])
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }

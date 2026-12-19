@@ -186,7 +186,7 @@ func (c *Client) refreshCredential(ctx context.Context, cred Credential) (Creden
 			case <-time.After(wait):
 			}
 		}
-		status, body, err := c.postForm(ctx, cred.AuthHost(), TokenPath, form, cred.DeviceIDOr())
+		status, body, err := c.postForm(ctx, firstNonEmpty(cred.AuthHost(), CNOAuthHost), TokenPath, form, cred.DeviceIDOr())
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {

@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "kimi", "live": false, "body": {"model": "kimi-m4", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-64"}], "stream": true}}

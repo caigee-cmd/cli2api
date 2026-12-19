@@ -192,8 +192,9 @@ probeAccountsLoop:
 }
 
 // probeAccounts enumerates every currently routable account for the model.
-// It uses a read-only Pool snapshot so probing never advances rotation cursors,
-// region latches, or weight counters used by live traffic.
+// RoutableItems already returns cloneProbe snapshots (identity + model-id
+// maps only) so probing never advances rotation cursors / latches and does
+// not pin Catalog/Quota headers across the multi-account upstream matrix.
 func (e ChatExecutor) probeAccounts(providerFilter, regionFilter, publicModel string, allowed []string) []Item {
 	if e.Pool == nil {
 		return nil
@@ -237,7 +238,7 @@ func (e ChatExecutor) probeModelAttempt(ctx context.Context, item Item, request 
 	}
 	client := e.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		client = providers.DefaultHTTPClient()
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {

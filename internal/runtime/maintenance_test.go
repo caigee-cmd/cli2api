@@ -5,6 +5,12 @@ import (
 	"time"
 )
 
+// checkinDue is the enabled-account form of checkinDueFor used by the schedule
+// tests; production always goes through checkinDueFor with the runtime policy.
+func checkinDue(account Account, configuredTime string, now time.Time) bool {
+	return checkinDueFor(account, configuredTime, now, false)
+}
+
 func TestCheckinSchedule(t *testing.T) {
 	location := time.FixedZone("CST", 8*3600)
 	base := time.Date(2026, 9, 19, 8, 0, 0, 0, location)

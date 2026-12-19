@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -122,14 +123,30 @@ func (c Credential) NeedsRefresh(now time.Time) bool {
 	return now.Add(refreshLead).Unix() >= c.ExpiresAt
 }
 
-// AuthHost returns the OAuth host the credential's tokens belong to.
+// AuthHost returns the OAuth host the credential's tokens belong to. A
+// poisoned override is ignored (empty) so callers fall back to CNOAuthHost.
 func (c Credential) AuthHost() string {
-	return normalizeHost(c.OAuthHost)
+	raw := normalizeHost(c.OAuthHost)
+	if raw == "" {
+		return ""
+	}
+	if err := validateEndpointURL(raw); err != nil {
+		return ""
+	}
+	return raw
 }
 
-// ChatBase returns the managed API base the credential's tokens belong to.
+// ChatBase returns the managed API base the credential's tokens belong to. A
+// poisoned override is ignored (empty) so apiBase falls back to CNBaseURL.
 func (c Credential) ChatBase() string {
-	return normalizeBase(c.BaseURL)
+	raw := normalizeBase(c.BaseURL)
+	if raw == "" {
+		return ""
+	}
+	if err := validateEndpointURL(raw); err != nil {
+		return ""
+	}
+	return raw
 }
 
 // DeviceIDOr returns the stored device identity, minting a placeholder when the
@@ -165,28 +182,67 @@ func ValidateCredential(payload []byte) error {
 	if !credential.Ready() {
 		return errNoAccessToken
 	}
-	return ValidateEndpoints(credential.AuthHost(), credential.ChatBase())
+	// Validate raw stored overrides (not AuthHost/ChatBase, which ignore poison).
+	return ValidateEndpoints(normalizeHost(credential.OAuthHost), normalizeBase(credential.BaseURL))
 }
 
-// ValidateEndpoints rejects non-https or malformed endpoint overrides. An empty
-// value means "use the China-region default".
+// ValidateEndpoints rejects non-https, malformed, or metadata/link-local
+// endpoint overrides. An empty value means "use the China-region default".
 func ValidateEndpoints(oauthHost, baseURL string) error {
 	for _, raw := range []string{oauthHost, baseURL} {
 		if raw == "" {
 			continue
 		}
-		parsed, err := url.Parse(raw)
-		if err != nil || parsed.Host == "" {
-			return fmt.Errorf("kimi endpoint must be an absolute URL")
-		}
-		if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-			return fmt.Errorf("kimi endpoint must not carry credentials, a query, or a fragment")
-		}
-		if !strings.EqualFold(parsed.Scheme, "https") && !acceptTestEndpoint {
-			return fmt.Errorf("kimi endpoint must be an https URL")
+		if err := validateEndpointURL(raw); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func validateEndpointURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("kimi endpoint must be an absolute URL")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("kimi endpoint must not carry credentials, a query, or a fragment")
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") && !acceptTestEndpoint {
+		return fmt.Errorf("kimi endpoint must be an https URL")
+	}
+	if acceptTestEndpoint && (parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost") {
+		return nil
+	}
+	return rejectOverrideHost(parsed.Hostname())
+}
+
+func rejectOverrideHost(host string) error {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return fmt.Errorf("kimi endpoint host is required")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("kimi endpoint must not target loopback hosts")
+	}
+	if host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
+		return fmt.Errorf("kimi endpoint must not target cloud metadata")
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() || isSharedAddressSpace(ip) {
+		return fmt.Errorf("kimi endpoint must not target loopback, private, link-local, multicast, or unspecified addresses")
+	}
+	return nil
+}
+
+// isSharedAddressSpace reports RFC 6598 CGNAT (100.64.0.0/10).
+func isSharedAddressSpace(ip net.IP) bool {
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
 }
 
 // acceptTestEndpoint lets package tests drive the adapter against an httptest

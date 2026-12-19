@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/route"
 )
 
 // ErrAggregationNotFound is re-exported for the console layer's convenience;
@@ -176,7 +177,7 @@ func (a *Aggregations) bindPipeline(ctx context.Context, document *string, membe
 	for _, agg := range list {
 		catalog[agg.ID] = agg
 	}
-	canonical, collected, err := accounts.CollectPipeline(id, *document, catalog)
+	canonical, collected, err := route.CollectPipeline(id, *document, catalog)
 	if err != nil {
 		return operationError("invalid_request", err.Error())
 	}
@@ -247,15 +248,24 @@ func (a *Aggregations) resolveSnapshot(ctx context.Context) (aggregationSnapshot
 }
 
 // Resolve returns an immutable snapshot of one aggregation's members, already
-// filtered by the caller's allowed providers. The executor calls this once per
-// request before taking the Pool lock, and the result is read-only. The hot
-// path is served from an in-memory snapshot, so normal requests add no SQL.
-func (a *Aggregations) Resolve(ctx context.Context, id string, allowedProviders map[string]bool) (accounts.Aggregation, error) {
+// filtered by the caller's API key grants (including region scope). The
+// executor calls this once per request before taking the Pool lock, and the
+// result is read-only. The hot path is served from an in-memory snapshot, so
+// normal requests add no SQL. nil/empty allowedGrants means no member filter.
+func (a *Aggregations) Resolve(ctx context.Context, id string, allowedGrants []string) (accounts.Aggregation, error) {
 	snapshot, err := a.resolveSnapshot(ctx)
 	if err != nil {
 		return accounts.Aggregation{}, err
 	}
 	agg, ok := snapshot[id]
+	if !ok {
+		// Alias fallback: clients may send the human-readable display name
+		// (Aggregation.Name, e.g. "deepseek-v4.1-flash") instead of the logical
+		// model id (e.g. "deepseek-v4-1-flash") advertised by /v1/models. Only a
+		// unique enabled name match is accepted; ambiguous or disabled names
+		// stay not-found so the ordinary bare-model route is preserved.
+		agg, ok = resolveAggregationByName(snapshot, id)
+	}
 	if !ok || !agg.Enabled {
 		return accounts.Aggregation{}, ErrAggregationNotFound
 	}
@@ -265,8 +275,11 @@ func (a *Aggregations) Resolve(ctx context.Context, id string, allowedProviders 
 		if raw := strings.ToLower(strings.TrimSpace(member.Provider)); raw == "" {
 			provider = ""
 		}
-		if allowedProviders != nil && !allowedProviders[provider] {
-			continue
+		// Empty provider must not inherit the qoder family default under grants.
+		if len(allowedGrants) > 0 {
+			if provider == "" || !accounts.GrantsAllowed(provider, member.Region, allowedGrants) {
+				continue
+			}
 		}
 		if provider != "" {
 			member.Provider = provider
@@ -291,4 +304,33 @@ func (a *Aggregations) Resolve(ctx context.Context, id string, allowedProviders 
 	})
 	agg.Members = members
 	return agg, nil
+}
+
+// resolveAggregationByName resolves a request model string against the
+// configured display names. It is a conservative alias for callers that send
+// the console name rather than the logical id. The match is exact after
+// trimming, case-sensitive, limited to enabled aggregations, and only succeeds
+// when the name is unique; a duplicate name is an ambiguous configuration and
+// must not silently pick one group.
+func resolveAggregationByName(snapshot aggregationSnapshot, model string) (accounts.Aggregation, bool) {
+	wanted := strings.TrimSpace(model)
+	if wanted == "" {
+		return accounts.Aggregation{}, false
+	}
+	var match accounts.Aggregation
+	count := 0
+	for _, agg := range snapshot {
+		if !agg.Enabled || strings.TrimSpace(agg.Name) != wanted {
+			continue
+		}
+		match = agg
+		count++
+		if count > 1 {
+			return accounts.Aggregation{}, false
+		}
+	}
+	if count != 1 {
+		return accounts.Aggregation{}, false
+	}
+	return match, true
 }

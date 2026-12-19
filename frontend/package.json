@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
+    "test": "node --test scripts/schedule.test.ts scripts/accountImportDetect.test.ts scripts/mockInflight.test.ts scripts/accountState.test.ts scripts/modelProbe.test.ts scripts/provider.test.ts",
     "preview": "vite preview",
     "sync": "npm run build && node ./scripts/sync-static.mjs"
   },

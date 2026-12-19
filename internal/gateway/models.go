@@ -19,7 +19,7 @@ func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 		models = h.FilterModels(r, models)
 	}
 	// Gateway lists are always region-merged; collapse residual same-id
-	// proven/alias duplicates before aggregation and prefix rewriting.
+	// proven duplicates before aggregation and prefix rewriting.
 	models = control.DedupeModelEntries(models, false)
 	if h != nil && h.DecorateModels != nil {
 		models = h.DecorateModels(r, models)
@@ -29,15 +29,15 @@ func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 		identity = h.requestIdentity(r)
 	}
 	if h != nil && identity.ModelAggregation && h.AggregationKeyModels != nil {
-		// Aggregation keys expose only provider-neutral names (logical model-pool
-		// entries and account aliases), never real provider rows.
+		// Aggregation keys expose only provider-neutral logical model-pool
+		// entries, never real provider rows.
 		models = h.AggregationKeyModels(r.Context(), r, models)
 	} else {
 		if h != nil && h.crossProviderPoolOn() && h.MergeAggregationModels != nil {
 			ctx := r.Context()
 			models = h.MergeAggregationModels(ctx, models)
 		}
-		if h.crossProviderPoolOn() == false && !identity.ModelAggregation {
+		if !h.crossProviderPoolOn() && !identity.ModelAggregation {
 			// The gateway refuses bare ids with the pool off; serve prefixed ids so
 			// OpenAI-compatible clients see exactly what the gateway accepts.
 			// Aggregation keys are the exception: their whole point is a

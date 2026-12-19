@@ -14,7 +14,6 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder/qauth"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -41,6 +40,10 @@ type Client struct {
 	// upstream response head before failing over. Resolved from
 	// QODER_STREAM_TTFB_MS at construction; zero falls back to the default.
 	firstByteTimeout time.Duration
+	// streamIdleTimeout bounds silence while the legacy worker-path
+	// ChatNonStream buffers a response body. Zero resolves
+	// CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 
 	// direct is the in-process chat path. When set, chat does not enter the
 	// per-account Node worker. Login, catalog, and quota still use that worker.
@@ -76,16 +79,62 @@ type cachedBridge struct {
 
 func NewClient() *Client {
 	return &Client{
-		modelsHTTP:       &http.Client{Timeout: 15 * time.Second},
-		healthHTTP:       &http.Client{Timeout: 2 * time.Second},
-		quotaHTTP:        &http.Client{Timeout: 5 * time.Second},
-		adminHTTP:        &http.Client{Timeout: 120 * time.Second},
-		chatHTTP:         &http.Client{Timeout: 120 * time.Second},
-		loginTimeout:     90 * time.Second,
-		loginInterval:    200 * time.Millisecond,
-		firstByteTimeout: resolveFirstByteTimeout(),
-		bridges:          make(map[string]*cachedBridge),
+		modelsHTTP:        providers.NewHTTPClient(15 * time.Second),
+		healthHTTP:        providers.NewHTTPClient(2 * time.Second),
+		quotaHTTP:         providers.NewHTTPClient(5 * time.Second),
+		adminHTTP:         providers.NewHTTPClient(120 * time.Second),
+		chatHTTP:          providers.NewHTTPClient(120 * time.Second),
+		loginTimeout:      90 * time.Second,
+		loginInterval:     200 * time.Millisecond,
+		firstByteTimeout:  resolveFirstByteTimeout(),
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
+		bridges:           make(map[string]*cachedBridge),
 	}
+}
+
+type classifier struct{}
+
+func (classifier) Classify(status int, body string) providers.ClassifiedError {
+	return Classify(status, body)
+}
+
+// Classify maps Qoder worker/gateway HTTP failures onto the shared taxonomy.
+// Chat errors already carry Kind via providers.Error; this classifier covers
+// runtime probes and worker/admin responses that surface as raw status+body.
+func Classify(status int, body string) providers.ClassifiedError {
+	safe := providers.RedactUpstreamBody(body, 500)
+	lower := strings.ToLower(safe)
+	statusOr := func(fallback int) int {
+		if status > 0 {
+			return status
+		}
+		return fallback
+	}
+	message := func(fallback string) string {
+		if strings.TrimSpace(safe) != "" {
+			return safe
+		}
+		return fallback
+	}
+	switch {
+	case status == http.StatusUnauthorized || status == http.StatusForbidden ||
+		strings.Contains(lower, "unauthorized") || strings.Contains(lower, "token_expire"):
+		return providers.ClassifiedError{Kind: accounts.KindAuth, Status: statusOr(http.StatusUnauthorized), Message: message("qoder session dead; re-login required")}
+	case status == http.StatusPaymentRequired || strings.Contains(lower, "insufficient_quota") || strings.Contains(lower, "quota"):
+		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: statusOr(http.StatusPaymentRequired), Message: message("qoder quota exhausted")}
+	case status == http.StatusTooManyRequests || strings.Contains(lower, "10605") || strings.Contains(lower, "rate limit"):
+		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: statusOr(http.StatusTooManyRequests), Message: message("qoder rate limited")}
+	case status == http.StatusNotFound:
+		return providers.ClassifiedError{Kind: accounts.KindModelNotAvailable, Status: status, Message: safe}
+	case status == http.StatusBadRequest || accounts.IsInvalidRequestText(safe):
+		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: statusOr(http.StatusBadRequest), Message: safe}
+	case status >= 500:
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: status, Message: message("qoder upstream unavailable")}
+	}
+	if safe != "" && status >= 400 {
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: status, Message: safe}
+	}
+	return providers.ClassifiedError{}
 }
 
 // SetDirect switches chat onto the in-process COSY client. A nil direct keeps
@@ -155,13 +204,15 @@ func (c *Client) SetLoginWait(timeout, interval time.Duration) {
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:            "qoder",
-		Credential:    patCodec{},
-		Login:         c,
-		Chat:          c,
-		Models:        c,
-		Checkin:       c,
-		CheckinStatus: c,
+		ID:              "qoder",
+		Credential:      patCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		Checkin:         c,
+		CheckinStatus:   c,
+		UpstreamDialect: providers.DialectCOSY,
 		// Prober covers PAT-backed in-process accounts (no worker URL): Probe
 		// bootstraps/renews the Bridge session and Quota pulls the OpenAPI
 		// usage, so the console's status and "refresh credits" match the
@@ -170,6 +221,7 @@ func (c *Client) Adapter() providers.Adapter {
 		// per-account worker URL, and refreshOne keeps using the worker /health
 		// branch because those items carry a non-empty URL.
 		Prober: c,
+		Worker: workerSeam{},
 	}
 }
 
@@ -248,13 +300,6 @@ func (c *Client) Models(ctx context.Context, accountID string) ([]providers.Mode
 		return nil, HTTPStatusError{Op: "models", Status: status, Body: snippet}
 	}
 	return ModelInfos(entries), nil
-}
-
-func numberField(entry map[string]any, key string) int {
-	if value, ok := numberFieldValue(entry, key); ok {
-		return value
-	}
-	return 0
 }
 
 func numberFieldValue(entry map[string]any, key string) (int, bool) {
@@ -339,7 +384,8 @@ func ModelInfos(entries []map[string]any) []providers.ModelInfo {
 				ContextWindow: contextWindowDefault(entry),
 				Reasoning:     boolField(entry, "is_reasoning"),
 				Tools:         true,
-				Images:        true,
+				// Images follows catalog is_vl only; never invent true when absent.
+				Images: qoderEntryImages(entry),
 			},
 		}
 		if maxWindow, ok := qoderLargestContextWindow(entry); ok {
@@ -435,42 +481,6 @@ func floatField(entry map[string]any, key string) (float64, bool) {
 	}
 }
 
-func CatalogIDsFromInfos(models []providers.ModelInfo) []string {
-	ids := make([]string, 0, len(models)*3)
-	for _, model := range models {
-		ids = append(ids, model.PublicModel, model.NativeModel, model.DisplayName)
-	}
-	return ids
-}
-
-// NativeCatalogIDsFromInfos maps each public model ID onto the key Qoder's
-// gateway actually routes, taken from the catalog's mapped_key. Models whose
-// native key is the public ID itself are left out: they need no mapping, and a
-// self-mapping entry would be redundant on every request.
-func NativeCatalogIDsFromInfos(models []providers.ModelInfo) map[string]string {
-	out := make(map[string]string)
-	for _, model := range models {
-		public := strings.TrimSpace(model.PublicModel)
-		native := strings.TrimSpace(model.NativeModel)
-		if public == "" || native == "" {
-			continue
-		}
-		if accounts.CanonicalModelID(public) == accounts.CanonicalModelID(native) {
-			continue
-		}
-		out[accounts.CanonicalModelID(public)] = native
-	}
-	return out
-}
-
-// FreeCatalogIDsFromInfos returns the same id spellings CatalogIDsFromInfos
-// produces, restricted to the models Qoder prices at zero. A free model spends
-// no credits, so the routing pool must know about it to keep serving it from an
-// account whose paid quota is exhausted.
-func FreeCatalogIDsFromInfos(models []providers.ModelInfo) []string {
-	return providers.FreeCatalogIDs(models)
-}
-
 func (c *Client) Probe(ctx context.Context, accountID string) (providers.AccountHealth, error) {
 	// PAT-backed accounts run fully in-process and have no worker URL: probe the
 	// Bridge session directly so the console reflects real readiness/identity.
@@ -507,12 +517,28 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 	}, nil
 }
 
-// IsAuthError reports whether an error is a Qoder gateway authentication
-// rejection (HTTP 401/403). The runtime uses it to show "login required"
-// instead of a generic error when a PAT session can no longer authenticate.
-func IsAuthError(err error) bool {
-	var authErr *qauth.AuthError
-	return errors.As(err, &authErr)
+// WorkerAlive implements providers.WorkerLiveness for the maintenance
+// watchdog. ready=false still counts as alive; only transport failure or a
+// non-ok /health answer triggers a restart.
+func (c *Client) WorkerAlive(ctx context.Context, accountID string) (bool, error) {
+	workerURL, err := c.lookup(accountID)
+	if err != nil {
+		return false, err
+	}
+	c.mu.RLock()
+	httpClient := c.healthHTTP
+	c.mu.RUnlock()
+	if httpClient == nil {
+		httpClient = providers.NewHTTPClient(2 * time.Second)
+	}
+	health, status, err := WorkerClient{HTTP: httpClient}.Health(ctx, workerURL)
+	if err != nil {
+		return false, err
+	}
+	if status >= 300 || !health.OK {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaInfo, error) {
@@ -583,7 +609,7 @@ func (c *Client) QuotaSnapshot(ctx context.Context, accountID string, force bool
 	httpClient := c.quotaHTTP
 	c.mu.RUnlock()
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 5 * time.Second}
+		httpClient = providers.NewHTTPClient(5 * time.Second)
 	}
 	return c.worker(httpClient).Quota(ctx, workerURL, force)
 }
@@ -657,14 +683,18 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	httpClient := c.chatHTTP
 	c.mu.RUnlock()
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = providers.DefaultHTTPClient()
 	}
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		return providers.ChatOutcome{}, TransportError{Err: err}
 	}
+	resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// Non-stream completions can legitimately carry a long answer; match the
+	// direct COSY path's 16 MiB cap instead of truncating around 1 MiB (which
+	// would surface as a JSON decode error on a valid response).
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if resp.StatusCode >= 300 {
 		return providers.ChatOutcome{}, HTTPStatusError{Op: "chat", Status: resp.StatusCode, Body: strings.TrimSpace(string(body))}
 	}
@@ -689,7 +719,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	firstByte := c.firstByteTimeout
 	c.mu.RUnlock()
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = providers.DefaultHTTPClient()
 	}
 	if httpClient.Timeout > 0 {
 		cloned := *httpClient
@@ -836,14 +866,12 @@ func decodeChatOutcome(fallbackModel string, body []byte) (providers.ChatOutcome
 		CacheWriteTokens: parsed.Usage.CacheWriteTokens,
 		UsageSource:      parsed.Usage.Source,
 		Credits:          parsed.Usage.Credits,
-		FinishReason:     "stop",
 	}
 	if outcome.Model == "" {
 		outcome.Model = fallbackModel
 	}
-	if outcome.UsageSource == "" {
-		outcome.UsageSource = "estimate"
-	}
+	// Pass-through: leave UsageSource empty when upstream omitted it rather
+	// than inventing "estimate". Gateway already omits empty usage.source.
 	if len(parsed.Choices) > 0 {
 		outcome.Content = parsed.Choices[0].Message.Content
 		outcome.Reasoning = parsed.Choices[0].Message.ReasoningContent
@@ -853,6 +881,7 @@ func decodeChatOutcome(fallbackModel string, body []byte) (providers.ChatOutcome
 		} else if len(outcome.ToolCalls) > 0 && string(outcome.ToolCalls) != "null" {
 			outcome.FinishReason = "tool_calls"
 		}
+		// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 	}
 	return outcome, nil
 }
@@ -870,4 +899,14 @@ func stringField(entry map[string]any, keys ...string) string {
 func boolField(entry map[string]any, key string) bool {
 	value, _ := entry[key].(bool)
 	return value
+}
+
+// qoderEntryImages maps catalog is_vl onto ModelInfo.Capabilities.Images.
+// Only an explicit is_vl=true claims Images; absent or non-bool is_vl stays false.
+func qoderEntryImages(entry map[string]any) bool {
+	if entry == nil {
+		return false
+	}
+	value, ok := entry["is_vl"].(bool)
+	return ok && value
 }

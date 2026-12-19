@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -156,6 +157,184 @@ func TestDecodeCredentialRoundTripKeepsOuter(t *testing.T) {
 	}
 }
 
+func TestNormalizeCodexUpstreamDeletesNullInstructions(t *testing.T) {
+	fields := map[string]json.RawMessage{
+		"input":        json.RawMessage(`[]`),
+		"instructions": json.RawMessage(`null`),
+	}
+	if err := normalizeCodexUpstream(fields, "gpt-5.5", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["instructions"]; ok {
+		t.Fatalf("null instructions must be deleted, got %s", fields["instructions"])
+	}
+	if string(fields["store"]) != "false" {
+		t.Fatalf("store = %s", fields["store"])
+	}
+}
+
+func TestNormalizeCodexUpstreamStoreInventOmitVsOverride(t *testing.T) {
+	t.Setenv("CLI2API_SHADOW_INVENT", "1")
+	policy.RefreshShadowInvent()
+	policy.ResetInvent()
+	t.Cleanup(func() {
+		t.Setenv("CLI2API_SHADOW_INVENT", "")
+		policy.RefreshShadowInvent()
+		policy.ResetInvent()
+	})
+
+	fields := map[string]json.RawMessage{"input": json.RawMessage(`[]`)}
+	if err := normalizeCodexUpstream(fields, "gpt-5.5", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	sawRequired := false
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "codex" && ev.Field == "store" && ev.Source == "protocol_required" {
+			sawRequired = true
+		}
+		if ev.Provider == "codex" && ev.Field == "store" && ev.Source == "protocol_override" {
+			t.Fatalf("omit store must not LogInvent protocol_override, got %+v", policy.RecentInvent())
+		}
+	}
+	if !sawRequired {
+		t.Fatalf("omit store must LogInvent protocol_required, got %+v", policy.RecentInvent())
+	}
+
+	policy.ResetInvent()
+	fields = map[string]json.RawMessage{
+		"input": json.RawMessage(`[]`),
+		"store": json.RawMessage(`true`),
+	}
+	if err := normalizeCodexUpstream(fields, "gpt-5.5", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	sawOverride := false
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "codex" && ev.Field == "store" && ev.Source == "protocol_override" {
+			sawOverride = true
+		}
+		if ev.Provider == "codex" && ev.Field == "store" && ev.Source == "protocol_required" {
+			t.Fatalf("explicit store=true must LogInvent protocol_override, got %+v", policy.RecentInvent())
+		}
+	}
+	if !sawOverride {
+		t.Fatalf("explicit store=true must LogInvent protocol_override, got %+v", policy.RecentInvent())
+	}
+	if string(fields["store"]) != "false" {
+		t.Fatalf("store = %s", fields["store"])
+	}
+
+	policy.ResetInvent()
+	fields = map[string]json.RawMessage{
+		"input": json.RawMessage(`[]`),
+		"store": json.RawMessage(`false`),
+	}
+	if err := normalizeCodexUpstream(fields, "gpt-5.5", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "codex" && ev.Field == "store" {
+			t.Fatalf("explicit store=false must not LogInvent, got %+v", policy.RecentInvent())
+		}
+	}
+}
+
+func TestNormalizeCodexUpstreamStreamInventOverrideOnly(t *testing.T) {
+	t.Setenv("CLI2API_SHADOW_INVENT", "1")
+	policy.RefreshShadowInvent()
+	policy.ResetInvent()
+	t.Cleanup(func() {
+		t.Setenv("CLI2API_SHADOW_INVENT", "")
+		policy.RefreshShadowInvent()
+		policy.ResetInvent()
+	})
+
+	// Omit stream: silent protocol fill.
+	fields := map[string]json.RawMessage{
+		"input": json.RawMessage(`[]`),
+	}
+	if err := normalizeCodexUpstream(fields, "gpt-5.5", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["stream"]) != "true" {
+		t.Fatalf("stream = %s", fields["stream"])
+	}
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "codex" && ev.Field == "stream" {
+			t.Fatalf("omit stream must not LogInvent, got %+v", policy.RecentInvent())
+		}
+	}
+
+	policy.ResetInvent()
+	fields = map[string]json.RawMessage{
+		"input":  json.RawMessage(`[]`),
+		"stream": json.RawMessage(`false`),
+	}
+	if err := normalizeCodexUpstream(fields, "gpt-5.5", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "codex" && ev.Field == "stream" && ev.Source == "protocol_override" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("explicit stream=false must LogInvent protocol_override, got %+v", policy.RecentInvent())
+	}
+
+	policy.ResetInvent()
+	fields = map[string]json.RawMessage{
+		"input":  json.RawMessage(`[]`),
+		"stream": json.RawMessage(`true`),
+	}
+	if err := normalizeCodexUpstream(fields, "gpt-5.5", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "codex" && ev.Field == "stream" {
+			t.Fatalf("explicit stream=true must not LogInvent, got %+v", policy.RecentInvent())
+		}
+	}
+}
+
+func TestEnsureCodexInstructionsInventOnOmit(t *testing.T) {
+	t.Setenv("CLI2API_SHADOW_INVENT", "1")
+	policy.RefreshShadowInvent()
+	t.Cleanup(func() {
+		t.Setenv("CLI2API_SHADOW_INVENT", "")
+		policy.RefreshShadowInvent()
+	})
+
+	body := ensureCodexInstructions([]byte(`{"model":"gpt-5.5","input":[]}`))
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["instructions"]) != `""` {
+		t.Fatalf("non-ChatGPT omit must invent empty instructions: %s", fields["instructions"])
+	}
+	found := false
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "codex" && ev.Field == "instructions" && ev.Source == "protocol_required" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("omit instructions must LogInvent protocol_required, got %+v", policy.RecentInvent())
+	}
+
+	kept := ensureCodexInstructions([]byte(`{"model":"gpt-5.5","instructions":"keep","input":[]}`))
+	if err := json.Unmarshal(kept, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["instructions"]) != `"keep"` {
+		t.Fatalf("explicit instructions rewritten: %s", fields["instructions"])
+	}
+}
+
 func TestNormalizeCodexUpstreamPreservesExplicitParallelFalse(t *testing.T) {
 	fields := map[string]json.RawMessage{
 		"input":               json.RawMessage(`[]`),
@@ -169,7 +348,8 @@ func TestNormalizeCodexUpstreamPreservesExplicitParallelFalse(t *testing.T) {
 		t.Fatalf("parallel_tool_calls = %s", fields["parallel_tool_calls"])
 	}
 
-	// Absent defaults to true when tools are present.
+	// Pass-through: omit invents nothing when tools are present but the client
+	// left parallel_tool_calls unset.
 	fields = map[string]json.RawMessage{
 		"input": json.RawMessage(`[]`),
 		"tools": json.RawMessage(`[{"type":"function","name":"lookup"}]`),
@@ -177,8 +357,37 @@ func TestNormalizeCodexUpstreamPreservesExplicitParallelFalse(t *testing.T) {
 	if err := normalizeCodexUpstream(fields, "gpt-5.5", false, ""); err != nil {
 		t.Fatal(err)
 	}
-	if string(fields["parallel_tool_calls"]) != "true" {
-		t.Fatalf("default parallel_tool_calls = %s", fields["parallel_tool_calls"])
+	if _, ok := fields["parallel_tool_calls"]; ok {
+		t.Fatalf("omit must not invent parallel_tool_calls: %s", fields["parallel_tool_calls"])
+	}
+}
+
+func TestNormalizeCodexUpstreamMergesInclude(t *testing.T) {
+	fields := map[string]json.RawMessage{
+		"input":   json.RawMessage(`[]`),
+		"include": json.RawMessage(`["file_search_call.results"]`),
+	}
+	if err := normalizeCodexUpstream(fields, "gpt-5.5", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	var include []string
+	if err := json.Unmarshal(fields["include"], &include); err != nil {
+		t.Fatalf("include not json: %s", fields["include"])
+	}
+	if len(include) != 2 || include[0] != "reasoning.encrypted_content" || include[1] != "file_search_call.results" {
+		t.Fatalf("include merge = %s", fields["include"])
+	}
+
+	// Already present: keep client order, do not duplicate.
+	fields = map[string]json.RawMessage{
+		"input":   json.RawMessage(`[]`),
+		"include": json.RawMessage(`["file_search_call.results","reasoning.encrypted_content"]`),
+	}
+	if err := normalizeCodexUpstream(fields, "gpt-5.5", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["include"]) != `["file_search_call.results","reasoning.encrypted_content"]` {
+		t.Fatalf("include rewritten: %s", fields["include"])
 	}
 }
 

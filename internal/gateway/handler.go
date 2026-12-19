@@ -32,7 +32,7 @@ type Handler struct {
 	// Injected by app so gateway does not import control/store.
 	MergeAggregationModels func(context.Context, []map[string]any) []map[string]any
 	// AggregationKeyModels builds the provider-neutral list for a key with
-	// model aggregation on: configured logical models plus account aliases.
+	// model aggregation on: configured logical model-pool entries only.
 	AggregationKeyModels func(context.Context, *http.Request, []map[string]any) []map[string]any
 	// AfterAccountUse is an optional non-blocking quota invalidation hook. It
 	// runs after the response/stream finishes, never on receipt of SSE headers.
@@ -40,6 +40,26 @@ type Handler struct {
 	// KeyLimits caps concurrent chat requests per named API key. Nil means
 	// unlimited, which tests and the console chat path rely on.
 	KeyLimits *KeyInFlight
+	// MaxRequestBodyBytes bounds the wire body of chat/messages/responses
+	// requests. Zero keeps the historical 64 MiB default.
+	MaxRequestBodyBytes int64
+	// MaxInflatedBodyBytes bounds the decompressed size of gzip bodies. Zero
+	// falls back to MaxRequestBodyBytes.
+	MaxInflatedBodyBytes int64
+}
+
+func (h *Handler) maxRequestBodyBytes() int64 {
+	if h != nil && h.MaxRequestBodyBytes > 0 {
+		return h.MaxRequestBodyBytes
+	}
+	return maxChatRequestBytes
+}
+
+func (h *Handler) maxInflatedBodyBytes() int64 {
+	if h != nil && h.MaxInflatedBodyBytes > 0 {
+		return h.MaxInflatedBodyBytes
+	}
+	return h.maxRequestBodyBytes()
 }
 
 func (h *Handler) requestIdentity(r *http.Request) auth.Identity {

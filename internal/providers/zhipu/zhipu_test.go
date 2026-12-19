@@ -3,6 +3,7 @@ package zhipu
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,10 +13,12 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 func init() {
+	providers.CloudDialGuardExempt.Store(true)
 	acceptChatBase = func(parsed *url.URL) bool {
 		if parsed == nil || parsed.Host == "" {
 			return false
@@ -45,6 +48,30 @@ func TestCredentialDefaultsToPayGAndRejectsBadBase(t *testing.T) {
 	}
 }
 
+func TestRejectOverrideHostBlocksMetadata(t *testing.T) {
+	if err := rejectOverrideHost("169.254.169.254"); err == nil {
+		t.Fatal("link-local metadata must be rejected")
+	}
+	if err := rejectOverrideHost("metadata.google.internal"); err == nil {
+		t.Fatal("GCP metadata host must be rejected")
+	}
+	if err := rejectOverrideHost("open.bigmodel.cn"); err != nil {
+		t.Fatalf("official host rejected: %v", err)
+	}
+	prev := acceptChatBase
+	acceptChatBase = func(parsed *url.URL) bool {
+		if parsed == nil || parsed.Host == "" || !strings.EqualFold(parsed.Scheme, "https") {
+			return false
+		}
+		return rejectOverrideHost(parsed.Hostname()) == nil
+	}
+	t.Cleanup(func() { acceptChatBase = prev })
+	bad := Credential{APIKey: "sk-test", BaseURL: "https://169.254.169.254/"}
+	if err := ValidateCredential(mustJSON(t, bad)); err == nil {
+		t.Fatal("link-local https base must be rejected under production acceptChatBase")
+	}
+}
+
 func TestChatEndpointKeepsV4(t *testing.T) {
 	got := chatEndpoint(CodingBaseURL, "/v1/chat/completions")
 	want := CodingBaseURL + "/chat/completions"
@@ -55,6 +82,71 @@ func TestChatEndpointKeepsV4(t *testing.T) {
 		t.Fatalf("bare origin endpoint = %q", got)
 	}
 }
+
+func TestBuildChatBodyOmitsNullAndGatewayFields(t *testing.T) {
+	raw, err := buildChatBody(translate.ChatRequest{
+		Model:    "glm-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		// Gateway-only / prepare fields must not leak onto the OpenAI wire.
+		IsReasoning:    boolPtr(false),
+		EnableThinking: boolPtr(true),
+		MaxInputTokens: json.RawMessage(`128000`),
+		IsMaxMode:      boolPtr(true),
+	}, "glm-5.2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{
+		"temperature", "max_tokens", "top_p",
+		"is_reasoning", "enable_thinking", "enable_reasoning", "thinking",
+		"reasoning_budget_tokens", "context_length", "max_input_tokens", "is_max_mode",
+		"reasoning_effort",
+	} {
+		if _, ok := got[key]; ok {
+			t.Fatalf("pass-through must not invent or leak %s: %#v", key, got[key])
+		}
+	}
+	if got["stream"] != true || got["model"] != "glm-5.2" {
+		t.Fatalf("outbound body = %#v", got)
+	}
+}
+
+func TestBuildChatBodyOmitsGatewayToolResultFields(t *testing.T) {
+	raw, err := buildChatBody(translate.ChatRequest{
+		Model: "glm-5.2",
+		Messages: []translate.ChatMessage{{
+			Role:       "tool",
+			ToolCallID: "t1",
+			Content:    "caption",
+			ToolResultImages: []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
+			},
+			ToolResultIsError: true,
+		}},
+	}, "glm-5.2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "tool_result_images") || strings.Contains(string(raw), "tool_result_is_error") {
+		t.Fatalf("gateway-only fields leaked: %s", raw)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	messages := got["messages"].([]any)
+	message := messages[0].(map[string]any)
+	parts, ok := message["content"].([]any)
+	if !ok || len(parts) < 2 {
+		t.Fatalf("vision tool image must fold into content parts: %#v", message["content"])
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 func TestGLMReasoningScale(t *testing.T) {
 	cases := []struct {
@@ -122,6 +214,87 @@ func TestCatalogDeclaresGLM53Low(t *testing.T) {
 	}
 }
 
+func TestChatContentDeltaPayloadGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{"content only", `{"choices":[{"delta":{"content":"hi"}}]}`, true},
+		{"reasoning only", `{"choices":[{"delta":{"reasoning_content":"think"}}]}`, true},
+		{"null finish", `{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}`, true},
+		{"finish stop", `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, false},
+		{"usage", `{"choices":[{"delta":{}}],"usage":{"prompt_tokens":1}}`, false},
+		{"tool_calls", `{"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := chatContentDeltaPayload(tc.payload); got != tc.want {
+				t.Fatalf("chatContentDeltaPayload=%v want %v", got, tc.want)
+			}
+		})
+	}
+	content, reasoning, ok := chatPlainContentDelta(`{"choices":[{"delta":{"content":"hi","reasoning_content":"r"}}]}`)
+	if !ok || content != "hi" || reasoning != "r" {
+		t.Fatalf("chatPlainContentDelta content=%q reasoning=%q ok=%v", content, reasoning, ok)
+	}
+}
+
+func TestCollectChatSSEOmitsInventedFinishReason(t *testing.T) {
+	body := strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"hi"}}]}`,
+		`data: {"choices":[{"delta":{}}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`,
+		`data: [DONE]`,
+		"",
+	}, "\n"))
+	outcome, err := collectChatSSE(body, "glm-5.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: upstream omit must not invent finish_reason "stop".
+	if outcome.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", outcome.FinishReason)
+	}
+	if outcome.Content != "hi" || outcome.UsageSource != "upstream" || outcome.PromptTokens != 2 || outcome.CompletionTokens != 1 {
+		t.Fatalf("present usage must label source: %+v", outcome)
+	}
+}
+
+func TestCollectChatSSEOmitsInventedUsageSource(t *testing.T) {
+	body := strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"hi"}}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n"))
+	outcome, err := collectChatSSE(body, "glm-5.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: omit invented usage.source when upstream sent no usage tokens.
+	if outcome.UsageSource != "" || outcome.PromptTokens != 0 || outcome.CompletionTokens != 0 {
+		t.Fatalf("must not invent usage: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+}
+
+func TestCollectChatSSEToolCallsDeriveFinish(t *testing.T) {
+	body := strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\"p\":\"a\"}"}}]}}]}`,
+		`data: {"choices":[{"delta":{}}]}`,
+		`data: [DONE]`,
+		"",
+	}, "\n"))
+	outcome, err := collectChatSSE(body, "glm-5.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.FinishReason != "tool_calls" {
+		t.Fatalf("tools present must derive finish_reason tool_calls, got %q", outcome.FinishReason)
+	}
+	if len(outcome.ToolCalls) == 0 {
+		t.Fatal("expected tool_calls payload")
+	}
+}
+
 func TestChatStreamPostsBearerAndRelaysSSE(t *testing.T) {
 	var gotAuth, gotPath string
 	var gotBody map[string]any
@@ -162,8 +335,70 @@ func TestChatStreamPostsBearerAndRelaysSSE(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if outcome.Content != "ok" || outcome.PromptTokens != 3 || outcome.CompletionTokens != 1 {
-		t.Fatalf("outcome = %+v", outcome)
+	if outcome.Content != "ok" || outcome.UsageSource != "upstream" || outcome.PromptTokens != 3 || outcome.CompletionTokens != 1 {
+		t.Fatalf("present usage must label source: %+v", outcome)
+	}
+}
+
+func TestChatNonStreamStalledCollectFailsStreamIdle(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer upstream.Close()
+
+	store := &memoryStore{payload: mustJSON(t, Credential{APIKey: "sk-live", BaseURL: upstream.URL + "/v4"})}
+	client := NewClient(store)
+	client.streamIdleTimeout = 60 * time.Millisecond
+	started := time.Now()
+	_, err := client.ChatNonStream(context.Background(), "acc", translate.ChatRequest{
+		Model:    "glm-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if !errors.Is(err, providers.ErrStreamIdle) {
+		t.Fatalf("err=%v, want ErrStreamIdle", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("stalled collect took %s; idle guard did not fire", elapsed)
+	}
+}
+
+func TestChatNonStreamProgressingLongCollectSucceeds(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		for i := 0; i < 6; i++ {
+			_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"x"},"finish_reason":null}]}`+"\n\n")
+			flusher.Flush()
+			if i < 5 {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n")
+	}))
+	defer upstream.Close()
+
+	store := &memoryStore{payload: mustJSON(t, Credential{APIKey: "sk-live", BaseURL: upstream.URL + "/v4"})}
+	client := NewClient(store)
+	client.streamIdleTimeout = 60 * time.Millisecond
+	outcome, err := client.ChatNonStream(context.Background(), "acc", translate.ChatRequest{
+		Model:    "glm-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("progressing collect failed: %v", err)
+	}
+	if outcome.Content != "xxxxxx" {
+		t.Fatalf("content=%q, want xxxxxx", outcome.Content)
 	}
 }
 

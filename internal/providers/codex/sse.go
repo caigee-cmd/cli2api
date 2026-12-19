@@ -27,13 +27,6 @@ type streamResult struct {
 	Reader io.Reader
 }
 
-func (s *streamResult) Close() error {
-	if closer, ok := s.Reader.(io.Closer); ok {
-		return closer.Close()
-	}
-	return nil
-}
-
 // streamConverter translates codex Responses SSE events into chat-completions
 // chunks line by line.
 type streamConverter struct {
@@ -43,7 +36,6 @@ type streamConverter struct {
 	// per-turn state
 	textStarted      bool
 	reasoningText    strings.Builder
-	reasoningDone    bool
 	toolCalls        map[int]*pendingCall
 	toolOrder        []int
 	finishReason     string
@@ -109,10 +101,7 @@ func scanCodexSSE(body io.Reader, handle func(event, payload string)) {
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-		piece := strings.TrimPrefix(line, "data:")
-		if strings.HasPrefix(piece, " ") {
-			piece = piece[1:]
-		}
+		piece := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
 		if holding && !jsonObjectOpen(data.String()) {
 			flush()
 		}
@@ -170,7 +159,44 @@ func jsonObjectOpen(payload string) bool {
 	return depth > 0
 }
 
+// responsesTextDeltaPayload / responsesReasoningDeltaPayload are cheap gates
+// before a full map unmarshal. Text and reasoning deltas are the bulk of a
+// chat stream; they only need the plain "delta" string.
+func responsesTextDeltaPayload(payload string) bool {
+	return strings.Contains(payload, `"type":"response.output_text.delta"`) ||
+		strings.Contains(payload, `"type": "response.output_text.delta"`)
+}
+
+func responsesReasoningDeltaPayload(payload string) bool {
+	return strings.Contains(payload, `"type":"response.reasoning_summary_text.delta"`) ||
+		strings.Contains(payload, `"type": "response.reasoning_summary_text.delta"`) ||
+		strings.Contains(payload, `"type":"response.reasoning_text.delta"`) ||
+		strings.Contains(payload, `"type": "response.reasoning_text.delta"`)
+}
+
+func responsesPlainDelta(payload string) (string, bool) {
+	var envelope struct {
+		Delta string `json:"delta"`
+	}
+	if json.Unmarshal([]byte(payload), &envelope) != nil {
+		return "", false
+	}
+	return envelope.Delta, true
+}
+
 func (c *streamConverter) handleEvent(event, payload string) {
+	if responsesTextDeltaPayload(payload) {
+		if d, ok := responsesPlainDelta(payload); ok {
+			c.emitContent(d)
+		}
+		return
+	}
+	if responsesReasoningDeltaPayload(payload) {
+		if d, ok := responsesPlainDelta(payload); ok {
+			c.emitReasoning(d)
+		}
+		return
+	}
 	var obj map[string]json.RawMessage
 	if json.Unmarshal([]byte(payload), &obj) != nil {
 		return
@@ -181,12 +207,6 @@ func (c *streamConverter) handleEvent(event, payload string) {
 	}
 	switch typ {
 	case "response.output_text.delta":
-		var delta struct {
-			Delta string `json:"delta"`
-		}
-		if json.Unmarshal(obj["delta"], &delta.Delta) != nil {
-			// delta is a plain string in the payload.
-		}
 		var d string
 		if json.Unmarshal(obj["delta"], &d) == nil {
 			c.emitContent(d)
@@ -258,9 +278,14 @@ func (c *streamConverter) handleEvent(event, payload string) {
 		if json.Unmarshal([]byte(payload), &resp) == nil {
 			c.promptTokens = resp.Response.Usage.InputTokens
 			c.completionTokens = resp.Response.Usage.OutputTokens
-			c.finishReason = "stop"
+			// Pass-through: do not invent finish_reason "stop" when Responses omits it.
+			// incomplete→"length" is the intentional Responses↔Chat Completions
+			// semantic map (gateway maps "length" back to response.incomplete).
 			if typ == "response.incomplete" {
 				c.finishReason = "length"
+			}
+			if len(c.toolOrder) > 0 {
+				c.finishReason = "tool_calls"
 			}
 			c.sawTerminal = true
 			c.emitUsage()
@@ -284,11 +309,8 @@ func (c *streamConverter) emitContent(text string) {
 		return
 	}
 	c.textStarted = true
-	c.writeChunk(map[string]any{
-		"choices": []any{map[string]any{
-			"index": 0,
-			"delta": map[string]any{"content": text},
-		}},
+	c.writeChunk(openAIStreamChunk{
+		Choices: []openAIStreamChoice{{Index: 0, Delta: openAIStreamDelta{Content: text}}},
 	})
 }
 
@@ -297,11 +319,8 @@ func (c *streamConverter) emitReasoning(text string) {
 		return
 	}
 	c.reasoningText.WriteString(text)
-	c.writeChunk(map[string]any{
-		"choices": []any{map[string]any{
-			"index": 0,
-			"delta": map[string]any{"reasoning_content": text},
-		}},
+	c.writeChunk(openAIStreamChunk{
+		Choices: []openAIStreamChoice{{Index: 0, Delta: openAIStreamDelta{ReasoningContent: text}}},
 	})
 }
 
@@ -327,15 +346,13 @@ func (c *streamConverter) emitToolArgDelta(outputIndex int, itemID, delta string
 	if !call.announced {
 		return
 	}
-	c.writeChunk(map[string]any{
-		"choices": []any{map[string]any{
-			"index": 0,
-			"delta": map[string]any{
-				"tool_calls": []any{map[string]any{
-					"index":    call.index,
-					"function": map[string]any{"arguments": delta},
-				}},
-			},
+	c.writeChunk(openAIStreamChunk{
+		Choices: []openAIStreamChoice{{
+			Index: 0,
+			Delta: openAIStreamDelta{ToolCalls: []openAIToolCall{{
+				Index:    call.index,
+				Function: openAIToolFunction{Arguments: delta},
+			}}},
 		}},
 	})
 }
@@ -355,20 +372,18 @@ func (c *streamConverter) emitToolDone(outputIndex int, itemID, callID, name, ar
 		return
 	}
 	call.announced = true
-	c.writeChunk(map[string]any{
-		"choices": []any{map[string]any{
-			"index": 0,
-			"delta": map[string]any{
-				"tool_calls": []any{map[string]any{
-					"index": call.index,
-					"id":    firstNonEmpty(call.id, fmt.Sprintf("call_%d", call.index)),
-					"type":  "function",
-					"function": map[string]any{
-						"name":      call.name,
-						"arguments": call.arguments.String(),
-					},
-				}},
-			},
+	c.writeChunk(openAIStreamChunk{
+		Choices: []openAIStreamChoice{{
+			Index: 0,
+			Delta: openAIStreamDelta{ToolCalls: []openAIToolCall{{
+				Index: call.index,
+				ID:    firstNonEmpty(call.id, fmt.Sprintf("call_%d", call.index)),
+				Type:  "function",
+				Function: openAIToolFunction{
+					Name:      call.name,
+					Arguments: call.arguments.String(),
+				},
+			}}},
 		}},
 	})
 }
@@ -377,22 +392,22 @@ func (c *streamConverter) emitUsage() {
 	if c.promptTokens == 0 && c.completionTokens == 0 {
 		return
 	}
-	c.writeChunk(map[string]any{
-		"usage": map[string]any{
-			"prompt_tokens":     c.promptTokens,
-			"completion_tokens": c.completionTokens,
-			"total_tokens":      c.promptTokens + c.completionTokens,
+	c.writeChunk(openAIStreamChunk{
+		Usage: &openAIStreamUsage{
+			PromptTokens:     c.promptTokens,
+			CompletionTokens: c.completionTokens,
+			TotalTokens:      c.promptTokens + c.completionTokens,
 		},
 	})
 }
 
 func (c *streamConverter) emitFinish() {
-	c.writeChunk(map[string]any{
-		"choices": []any{map[string]any{
-			"index":         0,
-			"delta":         map[string]any{},
-			"finish_reason": firstNonEmpty(c.finishReason, "stop"),
-		}},
+	finish := c.finishReason
+	if len(c.toolOrder) > 0 && finish != "length" {
+		finish = "tool_calls"
+	}
+	c.writeChunk(openAIStreamChunk{
+		Choices: []openAIStreamChoice{{Index: 0, Delta: openAIStreamDelta{}, FinishReason: finish}},
 	})
 	c.emitDone()
 }
@@ -401,12 +416,52 @@ func (c *streamConverter) emitDone() {
 	_, _ = c.writer.Write([]byte("data: [DONE]\n\n"))
 }
 
-func (c *streamConverter) writeChunk(obj map[string]any) {
-	obj["object"] = "chat.completion.chunk"
-	obj["model"] = c.model
-	obj["created"] = time.Now().Unix()
-	obj["id"] = "chatcmpl-codex"
-	payload, err := json.Marshal(obj)
+// Typed OpenAI chat-completion.chunk wire for Codex Responses→Chat SSE emit.
+type openAIStreamChunk struct {
+	ID      string               `json:"id"`
+	Object  string               `json:"object"`
+	Created int64                `json:"created"`
+	Model   string               `json:"model"`
+	Choices []openAIStreamChoice `json:"choices,omitempty"`
+	Usage   *openAIStreamUsage   `json:"usage,omitempty"`
+}
+
+type openAIStreamChoice struct {
+	Index        int               `json:"index"`
+	Delta        openAIStreamDelta `json:"delta"`
+	FinishReason string            `json:"finish_reason,omitempty"`
+}
+
+type openAIStreamDelta struct {
+	Content          string           `json:"content,omitempty"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
+}
+
+type openAIToolCall struct {
+	Index    int                `json:"index"`
+	ID       string             `json:"id,omitempty"`
+	Type     string             `json:"type,omitempty"`
+	Function openAIToolFunction `json:"function"`
+}
+
+type openAIToolFunction struct {
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+}
+
+type openAIStreamUsage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+func (c *streamConverter) writeChunk(chunk openAIStreamChunk) {
+	chunk.Object = "chat.completion.chunk"
+	chunk.Model = c.model
+	chunk.Created = time.Now().Unix()
+	chunk.ID = "chatcmpl-codex"
+	payload, err := json.Marshal(chunk)
 	if err != nil {
 		return
 	}
@@ -416,13 +471,26 @@ func (c *streamConverter) writeChunk(obj map[string]any) {
 // aggregate reads a full upstream Responses SSE body and returns the final
 // ChatOutcome, used for non-stream requests.
 func aggregate(body io.Reader, model string) (providers.ChatOutcome, error) {
-	outcome := providers.ChatOutcome{Model: model, FinishReason: "stop", UsageSource: "upstream"}
+	// Pass-through: do not invent finish_reason "stop" when Responses omits it.
+	outcome := providers.ChatOutcome{Model: model}
 	var content strings.Builder
 	var reasoning strings.Builder
 	var toolCalls []json.RawMessage
 	sawTerminal := false
 
 	scanCodexSSE(body, func(_, payload string) {
+		if responsesTextDeltaPayload(payload) {
+			if d, ok := responsesPlainDelta(payload); ok {
+				content.WriteString(d)
+			}
+			return
+		}
+		if responsesReasoningDeltaPayload(payload) {
+			if d, ok := responsesPlainDelta(payload); ok {
+				reasoning.WriteString(d)
+			}
+			return
+		}
 		var obj map[string]json.RawMessage
 		if json.Unmarshal([]byte(payload), &obj) != nil {
 			return
@@ -442,7 +510,7 @@ func aggregate(body io.Reader, model string) (providers.ChatOutcome, error) {
 			var resp struct {
 				Response struct {
 					Status string `json:"status"`
-					Usage  struct {
+					Usage  *struct {
 						InputTokens  int `json:"input_tokens"`
 						OutputTokens int `json:"output_tokens"`
 					} `json:"usage"`
@@ -450,9 +518,14 @@ func aggregate(body io.Reader, model string) (providers.ChatOutcome, error) {
 				} `json:"response"`
 			}
 			if json.Unmarshal([]byte(payload), &resp) == nil {
-				outcome.PromptTokens = resp.Response.Usage.InputTokens
-				outcome.CompletionTokens = resp.Response.Usage.OutputTokens
+				if resp.Response.Usage != nil {
+					// Pass-through: only label usage.source when upstream sent usage.
+					outcome.UsageSource = "upstream"
+					outcome.PromptTokens = resp.Response.Usage.InputTokens
+					outcome.CompletionTokens = resp.Response.Usage.OutputTokens
+				}
 				if rawMapString(obj, "type") == "response.incomplete" {
+					// Intentional semantic map: Responses incomplete ↔ Chat "length".
 					outcome.FinishReason = "length"
 				}
 				// Extract tool calls from completed output items.
@@ -515,4 +588,13 @@ type responseBody struct {
 	closer io.Closer
 }
 
-func (r *responseBody) Close() error { return r.closer.Close() }
+func (r *responseBody) Close() error {
+	var first error
+	if closer, ok := r.Reader.(io.Closer); ok {
+		first = closer.Close()
+	}
+	if err := r.closer.Close(); first == nil {
+		first = err
+	}
+	return first
+}

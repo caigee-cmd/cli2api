@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 )
 
 // Health/probe scheduling. Quota fetch failures must not flip Ready.
@@ -81,7 +80,7 @@ func (m *Manager) refreshDetached(ctx context.Context, account Account, forceQuo
 		// credential on an account the operator deliberately disabled must not
 		// make the card look like a routable account that needs attention.
 		kind := KindUnavailable
-		if qoder.IsAuthError(err) {
+		if providers.IsAuthFailure(err) {
 			kind = KindAuth
 		}
 		_ = m.store.ObserveHealth(ctx, account.ID, "", err.Error(), kind)
@@ -118,19 +117,36 @@ func (m *Manager) refreshDetached(ctx context.Context, account Account, forceQuo
 			return qerr
 		}
 	} else {
-		go func(accountID string, prober providers.AccountProber) {
+		m.goBackground(func() {
 			quotaCtx, cancel := context.WithTimeout(m.runCtx, 5*time.Second)
 			defer cancel()
-			m.fetchProviderQuota(quotaCtx, accountID, prober)
-		}(account.ID, adapter.Prober)
+			m.fetchProviderQuota(quotaCtx, account.ID, adapter.Prober)
+		})
 	}
 	return nil
 }
 
 // AccountView returns the same projection the accounts list builds, for one
 func (m *Manager) RefreshAll(ctx context.Context, forceQuota bool) error {
+	if m == nil || m.pool == nil {
+		return nil
+	}
+	// ForEach under the pool lock; ByID clones outside so we never nest locks
+	// and dead accounts skip the catalog-sized clone entirely.
+	ids := make([]string, 0, m.pool.Counts().Items)
+	m.pool.ForEach(func(item Item) bool {
+		if item.RuntimeState == "dead" {
+			return true
+		}
+		ids = append(ids, item.ID)
+		return true
+	})
 	var joined error
-	for _, item := range m.pool.Items() {
+	for _, id := range ids {
+		item, ok := m.pool.ByID(id)
+		if !ok {
+			continue
+		}
 		if err := m.refreshOne(ctx, item, forceQuota); err != nil {
 			var quotaErr *QuotaRefreshError
 			if errors.As(err, &quotaErr) {
@@ -152,8 +168,21 @@ func (m *Manager) refreshOne(ctx context.Context, item Item, forceQuota bool) er
 	if item.Runtime == string(providers.RuntimeInProcess) || strings.TrimSpace(item.URL) == "" {
 		return m.refreshInProcess(ctx, item, forceQuota)
 	}
-	client := qoder.WorkerClient{HTTP: m.httpClient}
-	health, statusCode, err := client.Health(ctx, item.URL)
+	// Legacy Qoder child-process workers (and any future Prober-backed child
+	// runtime): Probe/Quota go through the Adapter. Qoder's Prober falls back
+	// to WorkerClient via locate, so refresh no longer needs a direct
+	// WorkerClient health/quota hop here.
+	if adapter, ok := m.providers.Get(item.Provider); ok && adapter.Prober != nil {
+		return m.refreshInProcess(ctx, item, forceQuota)
+	}
+	worker := m.workerRuntimeFor(item.Provider)
+	if worker == nil {
+		err := fmt.Errorf("health account %s: no child-process worker runtime registered", item.ID)
+		m.pool.MergeHealth(item.ID, false, false, 0, item.Restarts, err.Error())
+		_ = m.store.Observe(ctx, item.ID, "", "error", err.Error(), KindUnavailable)
+		return err
+	}
+	health, statusCode, err := worker.WorkerHealth(ctx, item.URL)
 	if err != nil {
 		if statusCode == 0 {
 			ready := false
@@ -186,7 +215,8 @@ func (m *Manager) refreshOne(ctx context.Context, item Item, forceQuota bool) er
 		// them concurrently so a quota outage cannot prevent catalog refresh.
 		quotaDone := make(chan error, 1)
 		go func() { quotaDone <- m.fetchQuota(ctx, item.ID, item.URL, forceQuota) }()
-		m.fetchAccountModels(ctx, item)
+		// Catalog failures are recorded on the account; only quota is propagated.
+		_ = m.fetchAccountModels(ctx, item)
 		quotaErr := <-quotaDone
 		if quotaErr != nil {
 			return quotaErr
@@ -201,7 +231,7 @@ func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bo
 		// No prober registered: leave pool state alone and never hit ""+/health.
 		// If the adapter provides a catalog, refresh models so pool routing knows them.
 		if ok && adapter.Models != nil {
-			m.fetchAccountModels(ctx, item)
+			_ = m.fetchAccountModels(ctx, item)
 		}
 		return nil
 	}
@@ -215,7 +245,7 @@ func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bo
 		// transient outage: mark the account login_required so the card shows
 		// "re-login" instead of a generic error.
 		status, kind := "error", KindUnavailable
-		if qoder.IsAuthError(err) {
+		if providers.IsAuthFailure(err) {
 			status, kind = "login_required", KindAuth
 		}
 		_ = m.store.Observe(ctx, item.ID, "", status, err.Error(), kind)
@@ -247,7 +277,8 @@ func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bo
 	if !health.Ready && !health.Hot {
 		return nil
 	}
-	m.fetchAccountModels(ctx, item)
+	// Catalog failures are recorded on the account; probe readiness is unchanged.
+	_ = m.fetchAccountModels(ctx, item)
 	// Quota is fetched after readiness so an upstream quota outage never flips
 	// Ready. A manual "refresh credits" (forceQuota) must hit upstream and
 	// complete before returning, so the console row it replaces carries the
@@ -260,11 +291,11 @@ func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bo
 			return qerr
 		}
 	} else {
-		go func(accountID string, prober providers.AccountProber) {
+		m.goBackground(func() {
 			quotaCtx, cancel := context.WithTimeout(m.runCtx, 5*time.Second)
 			defer cancel()
-			m.fetchProviderQuota(quotaCtx, accountID, prober)
-		}(item.ID, adapter.Prober)
+			m.fetchProviderQuota(quotaCtx, item.ID, adapter.Prober)
+		})
 	}
 	return nil
 }
@@ -301,8 +332,19 @@ func (m *Manager) probeHealthOnly(ctx context.Context, item Item) (bool, error) 
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	client := qoder.WorkerClient{HTTP: m.httpClient}
-	health, statusCode, err := client.Health(probeCtx, item.URL)
+	// Prefer Adapter WorkerLiveness so runtime does not hard-code WorkerClient
+	// for Qoder (and any future child-process Prober). Fallback keeps the URL
+	// ping for registrations that have not implemented the seam yet.
+	if adapter, ok := m.providers.Get(item.Provider); ok && adapter.Prober != nil {
+		if alive, ok := adapter.Prober.(providers.WorkerLiveness); ok {
+			return alive.WorkerAlive(probeCtx, item.ID)
+		}
+	}
+	worker := m.workerRuntimeFor(item.Provider)
+	if worker == nil {
+		return false, fmt.Errorf("no child-process worker runtime registered for provider %s", item.Provider)
+	}
+	health, statusCode, err := worker.WorkerHealth(probeCtx, item.URL)
 	if err != nil {
 		return false, err
 	}

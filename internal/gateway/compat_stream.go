@@ -20,7 +20,7 @@ import (
 
 func (h *Handler) observeCompatibilityStreamFailure(r *http.Request, execution Execution, upstream executor.StreamResult, relayErr error) {
 	if r.Context().Err() == nil && !errors.Is(relayErr, context.Canceled) && !errors.Is(relayErr, context.DeadlineExceeded) && !IsStreamClientDisconnect(relayErr) {
-		h.Executor.ObserveStreamFailure(firstNonEmpty(upstream.PoolAccountID, upstream.AccountID), relayErr, execution.Request.Model)
+		h.Executor.ObserveStreamFailure(r.Context(), execution.Request, firstNonEmpty(upstream.PoolAccountID, upstream.AccountID), relayErr, execution.Request.Model)
 	}
 }
 
@@ -45,63 +45,254 @@ func compatibilityStreamWriter(w http.ResponseWriter) io.Writer {
 	return w
 }
 
+// relayAnthropicClientStream picks the single-hop path for /v1/messages.
+// Anthropic upstream SSE is relayed natively; OpenAI chat deltas convert once
+// via RelayAnthropicStream. Never collect into ChatOutcome then rebuild.
+func relayAnthropicClientStream(writer io.Writer, body io.Reader, requestID, model string, toolNames map[string]string, nativeAnthropic bool, streamFormat, usageSource string) (StreamRelayStats, error) {
+	hop := translate.SelectStreamHop(translate.ClientProtocolAnthropic, translate.ParseStreamFormat(streamFormat))
+	if nativeAnthropic || hop == translate.StreamHopPassthrough {
+		return relayNativeAnthropicStream(writer, body, toolNames)
+	}
+	// Primary single-hop: OpenAI chat SSE → Anthropic Messages SSE.
+	return relayAnthropicStreamWithToolNamesAndSource(writer, body, requestID, model, toolNames, usageSource)
+}
+
+// relayOpenAIClientStream picks the single-hop path for /v1/chat/completions.
+// Anthropic upstream SSE converts once via translate.AnthropicSSEToOpenAIChat;
+// OpenAI chat deltas relay with tool-name restore. Never rebuild from ChatOutcome.
+func relayOpenAIClientStream(w http.ResponseWriter, upstream executor.StreamResult, model string, toolNames map[string]string) (StreamRelayStats, error) {
+	body := upstream.Response.Body
+	hop := translate.SelectStreamHop(translate.ClientProtocolChat, translate.ParseStreamFormat(upstream.StreamFormat))
+	switch hop {
+	case translate.StreamHopAnthropicToOpenAI:
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			if err := translate.AnthropicSSEToOpenAIChat(pw, body, model); err != nil {
+				_ = pw.CloseWithError(err)
+			}
+		}()
+		defer pr.Close()
+		return relayOpenAIStreamWithUsageSource(w, pr, toolNames, upstream.UsageSource)
+	case translate.StreamHopResponsesToOpenAI:
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			if err := translate.ResponsesSSEToOpenAIChat(pw, body, model); err != nil {
+				_ = pw.CloseWithError(err)
+			}
+		}()
+		defer pr.Close()
+		return relayOpenAIStreamWithUsageSource(w, pr, toolNames, upstream.UsageSource)
+	default:
+		return relayOpenAIStreamWithUsageSource(w, body, toolNames, upstream.UsageSource)
+	}
+}
+
 // relayNativeAnthropicStream copies an upstream Anthropic SSE stream without
 // translating it back to chat-completions. It only restores request-local tool
 // names in content_block_start events; every other member and block type stays
 // byte-for-byte what the provider sent. The stream is scanned rather than
-// copied blindly so request logs still see message_stop and byte counts.
+// copied blindly so request logs still see message_stop, first-token timing,
+// token usage (including cache_read_input_tokens / cache_creation_input_tokens)
+// and byte counts.
+//
+// Decode/remarsal runs only when a sanitized tool name appears in the frame
+// (same gate as RelayNativeResponsesStream). Usage and stop frames are parsed
+// with a tiny struct so content deltas never pay a full json.Unmarshal.
 func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]string) (StreamRelayStats, error) {
-	stats := StreamRelayStats{UsageSource: "upstream"}
+	stats := StreamRelayStats{}
 	scanner := bufio.NewScanner(src)
-	scanner.Buffer(make([]byte, 64*1024), 2<<20)
+	scanner.Buffer(make([]byte, 64*1024), maxSSELineSize)
+	eventName := ""
+	var frameErr error
 	for scanner.Scan() {
-		line := scanner.Text()
+		line := strings.TrimSuffix(scanner.Text(), "\r")
 		stats.BytesRead += int64(len(line) + 1)
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		}
 		if strings.HasPrefix(line, "data:") {
 			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if payload != "" && payload != "[DONE]" {
 				stats.SSEEventCount++
-				var event map[string]any
-				if json.Unmarshal([]byte(payload), &event) == nil {
-					if eventType, _ := event["type"].(string); eventType == "message_stop" {
-						stats.SawDone = true
+				if anthropicFrameLooksLikeError(eventName, payload) {
+					// Relay the upstream error frame verbatim (including its
+					// terminating blank line) and stop before any trailing
+					// frames. The handler suppresses a second synthesized error
+					// event once FinishReason is "error".
+					stats.FinishReason = "error"
+					if classified := classifyStreamSSEError(eventName, payload); classified != nil {
+						frameErr = classified
+					} else {
+						frameErr = executor.ClassifyUpstreamBody(0, payload)
 					}
-					if len(names) > 0 {
-						restoreAnthropicEventNames(event, names)
-						if encoded, err := json.Marshal(event); err == nil {
-							line = "data: " + string(encoded)
+				} else {
+					if stats.FirstTokenAt == nil && strings.Contains(payload, "content_block_delta") {
+						now := time.Now()
+						stats.FirstTokenAt = &now
+					}
+					if anthropicFrameNeedsObservation(payload) {
+						observeAnthropicStreamFrame(payload, &stats)
+					}
+					if len(names) > 0 && frameMentionsChatToolName(payload, names) {
+						var event map[string]any
+						if json.Unmarshal([]byte(payload), &event) == nil && restoreAnthropicEventNames(event, names) {
+							if encoded, err := json.Marshal(event); err == nil {
+								line = "data: " + string(encoded)
+							}
 						}
 					}
 				}
 			}
 		}
 		if _, err := io.WriteString(dst, line+"\n"); err != nil {
-			return stats, err
+			return stats, newStreamWriteError(err)
+		}
+		if line == "" {
+			eventName = ""
+			if frameErr != nil {
+				return stats, frameErr
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return stats, err
+		return stats, executor.StreamReadError(err)
+	}
+	if frameErr != nil {
+		return stats, frameErr
+	}
+	if !stats.SawDone {
+		return stats, executor.StreamIncompleteError()
 	}
 	return stats, nil
 }
 
-func restoreAnthropicEventNames(value any, names map[string]string) {
+// anthropicFrameLooksLikeError is a cheap gate for native Anthropic error
+// frames. Most content deltas never allocate or unmarshal; only an explicit
+// event: error or a JSON object whose type is error enters classification.
+func anthropicFrameLooksLikeError(eventName, payload string) bool {
+	if strings.EqualFold(strings.TrimSpace(eventName), "error") {
+		return true
+	}
+	trimmed := strings.TrimSpace(payload)
+	if !strings.HasPrefix(trimmed, "{") || !strings.Contains(trimmed, `"error"`) {
+		return false
+	}
+	var frame struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal([]byte(trimmed), &frame) == nil && strings.EqualFold(strings.TrimSpace(frame.Type), "error")
+}
+
+type anthropicSSEUsage struct {
+	InputTokens              int  `json:"input_tokens"`
+	OutputTokens             int  `json:"output_tokens"`
+	CacheReadInputTokens     *int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens *int `json:"cache_creation_input_tokens"`
+}
+
+// anthropicFrameNeedsObservation gates JSON parsing to the only three frame
+// types that carry accounting facts; content deltas stay zero-copy.
+func anthropicFrameNeedsObservation(payload string) bool {
+	return strings.Contains(payload, "message_start") ||
+		strings.Contains(payload, "message_delta") ||
+		strings.Contains(payload, "message_stop")
+}
+
+func observeAnthropicStreamFrame(payload string, stats *StreamRelayStats) {
+	var frame struct {
+		Type    string `json:"type"`
+		Message struct {
+			Usage *anthropicSSEUsage `json:"usage"`
+		} `json:"message"`
+		Usage *anthropicSSEUsage `json:"usage"`
+		Delta struct {
+			StopReason string `json:"stop_reason"`
+		} `json:"delta"`
+	}
+	if json.Unmarshal([]byte(payload), &frame) != nil {
+		return
+	}
+	switch frame.Type {
+	case "message_start":
+		if frame.Message.Usage != nil {
+			applyAnthropicSSEUsage(stats, *frame.Message.Usage)
+		}
+	case "message_delta":
+		if frame.Usage != nil {
+			applyAnthropicSSEUsage(stats, *frame.Usage)
+		}
+		if frame.Delta.StopReason != "" {
+			stats.FinishReason = frame.Delta.StopReason
+		}
+	case "message_stop":
+		stats.SawDone = true
+	}
+}
+
+// applyAnthropicSSEUsage converts Anthropic's split usage fields into the
+// gateway's OpenAI-style totals (prompt includes cached tokens, mirroring
+// anthropicUsage's inverse). Counts on message_delta are cumulative totals, so
+// last-write-wins is correct.
+func applyAnthropicSSEUsage(stats *StreamRelayStats, usage anthropicSSEUsage) {
+	if usage.CacheReadInputTokens != nil {
+		value := *usage.CacheReadInputTokens
+		stats.CacheReadTokens = &value
+		stats.CachedTokens = &value
+	}
+	if usage.CacheCreationInputTokens != nil {
+		value := *usage.CacheCreationInputTokens
+		stats.CacheWriteTokens = &value
+	}
+	if usage.InputTokens > 0 || usage.CacheReadInputTokens != nil || usage.CacheCreationInputTokens != nil {
+		stats.PromptTokens = ptrInt(usage.InputTokens + derefInt(stats.CacheReadTokens) + derefInt(stats.CacheWriteTokens))
+	}
+	if usage.OutputTokens > 0 {
+		stats.CompletionTokens = ptrInt(usage.OutputTokens)
+	}
+	stats.UsageSource = "upstream"
+}
+
+// frameMentionsChatToolName is the cheap gate before unmarshaling an Anthropic
+// SSE data payload for tool-name restore (mirrors native Responses).
+func frameMentionsChatToolName(data string, names map[string]string) bool {
+	for safe := range names {
+		if safe != "" && strings.Contains(data, safe) {
+			return true
+		}
+	}
+	return false
+}
+
+// restoreAnthropicEventNames rewrites nested "name" fields. It returns whether
+// any value changed so callers can skip remarsal on no-op frames.
+func restoreAnthropicEventNames(value any, names map[string]string) bool {
+	changed := false
 	switch typed := value.(type) {
 	case map[string]any:
 		for key, child := range typed {
 			if key == "name" {
 				if text, ok := child.(string); ok {
-					typed[key] = translate.RestoreToolCallName(text, names)
+					if restored := translate.RestoreToolCallName(text, names); restored != text {
+						typed[key] = restored
+						changed = true
+					}
 					continue
 				}
 			}
-			restoreAnthropicEventNames(child, names)
+			if restoreAnthropicEventNames(child, names) {
+				changed = true
+			}
 		}
 	case []any:
 		for _, child := range typed {
-			restoreAnthropicEventNames(child, names)
+			if restoreAnthropicEventNames(child, names) {
+				changed = true
+			}
 		}
 	}
+	return changed
 }
 
 func streamRequestStatus(err error) string {
@@ -150,23 +341,59 @@ func writeSSEEvent(writer io.Writer, event string, payload any) error {
 	}
 	if event != "" {
 		if _, err := fmt.Fprintf(writer, "event: %s\n", event); err != nil {
-			return &StreamRelayWriteError{err: err}
+			return newStreamWriteError(err)
 		}
 	}
 	if _, err := fmt.Fprintf(writer, "data: %s\n\n", encoded); err != nil {
-		return &StreamRelayWriteError{err: err}
+		return newStreamWriteError(err)
 	}
 	return nil
 }
 
 func writeAnthropicStreamError(writer io.Writer, err error) error {
 	classified := ClassifyAPIError(err)
-	return writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]string{"type": anthropicErrorType(classified.Kind), "message": classified.Message}})
+	if err := writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]string{"type": anthropicErrorType(classified.Kind), "message": classified.Message}}); err != nil {
+		return err
+	}
+	// Clients and proxies that treat message_stop as the stream end hang if we
+	// only emit the error event after an early-commit heartbeat or mid-relay
+	// failure (mirrors OpenAI's error + [DONE] close).
+	if err := writeSSEEvent(writer, "message_stop", map[string]string{"type": "message_stop"}); err != nil {
+		return err
+	}
+	flushStreamWriter(writer)
+	return nil
 }
 
 func writeResponsesStreamError(writer io.Writer, err error) error {
 	classified := ClassifyAPIError(err)
-	return writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]any{"type": classified.Type, "code": classified.Code, "message": classified.Message}})
+	if err := writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]any{"type": classified.Type, "code": classified.Code, "message": classified.Message}}); err != nil {
+		return err
+	}
+	// Responses streams terminate on response.failed / completed / incomplete.
+	// Without response.failed after a committed error, clients wait forever.
+	code := firstNonEmpty(classified.Code, "upstream_error")
+	message := firstNonEmpty(classified.Message, code)
+	if err := writeSSEEvent(writer, "response.failed", map[string]any{
+		"type": "response.failed",
+		"response": map[string]any{
+			"status": "failed",
+			"error": map[string]any{
+				"code":    code,
+				"message": message,
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	flushStreamWriter(writer)
+	return nil
+}
+
+func flushStreamWriter(writer io.Writer) {
+	if flusher, ok := writer.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
 
 type streamedChatOutput struct {
@@ -342,7 +569,36 @@ func (o *streamedChatOutput) calls() []proxyToolCall {
 	return calls
 }
 
-func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedChatOutput) error) (StreamRelayStats, streamedChatOutput, error) {
+// hasIncompleteTools mirrors openAIToolNormalizer: finish_reason without [DONE]
+// must not salvage a turn whose tool arguments would only normalize by inventing.
+func (o *streamedChatOutput) hasIncompleteTools() bool {
+	named := 0
+	unfinished := false
+	for _, call := range o.toolCalls {
+		if call == nil {
+			continue
+		}
+		if call.Name == "" {
+			if strings.TrimSpace(call.Arguments) != "" || call.ID != "" {
+				return true
+			}
+			continue
+		}
+		named++
+		if translate.ToolArgumentsUnfinished(call.Arguments) {
+			unfinished = true
+		}
+	}
+	switch o.finishReason {
+	case "tool_calls", "function_call":
+		if named == 0 {
+			return true
+		}
+	}
+	return unfinished
+}
+
+func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedChatOutput) error, defaultUsageSource string) (StreamRelayStats, streamedChatOutput, error) {
 	var stats StreamRelayStats
 	var output streamedChatOutput
 	scanner := bufio.NewScanner(body)
@@ -366,10 +622,12 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 		if !json.Valid(payload) {
 			return nil
 		}
-		if usage, ok := ParseStreamUsageLine("data: " + string(payload)); ok {
+		if usage, ok := parseStreamUsageLineWithSource("data: "+string(payload), defaultUsageSource); ok {
 			usage.FirstTokenAt = stats.FirstTokenAt
 			usage.SawDone = stats.SawDone
-			stats = usage
+			stats.MergeUsage(usage)
+			stats.FirstTokenAt = usage.FirstTokenAt
+			stats.SawDone = usage.SawDone
 		}
 		beforeContent := output.content.Len()
 		output.add(payload)
@@ -398,9 +656,10 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 	if !sawDone {
 		// Several OpenAI-compatible gateways close the connection after the
 		// finish_reason frame without writing [DONE]. Once a finish reason is
-		// present the turn is structurally complete; treating the missing marker
-		// as a truncated stream turns a successful answer into a retryable error.
-		if output.finishReason == "" {
+		// present and tool arguments are complete enough, the turn is
+		// structurally salvageable; unfinished tool args stay incomplete so
+		// converters do not invent a successful tool_use / function_call turn.
+		if output.finishReason == "" || output.hasIncompleteTools() {
 			return stats, output, executor.StreamIncompleteError()
 		}
 	}
@@ -408,11 +667,18 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 	return stats, output, nil
 }
 
+// RelayAnthropicStream is the primary single-hop OpenAI chat SSE → Anthropic
+// Messages SSE converter. Prefer this over collecting ChatOutcome then
+// rebuilding Anthropic events.
 func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model string) (StreamRelayStats, error) {
 	return RelayAnthropicStreamWithToolNames(writer, body, requestID, model, nil)
 }
 
 func RelayAnthropicStreamWithToolNames(writer io.Writer, body io.Reader, requestID, model string, toolNames map[string]string) (StreamRelayStats, error) {
+	return relayAnthropicStreamWithToolNamesAndSource(writer, body, requestID, model, toolNames, "")
+}
+
+func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader, requestID, model string, toolNames map[string]string, defaultUsageSource string) (StreamRelayStats, error) {
 	messageID := "msg_" + requestID
 	if err := writeSSEEvent(writer, "message_start", map[string]any{"type": "message_start", "message": map[string]any{
 		"id": messageID, "type": "message", "role": "assistant", "model": model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil,
@@ -512,14 +778,14 @@ func RelayAnthropicStreamWithToolNames(writer io.Writer, body io.Reader, request
 				if !ok {
 					continue
 				}
-				blockIndex, exists := toolBlocks[index]
+				_, exists := toolBlocks[index]
 				if !exists && delta.Function.Name != "" {
 					if textStarted {
 						if err := closeText(); err != nil {
 							return err
 						}
 					}
-					blockIndex = nextBlock
+					blockIndex := nextBlock
 					nextBlock++
 					toolBlocks[index] = blockIndex
 					callID := delta.ID
@@ -537,7 +803,7 @@ func RelayAnthropicStreamWithToolNames(writer io.Writer, body io.Reader, request
 			}
 		}
 		return nil
-	})
+	}, defaultUsageSource)
 	if err != nil {
 		return stats, err
 	}
@@ -588,6 +854,10 @@ func (w *responsesEventWriter) write(event string, payload any) error {
 }
 
 func RelayResponsesStream(writer io.Writer, body io.Reader, requestID, model string, names map[string]translate.ResponseToolName) (StreamRelayStats, error) {
+	return relayResponsesStreamWithSource(writer, body, requestID, model, names, "")
+}
+
+func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID, model string, names map[string]translate.ResponseToolName, defaultUsageSource string) (StreamRelayStats, error) {
 	eventWriter := responsesEventWriter{writer: writer, toolNames: names}
 	responseID := "resp_" + requestID
 	created := time.Now().Unix()
@@ -717,7 +987,7 @@ func RelayResponsesStream(writer io.Writer, body io.Reader, requestID, model str
 			}
 		}
 		return nil
-	})
+	}, defaultUsageSource)
 	if err != nil {
 		return stats, err
 	}
@@ -850,16 +1120,6 @@ func resolvedCallIndex(output *streamedChatOutput, position int) (int, bool) {
 		return 0, false
 	}
 	return output.resolved[position], true
-}
-
-func accumulatedToolArguments(output *streamedChatOutput, index int) string {
-	if output == nil {
-		return ""
-	}
-	if call := output.toolCalls[index]; call != nil {
-		return call.Arguments
-	}
-	return ""
 }
 
 func sortedBlockIndexes(blocks map[int]int) []int {

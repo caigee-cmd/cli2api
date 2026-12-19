@@ -3,7 +3,10 @@
 deploy/.env
 **/node_modules
 frontend/dist
+dist
 internal/webui/static
+artifacts
+*.exe
 *.db
 *.sqlite
 *.sqlite3

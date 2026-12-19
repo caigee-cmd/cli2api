@@ -2,16 +2,26 @@ package executor
 
 import (
 	"encoding/json"
+	"math/rand"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
-const maxRetryAfter = 10 * time.Minute
+const maxRetryAfter = accounts.MaxRateLimitCooldown
 const minRateLimitCooldown = 30 * time.Second
+const maxQuotaRetryAfter = 24 * time.Hour
+
+// Test seams: cooldown jitter and Retry-After parsing are deterministic when
+// tests install fixed clock/random sources.
+var (
+	retryAfterNow       = time.Now
+	cooldownJitterInt63 = rand.Int63n
+)
 
 type Classified struct {
 	Kind       string
@@ -25,6 +35,9 @@ type Classified struct {
 	// Model scopes the cooldown to one public model. When set, only that
 	// model is cooled; the account keeps serving everything else.
 	Model string
+	// Source is accounts.CooldownSourceUpstream or CooldownSourceGateway.
+	// Empty means upstream (provider-originated).
+	Source string
 }
 
 // backoffFloor and backoffCeiling bound the exponential backoff applied to
@@ -54,22 +67,31 @@ func nextBackoffCooldown(base time.Duration, level int) (time.Duration, int) {
 	return next, level + 1
 }
 
-func ParseRetryAfter(raw string, fallback time.Duration) time.Duration {
-	if parsed := parseRetryAfterValue(raw, time.Now()); parsed > 0 {
-		return clampRetryAfter(parsed)
+// applyCooldownJitter spreads ±12.5% around a cooldown so shared upstream
+// outages do not wake every personal account in the same tick.
+func applyCooldownJitter(d time.Duration) time.Duration {
+	if d <= time.Second {
+		return d
 	}
-	return clampRetryAfter(fallback)
+	span := d / 8
+	if span <= 0 {
+		return d
+	}
+	return d - span + time.Duration(cooldownJitterInt63(int64(2*span)+1))
 }
 
 func ParseRetryAfterHint(body, header string, fallback time.Duration) time.Duration {
-	now := time.Now()
+	return clampRetryAfter(parseRetryAfterHintValue(body, header, fallback, retryAfterNow()))
+}
+
+func parseRetryAfterHintValue(body, header string, fallback time.Duration, now time.Time) time.Duration {
 	if parsed := parseRetryAfterValue(header, now); parsed > 0 {
-		return clampRetryAfter(parsed)
+		return parsed
 	}
 	if parsed := retryAfterFromBody(body, now); parsed > 0 {
-		return clampRetryAfter(parsed)
+		return parsed
 	}
-	return clampRetryAfter(fallback)
+	return fallback
 }
 
 func parseRetryAfterValue(raw string, now time.Time) time.Duration {
@@ -170,6 +192,7 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 		strings.Contains(lower, "dynamic model catalog is unavailable") ||
 		strings.Contains(lower, "model catalog unavailable")
 	if kind == "" {
+		typeHint := kindHintFromErrorType(code, typ)
 		switch {
 		case quotaLike(lower, code, typ):
 			kind = KindQuota
@@ -177,14 +200,23 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 			kind = KindModelNotAvailable
 		case notReadyLike(lower):
 			kind = KindNotReady
-		case IsInvalidRequestText(lower):
+		case status == 499:
+			kind = KindCanceled
+		case IsInvalidRequestText(lower) || typeHint == KindInvalidRequest:
 			kind = KindInvalidRequest
-		case authLike(lower) && !quotaLike(lower, code, typ) && !rateLike(lower):
+		case (authLike(lower) && !quotaLike(lower, code, typ) && !rateLike(lower)) || typeHint == KindAuth:
 			kind = KindAuth
-		case rateLike(lower) || code == "429" || status == 429:
+		case rateLike(lower) || typeHint == KindRateLimit || code == "429" || status == 429:
 			kind = KindRateLimit
 		case status == 401 || status == 403:
 			kind = KindAuth
+		case status >= 400 && status < 500 &&
+			status != 401 && status != 403 && status != 408 && status != 409 && status != 429:
+			// A bare 4xx other than auth/rate/timeout/conflict means the
+			// request shape or content is wrong. Retrying another account or
+			// cooling this one down would misreport provider health and may
+			// trip shared failover for a deterministic client error.
+			kind = KindInvalidRequest
 		default:
 			kind = KindUnavailable
 		}
@@ -199,7 +231,11 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 		kind = KindQuota
 	}
 
-	out := Classified{Kind: kind, Message: strings.TrimSpace(msg), Code: firstNonEmpty(code, kind), Type: firstNonEmpty(typ, "api_error")}
+	out := Classified{
+		Kind: kind, Message: strings.TrimSpace(msg), Code: firstNonEmpty(code, kind), Type: firstNonEmpty(typ, "api_error"),
+		// HTTP/body classification is an upstream answer by default.
+		Source: CooldownSourceUpstream,
+	}
 	switch kind {
 	case KindQuota:
 		out.Status = 429
@@ -208,9 +244,23 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 		// When every account is exhausted the route itself stops with
 		// insufficient_quota (see quotaBlockedMessage / coolingPickError).
 		out.Failover = true
-		out.Cooldown = NextLocalMidnightCooldown()
+		if hint := parseRetryAfterHintValue(body, retryAfter, 0, retryAfterNow()); hint > 0 {
+			if hint > maxQuotaRetryAfter {
+				hint = maxQuotaRetryAfter
+			}
+			out.Cooldown = hint
+		} else {
+			out.Cooldown = NextLocalMidnightCooldown()
+		}
 		out.Code = firstNonEmpty(code, "insufficient_quota")
 		out.Type = "insufficient_quota"
+	case KindCanceled:
+		out.Status = 499
+		out.Failover = false
+		out.Cooldown = 0
+		out.Code = firstNonEmpty(code, "request_canceled")
+		out.Type = firstNonEmpty(typ, "api_error")
+		out.Source = CooldownSourceGateway
 	case KindRateLimit:
 		out.Status = 429
 		if code == providers.CodeUpstreamQueued {
@@ -243,6 +293,8 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 		out.Failover = true
 		out.Cooldown = ParseRetryAfterHint(body, retryAfter, 10*time.Second)
 		out.Code = firstNonEmpty(code, "not_ready")
+		// Worker/context readiness is a local gate, not an upstream cool-down.
+		out.Source = CooldownSourceGateway
 	case KindInvalidRequest:
 		// Request content the upstream rejected; retrying on another account
 		// cannot succeed, and the account itself is healthy.
@@ -305,31 +357,18 @@ func extractError(body string) (msg, code, typ, kind string) {
 	var parsed map[string]any
 	if json.Unmarshal([]byte(text), &parsed) == nil {
 		if errObj, ok := parsed["error"].(map[string]any); ok {
-			msg, _ = errObj["message"].(string)
-			if msg == "" {
-				msg, _ = errObj["msg"].(string)
-			}
-			code = stringifyJSONCode(errObj["code"])
-			typ, _ = errObj["type"].(string)
-			kind, _ = errObj["kind"].(string)
-			if data, ok := errObj["data"].(map[string]any); ok {
-				if msg == "" {
-					msg, _ = data["message"].(string)
-					if msg == "" {
-						msg, _ = data["msg"].(string)
-					}
-				}
-				if code == "" {
-					code = stringifyJSONCode(data["code"])
-				}
-				if typ == "" {
-					typ, _ = data["type"].(string)
-				}
-				if kind == "" {
-					kind, _ = data["kind"].(string)
+			return extractErrorObject(errObj)
+		}
+		// OpenAI Responses terminal failures wrap the error under
+		// response.error ({"type":"response.failed","response":{"error":{...}}}).
+		// Parse the nested object so status/kind/cooldown classification and
+		// the client-facing message/code match an equivalent HTTP error body.
+		if response, ok := parsed["response"].(map[string]any); ok {
+			if errObj, ok := response["error"].(map[string]any); ok {
+				if msg, code, typ, kind := extractErrorObject(errObj); msg != "" || code != "" || typ != "" || kind != "" {
+					return msg, code, typ, kind
 				}
 			}
-			return msg, code, typ, kind
 		}
 		if m, ok := parsed["message"].(string); ok {
 			msg = m
@@ -361,6 +400,50 @@ func extractError(body string) (msg, code, typ, kind string) {
 		}
 	}
 	return text, "", "", ""
+}
+
+func kindHintFromErrorType(code, typ string) string {
+	for _, raw := range []string{code, typ} {
+		value := strings.ToLower(strings.TrimSpace(raw))
+		switch {
+		case value == "":
+		case strings.Contains(value, "invalid_request"), strings.Contains(value, "bad_request"), value == "validation_error":
+			return KindInvalidRequest
+		case strings.Contains(value, "rate_limit"), strings.Contains(value, "too_many_requests"):
+			return KindRateLimit
+		case strings.Contains(value, "authentication"), strings.Contains(value, "permission"), strings.Contains(value, "unauthorized"):
+			return KindAuth
+		}
+	}
+	return ""
+}
+
+func extractErrorObject(errObj map[string]any) (msg, code, typ, kind string) {
+	msg, _ = errObj["message"].(string)
+	if msg == "" {
+		msg, _ = errObj["msg"].(string)
+	}
+	code = stringifyJSONCode(errObj["code"])
+	typ, _ = errObj["type"].(string)
+	kind, _ = errObj["kind"].(string)
+	if data, ok := errObj["data"].(map[string]any); ok {
+		if msg == "" {
+			msg, _ = data["message"].(string)
+			if msg == "" {
+				msg, _ = data["msg"].(string)
+			}
+		}
+		if code == "" {
+			code = stringifyJSONCode(data["code"])
+		}
+		if typ == "" {
+			typ, _ = data["type"].(string)
+		}
+		if kind == "" {
+			kind, _ = data["kind"].(string)
+		}
+	}
+	return msg, code, typ, kind
 }
 
 func stringifyJSONCode(v any) string {
@@ -405,15 +488,40 @@ func rateLike(lower string) bool {
 }
 
 func authLike(lower string) bool {
-	return strings.Contains(lower, "null pointer") ||
+	if strings.Contains(lower, "null pointer") ||
 		strings.Contains(lower, "forbidden") ||
 		strings.Contains(lower, "duplicate request") ||
 		strings.Contains(lower, "unauthorized") ||
-		strings.Contains(lower, "401") ||
-		strings.Contains(lower, "403") ||
 		strings.Contains(lower, "credential") ||
 		strings.Contains(lower, "refresh token") ||
-		strings.Contains(lower, "access token")
+		strings.Contains(lower, "access token") {
+		return true
+	}
+	// Match status codes as tokens, not digit substrings inside request ids
+	// or hex blobs ("req401abc" must not cool the account as auth).
+	return hasAuthStatusToken(lower, "401") || hasAuthStatusToken(lower, "403")
+}
+
+func hasAuthStatusToken(lower, code string) bool {
+	for idx := 0; idx < len(lower); {
+		i := strings.Index(lower[idx:], code)
+		if i < 0 {
+			return false
+		}
+		i += idx
+		beforeOK := i == 0 || !isAlnumByte(lower[i-1])
+		after := i + len(code)
+		afterOK := after >= len(lower) || !isAlnumByte(lower[after])
+		if beforeOK && afterOK {
+			return true
+		}
+		idx = i + 1
+	}
+	return false
+}
+
+func isAlnumByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func notReadyLike(lower string) bool {

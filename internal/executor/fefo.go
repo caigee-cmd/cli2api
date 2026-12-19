@@ -11,15 +11,10 @@ import (
 // billing day share one priority batch even when their timestamps differ.
 const fefoBillingUTCOffsetSeconds = 8 * 60 * 60
 
-// effectiveCreditModel resolves an account alias to the model whose pricing
-// actually applies. A free alias must stay free, and an empty/auto model must
-// not pretend to spend credits.
-func effectiveCreditModel(item Item, publicModel string) string {
-	model := routeModel(publicModel)
-	if target := item.ModelAliases[model]; target != "" {
-		model = routeModel(target)
-	}
-	return model
+// effectiveCreditModel returns the catalog model whose pricing applies for
+// this request. Empty/auto models must not pretend to spend credits.
+func effectiveCreditModel(_ Item, publicModel string) string {
+	return routeModel(publicModel)
 }
 
 // routeQuotaExceeded is the single quota gate for routing. The historical
@@ -140,16 +135,16 @@ func fefoCreditDay(expiry int64) int64 {
 	return (expiry + fefoBillingUTCOffsetSeconds) / (24 * 60 * 60)
 }
 
-// fefoCandidates narrows the already healthy/model/region/concurrency-filtered
-// pool to each provider's earliest billing day. Providers are grouped by family
-// so a Qoder or Kimi account never has to compete with a WorkBuddy expiry, and
-// the existing ID-cursor round-robin still distributes that day's requests.
-// A provider with no usable dates keeps all of its accounts; inside a provider
-// that has dated accounts, unknown-date accounts are fallback candidates that
-// rejoin as soon as no dated account is available.
-func fefoCandidates(available []Item, publicModel string, now time.Time, resolver func(Item) string) []Item {
-	if len(available) < 2 {
-		return available
+// fefoCandidateIdx narrows already healthy/model/region/concurrency-filtered
+// candidate indices to each provider's earliest billing day. Providers are
+// grouped by family so a Qoder or Kimi account never has to compete with a
+// WorkBuddy expiry, and the existing ID-cursor round-robin still distributes
+// that day's requests. A provider with no usable dates keeps all of its
+// accounts; inside a provider that has dated accounts, unknown-date accounts
+// are fallback candidates that rejoin as soon as no dated account is available.
+func fefoCandidateIdx(items []Item, cand []int, publicModel string, now time.Time, resolver func(Item) string) []int {
+	if len(cand) < 2 {
+		return cand
 	}
 	resolved := func(item Item) string {
 		if resolver != nil {
@@ -161,7 +156,8 @@ func fefoCandidates(available []Item, publicModel string, now time.Time, resolve
 	}
 	minDay := make(map[string]int64, 4)
 	known := make(map[string]bool, 4)
-	for _, item := range available {
+	for _, idx := range cand {
+		item := items[idx]
 		expiry, _ := fefoExpiry(item, resolved(item), now)
 		if expiry <= 0 {
 			continue
@@ -174,25 +170,35 @@ func fefoCandidates(available []Item, publicModel string, now time.Time, resolve
 		}
 	}
 	if len(known) == 0 {
-		return available
+		return cand
 	}
-	out := make([]Item, 0, len(available))
-	for _, item := range available {
+	keep := func(idx int) bool {
+		item := items[idx]
 		family := accounts.NormalizeProviderFamily(item.Provider)
 		if !known[family] {
-			out = append(out, item)
-			continue
+			return true
 		}
 		expiry, _ := fefoExpiry(item, resolved(item), now)
-		if expiry <= 0 || fefoCreditDay(expiry) != minDay[family] {
-			continue
+		return expiry > 0 && fefoCreditDay(expiry) == minDay[family]
+	}
+	// Count first so a zero-keep pass leaves cand untouched.
+	n := 0
+	for _, idx := range cand {
+		if keep(idx) {
+			n++
 		}
-		out = append(out, item)
 	}
-	if len(out) == 0 {
-		return available
+	if n == 0 {
+		return cand
 	}
-	return out
+	w := 0
+	for _, idx := range cand {
+		if keep(idx) {
+			cand[w] = idx
+			w++
+		}
+	}
+	return cand[:w]
 }
 
 // HasFEFOQuota reports whether a completed request could have consumed a
@@ -204,7 +210,10 @@ func (p *Pool) HasFEFOQuota(accountID, publicModel string) bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.routingStrategy != RoutingStrategyFEFO {
+	// Global FEFO always refreshes. When aggregation override is on, a model
+	// may pick FEFO even if the pool default is not — still refresh when the
+	// account carries a tracked package (otherwise a no-op).
+	if p.routingStrategy != RoutingStrategyFEFO && !p.aggregationStrategyOverride {
 		return false
 	}
 	for _, item := range p.items {

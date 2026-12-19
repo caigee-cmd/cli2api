@@ -29,6 +29,9 @@ const (
 
 	loginPendingTTL = 10 * time.Minute
 	refreshSkew     = 60 * time.Second
+	// refreshTimeout caps the leader's exchange so a hung milq host cannot
+	// block every concurrent chat that is waiting on the same account.
+	refreshTimeout = 30 * time.Second
 )
 
 // hostedModel is one entry from the FreeMilk hosted catalog. Mode is the

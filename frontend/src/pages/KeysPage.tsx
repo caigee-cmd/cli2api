@@ -3,10 +3,10 @@ import { HoldToConfirm } from '@/components/motion/HoldToConfirm'
 import { copyText } from '@/lib/clipboard'
 import { useEffect, useState } from 'react'
 import { Alert, Button, Card, Checkbox, Chip, Description, Form, Input, Label, Modal, NumberField } from '@heroui/react'
-import { Copy, Key, Plus, TrashSimple, X } from '@phosphor-icons/react'
+import { ArrowsSplit, Copy, Key, Plus, TrashSimple, X } from '@phosphor-icons/react'
 import { createAPIKey, deleteAPIKey, fetchAPIKeys, revealAPIKey, updateAPIKey, type APIKeyInput, type APIKeyRecord } from '@/api/keys'
 import { ApiError } from '@/api/client'
-import { fetchProviders, type ProviderDescriptor } from '@/api/overview'
+import { fetchProvidersCached, type ProviderDescriptor } from '@/api/overview'
 import { BrandMark } from '@/components/BrandMark'
 import { ProviderMark } from '@/components/ProviderMark'
 import { CompactSwitch } from '@/components/ui/CompactSwitch'
@@ -37,10 +37,16 @@ function providerRegionOptions(descriptors: ProviderDescriptor[]): ProviderRegio
   return options
 }
 
+// Backend sentinel grant: an allowlist of only this entry authorizes logical
+// aggregation models and no upstream provider. It is not a provider region
+// option, so it has to be rendered separately from ProviderMark's fallback.
+const AGGREGATION_GRANT = 'aggregation'
+
 // Grant entries stored on a key: either a bare family ("workbuddy", legacy)
 // or "family:region". Rendering splits them back into provider + region so
 // the region-aware labels apply to both.
 function grantLabel(entry: string, t: (key: string) => string) {
+  if (entry.trim().toLowerCase() === AGGREGATION_GRANT) return t('keysAggregationOnly')
   const separator = entry.indexOf(':')
   const provider = separator === -1 ? entry : entry.slice(0, separator)
   const region = separator === -1 ? '' : entry.slice(separator + 1)
@@ -112,7 +118,7 @@ export function KeysPage() {
   const [verifyBusy, setVerifyBusy] = useState(false)
 
   useEffect(() => {
-    void fetchProviders().then((result) => {
+    void fetchProvidersCached().then((result) => {
       const nextOptions = providerRegionOptions(result.data || [])
       setOptions(nextOptions)
       // An empty region list is not a usable editor state: keep the editor
@@ -273,7 +279,11 @@ export function KeysPage() {
                   {(key.providers.length ? key.providers : ['all']).map((entry) => (
                     <Chip key={entry} size="sm" variant="soft">
                       <span className="flex items-center gap-1.5">
-                        {entry !== 'all' ? <ProviderMark provider={grantProvider(entry)} size={12} /> : <Key size={12} />}
+                        {entry !== 'all'
+                          ? entry.trim().toLowerCase() === AGGREGATION_GRANT
+                            ? <ArrowsSplit size={12} />
+                            : <ProviderMark provider={grantProvider(entry)} size={12} />
+                          : <Key size={12} />}
                         <span>{entry === 'all' ? t('keysAllProviders') : grantLabel(entry, t)}</span>
                       </span>
                     </Chip>
@@ -320,7 +330,8 @@ export function KeysPage() {
         onClose={() => setCreateOpen(false)}
         onSave={async (input) => {
           const created = await createAPIKey(input)
-          setKeys((current) => [created, ...current.map((item) => ({ ...item, secret: undefined }))])
+          // Keep the one-time secret only in the reveal modal, not in list state.
+          setKeys((current) => [{ ...created, secret: undefined, secret_once: undefined }, ...current.map((item) => ({ ...item, secret: undefined }))])
           setCreateOpen(false)
           setRevealed(created)
         }}
@@ -472,6 +483,14 @@ function KeyEditorModal({
   const [providersUntouched, setProvidersUntouched] = useState(true)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const initialProviders = initial?.providers || []
+  const hasAggregationGrant = initialProviders.some((entry) => entry.trim().toLowerCase() === AGGREGATION_GRANT)
+  const summaryEntries = providersUntouched && hasAggregationGrant
+    ? [...new Set([
+      ...initialProviders.filter((entry) => entry.trim().toLowerCase() === AGGREGATION_GRANT),
+      ...selected,
+    ])]
+    : selected
 
   useEffect(() => {
     if (!isOpen) return
@@ -586,7 +605,9 @@ function KeyEditorModal({
                 </FormRow>
                 <div className="space-y-2">
                   <Label className="text-body font-medium text-muted">{t('keysProviders')}</Label>
-                  <Description className="text-caption leading-5 text-muted">{t('keysProvidersHint')}</Description>
+                  <Description className="text-caption leading-5 text-muted">
+                    {providersUntouched && hasAggregationGrant ? t('keysAggregationReplaceHint') : t('keysProvidersHint')}
+                  </Description>
                   {!options.length ? (
                     <p className="rounded-lg bg-surface-secondary px-3 py-2.5 text-caption leading-5 text-muted">{t('keysProvidersNotLoaded')}</p>
                   ) : (
@@ -612,7 +633,7 @@ function KeyEditorModal({
                       })}
                     </div>
                   )}
-                  <p className="text-caption text-muted">{providersLabel(selected, t)}</p>
+                  <p className="text-caption text-muted">{providersLabel(summaryEntries, t)}</p>
                 </div>
               </Modal.Body>
               <Modal.Footer className="justify-end">

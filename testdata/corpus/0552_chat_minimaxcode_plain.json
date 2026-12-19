@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "minimaxcode", "live": false, "body": {"model": "minimaxcode-m6", "messages": [{"role": "user", "content": "hi-552"}], "stream": false}}

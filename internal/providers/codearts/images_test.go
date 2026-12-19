@@ -32,6 +32,7 @@ func TestInlineImageURLPassesThroughDataAndPlainValues(t *testing.T) {
 }
 
 func TestInlineImageURLDownloadsAndInlines(t *testing.T) {
+	t.Setenv(imageFetchAllowPrivateEnv, "1")
 	png := testPNG()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
@@ -53,6 +54,7 @@ func TestInlineImageURLDownloadsAndInlines(t *testing.T) {
 }
 
 func TestInlineImageURLSniffsMimeWhenHeaderMissing(t *testing.T) {
+	t.Setenv(imageFetchAllowPrivateEnv, "1")
 	png := testPNG()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(png) // no Content-Type header
@@ -70,6 +72,7 @@ func TestInlineImageURLSniffsMimeWhenHeaderMissing(t *testing.T) {
 }
 
 func TestInlineImageURLUsesCacheOnSecondFetch(t *testing.T) {
+	t.Setenv(imageFetchAllowPrivateEnv, "1")
 	var hits int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
@@ -97,6 +100,7 @@ func TestInlineImageURLUsesCacheOnSecondFetch(t *testing.T) {
 }
 
 func TestInlineImageURLFailsCleanlyOnHTTPError(t *testing.T) {
+	t.Setenv(imageFetchAllowPrivateEnv, "1")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}))
@@ -113,6 +117,7 @@ func TestInlineImageURLFailsCleanlyOnHTTPError(t *testing.T) {
 }
 
 func TestInlineMessageImagesRewritesPartsInPlace(t *testing.T) {
+	t.Setenv(imageFetchAllowPrivateEnv, "1")
 	png := testPNG()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")

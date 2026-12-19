@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -22,8 +23,13 @@ func buildChatBody(req translate.ChatRequest, model string) (map[string]any, err
 			}
 			continue
 		case "tool", "function":
+			// Pass-through: drop id-less tool_result rather than invent "tool".
+			toolUseID := first(msg.ToolCallID, msg.Name)
+			if toolUseID == "" {
+				continue
+			}
 			result := map[string]any{
-				"type": "tool_result", "tool_use_id": first(msg.ToolCallID, msg.Name, "tool"),
+				"type": "tool_result", "tool_use_id": toolUseID,
 				"content": toolResultContent(msg),
 			}
 			if msg.ToolResultIsError {
@@ -46,12 +52,16 @@ func buildChatBody(req translate.ChatRequest, model string) (map[string]any, err
 						id, _ := call["id"].(string)
 						function, _ := call["function"].(map[string]any)
 						name, _ := function["name"].(string)
+						if strings.TrimSpace(name) == "" {
+							// Pass-through: drop nameless tool_use rather than invent "tool".
+							continue
+						}
 						arguments, _ := function["arguments"].(string)
 						var input any = map[string]any{}
 						if arguments != "" {
 							_ = json.Unmarshal([]byte(arguments), &input)
 						}
-						blocks = append(blocks, map[string]any{"type": "tool_use", "id": first(id, newToolID()), "name": first(name, "tool"), "input": input})
+						blocks = append(blocks, map[string]any{"type": "tool_use", "id": first(id, newToolID()), "name": name, "input": input})
 					}
 				}
 			}
@@ -144,6 +154,10 @@ func applyReasoning(body map[string]any, req translate.ChatRequest, caps provide
 	level := resolveMiniMaxReasoning(intent.Level, caps)
 	switch caps.ReasoningType {
 	case "toggle":
+		if level == "" {
+			// Pass-through: omit invents nothing on switchable models.
+			return ""
+		}
 		if level == "none" {
 			if caps.CanDisableThinking {
 				body["thinking"] = map[string]any{"type": "disabled"}
@@ -154,7 +168,14 @@ func applyReasoning(body map[string]any, req translate.ChatRequest, caps provide
 		body["thinking"] = map[string]any{"type": "adaptive"}
 		return level
 	case "effort":
-		if level == "" || level == "none" {
+		if level == "" {
+			// Pass-through: do not invent catalog/console defaults. onlyReasoning
+			// models (CanDisableThinking=false) still lock via LockedReasoningDefault.
+			level = providers.LockedReasoningDefault(caps)
+			if level == "" {
+				return ""
+			}
+		} else if level == "none" {
 			level = providers.LowestThinkingOption(caps)
 			if level == "" {
 				level = toggleThinkingLevel(caps)
@@ -182,13 +203,11 @@ func resolveMiniMaxReasoning(requested string, caps providers.ModelCapabilities)
 		return toggleThinkingLevel(caps)
 	}
 	if level == "" {
-		if fallback := providers.NormalizeReasoningLevel(caps.ReasoningDefault); fallback != "" {
-			if fallback == "none" && !caps.CanDisableThinking {
-				return toggleThinkingLevel(caps)
-			}
-			return fallback
+		// Pass-through unless onlyReasoning locks the model on.
+		if !caps.CanDisableThinking {
+			return toggleThinkingLevel(caps)
 		}
-		return toggleThinkingLevel(caps)
+		return ""
 	}
 	// A switchable model has only on/off. Any requested depth means adaptive
 	// thinking; it must not fall through the generic ladder and accidentally
@@ -295,11 +314,11 @@ func anthropicToolChoice(raw json.RawMessage, parallel *bool) (map[string]any, b
 			}
 		}
 	}
+	// Pass-through: omit invents nothing. An explicit parallel_tool_calls=false
+	// only rides disable_parallel_tool_use when the client also named a choice;
+	// inventing type:"auto" solely to carry that flag is banned.
 	if len(choice) == 0 {
-		if !parallelDisabled {
-			return nil, true
-		}
-		return map[string]any{"type": "auto", "disable_parallel_tool_use": true}, true
+		return nil, true
 	}
 	if parallelDisabled {
 		choice["disable_parallel_tool_use"] = true
@@ -424,10 +443,13 @@ func requestMaxTokens(req translate.ChatRequest) int {
 		raw = req.MaxCompletionTokens
 	}
 	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		policy.LogInvent("minimaxcode", "max_tokens", "protocol_required", "8192")
 		return 8192
 	}
 	var value int
 	if err := json.Unmarshal(raw, &value); err != nil || value <= 0 {
+		// Client sent a member; replace unusable values rather than invent on omit.
+		policy.LogInvent("minimaxcode", "max_tokens", "protocol_override", "8192")
 		return 8192
 	}
 	return value

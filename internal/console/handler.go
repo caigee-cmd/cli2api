@@ -32,10 +32,9 @@ type Handler struct {
 	RequestedAccount   func(*http.Request) string
 	FilterModels       func(*http.Request, []map[string]any) []map[string]any
 	DecorateModels     func(context.Context, []map[string]any) []map[string]any
-	FetchWorkerModels  func(refresh bool) []map[string]any
 	FetchDisplayModels func(refresh bool, accountID string, mode appsvc.CatalogMode) ([]map[string]any, error)
-	// PeekDisplayModels is cache-only: it never starts a catalog fetch. Used by
-	// diagnostic endpoints that must not trigger background refresh work.
+	// PeekDisplayModels is memo-only: it never starts an L0 refresh. Used by
+	// diagnostic endpoints that must not trigger upstream catalog work.
 	PeekDisplayModels func(accountID string, mode appsvc.CatalogMode) []map[string]any
 	ConsoleKey        func() string
 	// Resources returns the latest server+worker process usage snapshot. app
@@ -73,13 +72,6 @@ func (h *Handler) decorateModels(ctx context.Context, models []map[string]any) [
 	return models
 }
 
-func (h *Handler) fetchWorkerModels(refresh bool) []map[string]any {
-	if h != nil && h.FetchWorkerModels != nil {
-		return h.FetchWorkerModels(refresh)
-	}
-	return nil
-}
-
 func (h *Handler) fetchDisplayModels(refresh bool, accountID string, mode appsvc.CatalogMode) ([]map[string]any, error) {
 	if h != nil && h.FetchDisplayModels != nil {
 		return h.FetchDisplayModels(refresh, accountID, mode)
@@ -109,11 +101,4 @@ func (h *Handler) cfgProxyAPIKey() string {
 		return ""
 	}
 	return h.Cfg.ProxyAPIKey
-}
-
-func (h *Handler) StatsCacheSize() int {
-	if h == nil || h.Recorder == nil {
-		return 0
-	}
-	return h.Recorder.StatsCacheSize()
 }

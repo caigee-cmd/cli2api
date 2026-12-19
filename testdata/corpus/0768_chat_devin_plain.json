@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "devin", "live": false, "body": {"model": "devin-m5", "messages": [{"role": "user", "content": "hi-768"}], "stream": false}}

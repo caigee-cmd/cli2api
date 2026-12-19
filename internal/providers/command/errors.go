@@ -1,25 +1,14 @@
 package command
 
 import (
-	"regexp"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
-var (
-	userKeyPattern = regexp.MustCompile(`user_[A-Za-z0-9._\-]{8,}`)
-	bearerPattern  = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._\-]+`)
-)
-
 func redactSecrets(text string) string {
-	if text == "" {
-		return text
-	}
-	out := userKeyPattern.ReplaceAllString(text, "user_[redacted]")
-	out = bearerPattern.ReplaceAllString(out, "Bearer [redacted]")
-	return out
+	return providers.RedactUpstreamBody(text, 0)
 }
 
 // Classify maps Command Code HTTP / NDJSON error bodies onto the internal

@@ -32,6 +32,70 @@ type Coordinator struct {
 	Running     atomic.Bool
 	mu          sync.Mutex
 	Job         *Job
+
+	// Background update jobs (prepare/apply/monitor) share one lifecycle so
+	// App.Close can cancel in-flight HTTP/SQLite work and wait for it before
+	// the store closes.
+	lifecycleMu sync.Mutex
+	bgCtx       context.Context
+	bgCancel    context.CancelFunc
+	bgClosed    bool
+	bgWG        sync.WaitGroup
+}
+
+func (c *Coordinator) backgroundContext() context.Context {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if c.bgCtx == nil {
+		c.bgCtx, c.bgCancel = context.WithCancel(context.Background())
+	}
+	return c.bgCtx
+}
+
+func (c *Coordinator) goBackground(fn func()) {
+	if c == nil || fn == nil {
+		return
+	}
+	c.lifecycleMu.Lock()
+	if c.bgClosed {
+		c.lifecycleMu.Unlock()
+		return
+	}
+	if c.bgCtx == nil {
+		c.bgCtx, c.bgCancel = context.WithCancel(context.Background())
+	}
+	c.bgWG.Add(1)
+	c.lifecycleMu.Unlock()
+	go func() {
+		defer c.bgWG.Done()
+		fn()
+	}()
+}
+
+// Close cancels and waits for background update work. Safe to call more than
+// once and on a zero-value Coordinator.
+func (c *Coordinator) Close() {
+	if c == nil {
+		return
+	}
+	c.lifecycleMu.Lock()
+	c.bgClosed = true
+	if c.bgCancel != nil {
+		c.bgCancel()
+	}
+	c.lifecycleMu.Unlock()
+	c.bgWG.Wait()
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -102,7 +166,7 @@ func (c *Coordinator) HandlePrepare(w http.ResponseWriter, _ *http.Request) {
 	c.mu.Lock()
 	c.Job = &Job{JobID: jobID, State: "preparing", StartedAt: time.Now().UTC().Format(time.RFC3339)}
 	c.mu.Unlock()
-	go c.prepareImage(jobID)
+	c.goBackground(func() { c.prepareImage(jobID) })
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID})
 }
 
@@ -137,7 +201,7 @@ func (c *Coordinator) HandleRollback(w http.ResponseWriter, r *http.Request) {
 	c.Job = &Job{JobID: jobID, State: "preparing", TargetVersion: target, StartedAt: time.Now().UTC().Format(time.RFC3339)}
 	c.mu.Unlock()
 	c.Maintenance.Store(true)
-	go c.rollback(jobID, target)
+	c.goBackground(func() { c.rollback(jobID, target) })
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "target_version": target})
 }
 
@@ -204,7 +268,7 @@ func (c *Coordinator) HandleApply(w http.ResponseWriter, r *http.Request) {
 	}
 	c.Maintenance.Store(true)
 	c.Mutate(jobID, func(job *Job) { job.State = "backing_up" })
-	go c.applyPrepared(jobID)
+	c.goBackground(func() { c.applyPrepared(jobID) })
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID})
 }
 
@@ -243,13 +307,13 @@ func (c *Coordinator) HandleApplyNow(w http.ResponseWriter, _ *http.Request) {
 	c.Job = &Job{JobID: jobID, State: "preparing", StartedAt: time.Now().UTC().Format(time.RFC3339)}
 	c.mu.Unlock()
 	c.Maintenance.Store(true)
-	go c.prepareOneShot(jobID)
+	c.goBackground(func() { c.prepareOneShot(jobID) })
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID})
 }
 
 func (c *Coordinator) prepareImage(jobID string) {
-	ctx := context.Background()
+	ctx := c.backgroundContext()
 	setUpdateState := func(state string) {
 		c.Mutate(jobID, func(job *Job) { job.State = state })
 	}
@@ -321,11 +385,11 @@ func (c *Coordinator) prepareImage(jobID string) {
 		job.State = "preparing_image"
 		job.AgentJobID = response.JobID
 	})
-	go c.monitorPrepared(jobID, response.JobID)
+	c.goBackground(func() { c.monitorPrepared(jobID, response.JobID) })
 }
 
 func (c *Coordinator) prepareOneShot(jobID string) {
-	ctx := context.Background()
+	ctx := c.backgroundContext()
 	setUpdateState := func(state string) {
 		c.Mutate(jobID, func(job *Job) { job.State = state })
 	}
@@ -378,7 +442,7 @@ func (c *Coordinator) prepareOneShot(jobID string) {
 }
 
 func (c *Coordinator) rollback(jobID, targetVersion string) {
-	ctx := context.Background()
+	ctx := c.backgroundContext()
 	fail := func(message string) {
 		c.Finish(jobID, "failed", message, true)
 		c.Maintenance.Store(false)
@@ -428,7 +492,7 @@ func (c *Coordinator) rollback(jobID, targetVersion string) {
 }
 
 func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion string) {
-	ctx := context.Background()
+	ctx := c.backgroundContext()
 	fail := func(message string) {
 		c.Finish(jobID, "failed", message, true)
 		c.Maintenance.Store(false)
@@ -464,7 +528,7 @@ func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion string)
 		job.State = "running"
 		job.AgentJobID = response.JobID
 	})
-	go c.monitor(jobID, response.JobID)
+	c.goBackground(func() { c.monitor(jobID, response.JobID) })
 }
 
 func (c *Coordinator) applyPrepared(jobID string) {
@@ -482,7 +546,7 @@ func (c *Coordinator) applyPrepared(jobID string) {
 		c.Running.Store(false)
 		return
 	}
-	ctx := context.Background()
+	ctx := c.backgroundContext()
 	if c.Backup == nil {
 		c.Finish(jobID, "failed", "backup unavailable", true)
 		c.Maintenance.Store(false)
@@ -514,14 +578,18 @@ func (c *Coordinator) applyPrepared(jobID string) {
 		job.State = "running"
 		job.AgentJobID = response.JobID
 	})
-	go c.monitor(jobID, response.JobID)
+	c.goBackground(func() { c.monitor(jobID, response.JobID) })
 }
 
 func (c *Coordinator) monitorPrepared(jobID, agentJobID string) {
+	ctx := c.backgroundContext()
 	deadline := time.Now().Add(15 * time.Minute)
 	for time.Now().Before(deadline) {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		status, err := c.Agent.Status(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		status, err := c.Agent.Status(statusCtx)
 		cancel()
 		if err == nil && (status.JobID == "" || status.JobID == agentJobID) {
 			switch status.State {
@@ -538,7 +606,12 @@ func (c *Coordinator) monitorPrepared(jobID, agentJobID string) {
 				return
 			}
 		}
-		time.Sleep(2 * time.Second)
+		if !sleepContext(ctx, 2*time.Second) {
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	c.Finish(jobID, "failed", "Image preparation timed out", true)
 	c.Running.Store(false)
@@ -660,10 +733,14 @@ func (c *Coordinator) Mutate(jobID string, mutate func(*Job)) bool {
 }
 
 func (c *Coordinator) monitor(jobID, agentJobID string) {
+	ctx := c.backgroundContext()
 	deadline := time.Now().Add(15 * time.Minute)
 	for time.Now().Before(deadline) {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		status, err := c.Agent.Status(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		status, err := c.Agent.Status(statusCtx)
 		cancel()
 		if err == nil && (status.JobID == "" || status.JobID == agentJobID) {
 			if status.State == "failed" {
@@ -680,10 +757,17 @@ func (c *Coordinator) monitor(jobID, agentJobID string) {
 			}
 			if status.State == "succeeded" {
 				c.Finish(jobID, "succeeded", "", true)
+				c.Maintenance.Store(false)
+				c.Running.Store(false)
 				return
 			}
 		}
-		time.Sleep(2 * time.Second)
+		if !sleepContext(ctx, 2*time.Second) {
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	c.Finish(jobID, "failed", "Updater health check timed out", true)
 	c.Maintenance.Store(false)

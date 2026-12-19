@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -257,6 +258,39 @@ func TestContextOverflowSSELine(t *testing.T) {
 	if !strings.Contains(got, "invalid_request_error") {
 		t.Fatalf("rewritten line missing invalid_request_error: %s", got)
 	}
+	// Cheap gate: ordinary content deltas stay verbatim (no unmarshal/rewrite).
+	clean := `data: {"choices":[{"delta":{"content":"hi"}}]}`
+	if rewriteContextOverflowSseLine(clean) != clean {
+		t.Fatalf("clean delta must pass through verbatim: %s", rewriteContextOverflowSseLine(clean))
+	}
+}
+
+func TestWrapOverflowSSERewritesStream(t *testing.T) {
+	raw := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n" +
+		"data: {\"error\":{\"type\":\"OverLimitRequestBody\",\"code\":\"400\",\"message\":\"too long\"}}\n" +
+		"data: [DONE]\n"
+	body := wrapOverflowSSE(io.NopCloser(strings.NewReader(raw)))
+	defer body.Close()
+	got, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(got)
+	if !strings.Contains(text, `"content":"hi"`) {
+		t.Fatalf("clean delta lost: %s", text)
+	}
+	if !strings.Contains(text, "context_length_exceeded") {
+		t.Fatalf("overflow frame not rewritten: %s", text)
+	}
+}
+
+func TestCollectChatOutcomeOverflow(t *testing.T) {
+	raw := "data: {\"error\":{\"type\":\"OverLimitRequestBody\",\"code\":\"400\",\"message\":\"too long\"}}\n"
+	_, err := collectChatOutcome(strings.NewReader(raw), "m")
+	var perr *providers.Error
+	if !errors.As(err, &perr) || perr.Code != "context_length_exceeded" {
+		t.Fatalf("err=%v", err)
+	}
 }
 
 func TestContextOverflowBody(t *testing.T) {
@@ -270,6 +304,12 @@ func TestContextOverflowBody(t *testing.T) {
 	}
 	if got := rewriteContextOverflowBody(`{"error":{"message":"other"}}`); got != "" {
 		t.Fatalf("unrelated body must not be rewritten: %q", got)
+	}
+	if !overflowPayloadMaybe(body) {
+		t.Fatal("overflow body must pass the cheap gate")
+	}
+	if overflowPayloadMaybe(`{"choices":[{"delta":{"content":"hi"}}]}`) {
+		t.Fatal("clean chat body must fail the cheap overflow gate")
 	}
 }
 
@@ -445,6 +485,37 @@ func TestBuildChatBodyNormalizations(t *testing.T) {
 	}
 }
 
+func TestBuildChatBodyOmitsGatewayToolResultFields(t *testing.T) {
+	obj, _, err := buildChatBody(translate.ChatRequest{
+		Model: "GLM-5.3",
+		Messages: []translate.ChatMessage{{
+			Role:       "tool",
+			ToolCallID: "t1",
+			Content:    "caption",
+			ToolResultImages: []any{
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
+			},
+			ToolResultIsError: true,
+		}},
+	}, "GLM-5.3", providers.ModelCapabilities{Tools: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "tool_result_images") || strings.Contains(string(raw), "tool_result_is_error") {
+		t.Fatalf("gateway-only fields leaked: %s", raw)
+	}
+	messages := obj["messages"].([]any)
+	message := messages[0].(map[string]any)
+	parts, ok := message["content"].([]any)
+	if !ok || len(parts) < 2 {
+		t.Fatalf("vision tool image must fold into content parts: %#v", message["content"])
+	}
+}
+
 func TestBuildChatBodyLevelNeverUpgrades(t *testing.T) {
 	caps := providers.ModelCapabilities{Reasoning: true, ReasoningOptions: []string{"low", "high", "max"}, ReasoningDefault: "high"}
 	obj := map[string]any{"reasoning_effort": "xhigh"}
@@ -462,11 +533,36 @@ func TestBuildChatBodyLevelNeverUpgrades(t *testing.T) {
 	}
 }
 
-func TestNormalizeToolChoiceUnknownToolDegradesToAuto(t *testing.T) {
-	obj := map[string]any{"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": "nope"}}, "tools": []any{}}
+func TestNormalizeToolChoiceUnknownToolOmits(t *testing.T) {
+	// Pass-through: unknown forced tool must not invent string "auto"; leave
+	// the tools list un-narrowed.
+	tools := []any{
+		map[string]any{"type": "function", "function": map[string]any{"name": "get_time"}},
+	}
+	obj := map[string]any{
+		"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": "nope"}},
+		"tools":       tools,
+	}
 	normalizeToolChoice(obj)
-	if obj["tool_choice"] != "auto" {
-		t.Fatalf("tool_choice = %v", obj["tool_choice"])
+	if _, ok := obj["tool_choice"]; ok {
+		t.Fatalf("unknown forced tool must omit tool_choice, got %#v", obj["tool_choice"])
+	}
+	if got, _ := obj["tools"].([]any); len(got) != 1 {
+		t.Fatalf("tools must stay un-narrowed: %#v", obj["tools"])
+	}
+}
+
+func TestNormalizeToolChoiceEmptyFunctionOmits(t *testing.T) {
+	// Pass-through: nameless forced choice must not invent string "auto".
+	obj := map[string]any{
+		"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": ""}},
+		"tools": []any{
+			map[string]any{"type": "function", "function": map[string]any{"name": "get_time"}},
+		},
+	}
+	normalizeToolChoice(obj)
+	if _, ok := obj["tool_choice"]; ok {
+		t.Fatalf("nameless forced choice must omit tool_choice, got %#v", obj["tool_choice"])
 	}
 }
 

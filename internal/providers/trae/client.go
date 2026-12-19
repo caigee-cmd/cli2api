@@ -17,8 +17,8 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -73,8 +73,6 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	transports proxyutil.TransportCache
-
 	mu      sync.Mutex
 	pending map[string]*loginPending
 	// pendingTraces maps a login_trace_id to the pending entry that issued the
@@ -84,21 +82,36 @@ type Client struct {
 	pendingTraces map[string]*loginPending
 	listener      net.Listener
 	catalog       map[string]providers.ModelInfo
+	// refresh singleflights token refresh by account so concurrent near-expiry
+	// (and 401) callers share one exchange instead of racing SaveCredential.
+	refresh map[string]*refreshCall
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
-const catalogTimeout = 15 * time.Second
+// refreshCall shares one refresh round-trip across concurrent callers.
+type refreshCall struct {
+	done chan struct{}
+	cred Credential
+	err  error
+}
+
+const (
+	catalogTimeout = 15 * time.Second
+	refreshTimeout = 30 * time.Second
+)
 
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 120 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		pending:       map[string]*loginPending{},
-		pendingTraces: map[string]*loginPending{},
+		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		pending:           map[string]*loginPending{},
+		pendingTraces:     map[string]*loginPending{},
+		refresh:           map[string]*refreshCall{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -136,18 +149,11 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-
-	client := *c.http
-
-	transport, err := c.transports.Get(rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
-	}
-
-	return &client, nil
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) do(ctx context.Context, accountID, method, rawURL string, body []byte, setHeaders func(http.Header)) ([]byte, int, error) {
@@ -934,12 +940,16 @@ func (c *Client) GetUserInfo(ctx context.Context, accountID string, credential C
 	}, nil
 }
 
-func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
+func (c *Client) loadCredential(ctx context.Context, accountID string) (Credential, error) {
 	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
 	}
-	credential, err := DecodeCredential(payload)
+	return DecodeCredential(payload)
+}
+
+func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
+	credential, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
 	}
@@ -951,7 +961,61 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	if !credential.needsRefresh(now) {
 		return credential, nil
 	}
-	return c.refreshCredential(ctx, accountID, credential)
+	return c.singleFlightRefresh(ctx, accountID, credential, false)
+}
+
+// singleFlightRefresh runs at most one refresh per account. The leader
+// re-reads the store first so a waiter holding a stale refresh token does not
+// replay it after a peer already rotated. The exchange uses a detached
+// timeout so one cancelled caller cannot fail waiters mid-save.
+// force=true is the 401 path: skip the expiry heuristic, but still reuse a
+// peer that already rotated the access token.
+func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
+	c.mu.Lock()
+	if call, ok := c.refresh[accountID]; ok {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.cred, call.err
+		case <-ctx.Done():
+			return credential, ctx.Err()
+		}
+	}
+	call := &refreshCall{done: make(chan struct{})}
+	c.refresh[accountID] = call
+	c.mu.Unlock()
+
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	refreshed, err := c.refreshIfStale(refreshCtx, accountID, credential, force)
+	cancel()
+	call.cred, call.err = refreshed, err
+	close(call.done)
+	c.mu.Lock()
+	delete(c.refresh, accountID)
+	c.mu.Unlock()
+	return refreshed, err
+}
+
+func (c *Client) refreshIfStale(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
+	stored, err := c.loadCredential(ctx, accountID)
+	if err != nil {
+		return credential, err
+	}
+	now := time.Now()
+	if stored.refreshExpired(now) {
+		_ = c.store.Observe(ctx, accountID, stored.UID, "login_required", "refresh token expired; re-login required", accounts.KindAuth)
+		return stored, fmt.Errorf("trae refresh token expired; re-login required")
+	}
+	if force && stored.AccessToken != "" && stored.AccessToken != credential.AccessToken {
+		return stored, nil
+	}
+	if !force && !stored.needsRefresh(now) {
+		return stored, nil
+	}
+	if stored.RefreshToken != credential.RefreshToken && !force {
+		return stored, nil
+	}
+	return c.refreshCredential(ctx, accountID, stored)
 }
 
 // refreshCredential renews the access token and persists the result.
@@ -1069,76 +1133,15 @@ func (c *Client) lookupCatalogModel(model string) (providers.ModelInfo, bool) {
 	return info, ok
 }
 
-// settingModelKey mirrors control.ModelContextKey so provider settings saved by
-// the console are found again at chat time. Trae config_name is mixed-case and
-// may contain underscores; both sides must canonicalize identically.
-func settingModelKey(model string) string {
-	return accounts.CanonicalModelID(model)
-}
-
 func (c *Client) chatRequest(ctx context.Context, credential Credential, req translate.ChatRequest, accountID string) (*http.Request, providers.ResolvedChat, error) {
-	body := map[string]any{
-		"model":       req.Model,
-		"messages":    req.Messages,
-		"max_tokens":  req.MaxTokens,
-		"temperature": req.Temperature,
-		"tools":       req.Tools,
-		"tool_choice": req.ToolChoice,
-	}
-	if len(req.ResponseFormat) > 0 && string(req.ResponseFormat) != "null" {
-		body["response_format"] = json.RawMessage(req.ResponseFormat)
-	}
-	payload, err := json.Marshal(body)
+	// Typed sanitize + wire map (no Marshal→map). prepareBodyObj mutates the
+	// same map; unknown top-level members still need ChatStreamRaw.
+	req.Messages = translate.SanitizeChatMessages(req.Messages)
+	obj, err := chatRequestWireMap(req)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	rewritten := PrepareBody(payload, c.sceneFor(req.Model))
-	resolved := providers.ResolvedChat{}
-	var obj map[string]any
-	if err := json.Unmarshal(rewritten, &obj); err == nil {
-		maxMode := false
-		storedLevel := ""
-		if req.IsMaxMode != nil {
-			maxMode = *req.IsMaxMode
-		}
-		caps := c.capsFor(req.Model)
-		if setter, ok := c.store.(ModelSettingReader); ok {
-			if stored, err := setter.GetProviderModelSetting(ctx, "trae", settingModelKey(req.Model)); err == nil {
-				if req.IsMaxMode == nil {
-					maxMode = stored.MaxMode
-				}
-				storedLevel = stored.ReasoningEffort
-			}
-		} else if req.IsMaxMode == nil {
-			if maxSetter, ok := c.store.(ModelMaxModeReader); ok {
-				if stored, err := maxSetter.GetProviderModelMaxMode(ctx, "trae", settingModelKey(req.Model)); err == nil {
-					maxMode = stored
-				}
-			}
-		}
-		// Caps may be empty because the catalog has not been fetched (fresh
-		// process, first request) or the model is unknown. Only the unknown
-		// case is unrecoverable; refresh once before deciding.
-		if len(caps.ReasoningOptions) == 0 && !caps.MaxMode && accountID != "" {
-			_, _ = c.Models(ctx, accountID)
-			caps = c.capsFor(req.Model)
-		}
-		if maxMode && !caps.MaxMode {
-			log.Printf("trae model %q: max mode requested but catalog says unsupported; sending default context window", req.Model)
-		}
-		applySoloChatFields(obj, req, maxMode, storedLevel, caps, credential.UID, providers.ConversationFromContext(ctx))
-		resolved.ReasoningLevel = resolvedReasoningLevel(req, storedLevel, caps)
-		if encoded, err := json.Marshal(obj); err == nil {
-			rewritten = encoded
-		}
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		credential.ChatBase()+pathChat, bytes.NewReader(rewritten))
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	SetChatHeaders(httpReq.Header, credential)
-	return httpReq, resolved, nil
+	return c.soloChatHTTPRequest(ctx, credential, obj, req, accountID)
 }
 
 func (c *Client) ChatNonStream(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
@@ -1146,34 +1149,48 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	httpReq, resolved, err := c.chatRequest(ctx, credential, req, accountID)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
 	client.Timeout = 0
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return providers.ChatOutcome{}, err
+	refreshed := false
+	var resolved providers.ResolvedChat
+	for {
+		httpReq, nextResolved, err := c.chatRequest(ctx, credential, req, accountID)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		resolved = nextResolved
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		resp = providers.CollectedBody(resp, c.streamIdleTimeout)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close()
+		if resp.StatusCode < 300 {
+			aggregate, err := Aggregate(bytes.NewReader(body))
+			if err != nil {
+				return providers.ChatOutcome{}, err
+			}
+			outcome, err := outcomeFromAggregate(aggregate, req.Model)
+			if err != nil {
+				return providers.ChatOutcome{}, err
+			}
+			outcome.ReasoningLevel = resolved.ReasoningLevel
+			return outcome, nil
+		}
+		if resp.StatusCode != http.StatusUnauthorized || refreshed || credential.RefreshToken == "" {
+			return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
+		}
+		refreshed = true
+		fresh, refreshErr := c.singleFlightRefresh(ctx, accountID, credential, true)
+		if refreshErr != nil {
+			return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
+		}
+		credential = fresh
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if resp.StatusCode >= 300 {
-		return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
-	}
-	aggregate, err := Aggregate(bytes.NewReader(body))
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	outcome, err := outcomeFromAggregate(aggregate, req.Model)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	outcome.ReasoningLevel = resolved.ReasoningLevel
-	return outcome, nil
 }
 
 func (c *Client) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
@@ -1181,82 +1198,71 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	httpReq, resolved, err := c.chatRequest(ctx, credential, req, accountID)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	client.Timeout = 0
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	if resp.StatusCode >= 300 {
+	refreshed := false
+	var resolved providers.ResolvedChat
+	for {
+		httpReq, nextResolved, err := c.chatRequest(ctx, credential, req, accountID)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		resolved = nextResolved
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		if resp.StatusCode < 300 {
+			streamResp, err := rewriteSoloStream(resp.Body, req.Model)
+			if err != nil {
+				return nil, providers.ResolvedChat{}, err
+			}
+			return streamResp, resolved, nil
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
-		return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
+		if resp.StatusCode != http.StatusUnauthorized || refreshed || credential.RefreshToken == "" {
+			return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
+		}
+		refreshed = true
+		fresh, refreshErr := c.singleFlightRefresh(ctx, accountID, credential, true)
+		if refreshErr != nil {
+			return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
+		}
+		credential = fresh
 	}
-	streamResp, err := rewriteSoloStream(resp.Body, req.Model)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	return streamResp, resolved, nil
 }
 
-func outcomeFromAggregate(aggregate map[string]any, fallbackModel string) (providers.ChatOutcome, error) {
-	raw, err := json.Marshal(aggregate)
-	if err != nil {
-		return providers.ChatOutcome{}, err
+func outcomeFromAggregate(aggregate soloAggregate, fallbackModel string) (providers.ChatOutcome, error) {
+	out := providers.ChatOutcome{
+		Model:        fallbackModel,
+		Content:      aggregate.Content,
+		Reasoning:    aggregate.Reasoning,
+		ToolCalls:    aggregate.ToolCalls,
+		FinishReason: aggregate.FinishReason,
 	}
-	var parsed struct {
-		Model string `json:"model"`
-		Usage struct {
-			PromptTokens         int  `json:"prompt_tokens"`
-			CompletionTokens     int  `json:"completion_tokens"`
-			CacheReadTokens      *int `json:"cache_read_tokens"`
-			CacheWriteTokens     *int `json:"cache_write_tokens"`
-			PromptCacheHitTokens *int `json:"prompt_cache_hit_tokens"`
-			PromptDetails        struct {
-				CachedTokens *int `json:"cached_tokens"`
-			} `json:"prompt_tokens_details"`
-		} `json:"usage"`
-		Choices []struct {
-			FinishReason string `json:"finish_reason"`
-			Message      struct {
-				Content          string          `json:"content"`
-				ReasoningContent string          `json:"reasoning_content"`
-				ToolCalls        json.RawMessage `json:"tool_calls"`
-			} `json:"message"`
-		} `json:"choices"`
+	if aggregate.Model != "" {
+		out.Model = aggregate.Model
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return providers.ChatOutcome{}, err
+	// Aggregate already normalized finish_reason (including tool_calls salvage).
+	if aggregate.Usage != nil {
+		// Pass-through: only label usage.source when upstream actually sent usage.
+		out.UsageSource = "upstream"
+		out.PromptTokens = aggregate.Usage.PromptTokens
+		out.CompletionTokens = aggregate.Usage.CompletionTokens
+		cacheRead := aggregate.Usage.CacheReadTokens
+		if cacheRead == nil {
+			cacheRead = aggregate.Usage.CachedTokensDetails
+		}
+		if cacheRead == nil {
+			cacheRead = aggregate.Usage.PromptCacheHitTokens
+		}
+		out.CacheReadTokens = cacheRead
+		out.CacheWriteTokens = aggregate.Usage.CacheWriteTokens
 	}
-	out := providers.ChatOutcome{UsageSource: "upstream", FinishReason: "stop", Model: fallbackModel}
-	if parsed.Model != "" {
-		out.Model = parsed.Model
-	}
-	if len(parsed.Choices) > 0 {
-		out.Content = parsed.Choices[0].Message.Content
-		out.Reasoning = parsed.Choices[0].Message.ReasoningContent
-		out.ToolCalls = parsed.Choices[0].Message.ToolCalls
-		hasTools := len(out.ToolCalls) > 0 && string(out.ToolCalls) != "null"
-		out.FinishReason = normalizeFinishReason(parsed.Choices[0].FinishReason, hasTools)
-	}
-	out.PromptTokens = parsed.Usage.PromptTokens
-	out.CompletionTokens = parsed.Usage.CompletionTokens
-	cacheRead := parsed.Usage.CacheReadTokens
-	if cacheRead == nil {
-		cacheRead = parsed.Usage.PromptDetails.CachedTokens
-	}
-	if cacheRead == nil {
-		cacheRead = parsed.Usage.PromptCacheHitTokens
-	}
-	out.CacheReadTokens = cacheRead
-	out.CacheWriteTokens = parsed.Usage.CacheWriteTokens
 	return out, nil
 }
 
@@ -1333,36 +1339,37 @@ func extractCode(body string) string {
 
 // Classify maps Trae HTTP/error bodies onto the internal taxonomy.
 func Classify(status int, body string) providers.ClassifiedError {
+	body = providers.RedactUpstreamBody(body, 500)
 	text := strings.ToLower(body)
 	code := extractCode(body)
 	if accounts.IsPromptLimitText(body) {
-		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: 400, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: 400, Message: body}
 	}
 	switch {
 	case code == "1001" || status == 401 || strings.Contains(text, "unauthorized"):
-		return providers.ClassifiedError{Kind: accounts.KindAuth, Status: 401, Message: firstNonEmpty(strings.TrimSpace(body), "session dead; re-login required")}
-	case code == "1005" || (strings.Contains(text, "1005") && strings.Contains(text, "plan")):
-		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 429, Message: firstNonEmpty(strings.TrimSpace(body), "plan limit")}
+		return providers.ClassifiedError{Kind: accounts.KindAuth, Status: 401, Message: firstNonEmpty(body, "session dead; re-login required")}
+	case status == 402 || code == "1005" || (strings.Contains(text, "1005") && strings.Contains(text, "plan")):
+		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 402, Message: firstNonEmpty(body, "plan limit")}
 	case code == "4008":
-		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 429, Message: firstNonEmpty(strings.TrimSpace(body), "solo credits exhausted")}
+		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 429, Message: firstNonEmpty(body, "solo credits exhausted")}
 	case code == "4001":
-		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: 400, Message: firstNonEmpty(strings.TrimSpace(body), "model or ide version mismatch")}
+		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: 400, Message: firstNonEmpty(body, "model or ide version mismatch")}
 	case code == "4011":
-		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: 429, Message: firstNonEmpty(strings.TrimSpace(body), "hard rate limit")}
+		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: 429, Message: firstNonEmpty(body, "hard rate limit")}
 	case status == 429 || strings.Contains(text, "too many requests"):
-		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: 429, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: 429, Message: body}
 	case status == 404:
-		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 404, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 404, Message: body}
 	case status == 400 || accounts.IsPromptLimitText(body) || accounts.IsInvalidRequestText(body):
-		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: firstNonEmptyStatus(status, 400), Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: firstNonEmptyStatus(status, 400), Message: body}
 	case status >= 500:
-		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: status, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: status, Message: body}
 	}
 	if code != "" && code != "0" && status < 300 {
 		if code == "9074" {
 			return providers.ClassifiedError{}
 		}
-		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 502, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 502, Message: body}
 	}
 	return providers.ClassifiedError{}
 }
@@ -1453,12 +1460,6 @@ type entitlementBucket struct {
 	remain int64
 	used   int64
 	total  int64
-}
-
-// parseEntitlementUsage sums every credit pack (both buckets).
-func parseEntitlementUsage(body []byte) (remain, used, total int64) {
-	general, work := parseEntitlementBuckets(body)
-	return general.remain + work.remain, general.used + work.used, general.total + work.total
 }
 
 // parseEntitlementBuckets splits the credit packs into the General bucket
@@ -1600,16 +1601,21 @@ func checkinReqSourceBody(credential Credential) []byte {
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:            "trae",
-		Credential:    credentialCodec{},
-		Login:         c,
-		Chat:          c,
-		Models:        c,
-		Classifier:    classifier{},
-		ImportExport:  importer{},
-		Prober:        c,
-		Checkin:       c,
-		CheckinStatus: c,
+		ID:              "trae",
+		Credential:      credentialCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{},
+		Prober:          c,
+		Checkin:         c,
+		CheckinStatus:   c,
+		UpstreamDialect: providers.DialectSolo,
+		// NativeChat is the raw-ish Solo rebuild (not OpenAI passthrough).
+		// PreferNativeChat stays false for DialectSolo; the executor calls
+		// ChatStreamRaw on the proprietary path when a raw chat body exists.
+		NativeChat: c,
 	}
 }
 

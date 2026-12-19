@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -13,37 +14,22 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/adapters"
 	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/buildinfo"
 	"github.com/caigee-cmd/cli2api/internal/config"
 	appconsole "github.com/caigee-cmd/cli2api/internal/console"
 	appsvc "github.com/caigee-cmd/cli2api/internal/control"
+	coreregistry "github.com/caigee-cmd/cli2api/internal/core/registry"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	apigateway "github.com/caigee-cmd/cli2api/internal/gateway"
 	applogs "github.com/caigee-cmd/cli2api/internal/logs"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/codearts"
-	"github.com/caigee-cmd/cli2api/internal/providers/codex"
-	"github.com/caigee-cmd/cli2api/internal/providers/command"
-	"github.com/caigee-cmd/cli2api/internal/providers/custom"
-	"github.com/caigee-cmd/cli2api/internal/providers/deveco"
-	"github.com/caigee-cmd/cli2api/internal/providers/devin"
-	"github.com/caigee-cmd/cli2api/internal/providers/doubaowork"
-	"github.com/caigee-cmd/cli2api/internal/providers/freemilk"
-	"github.com/caigee-cmd/cli2api/internal/providers/kimi"
-	"github.com/caigee-cmd/cli2api/internal/providers/kiro"
-	"github.com/caigee-cmd/cli2api/internal/providers/meta"
-	"github.com/caigee-cmd/cli2api/internal/providers/minimaxcode"
-	"github.com/caigee-cmd/cli2api/internal/providers/opencode"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
-	"github.com/caigee-cmd/cli2api/internal/providers/qwenwork"
-	"github.com/caigee-cmd/cli2api/internal/providers/trae"
-	"github.com/caigee-cmd/cli2api/internal/providers/workbuddy"
-	"github.com/caigee-cmd/cli2api/internal/providers/zhipu"
 	accountruntime "github.com/caigee-cmd/cli2api/internal/runtime"
 	httpserver "github.com/caigee-cmd/cli2api/internal/server"
 	sqlstore "github.com/caigee-cmd/cli2api/internal/store"
 	appupdate "github.com/caigee-cmd/cli2api/internal/update"
+	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
 
 // App owns process resources and assembles gateway/console/server.
@@ -56,16 +42,21 @@ type App struct {
 	Manager                *accountruntime.Manager
 	Control                *appsvc.Services
 	Providers              *providers.Registry
+	SpecRegistry           *coreregistry.Registry
 	Recorder               *applogs.RequestRecorder
 	Ring                   *applogs.Ring
 	stopLogs               chan struct{}
 	stopLogsOnce           sync.Once
+	bgCancel               context.CancelFunc
+	bgWG                   sync.WaitGroup
 	SettingsMu             sync.Mutex
 	CrossProviderModelPool atomic.Bool
 	Gateway                *apigateway.Handler
 	Console                *appconsole.Handler
 	Update                 *appupdate.Coordinator
 	HTTP                   *httpserver.Server
+
+	store *sqlstore.Store
 }
 
 func New(cfg config.Config) *App {
@@ -97,10 +88,21 @@ func New(cfg config.Config) *App {
 	if err != nil {
 		panic(err)
 	}
+	if _, err := appsvc.MigrateAggregationStrategies(context.Background(), store); err != nil {
+		panic(err)
+	}
+	aggregationStrategyOverride, err := EnsureAggregationStrategyOverride(context.Background(), store)
+	if err != nil {
+		panic(err)
+	}
 	if _, err := EnsureWorkBuddyCheckinTime(context.Background(), store); err != nil {
 		panic(err)
 	}
 	if _, err := EnsureCheckinDisabledAccounts(context.Background(), store); err != nil {
+		panic(err)
+	}
+	reliabilitySettings, err := EnsureReliabilitySettings(context.Background(), store)
+	if err != nil {
 		panic(err)
 	}
 	cfg.ProxyAPIKey = proxyAPIKey
@@ -110,6 +112,17 @@ func New(cfg config.Config) *App {
 	}
 	ring := applogs.NewRing(2000)
 	log.SetOutput(io.MultiWriter(os.Stderr, ring))
+	// Single-process SQLite deployment: any request row still open at startup
+	// belongs to a previous process that was replaced or crashed. Reconcile it
+	// before serving so stale started/streaming rows do not linger forever.
+	reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), 5*time.Second)
+	reconciled, reconcileErr := store.ReconcileOpenRequestLogs(reconcileCtx, time.Now().UTC())
+	cancelReconcile()
+	if reconcileErr != nil {
+		log.Printf("reconcile open request logs: %v", reconcileErr)
+	} else if reconciled > 0 {
+		log.Printf("reconciled %d abandoned request log(s) from previous process", reconciled)
+	}
 	manager := accountruntime.NewManager(accountruntime.ManagerConfig{
 		DataDir: runtimeDir, BasePort: cfg.WorkerBasePort, NodeBinary: cfg.NodeBinary,
 		DaemonPath: cfg.WorkerDaemonPath, QoderCLIPath: cfg.QoderCLIPath, QoderCNCLIPath: cfg.QoderCNCLIPath,
@@ -130,51 +143,35 @@ func New(cfg config.Config) *App {
 	}
 	pool := manager.Pool()
 	pool.SetRoutingStrategy(routingStrategy)
+	pool.SetAggregationStrategyOverride(aggregationStrategyOverride)
 	pool.SetDefaultCreditFloor(cfg.CreditFloor)
 	pool.SetDefaultPercentFloor(cfg.PercentFloor)
-	providerReg := providers.NewRegistry()
-	workbuddyClient := workbuddy.NewClient(store)
-	providerReg.Register(workbuddyClient.Adapter())
-	providerReg.Register(trae.NewClient(store).Adapter())
-	providerReg.Register(devin.NewClient(store).Adapter())
-	providerReg.Register(command.NewClient(store).Adapter())
-	providerReg.Register(codex.NewClient(store).Adapter())
-	providerReg.Register(zhipu.NewClient(store).Adapter())
-	providerReg.Register(qwenwork.NewClient(store).Adapter())
-	providerReg.Register(kimi.NewClient(store).Adapter())
-	providerReg.Register(minimaxcode.NewClient(store).Adapter())
-	providerReg.Register(codearts.NewClient(store).Adapter())
-	providerReg.Register(kiro.NewClient(store).Adapter())
-	providerReg.Register(meta.NewClient(store).Adapter())
-	providerReg.Register(doubaowork.NewClient(store).Adapter())
-	providerReg.Register(opencode.NewClient(store).Adapter())
-	providerReg.Register(custom.NewClient(store).Adapter())
-	providerReg.Register(freemilk.NewClient(store).Adapter())
-	providerReg.Register(deveco.NewClient(store).Adapter())
-	qoderClient := qoder.NewClient()
-	qoderClient.Bind(manager.AccountURL, manager.ProxyAPIKey)
-	qoderClient.SetDirect(qoder.NewDirect(store, func(ctx context.Context, accountID string) (string, error) {
+	// Load Spec+Hooks builtins first so adapter init installs engine prepare
+	// seams before any chat request. CLI2API_ENGINE is a ModeV2 no-op.
+	specReg := coreregistry.New()
+	if err := adapters.LoadBuiltins(specReg); err != nil {
+		panic(err)
+	}
+	regionOf := func(ctx context.Context, accountID string) (string, error) {
 		account, err := store.Get(ctx, accountID)
 		if err != nil {
 			return "", err
 		}
 		return account.ProviderRegion, nil
-	}))
-	qoderClient.SetPATStore(store, func(ctx context.Context, accountID string) (string, error) {
-		account, err := store.Get(ctx, accountID)
-		if err != nil {
-			return "", err
-		}
-		return account.ProviderRegion, nil
+	}
+	built := adapters.RegisterProviders(store, adapters.QoderWire{
+		Locate:   manager.AccountURL,
+		ProxyKey: manager.ProxyAPIKey,
+		RegionOf: regionOf,
+		PATStore: store,
+		Direct:   adapters.NewQoderDirect(store, regionOf),
 	})
-	providerReg.Register(qoderClient.Adapter())
+	providerReg := built.Registry
 	manager.SetProviders(providerReg)
-	manager.SetWorkBuddy(workbuddyClient)
-	go manager.RefreshAll(context.Background(), false)
+	manager.SetWorkBuddy(built.WorkBuddy)
 	recorder := applogs.NewRequestRecorder(store)
 	stopLogs := make(chan struct{})
-	go recorder.PurgeLoop(stopLogs, time.Hour)
-	go manager.RunMaintenanceLoop(stopLogs)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	checker := appupdate.NewChecker(buildinfo.Version, appupdate.NewGitHubReleaseSource("caigee-cmd/cli2api", cfg.UpdateGitHubToken))
 	var agent appupdate.Agent = appupdate.NewUnixAgentClient(cfg.UpdateSocketPath)
 	if strings.TrimSpace(cfg.UpdateAgentURL) != "" {
@@ -186,28 +183,49 @@ func New(cfg config.Config) *App {
 	chatExecutor.OnAttempt = recorder.Attempt
 	chatExecutor.OnInFlightAcquire = recorder.BindAccount
 	chatExecutor.OnInFlightRelease = recorder.UnbindAccount
-	chatExecutor.CatalogRefresher = manager.RefreshAccountCatalogs
+	chatExecutor.CatalogRefresher = func(ctx context.Context, accountIDs []string) {
+		_ = manager.RefreshAccountCatalogs(ctx, accountIDs)
+	}
+	// Soft-open + retry + wall-clock from persisted reliability settings
+	// (defaults to PersonalReliabilitySettings on first boot).
+	chatExecutor.ApplyReliabilitySettings(reliabilitySettings)
 	a := &App{
-		Cfg:       cfg,
-		Auth:      auth.NewVerifier(proxyAPIKey, store),
-		Executor:  chatExecutor,
-		Pool:      pool,
-		Manager:   manager,
-		Control:   appsvc.New(manager),
-		Providers: providerReg,
-		Recorder:  recorder,
-		Ring:      ring,
-		stopLogs:  stopLogs,
+		Cfg:          cfg,
+		Auth:         auth.NewVerifier(proxyAPIKey, store),
+		Executor:     chatExecutor,
+		Pool:         pool,
+		Manager:      manager,
+		Control:      appsvc.New(manager),
+		Providers:    providerReg,
+		SpecRegistry: specReg,
+		Recorder:     recorder,
+		Ring:         ring,
+		stopLogs:     stopLogs,
+		bgCancel:     bgCancel,
+		store:        store,
 	}
 	a.CrossProviderModelPool.Store(crossProviderModelPool)
-	a.Control.Catalog = appsvc.NewCatalog(a.FetchWorkerModelsForMode)
-	a.Control.Catalog.Store = a.Manager.Store()
+	a.Control.Catalog = appsvc.NewCatalog(a.accountCatalogSnapshot, a.refreshCatalogL0, a.Pool.CatalogGeneration)
 	a.Control.Catalog.Interval = cfg.CatalogRefreshInterval
 	a.Control.Catalog.Health = appsvc.NewCatalogHealth()
-	// Restore the last successful catalog before the first request so a restart
-	// serves the previous model list instead of an empty one.
-	a.Control.Catalog.Restore(context.Background())
-	go a.Control.Catalog.RunRefresher(stopLogs)
+	a.Manager.SetCatalogHealth(a.Control.Catalog.Health)
+	versionfeed.SetPromoteHook(func(channel, _ string) {
+		a.Manager.ExpireCatalogsForChannels(channel)
+	})
+	// Background loops share one lifecycle: Close closes stopLogs, cancels
+	// bgCtx and waits for them before Manager/store teardown so no goroutine
+	// still touches SQLite while the store closes.
+	a.goBackground(func() {
+		// Startup refresh is best-effort; per-account failures are recorded
+		// inside RefreshAll and surfaced through account health.
+		_ = manager.RefreshAll(bgCtx, false)
+	})
+	a.goBackground(func() { recorder.PurgeLoop(stopLogs, time.Hour) })
+	a.goBackground(func() { manager.RunMaintenanceLoop(stopLogs) })
+	// Fill L0 from upstream using the current catalog client identity. There is
+	// no SQLite display snapshot: restart serves models after the first refresh.
+	a.goBackground(func() { a.Manager.EnsureModelCatalogs(bgCtx, true) })
+	a.goBackground(func() { a.Control.Catalog.RunRefresher(stopLogs) })
 	if a.Control.Settings != nil {
 		a.Control.Settings.BindCatalog(a.Control.Catalog)
 	}
@@ -223,12 +241,80 @@ func New(cfg config.Config) *App {
 }
 
 func (a *App) Close() error {
+	if a == nil {
+		return nil
+	}
 	if a.stopLogs != nil {
 		a.stopLogsOnce.Do(func() { close(a.stopLogs) })
 	}
-	managerErr := a.Manager.Close()
-	a.Recorder.Close()
-	return errors.Join(managerErr, a.Manager.Store().Close())
+	if a.bgCancel != nil {
+		a.bgCancel()
+	}
+	if a.Control != nil && a.Control.Catalog != nil {
+		// Cancel and wait for console-triggered L0 fills before manager/store
+		// teardown; request-triggered background loops are waited below.
+		a.Control.Catalog.Stop()
+	}
+	// Wait for app-owned loops before Manager.Close tears down worker
+	// processes and persistence, matching the lifecycle contract.
+	a.bgWG.Wait()
+	if a.Update != nil {
+		// Cancel and wait for background update jobs so no backup or agent
+		// request touches SQLite/HTTP after the store closes.
+		a.Update.Close()
+	}
+	var managerErr error
+	if a.Manager != nil {
+		managerErr = a.Manager.Close()
+	}
+	if a.Recorder != nil {
+		a.Recorder.Close()
+	}
+	if a.store != nil {
+		return errors.Join(managerErr, a.store.Close())
+	}
+	if a.Manager != nil {
+		return errors.Join(managerErr, a.Manager.Store().Close())
+	}
+	return managerErr
+}
+
+// SetDraining flips the readiness endpoint to 503 before the HTTP server stops
+// accepting new connections.
+func (a *App) SetDraining() {
+	if a != nil && a.HTTP != nil {
+		a.HTTP.MarkDraining()
+	}
+}
+
+// checkReady verifies the dependencies /ready promises. The server package
+// does not import store; the closure is injected here.
+func (a *App) checkReady(ctx context.Context) error {
+	if a == nil || a.store == nil {
+		return errors.New("sqlite store unavailable")
+	}
+	if a.Manager == nil {
+		return errors.New("account manager unavailable")
+	}
+	db := a.store.DB()
+	if db == nil {
+		return errors.New("sqlite handle unavailable")
+	}
+	if err := db.PingContext(ctx); err != nil {
+		return fmt.Errorf("sqlite ping: %w", err)
+	}
+	return nil
+}
+
+func (a *App) goBackground(fn func()) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.bgWG.Add(1)
+	go func() {
+		defer a.bgWG.Done()
+		fn()
+	}()
 }
 
 func (a *App) Handler() http.Handler {
@@ -284,6 +370,7 @@ func (a *App) newHTTP() *httpserver.Server {
 		Console:       a.Console,
 		Update:        a.Update,
 		CrossProvider: &a.CrossProviderModelPool,
+		Ready:         a.checkReady,
 		TouchKey: func(ctx context.Context, keyID string) {
 			if a.Control != nil && a.Control.Keys != nil {
 				_ = a.Control.Keys.Touch(ctx, keyID)

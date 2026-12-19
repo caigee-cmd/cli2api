@@ -2,15 +2,23 @@ package workbuddy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"os"
 	"regexp"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 // PrepareBody forces streaming and normalizes tool_choice to the string form
 // the upstream API accepts. It only rewrites known keys; unknown fields stay.
+//
+// When the caller already holds a decoded map (chatRequest / ChatStreamRaw),
+// prefer prepareBodyObj so the path never pays Marshal→Unmarshal just to
+// mutate. This []byte entry stays for adapters and tests.
 func PrepareBody(src []byte) []byte {
 	if len(src) == 0 {
 		return src
@@ -19,18 +27,9 @@ func PrepareBody(src []byte) []byte {
 	if err := json.Unmarshal(src, &body); err != nil {
 		return src
 	}
-	body["stream"] = true
-	ensureCacheRetention(body)
-	normalizeToolChoice(body)
-	normalizeTools(body)
-	dropEmptyTools(body)
-	mergeAdjacentToolCalls(body)
-	repairToolSequence(body)
-	normalizeEmptyMessageContent(body)
-	normalizeDeveloperRoles(body)
-	ensureLeadingSystem(body)
-	translate.SanitizeOpenAIWireMessages(body)
-	sanitizeWAFKeywords(body)
+	// Always the legacy mutation: adapter shadow/v2 compares against this
+	// reference and must not re-enter the engine seam.
+	prepareBodyObjLegacy(body)
 	out, err := json.Marshal(body)
 	if err != nil {
 		return src
@@ -38,19 +37,184 @@ func PrepareBody(src []byte) []byte {
 	return out
 }
 
-// ensureCacheRetention matches the official CLI: a chat body without
-// cache_retention gets "long". An explicit caller value is kept.
-func ensureCacheRetention(body map[string]any) {
+// PrepareBodyObj is the live chat prepare entry (typed wire + raw decode).
+// Exported so adapter tests can exercise the engine seam without an import cycle.
+func PrepareBodyObj(body map[string]any) error {
+	return prepareBodyObj(context.Background(), body)
+}
+
+// prepareBodyObj mutates an OpenAI chat map into WorkBuddy upstream form in
+// place. Callers that already have a map (typed wire rebuild or raw decode)
+// use this instead of Marshal→PrepareBody→Unmarshal.
+//
+// When Spec+Hooks is installed, the adapter seam owns the mutation. An
+// installed seam that returns false fails closed (no legacy re-apply) and
+// returns an error so callers do not send a half-prepared body. Legacy runs
+// only when the seam is unset (unit tests without adapters.LoadBuiltins).
+func prepareBodyObj(ctx context.Context, body map[string]any) error {
+	if body == nil {
+		return nil
+	}
+	if fn := loadEnginePrepare(); fn != nil {
+		if !fn(ctx, body) {
+			return fmt.Errorf("workbuddy: Spec+Hooks prepare failed")
+		}
+		return nil
+	}
+	prepareBodyObjLegacy(body)
+	return nil
+}
+
+// prepareBodyObjLegacy is the fallback mutation when the Spec+Hooks seam is
+// unset (tests). Production installs the seam.
+func prepareBodyObjLegacy(body map[string]any) {
+	shadow := policy.ShadowInvent()
+	var clientOnly []byte
+	if shadow {
+		// Snapshot before protocol fills so DiffOutboundBodies does not treat
+		// always-set stream as per-request invent spam.
+		clientOnly, _ = json.Marshal(body)
+	}
+	// Protocol: upstream requires SSE. Omit → silent; explicit false → override.
+	policy.ForceStreamTrue("workbuddy", body)
+	// cache_retention invent is Compat (default off). Opt in with
+	// CLI2API_WORKBUDDY_CACHE_RETENTION=long to match official CLI parity.
+	if def := strings.TrimSpace(os.Getenv("CLI2API_WORKBUDDY_CACHE_RETENTION")); def != "" {
+		ensureCacheRetention(body, def)
+		policy.LogInvent("workbuddy", "cache_retention", "compat_env", def)
+	}
+	NormalizeToolChoice(body)
+	NormalizeTools(body)
+	DropEmptyTools(body)
+	MergeAdjacentToolCalls(body)
+	RepairToolSequence(body)
+	NormalizeEmptyMessageContent(body)
+	NormalizeDeveloperRoles(body)
+	// Protocol: upstream code 11128 when the body has no usable leading system.
+	EnsureLeadingSystem(body)
+	translate.SanitizeOpenAIWireMessages(body)
+	SanitizeWAFKeywords(body)
+	if shadow {
+		if out, err := json.Marshal(body); err == nil {
+			policy.DiffOutboundBodies("workbuddy", out, clientOnly)
+		}
+	}
+}
+
+// chatRequestWireMap copies the OpenAI chat subset into a mutation map without
+// Marshal→Unmarshal of ChatRequest. Stream is omitted so ForceStreamTrue can
+// fill silently (ChatRequest.Stream collapses omit/false). Reasoning /
+// thinking stay on the typed req for applyChatReasoning.
+func chatRequestWireMap(req translate.ChatRequest) (map[string]any, error) {
+	obj := map[string]any{
+		"model":    strings.TrimSpace(req.Model),
+		"messages": messagesAsAny(req.Messages),
+	}
+	putRaw(obj, "max_tokens", req.MaxTokens)
+	putRaw(obj, "temperature", req.Temperature)
+	if err := putDecoded(obj, "tools", req.Tools); err != nil {
+		return nil, err
+	}
+	if err := putDecoded(obj, "tool_choice", req.ToolChoice); err != nil {
+		return nil, err
+	}
+	if err := putDecoded(obj, "thinking", req.Thinking); err != nil {
+		return nil, err
+	}
+	return obj, nil
+}
+
+func putRaw(obj map[string]any, key string, raw json.RawMessage) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return
+	}
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return
+	}
+	if value == nil {
+		return
+	}
+	obj[key] = value
+}
+
+func putDecoded(obj map[string]any, key string, raw json.RawMessage) error {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return err
+	}
+	if value == nil {
+		return nil
+	}
+	obj[key] = value
+	return nil
+}
+
+func messagesAsAny(messages []translate.ChatMessage) []any {
+	out := make([]any, len(messages))
+	for i, msg := range messages {
+		m := map[string]any{"role": msg.Role, "content": msg.Content}
+		if msg.Name != "" {
+			m["name"] = msg.Name
+		}
+		if msg.ToolCallID != "" {
+			m["tool_call_id"] = msg.ToolCallID
+		}
+		if len(msg.ToolCalls) > 0 && string(msg.ToolCalls) != "null" {
+			var calls any
+			if json.Unmarshal(msg.ToolCalls, &calls) == nil {
+				m["tool_calls"] = calls
+			}
+		}
+		if msg.ReasoningContent != "" {
+			m["reasoning_content"] = msg.ReasoningContent
+		}
+		out[i] = m
+	}
+	return out
+}
+
+// ensureCacheRetention fills cache_retention only when unset. Compat opt-in;
+// default path leaves the field absent (pass-through).
+func ensureCacheRetention(body map[string]any, def string) {
+	def = strings.TrimSpace(def)
+	if def == "" {
+		return
+	}
 	raw, ok := body["cache_retention"]
 	if ok {
 		if value, isString := raw.(string); isString && strings.TrimSpace(value) != "" {
 			return
 		}
 	}
-	body["cache_retention"] = "long"
+	body["cache_retention"] = def
 }
 
-func normalizeTools(body map[string]any) {
+// bridgeAnthropicCacheRetention restores a WorkBuddy cache lane when Claude Code
+// (Anthropic Messages) was translated into OpenAI chat and lost cache_control.
+// Caller and CLI2API_WORKBUDDY_CACHE_RETENTION win: call after prepareBodyObj.
+func bridgeAnthropicCacheRetention(body map[string]any, req translate.ChatRequest) bool {
+	if body == nil || req.Protocol != translate.ClientProtocolAnthropic {
+		return false
+	}
+	if raw, ok := body["cache_retention"]; ok {
+		if value, isString := raw.(string); isString && strings.TrimSpace(value) != "" {
+			return false
+		}
+	}
+	ensureCacheRetention(body, "long")
+	policy.LogInvent("workbuddy", "cache_retention", "compat_anthropic_bridge", "long")
+	return true
+}
+
+func NormalizeTools(body map[string]any) {
 	raw, ok := body["tools"]
 	if !ok || raw == nil {
 		return
@@ -75,7 +239,7 @@ func normalizeTools(body map[string]any) {
 	body["tools"] = tools
 }
 
-func normalizeEmptyMessageContent(body map[string]any) {
+func NormalizeEmptyMessageContent(body map[string]any) {
 	raw, ok := body["messages"]
 	if !ok {
 		return
@@ -147,7 +311,7 @@ func stringField(message map[string]any, key string) string {
 // parallel batch into a reasoning part and a commentary part; left split, the
 // first batch's results follow the second declaration and WorkBuddy rejects
 // the turn with code 11148. Text on either message is kept.
-func mergeAdjacentToolCalls(body map[string]any) {
+func MergeAdjacentToolCalls(body map[string]any) {
 	raw, ok := body["messages"]
 	if !ok {
 		return
@@ -257,11 +421,13 @@ func mergeReasoningContent(dst, src map[string]any) {
 	dst["reasoning_content"] = current + "\n" + extra
 }
 
-// repairToolSequence preserves complete tool rounds byte-for-byte at the
-// message level and drops only incomplete rounds. Clients that stop a stream
-// mid-tool often resend an assistant tool_calls message without all results;
-// WorkBuddy then rejects the next turn with code 11148.
-func repairToolSequence(body map[string]any) {
+// repairToolSequence preserves tool rounds at the message level. Complete
+// rounds stay byte-for-byte. Incomplete rounds keep assistant tool_calls and
+// stub empty tool-role messages for missing call ids — converting the round
+// into user prose would erase the tool structure and WorkBuddy then rejects
+// the next turn with code 11148. Orphan tool results (no preceding assistant
+// tool_calls) are dropped.
+func RepairToolSequence(body map[string]any) {
 	raw, ok := body["messages"]
 	if !ok {
 		return
@@ -298,16 +464,8 @@ func repairToolSequence(body map[string]any) {
 			results = append(results, next)
 			j++
 		}
-		if !hasCompleteToolRound(calls, results) {
-			delete(message, "tool_calls")
-			if !messageContentEmpty(message) {
-				kept = append(kept, message)
-			}
-			i = j
-			continue
-		}
 		kept = append(kept, message)
-		for _, result := range results {
+		for _, result := range stubMissingToolResults(calls, results) {
 			kept = append(kept, result)
 		}
 		i = j
@@ -315,40 +473,45 @@ func repairToolSequence(body map[string]any) {
 	body["messages"] = kept
 }
 
-func hasCompleteToolRound(calls []any, results []map[string]any) bool {
-	if len(calls) == 0 || len(calls) != len(results) {
-		return false
-	}
-	callIDs := make(map[string]struct{}, len(calls))
+// stubMissingToolResults keeps paired tool results and invents empty tool-role
+// stubs for call ids that never received a result.
+func stubMissingToolResults(calls []any, results []map[string]any) []map[string]any {
+	callIDs := make([]string, 0, len(calls))
 	for _, raw := range calls {
 		call, ok := raw.(map[string]any)
 		if !ok {
-			return false
+			continue
 		}
-		id := toolCallID(call)
-		if id == "" {
-			return false
+		if id := toolCallID(call); id != "" {
+			callIDs = append(callIDs, id)
 		}
-		if _, exists := callIDs[id]; exists {
-			return false
-		}
-		callIDs[id] = struct{}{}
 	}
-	resultIDs := make(map[string]struct{}, len(results))
+	byID := make(map[string]map[string]any, len(results))
 	for _, result := range results {
 		id := toolResultID(result)
 		if id == "" {
-			return false
+			continue
 		}
-		if _, exists := callIDs[id]; !exists {
-			return false
+		if _, exists := byID[id]; exists {
+			continue
 		}
-		if _, exists := resultIDs[id]; exists {
-			return false
-		}
-		resultIDs[id] = struct{}{}
+		byID[id] = result
 	}
-	return len(callIDs) == len(resultIDs)
+	out := make([]map[string]any, 0, len(callIDs))
+	for _, id := range callIDs {
+		if result, ok := byID[id]; ok {
+			result["role"] = "tool"
+			result["tool_call_id"] = id
+			out = append(out, result)
+			continue
+		}
+		out = append(out, map[string]any{
+			"role":         "tool",
+			"tool_call_id": id,
+			"content":      "",
+		})
+	}
+	return out
 }
 
 func toolCallID(call map[string]any) string {
@@ -366,10 +529,13 @@ func toolResultID(result map[string]any) string {
 }
 
 // ensureLeadingSystem satisfies WorkBuddy Global code 11128 ("first message
-// is not system prompt"). Drop-system-prompt strips caller identity, which
-// would otherwise leave a user message first. The placeholder must be non-empty
-// because WorkBuddy rejects messages with empty content (code 11151).
-func ensureLeadingSystem(body map[string]any) {
+// is not system prompt"). It only injects the generic placeholder when there
+// is no leading system message, or when the leading system content is empty
+// after WAF/fingerprint cleanup. A real non-empty system prompt is never
+// replaced — WAF rules rewrite fingerprints in place instead of deleting the
+// whole message and re-injecting the placeholder. The placeholder only fills
+// the required leading slot when the caller omitted system entirely.
+func EnsureLeadingSystem(body map[string]any) {
 	raw, ok := body["messages"]
 	if !ok {
 		return
@@ -378,26 +544,39 @@ func ensureLeadingSystem(body map[string]any) {
 	if !ok {
 		return
 	}
-	placeholder := map[string]any{"role": "system", "content": "You are a helpful assistant."}
+	const placeholderText = "You are a helpful assistant."
+	placeholder := map[string]any{"role": "system", "content": placeholderText}
 	if len(list) == 0 {
+		policy.LogInvent("workbuddy", "messages.system", "protocol_required", placeholderText)
 		body["messages"] = []any{placeholder}
 		return
 	}
 	first, ok := list[0].(map[string]any)
-	if ok {
-		role, _ := first["role"].(string)
-		if strings.EqualFold(strings.TrimSpace(role), "system") {
-			return
-		}
+	if !ok {
+		policy.LogInvent("workbuddy", "messages.system", "protocol_required", placeholderText)
+		body["messages"] = append([]any{placeholder}, list...)
+		return
 	}
-	body["messages"] = append([]any{placeholder}, list...)
+	role, _ := first["role"].(string)
+	if !strings.EqualFold(strings.TrimSpace(role), "system") {
+		policy.LogInvent("workbuddy", "messages.system", "protocol_required", placeholderText)
+		body["messages"] = append([]any{placeholder}, list...)
+		return
+	}
+	// Leading system already present: keep real content. Only fill an empty
+	// shell so WorkBuddy does not reject code 11151.
+	if !messageContentEmpty(first) {
+		return
+	}
+	policy.LogInvent("workbuddy", "messages.system", "protocol_required", placeholderText)
+	first["content"] = placeholderText
 }
 
 // normalizeToolChoice folds object choices into the string form upstream
 // accepts. "none" stays "none" and the tool list stays: dropping the tools
 // makes agents emit a fake tool payload, which the client then replays, so
 // a long session grows a loop of identical calls instead of finishing.
-func normalizeToolChoice(body map[string]any) {
+func NormalizeToolChoice(body map[string]any) {
 	raw, ok := body["tool_choice"]
 	if !ok {
 		return
@@ -417,9 +596,12 @@ func normalizeToolChoice(body map[string]any) {
 		case "auto", "required":
 			body["tool_choice"] = kind
 		case "function":
+			// Pass-through: a nameless forced choice omits rather than inventing
+			// "auto" (upstream default remains auto when the field is absent).
 			name := functionName(value)
 			if name == "" {
-				name = "auto"
+				delete(body, "tool_choice")
+				return
 			}
 			body["tool_choice"] = name
 		default:
@@ -440,7 +622,7 @@ func functionName(value map[string]any) string {
 	return name
 }
 
-func dropEmptyTools(body map[string]any) {
+func DropEmptyTools(body map[string]any) {
 	raw, ok := body["tools"]
 	if !ok {
 		return
@@ -562,16 +744,17 @@ func rewriteIdentitySentences(text string) string {
 // from an unapproved channel"). Literal Main-branch rewrites and Claude Code
 // billing attribution headers apply to every role; identity / DSH GUI /
 // fileref / brand rules follow upstream and only touch system, developer,
-// and assistant. A message that becomes empty after sanitization is dropped
-// (empty content is code 11151); ensureLeadingSystem then restores a
-// non-empty leading system prompt if needed.
+// and assistant. Fingerprints are rewritten in place so a real system prompt
+// survives. A message that becomes entirely empty after sanitization is
+// dropped (empty content is code 11151); ensureLeadingSystem then restores a
+// non-empty leading system slot only when nothing usable remains.
 // normalizeDeveloperRoles folds OpenAI's developer role into system. WorkBuddy
 // only accepts system/user/assistant/tool, and a developer message is answered
 // with 400 / 11128 ("request illegal") before the model sees it. DSH create
 // mode and Codex-style clients use developer for plugin/agent instructions,
 // which is why the same conversation can work in PTC mode and fail in create
 // mode. The role is an alias, so the content and position stay unchanged.
-func normalizeDeveloperRoles(body map[string]any) {
+func NormalizeDeveloperRoles(body map[string]any) {
 	raw, ok := body["messages"].([]any)
 	if !ok {
 		return
@@ -588,7 +771,7 @@ func normalizeDeveloperRoles(body map[string]any) {
 	}
 }
 
-func sanitizeWAFKeywords(body map[string]any) {
+func SanitizeWAFKeywords(body map[string]any) {
 	if !bodyMayNeedWAFRewrite(body) {
 		return
 	}
@@ -636,8 +819,8 @@ func sanitizeWAFKeywords(body map[string]any) {
 			message["reasoning_content"] = sanitizeFingerprintText(reasoning, false)
 		}
 	}
-	normalizeEmptyMessageContent(body)
-	ensureLeadingSystem(body)
+	NormalizeEmptyMessageContent(body)
+	EnsureLeadingSystem(body)
 }
 
 func sanitizeFingerprintText(text string, identity bool) string {

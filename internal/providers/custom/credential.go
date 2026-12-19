@@ -3,6 +3,7 @@ package custom
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 )
@@ -155,18 +156,27 @@ func NormalizeModels(raw []string) []string {
 	return out
 }
 
-// acceptBaseURL allows http for local gateways (Ollama, LM Studio, a LAN
-// relay) and rejects credentials, queries, and fragments in the address.
-var acceptBaseURL = func(parsed *url.URL) bool {
-	if parsed == nil || parsed.Host == "" {
-		return false
+// rejectCustomBaseHost rejects link-local (including 169.254.169.254 cloud
+// metadata), multicast, and unspecified addresses. RFC1918 / loopback stay
+// allowed: custom base_url is admin-configured for personal LAN models
+// (Ollama, LM Studio, a LAN relay). Scheme, credentials, query, and fragment
+// checks live in BaseURLValue.
+func rejectCustomBaseHost(host string) error {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return fmt.Errorf("custom base_url host is required")
 	}
-	switch strings.ToLower(parsed.Scheme) {
-	case "http", "https":
-		return true
-	default:
-		return false
+	if host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
+		return fmt.Errorf("custom base_url must not target cloud metadata")
 	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return fmt.Errorf("custom base_url must not target link-local, multicast, or unspecified addresses")
+	}
+	return nil
 }
 
 // BaseURL validates and returns the endpoint root. It is a base address, not
@@ -177,8 +187,19 @@ func (c Credential) BaseURLValue() (string, error) {
 		return "", fmt.Errorf("custom credential requires a base url")
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || !acceptBaseURL(parsed) {
+	if err != nil || parsed == nil {
 		return "", fmt.Errorf("custom base_url must be an http or https URL")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https":
+	default:
+		return "", fmt.Errorf("custom base_url must be an http or https URL")
+	}
+	if parsed.Host == "" {
+		return "", fmt.Errorf("custom base_url must be an http or https URL")
+	}
+	if err := rejectCustomBaseHost(parsed.Hostname()); err != nil {
+		return "", err
 	}
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", fmt.Errorf("custom base_url must not carry credentials, a query, or a fragment")

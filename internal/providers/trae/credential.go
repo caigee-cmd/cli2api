@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -203,11 +205,18 @@ func (c Credential) Ready() bool {
 
 func (c Credential) ChatBase() string    { return AgentHost }
 func (c Credential) BillingBase() string { return UgHost }
+
+// AuthBase returns the OAuth / exchange origin. A poisoned api_host is ignored
+// so refresh and GetUserInfo fall back to OAuthHost.
 func (c Credential) AuthBase() string {
-	if strings.TrimSpace(c.APIHost) != "" {
-		return strings.TrimRight(c.APIHost, "/")
+	raw := strings.TrimRight(strings.TrimSpace(c.APIHost), "/")
+	if raw == "" {
+		return OAuthHost
 	}
-	return OAuthHost
+	if err := validateAPIHost(raw); err != nil {
+		return OAuthHost
+	}
+	return raw
 }
 
 func ValidateCredential(payload []byte) error {
@@ -218,7 +227,60 @@ func ValidateCredential(payload []byte) error {
 	if strings.TrimSpace(credential.RefreshToken) == "" && strings.TrimSpace(credential.AccessToken) == "" {
 		return fmt.Errorf("trae credential requires refreshToken")
 	}
+	if raw := strings.TrimRight(strings.TrimSpace(credential.APIHost), "/"); raw != "" {
+		if err := validateAPIHost(raw); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// acceptTestEndpoint lets package tests drive Trae against httptest http origins.
+var acceptTestEndpoint = false
+
+func validateAPIHost(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("trae api_host must be an absolute URL")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("trae api_host must not carry credentials, a query, or a fragment")
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") && !acceptTestEndpoint {
+		return fmt.Errorf("trae api_host must be an https URL")
+	}
+	if acceptTestEndpoint && (parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost") {
+		return nil
+	}
+	return rejectOverrideHost(parsed.Hostname())
+}
+
+func rejectOverrideHost(host string) error {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return fmt.Errorf("trae api_host host is required")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("trae api_host must not target loopback hosts")
+	}
+	if host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
+		return fmt.Errorf("trae api_host must not target cloud metadata")
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() || isSharedAddressSpace(ip) {
+		return fmt.Errorf("trae api_host must not target loopback, private, link-local, multicast, or unspecified addresses")
+	}
+	return nil
+}
+
+// isSharedAddressSpace reports RFC 6598 CGNAT (100.64.0.0/10).
+func isSharedAddressSpace(ip net.IP) bool {
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
 }
 
 func (c Credential) needsRefresh(now time.Time) bool {

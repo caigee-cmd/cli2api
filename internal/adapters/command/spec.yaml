@@ -1,0 +1,38 @@
+id: command
+label: Command Code
+runtime: in_process
+auth:
+  type: pat
+  login: paste
+auth_types: [pat]
+dialect: private
+native_entries: []
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: true
+  reasoning: false
+  model_catalog: true
+  usage: true
+  login: false
+  browser_login: false
+  pat_login: true
+  import_export: true
+regions:
+  - id: global
+    label: Global
+    chat_base: https://api.commandcode.ai
+    billing_base: https://api.commandcode.ai
+    auth_base: https://api.commandcode.ai
+    default_domain: commandcode.ai
+default_region: global
+catalog:
+  source: api
+  path: /v1/models
+transform_profile: strict
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - command-key-v1

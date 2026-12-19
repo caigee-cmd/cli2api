@@ -5,6 +5,26 @@ import (
 	"testing"
 )
 
+func TestToolArgumentsUnfinished(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "valid", raw: `{"path":"a.go"}`, want: false},
+		{name: "blank", raw: "  ", want: false},
+		{name: "repairable trailing comma", raw: `{"path":"a.go",}`, want: false},
+		{name: "drop unfinished member", raw: `{"path":"a.go","body":"partial`, want: false},
+		{name: "invent empty", raw: `{"command":"rm -rf /tmp/fo`, want: true},
+		{name: "not json", raw: `please read the file`, want: true},
+	}
+	for _, tc := range cases {
+		if got := ToolArgumentsUnfinished(tc.raw); got != tc.want {
+			t.Fatalf("%s: ToolArgumentsUnfinished(%q)=%v want %v", tc.name, tc.raw, got, tc.want)
+		}
+	}
+}
+
 func TestNormalizeToolCallArgumentsNeverReturnsInvalidJSON(t *testing.T) {
 	cases := []struct {
 		name       string

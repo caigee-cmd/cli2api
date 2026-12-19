@@ -29,9 +29,6 @@ var importAllowlist = map[string]map[string]string{
 	modulePath + "/internal/api": {
 		modulePath + "/internal/app": "S15: api is the remaining test-only compatibility facade (api.New → app.New).",
 	},
-	modulePath + "/internal/runtime": {
-		modulePath + "/internal/providers/qoder": "S08/S09 leftover: Qoder child spawn, HOME, catalog, and quota still call providers/qoder until remaining capabilities go through Adapter.",
-	},
 }
 
 var allowedAPIProductionFiles = map[string]struct{}{
@@ -128,8 +125,8 @@ func forbiddenImport(importer, imp string) (bool, string) {
 		if isAny(imp, "internal/control", "internal/app", "internal/server", "internal/gateway", "internal/console", "internal/api") {
 			return true, "runtime must not import control, app, or HTTP packages"
 		}
-		if isConcreteProvider(imp) && imp != modulePath+"/internal/providers/qoder" {
-			return true, "runtime must not import a non-Qoder concrete provider"
+		if isConcreteProvider(imp) {
+			return true, "runtime must not import a concrete provider; use Adapter seams (e.g. providers.WorkerRuntime)"
 		}
 	case strings.HasPrefix(importer, "internal/providers/") && importer != "internal/providers":
 		if isAny(imp, "internal/executor", "internal/runtime", "internal/gateway", "internal/console", "internal/server", "internal/store", "internal/app", "internal/api") {
@@ -149,6 +146,10 @@ func forbiddenImport(importer, imp string) (bool, string) {
 	case importer == "internal/accounts" || strings.HasPrefix(importer, "internal/accounts/"):
 		if isAny(imp, "internal/runtime", "internal/executor", "internal/store", "internal/app", "internal/api") {
 			return true, "accounts must not import runtime, executor, store, or app"
+		}
+	case importer == "internal/app" || strings.HasPrefix(importer, "internal/app/"):
+		if isConcreteProvider(imp) {
+			return true, "app must not import a concrete provider; assemble via internal/adapters"
 		}
 	case importer == "cmd/server":
 		if isAny(imp, "internal/api") {
@@ -173,7 +174,8 @@ func isConcreteProvider(imp string) bool {
 	rest := strings.TrimPrefix(imp, prefix)
 	root, _, _ := strings.Cut(rest, "/")
 	switch root {
-	case "qoder", "workbuddy", "trae", "devin", "command", "codex", "zhipu", "qwenwork", "kimi", "codearts", "meta", "opencode", "deveco":
+	case "qoder", "workbuddy", "trae", "devin", "command", "codex", "zhipu", "qwenwork", "kimi", "codearts", "meta", "opencode", "deveco",
+		"custom", "freemilk", "minimaxcode", "kiro":
 		return true
 	default:
 		return false
@@ -260,7 +262,7 @@ func TestDutyBoundaries(t *testing.T) {
 				"oauth_if_complete",
 			} {
 				if strings.Contains(src, needle) {
-					violations = append(violations, rel+": control must not hard-code Qoder worker login paths; use qoder.AdminAction")
+					violations = append(violations, rel+": control must not hard-code Qoder worker login paths; use the provider worker seam")
 				}
 			}
 		case strings.HasPrefix(rel, "internal/console/"):
@@ -294,8 +296,13 @@ func TestDutyBoundaries(t *testing.T) {
 				violations = append(violations, rel+": accounts must not compute cooldown durations")
 			}
 		case strings.HasPrefix(rel, "internal/runtime/"):
-			if strings.Contains(src, "/admin/login/") {
-				violations = append(violations, rel+": runtime must not hard-code Qoder worker login paths; use qoder.AdminAction")
+			for _, needle := range []string{
+				"/admin/login/",
+				"internal/providers/qoder",
+			} {
+				if strings.Contains(src, needle) {
+					violations = append(violations, rel+": runtime must not hard-code Qoder worker login paths or import a concrete provider; use the provider worker seam")
+				}
 			}
 		case strings.HasPrefix(rel, "internal/store/"):
 			for _, needle := range []string{

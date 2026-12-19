@@ -11,8 +11,8 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface the adapter needs.
@@ -43,8 +43,6 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	transports proxyutil.TransportCache
-
 	appBase    string
 	apiBase    string
 	serverBase string
@@ -52,6 +50,9 @@ type Client struct {
 	mu       sync.Mutex
 	pending  map[string]*loginPending
 	listener net.Listener
+	// streamIdleTimeout bounds silence while ChatNonStream collects the
+	// Connect stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 const loginPendingTTL = 10 * time.Minute
@@ -59,16 +60,14 @@ const loginPendingTTL = 10 * time.Minute
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 120 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		appBase:    AppBase,
-		apiBase:    APIBase,
-		serverBase: ServerBase,
-		pending:    map[string]*loginPending{},
+		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		appBase:           AppBase,
+		apiBase:           APIBase,
+		serverBase:        ServerBase,
+		pending:           map[string]*loginPending{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -115,15 +114,32 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
+	return providers.ApplyCloudDialGuard(client), nil
+}
+
+// loginHTTPClient is for pre-account OAuth hops (global proxy only).
+func (c *Client) loginHTTPClient(ctx context.Context) (*http.Client, error) {
+	rawProxy, err := c.globalProxy(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return &client, nil
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
+	if err != nil {
+		return nil, err
+	}
+	return providers.ApplyCloudDialGuard(client), nil
+}
+
+// defaultCloudHTTPClient is the nil-fallback client for package helpers that
+// accept an optional *http.Client (login/catalog/status outside chat).
+func defaultCloudHTTPClient(timeout time.Duration) *http.Client {
+	return providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(timeout, func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}))
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
@@ -272,7 +288,7 @@ func (c *Client) finishCredential(ctx context.Context, accountID string, credent
 			credential.OrgID = orgID
 		}
 	}
-	server := firstNonEmpty(credential.BaseURL, c.serverBase, ServerBase)
+	server := credential.SafeBaseURL(c.serverBase)
 	if status, errStatus := FetchUserStatus(ctx, client, server, credential.SessionToken, credential.DeviceSeed); errStatus == nil && status != nil {
 		if credential.UserName == "" {
 			credential.UserName = status.UserName
@@ -325,6 +341,11 @@ func (c *Client) acceptCallback(ctx context.Context, rawURL string) error {
 		return err
 	}
 	c.mu.Lock()
+	var (
+		matched  *loginPending
+		apiBase  string
+		verifier string
+	)
 	for _, pending := range c.pending {
 		if pending.done || pending.failed {
 			continue
@@ -336,28 +357,45 @@ func (c *Client) acceptCallback(ctx context.Context, rawURL string) error {
 			pending.credential = Credential{SessionToken: FormatSessionToken(sessionToken)}
 			pending.done = true
 			pending.message = "authorization received"
-			break
+			c.mu.Unlock()
+			return nil
 		}
-		// Exchange happens in PollLogin/CompleteLogin with verifier.
+		// Exchange outside the lock so other login ops are not stalled on RTT.
+		matched = pending
+		apiBase = c.apiBase
+		verifier = pending.pkce.CodeVerifier
 		pending.message = "authorization code received"
 		pending.credential = Credential{}
-		// Store code temporarily in message path via pending fields: reuse DeviceSeed slot? Better add fields.
-		// Use UserName as ephemeral code carrier is ugly. Mark done=false and stash in Email? No.
-		// Instead set a synthetic token path: keep code in OrgID temporarily? Still ugly.
-		// Simplest: exchange here if verifier present.
-		client := &http.Client{Timeout: 30 * time.Second}
-		token, exErr := ExchangeCode(ctx, client, c.apiBase, code, pending.pkce.CodeVerifier)
-		if exErr != nil {
-			pending.failed = true
-			pending.message = exErr.Error()
-			break
-		}
-		pending.credential = Credential{SessionToken: FormatSessionToken(token)}
-		pending.done = true
-		pending.message = "authorization received"
 		break
 	}
 	c.mu.Unlock()
+	if matched == nil {
+		return nil
+	}
+	client, clientErr := c.loginHTTPClient(ctx)
+	if clientErr != nil {
+		c.mu.Lock()
+		if !matched.done && !matched.failed {
+			matched.failed = true
+			matched.message = clientErr.Error()
+		}
+		c.mu.Unlock()
+		return nil
+	}
+	token, exErr := ExchangeCode(ctx, client, apiBase, code, verifier)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if matched.done || matched.failed {
+		return nil
+	}
+	if exErr != nil {
+		matched.failed = true
+		matched.message = exErr.Error()
+		return nil
+	}
+	matched.credential = Credential{SessionToken: FormatSessionToken(token)}
+	matched.done = true
+	matched.message = "authorization received"
 	return nil
 }
 
@@ -387,7 +425,7 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 	if err != nil {
 		return providers.AccountHealth{UID: credential.UserID, LastError: err.Error()}, nil
 	}
-	status, err := FetchUserStatus(ctx, client, firstNonEmpty(credential.BaseURL, c.serverBase), credential.SessionToken, credential.DeviceSeed)
+	status, err := FetchUserStatus(ctx, client, credential.SafeBaseURL(c.serverBase), credential.SessionToken, credential.DeviceSeed)
 	if err != nil {
 		return providers.AccountHealth{UID: credential.UserID, LastError: err.Error()}, nil
 	}
@@ -404,7 +442,7 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 	if err != nil {
 		return nil, err
 	}
-	status, err := FetchUserStatus(ctx, client, firstNonEmpty(credential.BaseURL, c.serverBase), credential.SessionToken, credential.DeviceSeed)
+	status, err := FetchUserStatus(ctx, client, credential.SafeBaseURL(c.serverBase), credential.SessionToken, credential.DeviceSeed)
 	if err != nil {
 		return nil, err
 	}
@@ -473,14 +511,15 @@ func percentQuotaWindow(id, label string, remainingPercent int64, resetAt time.T
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           "devin",
-		Credential:   credentialCodec{},
-		Login:        c,
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{},
-		Prober:       c,
+		ID:              "devin",
+		Credential:      credentialCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{},
+		Prober:          c,
+		UpstreamDialect: providers.DialectPrivate,
 	}
 }
 

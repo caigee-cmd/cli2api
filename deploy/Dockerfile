@@ -23,9 +23,9 @@ COPY --from=frontend /web/dist/ ./internal/webui/static/
 	  && CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags "-s -w -X github.com/caigee-cmd/cli2api/internal/buildinfo.Version=${APP_VERSION} -X github.com/caigee-cmd/cli2api/internal/buildinfo.Commit=${APP_COMMIT}" -o /out/cli2api-updater ./cmd/updater
 
 # ---- single runtime ----
-FROM node:20-bookworm-slim
+FROM node:22-bookworm-slim
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl tini \
+  && apt-get install -y --no-install-recommends ca-certificates curl tini tzdata \
   && rm -rf /var/lib/apt/lists/* \
 	  && npm install -g @qoder-ai/qodercli@1.1.32 @qodercn-ai/qoderclicn@1.1.32
 WORKDIR /app
@@ -40,7 +40,8 @@ RUN test -f /app/worker/daemon.mjs \
   && test -f /app/worker/compat.mjs \
   && test -d /app/worker/node_modules/undici
 RUN mkdir -p /data && chmod 700 /data
-ENV HOST=0.0.0.0 \
+ENV TZ=Asia/Shanghai \
+    HOST=0.0.0.0 \
     PORT=3010 \
     QODER_DATA_DIR=/data \
     QODER_RUNTIME_DIR=/run/cli2api \

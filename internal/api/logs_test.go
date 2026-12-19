@@ -193,7 +193,7 @@ func TestRequestStatsWindow(t *testing.T) {
 	if second.Code != http.StatusOK {
 		t.Fatalf("cached status=%d body=%s", second.Code, second.Body.String())
 	}
-	cacheEntries := srv.consoleHandler().StatsCacheSize()
+	cacheEntries := srv.consoleHandler().Recorder.StatsCacheSize()
 	if cacheEntries != 1 {
 		t.Fatalf("stats cache entries=%d, want 1", cacheEntries)
 	}

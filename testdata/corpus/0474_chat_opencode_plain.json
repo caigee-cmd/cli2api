@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "opencode", "live": false, "body": {"model": "opencode-m5", "messages": [{"role": "user", "content": "hi-474"}], "stream": false}}

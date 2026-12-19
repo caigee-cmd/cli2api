@@ -75,7 +75,6 @@ type gateWaiter struct {
 	ch      chan struct{}
 	granted bool
 	timer   *time.Timer
-	abandon bool
 }
 
 func newAccountGate(cfg gateConfig) *accountGate {

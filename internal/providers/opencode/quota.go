@@ -338,8 +338,9 @@ func usageExceeded(status string) bool {
 	}
 }
 
+var statusNormReplacer = strings.NewReplacer("-", "", "_", "", " ", "")
+
 func normalizeStatus(status string) string {
 	status = strings.ToLower(strings.TrimSpace(status))
-	status = strings.NewReplacer("-", "", "_", "", " ", "").Replace(status)
-	return status
+	return statusNormReplacer.Replace(status)
 }

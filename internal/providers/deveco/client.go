@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface the adapter needs. It matches the SQLite
@@ -44,8 +44,6 @@ type Client struct {
 	// baseURL is the DevEco origin; tests replace it with an httptest server.
 	baseURL string
 
-	transports proxyutil.TransportCache
-
 	mu       sync.Mutex
 	logins   map[string]*pendingLogin
 	refresh  map[string]*refreshCall
@@ -58,23 +56,24 @@ type Client struct {
 
 	// realName caches a real-name verdict per (uid, accessToken) for 30s.
 	realName verdictCache
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
 	return &Client{
 		store:   store,
 		baseURL: Host,
-		http: &http.Client{
-			Timeout: 0,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		logins:      map[string]*pendingLogin{},
-		refresh:     map[string]*refreshCall{},
-		catalogs:    map[string]catalogCache{},
-		gate:        newAccountGate(gateConfigFromEnv()),
-		exitTimeout: exitQueueTimeout,
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		logins:            map[string]*pendingLogin{},
+		refresh:           map[string]*refreshCall{},
+		catalogs:          map[string]catalogCache{},
+		gate:              newAccountGate(gateConfigFromEnv()),
+		exitTimeout:       exitQueueTimeout,
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -141,15 +140,11 @@ func (c *Client) httpClientFor(ctx context.Context, account accounts.Account) (*
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client, error) {
@@ -220,14 +215,17 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	if !credential.NeedsRefresh(time.Now()) {
 		return credential, nil
 	}
-	refreshed, err := c.singleFlightRefresh(ctx, accountID, credential)
+	refreshed, err := c.singleFlightRefresh(ctx, accountID, credential, false)
 	if err != nil {
 		return credential, nil
 	}
 	return refreshed, nil
 }
 
-func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+// singleFlightRefresh runs at most one refresh per account. force=true is the
+// 401 retry path: skip the expiry heuristic, but still reuse a peer that
+// already rotated access/JWT under the flight.
+func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
 	c.mu.Lock()
 	if call, ok := c.refresh[accountID]; ok {
 		c.mu.Unlock()
@@ -243,7 +241,7 @@ func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, cred
 	c.mu.Unlock()
 
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), requestTimeout)
-	refreshed, err := c.refreshIfStale(refreshCtx, accountID, credential)
+	refreshed, err := c.refreshIfStale(refreshCtx, accountID, credential, force)
 	cancel()
 	call.cred, call.err = refreshed, err
 	close(call.done)
@@ -256,12 +254,18 @@ func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, cred
 // refreshIfStale re-reads the store first: a caller that loaded the credential
 // before an earlier refresh finished still holds the pre-refresh pair, and
 // replaying it would read as an invalid session.
-func (c *Client) refreshIfStale(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+func (c *Client) refreshIfStale(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
 	stored, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return credential, err
 	}
-	if stored.JWTToken != credential.JWTToken || !stored.NeedsRefresh(time.Now()) {
+	if credential.AccessToken != "" && stored.AccessToken != "" && stored.AccessToken != credential.AccessToken {
+		return stored, nil
+	}
+	if credential.JWTToken != "" && stored.JWTToken != "" && stored.JWTToken != credential.JWTToken {
+		return stored, nil
+	}
+	if !force && !stored.NeedsRefresh(time.Now()) {
 		return stored, nil
 	}
 	return c.Refresh(ctx, accountID, stored)

@@ -20,8 +20,12 @@ type Server struct {
 	Update        *appupdate.Coordinator
 	TouchKey      func(ctx context.Context, keyID string)
 	CrossProvider *atomic.Bool
+	// Ready checks runtime dependencies for GET /ready. Nil means the process
+	// is considered ready until it starts draining.
+	Ready func(ctx context.Context) error
 
-	mux *http.ServeMux
+	draining *atomic.Bool
+	mux      *http.ServeMux
 }
 
 func New(cfg Server) *Server {
@@ -29,9 +33,24 @@ func New(cfg Server) *Server {
 	if s.mux == nil {
 		s.mux = http.NewServeMux()
 	}
+	if s.draining == nil {
+		s.draining = &atomic.Bool{}
+	}
 	out := s
 	out.routes()
 	return &out
+}
+
+// MarkDraining flips readiness off during graceful shutdown. Liveness
+// (/health) stays 200 so the orchestrator does not restart a draining process.
+func (s *Server) MarkDraining() {
+	if s != nil && s.draining != nil {
+		s.draining.Store(true)
+	}
+}
+
+func (s *Server) Draining() bool {
+	return s != nil && s.draining != nil && s.draining.Load()
 }
 
 func (s *Server) updater() *appupdate.Coordinator {

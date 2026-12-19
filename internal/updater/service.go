@@ -87,7 +87,7 @@ func (s *Service) Serve(ctx context.Context) error {
 	}
 	defer listener.Close()
 	if socketPath != "" {
-		defer os.Remove(socketPath)
+		defer func() { _ = os.Remove(socketPath) }()
 		if err := os.Chmod(socketPath, 0o660); err != nil {
 			return err
 		}
@@ -95,6 +95,11 @@ func (s *Service) Serve(ctx context.Context) error {
 	server := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
+		s.mu.Lock()
+		if s.cancel != nil {
+			s.cancel()
+		}
+		s.mu.Unlock()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdownCtx)
@@ -180,7 +185,7 @@ func (s *Service) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request.SkipPull = false
-	s.startApply(w, request)
+	s.startApply(w, request, false)
 }
 
 func (s *Service) handlePrepare(w http.ResponseWriter, r *http.Request) {
@@ -265,20 +270,19 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	if s.status.State != "ready_to_apply" || s.status.TargetVersion != request.TargetVersion || s.status.CurrentVersion != request.CurrentVersion {
-		s.mu.Unlock()
-		writeError(w, http.StatusConflict, "target image is not prepared")
-		return
-	}
 	request.SkipPull = true
-	s.mu.Unlock()
-	s.startApply(w, request)
+	s.startApply(w, request, true)
 }
 
-func (s *Service) startApply(w http.ResponseWriter, request ApplyRequest) {
+func (s *Service) startApply(w http.ResponseWriter, request ApplyRequest, requireReady bool) {
 	s.mu.Lock()
-	if isActiveState(s.status.State) {
+	if requireReady {
+		if s.status.State != "ready_to_apply" || s.status.TargetVersion != request.TargetVersion || s.status.CurrentVersion != request.CurrentVersion {
+			s.mu.Unlock()
+			writeError(w, http.StatusConflict, "target image is not prepared")
+			return
+		}
+	} else if isActiveState(s.status.State) || s.status.State == "ready_to_apply" {
 		s.mu.Unlock()
 		writeError(w, http.StatusConflict, "update already in progress")
 		return
@@ -290,6 +294,8 @@ func (s *Service) startApply(w http.ResponseWriter, request ApplyRequest) {
 		return
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	s.cancel = cancel
 	s.status = control.AgentStatus{
 		ProtocolVersion: control.AgentProtocolVersion,
 		Available:       true, StagedUpdate: true, State: "queued", JobID: jobID,
@@ -300,7 +306,7 @@ func (s *Service) startApply(w http.ResponseWriter, request ApplyRequest) {
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusAccepted, control.ApplyResponse{JobID: jobID})
-	go s.run(jobID, request)
+	go s.run(ctx, jobID, request)
 }
 
 func (s *Service) runPrepare(ctx context.Context, worker preparer, jobID string, request control.PrepareRequest) {
@@ -326,10 +332,21 @@ func (s *Service) runPrepare(ctx context.Context, worker preparer, jobID string,
 	s.updateState(jobID, "ready_to_apply", "", false)
 }
 
-func (s *Service) run(jobID string, request ApplyRequest) {
-	time.Sleep(1500 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	defer cancel()
+func (s *Service) run(ctx context.Context, jobID string, request ApplyRequest) {
+	defer func() {
+		s.mu.Lock()
+		if s.status.JobID == jobID {
+			s.cancel = nil
+		}
+		s.mu.Unlock()
+	}()
+	timer := time.NewTimer(1500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
 	rolledBack, err := s.applier.Apply(ctx, jobID, request, func(state string) {
 		s.updateState(jobID, state, "", false)
 	})

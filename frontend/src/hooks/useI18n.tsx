@@ -12,15 +12,23 @@ const I18nContext = createContext<I18nContextValue | null>(null)
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>(() => {
-    const saved = localStorage.getItem('cli2api_lang')
-    return saved === 'en' ? 'en' : 'zh'
+    try {
+      const saved = localStorage.getItem('cli2api_lang')
+      return saved === 'en' ? 'en' : 'zh'
+    } catch {
+      return 'zh'
+    }
   })
 
   const value = useMemo<I18nContextValue>(() => ({
     lang,
     setLang: (next) => {
       const resolved = next === 'en' ? 'en' : 'zh'
-      localStorage.setItem('cli2api_lang', resolved)
+      try {
+        localStorage.setItem('cli2api_lang', resolved)
+      } catch {
+        /* storage disabled */
+      }
       document.documentElement.lang = resolved === 'zh' ? 'zh-CN' : 'en'
       setLangState(resolved)
     },

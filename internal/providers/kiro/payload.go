@@ -521,6 +521,9 @@ func toolsFrom(raw json.RawMessage) ([]toolSpec, error) {
 			continue
 		}
 		upstream := uniqueToolName(kiroToolName(name), used)
+		if upstream == "" {
+			continue
+		}
 		item := toolSpec{Name: upstream, Description: toolDescription(tool.Function.Description, upstream)}
 		if upstream != name {
 			item.ClientName = name
@@ -554,8 +557,8 @@ func webSearchSchema() map[string]any {
 // shortens whatever is still past 64 characters. A name that needs no change
 // comes back as it was, so the client name is only kept when it differs.
 func kiroToolName(name string) string {
-	if name == "" {
-		return "tool"
+	if strings.TrimSpace(name) == "" {
+		return ""
 	}
 	return shortenToolName(sanitizeToolName(name))
 }
@@ -626,7 +629,7 @@ func cleanToolSchema(schema map[string]any) {
 func sanitizeToolName(name string) string {
 	parts := strings.FieldsFunc(name, func(r rune) bool { return r == '_' || r == '-' })
 	if len(parts) == 0 {
-		return "tool"
+		return ""
 	}
 	var b strings.Builder
 	for i, part := range parts {
@@ -640,9 +643,6 @@ func sanitizeToolName(name string) string {
 		}
 		b.WriteString(strings.ToUpper(part[:1]))
 		b.WriteString(part[1:])
-	}
-	if b.Len() == 0 {
-		return "tool"
 	}
 	return b.String()
 }
@@ -675,8 +675,10 @@ func cutAtRune(s string, n int) string {
 }
 
 func uniqueToolName(name string, used map[string]bool) string {
-	if strings.TrimSpace(name) == "" {
-		name = "tool"
+	name = strings.TrimSpace(name)
+	if name == "" {
+		// Pass-through: do not invent a placeholder tool name.
+		return ""
 	}
 	if !used[name] {
 		used[name] = true
@@ -803,7 +805,8 @@ func reasoningField(level string) map[string]string {
 	if level == "" {
 		return nil
 	}
-	return map[string]string{"type": "enabled", "effort": level, "summary": "auto"}
+	// Pass-through: effort alone; do not invent summary:"auto".
+	return map[string]string{"type": "enabled", "effort": level}
 }
 
 func resolveModel(model string) string {
@@ -813,20 +816,24 @@ func resolveModel(model string) string {
 }
 
 func openAIToolChoice(raw json.RawMessage) (string, string) {
+	// Pass-through: omit / unknown invents nothing. Kiro has no tool_choice
+	// field; "auto" is only meaningful when the client named it.
 	if len(raw) == 0 || string(raw) == "null" {
-		return "auto", ""
+		return "", ""
 	}
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
 		switch strings.ToLower(strings.TrimSpace(text)) {
-		case "", "auto":
+		case "":
+			return "", ""
+		case "auto":
 			return "auto", ""
 		case "required":
 			return "any", ""
 		case "none":
 			return "none", ""
 		default:
-			return "auto", ""
+			return "", ""
 		}
 	}
 	var choice struct {
@@ -837,13 +844,33 @@ func openAIToolChoice(raw json.RawMessage) (string, string) {
 		} `json:"function"`
 	}
 	if json.Unmarshal(raw, &choice) != nil {
-		return "auto", ""
+		return "", ""
 	}
 	switch strings.ToLower(strings.TrimSpace(choice.Type)) {
 	case "function", "custom":
-		return "tool", firstNonEmpty(choice.Function.Name, choice.Name)
-	default:
+		name := firstNonEmpty(choice.Function.Name, choice.Name)
+		if name == "" {
+			// Pass-through: nameless forced choice omits rather than inventing
+			// a required-tool directive.
+			return "", ""
+		}
+		return "tool", name
+	case "auto":
 		return "auto", ""
+	case "any", "required":
+		return "any", ""
+	case "none":
+		return "none", ""
+	case "tool":
+		name := firstNonEmpty(choice.Name, choice.Function.Name)
+		if name == "" {
+			// Pass-through: nameless forced choice omits rather than inventing
+			// a required-tool directive.
+			return "", ""
+		}
+		return "tool", name
+	default:
+		return "", ""
 	}
 }
 

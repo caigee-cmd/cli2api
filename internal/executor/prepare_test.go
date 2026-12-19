@@ -74,29 +74,14 @@ func TestPrepareStripsPrefixAndChecksGrants(t *testing.T) {
 	}
 }
 
-func TestPrepareAggregationKeyAliasesAndLogicalModels(t *testing.T) {
+func TestPrepareAggregationKeyRejectsBareModelWithoutPlan(t *testing.T) {
 	pool := NewPool(nil, nil)
-	pool.Upsert(Item{
-		ID: "q1", Provider: "qoder", Models: []string{"kimi-k2.6"},
-		ModelAliases: map[string]string{"kimi-k3": "kimi-k2.6"},
-	})
+	pool.Upsert(Item{ID: "q1", Provider: "qoder", Models: []string{"kimi-k2.6"}})
 	ex := NewChatExecutor(pool, "")
 	identity := auth.KeyIdentity(accounts.APIKey{
 		ID: "key_agg", Name: "agg", Providers: []string{"qoder"}, Enabled: true, ModelAggregation: true,
 	})
-	request := translate.ChatRequest{Model: "kimi-k3", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}}
-	got, err := ex.Prepare(PrepareInput{
-		Request: request, Identity: identity, ModelAggregation: true,
-		NewRequestID: func() string { return "req_agg" },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Request.Model != "kimi-k3" || got.PublicModel != "kimi-k3" || got.ProviderFilter != "" {
-		t.Fatalf("aggregation prepare=%+v", got)
-	}
-
-	for _, model := range []string{"glm-5.2", "qoder/kimi-k3"} {
+	for _, model := range []string{"kimi-k3", "glm-5.2", "qoder/kimi-k3"} {
 		_, err := ex.Prepare(PrepareInput{
 			Request:          translate.ChatRequest{Model: model, Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
 			Identity:         identity,
@@ -106,16 +91,6 @@ func TestPrepareAggregationKeyAliasesAndLogicalModels(t *testing.T) {
 		if err == nil || !asPrepareError(err, &prepared) || prepared.Code != "model_not_aggregated" {
 			t.Fatalf("model=%s err=%v", model, err)
 		}
-	}
-
-	// An alias defined only on an ungranted provider is not reachable.
-	identity.AllowedProviders = []string{"workbuddy"}
-	if _, err := ex.Prepare(PrepareInput{
-		Request:          translate.ChatRequest{Model: "kimi-k3", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
-		Identity:         identity,
-		ModelAggregation: true,
-	}); err == nil {
-		t.Fatal("ungranted provider alias was accepted")
 	}
 }
 
@@ -161,14 +136,14 @@ type stubAggregationResolver struct {
 	agg accounts.Aggregation
 }
 
-func (s stubAggregationResolver) Resolve(_ context.Context, id string, allowed map[string]bool) (accounts.Aggregation, error) {
+func (s stubAggregationResolver) Resolve(_ context.Context, id string, allowedGrants []string) (accounts.Aggregation, error) {
 	if id != s.agg.ID {
 		return accounts.Aggregation{}, context.Canceled
 	}
 	out := s.agg
 	out.Members = nil
 	for _, member := range s.agg.Members {
-		if allowed == nil || allowed[member.Provider] {
+		if len(allowedGrants) == 0 || accounts.GrantsAllowed(member.Provider, member.Region, allowedGrants) {
 			out.Members = append(out.Members, member)
 		}
 	}
@@ -189,7 +164,7 @@ func TestPrepareDeniesUngrantedProvider(t *testing.T) {
 	}
 }
 
-func TestPrepareQoderWindowGoesToMaxInputTokens(t *testing.T) {
+func TestPrepareDoesNotInventQoderWindowFromStore(t *testing.T) {
 	ex := NewChatExecutor(NewPool(nil, nil), "")
 	contexts := &stubContexts{value: 500000, ok: true}
 	catalogs := &stubCatalogs{}
@@ -208,23 +183,34 @@ func TestPrepareQoderWindowGoesToMaxInputTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if contexts.got != "glm-5.2" {
-		t.Fatalf("context key=%s", contexts.got)
+	if contexts.got != "" {
+		t.Fatalf("pass-through must not read model_settings: key=%s", contexts.got)
 	}
-	if len(got.Request.ContextLength) != 0 {
-		t.Fatalf("qoder chat must not carry a parameters window override: %s", got.Request.ContextLength)
+	if len(got.Request.MaxInputTokens) != 0 {
+		t.Fatalf("must not invent MaxInputTokens: %s", got.Request.MaxInputTokens)
 	}
-	if string(got.Request.MaxInputTokens) != "500000" {
-		t.Fatalf("window must go to MaxInputTokens: %s", got.Request.MaxInputTokens)
+	explicit, err := ex.Prepare(PrepareInput{
+		Request: translate.ChatRequest{
+			Model: "qoder/glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+			MaxInputTokens: json.RawMessage("900000"),
+		},
+		ModelContexts: contexts,
+		Catalogs:      catalogs,
+		Logs:          logs,
+		NewRequestID:  func() string { return "req_log2" },
+		Now:           time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if catalogs.calls != 1 {
+	if string(explicit.Request.MaxInputTokens) != "900000" {
+		t.Fatalf("client MaxInputTokens must pass through: %s", explicit.Request.MaxInputTokens)
+	}
+	if catalogs.calls != 2 {
 		t.Fatalf("catalog calls=%d", catalogs.calls)
 	}
-	if len(logs.entries) != 1 || logs.entries[0].ID != "req_log" || logs.entries[0].Status != accounts.RequestStatusStarted {
+	if len(logs.entries) != 2 || logs.entries[0].RequestedReasoning != "high" {
 		t.Fatalf("logs=%+v", logs.entries)
-	}
-	if logs.entries[0].RequestedReasoning != "high" {
-		t.Fatalf("requested reasoning=%q", logs.entries[0].RequestedReasoning)
 	}
 }
 
@@ -412,7 +398,6 @@ func TestProviderPrefixRecognizesCommand(t *testing.T) {
 		"command/moonshotai/Kimi-K3":       "command",
 		"codearts/GLM-5.2":                 "codearts",
 		"kiro/claude-sonnet-4.5":           "kiro",
-		"doubaowork/doubao-auto":           "doubaowork",
 		"opencode/glm-5.3":                 "opencode",
 		"deveco/GLM-5.3":                   "deveco",
 		"custom/gpt-4o":                    "custom",
@@ -559,20 +544,16 @@ func TestPrepareStripsCommandPrefix(t *testing.T) {
 	}
 }
 
-// TestPrepareQoder1MToggleFlowsToUpstreamBody proves the full chain is useful:
-// Prepare (qoder model + a 1M model-context entry, exactly what the /providers
-// "1M context window" toggle stores) must populate req.MaxInputTokens, and
-// BuildPlainChatBody — invoked by Direct.chatStreamOnce with the same request —
-// must place that window in model_config.max_input_tokens while never emitting
-// parameters.contextWindow/context_length (which Qoder rejects with a
-// context-length error). This is the end-to-end check that the fix actually
-// produces a valid upstream request, not just a unit-passing body.
+// TestPrepareQoderClientMaxInputFlowsToUpstreamBody proves client MaxInputTokens
+// still reach model_config.max_input_tokens, while Prepare no longer invents a
+// window from model_settings / the old 1M console toggle.
 func TestPrepareQoder1MToggleFlowsToUpstreamBody(t *testing.T) {
 	ex := NewChatExecutor(NewPool(nil, nil), "")
-	contexts := &stubContexts{value: 1000000, ok: true} // 1M toggle stored window
+	contexts := &stubContexts{value: 1000000, ok: true} // catalog ad only; must not invent
 	got, err := ex.Prepare(PrepareInput{
 		Request: translate.ChatRequest{
 			Model: "qoder/glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+			MaxInputTokens: json.RawMessage(`1000000`),
 		},
 		ModelContexts: contexts,
 		Now:           time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC),
@@ -581,7 +562,7 @@ func TestPrepareQoder1MToggleFlowsToUpstreamBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(got.Request.MaxInputTokens) != "1000000" {
-		t.Fatalf("Prepare must populate MaxInputTokens for qoder: %s", got.Request.MaxInputTokens)
+		t.Fatalf("client MaxInputTokens must pass through: %s", got.Request.MaxInputTokens)
 	}
 	if len(got.Request.ContextLength) != 0 {
 		t.Fatalf("Prepare must not set ContextLength for qoder: %s", got.Request.ContextLength)
@@ -605,7 +586,37 @@ func TestPrepareQoder1MToggleFlowsToUpstreamBody(t *testing.T) {
 	}
 }
 
-func TestPrepareAppliesAggregationDefaultReasoning(t *testing.T) {
+func TestPrepareAggregationDropsOutOfRegionMembers(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "wb-cn", Provider: "workbuddy", Region: "cn", Models: []string{"m"}})
+	ex := NewChatExecutor(pool, "")
+	identity := auth.KeyIdentity(accounts.APIKey{
+		ID: "key_cn", Name: "cn", Providers: []string{"workbuddy:cn"}, Enabled: true, ModelAggregation: true,
+	})
+	resolver := stubAggregationResolver{agg: accounts.Aggregation{
+		ID: "pool", Enabled: true, Strategy: accounts.AggregationPriority, AllowFallbacks: true, MaxAttempts: 3,
+		Members: []accounts.AggregationMember{
+			{Provider: "workbuddy", Region: "global", Model: "m", Priority: 0},
+			{Provider: "workbuddy", Region: "cn", Model: "m", Priority: 1},
+		},
+	}}
+	got, err := ex.Prepare(PrepareInput{
+		Request: translate.ChatRequest{Model: "pool", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
+		Identity: identity, ModelAggregation: true, Aggregations: resolver, CrossProviderPool: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := aggregatePlanFrom(got.Context)
+	if plan == nil || len(plan.Members) != 1 {
+		t.Fatalf("plan members = %+v", plan)
+	}
+	if plan.Members[0].Region != "cn" || plan.Members[0].Provider != "workbuddy" {
+		t.Fatalf("expected workbuddy:cn only, got %+v", plan.Members[0])
+	}
+}
+
+func TestPrepareDoesNotInventAggregationDefaultReasoning(t *testing.T) {
 	pool := NewPool(nil, nil)
 	pool.Upsert(Item{ID: "q1", Provider: "qoder", Models: []string{"kimi-k2.6"}})
 	ex := NewChatExecutor(pool, "")
@@ -624,8 +635,8 @@ func TestPrepareAppliesAggregationDefaultReasoning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got.Request.ReasoningEffort) != `"high"` {
-		t.Fatalf("default reasoning = %s", got.Request.ReasoningEffort)
+	if len(got.Request.ReasoningEffort) != 0 {
+		t.Fatalf("must not invent aggregation reasoning: %s", got.Request.ReasoningEffort)
 	}
 
 	explicit := base
@@ -637,23 +648,11 @@ func TestPrepareAppliesAggregationDefaultReasoning(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(got.Request.ReasoningEffort) != `"low"` {
-		t.Fatalf("client level was overridden: %s", got.Request.ReasoningEffort)
-	}
-
-	disabled := base
-	disabled.Thinking = json.RawMessage(`{"type":"disabled"}`)
-	got, err = ex.Prepare(PrepareInput{
-		Request: disabled, Identity: identity, ModelAggregation: true, Aggregations: resolver,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Request.ReasoningEffort) != 0 {
-		t.Fatalf("disabled thinking must not pick up the default: %s", got.Request.ReasoningEffort)
+		t.Fatalf("client level must pass through: %s", got.Request.ReasoningEffort)
 	}
 }
 
-func TestPrepareAppliesAggregationDefaultReasoningToNativeResponses(t *testing.T) {
+func TestPrepareNativeResponsesDoesNotInventAggregationReasoning(t *testing.T) {
 	pool := NewPool(nil, nil)
 	pool.Upsert(Item{ID: "q1", Provider: "qoder", Models: []string{"kimi-k2.6"}})
 	ex := NewChatExecutor(pool, "")
@@ -675,7 +674,7 @@ func TestPrepareAppliesAggregationDefaultReasoningToNativeResponses(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.NativeRequest == nil || got.NativeRequest.RequestedReasoningEffort() != "high" {
-		t.Fatalf("native reasoning = %v", got.NativeRequest)
+	if got.NativeRequest != nil && got.NativeRequest.RequestedReasoningEffort() != "" {
+		t.Fatalf("must not invent native reasoning = %q", got.NativeRequest.RequestedReasoningEffort())
 	}
 }

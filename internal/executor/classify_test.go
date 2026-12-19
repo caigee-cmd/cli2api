@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 func TestClassifyIntentResolvesProviderPrefix(t *testing.T) {
@@ -120,6 +122,31 @@ func TestClassifyRateLimitHonorsRetryAfter(t *testing.T) {
 	}
 }
 
+func TestClassifyResponsesFailedEventUsesNestedError(t *testing.T) {
+	body := `{"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"rate_limit_exceeded","message":"slow down"}}}`
+	got := Classify(0, body, "", "", "")
+	if got.Kind != KindRateLimit || got.Status != http.StatusTooManyRequests || got.Code != "rate_limit_exceeded" || !got.Failover {
+		t.Fatalf("rate-limited response.failed = %+v", got)
+	}
+
+	invalid := Classify(0, `{"type":"response.failed","response":{"error":{"code":"invalid_request_error","message":"bad input"}}}`, "", "", "")
+	if invalid.Kind != KindInvalidRequest || invalid.Status != http.StatusBadRequest || invalid.Failover {
+		t.Fatalf("invalid response.failed = %+v", invalid)
+	}
+
+	classified := ClassifyError(&translate.ResponsesStreamFailure{Body: body})
+	if classified.Kind != KindRateLimit || classified.Code != "rate_limit_exceeded" || classified.Status != http.StatusTooManyRequests {
+		t.Fatalf("typed ResponsesStreamFailure = %+v", classified)
+	}
+}
+
+func TestClassifyErrorResponsesIncompleteDoesNotCoolAccount(t *testing.T) {
+	got := ClassifyError(translate.ErrResponsesIncomplete)
+	if got.Kind != KindUnavailable || got.Code != "upstream_stream_incomplete" || got.Status != http.StatusBadGateway || !got.Failover || got.Cooldown != 0 {
+		t.Fatalf("Responses incomplete classified = %+v", got)
+	}
+}
+
 func TestClassifyErrorDoesNotCoolKiroServerToolRejection(t *testing.T) {
 	got := ClassifyError(&providers.Error{
 		Kind:    KindInvalidRequest,
@@ -196,6 +223,21 @@ func TestClassifyAuth(t *testing.T) {
 	}
 }
 
+func TestClassifyDoesNotTreatDigitSubstringAsAuth(t *testing.T) {
+	got := Classify(500, "upstream fail ref=req401abc", "", "", "")
+	if got.Kind == KindAuth {
+		t.Fatalf("req401abc must not classify as auth: %+v", got)
+	}
+	got = Classify(502, "gateway timeout id=x403y", "", "", "")
+	if got.Kind == KindAuth {
+		t.Fatalf("x403y must not classify as auth: %+v", got)
+	}
+	got = Classify(500, "http status 401 from token endpoint", "", "", "")
+	if got.Kind != KindAuth {
+		t.Fatalf("tokenized 401 must remain auth: %+v", got)
+	}
+}
+
 func TestClassifyFailoverHintOverrides(t *testing.T) {
 	got := Classify(429, "too many requests", "10", KindRateLimit, "0")
 	if got.Failover {
@@ -237,14 +279,14 @@ func TestClassifyContentScreeningStaysRequestLevel(t *testing.T) {
 }
 
 func TestParseRetryAfterSupportsDurationAndDateFormats(t *testing.T) {
-	got := ParseRetryAfter("708.717057ms", time.Minute)
+	got := ParseRetryAfterHint("", "708.717057ms", time.Minute)
 	if got < 708*time.Millisecond || got > 709*time.Millisecond {
 		t.Fatalf("duration=%v", got)
 	}
 
 	future := time.Now().Add(45 * time.Second).UTC()
 	for _, raw := range []string{future.Format(time.RFC3339), future.Format(http.TimeFormat)} {
-		got = ParseRetryAfter(raw, 0)
+		got = ParseRetryAfterHint("", raw, 0)
 		if got < 40*time.Second || got > 46*time.Second {
 			t.Fatalf("raw=%q date duration=%v", raw, got)
 		}
@@ -257,7 +299,7 @@ func TestParseRetryAfterSupportsUnixSecondsAndMilliseconds(t *testing.T) {
 		strconv.FormatInt(future.Unix(), 10),
 		strconv.FormatInt(future.UnixMilli(), 10),
 	} {
-		got := ParseRetryAfter(raw, 0)
+		got := ParseRetryAfterHint("", raw, 0)
 		if got < 40*time.Second || got > 46*time.Second {
 			t.Fatalf("raw=%q duration=%v", raw, got)
 		}
@@ -280,6 +322,16 @@ func TestClassifyErrorKeepsExecutionErrorClassification(t *testing.T) {
 	got := ClassifyError(NewExecutionError(want, errors.New("wrapped")))
 	if got != want {
 		t.Fatalf("execution error was reclassified: %+v", got)
+	}
+}
+
+func TestClassifyErrorUnsupportedIsNotAccountFailure(t *testing.T) {
+	got := ClassifyError(providers.ErrUnsupported)
+	if got.Kind != KindInvalidRequest || got.Failover || got.Cooldown != 0 || got.Status != 400 {
+		t.Fatalf("ErrUnsupported classified as account failure: %+v", got)
+	}
+	if got.Code != "unsupported" {
+		t.Fatalf("code=%q", got.Code)
 	}
 }
 
@@ -355,12 +407,26 @@ func TestObserveStreamFailureIgnoresCancellation(test *testing.T) {
 			pool := NewPool(nil, nil)
 			pool.Upsert(Item{ID: "healthy"})
 			before, _ := pool.ByID("healthy")
-			NewChatExecutor(pool, "").ObserveStreamFailure("healthy", failure, "swe-2")
+			NewChatExecutor(pool, "").ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "healthy", failure, "swe-2")
 			after, _ := pool.ByID("healthy")
 			if after.LastKind != "" || !after.DownUntil.IsZero() || len(after.ModelDownUntil) != 0 || after.StateVersion != before.StateVersion {
 				test.Fatalf("cancellation mutated pool state: %+v", after)
 			}
 		})
+	}
+}
+
+func TestObserveStreamFailureIgnoresRequestContextDone(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "healthy"})
+	before, _ := pool.ByID("healthy")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Same sentinel as ctx.Err(): requestContextDone must gate before cooldown.
+	NewChatExecutor(pool, "").ObserveStreamFailure(ctx, translate.ChatRequest{}, "healthy", ctx.Err(), "swe-2")
+	after, _ := pool.ByID("healthy")
+	if after.LastKind != "" || !after.DownUntil.IsZero() || after.StateVersion != before.StateVersion {
+		t.Fatalf("request-context cancel mutated pool: %+v", after)
 	}
 }
 
@@ -456,7 +522,7 @@ func TestStreamTruncationDoesNotCoolPool(t *testing.T) {
 	pool := NewPool(nil, nil)
 	pool.Upsert(Item{ID: "only", Provider: "command", Region: "global", Models: []string{"deepseek/deepseek-v4.1-flash"}})
 	ex := NewChatExecutor(pool, "")
-	ex.ObserveStreamFailure("only", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "only", &providers.Error{
 		Kind:    accounts.KindUnavailable,
 		Status:  http.StatusBadGateway,
 		Code:    providers.CodeStreamTruncated,
@@ -480,8 +546,9 @@ func TestStreamTruncationDoesNotCoolPool(t *testing.T) {
 
 // A streaming first-byte timeout is an upstream hang: the client request is
 // still alive, the upstream just never sent a response head. It must classify
-// as upstream_unavailable with failover so the next eligible account serves
-// the turn, plus a short cooldown to shed a stuck worker for a few seconds.
+// as unavailable with failover so the next eligible account serves the turn,
+// without inventing a cooldown clock (local guards must not look like upstream
+// rate limits).
 func TestClassifyErrorFirstByteTimeoutFailsOver(t *testing.T) {
 	err := fmt.Errorf("%w: no response head within 1m0s", providers.ErrFirstByteTimeout)
 	got := ClassifyError(err)
@@ -491,8 +558,11 @@ func TestClassifyErrorFirstByteTimeoutFailsOver(t *testing.T) {
 	if !got.Failover {
 		t.Fatalf("Failover=false, want true")
 	}
-	if got.Cooldown != 10*time.Second || got.RetryAfter != 10*time.Second {
-		t.Fatalf("Cooldown=%s RetryAfter=%s, want 10s", got.Cooldown, got.RetryAfter)
+	if got.Cooldown != 0 {
+		t.Fatalf("Cooldown=%s, want 0 (no invented cool)", got.Cooldown)
+	}
+	if got.RetryAfter != 10*time.Second {
+		t.Fatalf("RetryAfter=%s, want 10s", got.RetryAfter)
 	}
 	if got.Code != "first_byte_timeout" {
 		t.Fatalf("Code=%q, want first_byte_timeout", got.Code)
@@ -505,5 +575,20 @@ func TestClassifyErrorContextCanceledStaysCanceled(t *testing.T) {
 	got := ClassifyError(context.Canceled)
 	if got.Kind != accounts.KindCanceled || got.Failover {
 		t.Fatalf("got Kind=%s Failover=%v, want %s/false", got.Kind, got.Failover, accounts.KindCanceled)
+	}
+}
+
+func TestClassifyErrorRedactsCredentialShapesInMessage(t *testing.T) {
+	err := &providers.Error{
+		Kind:    accounts.KindUnavailable,
+		Status:  502,
+		Message: "upstream boom Authorization: Bearer sk-live-ABCDEFGHijklmnop",
+	}
+	got := ClassifyError(err)
+	if strings.Contains(got.Message, "sk-live-ABCDEFGHijklmnop") {
+		t.Fatalf("ClassifyError leaked credential: %q", got.Message)
+	}
+	if !strings.Contains(got.Message, "Bearer [redacted]") && !strings.Contains(got.Message, "sk-[redacted]") {
+		t.Fatalf("ClassifyError missing redaction: %q", got.Message)
 	}
 }

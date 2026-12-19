@@ -21,7 +21,7 @@ func redactSecrets(text string) string {
 	for _, pattern := range secretPatterns {
 		safe = pattern.ReplaceAllString(safe, "[redacted]")
 	}
-	return safe
+	return providers.RedactUpstreamBody(safe, 0)
 }
 
 var modelUnavailableMarkers = []string{

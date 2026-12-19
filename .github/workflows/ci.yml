@@ -23,6 +23,10 @@ jobs:
           go-version-file: go.mod
       - name: Import constraints
         run: go test ./internal/app -run TestImportConstraints -count=1
+      - name: v2 depguard
+        run: bash ./scripts/check-depguard.sh
+      - name: v2 contract freeze
+        run: go test ./internal/contract ./internal/core/... ./internal/providerspec ./internal/conformance -count=1
       - run: go test ./...
       - run: go vet ./...
       - name: Go race tests
@@ -93,6 +97,8 @@ jobs:
       - run: npm ci
         working-directory: frontend
       - run: npm run lint
+        working-directory: frontend
+      - run: npm test
         working-directory: frontend
       - name: Build and sync embedded console assets
         run: npm run sync

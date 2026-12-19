@@ -14,7 +14,7 @@ import { useGsapReveal } from '@/hooks/useGsapReveal'
 
 export function LoginPage() {
   const { t, lang, setLang } = useI18n()
-  const { setApiKey } = useApiKey()
+  const { apiKey, setApiKey } = useApiKey()
   const { overview, refresh } = useOverview()
   const { theme, toggleTheme } = useTheme()
   const [password, setPassword] = useState('')
@@ -27,7 +27,7 @@ export function LoginPage() {
   const pageRef = useRef<HTMLElement>(null)
   useGsapReveal(pageRef, 'login')
 
-  if (overview) return <Navigate to={from === '/login' ? '/' : from} replace />
+  if (overview && apiKey && !busy) return <Navigate to={from === '/login' ? '/' : from} replace />
 
   async function onSubmit(event: React.FormEvent) {
     event.preventDefault()
@@ -39,8 +39,11 @@ export function LoginPage() {
     setBusy(true)
     setMessage('')
     try {
-      setApiKey(next)
+      // Validate before storing so a failed login never leaves a bad key in
+      // localStorage; the provider marks this key loaded so setting it does
+      // not trigger a duplicate overview request.
       await refresh(next)
+      setApiKey(next)
       navigate(from === '/login' ? '/' : from, { replace: true })
     } catch (error) {
       setMessage(isUnauthorized(error) ? t('loginBadKey') : error instanceof Error ? error.message : String(error))

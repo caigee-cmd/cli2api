@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 const AgentProtocolVersion = 2
+const maxAgentResponseBytes = 1 << 20
 
 type PrepareRequest struct {
 	CurrentVersion string `json:"current_version"`
@@ -76,10 +81,12 @@ func NewUnixAgentClient(socketPath string) *AgentClient {
 }
 
 func NewHTTPAgentClient(baseURL, token string) *AgentClient {
-	client := &http.Client{Timeout: 8 * time.Second}
-	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+	// The update agent usually listens on the Docker host (host.docker.internal),
+	// which is private/loopback, so keep the shared transport and no-redirect
+	// rule without the public-IP dial pin.
+	client := providers.NewHTTPClientWithRedirect(8*time.Second, func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
-	}
+	})
 	return &AgentClient{
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		token:   strings.TrimSpace(token),
@@ -152,6 +159,10 @@ func (c *AgentClient) doJSON(ctx context.Context, method, path string, input, ou
 	if c.baseURL == "" {
 		return fmt.Errorf("updater endpoint required")
 	}
+	parsed, err := url.Parse(c.baseURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return fmt.Errorf("updater endpoint must be an http(s) URL without credentials")
+	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
 	if err != nil {
 		return err
@@ -171,14 +182,22 @@ func (c *AgentClient) doJSON(ctx context.Context, method, path string, input, ou
 		var failure struct {
 			Error string `json:"error"`
 		}
-		_ = json.NewDecoder(resp.Body).Decode(&failure)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = json.Unmarshal(raw, &failure)
 		if failure.Error == "" {
 			failure.Error = resp.Status
 		}
 		return fmt.Errorf("updater: %s", failure.Error)
 	}
 	if output != nil {
-		if err := json.NewDecoder(resp.Body).Decode(output); err != nil {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAgentResponseBytes+1))
+		if err != nil {
+			return fmt.Errorf("read updater response: %w", err)
+		}
+		if len(raw) > maxAgentResponseBytes {
+			return fmt.Errorf("updater response exceeds %d bytes", maxAgentResponseBytes)
+		}
+		if err := json.Unmarshal(raw, output); err != nil {
 			return fmt.Errorf("decode updater response: %w", err)
 		}
 	}

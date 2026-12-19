@@ -31,6 +31,7 @@ type streamUsage struct {
 	prompt     int
 	completion int
 	cacheRead  int
+	present    bool
 }
 
 func translateStream(dst io.Writer, src io.Reader, protocol, model string) error {
@@ -138,9 +139,7 @@ func writeOpenAIStream(dst io.Writer, src io.Reader, model string, decode frameD
 	if state.sawTool && (finish == "" || finish == "stop") {
 		finish = "tool_calls"
 	}
-	if finish == "" {
-		finish = "stop"
-	}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 	if err := emit(map[string]any{}, finish, state.usage.asMap()); err != nil {
 		return err
 	}
@@ -163,7 +162,72 @@ func (u streamUsage) asMap() map[string]any {
 	return usage
 }
 
+// anthropicTextDeltaPayload / anthropicThinkingDeltaPayload are cheap gates
+// before a full map unmarshal (same pattern as MiniMax). Text and thinking
+// deltas are the bulk of a chat stream; they only need the plain delta string.
+func anthropicTextDeltaPayload(payload string) bool {
+	return strings.Contains(payload, `"type":"text_delta"`) ||
+		strings.Contains(payload, `"type": "text_delta"`)
+}
+
+func anthropicThinkingDeltaPayload(payload string) bool {
+	return strings.Contains(payload, `"type":"thinking_delta"`) ||
+		strings.Contains(payload, `"type": "thinking_delta"`)
+}
+
+func anthropicPlainTextDelta(payload string) (string, bool) {
+	var envelope struct {
+		Type  string `json:"type"`
+		Delta struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"delta"`
+	}
+	if json.Unmarshal([]byte(payload), &envelope) != nil {
+		return "", false
+	}
+	if envelope.Type != "" && envelope.Type != "content_block_delta" {
+		return "", false
+	}
+	if envelope.Delta.Type != "text_delta" || envelope.Delta.Text == "" {
+		return "", false
+	}
+	return envelope.Delta.Text, true
+}
+
+func anthropicPlainThinkingDelta(payload string) (string, bool) {
+	var envelope struct {
+		Type  string `json:"type"`
+		Delta struct {
+			Type     string `json:"type"`
+			Thinking string `json:"thinking"`
+		} `json:"delta"`
+	}
+	if json.Unmarshal([]byte(payload), &envelope) != nil {
+		return "", false
+	}
+	if envelope.Type != "" && envelope.Type != "content_block_delta" {
+		return "", false
+	}
+	if envelope.Delta.Type != "thinking_delta" || envelope.Delta.Thinking == "" {
+		return "", false
+	}
+	return envelope.Delta.Thinking, true
+}
+
 func decodeAnthropic(eventType, payload string, state *decodeState) ([]streamDelta, bool, error) {
+	if eventType == "" || eventType == "content_block_delta" {
+		if anthropicTextDeltaPayload(payload) {
+			if text, ok := anthropicPlainTextDelta(payload); ok {
+				return []streamDelta{{content: text}}, false, nil
+			}
+		}
+		if anthropicThinkingDeltaPayload(payload) {
+			if thinking, ok := anthropicPlainThinkingDelta(payload); ok {
+				return []streamDelta{{reasoning: thinking}}, false, nil
+			}
+		}
+	}
 	var event map[string]any
 	if json.Unmarshal([]byte(payload), &event) != nil {
 		return nil, false, nil
@@ -225,7 +289,44 @@ func decodeAnthropic(eventType, payload string, state *decodeState) ([]streamDel
 	return nil, false, nil
 }
 
+// responsesTextDeltaPayload / responsesReasoningDeltaPayload are cheap gates
+// before a full map unmarshal (same pattern as Codex/Meta). Plain content and
+// reasoning deltas only need the typed `delta` string.
+func responsesTextDeltaPayload(payload string) bool {
+	return strings.Contains(payload, `"type":"response.output_text.delta"`) ||
+		strings.Contains(payload, `"type": "response.output_text.delta"`)
+}
+
+func responsesReasoningDeltaPayload(payload string) bool {
+	return strings.Contains(payload, `"type":"response.reasoning_summary_text.delta"`) ||
+		strings.Contains(payload, `"type": "response.reasoning_summary_text.delta"`) ||
+		strings.Contains(payload, `"type":"response.reasoning_text.delta"`) ||
+		strings.Contains(payload, `"type": "response.reasoning_text.delta"`)
+}
+
+func responsesPlainDelta(payload string) (string, bool) {
+	var envelope struct {
+		Delta string `json:"delta"`
+	}
+	if json.Unmarshal([]byte(payload), &envelope) != nil {
+		return "", false
+	}
+	return envelope.Delta, true
+}
+
 func decodeResponses(eventType, payload string, state *decodeState) ([]streamDelta, bool, error) {
+	if responsesTextDeltaPayload(payload) || eventType == "response.output_text.delta" {
+		if d, ok := responsesPlainDelta(payload); ok && d != "" {
+			return []streamDelta{{content: d}}, false, nil
+		}
+	}
+	if responsesReasoningDeltaPayload(payload) ||
+		eventType == "response.reasoning_summary_text.delta" ||
+		eventType == "response.reasoning_text.delta" {
+		if d, ok := responsesPlainDelta(payload); ok && d != "" {
+			return []streamDelta{{reasoning: d}}, false, nil
+		}
+	}
 	var event map[string]any
 	if json.Unmarshal([]byte(payload), &event) != nil {
 		return nil, false, nil
@@ -264,11 +365,11 @@ func decodeResponses(eventType, payload string, state *decodeState) ([]streamDel
 		return state.oneTool(state.bindTool(responseToolKeys(event, nil)...), responsePublicID(nil, event), jsonString(event, "name"), jsonString(event, "arguments"), "done"), false, nil
 	case "response.completed":
 		state.observeResponsesUsage(event["response"])
-		if state.finish == "" {
-			state.finish = "stop"
-		}
+		// Pass-through: do not invent finish_reason "stop" when Responses omits it.
 		return state.completedFunctionCalls(event), true, nil
 	case "response.incomplete":
+		// Intentional semantic map: Responses incomplete ↔ Chat "length"
+		// (gateway maps "length" back to response.incomplete).
 		state.finish = "length"
 		state.observeResponsesUsage(event["response"])
 		return state.completedFunctionCalls(event), true, nil
@@ -600,7 +701,8 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	agg := &sseAggregate{tools: map[int]*collectedTool{}, finish: "stop"}
+	// Pass-through: leave finish empty until an upstream chunk sets it.
+	agg := &sseAggregate{tools: map[int]*collectedTool{}}
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "data:") {
@@ -626,21 +728,26 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
-			Usage struct {
+			Usage json.RawMessage `json:"usage"`
+		}
+		if json.Unmarshal([]byte(data), &chunk) != nil {
+			continue
+		}
+		if len(chunk.Usage) > 0 && string(chunk.Usage) != "null" {
+			var usage struct {
 				PromptTokens     int `json:"prompt_tokens"`
 				CompletionTokens int `json:"completion_tokens"`
 				PromptDetails    struct {
 					CachedTokens int `json:"cached_tokens"`
 				} `json:"prompt_tokens_details"`
-			} `json:"usage"`
-		}
-		if json.Unmarshal([]byte(data), &chunk) != nil {
-			continue
-		}
-		if chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 {
-			agg.usage.prompt = chunk.Usage.PromptTokens
-			agg.usage.completion = chunk.Usage.CompletionTokens
-			agg.usage.cacheRead = chunk.Usage.PromptDetails.CachedTokens
+			}
+			if json.Unmarshal(chunk.Usage, &usage) == nil {
+				// Pass-through: only label usage.source when upstream sent usage.
+				agg.usage.present = true
+				agg.usage.prompt = usage.PromptTokens
+				agg.usage.completion = usage.CompletionTokens
+				agg.usage.cacheRead = usage.PromptDetails.CachedTokens
+			}
 		}
 		for _, choice := range chunk.Choices {
 			agg.content.WriteString(choice.Delta.Content)
@@ -666,12 +773,15 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 		}
 	}
 	outcome := providers.ChatOutcome{
-		Model:            model,
-		Content:          agg.content.String(),
-		Reasoning:        agg.reasoning.String(),
-		FinishReason:     agg.finish,
-		PromptTokens:     agg.usage.prompt,
-		CompletionTokens: agg.usage.completion,
+		Model:        model,
+		Content:      agg.content.String(),
+		Reasoning:    agg.reasoning.String(),
+		FinishReason: agg.finish,
+	}
+	if agg.usage.present {
+		outcome.UsageSource = "upstream"
+		outcome.PromptTokens = agg.usage.prompt
+		outcome.CompletionTokens = agg.usage.completion
 	}
 	if agg.usage.cacheRead > 0 {
 		cached := agg.usage.cacheRead
@@ -750,7 +860,8 @@ func jsonCompletionToSSE(raw []byte, model string) ([]byte, error) {
 		buf.WriteString("\n\n")
 	}
 	if len(completion.Choices) == 0 {
-		write(map[string]any{"role": "assistant"}, "stop", nil)
+		// Pass-through: omit invented finish_reason when upstream returned no choice.
+		write(map[string]any{"role": "assistant"}, "", nil)
 		buf.WriteString("data: [DONE]\n\n")
 		return []byte(buf.String()), nil
 	}
@@ -781,9 +892,7 @@ func jsonCompletionToSSE(raw []byte, model string) ([]byte, error) {
 	if len(choice.Message.ToolCalls) > 0 && (finish == "" || finish == "stop") {
 		finish = "tool_calls"
 	}
-	if finish == "" {
-		finish = "stop"
-	}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 	var usage map[string]any
 	if completion.Usage.PromptTokens > 0 || completion.Usage.CompletionTokens > 0 {
 		usage = map[string]any{

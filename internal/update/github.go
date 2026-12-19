@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 const defaultGitHubAPI = "https://api.github.com"
@@ -21,13 +23,11 @@ type GitHubReleaseSource struct {
 }
 
 func NewGitHubReleaseSource(repo, token string) *GitHubReleaseSource {
-	client := &http.Client{Timeout: 20 * time.Second}
-	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
-		if !isTrustedGitHubAPI(request.URL) {
-			request.Header.Del("Authorization")
-		}
-		return nil
-	}
+	// Release list uses ?page= pagination, not 3xx. Do not follow redirects so a
+	// forged Location cannot SSRF while carrying UPDATE_GITHUB_TOKEN.
+	client := providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(20*time.Second, func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}))
 	return &GitHubReleaseSource{client: client, baseURL: defaultGitHubAPI, repo: repo, token: strings.TrimSpace(token)}
 }
 

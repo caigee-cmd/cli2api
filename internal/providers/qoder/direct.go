@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/providers/qoder/qauth"
 	"github.com/caigee-cmd/cli2api/internal/translate"
@@ -28,6 +30,11 @@ import (
 // the CLI bundle. When an in-process Bridge is available (PAT-backed account),
 // it resolves credentials and fresh session tokens from the Bridge; legacy
 // accounts without a PAT fall back to the stored CLI user_blob.
+type accountProxyLookup interface {
+	Get(ctx context.Context, id string) (accounts.Account, error)
+	GetSecret(ctx context.Context, name string) (string, bool, error)
+}
+
 type Direct struct {
 	store    CredentialStore
 	region   func(ctx context.Context, accountID string) (string, error)
@@ -38,19 +45,34 @@ type Direct struct {
 	// and, after a 200, for the first meaningful SSE data line
 	// (ensureMeaningfulUpstream). Zero falls back to defaultFirstByteTimeout.
 	ttfb time.Duration
+	// idle bounds silence between SSE chunks while ChatNonStream collects the
+	// forced-SSE response body. Zero resolves CLI2API_STREAM_IDLE_MS.
+	idle time.Duration
 	// guard is the optional per-account traffic limiter (default off).
 	guard *trafficGuard
+	// proxyStore applies Effective account/global proxy on chat egress via
+	// core/transport.Factory.
+	proxyStore accountProxyLookup
 }
 
 func NewDirect(store CredentialStore, region func(context.Context, string) (string, error)) *Direct {
-	return &Direct{
+	d := &Direct{
 		store:  store,
 		region: region,
-		http:   &http.Client{},
-		now:    time.Now,
-		ttfb:   resolveFirstByteTimeout(),
-		guard:  newTrafficGuard(trafficGuardConfigFromEnv()),
+		// Match checkin: redirects must not become SSRF or smuggle Cosy-* headers
+		// across hosts (Go strips Authorization on host change, not Cosy headers).
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		now:   time.Now,
+		ttfb:  resolveFirstByteTimeout(),
+		idle:  providers.ResolveStreamIdleTimeout(),
+		guard: newTrafficGuard(trafficGuardConfigFromEnv()),
 	}
+	if ps, ok := any(store).(accountProxyLookup); ok {
+		d.proxyStore = ps
+	}
+	return d
 }
 
 func (d *Direct) SetBridgeResolver(fn func(ctx context.Context, accountID string) (*Bridge, error)) {
@@ -65,6 +87,33 @@ func (d *Direct) SetHTTP(client *http.Client) {
 		return
 	}
 	d.http = client
+}
+
+func (d *Direct) httpClient(ctx context.Context, accountID string) (*http.Client, error) {
+	var (
+		client *http.Client
+		err    error
+	)
+	if d.proxyStore == nil {
+		client, err = transport.Default().ClientWithBase(d.http, "")
+	} else {
+		account, getErr := d.proxyStore.Get(ctx, accountID)
+		if getErr != nil {
+			return nil, getErr
+		}
+		global := ""
+		if value, found, secErr := d.proxyStore.GetSecret(ctx, "proxy_url"); secErr != nil {
+			return nil, fmt.Errorf("load global proxy setting: %w", secErr)
+		} else if found {
+			global = strings.TrimSpace(value)
+		}
+		raw := transport.EffectiveProxy(account.ProxyURL, global)
+		client, err = transport.Default().ClientWithBase(d.http, raw)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 type directPrepared struct {
@@ -209,38 +258,53 @@ func (d *Direct) ChatNonStream(ctx context.Context, accountID string, req transl
 }
 
 func (d *Direct) chatNonStreamOnce(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
-	prepared, err := d.prepare(ctx, accountID, req)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	release, err := d.guard.acquire(ctx, accountID)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	defer release()
-	// The upstream always answers as SSE even for buffered callers, so the
-	// response head arrives fast in the healthy case. Without this deadline a
-	// black-holed gateway connection (accepted, never answered, no FIN/RST)
-	// hangs until the kernel TCP retransmission timeout (~170s observed) and
-	// the executor never gets a chance to fail over.
-	resp, err := doWithFirstByteTimeout(d.http, prepared.request, d.ttfb)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	if resp.StatusCode >= 300 {
+	refreshed := false
+	for {
+		prepared, err := d.prepare(ctx, accountID, req)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		release, err := d.guard.acquire(ctx, accountID)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		// The upstream always answers as SSE even for buffered callers, so the
+		// response head arrives fast in the healthy case. Without this deadline a
+		// black-holed gateway connection (accepted, never answered, no FIN/RST)
+		// hangs until the kernel TCP retransmission timeout (~170s observed) and
+		// the executor never gets a chance to fail over.
+		client, err := d.httpClient(ctx, accountID)
+		if err != nil {
+			release()
+			return providers.ChatOutcome{}, err
+		}
+		resp, err := doWithFirstByteTimeout(client, prepared.request, d.ttfb)
+		if err != nil {
+			release()
+			return providers.ChatOutcome{}, err
+		}
+		resp = providers.CollectedBody(resp, d.idle)
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close()
+		release()
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		if resp.StatusCode < 300 {
+			outcome, err := outcomeFromUpstreamSSE(prepared.model, raw, prepared.allowed)
+			if err != nil {
+				return providers.ChatOutcome{}, err
+			}
+			outcome.ReasoningLevel = prepared.level
+			return outcome, nil
+		}
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+			!refreshed && d.forceRefreshBridge(ctx, accountID) {
+			refreshed = true
+			continue
+		}
 		return providers.ChatOutcome{}, upstreamStatusError(resp.StatusCode, raw)
 	}
-	outcome, err := outcomeFromUpstreamSSE(prepared.model, raw, prepared.allowed)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	outcome.ReasoningLevel = prepared.level
-	return outcome, nil
 }
 
 func (d *Direct) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
@@ -259,39 +323,69 @@ func (d *Direct) ChatStream(ctx context.Context, accountID string, req translate
 }
 
 func (d *Direct) chatStreamOnce(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
-	prepared, err := d.prepare(ctx, accountID, req)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
+	refreshed := false
+	for {
+		prepared, err := d.prepare(ctx, accountID, req)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		release, err := d.guard.acquire(ctx, accountID)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		client, err := d.httpClient(ctx, accountID)
+		if err != nil {
+			release()
+			return nil, providers.ResolvedChat{}, err
+		}
+		resp, err := doWithFirstByteTimeout(client, prepared.request, d.ttfb)
+		if err != nil {
+			release()
+			return nil, providers.ResolvedChat{}, err
+		}
+		if resp.StatusCode >= 300 {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			release()
+			if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+				!refreshed && d.forceRefreshBridge(ctx, accountID) {
+				refreshed = true
+				continue
+			}
+			return nil, providers.ResolvedChat{}, upstreamStatusError(resp.StatusCode, raw)
+		}
+		resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
+		guarded, err := ensureMeaningfulUpstream(resp, d.ttfb)
+		if err != nil {
+			// ensureMeaningfulUpstream closes the body on failure; no client bytes
+			// have been written yet, so the executor can still fail over.
+			release()
+			return nil, providers.ResolvedChat{}, err
+		}
+		if detail := peekUpstreamErrorDetail(guarded); isImageConversionTimeoutMessage(detail) {
+			_ = guarded.Body.Close()
+			release()
+			return nil, providers.ResolvedChat{}, imageConversionTimeoutError(detail)
+		}
+		return rewriteUpstreamSSE(guarded, prepared.model, prepared.allowed), providers.ResolvedChat{ReasoningLevel: prepared.level}, nil
 	}
-	release, err := d.guard.acquire(ctx, accountID)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
+}
+
+// forceRefreshBridge rotates a PAT-backed session after a 401/403 before any
+// client bytes were produced. Legacy CLI-blob accounts have no Bridge and
+// return false so the original auth error surfaces.
+func (d *Direct) forceRefreshBridge(ctx context.Context, accountID string) bool {
+	if d == nil || d.bridgeOf == nil {
+		return false
 	}
-	resp, err := doWithFirstByteTimeout(d.http, prepared.request, d.ttfb)
-	if err != nil {
-		release()
-		return nil, providers.ResolvedChat{}, err
+	b, err := d.bridgeOf(ctx, accountID)
+	if err != nil || b == nil {
+		return false
 	}
-	if resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		release()
-		return nil, providers.ResolvedChat{}, upstreamStatusError(resp.StatusCode, raw)
+	if b.Region != nil && b.Region.NeedsOpenAPIToken {
+		b.invalidateOpenAPIBearer()
 	}
-	resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
-	guarded, err := ensureMeaningfulUpstream(resp, d.ttfb)
-	if err != nil {
-		// ensureMeaningfulUpstream closes the body on failure; no client bytes
-		// have been written yet, so the executor can still fail over.
-		release()
-		return nil, providers.ResolvedChat{}, err
-	}
-	if detail := peekUpstreamErrorDetail(guarded); isImageConversionTimeoutMessage(detail) {
-		_ = guarded.Body.Close()
-		release()
-		return nil, providers.ResolvedChat{}, imageConversionTimeoutError(detail)
-	}
-	return rewriteUpstreamSSE(guarded, prepared.model, prepared.allowed), providers.ResolvedChat{ReasoningLevel: prepared.level}, nil
+	return b.ForceRefresh(ctx) == nil
 }
 
 // defaultQueueRetryAfter is used when a 10605 queue rejection carries no
@@ -512,13 +606,18 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 	ensureCacheMarker(messages)
 	modelKey := strings.TrimSpace(req.Model)
 	if modelKey == "" {
+		// Protocol: COSY model_config.key / business.model_key reject empty.
 		modelKey = "auto"
+		policy.LogInvent("qoder", "model", "protocol_required", "auto")
 	}
+	// protocol required: COSY rejects omit of parameters.max_tokens.
 	maxTokens := 32000
 	if n, ok := rawNumber(req.MaxCompletionTokens); ok && n > 0 {
 		maxTokens = n
 	} else if n, ok := rawNumber(req.MaxTokens); ok && n > 0 {
 		maxTokens = n
+	} else {
+		policy.LogInvent("qoder", "max_tokens", "protocol_required", "32000")
 	}
 	parameters := map[string]any{"max_tokens": maxTokens}
 	copyRaw(parameters, "temperature", req.Temperature)
@@ -538,12 +637,16 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 	}
 	level := resolvedReasoningLevel(req)
 	reasoning := level != "" && level != "none" && !providers.RequestsDisabledThinking(req)
-	if level != "" || providers.RequestsDisabledThinking(req) {
-		parameters["enable_thinking"] = reasoning
-	}
+	// enable_thinking must stay aligned with chat_context.extra.modelConfig
+	// is_reasoning and top-level model_config.is_reasoning. A mismatch makes
+	// the gateway answer without a reasoning_content stream.
+	parameters["enable_thinking"] = reasoning
+	// protocol required: COSY model_config.max_input_tokens; client MaxInputTokens wins.
 	maxInput := 180000
 	if n, ok := rawNumber(req.MaxInputTokens); ok && n > 0 {
 		maxInput = n
+	} else {
+		policy.LogInvent("qoder", "max_input_tokens", "protocol_required", "180000")
 	}
 	prompt := latestUserPrompt(messages)
 	name := "chat"
@@ -553,6 +656,7 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 	if len(name) > 40 {
 		name = name[:40]
 	}
+	imageURLs := collectChatImageURLs(req.Messages)
 	return map[string]any{
 		"request_id":     newID(),
 		"request_set_id": newID(),
@@ -574,7 +678,7 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 				"originalContent": map[string]any{"type": "text", "text": prompt},
 			},
 			"chatPrompt": "",
-			"imageUrls":  nil,
+			"imageUrls":  imageURLs,
 		},
 		"is_reply":         false,
 		"is_retry":         false,
@@ -584,9 +688,11 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 		"task_id":          "common",
 		"session_type":     "qodercli",
 		"aliyun_user_type": "",
+		// Pass-through: is_vl is a catalog capability. Omit here rather than
+		// inventing true for every model; applyCatalogEntry fills when known.
 		"model_config": map[string]any{
 			"key": modelKey, "display_name": modelKey, "model": "", "format": "openai",
-			"is_vl": true, "is_reasoning": reasoning, "api_key": "", "url": "",
+			"is_reasoning": reasoning, "api_key": "", "url": "",
 			"source": "system", "max_input_tokens": maxInput,
 		},
 		"custom_model": nil,
@@ -602,6 +708,56 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 			"model_key": modelKey,
 			"id":        newID(), "name": name, "begin_at": now.UnixMilli(), "stage": "start",
 		},
+	}
+}
+
+// collectChatImageURLs gathers image_url parts from the request messages so
+// chat_context.imageUrls stays in sync with the multimodal contents the
+// official client sends alongside content.
+func collectChatImageURLs(messages []translate.ChatMessage) any {
+	urls := make([]any, 0)
+	seen := make(map[string]bool)
+	for _, message := range messages {
+		appendImageURLsFromContent(&urls, seen, message.Content)
+	}
+	if len(urls) == 0 {
+		return nil
+	}
+	return urls
+}
+
+func appendImageURLsFromContent(urls *[]any, seen map[string]bool, content any) {
+	parts, ok := content.([]any)
+	if !ok {
+		return
+	}
+	for _, raw := range parts {
+		part, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		typ, _ := part["type"].(string)
+		if typ != "image_url" && typ != "input_image" && typ != "image" {
+			continue
+		}
+		url := ""
+		switch image := part["image_url"].(type) {
+		case string:
+			url = strings.TrimSpace(image)
+		case map[string]any:
+			url, _ = image["url"].(string)
+			url = strings.TrimSpace(url)
+		}
+		if url == "" {
+			if direct, _ := part["url"].(string); strings.TrimSpace(direct) != "" {
+				url = strings.TrimSpace(direct)
+			}
+		}
+		if url == "" || seen[url] {
+			continue
+		}
+		seen[url] = true
+		*urls = append(*urls, url)
 	}
 }
 
@@ -647,7 +803,8 @@ func normalizeMessageContent(message translate.ChatMessage) any {
 // the official client sends alongside `content`. Prompt-cache markers ride on
 // these parts, so a message without a contents array can never carry one.
 // Shape follows the reference converter: text-ish parts become {type,text},
-// image parts become {type,image_url}, anything else is dropped.
+// image parts become {type,image_url}. Unknown parts degrade to a short text
+// marker instead of vanishing silently.
 func upstreamContents(role string, content any) []any {
 	if role == "tool" {
 		return nil
@@ -685,21 +842,87 @@ func upstreamContentPart(raw any) (map[string]any, bool) {
 				text, _ = part["content"].(string)
 			}
 			return map[string]any{"type": "text", "text": text}, true
-		case "image_url":
-			switch image := part["image_url"].(type) {
-			case string:
-				if image == "" {
-					return nil, false
-				}
-				return map[string]any{"type": "image_url", "image_url": map[string]any{"url": image}}, true
-			case map[string]any:
-				if url, _ := image["url"].(string); url != "" {
-					return map[string]any{"type": "image_url", "image_url": image}, true
-				}
+		case "image_url", "input_image", "image":
+			if mapped := upstreamImagePart(part); mapped != nil {
+				return mapped, true
 			}
+		case "file", "input_file", "document":
+			// COSY has no file part wire; keep a visible marker so the model
+			// still sees that an attachment existed instead of a silent drop.
+			name := firstNonEmptyString(
+				stringFromAny(part["filename"]),
+				stringFromAny(part["name"]),
+				stringFromAny(part["file_id"]),
+				stringFromAny(part["id"]),
+				partType,
+			)
+			return map[string]any{"type": "text", "text": "[attached file: " + name + "]"}, true
+		case "":
+			// Typeless maps sometimes carry plain text or image_url.
+			if text, _ := part["text"].(string); text != "" {
+				return map[string]any{"type": "text", "text": text}, true
+			}
+			if mapped := upstreamImagePart(part); mapped != nil {
+				return mapped, true
+			}
+		default:
+			if text, _ := part["text"].(string); strings.TrimSpace(text) != "" {
+				return map[string]any{"type": "text", "text": text}, true
+			}
+			return map[string]any{"type": "text", "text": "[unsupported part: " + partType + "]"}, true
 		}
 	}
 	return nil, false
+}
+
+func upstreamImagePart(part map[string]any) map[string]any {
+	switch image := part["image_url"].(type) {
+	case string:
+		if image == "" {
+			break
+		}
+		return map[string]any{"type": "image_url", "image_url": map[string]any{"url": image}}
+	case map[string]any:
+		if url, _ := image["url"].(string); url != "" {
+			return map[string]any{"type": "image_url", "image_url": image}
+		}
+	}
+	if url, _ := part["url"].(string); strings.TrimSpace(url) != "" {
+		return map[string]any{"type": "image_url", "image_url": map[string]any{"url": strings.TrimSpace(url)}}
+	}
+	if source, ok := part["source"].(map[string]any); ok {
+		if url, _ := source["url"].(string); strings.TrimSpace(url) != "" {
+			return map[string]any{"type": "image_url", "image_url": map[string]any{"url": strings.TrimSpace(url)}}
+		}
+		if data, _ := source["data"].(string); strings.TrimSpace(data) != "" {
+			media, _ := source["media_type"].(string)
+			if media == "" {
+				media = "image/png"
+			}
+			return map[string]any{"type": "image_url", "image_url": map[string]any{
+				"url": "data:" + media + ";base64," + strings.TrimSpace(data),
+			}}
+		}
+	}
+	return nil
+}
+
+func stringFromAny(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return strings.TrimSpace(typed)
+	default:
+		return ""
+	}
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 // ensureCacheMarker applies the official client's prompt-cache contract: the
@@ -782,6 +1005,8 @@ func newID() string {
 // sessionIDFor derives the session_id the official client reuses for one
 // account and one chat. The gateway keys its prompt cache on that id, so a
 // new one on every request bills the repeated prefix at the uncached rate.
+// session is the gateway affinity key from ConversationFromContext (client
+// header/conversation id, or the default ContentSessionSeed when omitted).
 // An empty session has no stable id and returns empty, leaving the per-request
 // id BuildPlainChatBody minted. The uid namespaces the id so two accounts
 // never share a session even when their session keys collide.
@@ -987,22 +1212,18 @@ func outcomeFromUpstreamSSE(model string, raw []byte, names ...map[string]struct
 		Reasoning:    frame.reasoning,
 		ToolCalls:    frame.tools,
 		FinishReason: frame.finish,
-		UsageSource:  "upstream",
 	}
-	if out.FinishReason == "" {
-		if len(out.ToolCalls) > 0 {
-			out.FinishReason = "tool_calls"
-		} else {
-			out.FinishReason = "stop"
-		}
+	if out.FinishReason == "" && len(out.ToolCalls) > 0 {
+		out.FinishReason = "tool_calls"
 	}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 	applyUsage(&out, frame.usage)
 	return out, nil
 }
 
 func applyUsage(out *providers.ChatOutcome, raw json.RawMessage) {
 	if len(raw) == 0 {
-		out.UsageSource = "estimate"
+		// Pass-through: omit usage.source rather than inventing "estimate".
 		return
 	}
 	var usage struct {
@@ -1017,9 +1238,10 @@ func applyUsage(out *providers.ChatOutcome, raw json.RawMessage) {
 		} `json:"prompt_tokens_details"`
 	}
 	if json.Unmarshal(raw, &usage) != nil {
-		out.UsageSource = "estimate"
+		// Pass-through: unparseable usage stays sourceless rather than "estimate".
 		return
 	}
+	out.UsageSource = "upstream"
 	out.PromptTokens = usage.PromptTokens
 	out.CompletionTokens = usage.CompletionTokens
 	cacheRead := usage.CacheReadTokens
@@ -1326,8 +1548,10 @@ func rewriteUpstreamSSE(resp *http.Response, model string, names ...map[string]s
 	// keeps non-idempotent wrappers (cancelOnCloseBody) race-free.
 	closeUpstream := sync.OnceValue(resp.Body.Close)
 	go func() {
-		defer closeUpstream()
-		err := writeOpenAIChunks(pw, recoverToolTagStream(resp.Body, names...), model)
+		defer func() { _ = closeUpstream() }()
+		recovered := recoverToolTagStream(resp.Body, names...)
+		defer recovered.Close()
+		err := writeOpenAIChunks(pw, recovered, model)
 		_ = pw.CloseWithError(err)
 	}()
 	headers := resp.Header.Clone()
@@ -1375,6 +1599,9 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 	// must keep the slot assigned on the earlier frame.
 	var toolSlots toolCallAccumulator
 	err := walkUpstream(src, func(body map[string]any) error {
+		if upstreamModel, _ := body["model"].(string); strings.TrimSpace(upstreamModel) != "" {
+			model = strings.TrimSpace(upstreamModel)
+		}
 		frame := frameFromBody(body, &toolSlots)
 		if frame.finish != "" {
 			sawFinish = true
@@ -1436,29 +1663,34 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 	if err != nil {
 		return err
 	}
+	// Secondary salvage only when Cosy never sent a finish_reason. If the
+	// upstream already closed with tool_calls/finish/usage, leave it alone.
 	if !sawFinish {
 		if sawPayload {
-			// Upstream streamed real content but was cut before the terminal
-			// finish_reason. The bytes are already on the wire, so salvage the
-			// completion with a synthesized terminal chunk instead of leaving
-			// strict OpenAI clients with "Stream ended without finish_reason".
-			finish := "stop"
-			if sawTools {
-				finish = "tool_calls"
-			}
-			chunk := map[string]any{
-				"id": completionID, "object": "chat.completion.chunk", "model": model,
-				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}},
-			}
-			if lastUsage != nil {
-				chunk["usage"] = lastUsage
-			}
-			payload, err := json.Marshal(chunk)
-			if err != nil {
-				return err
-			}
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
-				return err
+			// Upstream streamed real content but was cut before a terminal
+			// finish_reason. Derive tool_calls from present tool payloads;
+			// otherwise omit finish_reason rather than inventing "stop".
+			// Still emit a trailing usage chunk when usage never rode the
+			// last frame.
+			if sawTools || (lastUsage != nil && !lastChunkEmittedHadUsage) {
+				choice := map[string]any{"index": 0, "delta": map[string]any{}}
+				if sawTools {
+					choice["finish_reason"] = "tool_calls"
+				}
+				chunk := map[string]any{
+					"id": completionID, "object": "chat.completion.chunk", "model": model,
+					"choices": []any{choice},
+				}
+				if lastUsage != nil {
+					chunk["usage"] = lastUsage
+				}
+				payload, err := json.Marshal(chunk)
+				if err != nil {
+					return err
+				}
+				if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+					return err
+				}
 			}
 		} else if !sawError {
 			// Empty upstream stream that slipped past the pre-relay guard:

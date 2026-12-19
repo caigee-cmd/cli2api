@@ -104,6 +104,19 @@ func (s *fakeStore) Get(_ context.Context, id string) (accounts.Account, error) 
 	}
 	return account, nil
 }
+func (s *fakeStore) CountAccounts(context.Context) (int, error) {
+	return len(s.accounts), nil
+}
+func (s *fakeStore) ListLiveMeta(context.Context) ([]accounts.LiveAccountMeta, error) {
+	out := make([]accounts.LiveAccountMeta, 0, len(s.accounts))
+	for _, account := range s.accounts {
+		out = append(out, accounts.LiveAccountMeta{
+			ID: account.ID, Name: account.Name, Provider: account.Provider,
+			Enabled: account.Enabled, MaxInFlight: account.MaxInFlight,
+		})
+	}
+	return out, nil
+}
 func (s *fakeStore) List(context.Context) ([]accounts.Account, error) {
 	s.log.add("store.List")
 	out := make([]accounts.Account, 0, len(s.accounts))

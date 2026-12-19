@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -23,11 +24,50 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"service":                   "cli2api",
 		"providers":                 providerIDs(),
 		"cross_provider_model_pool": s.crossProviderOn(),
-		"phase":                     "ui-preview",
+		"phase":                     "stable",
 		"chat_url":                  endpoint.ChatCompletionsPath,
 		"time":                      time.Now().UTC().Format(time.RFC3339),
 		"version":                   buildinfo.Version,
 		"commit":                    buildinfo.Commit,
 		"maintenance":               s.updater().Maintenance.Load(),
 	})
+}
+
+// handleReady is the readiness probe: liveness (/health) only proves the
+// process is alive, while readiness also requires a reachable SQLite store and
+// reports false once graceful shutdown starts draining.
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	base := map[string]any{
+		"service": "cli2api",
+		"version": buildinfo.Version,
+		"time":    time.Now().UTC().Format(time.RFC3339),
+	}
+	if s.Draining() {
+		base["ready"] = false
+		base["reason"] = "draining"
+		writeJSON(w, http.StatusServiceUnavailable, base)
+		return
+	}
+	// Managed update flips Maintenance so /api and /v1 reject new work, but
+	// /ready is outside BlocksDuringUpdate. Report not-ready so orchestrators
+	// drain traffic while /health stays 200 for liveness.
+	if s.updater().Maintenance.Load() {
+		base["ready"] = false
+		base["reason"] = "maintenance"
+		writeJSON(w, http.StatusServiceUnavailable, base)
+		return
+	}
+	if s.Ready != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.Ready(ctx); err != nil {
+			base["ready"] = false
+			base["reason"] = "dependency_unavailable"
+			base["error"] = err.Error()
+			writeJSON(w, http.StatusServiceUnavailable, base)
+			return
+		}
+	}
+	base["ready"] = true
+	writeJSON(w, http.StatusOK, base)
 }

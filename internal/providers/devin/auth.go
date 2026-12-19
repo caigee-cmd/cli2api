@@ -59,7 +59,7 @@ func BuildAuthorizationURL(appBase, redirectURI, codeChallenge, state string) st
 
 func ExchangeCode(ctx context.Context, client *http.Client, apiBase, code, codeVerifier string) (string, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = defaultCloudHTTPClient(30 * time.Second)
 	}
 	body, err := json.Marshal(map[string]string{
 		"code":          strings.TrimSpace(code),
@@ -102,7 +102,7 @@ func ExchangeCode(ctx context.Context, client *http.Client, apiBase, code, codeV
 
 func FetchSelfProfile(ctx context.Context, client *http.Client, apiBase, sessionToken string) (userName, userID, orgID string, err error) {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = defaultCloudHTTPClient(30 * time.Second)
 	}
 	endpoint := strings.TrimRight(firstNonEmpty(apiBase, APIBase), "/") + PathSelf
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
