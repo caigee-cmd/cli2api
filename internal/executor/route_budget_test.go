@@ -3,6 +3,8 @@ package executor
 import (
 	"testing"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 func TestRouteWallClockBlocksFailover(t *testing.T) {
@@ -49,6 +51,58 @@ func TestDefaultRetryPolicyCapsTimeoutHops(t *testing.T) {
 	}
 	if budget.Consume("first_byte_timeout") {
 		t.Fatal("5th timeout hop must be refused")
+	}
+}
+
+func TestCanFailoverUsesTimeoutCodeBudgetNotUnavailable(t *testing.T) {
+	loop := routeLoop{
+		attempts:   10,
+		index:      1,
+		kindBudget: NewKindBudget(DefaultRetryPolicy()),
+	}
+	classified := ClassifyError(providers.ErrFirstByteTimeout)
+	if classified.Kind != KindUnavailable || classified.Code != "first_byte_timeout" {
+		t.Fatalf("ClassifyError first-byte = %+v, want kind=unavailable code=first_byte_timeout", classified)
+	}
+	for i := 0; i < 4; i++ {
+		if !loop.canFailover(classified) {
+			t.Fatalf("timeout hop %d should still failover", i)
+		}
+	}
+	if loop.canFailover(classified) {
+		t.Fatal("5th first-byte timeout hop must be refused by Timeout=4")
+	}
+	// Ordinary unavailable (no timeout code) still uses Unavailable=8.
+	plain := Classified{Kind: KindUnavailable, Failover: true}
+	loop.kindBudget = NewKindBudget(DefaultRetryPolicy())
+	for i := 0; i < 8; i++ {
+		if !loop.canFailover(plain) {
+			t.Fatalf("unavailable hop %d should still failover", i)
+		}
+	}
+	if loop.canFailover(plain) {
+		t.Fatal("9th plain unavailable hop must be refused")
+	}
+}
+
+func TestBudgetKeyPrefersTimeoutCodes(t *testing.T) {
+	if got := budgetKey(Classified{Kind: KindUnavailable, Code: "stream_idle_timeout"}); got != "stream_idle_timeout" {
+		t.Fatalf("budgetKey idle = %q", got)
+	}
+	if got := budgetKey(Classified{Kind: KindUnavailable, Code: "nonstream_timeout"}); got != "nonstream_timeout" {
+		t.Fatalf("budgetKey nonstream = %q", got)
+	}
+	if got := budgetKey(Classified{Kind: KindUnavailable}); got != KindUnavailable {
+		t.Fatalf("budgetKey plain unavailable = %q", got)
+	}
+	policy := DefaultRetryPolicy()
+	if policy.budgetFor("stream_idle_timeout") != policy.Timeout {
+		t.Fatal("stream_idle_timeout must hit Timeout budget")
+	}
+	// Legacy "stream_idle" without _timeout must not steal the Timeout lane;
+	// the Contains("timeout") fallback also does not match.
+	if policy.budgetFor("stream_idle") != policy.Default {
+		t.Fatalf("stream_idle budget = %d, want Default=%d", policy.budgetFor("stream_idle"), policy.Default)
 	}
 }
 

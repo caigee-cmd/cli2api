@@ -1452,16 +1452,17 @@ func (l *routeLoop) canFailover(classified Classified) bool {
 	// pickNext increments index before the attempt runs, so index is already
 	// the count of accounts tried. A peer hop remains whenever index < attempts.
 	hasPeer := l.index < l.attempts
+	key := budgetKey(classified)
 	kindLeft := 1
 	if l.kindBudget != nil {
-		kindLeft = l.kindBudget.remaining(classified.Kind)
+		kindLeft = l.kindBudget.remaining(key)
 	}
 	decision := Decide(classified, hasPeer, kindLeft)
 	if decision.Action == ActionTerminal {
 		return false
 	}
 	// Consume the kind budget only when we will actually hop.
-	if l.kindBudget != nil && !l.kindBudget.Consume(classified.Kind) {
+	if l.kindBudget != nil && !l.kindBudget.Consume(key) {
 		return false
 	}
 	return true

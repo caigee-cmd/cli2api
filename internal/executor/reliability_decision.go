@@ -89,7 +89,8 @@ func (p RetryPolicy) budgetFor(kind string) int {
 		return p.Auth
 	case KindUnavailable:
 		return p.Unavailable
-	case "stream_idle", "first_byte_timeout", "nonstream_timeout":
+	// Codes from ClassifyError for hung first-byte / idle / non-stream totals.
+	case "stream_idle_timeout", "first_byte_timeout", "nonstream_timeout":
 		return p.Timeout
 	default:
 		if strings.Contains(kind, "timeout") {
@@ -97,6 +98,20 @@ func (p RetryPolicy) budgetFor(kind string) int {
 		}
 		return p.Default
 	}
+}
+
+// budgetKey selects the KindBudget lane for a classified failure.
+// Timeout Codes must win over Kind=unavailable so Timeout=4 applies instead
+// of Unavailable=8 on hung first-byte / idle peer hops.
+func budgetKey(c Classified) string {
+	switch strings.TrimSpace(c.Code) {
+	case "first_byte_timeout", "stream_idle_timeout", "nonstream_timeout":
+		return c.Code
+	}
+	if kind := strings.TrimSpace(c.Kind); kind != "" {
+		return kind
+	}
+	return "default"
 }
 
 // KindBudget tracks remaining peer hops per failure kind for one request.
