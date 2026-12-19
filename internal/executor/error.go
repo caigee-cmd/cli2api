@@ -43,7 +43,15 @@ func NewExecutionError(classified Classified, err error) *ExecutionError {
 	if classified.RetryAfter <= 0 {
 		classified.RetryAfter = classified.Cooldown
 	}
-	return &ExecutionError{Classified: classified, Err: err}
+	return &ExecutionError{Classified: sanitizeClassified(classified), Err: err}
+}
+
+// sanitizeClassified strips credential shapes from Message before the value
+// reaches API clients, request logs, or attempt history. Applied at the
+// executor boundary so every provider Classify path is covered once.
+func sanitizeClassified(classified Classified) Classified {
+	classified.Message = providers.RedactUpstreamBody(classified.Message, 500)
+	return classified
 }
 
 // ClassifyUpstreamBody classifies an upstream HTTP/SSE error body once.
@@ -86,6 +94,10 @@ func newUnavailableStreamError(code, message string, status int, cause error) er
 
 // ClassifyError is the single adapter-error policy used by execution and HTTP reporting.
 func ClassifyError(err error) Classified {
+	return sanitizeClassified(classifyErrorRaw(err))
+}
+
+func classifyErrorRaw(err error) Classified {
 	if err == nil {
 		return Classify(0, "", "", accounts.KindUnavailable, "")
 	}

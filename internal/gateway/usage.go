@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 func BuildChatUsage(res executor.ChatResult) map[string]any {
@@ -62,5 +63,8 @@ func WriteClassifiedErr(w http.ResponseWriter, err error) {
 	// the executor; fall back to the wrapped error text only when Message is
 	// empty so clients still see actionable detail.
 	message := firstNonEmpty(classified.Message, err.Error(), classified.Code)
+	// Belt-and-suspenders: classify already redacts Message, but err.Error()
+	// fallbacks can still carry raw upstream text.
+	message = providers.RedactUpstreamBody(message, 500)
 	writeClassifiedJSON(w, classified.Status, classified.Type, classified.Code, message)
 }

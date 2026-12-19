@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -524,5 +525,20 @@ func TestClassifyErrorContextCanceledStaysCanceled(t *testing.T) {
 	got := ClassifyError(context.Canceled)
 	if got.Kind != accounts.KindCanceled || got.Failover {
 		t.Fatalf("got Kind=%s Failover=%v, want %s/false", got.Kind, got.Failover, accounts.KindCanceled)
+	}
+}
+
+func TestClassifyErrorRedactsCredentialShapesInMessage(t *testing.T) {
+	err := &providers.Error{
+		Kind:    accounts.KindUnavailable,
+		Status:  502,
+		Message: "upstream boom Authorization: Bearer sk-live-ABCDEFGHijklmnop",
+	}
+	got := ClassifyError(err)
+	if strings.Contains(got.Message, "sk-live-ABCDEFGHijklmnop") {
+		t.Fatalf("ClassifyError leaked credential: %q", got.Message)
+	}
+	if !strings.Contains(got.Message, "Bearer [redacted]") && !strings.Contains(got.Message, "sk-[redacted]") {
+		t.Fatalf("ClassifyError missing redaction: %q", got.Message)
 	}
 }
