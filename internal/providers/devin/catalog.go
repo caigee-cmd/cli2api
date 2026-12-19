@@ -44,7 +44,9 @@ var (
 	cachedLevels  map[string][]string
 	cachedAt      time.Time
 
-	catalogHTTPClient = providers.NewHTTPClient(20 * time.Second)
+	catalogHTTPClient = providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(20*time.Second, func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}))
 )
 
 func currentLevels() map[string][]string {

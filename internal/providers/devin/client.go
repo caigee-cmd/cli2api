@@ -117,6 +117,27 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	return providers.ApplyCloudDialGuard(client), nil
 }
 
+// loginHTTPClient is for pre-account OAuth hops (global proxy only).
+func (c *Client) loginHTTPClient(ctx context.Context) (*http.Client, error) {
+	rawProxy, err := c.globalProxy(ctx)
+	if err != nil {
+		return nil, err
+	}
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
+	if err != nil {
+		return nil, err
+	}
+	return providers.ApplyCloudDialGuard(client), nil
+}
+
+// defaultCloudHTTPClient is the nil-fallback client for package helpers that
+// accept an optional *http.Client (login/catalog/status outside chat).
+func defaultCloudHTTPClient(timeout time.Duration) *http.Client {
+	return providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(timeout, func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}))
+}
+
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
 	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
 	if err != nil {
@@ -316,6 +337,11 @@ func (c *Client) acceptCallback(ctx context.Context, rawURL string) error {
 		return err
 	}
 	c.mu.Lock()
+	var (
+		matched  *loginPending
+		apiBase  string
+		verifier string
+	)
 	for _, pending := range c.pending {
 		if pending.done || pending.failed {
 			continue
@@ -327,28 +353,45 @@ func (c *Client) acceptCallback(ctx context.Context, rawURL string) error {
 			pending.credential = Credential{SessionToken: FormatSessionToken(sessionToken)}
 			pending.done = true
 			pending.message = "authorization received"
-			break
+			c.mu.Unlock()
+			return nil
 		}
-		// Exchange happens in PollLogin/CompleteLogin with verifier.
+		// Exchange outside the lock so other login ops are not stalled on RTT.
+		matched = pending
+		apiBase = c.apiBase
+		verifier = pending.pkce.CodeVerifier
 		pending.message = "authorization code received"
 		pending.credential = Credential{}
-		// Store code temporarily in message path via pending fields: reuse DeviceSeed slot? Better add fields.
-		// Use UserName as ephemeral code carrier is ugly. Mark done=false and stash in Email? No.
-		// Instead set a synthetic token path: keep code in OrgID temporarily? Still ugly.
-		// Simplest: exchange here if verifier present.
-		client := providers.NewHTTPClient(30 * time.Second)
-		token, exErr := ExchangeCode(ctx, client, c.apiBase, code, pending.pkce.CodeVerifier)
-		if exErr != nil {
-			pending.failed = true
-			pending.message = exErr.Error()
-			break
-		}
-		pending.credential = Credential{SessionToken: FormatSessionToken(token)}
-		pending.done = true
-		pending.message = "authorization received"
 		break
 	}
 	c.mu.Unlock()
+	if matched == nil {
+		return nil
+	}
+	client, clientErr := c.loginHTTPClient(ctx)
+	if clientErr != nil {
+		c.mu.Lock()
+		if !matched.done && !matched.failed {
+			matched.failed = true
+			matched.message = clientErr.Error()
+		}
+		c.mu.Unlock()
+		return nil
+	}
+	token, exErr := ExchangeCode(ctx, client, apiBase, code, verifier)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if matched.done || matched.failed {
+		return nil
+	}
+	if exErr != nil {
+		matched.failed = true
+		matched.message = exErr.Error()
+		return nil
+	}
+	matched.credential = Credential{SessionToken: FormatSessionToken(token)}
+	matched.done = true
+	matched.message = "authorization received"
 	return nil
 }
 
