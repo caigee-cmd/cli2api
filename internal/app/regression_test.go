@@ -152,7 +152,11 @@ func TestSaturatedPoolKeepsFiveSecondRetryAfter(t *testing.T) {
 		t.Error("saturated pool must not call upstream")
 	}))
 	defer worker.Close()
-	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{Name: "saturated", Enabled: false})
+	// Keep Enabled true: a disabled store row can be stripped from the pool by
+	// recovery, which flakes CI as no_accounts instead of capacity Retry-After.
+	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{
+		Name: "saturated", Provider: "qoder", Enabled: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
