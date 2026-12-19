@@ -235,3 +235,45 @@ func TestNormalizeTruncatedArgumentsNeverFails(t *testing.T) {
 		t.Fatalf("truncated command leaked into arguments: %q", calls[0].Arguments)
 	}
 }
+
+func TestRelayOpenAIStreamIncompleteWhenToolArgsUnfinishedWithoutDone(t *testing.T) {
+	// finish_reason without [DONE] and arguments that would only normalize by
+	// inventing "{}": must stay incomplete, not synthesize a fake terminal.
+	body := strings.Join([]string{
+		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"run_command","arguments":"{\"cmd\":\"rm -rf /tmp/fo"}}]}}]}`,
+		"",
+		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		"",
+	}, "\n")
+	recorder := httptest.NewRecorder()
+	stats, err := RelayOpenAIStream(recorder, strings.NewReader(body))
+	if err == nil {
+		t.Fatal("expected StreamIncompleteError")
+	}
+	if stats.SawDone {
+		t.Fatalf("must not synthesize SawDone for unfinished tools: %+v", stats)
+	}
+	if strings.Contains(recorder.Body.String(), "data: [DONE]") {
+		t.Fatalf("must not invent [DONE]:\n%s", recorder.Body.String())
+	}
+}
+
+func TestRelayOpenAIStreamSalvagesToolCallsWhenArgsCompleteWithoutDone(t *testing.T) {
+	body := strings.Join([]string{
+		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`,
+		"",
+		`data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		"",
+	}, "\n")
+	recorder := httptest.NewRecorder()
+	stats, err := RelayOpenAIStream(recorder, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stats.SawDone {
+		t.Fatalf("expected salvage SawDone for complete tool_calls: %+v", stats)
+	}
+	if !strings.Contains(recorder.Body.String(), "data: [DONE]") {
+		t.Fatalf("expected synthesized [DONE]:\n%s", recorder.Body.String())
+	}
+}

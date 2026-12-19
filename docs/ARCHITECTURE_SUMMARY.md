@@ -95,6 +95,8 @@ cmd/server
 三个公共入口与上游协议的对应关系、双路径分派，见 [原生协议请求的现状与后续](NATIVE_PROTOCOL_REQUESTS.md)。
 该文档状态为 `current`：adapter 声明 `UpstreamDialect` 与可选 `Native*`；同方言优先透传，专有方言（COSY/Solo）重建，跨协议走翻译。`/v1/responses` 在实现 `NativeResponsesStreamer` 时保留原文（Codex/Meta 等）。不要把它读成待实施设计。
 
+生产 Spec 集合由 `adapters.LoadBuiltins` 与 `adapters.RegisterProviders` 共同定义：`TestProtocolCapabilityMatrixFromSpecs` 守卫两者对齐；`openaicompat` 仅为 Spec 壳（无 Runtime 注册）。已下线的供应商不得残留在 LoadBuiltins / RegisterProviders。
+
 ## v2 Spec+Hooks 内核
 
 同仓库 trunk-based 生长 `internal/core` 与 `internal/adapters`。入站 IR、路由终选、出站 Spec+Hooks prepare 均为独占路径；`CLI2API_ENGINE`（及 `_PCT` / 单供应商覆盖）为兼容旧部署的 no-op，运行时一律 ModeV2（无 DiffBodies / `[route-shadow]`）。

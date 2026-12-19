@@ -197,6 +197,16 @@ func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolN
 	}
 	if !sawDone {
 		if stats.FinishReason != "" && (stats.FirstTokenAt != nil || stats.SSEEventCount > 0) {
+			// finish_reason without [DONE]: salvage only when tool arguments are
+			// complete enough to flush. Truncated/invented-empty tool turns stay
+			// incomplete so clients do not treat a fake [DONE] as success.
+			if normalizer.hasIncompleteTools() {
+				streamErr := executor.StreamIncompleteError()
+				if writeErr := writeStructuredStreamError(writer, streamErr); writeErr != nil {
+					return stats, writeErr
+				}
+				return stats, streamErr
+			}
 			sawDone = true
 			stats.SawDone = true
 			if err := flushToolArguments(); err != nil {

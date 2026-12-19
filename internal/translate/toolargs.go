@@ -35,6 +35,28 @@ func NormalizeToolCallArguments(raw string) (string, bool) {
 	return "{}", true
 }
 
+// ToolArgumentsUnfinished reports whether NormalizeToolCallArguments would
+// invent "{}" because every member was incomplete or the payload was not JSON
+// at all. Formatting repair and dropping a trailing unfinished member while
+// keeping finished fields do not count as unfinished. Empty argument text is
+// treated as a finished no-arg call (Normalize maps it to "{}").
+func ToolArgumentsUnfinished(raw string) bool {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return false
+	}
+	if json.Valid([]byte(text)) {
+		return false
+	}
+	if _, ok := RepairToolCallArguments(text); ok {
+		return false
+	}
+	if trimmed, ok := dropIncompleteMember(text); ok {
+		return trimmed == "{}"
+	}
+	return true
+}
+
 // RepairToolCallArguments fixes formatting-level damage only: bare quotes
 // inside a value, a trailing comma, missing closing brackets after a complete
 // value, or prose appended after the object. It never pads a value that was
