@@ -34,6 +34,11 @@ func TestValidateCredentialRejectsMetadataAPIHost(t *testing.T) {
 		"http://169.254.169.254",
 		"https://169.254.169.254/",
 		"https://metadata.google.internal/",
+		"https://127.0.0.1/",
+		"https://10.0.0.1/",
+		"https://[::1]/",
+		"https://localhost/",
+		"https://100.64.0.1/",
 	} {
 		raw := `{"refresh_token":"rt","uid":"u","api_host":"` + host + `"}`
 		if err := ValidateCredential([]byte(raw)); err == nil {
@@ -46,6 +51,10 @@ func TestValidateCredentialRejectsMetadataAPIHost(t *testing.T) {
 	poisoned := Credential{RefreshToken: "rt", UID: "u", APIHost: "https://169.254.169.254/"}
 	if got := poisoned.AuthBase(); got != OAuthHost {
 		t.Fatalf("AuthBase must ignore poison, got %q", got)
+	}
+	loopback := Credential{RefreshToken: "rt", UID: "u", APIHost: "https://127.0.0.1/"}
+	if got := loopback.AuthBase(); got != OAuthHost {
+		t.Fatalf("AuthBase must ignore loopback, got %q", got)
 	}
 }
 

@@ -118,6 +118,9 @@ func rejectOverrideHost(host string) error {
 	if host == "" {
 		return fmt.Errorf("command base_url host is required")
 	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("command base_url must not target loopback hosts")
+	}
 	if host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
 		return fmt.Errorf("command base_url must not target cloud metadata")
 	}
@@ -125,10 +128,17 @@ func rejectOverrideHost(host string) error {
 	if ip == nil {
 		return nil
 	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return fmt.Errorf("command base_url must not target link-local, multicast, or unspecified addresses")
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() || isSharedAddressSpace(ip) {
+		return fmt.Errorf("command base_url must not target loopback, private, link-local, multicast, or unspecified addresses")
 	}
 	return nil
+}
+
+// isSharedAddressSpace reports RFC 6598 CGNAT (100.64.0.0/10).
+func isSharedAddressSpace(ip net.IP) bool {
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
 }
 
 // explicitBase returns a validated override. ok is false when unset.

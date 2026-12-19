@@ -36,6 +36,11 @@ func TestValidateEndpointsRejectsMetadataHosts(t *testing.T) {
 		{"", "https://169.254.169.254/"},
 		{"https://metadata.google.internal/", ""},
 		{"", "https://metadata.google.internal/"},
+		{"https://127.0.0.1/", ""},
+		{"", "https://10.0.0.1/"},
+		{"https://[::1]/", ""},
+		{"", "https://localhost/"},
+		{"", "https://100.64.0.1/"},
 	} {
 		if err := ValidateEndpoints(raw.oauth, raw.base); err == nil {
 			t.Fatalf("expected reject for oauth=%q base=%q", raw.oauth, raw.base)
@@ -51,9 +56,29 @@ func TestValidateEndpointsRejectsMetadataHosts(t *testing.T) {
 	if poisoned.AuthHost() != "" {
 		t.Fatalf("AuthHost must ignore poison, got %q", poisoned.AuthHost())
 	}
+	loopback := Credential{AccessToken: "tok", BaseURL: "https://127.0.0.1/"}
+	if loopback.ChatBase() != "" {
+		t.Fatalf("ChatBase must ignore loopback, got %q", loopback.ChatBase())
+	}
 	client := &Client{}
 	if got := client.apiBase(poisoned); got != CNBaseURL {
 		t.Fatalf("apiBase must fall back to CN default, got %q", got)
+	}
+}
+
+func TestPrepareImportRejectsPrivateBaseURL(t *testing.T) {
+	prev := acceptTestEndpoint
+	acceptTestEndpoint = false
+	t.Cleanup(func() { acceptTestEndpoint = prev })
+
+	codec := credentialCodec{}
+	raw := []byte(`{"access_token":"tok","refresh_token":"rt","base_url":"https://127.0.0.1/"}`)
+	if _, err := codec.PrepareImport(raw); err == nil {
+		t.Fatal("expected PrepareImport to reject loopback base_url")
+	}
+	raw = []byte(`{"access_token":"tok","refresh_token":"rt","base_url":"https://169.254.169.254/"}`)
+	if _, err := codec.PrepareImport(raw); err == nil {
+		t.Fatal("expected PrepareImport to reject metadata base_url")
 	}
 }
 
