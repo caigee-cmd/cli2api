@@ -99,9 +99,11 @@ func NewExecutor(config ExecutorConfig) *Executor {
 	return &Executor{
 		config: config,
 		runner: execCommandRunner{},
-		client: providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(3*time.Second, func(*http.Request, []*http.Request) error {
+		// Health checks dial the local container/loopback endpoint, so this
+		// client refuses redirects but is intentionally not public-IP pinned.
+		client: providers.NewHTTPClientWithRedirect(3*time.Second, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
-		})),
+		}),
 		// Asset downloads 302 to objects.githubusercontent.com; follow redirects
 		// but strip Authorization off api.github.com and pin public-IP dials.
 		download: providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(10*time.Minute, stripGitHubAuthOnRedirect)),
