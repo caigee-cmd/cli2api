@@ -49,3 +49,11 @@ func NewHTTPClientWithRedirect(timeout time.Duration, checkRedirect func(*http.R
 		CheckRedirect: checkRedirect,
 	}
 }
+
+// NewVersionFeedHTTPClient is the shared npm registry client for versionfeed
+// Register sites: 8s timeout, no redirect follow, public-IP dial pin.
+func NewVersionFeedHTTPClient() *http.Client {
+	return ApplyCloudDialGuard(NewHTTPClientWithRedirect(8*time.Second, func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}))
+}

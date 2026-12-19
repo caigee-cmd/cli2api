@@ -81,7 +81,14 @@ func (s NPMSource) Latest(ctx context.Context) (VersionInfo, error) {
 	}
 	client := s.Client
 	if client == nil {
-		client = &http.Client{Timeout: 8 * time.Second}
+		// Refuse redirects: a compromised registry response must not bounce
+		// the feed client onto metadata or private endpoints.
+		client = &http.Client{
+			Timeout: 8 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	base := strings.TrimRight(strings.TrimSpace(s.BaseURL), "/")
 	if base == "" {

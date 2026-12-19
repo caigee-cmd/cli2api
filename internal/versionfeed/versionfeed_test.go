@@ -70,6 +70,30 @@ func TestRejectedCooldownExpires(t *testing.T) {
 	}
 }
 
+func TestNPMSourceNilClientNoFollowRedirect(t *testing.T) {
+	hits := atomic.Int32{}
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"version":"9.9.9"}`))
+	}))
+	defer final.Close()
+
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, final.URL+"/pkg/latest", http.StatusFound)
+	}))
+	defer redir.Close()
+
+	src := NPMSource{Package: "pkg", BaseURL: redir.URL} // nil Client
+	_, err := src.Latest(context.Background())
+	if err == nil {
+		t.Fatal("nil-client NPMSource must not follow redirects to a 200 body")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("hits=%d want 1 (redirect response only)", got)
+	}
+}
+
 func TestNPMFeedRefreshMonotonic(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"version":"2.10.0"}`))

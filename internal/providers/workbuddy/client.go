@@ -30,7 +30,10 @@ const (
 var cliUAVersionPattern = regexp.MustCompile(`(CLI/)[^\s]+`)
 
 func init() {
-	source := versionfeed.NPMSource{Package: "@tencent-ai/codebuddy-code"}
+	source := versionfeed.NPMSource{
+		Package: "@tencent-ai/codebuddy-code",
+		Client:  providers.NewVersionFeedHTTPClient(),
+	}
 	versionfeed.Register(versionChannelCN, CLIVersion, source)
 	versionfeed.Register(versionChannelGlobal, CLIVersion, source)
 }

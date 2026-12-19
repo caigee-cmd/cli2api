@@ -23,6 +23,7 @@ const versionChannel = "opencode"
 func init() {
 	versionfeed.Register(versionChannel, ClientVersion, versionfeed.NPMSource{
 		Package: "opencode-ai",
+		Client:  providers.NewVersionFeedHTTPClient(),
 	})
 }
 

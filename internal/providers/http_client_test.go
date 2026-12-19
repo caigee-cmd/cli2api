@@ -1,6 +1,8 @@
 package providers
 
 import (
+	"context"
+	"net/http"
 	"testing"
 	"time"
 )
@@ -23,5 +25,36 @@ func TestNewHTTPClientSharesTransport(t *testing.T) {
 	}
 	if DefaultHTTPClient() != def {
 		t.Fatal("DefaultHTTPClient must be process-wide")
+	}
+}
+
+func TestNewVersionFeedHTTPClientRejectsRedirectsAndPinsDial(t *testing.T) {
+	prev := CloudDialGuardExempt.Load()
+	CloudDialGuardExempt.Store(false)
+	t.Cleanup(func() { CloudDialGuardExempt.Store(prev) })
+
+	client := NewVersionFeedHTTPClient()
+	if client == nil || client.CheckRedirect == nil {
+		t.Fatal("expected CheckRedirect")
+	}
+	if client.Timeout != 8*time.Second {
+		t.Fatalf("timeout=%s want 8s", client.Timeout)
+	}
+	if err := client.CheckRedirect(&http.Request{}, nil); err != http.ErrUseLastResponse {
+		t.Fatalf("CheckRedirect=%v want ErrUseLastResponse", err)
+	}
+	switch rt := client.Transport.(type) {
+	case *http.Transport:
+		if _, err := rt.DialContext(context.Background(), "tcp", "169.254.169.254:443"); err == nil {
+			t.Fatal("expected dial guard to block link-local metadata")
+		}
+	default:
+		req, err := http.NewRequest(http.MethodGet, "http://169.254.169.254/latest/meta-data/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Transport.RoundTrip(req); err == nil {
+			t.Fatal("expected pinning RoundTripper to block link-local metadata")
+		}
 	}
 }
