@@ -73,10 +73,21 @@ type Client struct {
 	mu          sync.Mutex
 	loginStates map[string]string
 	catalog     map[string]providers.ModelInfo
+	// refresh singleflights token refresh by account. WorkBuddy rotates the
+	// refresh token; a second exchange with the consumed token reads as
+	// session-dead and disables the account.
+	refresh map[string]*refreshCall
 	// resourceCache collapses the probe read and the quota read that follows
 	// it in one refresh. The key includes the access token so a re-login
 	// cannot reuse a revoked response.
 	resourceCache map[string]userResourceHit
+}
+
+// refreshCall shares one refresh round-trip across concurrent callers.
+type refreshCall struct {
+	done chan struct{}
+	cred Credential
+	err  error
 }
 
 // userResourceCacheTTL is long enough for quota to reuse the probe's billing
@@ -101,6 +112,11 @@ var (
 	dailyCheckinProcessingRetryDelays = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}
 )
 
+const (
+	refreshMargin  = 2 * time.Minute
+	refreshTimeout = 30 * time.Second
+)
+
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
@@ -111,6 +127,7 @@ func NewClient(store Store) *Client {
 			return http.ErrUseLastResponse
 		}),
 		loginStates: map[string]string{},
+		refresh:     map[string]*refreshCall{},
 	}
 }
 
@@ -299,24 +316,91 @@ func (c *Client) PollLogin(ctx context.Context, accountID string) (bool, string,
 	return true, "login complete", nil
 }
 
+func (c Credential) needsRefresh(now time.Time) bool {
+	if strings.TrimSpace(c.AccessToken) == "" {
+		return true
+	}
+	if c.ExpiresAt == 0 {
+		return true
+	}
+	return now.Add(refreshMargin).Unix() >= c.ExpiresAt
+}
+
 // credential loads and, when nearly expired, refreshes the stored token.
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
+	credential, err := c.loadCredential(ctx, accountID)
+	if err != nil {
+		return Credential{}, err
+	}
+	if !credential.needsRefresh(time.Now()) {
+		return credential, nil
+	}
+	refreshed, err := c.singleFlightRefresh(ctx, accountID, credential, false)
+	if err != nil {
+		// Soft-fail near expiry: keep the still-valid access token so a
+		// transient refresh blip does not take the account offline mid-request.
+		return credential, nil
+	}
+	return refreshed, nil
+}
+
+func (c *Client) loadCredential(ctx context.Context, accountID string) (Credential, error) {
 	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
 	}
-	credential, err := DecodeCredential(payload)
+	return DecodeCredential(payload)
+}
+
+// singleFlightRefresh runs at most one refresh per account. The leader
+// re-reads the store first so a waiter that loaded the old refresh token does
+// not replay a consumed one. The exchange uses a detached timeout so one
+// cancelled caller cannot fail waiters or drop the rotated pair before save.
+// force=true is the 401 / Keepalive path: skip the expiry heuristic, but still
+// reuse a peer refresh that already rotated the access token.
+func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
+	c.mu.Lock()
+	if call, ok := c.refresh[accountID]; ok {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.cred, call.err
+		case <-ctx.Done():
+			return credential, ctx.Err()
+		}
+	}
+	call := &refreshCall{done: make(chan struct{})}
+	c.refresh[accountID] = call
+	c.mu.Unlock()
+
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	refreshed, err := c.refreshIfNeeded(refreshCtx, accountID, credential, force)
+	cancel()
+	call.cred, call.err = refreshed, err
+	close(call.done)
+	c.mu.Lock()
+	delete(c.refresh, accountID)
+	c.mu.Unlock()
+	return refreshed, err
+}
+
+func (c *Client) refreshIfNeeded(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
+	stored, err := c.loadCredential(ctx, accountID)
 	if err != nil {
-		return Credential{}, err
+		return credential, err
 	}
-	if credential.ExpiresAt != 0 && time.Now().Add(2*time.Minute).Unix() < credential.ExpiresAt {
-		return credential, nil
+	if !force && !stored.needsRefresh(time.Now()) {
+		return stored, nil
 	}
-	refreshed, err := c.Refresh(ctx, accountID, credential)
-	if err != nil {
-		return credential, nil
+	if force && stored.AccessToken != "" && stored.AccessToken != credential.AccessToken {
+		// Another refresh already landed a new access token.
+		return stored, nil
 	}
-	return refreshed, nil
+	if stored.RefreshToken != credential.RefreshToken && !force {
+		// Peer already rotated the refresh token; use the stored pair.
+		return stored, nil
+	}
+	return c.Refresh(ctx, accountID, stored)
 }
 
 func (c *Client) overlayRegion(ctx context.Context, accountID string, credential Credential) Credential {
@@ -775,7 +859,7 @@ func (c *Client) sendChat(ctx context.Context, accountID string, credential Cred
 			return nil, classifiedError(resp.StatusCode, body)
 		}
 		refreshed = true
-		fresh, refreshErr := c.Refresh(ctx, accountID, credential)
+		fresh, refreshErr := c.singleFlightRefresh(ctx, accountID, credential, true)
 		if refreshErr != nil {
 			if tlsErr := tlsVerifyError(refreshErr); tlsErr != nil {
 				return nil, tlsErr
@@ -1274,15 +1358,11 @@ func checkinRequestProcessing(body []byte) bool {
 // Keepalive forces a token refresh for the account. Session-dead uses the
 // existing Refresh Observe(auth) path.
 func (c *Client) Keepalive(ctx context.Context, accountID string) error {
-	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
+	credential, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return err
 	}
-	credential, err := DecodeCredential(payload)
-	if err != nil {
-		return err
-	}
-	_, err = c.Refresh(ctx, accountID, credential)
+	_, err = c.singleFlightRefresh(ctx, accountID, credential, true)
 	return err
 }
 

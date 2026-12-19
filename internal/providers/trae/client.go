@@ -82,9 +82,22 @@ type Client struct {
 	pendingTraces map[string]*loginPending
 	listener      net.Listener
 	catalog       map[string]providers.ModelInfo
+	// refresh singleflights token refresh by account so concurrent near-expiry
+	// (and 401) callers share one exchange instead of racing SaveCredential.
+	refresh map[string]*refreshCall
 }
 
-const catalogTimeout = 15 * time.Second
+// refreshCall shares one refresh round-trip across concurrent callers.
+type refreshCall struct {
+	done chan struct{}
+	cred Credential
+	err  error
+}
+
+const (
+	catalogTimeout = 15 * time.Second
+	refreshTimeout = 30 * time.Second
+)
 
 func NewClient(store Store) *Client {
 	return &Client{
@@ -94,6 +107,7 @@ func NewClient(store Store) *Client {
 		}),
 		pending:       map[string]*loginPending{},
 		pendingTraces: map[string]*loginPending{},
+		refresh:       map[string]*refreshCall{},
 	}
 }
 
@@ -918,12 +932,16 @@ func (c *Client) GetUserInfo(ctx context.Context, accountID string, credential C
 	}, nil
 }
 
-func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
+func (c *Client) loadCredential(ctx context.Context, accountID string) (Credential, error) {
 	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
 	}
-	credential, err := DecodeCredential(payload)
+	return DecodeCredential(payload)
+}
+
+func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
+	credential, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
 	}
@@ -935,7 +953,53 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	if !credential.needsRefresh(now) {
 		return credential, nil
 	}
-	return c.refreshCredential(ctx, accountID, credential)
+	return c.singleFlightRefresh(ctx, accountID, credential)
+}
+
+// singleFlightRefresh runs at most one refresh per account. The leader
+// re-reads the store first so a waiter holding a stale refresh token does not
+// replay it after a peer already rotated. The exchange uses a detached
+// timeout so one cancelled caller cannot fail waiters mid-save.
+func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+	c.mu.Lock()
+	if call, ok := c.refresh[accountID]; ok {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.cred, call.err
+		case <-ctx.Done():
+			return credential, ctx.Err()
+		}
+	}
+	call := &refreshCall{done: make(chan struct{})}
+	c.refresh[accountID] = call
+	c.mu.Unlock()
+
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	refreshed, err := c.refreshIfStale(refreshCtx, accountID, credential)
+	cancel()
+	call.cred, call.err = refreshed, err
+	close(call.done)
+	c.mu.Lock()
+	delete(c.refresh, accountID)
+	c.mu.Unlock()
+	return refreshed, err
+}
+
+func (c *Client) refreshIfStale(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+	stored, err := c.loadCredential(ctx, accountID)
+	if err != nil {
+		return credential, err
+	}
+	now := time.Now()
+	if stored.refreshExpired(now) {
+		_ = c.store.Observe(ctx, accountID, stored.UID, "login_required", "refresh token expired; re-login required", accounts.KindAuth)
+		return stored, fmt.Errorf("trae refresh token expired; re-login required")
+	}
+	if !stored.needsRefresh(now) {
+		return stored, nil
+	}
+	return c.refreshCredential(ctx, accountID, stored)
 }
 
 // refreshCredential renews the access token and persists the result.

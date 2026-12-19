@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 )
 
 type memStore struct {
+	mu         sync.Mutex
 	items      map[string][]byte
 	region     string
 	observed   []string
@@ -36,6 +38,8 @@ type memStore struct {
 }
 
 func (s *memStore) Get(ctx context.Context, id string) (accounts.Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	region := s.region
 	if region == "" {
 		region = "cn"
@@ -43,6 +47,8 @@ func (s *memStore) Get(ctx context.Context, id string) (accounts.Account, error)
 	return accounts.Account{ID: id, Provider: "workbuddy", ProviderRegion: region, ProxyURL: s.accountProxyURL}, nil
 }
 func (s *memStore) GetSecret(ctx context.Context, key string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.secretCalls++
 	if s.secretErr != nil {
 		return "", false, s.secretErr
@@ -50,26 +56,34 @@ func (s *memStore) GetSecret(ctx context.Context, key string) (string, bool, err
 	return s.secretValue, s.secretFound, nil
 }
 func (s *memStore) LoadCredentialPayload(ctx context.Context, accountID string) (string, []byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	payload, ok := s.items[accountID]
 	if !ok {
 		return "", nil, accounts.ErrAccountNotFound
 	}
-	return CredentialFormat, payload, nil
+	return CredentialFormat, append([]byte(nil), payload...), nil
 }
 func (s *memStore) SaveCredentialPayload(ctx context.Context, accountID, format string, payload []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.items == nil {
 		s.items = map[string][]byte{}
 	}
-	s.items[accountID] = payload
+	s.items[accountID] = append([]byte(nil), payload...)
 	return nil
 }
 func (s *memStore) Observe(ctx context.Context, id, remoteUID, status, lastError, lastKind string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.observed = append(s.observed, id)
 	s.lastStatus = status
 	s.lastKind = lastKind
 	return nil
 }
 func (s *memStore) GetProviderModelSetting(ctx context.Context, provider, modelID string) (accounts.ProviderModelSetting, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.settings == nil {
 		return accounts.ProviderModelSetting{}, nil
 	}
@@ -149,6 +163,53 @@ func TestLoginStatePollAndStore(t *testing.T) {
 	}
 	if !credential.Ready() {
 		t.Fatal("credential with uid and token must be ready")
+	}
+}
+
+// Regression: WorkBuddy rotates refresh tokens, so concurrent near-expiry
+// callers must share one refresh round-trip. A second exchange with the
+// consumed token reads as session-dead and disables the account.
+func TestConcurrentCredentialRefreshSingleFlights(t *testing.T) {
+	expiring := Credential{
+		AccessToken: "at", RefreshToken: "rt", UID: "u1",
+		Domain: DomainCN, ExpiresAt: time.Now().Unix(),
+	}
+	payload, _ := expiring.Encode()
+	var refreshCalls int32
+	client, store := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != pathTokenRefresh {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		atomic.AddInt32(&refreshCalls, 1)
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0,
+			"data": map[string]any{
+				"accessToken": "at2", "refreshToken": "rt2", "expiresIn": 7200, "domain": DomainCN,
+			},
+		})
+	}))
+	store.items = map[string][]byte{"acc1": payload}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			credential, err := client.credential(context.Background(), "acc1")
+			if err != nil {
+				t.Errorf("goroutine %d: %v", slot, err)
+				return
+			}
+			if credential.AccessToken != "at2" || credential.RefreshToken != "rt2" {
+				t.Errorf("goroutine %d got stale credential %+v", slot, credential)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if got := atomic.LoadInt32(&refreshCalls); got != 1 {
+		t.Fatalf("refresh calls=%d, want 1: the rotated refresh token is single-use", got)
 	}
 }
 
