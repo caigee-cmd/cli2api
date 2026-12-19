@@ -1296,36 +1296,37 @@ func extractCode(body string) string {
 
 // Classify maps Trae HTTP/error bodies onto the internal taxonomy.
 func Classify(status int, body string) providers.ClassifiedError {
+	body = providers.RedactUpstreamBody(body, 500)
 	text := strings.ToLower(body)
 	code := extractCode(body)
 	if accounts.IsPromptLimitText(body) {
-		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: 400, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: 400, Message: body}
 	}
 	switch {
 	case code == "1001" || status == 401 || strings.Contains(text, "unauthorized"):
-		return providers.ClassifiedError{Kind: accounts.KindAuth, Status: 401, Message: firstNonEmpty(strings.TrimSpace(body), "session dead; re-login required")}
+		return providers.ClassifiedError{Kind: accounts.KindAuth, Status: 401, Message: firstNonEmpty(body, "session dead; re-login required")}
 	case code == "1005" || (strings.Contains(text, "1005") && strings.Contains(text, "plan")):
-		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 429, Message: firstNonEmpty(strings.TrimSpace(body), "plan limit")}
+		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 429, Message: firstNonEmpty(body, "plan limit")}
 	case code == "4008":
-		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 429, Message: firstNonEmpty(strings.TrimSpace(body), "solo credits exhausted")}
+		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 429, Message: firstNonEmpty(body, "solo credits exhausted")}
 	case code == "4001":
-		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: 400, Message: firstNonEmpty(strings.TrimSpace(body), "model or ide version mismatch")}
+		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: 400, Message: firstNonEmpty(body, "model or ide version mismatch")}
 	case code == "4011":
-		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: 429, Message: firstNonEmpty(strings.TrimSpace(body), "hard rate limit")}
+		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: 429, Message: firstNonEmpty(body, "hard rate limit")}
 	case status == 429 || strings.Contains(text, "too many requests"):
-		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: 429, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: 429, Message: body}
 	case status == 404:
-		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 404, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 404, Message: body}
 	case status == 400 || accounts.IsPromptLimitText(body) || accounts.IsInvalidRequestText(body):
-		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: firstNonEmptyStatus(status, 400), Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: firstNonEmptyStatus(status, 400), Message: body}
 	case status >= 500:
-		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: status, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: status, Message: body}
 	}
 	if code != "" && code != "0" && status < 300 {
 		if code == "9074" {
 			return providers.ClassifiedError{}
 		}
-		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 502, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 502, Message: body}
 	}
 	return providers.ClassifiedError{}
 }

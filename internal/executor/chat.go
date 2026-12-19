@@ -2754,11 +2754,9 @@ func ptrInt(value int) *int { return &value }
 func ptrTime(value time.Time) *time.Time { return &value }
 
 func truncateErr(msg string) string {
-	msg = strings.TrimSpace(msg)
-	if len(msg) <= 500 {
-		return msg
-	}
-	return msg[:500]
+	// Redact credential shapes before truncating so attempt logs never keep a
+	// Bearer/sk-/pat_/JWT prefix that happened to sit in the first 500 bytes.
+	return providers.RedactUpstreamBody(msg, 500)
 }
 
 // logResolvedReasoning emits one line per successful chat attempt showing the

@@ -2792,3 +2792,13 @@ func TestOutcomeFromAggregateExplicitZeroCredit(t *testing.T) {
 		t.Fatalf("explicit zero credit should be recorded, got %v", outcome.Credits)
 	}
 }
+
+func TestClassifyRedactsCredentialShapesInMessage(t *testing.T) {
+	got := Classify(500, `upstream boom Authorization: Bearer sk-live-ABCDEFGHijklmnop`)
+	if strings.Contains(got.Message, "sk-live-ABCDEFGHijklmnop") {
+		t.Fatalf("Classify leaked credential: %q", got.Message)
+	}
+	if !strings.Contains(got.Message, "Bearer [redacted]") && !strings.Contains(got.Message, "sk-[redacted]") {
+		t.Fatalf("Classify missing redaction: %q", got.Message)
+	}
+}

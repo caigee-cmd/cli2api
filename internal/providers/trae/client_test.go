@@ -1717,3 +1717,13 @@ func TestChatRoutesByModelScene(t *testing.T) {
 		t.Fatalf("secondary-scene model function=%v", captured["kimi-k2.6"]["function"])
 	}
 }
+
+func TestClassifyRedactsCredentialShapesInMessage(t *testing.T) {
+	got := Classify(500, `upstream boom Authorization: Bearer sk-live-ABCDEFGHijklmnop`)
+	if strings.Contains(got.Message, "sk-live-ABCDEFGHijklmnop") {
+		t.Fatalf("Classify leaked credential: %q", got.Message)
+	}
+	if !strings.Contains(got.Message, "Bearer [redacted]") && !strings.Contains(got.Message, "sk-[redacted]") {
+		t.Fatalf("Classify missing redaction: %q", got.Message)
+	}
+}

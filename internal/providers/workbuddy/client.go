@@ -1047,15 +1047,16 @@ type ClassifiedError = providers.Error
 
 // Classify maps WorkBuddy HTTP/error bodies onto the internal taxonomy.
 func Classify(status int, body string) providers.ClassifiedError {
+	body = providers.RedactUpstreamBody(body, 500)
 	text := strings.ToLower(body)
 	if accounts.IsPromptLimitText(body) {
-		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: 400, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: 400, Message: body}
 	}
 	switch {
 	case status == 402 || strings.Contains(text, "insufficient credit") ||
 		strings.Contains(text, "quota exceeded") || strings.Contains(text, "积分不足") ||
 		strings.Contains(text, "余额不足"):
-		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 402, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 402, Message: body}
 	case status == 401 || strings.Contains(text, sessionDeadText) ||
 		strings.Contains(text, "session dead") ||
 		strings.Contains(text, "invalid_grant") ||
@@ -1064,26 +1065,27 @@ func Classify(status int, body string) providers.ClassifiedError {
 		strings.Contains(text, fmt.Sprintf("%d", sessionDeadCode)):
 		return providers.ClassifiedError{Kind: accounts.KindAuth, Status: 401, Message: "session dead; re-login required"}
 	case status == 429 || strings.Contains(text, "soft_rate"):
-		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: 429, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: 429, Message: body}
 	case status == 404:
-		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 404, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 404, Message: body}
 	case status == 400 || accounts.IsPromptLimitText(body) || accounts.IsInvalidRequestText(body) || isMissingSystemPrompt(body) || isBrokenToolSequence(body):
 		// Request-level rejection (content screening, malformed fields,
 		// missing leading system message): retrying on another account
 		// cannot help and the account is healthy.
-		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: firstNonEmptyStatus(status, 400), Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: firstNonEmptyStatus(status, 400), Message: body}
 	case status >= 500:
-		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: status, Message: strings.TrimSpace(body)}
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: status, Message: body}
 	}
 	var env envelope
 	if json.Unmarshal([]byte(body), &env) == nil && env.Code != 0 {
 		if env.Code == sessionDeadCode || strings.Contains(strings.ToLower(env.Msg), sessionDeadText) {
 			return providers.ClassifiedError{Kind: accounts.KindAuth, Status: 401, Message: "session dead; re-login required"}
 		}
+		safeMsg := providers.RedactUpstreamBody(env.Msg, 500)
 		if accounts.IsPromptLimitText(env.Msg) || accounts.IsInvalidRequestText(env.Msg) || isMissingSystemPrompt(env.Msg) || isBrokenToolSequence(env.Msg) || env.Code == missingSystemPromptCode || env.Code == toolCallSequenceCode {
-			return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: firstNonEmptyStatus(status, 400), Message: env.Msg}
+			return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: firstNonEmptyStatus(status, 400), Message: safeMsg}
 		}
-		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 502, Message: env.Msg}
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 502, Message: safeMsg}
 	}
 	return providers.ClassifiedError{}
 }
