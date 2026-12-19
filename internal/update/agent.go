@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 const AgentProtocolVersion = 2
@@ -76,10 +78,12 @@ func NewUnixAgentClient(socketPath string) *AgentClient {
 }
 
 func NewHTTPAgentClient(baseURL, token string) *AgentClient {
-	client := &http.Client{Timeout: 8 * time.Second}
-	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+	// The update agent usually listens on the Docker host (host.docker.internal),
+	// which is private/loopback, so keep the shared transport and no-redirect
+	// rule without the public-IP dial pin.
+	client := providers.NewHTTPClientWithRedirect(8*time.Second, func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
-	}
+	})
 	return &AgentClient{
 		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		token:   strings.TrimSpace(token),

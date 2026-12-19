@@ -148,7 +148,7 @@ func (e *Executor) downloadReleaseFile(ctx context.Context, version, name string
 	}
 	client := e.download
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Minute}
+		client = newDownloadHTTPClient()
 	}
 	resp, err := client.Do(req)
 	if err != nil {

@@ -77,6 +77,12 @@ type dataMount struct {
 	Source string
 }
 
+func newDownloadHTTPClient() *http.Client {
+	// Asset downloads 302 to objects.githubusercontent.com; follow redirects
+	// but strip Authorization off api.github.com and pin public-IP dials.
+	return providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(10*time.Minute, stripGitHubAuthOnRedirect))
+}
+
 func NewExecutor(config ExecutorConfig) *Executor {
 	if config.ServiceName == "" {
 		config.ServiceName = "qoder-api-proxy"
@@ -106,7 +112,7 @@ func NewExecutor(config ExecutorConfig) *Executor {
 		}),
 		// Asset downloads 302 to objects.githubusercontent.com; follow redirects
 		// but strip Authorization off api.github.com and pin public-IP dials.
-		download: providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(10*time.Minute, stripGitHubAuthOnRedirect)),
+		download: newDownloadHTTPClient(),
 	}
 }
 
