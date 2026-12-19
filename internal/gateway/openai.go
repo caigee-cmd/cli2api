@@ -106,16 +106,15 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			w.Header().Set("X-Accel-Buffering", "no")
 			accountID, provider := routeHint.Get()
 			applyStreamIdentityHeaders(accountID, firstNonEmpty(provider, providerFilter))
-			// Tell ChatStreamProxy failover is closed once 200 is on the wire.
-			routeHint.MarkHeadersCommitted()
 		}
+		markCommitted := func() { routeHint.MarkHeadersCommitted() }
 
 		// Start heartbeating before blocking on the upstream head. Silence
 		// while waiting for that head (or a long prefill) is what turns a
 		// healthy turn into an aborted connection; the request body has
 		// already been read by this point.
 		heartbeat := newStreamHeartbeat(w)
-		heartbeat.Arm(setStreamHeaders)
+		heartbeat.Arm(setStreamHeaders, markCommitted)
 
 		upstream, err := h.Executor.ChatStreamProxy(ctx, req, prefer, providerFilter)
 		if err != nil {
@@ -162,6 +161,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
 			}
+			markCommitted()
 		}
 		stats, relayErr := relayOpenAIClientStream(w, upstream, firstNonEmpty(publicModel, req.Model), execution.ToolNames)
 		status := streamLogStatus(relayErr, stats.SawDone, r.Context().Err() != nil)

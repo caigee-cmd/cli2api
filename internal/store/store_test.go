@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 
 	_ "modernc.org/sqlite"
 )
@@ -649,5 +651,21 @@ func TestStorePersistsQuotaAndStatus(t *testing.T) {
 	}
 	if stored.Status != "ready" || stored.Quota == nil || stored.Quota.Exceeded {
 		t.Fatalf("resource-package account state = %+v", stored)
+	}
+}
+
+func TestOpenStoreEnablesWAL(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "wal.db")
+	store, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var mode string
+	if err := store.DB().QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if strings.ToLower(mode) != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", mode)
 	}
 }

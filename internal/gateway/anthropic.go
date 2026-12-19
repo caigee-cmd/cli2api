@@ -134,10 +134,10 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 	setHeaders := func() {
 		accountID, provider := routeHint.Get()
 		setCompatibilityStreamHeaders(w, accountID, firstNonEmpty(provider, execution.ProviderFilter))
-		routeHint.MarkHeadersCommitted()
 	}
+	markCommitted := func() { routeHint.MarkHeadersCommitted() }
 	heartbeat := newStreamHeartbeat(w)
-	heartbeat.Arm(setHeaders)
+	heartbeat.Arm(setHeaders, markCommitted)
 
 	upstream, err := h.Executor.ChatStreamProxy(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
 	if err != nil {
@@ -170,6 +170,7 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
 		}
+		markCommitted()
 	}
 	writer := compatibilityStreamWriter(w)
 	stats, relayErr := relayAnthropicClientStream(

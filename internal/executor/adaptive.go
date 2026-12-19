@@ -114,6 +114,7 @@ func (p *Pool) recordAdaptiveSuccessLocked(accountID, model string, ttfbMs int) 
 	}
 	sample.samples++
 	sample.updatedAt = now
+	p.pruneAdaptiveLocked(now)
 }
 
 // recordAdaptiveFailureLocked updates the route after a classified failure.
@@ -136,6 +137,23 @@ func (p *Pool) recordAdaptiveFailureLocked(accountID, model string) {
 	sample.errorEMA = sample.errorEMA*(1-adaptiveEMAAlpha) + 1*adaptiveEMAAlpha
 	sample.samples++
 	sample.updatedAt = now
+	p.pruneAdaptiveLocked(now)
+}
+
+// pruneAdaptiveLocked drops samples older than adaptiveSampleTTL so the map
+// cannot grow without bound across long-lived processes. Caller holds p.mu.
+func (p *Pool) pruneAdaptiveLocked(now time.Time) {
+	if p == nil || len(p.adaptive) == 0 {
+		return
+	}
+	for key, sample := range p.adaptive {
+		if sample == nil || sample.updatedAt.IsZero() {
+			continue
+		}
+		if now.Sub(sample.updatedAt) > adaptiveSampleTTL {
+			delete(p.adaptive, key)
+		}
+	}
 }
 
 // ObserveAdaptiveLatency folds TTFB into the latency EMA without counting

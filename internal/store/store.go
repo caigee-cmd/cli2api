@@ -43,7 +43,10 @@ func sqliteDSN(path string) string {
 		// Already a hand-built DSN; leave it alone rather than corrupting it.
 		return path
 	}
-	return path + "?_foreign_keys=on&_busy_timeout=5000"
+	// foreign_keys / busy_timeout stay on every pooled connection. WAL is the
+	// durable journal for personal deploys (crash recovery + concurrent readers
+	// against MaxOpenConns=1 writers). synchronous=NORMAL pairs with WAL.
+	return path + "?_foreign_keys=on&_busy_timeout=5000&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 }
 
 func OpenStore(path string) (*Store, error) {

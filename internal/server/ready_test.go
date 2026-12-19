@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	appupdate "github.com/caigee-cmd/cli2api/internal/update"
 )
 
 func TestHealthPayloadHasStablePhase(t *testing.T) {
@@ -58,6 +60,34 @@ func TestReadyProbeFlipsDuringDrainingWhileHealthStaysUp(t *testing.T) {
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("liveness must stay 200 while draining, got %d", rec.Code)
+	}
+}
+
+func TestReadyProbeFlipsDuringMaintenanceWhileHealthStaysUp(t *testing.T) {
+	coord := &appupdate.Coordinator{}
+	s := New(Server{
+		Ready:  func(ctx context.Context) error { return nil },
+		Update: coord,
+	})
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ready = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	coord.Maintenance.Store(true)
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"maintenance"`) {
+		t.Fatalf("maintenance ready = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("liveness must stay 200 during maintenance, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"maintenance":true`) {
+		t.Fatalf("health should advertise maintenance: %s", rec.Body.String())
 	}
 }
 
