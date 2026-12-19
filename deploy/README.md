@@ -53,7 +53,7 @@ Use **Accounts** to add an account with its supported login method:
 |----------|--------|----------------|--------|
 | Qoder | Global / CN | Browser OAuth, PAT, `qoder-native-v1` | Stable |
 | WorkBuddy | Global / CN | Browser OAuth, `workbuddy-oauth-v1` | Stable |
-| Trae Work | CN | Browser OAuth, `trae-oauth-v1` | Stable |
+| Trae | CN | Browser OAuth, `trae-oauth-v1` | Stable |
 | Devin | Global | Browser OAuth, `devin-session-v1` | Experimental |
 | Command Code | Global | API key, `command-key-v1` | Experimental |
 | Codex | Global | Browser OAuth, `codex-oauth-v1` | Experimental |
@@ -65,6 +65,7 @@ Use **Accounts** to add an account with its supported login method:
 | Muse (Meta) | Global | Browser OAuth, API key, `meta-oauth-v1` / `meta-key-v1` | Experimental |
 | MiniMax Code | Global / CN | Browser OAuth, `minimaxcode-oauth-v1` | Experimental |
 | OpenCode | Go / Zen | API key, `opencode-key-v1` | Experimental |
+| Custom API | API | Base URL + API key, `custom-api-v1` / `provider-spec-v1` | Experimental |
 | DevEco Code | CN | Browser OAuth, `deveco-oauth-v1` | Experimental |
 
 The Status column matches the console's account picker: Qoder, WorkBuddy, and
@@ -241,7 +242,7 @@ WorkBuddy's `supportsImages` models (DeepSeek V4 / V4.1, GLM, Kimi, and
 others), Qoder's vision models, QwenWork `is_vl` models, Kimi Code models that
 declare image input, experimental Devin base64 data URLs, and Codex image
 modalities all pass through, and each model's declared capability is exposed as
-`supports_images` on `/v1/models` and `/api/models`. Trae, Command, and Zhipu do
+`supports_images` on `/v1/models` and `/api/models`. Trae and Zhipu do
 not declare image input.
 
 ## 6. Managed updates (optional)

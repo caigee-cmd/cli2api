@@ -4,31 +4,34 @@ runtime: in_process
 auth:
   type: oauth
   login: browser
-dialect: openai_chat
-native_entries: [chat]
+auth_types: [oauth, pat]
+dialect: private
+native_entries: []
 capabilities:
   chat: true
   stream: true
   tools: true
-  images: false
+  images: true
   reasoning: true
   model_catalog: true
-  usage: true
+  usage: false
   login: true
   browser_login: true
-  pat_login: false
+  pat_login: true
   import_export: true
 regions:
   - id: us-east-1
-    label: us-east-1
-    chat_base: https://codewhisperer.us-east-1.amazonaws.com
-    billing_base: https://codewhisperer.us-east-1.amazonaws.com
-    auth_base: https://codewhisperer.us-east-1.amazonaws.com
+    label: US East
+    chat_base: https://runtime.us-east-1.kiro.dev
+    billing_base: https://q.us-east-1.amazonaws.com
+    auth_base: https://oidc.us-east-1.amazonaws.com
+    default_domain: kiro.dev
   - id: eu-central-1
-    label: eu-central-1
-    chat_base: https://codewhisperer.eu-central-1.amazonaws.com
-    billing_base: https://codewhisperer.eu-central-1.amazonaws.com
-    auth_base: https://codewhisperer.eu-central-1.amazonaws.com
+    label: EU Central
+    chat_base: https://runtime.eu-central-1.kiro.dev
+    billing_base: https://q.eu-central-1.amazonaws.com
+    auth_base: https://oidc.eu-central-1.amazonaws.com
+    default_domain: kiro.dev
 default_region: us-east-1
 catalog:
   source: api

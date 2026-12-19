@@ -105,6 +105,11 @@ func (s *Store) SaveProviderPolicy(ctx context.Context, policy accounts.Provider
 	if err != nil {
 		return err
 	}
+	// Serialize the read-modify-write so concurrent saves for different
+	// provider/region keys merge into the same envelope instead of one save
+	// overwriting the other's entry.
+	s.providerPolicySave.Lock()
+	defer s.providerPolicySave.Unlock()
 	envelope, err := s.readProviderPolicies(ctx)
 	if err != nil {
 		return err

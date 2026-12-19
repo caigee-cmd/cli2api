@@ -568,7 +568,7 @@ func rewriteUpstreamSSE(resp *http.Response, model string) *http.Response {
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     headers,
-		Body:       io.NopCloser(pr),
+		Body:       pr,
 		Request:    resp.Request,
 	}
 }

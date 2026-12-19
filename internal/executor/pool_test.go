@@ -834,6 +834,15 @@ func TestRemoveModelCopyOnWritesNativeModels(t *testing.T) {
 	if before.NativeModels["drop"] != "n-drop" || before.NativeModels["keep"] != "n-keep" {
 		t.Fatalf("prior NativeModels snapshot mutated in place: %#v", before.NativeModels)
 	}
+	if len(after.Catalog) != 1 || after.Catalog[0].PublicModel != "keep" {
+		t.Fatalf("live Catalog still advertises dropped model: %+v", after.Catalog)
+	}
+	if len(before.Catalog) != 2 {
+		t.Fatalf("prior Catalog snapshot mutated in place: %+v", before.Catalog)
+	}
+	if afterGeneration := p.CatalogGeneration(); afterGeneration == 0 {
+		t.Fatal("RemoveModel must bump catalog generation to invalidate projections")
+	}
 }
 
 // RoutableItems / model probes use cloneProbe: after under-lock route

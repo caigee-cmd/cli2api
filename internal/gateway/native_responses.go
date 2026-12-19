@@ -39,6 +39,10 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		}
 		frame = nil
 		if classified := classifyStreamSSEError(eventName, data); classified != nil {
+			// The upstream error frame was already relayed verbatim; record it
+			// as the terminal status so the handler does not append a second
+			// synthesized error event.
+			stats.FinishReason = "error"
 			return classified
 		}
 		payload := strings.TrimSpace(data)

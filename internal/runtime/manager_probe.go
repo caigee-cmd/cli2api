@@ -117,11 +117,11 @@ func (m *Manager) refreshDetached(ctx context.Context, account Account, forceQuo
 			return qerr
 		}
 	} else {
-		go func(accountID string, prober providers.AccountProber) {
+		m.goBackground(func() {
 			quotaCtx, cancel := context.WithTimeout(m.runCtx, 5*time.Second)
 			defer cancel()
-			m.fetchProviderQuota(quotaCtx, accountID, prober)
-		}(account.ID, adapter.Prober)
+			m.fetchProviderQuota(quotaCtx, account.ID, adapter.Prober)
+		})
 	}
 	return nil
 }
@@ -291,11 +291,11 @@ func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bo
 			return qerr
 		}
 	} else {
-		go func(accountID string, prober providers.AccountProber) {
+		m.goBackground(func() {
 			quotaCtx, cancel := context.WithTimeout(m.runCtx, 5*time.Second)
 			defer cancel()
-			m.fetchProviderQuota(quotaCtx, accountID, prober)
-		}(item.ID, adapter.Prober)
+			m.fetchProviderQuota(quotaCtx, item.ID, adapter.Prober)
+		})
 	}
 	return nil
 }

@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/caigee-cmd/cli2api/internal/core/transport"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 // Remote image URLs arrive inside client chat requests, so they are untrusted
@@ -267,7 +267,7 @@ func imageFetchClient(ctx context.Context, base *http.Client, req *http.Request,
 		return nil, cleanup
 	}
 	client := *base
-	raw := transport.UnwrapRoundTripper(base.Transport)
+	raw := providers.UnwrapTransport(base.Transport)
 	tr, ok := raw.(*http.Transport)
 	var cloned *http.Transport
 	if ok && tr != nil {

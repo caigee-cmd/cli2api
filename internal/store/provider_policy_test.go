@@ -79,6 +79,41 @@ func TestStoreNewAccountReadsProviderPolicy(t *testing.T) {
 	}
 }
 
+func TestStoreSaveProviderPolicyConcurrentSavesDoNotLoseEntries(t *testing.T) {
+	ctx := context.Background()
+	st, err := OpenStore(filepath.Join(t.TempDir(), "provider-policy-race.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	for round := 0; round < 10; round++ {
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		save := func(policy accounts.ProviderPolicy) {
+			<-start
+			errs <- st.SaveProviderPolicy(ctx, policy)
+		}
+		creditA := float64(round + 1)
+		creditB := float64(round + 2)
+		go save(accounts.ProviderPolicy{Provider: "trae", Region: "cn", CreditFloor: &creditA})
+		go save(accounts.ProviderPolicy{Provider: "workbuddy", Region: "cn", CreditFloor: &creditB})
+		close(start)
+		for i := 0; i < 2; i++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
+		}
+		policies, err := st.ListProviderPolicies(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(policies) != 2 {
+			t.Fatalf("round %d: policies = %#v, want both entries preserved", round, policies)
+		}
+	}
+}
+
 func floatPtr(value float64) *float64 {
 	return &value
 }

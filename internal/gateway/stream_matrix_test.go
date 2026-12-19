@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -252,13 +254,20 @@ func FuzzRelayAnthropicStream(f *testing.F) {
 }
 
 func FuzzNativeAnthropicRelay(f *testing.F) {
+	f.Add("event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	f.Add("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"foo.bar\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 	f.Add("event: message_start\ndata: {\"type\":\"message_start\"}\n\n")
-	f.Add("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"foo.bar\"}}\n\n")
 	f.Fuzz(func(t *testing.T, raw string) {
 		var out strings.Builder
 		stats, err := relayNativeAnthropicStream(&out, strings.NewReader(raw), map[string]string{"foo_bar": "foo.bar"})
 		if err != nil {
-			t.Fatal(err)
+			var execErr *executor.ExecutionError
+			if !errors.As(err, &execErr) || execErr.Classified.Code != "upstream_stream_incomplete" {
+				t.Fatalf("unexpected relay error: %v", err)
+			}
+			if strings.Contains(raw, "message_stop") && stats.SawDone {
+				t.Fatalf("incomplete error after terminal message_stop: %v", err)
+			}
 		}
 		if stats.SSEEventCount > 0 && !strings.Contains(out.String(), "data:") {
 			t.Fatalf("events counted but no data line written: %d", stats.SSEEventCount)

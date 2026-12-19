@@ -4,13 +4,14 @@ runtime: in_process
 auth:
   type: oauth
   login: browser
-dialect: openai_chat
-native_entries: [chat]
+auth_types: [oauth]
+dialect: private
+native_entries: []
 capabilities:
   chat: true
   stream: true
   tools: true
-  images: false
+  images: true
   reasoning: true
   model_catalog: true
   usage: true
@@ -20,10 +21,11 @@ capabilities:
   import_export: true
 regions:
   - id: global
-    label: global
+    label: Global
     chat_base: https://server.codeium.com
-    billing_base: https://server.codeium.com
-    auth_base: https://server.codeium.com
+    billing_base: https://api.devin.ai
+    auth_base: https://app.devin.ai
+    default_domain: devin.ai
 default_region: global
 catalog:
   source: api
@@ -33,4 +35,4 @@ quota:
   probe: api
 error_map: openai
 credential_formats:
-  - devin-oauth-v1
+  - devin-session-v1

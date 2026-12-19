@@ -31,8 +31,24 @@ func PrepareChatBody(raw json.RawMessage, model string, stream bool) ([]byte, er
 	return stripPassThroughNoise(body)
 }
 
-// stripPassThroughNoise drops gateway-only keys and top-level JSON nulls so a
-// native relay does not invent or forward omitempty-null sampling fields.
+// nullStrippableChatKeys are optional OpenAI chat request members that a
+// typed builder may serialize as JSON null when unset. Only these known
+// members are dropped; unknown top-level members are preserved even when
+// their value is null.
+var nullStrippableChatKeys = map[string]struct{}{
+	"temperature": {}, "top_p": {}, "top_k": {},
+	"max_tokens": {}, "max_completion_tokens": {},
+	"presence_penalty": {}, "frequency_penalty": {},
+	"stop": {}, "seed": {}, "logprobs": {}, "top_logprobs": {}, "n": {},
+	"user": {}, "response_format": {}, "tool_choice": {},
+	"functions": {}, "function_call": {}, "stream_options": {},
+	"reasoning_effort": {}, "reasoning": {}, "verbosity": {},
+	"service_tier": {}, "parallel_tool_calls": {},
+}
+
+// stripPassThroughNoise drops gateway-only keys and known optional chat
+// members whose value is JSON null, so a native relay does not invent or
+// forward omitempty-null sampling fields. Unknown members survive untouched.
 func stripPassThroughNoise(raw []byte) ([]byte, error) {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &envelope); err != nil {
@@ -46,6 +62,9 @@ func stripPassThroughNoise(raw []byte) ([]byte, error) {
 		}
 	}
 	for key, value := range envelope {
+		if _, ok := nullStrippableChatKeys[key]; !ok {
+			continue
+		}
 		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			delete(envelope, key)
 			changed = true

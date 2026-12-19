@@ -180,6 +180,7 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 		strings.Contains(lower, "dynamic model catalog is unavailable") ||
 		strings.Contains(lower, "model catalog unavailable")
 	if kind == "" {
+		typeHint := kindHintFromErrorType(code, typ)
 		switch {
 		case quotaLike(lower, code, typ):
 			kind = KindQuota
@@ -187,11 +188,11 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 			kind = KindModelNotAvailable
 		case notReadyLike(lower):
 			kind = KindNotReady
-		case IsInvalidRequestText(lower):
+		case IsInvalidRequestText(lower) || typeHint == KindInvalidRequest:
 			kind = KindInvalidRequest
-		case authLike(lower) && !quotaLike(lower, code, typ) && !rateLike(lower):
+		case (authLike(lower) && !quotaLike(lower, code, typ) && !rateLike(lower)) || typeHint == KindAuth:
 			kind = KindAuth
-		case rateLike(lower) || code == "429" || status == 429:
+		case rateLike(lower) || typeHint == KindRateLimit || code == "429" || status == 429:
 			kind = KindRateLimit
 		case status == 401 || status == 403:
 			kind = KindAuth
@@ -328,31 +329,18 @@ func extractError(body string) (msg, code, typ, kind string) {
 	var parsed map[string]any
 	if json.Unmarshal([]byte(text), &parsed) == nil {
 		if errObj, ok := parsed["error"].(map[string]any); ok {
-			msg, _ = errObj["message"].(string)
-			if msg == "" {
-				msg, _ = errObj["msg"].(string)
-			}
-			code = stringifyJSONCode(errObj["code"])
-			typ, _ = errObj["type"].(string)
-			kind, _ = errObj["kind"].(string)
-			if data, ok := errObj["data"].(map[string]any); ok {
-				if msg == "" {
-					msg, _ = data["message"].(string)
-					if msg == "" {
-						msg, _ = data["msg"].(string)
-					}
-				}
-				if code == "" {
-					code = stringifyJSONCode(data["code"])
-				}
-				if typ == "" {
-					typ, _ = data["type"].(string)
-				}
-				if kind == "" {
-					kind, _ = data["kind"].(string)
+			return extractErrorObject(errObj)
+		}
+		// OpenAI Responses terminal failures wrap the error under
+		// response.error ({"type":"response.failed","response":{"error":{...}}}).
+		// Parse the nested object so status/kind/cooldown classification and
+		// the client-facing message/code match an equivalent HTTP error body.
+		if response, ok := parsed["response"].(map[string]any); ok {
+			if errObj, ok := response["error"].(map[string]any); ok {
+				if msg, code, typ, kind := extractErrorObject(errObj); msg != "" || code != "" || typ != "" || kind != "" {
+					return msg, code, typ, kind
 				}
 			}
-			return msg, code, typ, kind
 		}
 		if m, ok := parsed["message"].(string); ok {
 			msg = m
@@ -384,6 +372,50 @@ func extractError(body string) (msg, code, typ, kind string) {
 		}
 	}
 	return text, "", "", ""
+}
+
+func kindHintFromErrorType(code, typ string) string {
+	for _, raw := range []string{code, typ} {
+		value := strings.ToLower(strings.TrimSpace(raw))
+		switch {
+		case value == "":
+		case strings.Contains(value, "invalid_request"), strings.Contains(value, "bad_request"), value == "validation_error":
+			return KindInvalidRequest
+		case strings.Contains(value, "rate_limit"), strings.Contains(value, "too_many_requests"):
+			return KindRateLimit
+		case strings.Contains(value, "authentication"), strings.Contains(value, "permission"), strings.Contains(value, "unauthorized"):
+			return KindAuth
+		}
+	}
+	return ""
+}
+
+func extractErrorObject(errObj map[string]any) (msg, code, typ, kind string) {
+	msg, _ = errObj["message"].(string)
+	if msg == "" {
+		msg, _ = errObj["msg"].(string)
+	}
+	code = stringifyJSONCode(errObj["code"])
+	typ, _ = errObj["type"].(string)
+	kind, _ = errObj["kind"].(string)
+	if data, ok := errObj["data"].(map[string]any); ok {
+		if msg == "" {
+			msg, _ = data["message"].(string)
+			if msg == "" {
+				msg, _ = data["msg"].(string)
+			}
+		}
+		if code == "" {
+			code = stringifyJSONCode(data["code"])
+		}
+		if typ == "" {
+			typ, _ = data["type"].(string)
+		}
+		if kind == "" {
+			kind, _ = data["kind"].(string)
+		}
+	}
+	return msg, code, typ, kind
 }
 
 func stringifyJSONCode(v any) string {

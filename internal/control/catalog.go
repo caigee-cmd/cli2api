@@ -57,15 +57,51 @@ type Catalog struct {
 	refreshing int
 	pendingL0  map[string]struct{}
 	l0RetryAt  map[string]time.Time
+
+	// Background L0 fills are owned by the Catalog lifecycle. Stop cancels
+	// their context and waits for them before the app tears down the runtime
+	// manager/store, so no fill can outlive SQLite or HTTP teardown.
+	lifecycleMu sync.Mutex
+	closed      bool
+	bgWG        sync.WaitGroup
+	bgCtx       context.Context
+	bgCancel    context.CancelFunc
 }
 
 func NewCatalog(snapshot CatalogSnapshotFunc, refresh CatalogRefreshFunc, generation CatalogGenerationFunc) *Catalog {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Catalog{
 		Snapshot:   snapshot,
 		RefreshL0:  refresh,
 		Generation: generation,
 		memo:       map[string]catalogMemo{},
+		bgCtx:      ctx,
+		bgCancel:   cancel,
 	}
+}
+
+// Stop cancels pending background fills and waits for their goroutines. It is
+// safe to call more than once.
+func (c *Catalog) Stop() {
+	if c == nil {
+		return
+	}
+	c.lifecycleMu.Lock()
+	if !c.closed {
+		c.closed = true
+		if c.bgCancel != nil {
+			c.bgCancel()
+		}
+	}
+	c.lifecycleMu.Unlock()
+	c.bgWG.Wait()
+}
+
+func (c *Catalog) backgroundContext() context.Context {
+	if c == nil || c.bgCtx == nil {
+		return context.Background()
+	}
+	return c.bgCtx
 }
 
 func CatalogCacheKey(accountID string, mode CatalogMode) string {
@@ -272,7 +308,7 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 			c.mu.Lock()
 			c.refreshing++
 			c.mu.Unlock()
-			refreshErr = c.RefreshL0(context.Background(), ids)
+			refreshErr = c.RefreshL0(c.backgroundContext(), ids)
 			c.mu.Lock()
 			c.refreshing--
 			c.mu.Unlock()
@@ -345,8 +381,22 @@ func (c *Catalog) scheduleL0Fill(missing []string) {
 	}
 	refresh := c.RefreshL0
 	snapshot := c.Snapshot
+	ctx := c.backgroundContext()
+	c.lifecycleMu.Lock()
+	if c.closed {
+		c.lifecycleMu.Unlock()
+		c.mu.Lock()
+		for _, id := range ids {
+			delete(c.pendingL0, id)
+		}
+		c.mu.Unlock()
+		return
+	}
+	c.bgWG.Add(1)
+	c.lifecycleMu.Unlock()
 	go func() {
-		err := refresh(context.Background(), ids)
+		defer c.bgWG.Done()
+		err := refresh(ctx, ids)
 		stillMissing := map[string]bool{}
 		if err != nil && snapshot != nil {
 			for _, item := range snapshot() {

@@ -2,28 +2,30 @@ id: command
 label: Command Code
 runtime: in_process
 auth:
-  type: oauth
-  login: browser
-dialect: openai_chat
-native_entries: [chat]
+  type: pat
+  login: paste
+auth_types: [pat]
+dialect: private
+native_entries: []
 capabilities:
   chat: true
   stream: true
   tools: true
-  images: false
-  reasoning: true
+  images: true
+  reasoning: false
   model_catalog: true
   usage: true
-  login: true
-  browser_login: true
-  pat_login: false
+  login: false
+  browser_login: false
+  pat_login: true
   import_export: true
 regions:
   - id: global
-    label: global
+    label: Global
     chat_base: https://api.commandcode.ai
     billing_base: https://api.commandcode.ai
     auth_base: https://api.commandcode.ai
+    default_domain: commandcode.ai
 default_region: global
 catalog:
   source: api
@@ -33,4 +35,4 @@ quota:
   probe: api
 error_map: openai
 credential_formats:
-  - command-oauth-v1
+  - command-key-v1

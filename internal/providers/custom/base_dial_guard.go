@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/core/tracectx"
 	"github.com/caigee-cmd/cli2api/internal/core/transport"
 )
 
@@ -26,10 +28,9 @@ var customLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, e
 // cannot receive Authorization headers. RFC1918 and loopback stay allowed
 // (admin LAN gateways such as Ollama).
 //
-// Direct and SOCKS paths wrap DialContext so the concrete dialed IP is
-// checked. HTTP(S) forward proxies dial the proxy instead of the upstream,
-// so each RoundTrip IP-pins the request URL (CONNECT cannot rebind) while
-// keeping Host / TLS SNI on the original hostname.
+// Direct and SOCKS paths wrap DialContext. HTTP(S) forward proxies dial the
+// proxy instead of the upstream, so each RoundTrip IP-pins the request URL
+// (CONNECT cannot rebind) while keeping Host / TLS SNI on the original hostname.
 func withCustomBaseDialGuard(base *http.Client) *http.Client {
 	if base == nil {
 		return http.DefaultClient
@@ -60,11 +61,35 @@ func withCustomBaseDialGuard(base *http.Client) *http.Client {
 		cloned.DialContext = dialer.DialContext
 	}
 	if usesHTTPForwardProxy(cloned.Proxy) {
-		client.Transport = &customBasePinningRT{base: cloned}
+		client.Transport = &customBasePinningRT{base: cloned, hosts: map[string]*http.Transport{}}
 	} else {
-		client.Transport = cloned
+		client.Transport = &customBaseGuardedRT{base: cloned}
 	}
 	return &client
+}
+
+type customBaseGuardedRT struct {
+	base *http.Transport
+}
+
+func (g *customBaseGuardedRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	if g == nil || g.base == nil {
+		return nil, fmt.Errorf("custom base transport is nil")
+	}
+	return g.base.RoundTrip(tracectx.InjectHTTP(req))
+}
+
+func (g *customBaseGuardedRT) CloseIdleConnections() {
+	if g != nil && g.base != nil {
+		g.base.CloseIdleConnections()
+	}
+}
+
+func (g *customBaseGuardedRT) UnwrapRoundTripper() http.RoundTripper {
+	if g == nil {
+		return nil
+	}
+	return g.base
 }
 
 func usesHTTPForwardProxy(proxy func(*http.Request) (*url.URL, error)) bool {
@@ -80,21 +105,111 @@ func usesHTTPForwardProxy(proxy func(*http.Request) (*url.URL, error)) bool {
 }
 
 type customBasePinningRT struct {
-	base *http.Transport
+	base      *http.Transport
+	mu        sync.Mutex
+	hosts     map[string]*http.Transport
+	hostOrder []string
+}
+
+func (p *customBasePinningRT) UnwrapRoundTripper() http.RoundTripper {
+	if p == nil {
+		return nil
+	}
+	return p.base
+}
+
+func (p *customBasePinningRT) CloseIdleConnections() {
+	if p == nil {
+		return
+	}
+	if p.base != nil {
+		p.base.CloseIdleConnections()
+	}
+	p.mu.Lock()
+	hosts := make([]*http.Transport, 0, len(p.hosts))
+	for _, tr := range p.hosts {
+		hosts = append(hosts, tr)
+	}
+	p.mu.Unlock()
+	for _, tr := range hosts {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (p *customBasePinningRT) transportFor(scheme, hostname string) *http.Transport {
+	if !strings.EqualFold(scheme, "https") {
+		return p.base
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if tr := p.hosts[hostname]; tr != nil {
+		return tr
+	}
+	tr := p.base.Clone()
+	cfg := tr.TLSClientConfig
+	if cfg == nil {
+		cfg = &tls.Config{}
+	} else {
+		cfg = cfg.Clone()
+	}
+	cfg.ServerName = hostname
+	tr.TLSClientConfig = cfg
+	if p.hosts == nil {
+		p.hosts = map[string]*http.Transport{}
+	}
+	if len(p.hostOrder) >= 64 {
+		oldest := p.hostOrder[0]
+		p.hostOrder = p.hostOrder[1:]
+		if old := p.hosts[oldest]; old != nil {
+			old.CloseIdleConnections()
+			delete(p.hosts, oldest)
+		}
+	}
+	p.hosts[hostname] = tr
+	p.hostOrder = append(p.hostOrder, hostname)
+	return tr
 }
 
 func (p *customBasePinningRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	if p == nil || p.base == nil {
 		return nil, fmt.Errorf("custom base transport is nil")
 	}
-	if err := pinCustomBaseRequest(req.Context(), req, p.base); err != nil {
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("custom base request is nil")
+	}
+	hostname := req.URL.Hostname()
+	if hostname == "" {
+		return nil, fmt.Errorf("custom base url host is required")
+	}
+	ip, err := pickCustomBaseIP(req.Context(), hostname)
+	if err != nil {
 		return nil, err
 	}
-	return p.base.RoundTrip(req)
+	port := req.URL.Port()
+	if port == "" {
+		if strings.EqualFold(req.URL.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	cloned := req.Clone(req.Context())
+	if cloned.Host == "" {
+		if req.URL.Port() == "" {
+			cloned.Host = hostname
+		} else {
+			cloned.Host = net.JoinHostPort(hostname, req.URL.Port())
+		}
+	}
+	cloned.URL.Host = net.JoinHostPort(ip.String(), port)
+	cloned = tracectx.InjectHTTP(cloned)
+	return p.transportFor(req.URL.Scheme, hostname).RoundTrip(cloned)
 }
 
 // pinCustomBaseRequest rewrites req.URL to a concrete allowed IP so an HTTP
 // proxy CONNECT cannot follow a later DNS rebinding to link-local metadata.
+// Kept for unit tests that verify the pinning rule in isolation; production
+// RoundTrip clones the request and uses per-host TLS configs.
 func pinCustomBaseRequest(ctx context.Context, req *http.Request, tr *http.Transport) error {
 	if req == nil || req.URL == nil {
 		return nil

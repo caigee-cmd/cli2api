@@ -4,8 +4,9 @@ runtime: in_process
 auth:
   type: pat
   login: paste
+auth_types: [pat]
 dialect: auto
-native_entries: [chat]
+native_entries: [chat, messages, responses]
 capabilities:
   chat: true
   stream: true

@@ -35,6 +35,8 @@ const (
 	DialectAnthropic  Dialect = "anthropic"
 	DialectResponses  Dialect = "responses"
 	DialectCOSY       Dialect = "cosy"
+	DialectSolo       Dialect = "solo"
+	DialectPrivate    Dialect = "private"
 	DialectAuto       Dialect = "auto"
 )
 
@@ -67,10 +69,14 @@ const (
 
 // Spec is one provider's declarative surface.
 type Spec struct {
-	ID                string           `yaml:"id" json:"id"`
-	Label             string           `yaml:"label" json:"label"`
-	Runtime           RuntimeKind      `yaml:"runtime" json:"runtime"`
-	Auth              AuthBlock        `yaml:"auth" json:"auth"`
+	ID      string      `yaml:"id" json:"id"`
+	Label   string      `yaml:"label" json:"label"`
+	Runtime RuntimeKind `yaml:"runtime" json:"runtime"`
+	Auth    AuthBlock   `yaml:"auth" json:"auth"`
+	// AuthTypes is the complete auth-type set when a provider supports more
+	// than one login method (for example Qoder PAT + legacy OAuth). Auth stays
+	// the primary/backward-compatible block for older custom specs.
+	AuthTypes         []AuthType       `yaml:"auth_types,omitempty" json:"auth_types,omitempty"`
 	Dialect           Dialect          `yaml:"dialect" json:"dialect"`
 	NativeEntries     []string         `yaml:"native_entries" json:"native_entries,omitempty"`
 	Capabilities      Capabilities     `yaml:"capabilities" json:"capabilities"`
@@ -81,6 +87,29 @@ type Spec struct {
 	Quota             QuotaBlock       `yaml:"quota" json:"quota"`
 	ErrorMap          string           `yaml:"error_map" json:"error_map"`
 	CredentialFormats []string         `yaml:"credential_formats" json:"credential_formats"`
+}
+
+// EffectiveAuthTypes returns the declared auth set, falling back to the
+// legacy single auth block for older custom specs.
+func (s Spec) EffectiveAuthTypes() []AuthType {
+	if len(s.AuthTypes) > 0 {
+		return append([]AuthType(nil), s.AuthTypes...)
+	}
+	if s.Auth.Type != "" {
+		return []AuthType{s.Auth.Type}
+	}
+	return nil
+}
+
+// SupportsNativeEntry reports whether the Spec advertises passthrough for a
+// public protocol entry ("chat", "messages", "responses").
+func (s Spec) SupportsNativeEntry(entry string) bool {
+	for _, value := range s.NativeEntries {
+		if value == entry {
+			return true
+		}
+	}
+	return false
 }
 
 type AuthBlock struct {
@@ -134,8 +163,50 @@ func (s Spec) Validate() error {
 	if s.Dialect == "" {
 		return fmt.Errorf("spec.dialect is required")
 	}
+	switch s.Dialect {
+	case DialectOpenAIChat, DialectAnthropic, DialectResponses, DialectCOSY, DialectSolo, DialectPrivate, DialectAuto:
+	default:
+		return fmt.Errorf("spec.dialect %q unknown", s.Dialect)
+	}
+	for _, authType := range s.EffectiveAuthTypes() {
+		switch authType {
+		case AuthNone, AuthOAuth, AuthPAT, AuthNative:
+		default:
+			return fmt.Errorf("spec.auth type %q unknown", authType)
+		}
+	}
+	if len(s.NativeEntries) > 0 {
+		seen := map[string]struct{}{}
+		for _, entry := range s.NativeEntries {
+			switch entry {
+			case "chat", "messages", "responses":
+			default:
+				return fmt.Errorf("spec.native_entries value %q unknown", entry)
+			}
+			if _, dup := seen[entry]; dup {
+				return fmt.Errorf("spec.native_entries value %q duplicated", entry)
+			}
+			seen[entry] = struct{}{}
+		}
+	}
 	if len(s.Regions) == 0 {
 		return fmt.Errorf("spec.regions must be non-empty")
+	}
+	regionIDs := make(map[string]struct{}, len(s.Regions))
+	for _, region := range s.Regions {
+		id := strings.TrimSpace(region.ID)
+		if id == "" {
+			return fmt.Errorf("spec.regions id is required")
+		}
+		if _, dup := regionIDs[id]; dup {
+			return fmt.Errorf("spec.regions id %q duplicated", id)
+		}
+		regionIDs[id] = struct{}{}
+	}
+	if s.DefaultRegion != "" {
+		if _, ok := regionIDs[s.DefaultRegion]; !ok {
+			return fmt.Errorf("spec.default_region %q is not declared in regions", s.DefaultRegion)
+		}
 	}
 	if s.TransformProfile == "" {
 		return fmt.Errorf("spec.transform_profile is required")

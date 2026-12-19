@@ -197,7 +197,7 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 		h.Executor.CommitSession(execution.Context, execution.Request, upstream.Routing, firstNonEmpty(upstream.PoolAccountID, upstream.AccountID))
 		return
 	}
-	if !IsStreamClientDisconnect(relayErr) {
+	if !IsStreamClientDisconnect(relayErr) && stats.FinishReason != "error" {
 		_ = writeAnthropicStreamError(writer, relayErr)
 	}
 	h.observeCompatibilityStreamFailure(r, execution, upstream, relayErr)

@@ -1,6 +1,7 @@
 package console
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -114,9 +115,9 @@ func (h *Handler) HandleAccountImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
-	raw, err := io.ReadAll(r.Body)
+	raw, err := readConsoleBody(w, r, maxConsoleBodyBytes)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeConsoleBodyError(w, err)
 		return
 	}
 	var input control.AccountImportInput
@@ -160,9 +161,9 @@ func (h *Handler) HandleAccountBundleImport(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes))
+	raw, err := readConsoleBody(w, r, maxConsoleBodyBytes)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeConsoleBodyError(w, err)
 		return
 	}
 	var bundle control.AccountBundle
@@ -341,24 +342,26 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var callbackURL, loginMethod, loginStartURL string
-	if action == "login/device" || action == "login/callback" {
-		var input struct {
-			CallbackURL string `json:"callback_url"`
-			LoginMethod string `json:"login_method"`
-			StartURL    string `json:"start_url"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes)).Decode(&input); err != nil && err != io.EOF {
-			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-		callbackURL = input.CallbackURL
-		loginMethod = input.LoginMethod
-		loginStartURL = input.StartURL
-	}
-	body, err := io.ReadAll(r.Body)
+	body, err := readConsoleBody(w, r, maxConsoleBodyBytes)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeConsoleBodyError(w, err)
 		return
+	}
+	if action == "login/device" || action == "login/callback" {
+		if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
+			var input struct {
+				CallbackURL string `json:"callback_url"`
+				LoginMethod string `json:"login_method"`
+				StartURL    string `json:"start_url"`
+			}
+			if err := json.Unmarshal(trimmed, &input); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+			callbackURL = input.CallbackURL
+			loginMethod = input.LoginMethod
+			loginStartURL = input.StartURL
+		}
 	}
 	result, err := h.Control.Accounts.Admin(r.Context(), control.AccountAdminAction{
 		AccountID: accountID, Action: action, Method: r.Method, ContentType: r.Header.Get("Content-Type"), Body: body, CallbackURL: callbackURL, LoginMethod: loginMethod, LoginStartURL: loginStartURL,

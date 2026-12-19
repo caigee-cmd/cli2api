@@ -76,12 +76,10 @@ func assertSpecProtocolSurface(t *testing.T, s providerspec.Spec) {
 	t.Helper()
 	switch s.Dialect {
 	case providerspec.DialectOpenAIChat, providerspec.DialectAnthropic,
-		providerspec.DialectResponses, providerspec.DialectCOSY, providerspec.DialectAuto:
+		providerspec.DialectResponses, providerspec.DialectCOSY,
+		providerspec.DialectSolo, providerspec.DialectPrivate, providerspec.DialectAuto:
 	default:
 		t.Errorf("%s: unknown dialect %q", s.ID, s.Dialect)
-	}
-	if len(s.NativeEntries) == 0 {
-		t.Errorf("%s: native_entries must not be empty", s.ID)
 	}
 	for _, entry := range s.NativeEntries {
 		switch entry {
@@ -95,11 +93,11 @@ func assertSpecProtocolSurface(t *testing.T, s providerspec.Spec) {
 	}
 }
 
-// assertDialectNativeRules encodes the PreferNative* contract at Spec level:
-// public PreferNativeChat/Anthropic/Responses only apply when dialect matches
-// the public wire format and native_entries advertises that entry. Actual
-// PreferNative* also requires a live Native* slot on the Runtime Adapter
-// (covered by providers/adapter_dialect_test.go).
+// assertDialectNativeRules encodes the dialect/native capability contract at
+// Spec level. Passthrough-capable public dialects must advertise their entry;
+// proprietary dialects (COSY/Solo/private) and multi-protocol auto endpoints
+// may advertise none or the entries their raw path actually supports. The
+// runtime adapter parity test verifies the exact Native* slots.
 func assertDialectNativeRules(t *testing.T, s providerspec.Spec) {
 	t.Helper()
 	switch s.Dialect {
@@ -112,12 +110,12 @@ func assertDialectNativeRules(t *testing.T, s providerspec.Spec) {
 			t.Errorf("%s: anthropic dialect should declare native_entries messages", s.ID)
 		}
 	case providerspec.DialectResponses:
-		// Codex uses dialect responses with native_entries [chat] today: the
-		// public /v1/chat path rebuilds into Responses wire. PreferNativeResponses
-		// stays false unless entries include "responses".
-	case providerspec.DialectCOSY, providerspec.DialectAuto:
-		// Proprietary / auto: Spec may list chat as the public entry rebuild
-		// target; PreferNativeChat must stay false at runtime (dialect gate).
+		if !hasNativeEntry(s, "responses") {
+			t.Errorf("%s: responses dialect should declare native_entries responses", s.ID)
+		}
+	case providerspec.DialectCOSY, providerspec.DialectSolo, providerspec.DialectPrivate, providerspec.DialectAuto:
+		// Proprietary / auto: Spec may list chat/messages/responses only when
+		// the runtime adapter exposes the matching Native* slot.
 	}
 }
 

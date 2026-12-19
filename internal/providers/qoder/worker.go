@@ -37,6 +37,30 @@ type WorkerClient struct {
 	AccountID   string
 }
 
+const (
+	// maxWorkerAdminResponseBytes bounds proxied worker admin responses
+	// (login device/status, check-in, rewarm) so a wedged or compromised local
+	// worker cannot pin unbounded memory in the control plane.
+	maxWorkerAdminResponseBytes = 8 << 20
+	// maxWorkerQuotaResponseBytes bounds the worker quota payload decoded into
+	// memory during health/probe refreshes.
+	maxWorkerQuotaResponseBytes = 4 << 20
+)
+
+func readWorkerResponse(body io.Reader, limit int64, label string) ([]byte, error) {
+	if limit <= 0 {
+		limit = 1 << 20
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("%s response exceeds %d bytes", label, limit)
+	}
+	return raw, nil
+}
+
 // TransportError / HTTPStatusError are aliases of the provider-neutral types so
 // existing qoder call sites and errors.As checks keep working.
 type TransportError = providers.TransportError
@@ -148,10 +172,14 @@ func (c WorkerClient) Quota(ctx context.Context, workerURL string, force bool) (
 	if resp.StatusCode >= 300 {
 		return nil, HTTPStatusError{Op: "quota", Status: resp.StatusCode}
 	}
+	body, err := readWorkerResponse(resp.Body, maxWorkerQuotaResponseBytes, "worker quota")
+	if err != nil {
+		return nil, err
+	}
 	var payload struct {
 		Quota *workerQuota `json:"quota"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || payload.Quota == nil {
+	if err := json.Unmarshal(body, &payload); err != nil || payload.Quota == nil {
 		return nil, fmt.Errorf("decode worker quota")
 	}
 	return payload.Quota.snapshot(), nil
@@ -189,7 +217,10 @@ func (c WorkerClient) Admin(ctx context.Context, workerURL, method, path, conten
 		return 0, nil, nil, TransportError{Err: err}
 	}
 	defer resp.Body.Close()
-	responseBody, _ = io.ReadAll(resp.Body)
+	responseBody, err = readWorkerResponse(resp.Body, maxWorkerAdminResponseBytes, "worker admin")
+	if err != nil {
+		return 0, nil, nil, err
+	}
 	return resp.StatusCode, resp.Header.Clone(), responseBody, nil
 }
 

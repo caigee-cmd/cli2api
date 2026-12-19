@@ -1,6 +1,7 @@
 package openaicompat
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 )
@@ -72,5 +73,30 @@ func TestPrepareChatBodyPreservesClientStreamOptions(t *testing.T) {
 	opts, ok := got["stream_options"].(map[string]any)
 	if !ok || opts["include_usage"] != true {
 		t.Fatalf("stream_options not preserved: %#v", got)
+	}
+}
+
+func TestPrepareChatBodyPreservesUnknownNullField(t *testing.T) {
+	raw := []byte(`{
+		"model":"client",
+		"stream":true,
+		"stop":null,
+		"x_vendor_extension":null,
+		"messages":[{"role":"user","content":"hi"}]
+	}`)
+	out, err := PrepareChatBody(raw, "upstream", true)
+	if err != nil {
+		t.Fatalf("PrepareChatBody: %v", err)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, ok := got["stop"]; ok {
+		t.Fatalf("known null sampling field must be omitted: %#v", got)
+	}
+	value, ok := got["x_vendor_extension"]
+	if !ok || string(bytes.TrimSpace(value)) != "null" {
+		t.Fatalf("unknown null field must survive: %#v", got)
 	}
 }

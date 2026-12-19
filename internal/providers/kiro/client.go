@@ -168,6 +168,9 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 }
 
 func (c *Client) proxyFor(ctx context.Context, accountID string) (string, error) {
+	if c.store == nil {
+		return "", nil
+	}
 	if strings.TrimSpace(accountID) != "" {
 		account, err := c.store.Get(ctx, accountID)
 		if err != nil {
@@ -500,7 +503,7 @@ func writeEventStream(body io.ReadCloser, model string, names map[string]string,
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-		Body:       io.NopCloser(pr),
+		Body:       pr,
 	}
 }
 

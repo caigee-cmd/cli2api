@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/caigee-cmd/cli2api/internal/core/transport"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 // Usage-script URLs are operator-configured, but they carry API keys in
@@ -247,7 +247,7 @@ func usageGuardedClient(ctx context.Context, base *http.Client, req *http.Reques
 		return http.DefaultClient, cleanup
 	}
 	client := *base
-	raw := transport.UnwrapRoundTripper(base.Transport)
+	raw := providers.UnwrapTransport(base.Transport)
 	tr, ok := raw.(*http.Transport)
 	var cloned *http.Transport
 	if ok && tr != nil {

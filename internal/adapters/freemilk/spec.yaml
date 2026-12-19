@@ -4,13 +4,14 @@ runtime: in_process
 auth:
   type: oauth
   login: browser
+auth_types: [oauth]
 dialect: openai_chat
 native_entries: [chat]
 capabilities:
   chat: true
   stream: true
   tools: true
-  images: false
+  images: true
   reasoning: true
   model_catalog: true
   usage: true
@@ -20,10 +21,11 @@ capabilities:
   import_export: true
 regions:
   - id: global
-    label: global
+    label: Global
     chat_base: https://ai.milq.ai
-    billing_base: https://ai.milq.ai
-    auth_base: https://ai.milq.ai
+    billing_base: https://api.milq.ai
+    auth_base: https://api.milq.ai
+    default_domain: milq.ai
 default_region: global
 catalog:
   source: api

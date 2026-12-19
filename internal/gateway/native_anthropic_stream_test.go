@@ -2,8 +2,11 @@ package gateway
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/caigee-cmd/cli2api/internal/executor"
 )
 
 func TestRelayNativeAnthropicStreamRestoresToolName(t *testing.T) {
@@ -79,6 +82,67 @@ func TestRelayNativeAnthropicStreamCollectsUsageAndStop(t *testing.T) {
 	}
 	if stats.UsageSource != "upstream" {
 		t.Fatalf("usage source = %q", stats.UsageSource)
+	}
+}
+
+func TestRelayNativeAnthropicStreamErrorFrameIsCompleteAndTerminal(t *testing.T) {
+	input := "event: error\n" +
+		`data: {"type":"error","error":{"type":"overloaded_error","message":"try later"}}` + "\n\n"
+	var out bytes.Buffer
+	stats, err := relayNativeAnthropicStream(&out, strings.NewReader(input), nil)
+	if err == nil {
+		t.Fatal("expected error frame to return a classified error")
+	}
+	if stats.FinishReason != "error" {
+		t.Fatalf("finish reason = %q, want error", stats.FinishReason)
+	}
+	if out.String() != input {
+		t.Fatalf("error frame must be relayed verbatim including its blank line:\n got %q\nwant %q", out.String(), input)
+	}
+	var execErr *executor.ExecutionError
+	if !errors.As(err, &execErr) || execErr.Classified.Code == "" {
+		t.Fatalf("error must be a classified ExecutionError, got %v", err)
+	}
+}
+
+func TestRelayNativeAnthropicStreamClassifiesSpacedTypeErrorWithoutEventName(t *testing.T) {
+	input := `data: {"type" : "error", "error": {"type": "rate_limit_error", "message": "slow down"}}` + "\n\n"
+	var out bytes.Buffer
+	stats, err := relayNativeAnthropicStream(&out, strings.NewReader(input), nil)
+	if err == nil {
+		t.Fatal("expected spaced type:error frame to be classified as an error")
+	}
+	if stats.FinishReason != "error" {
+		t.Fatalf("finish reason = %q, want error", stats.FinishReason)
+	}
+	if out.String() != input {
+		t.Fatalf("error frame must be relayed verbatim:\n got %q\nwant %q", out.String(), input)
+	}
+	var execErr *executor.ExecutionError
+	if !errors.As(err, &execErr) || execErr.Classified.Kind != "rate_limit" {
+		t.Fatalf("error = %v, want classified rate_limit", err)
+	}
+}
+
+func TestRelayNativeAnthropicStreamIncompleteWithoutMessageStop(t *testing.T) {
+	input := "event: message_start\n" +
+		`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[]}}` + "\n\n" +
+		"event: content_block_delta\n" +
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}` + "\n\n"
+	var out bytes.Buffer
+	stats, err := relayNativeAnthropicStream(&out, strings.NewReader(input), nil)
+	if err == nil {
+		t.Fatal("expected incomplete stream error without message_stop")
+	}
+	var execErr *executor.ExecutionError
+	if !errors.As(err, &execErr) || execErr.Classified.Code != "upstream_stream_incomplete" {
+		t.Fatalf("error = %v, want upstream_stream_incomplete", err)
+	}
+	if stats.SawDone {
+		t.Fatal("incomplete stream must not report SawDone")
+	}
+	if out.String() != input {
+		t.Fatalf("partial frames must still be relayed verbatim:\n%s", out.String())
 	}
 }
 

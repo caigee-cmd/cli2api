@@ -74,10 +74,9 @@ func (c *Client) Adapter() providers.Adapter {
 		Classifier:          classifier{},
 		ImportExport:        c,
 		Prober:              c,
-		UpstreamDialect:     providers.DialectOpenAIChat,
-		NativeEntries:       []providers.NativeEntry{providers.NativeEntryChat},
-		NativeChat:          c,
-		NativeChatNonStream: c,
+		UpstreamDialect: providers.DialectOpenAIChat,
+		NativeEntries:   []providers.NativeEntry{providers.NativeEntryChat},
+		NativeChat:      c,
 	}
 }
 

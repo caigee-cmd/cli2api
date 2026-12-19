@@ -4,13 +4,14 @@ runtime: in_process
 auth:
   type: oauth
   login: browser
+auth_types: [oauth]
 dialect: openai_chat
 native_entries: [chat]
 capabilities:
   chat: true
   stream: true
   tools: true
-  images: false
+  images: true
   reasoning: true
   model_catalog: true
   usage: true
@@ -20,10 +21,11 @@ capabilities:
   import_export: true
 regions:
   - id: cn-north-4
-    label: cn-north-4
+    label: CN
     chat_base: https://snap-access.cn-north-4.myhuaweicloud.com
     billing_base: https://snap-access.cn-north-4.myhuaweicloud.com
-    auth_base: https://snap-access.cn-north-4.myhuaweicloud.com
+    auth_base: https://codearts.huaweicloud.com
+    default_domain: huaweicloud.com
 default_region: cn-north-4
 catalog:
   source: api

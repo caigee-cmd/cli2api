@@ -122,6 +122,31 @@ func TestClassifyRateLimitHonorsRetryAfter(t *testing.T) {
 	}
 }
 
+func TestClassifyResponsesFailedEventUsesNestedError(t *testing.T) {
+	body := `{"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"rate_limit_exceeded","message":"slow down"}}}`
+	got := Classify(0, body, "", "", "")
+	if got.Kind != KindRateLimit || got.Status != http.StatusTooManyRequests || got.Code != "rate_limit_exceeded" || !got.Failover {
+		t.Fatalf("rate-limited response.failed = %+v", got)
+	}
+
+	invalid := Classify(0, `{"type":"response.failed","response":{"error":{"code":"invalid_request_error","message":"bad input"}}}`, "", "", "")
+	if invalid.Kind != KindInvalidRequest || invalid.Status != http.StatusBadRequest || invalid.Failover {
+		t.Fatalf("invalid response.failed = %+v", invalid)
+	}
+
+	classified := ClassifyError(&translate.ResponsesStreamFailure{Body: body})
+	if classified.Kind != KindRateLimit || classified.Code != "rate_limit_exceeded" || classified.Status != http.StatusTooManyRequests {
+		t.Fatalf("typed ResponsesStreamFailure = %+v", classified)
+	}
+}
+
+func TestClassifyErrorResponsesIncompleteDoesNotCoolAccount(t *testing.T) {
+	got := ClassifyError(translate.ErrResponsesIncomplete)
+	if got.Kind != KindUnavailable || got.Code != "upstream_stream_incomplete" || got.Status != http.StatusBadGateway || !got.Failover || got.Cooldown != 0 {
+		t.Fatalf("Responses incomplete classified = %+v", got)
+	}
+}
+
 func TestClassifyErrorDoesNotCoolKiroServerToolRejection(t *testing.T) {
 	got := ClassifyError(&providers.Error{
 		Kind:    KindInvalidRequest,

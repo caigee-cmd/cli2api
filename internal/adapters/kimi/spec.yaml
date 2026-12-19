@@ -4,13 +4,14 @@ runtime: in_process
 auth:
   type: oauth
   login: browser
+auth_types: [oauth]
 dialect: openai_chat
 native_entries: [chat]
 capabilities:
   chat: true
   stream: true
   tools: true
-  images: false
+  images: true
   reasoning: true
   model_catalog: true
   usage: true
@@ -20,10 +21,11 @@ capabilities:
   import_export: true
 regions:
   - id: cn
-    label: cn
+    label: CN
     chat_base: https://api.kimi.com/coding/v1
-    billing_base: https://api.kimi.com/coding/v1
-    auth_base: https://api.kimi.com/coding/v1
+    billing_base: https://www.kimi.com
+    auth_base: https://auth.kimi.com
+    default_domain: kimi.com
 default_region: cn
 catalog:
   source: api

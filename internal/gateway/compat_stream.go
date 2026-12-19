@@ -72,6 +72,7 @@ func relayOpenAIClientStream(w http.ResponseWriter, upstream executor.StreamResu
 				_ = pw.CloseWithError(err)
 			}
 		}()
+		defer pr.Close()
 		return RelayOpenAIStreamWithToolNames(w, pr, toolNames)
 	case translate.StreamHopResponsesToOpenAI:
 		pr, pw := io.Pipe()
@@ -81,6 +82,7 @@ func relayOpenAIClientStream(w http.ResponseWriter, upstream executor.StreamResu
 				_ = pw.CloseWithError(err)
 			}
 		}()
+		defer pr.Close()
 		return RelayOpenAIStreamWithToolNames(w, pr, toolNames)
 	default:
 		return RelayOpenAIStreamWithToolNames(w, body, toolNames)
@@ -101,39 +103,86 @@ func relayOpenAIClientStream(w http.ResponseWriter, upstream executor.StreamResu
 func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]string) (StreamRelayStats, error) {
 	stats := StreamRelayStats{}
 	scanner := bufio.NewScanner(src)
-	scanner.Buffer(make([]byte, 64*1024), 2<<20)
+	scanner.Buffer(make([]byte, 64*1024), maxSSELineSize)
+	eventName := ""
+	var frameErr error
 	for scanner.Scan() {
-		line := scanner.Text()
+		line := strings.TrimSuffix(scanner.Text(), "\r")
 		stats.BytesRead += int64(len(line) + 1)
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		}
 		if strings.HasPrefix(line, "data:") {
 			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 			if payload != "" && payload != "[DONE]" {
 				stats.SSEEventCount++
-				if stats.FirstTokenAt == nil && strings.Contains(payload, "content_block_delta") {
-					now := time.Now()
-					stats.FirstTokenAt = &now
-				}
-				if anthropicFrameNeedsObservation(payload) {
-					observeAnthropicStreamFrame(payload, &stats)
-				}
-				if len(names) > 0 && frameMentionsChatToolName(payload, names) {
-					var event map[string]any
-					if json.Unmarshal([]byte(payload), &event) == nil && restoreAnthropicEventNames(event, names) {
-						if encoded, err := json.Marshal(event); err == nil {
-							line = "data: " + string(encoded)
+				if anthropicFrameLooksLikeError(eventName, payload) {
+					// Relay the upstream error frame verbatim (including its
+					// terminating blank line) and stop before any trailing
+					// frames. The handler suppresses a second synthesized error
+					// event once FinishReason is "error".
+					stats.FinishReason = "error"
+					if classified := classifyStreamSSEError(eventName, payload); classified != nil {
+						frameErr = classified
+					} else {
+						frameErr = executor.ClassifyUpstreamBody(0, payload)
+					}
+				} else {
+					if stats.FirstTokenAt == nil && strings.Contains(payload, "content_block_delta") {
+						now := time.Now()
+						stats.FirstTokenAt = &now
+					}
+					if anthropicFrameNeedsObservation(payload) {
+						observeAnthropicStreamFrame(payload, &stats)
+					}
+					if len(names) > 0 && frameMentionsChatToolName(payload, names) {
+						var event map[string]any
+						if json.Unmarshal([]byte(payload), &event) == nil && restoreAnthropicEventNames(event, names) {
+							if encoded, err := json.Marshal(event); err == nil {
+								line = "data: " + string(encoded)
+							}
 						}
 					}
 				}
 			}
 		}
 		if _, err := io.WriteString(dst, line+"\n"); err != nil {
-			return stats, err
+			return stats, newStreamWriteError(err)
+		}
+		if line == "" {
+			eventName = ""
+			if frameErr != nil {
+				return stats, frameErr
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return stats, err
+		return stats, executor.StreamReadError(err)
+	}
+	if frameErr != nil {
+		return stats, frameErr
+	}
+	if !stats.SawDone {
+		return stats, executor.StreamIncompleteError()
 	}
 	return stats, nil
+}
+
+// anthropicFrameLooksLikeError is a cheap gate for native Anthropic error
+// frames. Most content deltas never allocate or unmarshal; only an explicit
+// event: error or a JSON object whose type is error enters classification.
+func anthropicFrameLooksLikeError(eventName, payload string) bool {
+	if strings.EqualFold(strings.TrimSpace(eventName), "error") {
+		return true
+	}
+	trimmed := strings.TrimSpace(payload)
+	if !strings.HasPrefix(trimmed, "{") || !strings.Contains(trimmed, `"error"`) {
+		return false
+	}
+	var frame struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal([]byte(trimmed), &frame) == nil && strings.EqualFold(strings.TrimSpace(frame.Type), "error")
 }
 
 type anthropicSSEUsage struct {

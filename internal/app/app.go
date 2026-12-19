@@ -239,11 +239,23 @@ func (a *App) Close() error {
 	if a.bgCancel != nil {
 		a.bgCancel()
 	}
+	if a.Control != nil && a.Control.Catalog != nil {
+		// Cancel and wait for console-triggered L0 fills before manager/store
+		// teardown; request-triggered background loops are waited below.
+		a.Control.Catalog.Stop()
+	}
+	// Wait for app-owned loops before Manager.Close tears down worker
+	// processes and persistence, matching the lifecycle contract.
+	a.bgWG.Wait()
+	if a.Update != nil {
+		// Cancel and wait for background update jobs so no backup or agent
+		// request touches SQLite/HTTP after the store closes.
+		a.Update.Close()
+	}
 	var managerErr error
 	if a.Manager != nil {
 		managerErr = a.Manager.Close()
 	}
-	a.bgWG.Wait()
 	if a.Recorder != nil {
 		a.Recorder.Close()
 	}

@@ -579,4 +579,13 @@ type responseBody struct {
 	closer io.Closer
 }
 
-func (r *responseBody) Close() error { return r.closer.Close() }
+func (r *responseBody) Close() error {
+	var first error
+	if closer, ok := r.Reader.(io.Closer); ok {
+		first = closer.Close()
+	}
+	if err := r.closer.Close(); first == nil {
+		first = err
+	}
+	return first
+}

@@ -3,11 +3,15 @@ package providers
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/caigee-cmd/cli2api/internal/core/tracectx"
 )
 
 func TestCloudDialGuardPinsUnderHTTPProxy(t *testing.T) {
@@ -63,7 +67,7 @@ func TestCloudDialGuardRejectsLoopbackAndPrivateDial(t *testing.T) {
 	}
 	base := &http.Client{Transport: &http.Transport{Proxy: noProxy, DialContext: prev}}
 	guarded := WithCloudDialGuard(base)
-	tr, ok := guarded.Transport.(*http.Transport)
+	tr, ok := UnwrapTransport(guarded.Transport).(*http.Transport)
 	if !ok {
 		t.Fatalf("transport type = %T", guarded.Transport)
 	}
@@ -118,7 +122,7 @@ func TestCloudDialGuardAllowsSOCKSHostnameDial(t *testing.T) {
 	// SOCKS-shaped transport: Proxy nil + custom DialContext (hostnames).
 	base := &http.Client{Transport: &http.Transport{Proxy: nil, DialContext: prev}}
 	guarded := WithCloudDialGuard(base)
-	tr, ok := guarded.Transport.(*http.Transport)
+	tr, ok := UnwrapTransport(guarded.Transport).(*http.Transport)
 	if !ok {
 		t.Fatalf("transport type = %T, want *http.Transport for SOCKS path", guarded.Transport)
 	}
@@ -144,7 +148,7 @@ func TestCloudDialGuardRejectsHostnameResolvingToLinkLocal(t *testing.T) {
 	}
 	base := &http.Client{Transport: &http.Transport{Proxy: nil, DialContext: prev}}
 	guarded := WithCloudDialGuard(base)
-	tr := guarded.Transport.(*http.Transport)
+	tr := UnwrapTransport(guarded.Transport).(*http.Transport)
 	if _, err := tr.DialContext(context.Background(), "tcp", "evil.example:443"); err == nil || !strings.Contains(err.Error(), "blocked") {
 		t.Fatalf("dial error = %v, want blocked", err)
 	}
@@ -186,5 +190,54 @@ func TestCloudDialGuardAllowsLoopbackHTTPProxyDial(t *testing.T) {
 	}
 	if err := pinCloudRequest(context.Background(), req, rt.base); err == nil || !strings.Contains(err.Error(), "blocked") {
 		t.Fatalf("pin error = %v, want blocked metadata", err)
+	}
+}
+
+func TestCloudDialGuardReusesTransportAndInjectsTrace(t *testing.T) {
+	prevExempt := CloudDialGuardExempt.Load()
+	CloudDialGuardExempt.Store(false)
+	t.Cleanup(func() { CloudDialGuardExempt.Store(prevExempt) })
+	prevLookup := cloudLookupIPAddr
+	t.Cleanup(func() { cloudLookupIPAddr = prevLookup })
+	cloudLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}}, nil
+	}
+
+	var gotHost, gotTrace string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		gotTrace = r.Header.Get("traceparent")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	first := ApplyCloudDialGuard(base)
+	second := ApplyCloudDialGuard(base)
+	if first.Transport == nil || first.Transport != second.Transport {
+		t.Fatal("cloud guarded transport was cloned per call instead of reused")
+	}
+	ctx, trace := tracectx.WithRequest(context.Background(), "")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://api.example.com/v1/models", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := first.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if req.URL.Host != "api.example.com" {
+		t.Fatalf("caller request URL was mutated: %q", req.URL.Host)
+	}
+	if gotHost != "api.example.com" {
+		t.Fatalf("proxy Host = %q, want api.example.com", gotHost)
+	}
+	if !strings.HasPrefix(gotTrace, "00-"+trace.TraceID+"-") {
+		t.Fatalf("outbound traceparent = %q, want trace %s", gotTrace, trace.TraceID)
 	}
 }

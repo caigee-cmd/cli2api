@@ -1544,7 +1544,9 @@ func rewriteUpstreamSSE(resp *http.Response, model string, names ...map[string]s
 	closeUpstream := sync.OnceValue(resp.Body.Close)
 	go func() {
 		defer func() { _ = closeUpstream() }()
-		err := writeOpenAIChunks(pw, recoverToolTagStream(resp.Body, names...), model)
+		recovered := recoverToolTagStream(resp.Body, names...)
+		defer recovered.Close()
+		err := writeOpenAIChunks(pw, recovered, model)
 		_ = pw.CloseWithError(err)
 	}()
 	headers := resp.Header.Clone()

@@ -5,19 +5,29 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 )
 
-const apiKeyEncryptionSecret = "api_key_encryption_key"
+const (
+	apiKeyEncryptionSecret = "api_key_encryption_key"
+	// apiKeyTouchInterval coalesces last_used_at writes. The timestamp is a
+	// console display field; writing SQLite on every request would serialize
+	// all named-key traffic behind the single SQLite writer connection.
+	apiKeyTouchInterval = 30 * time.Second
+)
 
 type Keys struct {
 	store accounts.AccountStore
 
 	mu        sync.Mutex
 	cipherKey string
+
+	touchMu   sync.Mutex
+	lastTouch map[string]time.Time
 }
 
 func NewKeys(store accounts.AccountStore) *Keys {
@@ -150,7 +160,14 @@ func (k *Keys) Update(ctx context.Context, id string, input accounts.UpdateAPIKe
 }
 
 func (k *Keys) Delete(ctx context.Context, id string) error {
-	return k.store.DeleteAPIKey(ctx, id)
+	id = strings.TrimSpace(id)
+	if err := k.store.DeleteAPIKey(ctx, id); err != nil {
+		return err
+	}
+	k.touchMu.Lock()
+	delete(k.lastTouch, id)
+	k.touchMu.Unlock()
+	return nil
 }
 
 func (k *Keys) SetConsoleSecret(ctx context.Context, secretName, secret string) error {
@@ -158,5 +175,31 @@ func (k *Keys) SetConsoleSecret(ctx context.Context, secretName, secret string) 
 }
 
 func (k *Keys) Touch(ctx context.Context, id string) error {
-	return k.store.TouchAPIKey(ctx, id)
+	if k == nil || k.store == nil {
+		return nil
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	now := time.Now()
+	k.touchMu.Lock()
+	if k.lastTouch == nil {
+		k.lastTouch = map[string]time.Time{}
+	}
+	if last, ok := k.lastTouch[id]; ok && now.Sub(last) < apiKeyTouchInterval {
+		k.touchMu.Unlock()
+		return nil
+	}
+	k.lastTouch[id] = now
+	k.touchMu.Unlock()
+	if err := k.store.TouchAPIKey(ctx, id); err != nil {
+		k.touchMu.Lock()
+		if current, ok := k.lastTouch[id]; ok && current.Equal(now) {
+			delete(k.lastTouch, id)
+		}
+		k.touchMu.Unlock()
+		return err
+	}
+	return nil
 }

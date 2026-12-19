@@ -24,7 +24,7 @@ func writeOpenAIStream(body io.ReadCloser, model string, names map[string]string
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-		Body:       io.NopCloser(pr),
+		Body:       pr,
 	}
 }
 

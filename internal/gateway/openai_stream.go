@@ -76,7 +76,9 @@ func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolN
 				return err
 			}
 			frame = nil
-			return nil
+			// One terminal error is enough; stop before relaying any trailing
+			// frames as if the stream had recovered.
+			return classifiedErr
 		}
 		// Each data line is handled on its own: upstreams differ on whether they
 		// put one JSON payload per line, and a frame may bundle content, usage and

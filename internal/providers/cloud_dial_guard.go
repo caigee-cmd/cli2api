@@ -8,14 +8,20 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/core/tracectx"
 	"github.com/caigee-cmd/cli2api/internal/core/transport"
 )
 
-const cloudDialDNSLookupLimit = 5 * time.Second
+const (
+	cloudDialDNSLookupLimit = 5 * time.Second
+	maxCachedCloudGuards    = 64
+	maxCloudPinHosts        = 64
+)
 
 // cloudLookupIPAddr resolves hostnames for dial/CONNECT checks. Tests replace it.
 var cloudLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
@@ -54,14 +60,77 @@ func WithCloudDialGuard(base *http.Client) *http.Client {
 	if !ok || tr == nil {
 		return &client
 	}
-	cloned := tr.Clone()
-	// HTTP(S) forward proxies dial the proxy hop, not the upstream. Destination
-	// SSRF is enforced by CONNECT IP-pin; do not wrap DialContext or a local
-	// proxy like 127.0.0.1:7890 is mis-classified as a blocked cloud destination.
-	if usesHTTPForwardProxy(cloned.Proxy) {
-		client.Transport = &cloudPinningRT{base: cloned}
-		return &client
+	// Guarded transports are cached per underlying transport so production
+	// requests reuse connections instead of cloning a fresh pool on every
+	// call. The guard injects W3C traceparent itself because it wraps the
+	// transport after the trace decorator was unwrapped.
+	client.Transport = cloudGuards.get(tr)
+	return &client
+}
+
+type cloudGuardedRT struct {
+	base *http.Transport
+}
+
+func (g *cloudGuardedRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	if g == nil || g.base == nil {
+		return nil, fmt.Errorf("cloud dial transport is nil")
 	}
+	return g.base.RoundTrip(tracectx.InjectHTTP(req))
+}
+
+func (g *cloudGuardedRT) CloseIdleConnections() {
+	if g != nil && g.base != nil {
+		g.base.CloseIdleConnections()
+	}
+}
+
+func (g *cloudGuardedRT) UnwrapRoundTripper() http.RoundTripper {
+	if g == nil {
+		return nil
+	}
+	return g.base
+}
+
+type cloudGuardCache struct {
+	mu      sync.Mutex
+	entries map[*http.Transport]http.RoundTripper
+	order   []*http.Transport
+}
+
+var cloudGuards = &cloudGuardCache{entries: map[*http.Transport]http.RoundTripper{}}
+
+func (c *cloudGuardCache) get(base *http.Transport) http.RoundTripper {
+	if base == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if rt, ok := c.entries[base]; ok {
+		return rt
+	}
+	var rt http.RoundTripper
+	if usesHTTPForwardProxy(base.Proxy) {
+		rt = &cloudPinningRT{base: base, hosts: map[string]*http.Transport{}}
+	} else {
+		rt = &cloudGuardedRT{base: buildDirectCloudTransport(base)}
+	}
+	if len(c.entries) >= maxCachedCloudGuards && len(c.order) > 0 {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		oldRT := c.entries[oldest]
+		delete(c.entries, oldest)
+		if closer, ok := oldRT.(interface{ CloseIdleConnections() }); ok {
+			closer.CloseIdleConnections()
+		}
+	}
+	c.entries[base] = rt
+	c.order = append(c.order, base)
+	return rt
+}
+
+func buildDirectCloudTransport(base *http.Transport) *http.Transport {
+	cloned := base.Clone()
 	prevDial := cloned.DialContext
 	if prevDial != nil {
 		cloned.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -72,16 +141,15 @@ func WithCloudDialGuard(base *http.Client) *http.Client {
 			}
 			return prevDial(ctx, network, address)
 		}
-	} else {
-		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-		dialer.Control = func(_, address string, _ syscall.RawConn) error {
-			// Control runs after the dialer resolved the host to an IP.
-			return checkCloudDialAddress(address)
-		}
-		cloned.DialContext = dialer.DialContext
+		return cloned
 	}
-	client.Transport = cloned
-	return &client
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	dialer.Control = func(_, address string, _ syscall.RawConn) error {
+		// Control runs after the dialer resolved the host to an IP.
+		return checkCloudDialAddress(address)
+	}
+	cloned.DialContext = dialer.DialContext
+	return cloned
 }
 
 func usesHTTPForwardProxy(proxy func(*http.Request) (*url.URL, error)) bool {
@@ -97,19 +165,112 @@ func usesHTTPForwardProxy(proxy func(*http.Request) (*url.URL, error)) bool {
 }
 
 type cloudPinningRT struct {
-	base *http.Transport
+	base      *http.Transport
+	mu        sync.Mutex
+	hosts     map[string]*http.Transport
+	hostOrder []string
+}
+
+func (p *cloudPinningRT) UnwrapRoundTripper() http.RoundTripper {
+	if p == nil {
+		return nil
+	}
+	return p.base
+}
+
+func (p *cloudPinningRT) CloseIdleConnections() {
+	if p == nil {
+		return
+	}
+	if p.base != nil {
+		p.base.CloseIdleConnections()
+	}
+	p.mu.Lock()
+	hosts := make([]*http.Transport, 0, len(p.hosts))
+	for _, tr := range p.hosts {
+		hosts = append(hosts, tr)
+	}
+	p.mu.Unlock()
+	for _, tr := range hosts {
+		tr.CloseIdleConnections()
+	}
+}
+
+func (p *cloudPinningRT) transportFor(scheme, hostname string) *http.Transport {
+	if !strings.EqualFold(scheme, "https") {
+		return p.base
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if tr := p.hosts[hostname]; tr != nil {
+		return tr
+	}
+	tr := p.base.Clone()
+	cfg := tr.TLSClientConfig
+	if cfg == nil {
+		cfg = &tls.Config{}
+	} else {
+		cfg = cfg.Clone()
+	}
+	cfg.ServerName = hostname
+	tr.TLSClientConfig = cfg
+	if p.hosts == nil {
+		p.hosts = map[string]*http.Transport{}
+	}
+	if len(p.hostOrder) >= maxCloudPinHosts {
+		oldest := p.hostOrder[0]
+		p.hostOrder = p.hostOrder[1:]
+		if old := p.hosts[oldest]; old != nil {
+			old.CloseIdleConnections()
+			delete(p.hosts, oldest)
+		}
+	}
+	p.hosts[hostname] = tr
+	p.hostOrder = append(p.hostOrder, hostname)
+	return tr
 }
 
 func (p *cloudPinningRT) RoundTrip(req *http.Request) (*http.Response, error) {
 	if p == nil || p.base == nil {
 		return nil, fmt.Errorf("cloud dial transport is nil")
 	}
-	if err := pinCloudRequest(req.Context(), req, p.base); err != nil {
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("cloud request is nil")
+	}
+	hostname := req.URL.Hostname()
+	if hostname == "" {
+		return nil, fmt.Errorf("cloud endpoint host is required")
+	}
+	ip, err := pickCloudDialIP(req.Context(), hostname)
+	if err != nil {
 		return nil, err
 	}
-	return p.base.RoundTrip(req)
+	port := req.URL.Port()
+	if port == "" {
+		if strings.EqualFold(req.URL.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	// Never mutate the caller's request: concurrent retries may share it, and
+	// each per-host transport carries its own TLS ServerName so SNI cannot race.
+	cloned := req.Clone(req.Context())
+	if cloned.Host == "" {
+		if req.URL.Port() == "" {
+			cloned.Host = hostname
+		} else {
+			cloned.Host = net.JoinHostPort(hostname, req.URL.Port())
+		}
+	}
+	cloned.URL.Host = net.JoinHostPort(ip.String(), port)
+	cloned = tracectx.InjectHTTP(cloned)
+	return p.transportFor(req.URL.Scheme, hostname).RoundTrip(cloned)
 }
 
+// pinCloudRequest is retained for unit tests that verify the pinning rule in
+// isolation. Production uses cloudPinningRT.RoundTrip, which clones the
+// request and uses a per-host TLS config instead of mutating shared state.
 func pinCloudRequest(ctx context.Context, req *http.Request, tr *http.Transport) error {
 	if req == nil || req.URL == nil {
 		return nil

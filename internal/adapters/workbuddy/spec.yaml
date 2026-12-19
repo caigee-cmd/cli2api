@@ -4,6 +4,7 @@ runtime: in_process
 auth:
   type: oauth
   login: browser
+auth_types: [none, oauth]
 dialect: openai_chat
 native_entries: [chat]
 capabilities:

@@ -19,27 +19,6 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	return c.chatRaw(ctx, accountID, raw, req, options, true)
 }
 
-// ChatNonStreamRaw relays with stream=false and returns upstream JSON.
-func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options providers.RequestOptions) (json.RawMessage, providers.ResolvedChat, error) {
-	resp, resolved, err := c.chatRaw(ctx, accountID, raw, req, options, false)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	trimmed := strings.TrimSpace(string(body))
-	if strings.HasPrefix(trimmed, "event:") || strings.HasPrefix(trimmed, "data:") {
-		return nil, providers.ResolvedChat{}, fmt.Errorf("freemilk returned a stream for a non-stream request")
-	}
-	if len(trimmed) == 0 || !json.Valid([]byte(trimmed)) {
-		return nil, providers.ResolvedChat{}, fmt.Errorf("freemilk returned invalid JSON")
-	}
-	return json.RawMessage(body), resolved, nil
-}
-
 func (c *Client) chatRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options providers.RequestOptions, stream bool) (*http.Response, providers.ResolvedChat, error) {
 	credential, err := c.credential(ctx, accountID)
 	if err != nil {

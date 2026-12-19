@@ -546,6 +546,21 @@ func (e ChatExecutor) pick(requestID, prefer, providerFilter, regionFilter, publ
 		// clean Retry-After. This must precede the model_not_available
 		// check: saturated means the model IS served, just at capacity.
 		if e.Pool.LenRoute(query) > 0 {
+			// A known pin whose account cannot serve this model is a model
+			// availability failure for that pin, not pool capacity. Returning
+			// 429 here would make clients retry a request that can never
+			// succeed while the pinned account lacks the model.
+			if query.PreferAccount != "" {
+				if pinned, ok := e.Pool.ByID(query.PreferAccount); ok &&
+					routeModel(query.PublicModel) != "" &&
+					!itemCouldServeModel(pinned, effectiveModel(pinned, query)) {
+					return Item{}, NewExecutionError(Classified{
+						Kind: accounts.KindModelNotAvailable, Status: http.StatusBadRequest,
+						Code: "model_not_available", Type: "invalid_request_error", Failover: false,
+						Message: fmt.Sprintf("model_not_available: %s is not available on pinned account %s", publicModel, query.PreferAccount),
+					}, nil)
+				}
+			}
 			return Item{}, NewExecutionError(Classified{
 				Kind: accounts.KindRateLimit, Status: 429, Code: "rate_limit",
 				Type: "api_error", Message: "all accounts at capacity",

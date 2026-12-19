@@ -129,11 +129,21 @@ func TestScheduleNextOpenSkipsClosedWeekdays(t *testing.T) {
 	}
 }
 
+func TestScheduleNextOpenFullDayUsesMidnight(t *testing.T) {
+	loc := time.Local
+	saturday := time.Date(2026, 3, 14, 10, 0, 0, 0, loc) // Sat
+	next := ScheduleNextOpen(AvailabilitySchedule{Start: "09:00", End: "09:00", Days: "1,2,3,4,5"}, saturday)
+	want := time.Date(2026, 3, 16, 0, 0, 0, 0, loc) // Mon midnight
+	if !next.Equal(want) {
+		t.Fatalf("next=%v want %v", next, want)
+	}
+}
+
 func TestScheduleAvailableAtOvernightWeekdays(t *testing.T) {
 	loc := time.Local
 	// Mon–Fri night shift 22:00–06:00: Saturday 03:00 is still Friday's window.
 	s := AvailabilitySchedule{Start: "22:00", End: "06:00", Days: "1,2,3,4,5"}
-	fridayNight := time.Date(2026, 3, 13, 23, 0, 0, 0, loc) // Fri
+	fridayNight := time.Date(2026, 3, 13, 23, 0, 0, 0, loc)    // Fri
 	saturdayMorning := time.Date(2026, 3, 14, 3, 0, 0, 0, loc) // Sat
 	saturdayMidday := time.Date(2026, 3, 14, 12, 0, 0, 0, loc)
 	sundayMorning := time.Date(2026, 3, 15, 3, 0, 0, 0, loc) // Sun — Saturday was not allowed

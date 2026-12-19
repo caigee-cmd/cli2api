@@ -61,10 +61,11 @@ func TestCustomBaseDialGuardWrapsExistingDialContext(t *testing.T) {
 	}
 	base := &http.Client{Transport: &http.Transport{Proxy: noProxy, DialContext: prev}}
 	guarded := withCustomBaseDialGuard(base)
-	tr, ok := guarded.Transport.(*http.Transport)
+	wrapped, ok := guarded.Transport.(*customBaseGuardedRT)
 	if !ok {
 		t.Fatalf("transport type = %T", guarded.Transport)
 	}
+	tr := wrapped.base
 	if _, err := tr.DialContext(context.Background(), "tcp", "169.254.169.254:80"); err == nil || !strings.Contains(err.Error(), "blocked") {
 		t.Fatalf("dial error = %v, want blocked", err)
 	}
@@ -119,11 +120,11 @@ func TestCustomBaseDialGuardAllowsSOCKSHostnameDial(t *testing.T) {
 	}
 	base := &http.Client{Transport: &http.Transport{Proxy: nil, DialContext: prev}}
 	guarded := withCustomBaseDialGuard(base)
-	tr, ok := guarded.Transport.(*http.Transport)
+	tr, ok := guarded.Transport.(*customBaseGuardedRT)
 	if !ok {
-		t.Fatalf("transport type = %T, want *http.Transport for SOCKS path", guarded.Transport)
+		t.Fatalf("transport type = %T, want guarded transport for SOCKS path", guarded.Transport)
 	}
-	if _, err := tr.DialContext(context.Background(), "tcp", "api.example.com:443"); err == nil || !strings.Contains(err.Error(), "upstream dial") {
+	if _, err := tr.base.DialContext(context.Background(), "tcp", "api.example.com:443"); err == nil || !strings.Contains(err.Error(), "upstream dial") {
 		t.Fatalf("dial error = %v, want wrapped upstream dial", err)
 	}
 	if prevCalls != 1 || sawAddress != "api.example.com:443" {
@@ -145,7 +146,7 @@ func TestCustomBaseDialGuardAllowsSOCKSHostnameToLAN(t *testing.T) {
 	}
 	base := &http.Client{Transport: &http.Transport{Proxy: nil, DialContext: prev}}
 	guarded := withCustomBaseDialGuard(base)
-	tr := guarded.Transport.(*http.Transport)
+	tr := guarded.Transport.(*customBaseGuardedRT).base
 	if _, err := tr.DialContext(context.Background(), "tcp", "ollama.lan:11434"); err == nil || !strings.Contains(err.Error(), "upstream dial") {
 		t.Fatalf("dial error = %v, want LAN hostname allowed", err)
 	}
@@ -168,7 +169,7 @@ func TestCustomBaseDialGuardRejectsHostnameResolvingToLinkLocal(t *testing.T) {
 	}
 	base := &http.Client{Transport: &http.Transport{Proxy: nil, DialContext: prev}}
 	guarded := withCustomBaseDialGuard(base)
-	tr := guarded.Transport.(*http.Transport)
+	tr := guarded.Transport.(*customBaseGuardedRT).base
 	if _, err := tr.DialContext(context.Background(), "tcp", "evil.example:443"); err == nil || !strings.Contains(err.Error(), "blocked") {
 		t.Fatalf("dial error = %v, want blocked", err)
 	}

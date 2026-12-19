@@ -17,7 +17,7 @@ and the maintainer release workflow.
 
 ## Requirements
 
-Go `1.25.6+`, Node.js `22+`, npm, and Docker for container development.
+Go `1.26+`, Node.js `22+`, npm, and Docker for container development.
 
 ## Validate
 

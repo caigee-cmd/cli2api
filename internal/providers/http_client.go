@@ -19,10 +19,21 @@ func sharedHTTPTransport() http.RoundTripper {
 	return transport.SharedRoundTripper()
 }
 
-// UnwrapTransport exposes the concrete egress transport behind the trace
-// decorator for diagnostics and transport-level tests.
+// UnwrapTransport exposes the concrete egress transport behind the trace and
+// dial-guard decorators for diagnostics and transport-level tests.
 func UnwrapTransport(rt http.RoundTripper) http.RoundTripper {
-	return transport.UnwrapRoundTripper(rt)
+	for {
+		rt = transport.UnwrapRoundTripper(rt)
+		unwrapper, ok := rt.(interface{ UnwrapRoundTripper() http.RoundTripper })
+		if !ok {
+			return rt
+		}
+		next := unwrapper.UnwrapRoundTripper()
+		if next == nil || next == rt {
+			return rt
+		}
+		rt = next
+	}
 }
 
 // NewHTTPClient returns an upstream client that reuses the shared transport.

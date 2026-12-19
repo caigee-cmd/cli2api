@@ -143,12 +143,21 @@ func ScheduleNextOpen(s AvailabilitySchedule, now time.Time) time.Time {
 	local := scheduleNow(s.Timezone, now)
 	loc := local.Location()
 	start := strings.TrimSpace(s.Start)
+	end := strings.TrimSpace(s.End)
 	sm := 0
 	if start != "" {
 		var err error
 		sm, err = parseHHMMMinutes(start)
 		if err != nil {
 			return time.Time{}
+		}
+		// A window with equal start/end is a full 24h day, so the next open
+		// instant on an allowed weekday is local midnight rather than the
+		// nominal HH:mm token.
+		if end != "" {
+			if em, endErr := parseHHMMMinutes(end); endErr == nil && em == sm {
+				sm = 0
+			}
 		}
 	}
 	// Search up to 8 days ahead for the next allowed weekday + window open.

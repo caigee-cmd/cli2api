@@ -291,11 +291,17 @@ func (m *Manager) fetchProviderModels(ctx context.Context, item Item, channel st
 	models, err := adapter.Models.Models(ctx, item.ID)
 	if err != nil {
 		m.recordCatalogFailure(item, err)
-		log.Printf("catalog fetch failed account=%s provider=%s: %v", item.ID, item.Provider, err)
+		m.logCatalogErr(item, err)
 		return err
 	}
 	_, version := catalogIdentity(item.Provider, item.Region)
 	m.pool.MergeCatalog(item.ID, models, version, channel)
+	// Keep the public-id -> provider-native key map in sync on the in-process
+	// path too. Providers such as Trae preserve a case-sensitive config_name
+	// and Qoder PAT accounts route through mapped_key; without this map
+	// NativeModelID falls back to the public spelling and the upstream rejects
+	// or misroutes the model.
+	m.pool.MergeNativeModels(item.ID, providers.NativeModelMap(models))
 	m.recordCatalogSuccess(item, len(models), version)
 	return nil
 }

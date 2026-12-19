@@ -12,13 +12,16 @@ import (
 // them (hub e6e7622). This is a fallback only: once the upstream has already
 // emitted structured tool_calls (with or without finish/usage), content is
 // never held for tag recovery. Undeclared tools pass through unchanged.
-func recoverToolTagStream(src io.Reader, names ...map[string]struct{}) io.Reader {
+func recoverToolTagStream(src io.Reader, names ...map[string]struct{}) io.ReadCloser {
 	var allowed map[string]struct{}
 	if len(names) > 0 {
 		allowed = names[0]
 	}
 	if len(allowed) == 0 {
-		return src
+		if closer, ok := src.(io.ReadCloser); ok {
+			return closer
+		}
+		return io.NopCloser(src)
 	}
 	pr, pw := io.Pipe()
 	go func() {

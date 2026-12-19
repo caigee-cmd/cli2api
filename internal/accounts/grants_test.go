@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -15,6 +16,9 @@ func TestParseProviderGrant(t *testing.T) {
 		"qoder:global":     {Provider: "qoder", Region: "global"},
 		"trae:cn":          {Provider: "trae", Region: "cn"},
 		"WorkBuddy:CN":     {Provider: "workbuddy", Region: "cn"},
+		// "muse" is a display/routing alias for the registered "meta" family.
+		"muse":        {Provider: "meta", Region: ""},
+		"muse:global": {Provider: "meta", Region: "global"},
 	}
 	for input, want := range valid {
 		got, err := ParseProviderGrant(input)
@@ -24,7 +28,7 @@ func TestParseProviderGrant(t *testing.T) {
 		if got != want {
 			t.Fatalf("ParseProviderGrant(%q) = %+v, want %+v", input, got, want)
 		}
-		if got.String() != input && !(got.Provider != "" && got.String() == lowerASCII(input)) {
+		if got.String() != input && !(got.Provider != "" && got.String() == lowerASCII(input)) && !(strings.EqualFold(input, "muse") || strings.EqualFold(input, "muse:global")) {
 			t.Fatalf("round trip mismatch: %q -> %q", input, got.String())
 		}
 	}
@@ -87,6 +91,8 @@ func TestGrantsAllowed(t *testing.T) {
 		{"empty region account reads as global", []string{"workbuddy:global"}, "workbuddy", "", true},
 		{"empty region account denied by cn-only", []string{"workbuddy:cn"}, "workbuddy", "", false},
 		{"empty provider reads as qoder", []string{"qoder:cn"}, "", "cn", true},
+		{"muse alias grant matches meta account", []string{"muse:global"}, "meta", "global", true},
+		{"muse alias grant normalizes through storage", []string{"muse"}, "meta", "global", true},
 	}
 	for _, tc := range cases {
 		if got := GrantsAllowed(tc.provider, tc.region, tc.allowed); got != tc.want {

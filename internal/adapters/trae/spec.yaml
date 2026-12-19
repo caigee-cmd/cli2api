@@ -1,10 +1,11 @@
 id: trae
-label: Trae CN Work
+label: Trae
 runtime: in_process
 auth:
   type: oauth
   login: browser
-dialect: openai_chat
+auth_types: [oauth]
+dialect: solo
 native_entries: [chat]
 capabilities:
   chat: true
@@ -20,10 +21,11 @@ capabilities:
   import_export: true
 regions:
   - id: cn
-    label: cn
+    label: CN Solo
     chat_base: https://trae-api-cn.mchost.guru
-    billing_base: https://trae-api-cn.mchost.guru
-    auth_base: https://trae-api-cn.mchost.guru
+    billing_base: https://api.trae.cn
+    auth_base: https://api.trae.com.cn
+    default_domain: trae.cn
 default_region: cn
 catalog:
   source: api

@@ -10,6 +10,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 // ExecutionError is the executor's final classified result. HTTP layers format
@@ -158,6 +159,24 @@ func classifyErrorRaw(err error) Classified {
 			Failover: false, Cooldown: 0, RetryAfter: 0,
 			Code: "unsupported", Message: err.Error(),
 			Source: CooldownSourceGateway,
+		}
+	}
+	// A non-stream Responses collection surfaces a terminal response.failed
+	// event as this typed error carrying the raw event payload. Classify the
+	// nested response.error payload instead of treating the whole event text
+	// as an opaque message (which loses kind, status, code, and cooldown).
+	var responsesFailure *translate.ResponsesStreamFailure
+	if errors.As(err, &responsesFailure) && responsesFailure != nil {
+		return Classify(0, responsesFailure.Body, "", "", "")
+	}
+	if errors.Is(err, translate.ErrResponsesIncomplete) {
+		// Same semantic as the stream relay's missing terminator: an upstream
+		// cut, not an account fault. Fail over without parking the account.
+		return Classified{
+			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
+			Failover: true, Cooldown: 0, RetryAfter: 0,
+			Code: "upstream_stream_incomplete", Type: "api_error",
+			Message: err.Error(), Source: CooldownSourceUpstream,
 		}
 	}
 	if isTransportFailure(err) {

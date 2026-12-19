@@ -287,6 +287,33 @@ func TestAdapterChatRequestMatchesNewChatRequest(t *testing.T) {
 	}
 }
 
+func TestAdapterChatNonStreamAcceptsResponseOverOneMiB(t *testing.T) {
+	content := strings.Repeat("a", 1200*1024)
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "glm-5.2",
+			"choices": []map[string]any{{
+				"finish_reason": "stop",
+				"message":       map[string]any{"content": content},
+			}},
+		})
+	}))
+	defer worker.Close()
+
+	client := NewClient()
+	client.SetHTTP(worker.Client())
+	client.Bind(func(string) (string, bool) { return worker.URL, true }, func() string { return "worker-key" })
+	outcome, err := client.ChatNonStream(context.Background(), "acc-1", translate.ChatRequest{
+		Model: "glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatNonStream: %v", err)
+	}
+	if len(outcome.Content) != len(content) {
+		t.Fatalf("content length = %d, want %d", len(outcome.Content), len(content))
+	}
+}
+
 func TestBuildChatPayloadForwardsReasoningAndContextParameters(t *testing.T) {
 	enableThinking := true
 	payload := BuildChatPayload(translate.ChatRequest{

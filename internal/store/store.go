@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -25,6 +26,10 @@ type Store struct {
 	// Get/List. Provider clients call Get per upstream request to resolve proxy
 	// settings, so this is a hot read path. Save/delete secret invalidates it.
 	providerPolicy providerPolicyCache
+	// providerPolicySave serializes the read-modify-write in
+	// SaveProviderPolicy so two concurrent console saves for different
+	// provider regions cannot overwrite each other's policy entry.
+	providerPolicySave sync.Mutex
 }
 
 // sqliteDSN turns a database path into the driver DSN.

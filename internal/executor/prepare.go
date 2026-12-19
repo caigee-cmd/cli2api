@@ -149,7 +149,16 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 
 	providerFilter, modelRegion := ResolveProviderFilter(&request, in.CrossProviderPool || in.ModelAggregation)
 	prefer := strings.TrimSpace(in.PreferAccount)
+	baseProviderFilter := providerFilter
 	providerFilter = ApplyPinnedProviderFilter(e.Pool, providerFilter, publicModel, prefer)
+	if providerFilter != baseProviderFilter && !in.Identity.AllowsProvider(providerFilter) {
+		// Account pinning is a routing preference, not an authorization
+		// boundary. Ignore a pin that names a provider outside the key's
+		// grants and continue with the caller's original provider scope; the
+		// pool's grant filter still prevents touching the denied account.
+		prefer = ""
+		providerFilter = baseProviderFilter
+	}
 	if providerFilter != "" && !in.Identity.AllowsProvider(providerFilter) {
 		return PreparedRequest{}, &PrepareError{
 			Status:  403,

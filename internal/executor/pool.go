@@ -2065,6 +2065,9 @@ func (p *Pool) SetModelRouting(id string, enabled []string, restricted bool) {
 			p.items[i].EnabledModels = append([]string(nil), enabled...)
 		}
 		p.items[i].ModelsRestricted = restricted
+		// The allowlist filters the public display projection (AccountModelAllow),
+		// so memoized projections keyed by CatalogGeneration must miss.
+		p.catalogGeneration.Add(1)
 		return
 	}
 }
@@ -2450,20 +2453,40 @@ func (p *Pool) RemoveModel(id, model string) {
 		if p.items[i].ID != id {
 			continue
 		}
+		changed := false
 		if p.items[i].Models != nil {
 			next := make([]string, 0, len(p.items[i].Models))
 			for _, existing := range p.items[i].Models {
 				if CanonicalModelID(existing) != want {
 					next = append(next, existing)
+				} else {
+					changed = true
 				}
 			}
 			p.items[i].Models = next
+		}
+		if p.items[i].Catalog != nil {
+			// ProjectModels prefers Catalog over Models, so evicting only the
+			// routing IDs would leave /v1/models advertising a model that
+			// routing now refuses. Filter a fresh slice so clones keep their
+			// immutable snapshot.
+			nextCatalog := make([]providers.ModelInfo, 0, len(p.items[i].Catalog))
+			for _, entry := range p.items[i].Catalog {
+				if modelInfoMatches(entry, want) {
+					changed = true
+					continue
+				}
+				nextCatalog = append(nextCatalog, entry)
+			}
+			p.items[i].Catalog = nextCatalog
 		}
 		if p.items[i].FreeModels != nil {
 			nextFree := make([]string, 0, len(p.items[i].FreeModels))
 			for _, existing := range p.items[i].FreeModels {
 				if CanonicalModelID(existing) != want {
 					nextFree = append(nextFree, existing)
+				} else {
+					changed = true
 				}
 			}
 			p.items[i].FreeModels = nextFree
@@ -2475,6 +2498,8 @@ func (p *Pool) RemoveModel(id, model string) {
 			for public, native := range p.items[i].NativeModels {
 				if public != want {
 					nextNative[public] = native
+				} else {
+					changed = true
 				}
 			}
 			if len(nextNative) == 0 {
@@ -2483,12 +2508,26 @@ func (p *Pool) RemoveModel(id, model string) {
 				p.items[i].NativeModels = nextNative
 			}
 		}
-		dropProvenModel(&p.items[i], want)
+		if itemHasProvenModel(p.items[i], want) {
+			dropProvenModel(&p.items[i], want)
+			changed = true
+		}
 		// Force the manager to refresh this account's catalog on the next
 		// request instead of trusting the now-mutated snapshot for the TTL.
 		p.items[i].ModelsAt = time.Time{}
+		if changed {
+			p.catalogGeneration.Add(1)
+		}
 		return
 	}
+}
+
+// modelInfoMatches reports whether a rich catalog entry uses the canonical
+// model id as any of the spellings MergeCatalog exposes to routing.
+func modelInfoMatches(entry providers.ModelInfo, want string) bool {
+	return CanonicalModelID(entry.PublicModel) == want ||
+		CanonicalModelID(entry.NativeModel) == want ||
+		CanonicalModelID(entry.DisplayName) == want
 }
 
 // MergeQuota publishes a new quota pointer for the account. Callers must pass

@@ -474,7 +474,7 @@ var Custom = ProviderDescriptor{
 	Label:             "Custom API",
 	Runtime:           RuntimeInProcess,
 	AuthTypes:         []AuthType{AuthPAT},
-	CredentialFormats: []string{"custom-api-v1"},
+	CredentialFormats: []string{"custom-api-v1", "provider-spec-v1"},
 	Capabilities: ProviderCapabilities{
 		Chat: true, Stream: true, Tools: true, Images: true, Reasoning: false,
 		ModelCatalog: true, Usage: true, Login: false, BrowserLogin: false,
