@@ -119,11 +119,12 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	return cred, nil
 }
 
-// endpointBase is the base used for outbound calls: the credential's origin when
-// set, otherwise the client default (BaseURL, or a SetBase override in tests).
+// endpointBase is the base used for outbound calls: a validated credential
+// origin when set, otherwise the client default (BaseURL, or a SetBase
+// override in tests). Poisoned overrides fall through to the official origin.
 func (c *Client) endpointBase(credential Credential) string {
-	if strings.TrimSpace(credential.BaseURL) != "" {
-		return strings.TrimRight(strings.TrimSpace(credential.BaseURL), "/")
+	if base, ok, err := credential.explicitBase(); err == nil && ok {
+		return base
 	}
 	if strings.TrimSpace(c.baseURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(c.baseURL), "/")

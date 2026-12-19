@@ -232,7 +232,7 @@ func (c *Client) buildChatHTTPRequestFromPayload(ctx context.Context, credential
 		return chatRequestBuild{}, fmt.Errorf("encode Devin chat request: %w", err)
 	}
 	body := WrapConnectEnvelope(proto)
-	endpoint := strings.TrimRight(firstNonEmpty(credential.BaseURL, c.serverBase, ServerBase), "/") + PathGetChatMessage
+	endpoint := strings.TrimRight(credential.SafeBaseURL(c.serverBase), "/") + PathGetChatMessage
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return chatRequestBuild{}, err
@@ -619,7 +619,7 @@ func (c *Client) withQuotaReset(ctx context.Context, client *http.Client, creden
 	defer cancel()
 	statusClient := *client
 	statusClient.Timeout = quotaResetLookupTimeout
-	status, statusErr := FetchUserStatus(lookupCtx, &statusClient, firstNonEmpty(credential.BaseURL, c.serverBase), credential.SessionToken, credential.DeviceSeed)
+	status, statusErr := FetchUserStatus(lookupCtx, &statusClient, credential.SafeBaseURL(c.serverBase), credential.SessionToken, credential.DeviceSeed)
 	if statusErr != nil {
 		return err
 	}

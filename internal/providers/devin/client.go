@@ -259,7 +259,7 @@ func (c *Client) finishCredential(ctx context.Context, accountID string, credent
 			credential.OrgID = orgID
 		}
 	}
-	server := firstNonEmpty(credential.BaseURL, c.serverBase, ServerBase)
+	server := credential.SafeBaseURL(c.serverBase)
 	if status, errStatus := FetchUserStatus(ctx, client, server, credential.SessionToken, credential.DeviceSeed); errStatus == nil && status != nil {
 		if credential.UserName == "" {
 			credential.UserName = status.UserName
@@ -374,7 +374,7 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 	if err != nil {
 		return providers.AccountHealth{UID: credential.UserID, LastError: err.Error()}, nil
 	}
-	status, err := FetchUserStatus(ctx, client, firstNonEmpty(credential.BaseURL, c.serverBase), credential.SessionToken, credential.DeviceSeed)
+	status, err := FetchUserStatus(ctx, client, credential.SafeBaseURL(c.serverBase), credential.SessionToken, credential.DeviceSeed)
 	if err != nil {
 		return providers.AccountHealth{UID: credential.UserID, LastError: err.Error()}, nil
 	}
@@ -391,7 +391,7 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 	if err != nil {
 		return nil, err
 	}
-	status, err := FetchUserStatus(ctx, client, firstNonEmpty(credential.BaseURL, c.serverBase), credential.SessionToken, credential.DeviceSeed)
+	status, err := FetchUserStatus(ctx, client, credential.SafeBaseURL(c.serverBase), credential.SessionToken, credential.DeviceSeed)
 	if err != nil {
 		return nil, err
 	}

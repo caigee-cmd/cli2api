@@ -3,6 +3,8 @@ package command
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 )
 
@@ -96,7 +98,62 @@ func ValidateCredential(payload []byte) error {
 	if !strings.HasPrefix(key, KeyPrefix) {
 		return fmt.Errorf("command api key must start with %q", KeyPrefix)
 	}
+	if _, _, err := credential.explicitBase(); err != nil {
+		return err
+	}
 	return nil
+}
+
+// acceptChatBase reports whether an explicit base URL may be used. Tests in
+// this package replace it to allow httptest's local http origin.
+var acceptChatBase = func(parsed *url.URL) bool {
+	if parsed == nil || parsed.Host == "" || !strings.EqualFold(parsed.Scheme, "https") {
+		return false
+	}
+	return rejectOverrideHost(parsed.Hostname()) == nil
+}
+
+func rejectOverrideHost(host string) error {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return fmt.Errorf("command base_url host is required")
+	}
+	if host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
+		return fmt.Errorf("command base_url must not target cloud metadata")
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return fmt.Errorf("command base_url must not target link-local, multicast, or unspecified addresses")
+	}
+	return nil
+}
+
+// explicitBase returns a validated override. ok is false when unset.
+func (c Credential) explicitBase() (string, bool, error) {
+	raw := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+	if raw == "" {
+		return "", false, nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || !acceptChatBase(parsed) {
+		return "", false, fmt.Errorf("command base_url must be an https URL")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", false, fmt.Errorf("command base_url must not carry credentials, a query, or a fragment")
+	}
+	return raw, true, nil
+}
+
+// SafeBaseURL returns a validated override or the official BaseURL when the
+// credential override is empty or poisoned.
+func (c Credential) SafeBaseURL() string {
+	if base, ok, err := c.explicitBase(); err == nil && ok {
+		return base
+	}
+	return BaseURL
 }
 
 func firstNonEmpty(vals ...string) string {

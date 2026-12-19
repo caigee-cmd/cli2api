@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -14,6 +15,18 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
+
+func init() {
+	acceptChatBase = func(parsed *url.URL) bool {
+		if parsed == nil || parsed.Host == "" {
+			return false
+		}
+		if strings.EqualFold(parsed.Scheme, "https") {
+			return rejectOverrideHost(parsed.Hostname()) == nil
+		}
+		return parsed.Scheme == "http" && (parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost")
+	}
+}
 
 // fakeStore is the minimal persistence surface the adapter needs.
 type fakeStore struct {

@@ -24,6 +24,44 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func init() {
+	acceptChatBase = func(parsed *url.URL) bool {
+		if parsed == nil || parsed.Host == "" {
+			return false
+		}
+		if strings.EqualFold(parsed.Scheme, "https") {
+			return rejectOverrideHost(parsed.Hostname()) == nil
+		}
+		return parsed.Scheme == "http" && (parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost")
+	}
+}
+
+func TestValidateCredentialRejectsMetadataBaseURL(t *testing.T) {
+	prev := acceptChatBase
+	acceptChatBase = func(parsed *url.URL) bool {
+		if parsed == nil || parsed.Host == "" || !strings.EqualFold(parsed.Scheme, "https") {
+			return false
+		}
+		return rejectOverrideHost(parsed.Hostname()) == nil
+	}
+	t.Cleanup(func() { acceptChatBase = prev })
+
+	token := FormatSessionToken("eyJabc.def.ghi")
+	for _, raw := range []string{
+		`{"session_token":"` + token + `","base_url":"http://169.254.169.254/"}`,
+		`{"session_token":"` + token + `","base_url":"https://169.254.169.254/"}`,
+		`{"session_token":"` + token + `","base_url":"https://metadata.google.internal/"}`,
+	} {
+		if err := ValidateCredential([]byte(raw)); err == nil {
+			t.Fatalf("expected reject for %s", raw)
+		}
+	}
+	poisoned := Credential{SessionToken: token, BaseURL: "https://169.254.169.254/"}
+	if got := poisoned.SafeBaseURL(""); got != ServerBase {
+		t.Fatalf("SafeBaseURL must ignore poisoned override, got %q", got)
+	}
+}
+
 func TestFormatSessionToken(t *testing.T) {
 	tests := []struct {
 		input string
