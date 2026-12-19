@@ -50,7 +50,15 @@ type Client struct {
 }
 
 func NewClient(store Store) *Client {
-	return &Client{store: store, http: providers.NewHTTPClient(0), cache: newPromptCache()}
+	return &Client{
+		store: store,
+		// Redirects must not become SSRF: a 302 to link-local would otherwise
+		// be followed and treated as a successful upstream body.
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		cache: newPromptCache(),
+	}
 }
 
 func (c *Client) Adapter() providers.Adapter {
@@ -152,7 +160,11 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	return transport.Default().ClientWithBase(c.http, raw)
+	client, err := transport.Default().ClientWithBase(c.http, raw)
+	if err != nil {
+		return nil, err
+	}
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) proxyFor(ctx context.Context, accountID string) (string, error) {
