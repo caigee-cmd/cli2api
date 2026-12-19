@@ -953,14 +953,16 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	if !credential.needsRefresh(now) {
 		return credential, nil
 	}
-	return c.singleFlightRefresh(ctx, accountID, credential)
+	return c.singleFlightRefresh(ctx, accountID, credential, false)
 }
 
 // singleFlightRefresh runs at most one refresh per account. The leader
 // re-reads the store first so a waiter holding a stale refresh token does not
 // replay it after a peer already rotated. The exchange uses a detached
 // timeout so one cancelled caller cannot fail waiters mid-save.
-func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+// force=true is the 401 path: skip the expiry heuristic, but still reuse a
+// peer that already rotated the access token.
+func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
 	c.mu.Lock()
 	if call, ok := c.refresh[accountID]; ok {
 		c.mu.Unlock()
@@ -976,7 +978,7 @@ func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, cred
 	c.mu.Unlock()
 
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
-	refreshed, err := c.refreshIfStale(refreshCtx, accountID, credential)
+	refreshed, err := c.refreshIfStale(refreshCtx, accountID, credential, force)
 	cancel()
 	call.cred, call.err = refreshed, err
 	close(call.done)
@@ -986,7 +988,7 @@ func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, cred
 	return refreshed, err
 }
 
-func (c *Client) refreshIfStale(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+func (c *Client) refreshIfStale(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
 	stored, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return credential, err
@@ -996,7 +998,13 @@ func (c *Client) refreshIfStale(ctx context.Context, accountID string, credentia
 		_ = c.store.Observe(ctx, accountID, stored.UID, "login_required", "refresh token expired; re-login required", accounts.KindAuth)
 		return stored, fmt.Errorf("trae refresh token expired; re-login required")
 	}
-	if !stored.needsRefresh(now) {
+	if force && stored.AccessToken != "" && stored.AccessToken != credential.AccessToken {
+		return stored, nil
+	}
+	if !force && !stored.needsRefresh(now) {
+		return stored, nil
+	}
+	if stored.RefreshToken != credential.RefreshToken && !force {
 		return stored, nil
 	}
 	return c.refreshCredential(ctx, accountID, stored)
@@ -1133,34 +1141,47 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	httpReq, resolved, err := c.chatRequest(ctx, credential, req, accountID)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
 	client.Timeout = 0
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return providers.ChatOutcome{}, err
+	refreshed := false
+	var resolved providers.ResolvedChat
+	for {
+		httpReq, nextResolved, err := c.chatRequest(ctx, credential, req, accountID)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		resolved = nextResolved
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close()
+		if resp.StatusCode < 300 {
+			aggregate, err := Aggregate(bytes.NewReader(body))
+			if err != nil {
+				return providers.ChatOutcome{}, err
+			}
+			outcome, err := outcomeFromAggregate(aggregate, req.Model)
+			if err != nil {
+				return providers.ChatOutcome{}, err
+			}
+			outcome.ReasoningLevel = resolved.ReasoningLevel
+			return outcome, nil
+		}
+		if resp.StatusCode != http.StatusUnauthorized || refreshed || credential.RefreshToken == "" {
+			return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
+		}
+		refreshed = true
+		fresh, refreshErr := c.singleFlightRefresh(ctx, accountID, credential, true)
+		if refreshErr != nil {
+			return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
+		}
+		credential = fresh
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if resp.StatusCode >= 300 {
-		return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
-	}
-	aggregate, err := Aggregate(bytes.NewReader(body))
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	outcome, err := outcomeFromAggregate(aggregate, req.Model)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	outcome.ReasoningLevel = resolved.ReasoningLevel
-	return outcome, nil
 }
 
 func (c *Client) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
@@ -1168,29 +1189,42 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	httpReq, resolved, err := c.chatRequest(ctx, credential, req, accountID)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	client.Timeout = 0
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	if resp.StatusCode >= 300 {
+	refreshed := false
+	var resolved providers.ResolvedChat
+	for {
+		httpReq, nextResolved, err := c.chatRequest(ctx, credential, req, accountID)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		resolved = nextResolved
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		if resp.StatusCode < 300 {
+			streamResp, err := rewriteSoloStream(resp.Body, req.Model)
+			if err != nil {
+				return nil, providers.ResolvedChat{}, err
+			}
+			return streamResp, resolved, nil
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
-		return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
+		if resp.StatusCode != http.StatusUnauthorized || refreshed || credential.RefreshToken == "" {
+			return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
+		}
+		refreshed = true
+		fresh, refreshErr := c.singleFlightRefresh(ctx, accountID, credential, true)
+		if refreshErr != nil {
+			return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
+		}
+		credential = fresh
 	}
-	streamResp, err := rewriteSoloStream(resp.Body, req.Model)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	return streamResp, resolved, nil
 }
 
 func outcomeFromAggregate(aggregate soloAggregate, fallbackModel string) (providers.ChatOutcome, error) {

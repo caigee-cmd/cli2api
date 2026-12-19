@@ -1322,10 +1322,10 @@ func TestStaleCallerReusesRotatedCredential(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"token": "at2", "refresh_token": "rt2", "expires_in": 7200})
 	}))
 	stale, _ := DecodeCredential(payload)
-	if _, err := client.singleFlightRefresh(context.Background(), "acc1", stale); err != nil {
+	if _, err := client.singleFlightRefresh(context.Background(), "acc1", stale, false); err != nil {
 		t.Fatal(err)
 	}
-	second, err := client.singleFlightRefresh(context.Background(), "acc1", stale)
+	second, err := client.singleFlightRefresh(context.Background(), "acc1", stale, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1349,7 +1349,7 @@ func TestRefreshSurvivesCancelledCaller(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		_ = json.NewEncoder(w).Encode(map[string]any{"token": "at2", "refresh_token": "rt2", "expires_in": 7200})
 	}))
-	if _, err := client.singleFlightRefresh(ctx, "acc1", expiring); err != nil {
+	if _, err := client.singleFlightRefresh(ctx, "acc1", expiring, false); err != nil {
 		t.Fatal(err)
 	}
 	saved, _ := client.loadCredential(context.Background(), "acc1")

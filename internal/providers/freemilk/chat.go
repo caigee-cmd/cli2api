@@ -99,31 +99,46 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 		return nil, providers.ResolvedChat{}, err
 	}
 	payload = applyEnginePrepare(ctx, payload)
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.chatBase+"/chat/completions", bytes.NewReader(payload))
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Accept", "text/event-stream")
-	request.Header.Set("Cache-Control", "no-cache")
-	request.Header.Set("User-Agent", UserAgent)
-	request.Header.Set("Accept-Language", "en-US,en")
-	request.Header.Set("x-milq-mode", mode)
-	request.Header.Set("Authorization", "Bearer "+credential.AccessToken)
-	response, err := client.Do(request)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	if response.StatusCode >= 300 {
-		defer response.Body.Close()
-		payload, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-		classified := Classify(response.StatusCode, string(payload))
-		if classified.Message != "" {
-			return nil, providers.ResolvedChat{}, &upstreamError{Status: classified.Status, Body: classified.Message}
+	refreshed := false
+	for {
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.chatBase+"/chat/completions", bytes.NewReader(payload))
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
 		}
-		return nil, providers.ResolvedChat{}, &upstreamError{Status: response.StatusCode, Body: string(payload)}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "text/event-stream")
+		request.Header.Set("Cache-Control", "no-cache")
+		request.Header.Set("User-Agent", UserAgent)
+		request.Header.Set("Accept-Language", "en-US,en")
+		request.Header.Set("x-milq-mode", mode)
+		request.Header.Set("Authorization", "Bearer "+credential.AccessToken)
+		response, err := client.Do(request)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		if response.StatusCode < 300 {
+			return response, providers.ResolvedChat{ReasoningLevel: level}, nil
+		}
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+		response.Body.Close()
+		if response.StatusCode != http.StatusUnauthorized || refreshed || credential.RefreshToken == "" {
+			classified := Classify(response.StatusCode, string(body))
+			if classified.Message != "" {
+				return nil, providers.ResolvedChat{}, &upstreamError{Status: classified.Status, Body: classified.Message}
+			}
+			return nil, providers.ResolvedChat{}, &upstreamError{Status: response.StatusCode, Body: string(body)}
+		}
+		refreshed = true
+		fresh, refreshErr := c.singleFlightRefresh(ctx, accountID, credential, true)
+		if refreshErr != nil {
+			classified := Classify(response.StatusCode, string(body))
+			if classified.Message != "" {
+				return nil, providers.ResolvedChat{}, &upstreamError{Status: classified.Status, Body: classified.Message}
+			}
+			return nil, providers.ResolvedChat{}, &upstreamError{Status: response.StatusCode, Body: string(body)}
+		}
+		credential = fresh
 	}
-	return response, providers.ResolvedChat{ReasoningLevel: level}, nil
 }
 
 func buildChatBody(req translate.ChatRequest, reasoning bool) (chatBody, string, error) {

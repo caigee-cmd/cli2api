@@ -357,7 +357,7 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	if !credential.needsRefresh(time.Now()) {
 		return credential, nil
 	}
-	refreshed, err := c.singleFlightRefresh(ctx, accountID, credential)
+	refreshed, err := c.singleFlightRefresh(ctx, accountID, credential, false)
 	if err != nil {
 		return credential, nil
 	}
@@ -382,7 +382,9 @@ func (c Credential) needsRefresh(now time.Time) bool {
 // replaying it would read as session-dead. The exchange runs on a detached
 // context so one cancelled request cannot fail the waiters or lose the
 // rotated pair before it is saved.
-func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+// force=true is the 401 path: skip the expiry heuristic, but still reuse a
+// peer that already rotated the access token.
+func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
 	c.mu.Lock()
 	if call, ok := c.refresh[accountID]; ok {
 		c.mu.Unlock()
@@ -398,7 +400,7 @@ func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, cred
 	c.mu.Unlock()
 
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
-	refreshed, err := c.refreshIfStale(refreshCtx, accountID, credential)
+	refreshed, err := c.refreshIfStale(refreshCtx, accountID, credential, force)
 	cancel()
 	call.cred, call.err = refreshed, err
 	close(call.done)
@@ -408,12 +410,18 @@ func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, cred
 	return refreshed, err
 }
 
-func (c *Client) refreshIfStale(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+func (c *Client) refreshIfStale(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
 	stored, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return credential, err
 	}
-	if stored.RefreshToken != credential.RefreshToken || !stored.needsRefresh(time.Now()) {
+	if force && stored.AccessToken != "" && stored.AccessToken != credential.AccessToken {
+		return stored, nil
+	}
+	if !force && !stored.needsRefresh(time.Now()) {
+		return stored, nil
+	}
+	if stored.RefreshToken != credential.RefreshToken && !force {
 		return stored, nil
 	}
 	return c.Refresh(ctx, accountID, stored)
@@ -619,37 +627,48 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	httpReq, model, err := c.chatRequest(ctx, accountID, credential, st, req)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
 	client, err := c.httpClientFor(ctx, account)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
 	client.Timeout = 0
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxChatBody+1))
-	if err != nil {
-		return providers.ChatOutcome{}, fmt.Errorf("read qwenwork stream: %w", err)
-	}
-	if resp.StatusCode >= 300 {
-		return providers.ChatOutcome{}, classifiedError(resp.StatusCode, raw)
-	}
-	if len(raw) > maxChatBody {
-		// A truncated body would aggregate into a silently partial answer.
-		return providers.ChatOutcome{}, &providers.Error{
-			Kind:    accounts.KindUnavailable,
-			Status:  http.StatusBadGateway,
-			Code:    "upstream_body_too_large",
-			Message: fmt.Sprintf("qwenwork upstream body exceeds %d bytes; use streaming", maxChatBody),
+	refreshed := false
+	for {
+		httpReq, model, err := c.chatRequest(ctx, accountID, credential, st, req)
+		if err != nil {
+			return providers.ChatOutcome{}, err
 		}
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxChatBody+1))
+		resp.Body.Close()
+		if err != nil {
+			return providers.ChatOutcome{}, fmt.Errorf("read qwenwork stream: %w", err)
+		}
+		if resp.StatusCode < 300 {
+			if len(raw) > maxChatBody {
+				// A truncated body would aggregate into a silently partial answer.
+				return providers.ChatOutcome{}, &providers.Error{
+					Kind:    accounts.KindUnavailable,
+					Status:  http.StatusBadGateway,
+					Code:    "upstream_body_too_large",
+					Message: fmt.Sprintf("qwenwork upstream body exceeds %d bytes; use streaming", maxChatBody),
+				}
+			}
+			return outcomeFromUpstreamSSE(model, raw)
+		}
+		if resp.StatusCode != http.StatusUnauthorized || refreshed || credential.RefreshToken == "" {
+			return providers.ChatOutcome{}, classifiedError(resp.StatusCode, raw)
+		}
+		refreshed = true
+		fresh, refreshErr := c.singleFlightRefresh(ctx, accountID, credential, true)
+		if refreshErr != nil {
+			return providers.ChatOutcome{}, classifiedError(resp.StatusCode, raw)
+		}
+		credential = fresh
 	}
-	return outcomeFromUpstreamSSE(model, raw)
 }
 
 func (c *Client) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
@@ -657,31 +676,42 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	httpReq, model, err := c.chatRequest(ctx, accountID, credential, st, req)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
 	client, err := c.httpClientFor(ctx, account)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	client.Timeout = 0
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	if resp.StatusCode >= 300 {
+	refreshed := false
+	for {
+		httpReq, model, err := c.chatRequest(ctx, accountID, credential, st, req)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		if resp.StatusCode < 300 {
+			guarded, err := ensureMeaningfulUpstream(resp, defaultMeaningfulUpstreamTimeout)
+			if err != nil {
+				// ensureMeaningfulUpstream closes the body on failure; no client
+				// bytes have been written yet, so the executor can still fail over.
+				return nil, providers.ResolvedChat{}, err
+			}
+			return rewriteUpstreamSSE(guarded, model), providers.ResolvedChat{}, nil
+		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
-		return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, raw)
+		if resp.StatusCode != http.StatusUnauthorized || refreshed || credential.RefreshToken == "" {
+			return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, raw)
+		}
+		refreshed = true
+		fresh, refreshErr := c.singleFlightRefresh(ctx, accountID, credential, true)
+		if refreshErr != nil {
+			return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, raw)
+		}
+		credential = fresh
 	}
-	guarded, err := ensureMeaningfulUpstream(resp, defaultMeaningfulUpstreamTimeout)
-	if err != nil {
-		// ensureMeaningfulUpstream closes the body on failure; no client
-		// bytes have been written yet, so the executor can still fail over.
-		return nil, providers.ResolvedChat{}, err
-	}
-	return rewriteUpstreamSSE(guarded, model), providers.ResolvedChat{}, nil
 }
 
 // Models fetches the live qwork catalog. There is no static fallback list.

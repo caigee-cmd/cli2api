@@ -135,7 +135,7 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	if !credential.NeedsRefresh(time.Now()) {
 		return credential, nil
 	}
-	return c.singleFlightRefresh(ctx, accountID, credential)
+	return c.singleFlightRefresh(ctx, accountID, credential, false)
 }
 
 func (c *Client) loadCredential(ctx context.Context, accountID string) (Credential, error) {
@@ -150,7 +150,9 @@ func (c *Client) loadCredential(ctx context.Context, accountID string) (Credenti
 // re-reads the store first so a waiter that loaded the old refresh token does
 // not replay a consumed one. The exchange uses a detached timeout so one
 // cancelled caller cannot fail waiters or drop the rotated pair before save.
-func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+// force=true is the 401 path: skip the expiry heuristic, but still reuse a
+// peer that already rotated the access token.
+func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
 	c.mu.Lock()
 	if call, ok := c.refreshFlights[accountID]; ok {
 		c.mu.Unlock()
@@ -166,7 +168,7 @@ func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, cred
 	c.mu.Unlock()
 
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
-	refreshed, err := c.refreshIfNeeded(refreshCtx, accountID, credential)
+	refreshed, err := c.refreshIfNeeded(refreshCtx, accountID, credential, force)
 	cancel()
 	call.cred, call.err = refreshed, err
 	close(call.done)
@@ -176,12 +178,18 @@ func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, cred
 	return refreshed, err
 }
 
-func (c *Client) refreshIfNeeded(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+func (c *Client) refreshIfNeeded(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
 	stored, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return credential, err
 	}
-	if stored.RefreshToken != credential.RefreshToken || !stored.NeedsRefresh(time.Now()) {
+	if force && stored.AccessToken != "" && stored.AccessToken != credential.AccessToken {
+		return stored, nil
+	}
+	if !force && !stored.NeedsRefresh(time.Now()) {
+		return stored, nil
+	}
+	if stored.RefreshToken != credential.RefreshToken && !force {
 		return stored, nil
 	}
 	client, err := c.httpClient(ctx, accountID)
