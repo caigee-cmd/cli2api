@@ -44,20 +44,22 @@ func PrepareBodyObj(obj map[string]any, fn string) {
 // place. Callers that already have a map (typed wire rebuild or raw decode)
 // use this instead of Marshal→PrepareBody→Unmarshal.
 //
-// When Spec+Hooks is installed, the adapter seam owns the mutation;
-// otherwise the legacy path below runs (tests / error fallback).
+// When Spec+Hooks is installed, the adapter seam owns the mutation. An
+// installed seam that returns false fails closed (no legacy re-apply). Legacy
+// runs only when the seam is unset (unit tests without adapters.LoadBuiltins).
 func prepareBodyObj(ctx context.Context, obj map[string]any, fn string) {
 	if obj == nil {
 		return
 	}
-	if prep := loadEnginePrepare(); prep != nil && prep(ctx, obj, fn) {
+	if prep := loadEnginePrepare(); prep != nil {
+		_ = prep(ctx, obj, fn)
 		return
 	}
 	prepareBodyObjLegacy(obj, fn)
 }
 
 // prepareBodyObjLegacy is the fallback mutation when the Spec+Hooks seam is
-// unset or returns false (tests / error path). Production installs the seam.
+// unset (tests). Production installs the seam.
 func prepareBodyObjLegacy(obj map[string]any, fn string) {
 	// Raw Solo path has no typed ChatMessage; fold gateway-only tool_result_*
 	// here. Typed chatRequest already called SanitizeChatMessages (idempotent).

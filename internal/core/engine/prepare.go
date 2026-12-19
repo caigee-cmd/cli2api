@@ -51,7 +51,9 @@ func ApplyOutboundJSON(ctx context.Context, provider string, src []byte, transfo
 
 // ApplyOutboundMap is the map-path Spec+Hooks entry used by live chat seams
 // (exclusive). Returns true when transforms applied in place. On failure
-// returns false so the caller may run prepareBodyObjLegacy.
+// returns false; callers with an installed seam must fail closed (not run
+// prepareBodyObjLegacy). The legacy parameter is retained for API compatibility
+// and ignored.
 func ApplyOutboundMap(ctx context.Context, provider string, dst map[string]any, transformIDs []string, legacy LegacyPrepare) bool {
 	_ = ctx
 	_ = provider
