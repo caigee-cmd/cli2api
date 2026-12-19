@@ -39,6 +39,18 @@ type RuntimeProviders struct {
 	WorkBuddy *workbuddy.Client
 }
 
+// ProductionProviderIDs is the ordered set RegisterProviders exposes at
+// runtime. Spec-only shells (e.g. openaicompat) are intentionally absent.
+// Tests and docs must derive production membership from this list rather than
+// a parallel hand-maintained table.
+func ProductionProviderIDs() []string {
+	return []string{
+		"workbuddy", "trae", "devin", "command", "codex", "zhipu", "qwenwork",
+		"kimi", "minimaxcode", "codearts", "kiro", "meta", "opencode", "custom",
+		"freemilk", "deveco", "qoder",
+	}
+}
+
 // RegisterProviders constructs every in-process provider Adapter through this
 // package. store must satisfy each provider's Store surface (typically
 // *sqlstore.Store). Business login/quota/chat IO stays in providers/*; assembly
@@ -74,6 +86,20 @@ func RegisterProviders(store any, qoderWire QoderWire) RuntimeProviders {
 		qc.SetPATStore(qoderWire.PATStore, qoderWire.RegionOf)
 	}
 	reg.Register(qc.Adapter())
+
+	want := ProductionProviderIDs()
+	got := map[string]struct{}{}
+	for _, id := range reg.IDs() {
+		got[id] = struct{}{}
+	}
+	if len(got) != len(want) {
+		panic("adapters.RegisterProviders: registry size mismatch vs ProductionProviderIDs")
+	}
+	for _, id := range want {
+		if _, ok := got[id]; !ok {
+			panic("adapters.RegisterProviders: missing provider " + id)
+		}
+	}
 
 	return RuntimeProviders{Registry: reg, WorkBuddy: wb}
 }

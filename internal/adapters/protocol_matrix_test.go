@@ -8,16 +8,6 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providerspec"
 )
 
-// productionRuntimeIDs is the set RegisterProviders must expose. Kept here so
-// Spec↔Runtime drift fails the matrix instead of relying on a hand-written
-// markdown table.
-var productionRuntimeIDs = map[string]struct{}{
-	"workbuddy": {}, "trae": {}, "devin": {}, "command": {}, "codex": {},
-	"zhipu": {}, "qwenwork": {}, "kimi": {}, "minimaxcode": {}, "codearts": {},
-	"kiro": {}, "meta": {}, "opencode": {}, "custom": {}, "freemilk": {},
-	"deveco": {}, "qoder": {},
-}
-
 // specOnlyIDs are embedded Spec shells without a RegisterProviders Adapter
 // (template / shared OpenAI-compat base).
 var specOnlyIDs = map[string]struct{}{
@@ -32,6 +22,11 @@ func TestProtocolCapabilityMatrixFromSpecs(t *testing.T) {
 	snap := r.Snapshot()
 	if len(snap.Specs) == 0 {
 		t.Fatal("no specs loaded")
+	}
+
+	productionRuntimeIDs := map[string]struct{}{}
+	for _, id := range adapters.ProductionProviderIDs() {
+		productionRuntimeIDs[id] = struct{}{}
 	}
 
 	seen := map[string]providerspec.Spec{}
@@ -57,6 +52,23 @@ func TestProtocolCapabilityMatrixFromSpecs(t *testing.T) {
 	wantCount := len(productionRuntimeIDs) + len(specOnlyIDs)
 	if len(seen) != wantCount {
 		t.Errorf("spec count=%d want %d (runtime+spec-only)", len(seen), wantCount)
+	}
+}
+
+func TestProductionProviderIDsUniqueAndNonEmpty(t *testing.T) {
+	ids := adapters.ProductionProviderIDs()
+	if len(ids) == 0 {
+		t.Fatal("ProductionProviderIDs empty")
+	}
+	seen := map[string]struct{}{}
+	for _, id := range ids {
+		if id == "" {
+			t.Fatal("empty provider id")
+		}
+		if _, ok := seen[id]; ok {
+			t.Fatalf("duplicate provider id %q", id)
+		}
+		seen[id] = struct{}{}
 	}
 }
 
@@ -103,9 +115,6 @@ func assertDialectNativeRules(t *testing.T, s providerspec.Spec) {
 		// Codex uses dialect responses with native_entries [chat] today: the
 		// public /v1/chat path rebuilds into Responses wire. PreferNativeResponses
 		// stays false unless entries include "responses".
-		if hasNativeEntry(s, "responses") && !hasNativeEntry(s, "chat") && s.ID != "codex" {
-			// ok: pure responses native
-		}
 	case providerspec.DialectCOSY, providerspec.DialectAuto:
 		// Proprietary / auto: Spec may list chat as the public entry rebuild
 		// target; PreferNativeChat must stay false at runtime (dialect gate).
