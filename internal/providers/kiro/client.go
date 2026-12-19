@@ -351,6 +351,7 @@ func (c *Client) postLegacy(ctx context.Context, client *http.Client, accountID 
 	endpoints := legacyEndpoints(cred)
 	var last error
 	narrated := false
+	authRetried := false
 	for _, endpoint := range endpoints {
 		body := payload.legacyBody(endpoint.Origin, cred.isAPIKey())
 		encoded, err := json.Marshal(body)
@@ -400,6 +401,20 @@ func (c *Client) postLegacy(ctx context.Context, client *http.Client, accountID 
 				if c.recheckResponses(ctx, accountID, cred) {
 					body, err := c.postResponses(ctx, client, cred, payload)
 					return body, streamResponses, err
+				}
+			}
+			if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+				!authRetried && !cred.isAPIKey() && strings.TrimSpace(cred.RefreshToken) != "" {
+				authRetried = true
+				fresh, refreshErr := c.forceRefresh(ctx, accountID, cred.AccessToken)
+				if refreshErr == nil {
+					cred = fresh
+					body = payload.legacyBody(endpoint.Origin, cred.isAPIKey())
+					if encoded, err = json.Marshal(body); err != nil {
+						return nil, 0, err
+					}
+					attempt--
+					continue
 				}
 			}
 			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusPaymentRequired {
