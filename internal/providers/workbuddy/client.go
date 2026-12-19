@@ -84,6 +84,9 @@ type Client struct {
 	// it in one refresh. The key includes the access token so a re-login
 	// cannot reuse a revoked response.
 	resourceCache map[string]userResourceHit
+	// streamIdleTimeout bounds silence while ChatNonStream collects the
+	// forced SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 // refreshCall shares one refresh round-trip across concurrent callers.
@@ -129,8 +132,9 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		loginStates: map[string]string{},
-		refresh:     map[string]*refreshCall{},
+		loginStates:       map[string]string{},
+		refresh:           map[string]*refreshCall{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -682,6 +686,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 	defer resp.Body.Close()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if readErr != nil {

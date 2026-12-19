@@ -105,6 +105,7 @@ func (c *Client) chatNonStreamOnce(client *http.Client, built chatRequestBuild, 
 	if err != nil {
 		return providers.ChatOutcome{}, false, err
 	}
+	resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

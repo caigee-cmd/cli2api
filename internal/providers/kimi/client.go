@@ -65,6 +65,9 @@ type Client struct {
 	catalogs map[string]catalogCache
 	locks    map[string]*sync.Mutex
 	logins   map[string]*loginState
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
@@ -73,12 +76,13 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		authHost: CNOAuthHost,
-		baseURL:  CNBaseURL,
-		catalogs: map[string]catalogCache{},
-		locks:    map[string]*sync.Mutex{},
-		logins:   map[string]*loginState{},
-		nowFn:    time.Now,
+		authHost:          CNOAuthHost,
+		baseURL:           CNBaseURL,
+		catalogs:          map[string]catalogCache{},
+		locks:             map[string]*sync.Mutex{},
+		logins:            map[string]*loginState{},
+		nowFn:             time.Now,
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -305,14 +309,14 @@ func (c *Client) rememberProfile(ctx context.Context, accountID string, profile 
 // Adapter wires the capability surface.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:                  ProviderID,
-		Credential:          credentialCodec{},
-		Login:               c,
-		Chat:                c,
-		Models:              c,
-		Classifier:          classifier{},
-		ImportExport:        importer{},
-		Prober:              c,
+		ID:              ProviderID,
+		Credential:      credentialCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{},
+		Prober:          c,
 		UpstreamDialect: providers.DialectOpenAIChat,
 		NativeEntries:   []providers.NativeEntry{providers.NativeEntryChat},
 		NativeChat:      c,

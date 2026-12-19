@@ -1,7 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
 import { Card } from '@heroui/react'
-import { ArrowUpRight, CaretRight } from '@phosphor-icons/react'
+import { CaretRight } from '@phosphor-icons/react'
 import { liveQueueKey, type LiveSnapshot, type LiveSticky } from '@/api/live'
 import {
   applyLiveProjection,
@@ -247,17 +246,7 @@ function InflightLiveCardInner({
             </div>
           </button>
           <div className="flex shrink-0 flex-col items-end gap-2">
-            {expanded ? (
-              <Link
-                to="/live"
-                className="inline-flex shrink-0 items-center gap-1 text-caption text-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
-                aria-label={t('inflightCardAria')}
-                onClick={(e) => e.stopPropagation()}
-              >
-                {t('inflightOpen')}
-                <ArrowUpRight size={14} aria-hidden />
-              </Link>
-            ) : (
+            {!expanded ? (
               <button
                 type="button"
                 className="inline-flex shrink-0 items-center gap-1 text-caption text-muted transition-colors hover:text-foreground"
@@ -266,7 +255,7 @@ function InflightLiveCardInner({
                 {t('inflightExpand')}
                 <CaretRight size={14} aria-hidden />
               </button>
-            )}
+            ) : null}
             {expanded && !controlled ? (
               <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                 <CompactSwitch

@@ -50,6 +50,9 @@ type Client struct {
 	mu       sync.Mutex
 	pending  map[string]*loginPending
 	listener net.Listener
+	// streamIdleTimeout bounds silence while ChatNonStream collects the
+	// Connect stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 const loginPendingTTL = 10 * time.Minute
@@ -60,10 +63,11 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		appBase:    AppBase,
-		apiBase:    APIBase,
-		serverBase: ServerBase,
-		pending:    map[string]*loginPending{},
+		appBase:           AppBase,
+		apiBase:           APIBase,
+		serverBase:        ServerBase,
+		pending:           map[string]*loginPending{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 

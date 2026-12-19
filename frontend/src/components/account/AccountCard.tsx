@@ -79,6 +79,10 @@ type Props = {
   note?: string
   pat: string
   t: Translate
+  /** Provider descriptor says browser/OAuth device login is available. */
+  browserLogin?: boolean
+  /** Provider descriptor says pasted-token (PAT/API key) login is available. */
+  patLogin?: boolean
   onPatChange: (value: string) => void
   onDeviceLogin: (loginMethod?: string) => void
   onPatLogin: () => void
@@ -148,6 +152,8 @@ export function AccountCard({
   note,
   pat,
   t,
+  browserLogin = true,
+  patLogin = true,
   onPatChange,
   onDeviceLogin,
   onPatLogin,
@@ -552,6 +558,7 @@ export function AccountCard({
       {authPanelOpen && account.enabled ? (
         <section ref={authRef} className="grid gap-3 bg-surface-secondary/55 px-3 py-3">
           <>
+          {browserLogin ? (
           <div>
             <div className="text-caption font-medium text-muted">{t('oauthDeviceFlow')}</div>
             <p className="mt-1.5 text-caption leading-5 text-muted">{account.provider === 'codex' ? t('wizardCodexBrowserLead') : t('qoderLoginHint')}</p>
@@ -594,6 +601,8 @@ export function AccountCard({
               </div>
             ) : null}
           </div>
+          ) : null}
+          {patLogin ? (
           <div>
             <div className="text-caption font-medium text-muted">{t('patFallback')}</div>
             <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
@@ -604,6 +613,7 @@ export function AccountCard({
               <Button size="sm" variant="secondary" isPending={busyKind === 'pat'} onPress={onPatLogin}><Key size={14} />{t('usePat')}</Button>
             </div>
           </div>
+          ) : null}
           {authUrl || note ? (
             <div className="text-caption">
               {authUrl ? (

@@ -11,6 +11,7 @@ import (
 // Classify maps codex upstream errors onto the internal taxonomy. The ChatGPT
 // backend returns OpenAI-style error JSON plus Cloudflare HTML on edge blocks.
 func Classify(status int, body string) providers.ClassifiedError {
+	body = providers.RedactUpstreamBody(body, 0)
 	text := strings.ToLower(body)
 	// Cloudflare edge rejection (1010 etc.) is a body match, not a status.
 	if strings.Contains(text, "cloudflare") || strings.Contains(text, "error 1010") || strings.Contains(text, "<!doctype html") {
@@ -20,7 +21,7 @@ func Classify(status int, body string) providers.ClassifiedError {
 	switch {
 	case status == 401 || code == "invalid_api_key" || strings.Contains(text, "unauthorized"):
 		return providers.ClassifiedError{Kind: accounts.KindAuth, Status: 401, Message: firstNonEmpty(message, "session dead; re-login required")}
-	case code == "insufficient_quota" || strings.Contains(text, "quota") && status == 429:
+	case status == 402 || code == "insufficient_quota" || strings.Contains(text, "insufficient balance") || strings.Contains(text, "quota") && status == 429:
 		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 429, Message: firstNonEmpty(message, "usage quota exhausted")}
 	case code == "rate_limit_exceeded" || status == 429 || strings.Contains(text, "rate limit"):
 		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: 429, Message: firstNonEmpty(message, strings.TrimSpace(body))}

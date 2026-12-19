@@ -38,6 +38,9 @@ type Client struct {
 	mu        sync.Mutex
 	catalog   []providers.ModelInfo
 	catalogAt time.Time
+	// streamIdleTimeout bounds silence while ChatNonStream collects the
+	// forced NDJSON stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
@@ -46,7 +49,8 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		baseURL: BaseURL,
+		baseURL:           BaseURL,
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 

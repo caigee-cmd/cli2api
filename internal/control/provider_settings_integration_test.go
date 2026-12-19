@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 
 type providerTestRuntime struct {
 	store accounts.AccountStore
+	mu    sync.Mutex
 	syncs []providerSync
 }
 
@@ -25,7 +27,9 @@ func (r *providerTestRuntime) StartAccount(context.Context, accounts.Account) er
 func (r *providerTestRuntime) StopAccount(string) error                             { return nil }
 func (r *providerTestRuntime) RemoveAccount(string) error                           { return nil }
 func (r *providerTestRuntime) SyncAccount(_ context.Context, before, after accounts.Account) error {
+	r.mu.Lock()
 	r.syncs = append(r.syncs, providerSync{before: before, after: after})
+	r.mu.Unlock()
 	return nil
 }
 func (r *providerTestRuntime) AccountView(context.Context, string) (accounts.AccountView, error) {

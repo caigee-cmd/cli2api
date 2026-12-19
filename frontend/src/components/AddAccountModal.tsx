@@ -22,7 +22,7 @@ import { useI18n } from '@/hooks/useI18n'
 import {
   createAccount,
   fetchLoginStatus,
-  fetchProviders,
+  fetchProvidersCached,
   importAccount,
   loginWithPat,
   completeLoginCallback,
@@ -80,8 +80,8 @@ const labelKeys: Record<string, string> = {
   'meta-global': 'accountTypeMetaGlobal',
   'minimaxcode-cn': 'accountTypeMiniMaxCodeCN',
   'minimaxcode-global': 'accountTypeMiniMaxCodeGlobal',
-  'opencode-go': 'accountTypeOpenCode',
-  'opencode-zen': 'accountTypeOpenCode',
+  'opencode-go': 'accountTypeOpenCodeGo',
+  'opencode-zen': 'accountTypeOpenCodeZen',
   'custom-api': 'accountTypeCustomAPI',
   'freemilk-global': 'accountTypeFreeMilk',
   'deveco-cn': 'accountTypeDevecoCN',
@@ -114,7 +114,7 @@ const hintKeys: Record<string, string> = {
 }
 
 async function loadProviderOptions(): Promise<ProviderOption[]> {
-  const output = await fetchProviders().catch(() => null)
+  const output = await fetchProvidersCached().catch(() => null)
   const descriptors = output?.data || []
   const options: ProviderOption[] = []
   for (const descriptor of descriptors) {
@@ -233,7 +233,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   // Command Code has no browser login (a pasted user_… key is the only auth),
   // so the wizard opens on the PAT tab instead of the browser tab.
   const hasBrowserLogin = activeOption?.descriptor.capabilities?.browser_login !== false
-  const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts' || activeOption?.provider === 'freemilk' || activeOption?.provider === 'deveco'
+  const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts' || activeOption?.provider === 'kiro' || activeOption?.provider === 'freemilk' || activeOption?.provider === 'deveco'
   const callbackLeadKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackLead' : activeOption?.provider === 'deveco' ? 'devecoCallbackLead' : 'wizardCallbackLead'
   const callbackPhKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackPh' : activeOption?.provider === 'deveco' ? 'devecoCallbackPh' : 'wizardCallbackPh'
   const busy = phase === 'busy' || phase === 'polling'
@@ -423,7 +423,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
       onAdded()
       window.setTimeout(finishAndClose, 900)
     } catch (error) {
-      setPhase('polling')
+      setPhase('idle')
       setMessage(error instanceof Error ? error.message : String(error))
     }
   }

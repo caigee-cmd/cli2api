@@ -37,6 +37,9 @@ type Client struct {
 
 	mu     sync.Mutex
 	logins map[string]*loginState
+	// streamIdleTimeout bounds silence while ChatNonStream collects the
+	// Responses SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
@@ -45,8 +48,9 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		logins: map[string]*loginState{},
-		nowFn:  time.Now,
+		logins:            map[string]*loginState{},
+		nowFn:             time.Now,
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 

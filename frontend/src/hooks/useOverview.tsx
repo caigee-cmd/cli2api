@@ -24,27 +24,35 @@ export function OverviewProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(Boolean(apiKey))
   const [error, setError] = useState<string | null>(null)
   const requestSeq = useRef(0)
+  // Key whose summary is already loaded or in flight. Lets the login flow
+  // validate with refresh(keyOverride) and then setApiKey without the effect
+  // firing a second identical /api/overview/summary request.
+  const loadedKeyRef = useRef('')
 
   const refresh = useCallback(async (keyOverride?: string, options?: RefreshOptions) => {
     const key = (keyOverride ?? apiKey).trim()
     const seq = ++requestSeq.current
     if (!key) {
+      loadedKeyRef.current = ''
       setOverview(null)
       setError(null)
       setLoading(false)
       throw new Error('missing_api_key')
     }
+    loadedKeyRef.current = key
     const silent = Boolean(options?.silent)
     if (!silent) setLoading(true)
     try {
       const data = await fetchOverviewSummary(key)
       if (seq === requestSeq.current) {
+        loadedKeyRef.current = key
         setOverview(data)
         setError(null)
       }
       return data
     } catch (err) {
       if (seq === requestSeq.current) {
+        if (loadedKeyRef.current === key) loadedKeyRef.current = ''
         const msg = err instanceof Error ? err.message : String(err)
         if (!silent) setOverview(null)
         setError(msg)
@@ -59,15 +67,14 @@ export function OverviewProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!apiKey) {
       requestSeq.current += 1
+      loadedKeyRef.current = ''
       setOverview(null)
       setLoading(false)
       setError(null)
       return
     }
+    if (loadedKeyRef.current === apiKey) return
     void refresh().catch(() => undefined)
-    // Any in-flight response from the previous key (or a previous mount) must
-    // not overwrite state after the key changes or the provider unmounts.
-    return () => { requestSeq.current += 1 }
   }, [apiKey, refresh])
 
   const value = useMemo(

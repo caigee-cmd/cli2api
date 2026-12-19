@@ -22,7 +22,10 @@ func (p *Pool) pickViaCoreLocked(items []Item, cand []int, q RouteQuery, strateg
 	// per-candidate scan or map lookup that the other strategies never read.
 	needFEFO := coreStrat == route.StrategyFEFO
 	needAdaptive := coreStrat == route.StrategyAdaptive || coreStrat == route.StrategyAggPriority
-	cands := make([]route.Candidate, 0, len(cand))
+	cands := p.coreCands[:0]
+	if cap(cands) < len(cand) {
+		cands = make([]route.Candidate, 0, len(cand))
+	}
 	for _, idx := range cand {
 		item := items[idx]
 		c := candidateFromRoutableItem(item, q, now, needFEFO)
@@ -39,18 +42,19 @@ func (p *Pool) pickViaCoreLocked(items []Item, cand []int, q RouteQuery, strateg
 		}
 		cands = append(cands, c)
 	}
+	p.coreCands = cands
 	roll := rand.Float64()
 	p.lastAdaptiveRoll = roll
-	st := &route.State{
+	st := route.State{
 		LastID:       p.lastPicked[key],
 		LatchRegion:  p.lastRegion[key],
 		AdaptiveRoll: roll,
 	}
 	if p.weightCounter != nil && p.weightCounter[key] != nil {
-		st.Counters = make(map[string]int64, len(p.weightCounter[key]))
-		for id, n := range p.weightCounter[key] {
-			st.Counters[id] = n
-		}
+		// Hand the pool-owned counter map directly to SelectStateful; the pick
+		// runs under p.mu and no other goroutine observes it. This avoids
+		// copying the map (and its buckets) on every weighted pick.
+		st.Counters = p.weightCounter[key]
 	}
 	// Region already applied to cand; Select skip-latches when single-region.
 	picked, err := route.SelectStateful(route.Query{
@@ -58,7 +62,7 @@ func (p *Pool) pickViaCoreLocked(items []Item, cand []int, q RouteQuery, strateg
 		Model:    q.PublicModel,
 		Prefer:   q.PreferAccount,
 		Strategy: coreStrat,
-	}, cands, st)
+	}, cands, &st)
 	if err != nil {
 		return items[cand[successorIndexIdx(items, cand, p.lastPicked[key])]]
 	}

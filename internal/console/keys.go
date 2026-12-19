@@ -50,6 +50,7 @@ func (h *Handler) HandleAPIKeys(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "api_key_create_failed", err.Error())
 			return
 		}
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusCreated, key)
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or POST only")
@@ -86,6 +87,7 @@ func (h *Handler) HandleAPIKeyReveal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "api_key_reveal_failed", err.Error())
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]string{"secret": secret})
 }
 

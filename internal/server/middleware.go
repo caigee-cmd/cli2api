@@ -39,17 +39,54 @@ func isOpenAIEndpoint(path string) bool {
 	}
 }
 
+const defaultCORSAllowHeaders = "Authorization, Content-Type, X-API-Key, X-Requested-With"
+
 func setOpenAICORSHeaders(w http.ResponseWriter, r *http.Request) {
 	header := w.Header()
 	header.Set("Access-Control-Allow-Origin", "*")
 	header.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	requestedHeaders := strings.TrimSpace(r.Header.Get("Access-Control-Request-Headers"))
-	if requestedHeaders == "" {
-		requestedHeaders = "Authorization, Content-Type, X-API-Key, X-Requested-With"
-	}
-	header.Set("Access-Control-Allow-Headers", requestedHeaders)
+	header.Set("Access-Control-Allow-Headers", sanitizeCORSAllowHeaders(r.Header.Get("Access-Control-Request-Headers")))
 	header.Set("Access-Control-Expose-Headers", "X-Request-Id, X-Trace-Id, X-Qoder-Account, X-CLI2API-Account, X-CLI2API-Provider, X-Qoder-Error-Kind, X-CLI2API-Error-Source")
 	header.Set("Access-Control-Max-Age", "600")
+}
+
+// sanitizeCORSAllowHeaders echoes only valid HTTP header field-name tokens from
+// the preflight request. Reflecting the raw header would let a client smuggle
+// control characters or an unbounded value into the response header.
+func sanitizeCORSAllowHeaders(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 1024 {
+		return defaultCORSAllowHeaders
+	}
+	parts := strings.Split(raw, ",")
+	allowed := make([]string, 0, len(parts))
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if !isHTTPHeaderToken(name) {
+			continue
+		}
+		allowed = append(allowed, name)
+	}
+	if len(allowed) == 0 {
+		return defaultCORSAllowHeaders
+	}
+	return strings.Join(allowed, ", ")
+}
+
+func isHTTPHeaderToken(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // setUISecurityHeaders applies browser-facing hardening to the authenticated

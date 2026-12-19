@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/route"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -563,6 +564,7 @@ type Pool struct {
 	// candidate build/sort/region tally avoid a fresh alloc and (for sort)
 	// avoid swapping full Item values on every request.
 	routeCand   []int
+	coreCands   []route.Candidate
 	regionTally map[string]int
 }
 

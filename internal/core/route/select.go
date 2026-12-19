@@ -151,22 +151,60 @@ func topAggPriorityTier(cands []Candidate) []Candidate {
 	if len(cands) == 0 {
 		return cands
 	}
-	sorted := append([]Candidate(nil), cands...)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		if sorted[i].AggPriority != sorted[j].AggPriority {
-			return sorted[i].AggPriority < sorted[j].AggPriority
+	sorted := true
+	for i := 1; i < len(cands); i++ {
+		if cands[i].AggPriority < cands[i-1].AggPriority ||
+			(cands[i].AggPriority == cands[i-1].AggPriority && cands[i].ID < cands[i-1].ID) {
+			sorted = false
+			break
 		}
-		return sorted[i].ID < sorted[j].ID
-	})
-	top := sorted[0].AggPriority
+	}
+	if !sorted {
+		sortedCands := append([]Candidate(nil), cands...)
+		sort.SliceStable(sortedCands, func(i, j int) bool {
+			if sortedCands[i].AggPriority != sortedCands[j].AggPriority {
+				return sortedCands[i].AggPriority < sortedCands[j].AggPriority
+			}
+			return sortedCands[i].ID < sortedCands[j].ID
+		})
+		cands = sortedCands
+	}
+	top := cands[0].AggPriority
 	end := 1
-	for end < len(sorted) && sorted[end].AggPriority == top {
+	for end < len(cands) && cands[end].AggPriority == top {
 		end++
 	}
-	return sorted[:end]
+	return cands[:end]
 }
 
 func filterCandidates(q Query, items []Candidate) []Candidate {
+	// Fast path: when every input is admissible and already ID-sorted (the
+	// executor Pool projects pre-filtered, ID-sorted candidates), return the
+	// input slice directly instead of copying and re-sorting on every pick.
+	allMatch := true
+	sorted := true
+	for i := range items {
+		it := &items[i]
+		if !candidateAdmissible(*it) ||
+			(q.Provider != "" && !strings.EqualFold(it.Provider, q.Provider)) ||
+			(q.Region != "" && !strings.EqualFold(it.Region, q.Region)) ||
+			(it.MaxInFlight > 0 && it.InFlight >= it.MaxInFlight) {
+			allMatch = false
+			break
+		}
+		if i > 0 && items[i-1].ID > it.ID {
+			sorted = false
+		}
+	}
+	if allMatch {
+		if sorted {
+			return items
+		}
+		out := make([]Candidate, len(items))
+		copy(out, items)
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+		return out
+	}
 	out := make([]Candidate, 0, len(items))
 	for _, it := range items {
 		if !candidateAdmissible(it) {

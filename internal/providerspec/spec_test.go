@@ -21,6 +21,26 @@ func TestValidateRequiresFields(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsContradictoryCapabilities(t *testing.T) {
+	s := providerspec.Spec{
+		ID: "x", Label: "X", Runtime: providerspec.RuntimeInProcess,
+		Dialect: providerspec.DialectOpenAIChat, TransformProfile: providerspec.ProfileCompat,
+		Regions:      []providerspec.Region{{ID: "r", Label: "R"}},
+		Capabilities: providerspec.Capabilities{Stream: true},
+	}
+	if err := s.Validate(); err == nil {
+		t.Fatal("stream without chat must fail validation")
+	}
+	s.Capabilities = providerspec.Capabilities{Chat: true, BrowserLogin: true}
+	if err := s.Validate(); err == nil {
+		t.Fatal("browser_login without login must fail validation")
+	}
+	s.Capabilities = providerspec.Capabilities{Chat: true, Stream: true, Login: true, BrowserLogin: true}
+	if err := s.Validate(); err != nil {
+		t.Fatalf("consistent capabilities rejected: %v", err)
+	}
+}
+
 func TestRegistryRoundTrip(t *testing.T) {
 	r := providerspec.NewRegistry()
 	s := providerspec.Spec{

@@ -84,6 +84,7 @@ type ResponsesRequest struct {
 	Tools             json.RawMessage `json:"tools,omitempty"`
 	ToolChoice        json.RawMessage `json:"tool_choice,omitempty"`
 	Reasoning         json.RawMessage `json:"reasoning,omitempty"`
+	Temperature       json.RawMessage `json:"temperature,omitempty"`
 	TopP              json.RawMessage `json:"top_p,omitempty"`
 	ParallelToolCalls *bool           `json:"parallel_tool_calls,omitempty"`
 	Text              json.RawMessage `json:"text,omitempty"`
@@ -250,6 +251,7 @@ func translateResponses(request ResponsesRequest) (ChatRequest, map[string]Respo
 		Model:             strings.TrimSpace(request.Model),
 		Stream:            request.Stream,
 		MaxTokens:         request.MaxOutputTokens,
+		Temperature:       request.Temperature,
 		ReasoningEffort:   responseReasoningEffort(request.Reasoning),
 		TopP:              request.TopP,
 		ParallelToolCalls: request.ParallelToolCalls,

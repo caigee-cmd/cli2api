@@ -40,7 +40,7 @@ import { RequestTimeline } from '@/components/logview/RequestTimeline'
 import { LatencyStats } from '@/components/ui/LatencyStats'
 import { computeOutputTokensPerSecond, formatBytes, formatLatency, formatTokensPerSecond } from '@/lib/format'
 import { SearchBar } from '@/components/ui/SearchBar'
-import { dateValueToISO, isoToDateValue, TimeRangePicker, type DateRangeValue } from '@/components/ui/TimeRangePicker'
+import { dateValueToISO, isoToDateValue, defaultRangeValue, TimeRangePicker, type DateRangeValue } from '@/components/ui/TimeRangePicker'
 import { useI18n } from '@/hooks/useI18n'
 import { useApiKeyOptions } from '@/hooks/useApiKeyOptions'
 import { accountProviderFamilyLabel, accountProviderLabel } from '@/lib/provider'
@@ -307,6 +307,8 @@ export function LogsPage() {
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState('')
   const detailRequestRef = useRef(0)
+  const requestListSeq = useRef(0)
+  const runtimeListSeq = useRef(0)
   const [clearOpen, setClearOpen] = useState(false)
   const [busy, setBusy] = useState(false)
 
@@ -467,6 +469,7 @@ export function LogsPage() {
   }
 
   const loadRequests = useCallback(async (quiet = false) => {
+    const seq = ++requestListSeq.current
     if (!quiet) setLoading(true)
     try {
       const range = requestId
@@ -488,13 +491,15 @@ export function LogsPage() {
         limit: pageSize,
         offset: (currentPage - 1) * pageSize,
       })
+      if (seq !== requestListSeq.current) return
       setRequests(result.items || [])
       setTotal(result.total || 0)
       setError('')
     } catch (err) {
+      if (seq !== requestListSeq.current) return
       if (!quiet) setError(err instanceof Error ? err.message : String(err))
     } finally {
-      if (!quiet) {
+      if (seq === requestListSeq.current && !quiet) {
         setLoading(false)
         setBooted(true)
       }
@@ -505,6 +510,7 @@ export function LogsPage() {
   runtimeSnapshotRef.current = { items: runtime, total: runtimeTotal }
 
   const loadRuntime = useCallback(async (quiet = false) => {
+    const seq = ++runtimeListSeq.current
     if (!quiet) setLoading(true)
     try {
       const result = await fetchRuntimeLogs({
@@ -514,6 +520,7 @@ export function LogsPage() {
         limit: runtimePageSize,
         offset: (currentRuntimePage - 1) * runtimePageSize,
       })
+      if (seq !== runtimeListSeq.current) return
       const items = result.items || []
       const total = result.total ?? 0
       // Quiet polls: skip setState when the page fingerprint is unchanged.
@@ -528,9 +535,10 @@ export function LogsPage() {
       setRuntimeTotal(total)
       setError('')
     } catch (err) {
+      if (seq !== runtimeListSeq.current) return
       if (!quiet) setError(err instanceof Error ? err.message : String(err))
     } finally {
-      if (!quiet) {
+      if (seq === runtimeListSeq.current && !quiet) {
         setLoading(false)
         setBooted(true)
       }
@@ -793,7 +801,11 @@ export function LogsPage() {
               <span className="text-xs font-medium text-muted">{t('logsTimeRange')}</span>
               <FilterToggle
                 value={timeRange}
-                onChange={(next) => setTimeRange(next as TimeRange)}
+                onChange={(next) => {
+                  const range = next as TimeRange
+                  if (range === 'custom' && !customRange) setCustomRange(defaultRangeValue())
+                  setTimeRange(range)
+                }}
                 ariaLabel={t('logsTimeRange')}
                 options={[
                   { id: 'all', label: t('logsTimeAll') },
@@ -807,7 +819,7 @@ export function LogsPage() {
                 <TimeRangePicker
                   className="w-[min(100%,42rem)]"
                   value={customRange}
-                  onChange={setCustomRange}
+                  onChange={(next) => { if (next) setCustomRange(next) }}
                   ariaLabel={t('logsTimeRange')}
                   fromLabel={t('logsTimeFrom')}
                   toLabel={t('logsTimeTo')}

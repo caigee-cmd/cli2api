@@ -153,6 +153,7 @@ func (h *Handler) HandleAccountBundleExport(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusInternalServerError, "account_export_failed", err.Error())
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, bundle)
 }
 
@@ -338,6 +339,7 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 		} else {
 			payload["credential"] = json.RawMessage(exported.Credential)
 		}
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, payload)
 		return
 	}
@@ -392,15 +394,34 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 	case "login_complete":
 		writeJSON(w, http.StatusOK, map[string]any{"login": map[string]any{"status": result.LoginStatus, "message": result.LoginMsg}})
 	case "worker":
-		for key, values := range result.Worker.Header {
-			for _, value := range values {
-				w.Header().Add(key, value)
-			}
-		}
+		copyWorkerResponseHeaders(w.Header(), result.Worker.Header)
 		w.WriteHeader(result.Worker.Status)
 		_, _ = w.Write(result.Worker.Body)
 	default:
 		writeErr(w, http.StatusNotFound, "not_found", "unknown account action")
+	}
+}
+
+// copyWorkerResponseHeaders forwards only safe response headers from a
+// child-process worker admin reply. Hop-by-hop headers, Content-Length, Date
+// and Set-Cookie are dropped so a worker cannot desync or inject console
+// cookies through the authenticated console proxy.
+func copyWorkerResponseHeaders(dst, src http.Header) {
+	for key, values := range src {
+		canonical := http.CanonicalHeaderKey(key)
+		switch canonical {
+		case "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade", "Content-Length", "Set-Cookie", "Date":
+			continue
+		}
+		if canonical != "Content-Type" && canonical != "Retry-After" && canonical != "Cache-Control" && !strings.HasPrefix(canonical, "X-") {
+			continue
+		}
+		for _, value := range values {
+			if strings.ContainsAny(value, "\r\n") {
+				continue
+			}
+			dst.Add(canonical, value)
+		}
 	}
 }
 

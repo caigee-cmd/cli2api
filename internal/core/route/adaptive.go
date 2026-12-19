@@ -68,7 +68,13 @@ func AdaptivePickWeighted(cands []Candidate, lastID string, roll float64) Candid
 		return cands[0]
 	}
 	median := peerLatencyMedian(cands)
-	weights := make([]float64, len(cands))
+	var stackWeights [64]float64
+	var weights []float64
+	if len(cands) <= len(stackWeights) {
+		weights = stackWeights[:len(cands)]
+	} else {
+		weights = make([]float64, len(cands))
+	}
 	total := 0.0
 	for i, it := range cands {
 		w := AdaptiveScore(it.Priority, it.InFlight, it.MaxInFlight, it.Adaptive, median)
@@ -78,10 +84,13 @@ func AdaptivePickWeighted(cands []Candidate, lastID string, roll float64) Candid
 	if total <= 0 {
 		return pickRoundRobin(cands, &State{LastID: lastID})
 	}
-	weights = ApplyExploreFloor(weights)
+	// Apply the exploration floor in place and sum the adjusted weights. This
+	// matches ApplyExploreFloor numerically without allocating a second slice.
+	per := total * AdaptiveExploreFloor / float64(len(cands))
 	adjustedTotal := 0.0
-	for _, w := range weights {
-		adjustedTotal += w
+	for i := range weights {
+		weights[i] = weights[i]*(1-AdaptiveExploreFloor) + per
+		adjustedTotal += weights[i]
 	}
 	if roll < 0 {
 		roll = 0
@@ -101,7 +110,13 @@ func AdaptivePickWeighted(cands []Candidate, lastID string, roll float64) Candid
 }
 
 func peerLatencyMedian(cands []Candidate) float64 {
-	vals := make([]float64, 0, len(cands))
+	var stackVals [64]float64
+	var vals []float64
+	if len(cands) <= len(stackVals) {
+		vals = stackVals[:0]
+	} else {
+		vals = make([]float64, 0, len(cands))
+	}
 	for _, it := range cands {
 		s := it.Adaptive
 		if s == nil || !s.Fresh || s.Samples < AdaptiveLatencyMinSamples || s.LatencyEMA <= 0 {

@@ -53,6 +53,9 @@ type Client struct {
 
 	mu       sync.Mutex
 	catalogs map[string]catalogCache
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
@@ -61,7 +64,8 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		catalogs: map[string]catalogCache{},
+		catalogs:          map[string]catalogCache{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 

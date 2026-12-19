@@ -1,5 +1,5 @@
 import { FilterToggle } from '@/components/ui/FilterToggle'
-import { TimeRangePicker, type DateRangeValue } from '@/components/ui/TimeRangePicker'
+import { TimeRangePicker, defaultRangeValue, type DateRangeValue } from '@/components/ui/TimeRangePicker'
 import { STATS_WINDOW_LABEL, type StatsWindow } from '@/lib/statsWindow'
 
 /**
@@ -29,7 +29,12 @@ export function StatsWindowControls({
         onChange={(next) => {
           const window = next as StatsWindow
           if (value === window) return
-          if (window !== 'custom' || custom) onBusy?.()
+          if (window === 'custom' && !custom) {
+            onBusy?.()
+            onCustomChange(defaultRangeValue())
+          } else if (window !== 'custom' || custom) {
+            onBusy?.()
+          }
           onChange(window)
         }}
         ariaLabel={t('statsTraffic')}
@@ -40,7 +45,8 @@ export function StatsWindowControls({
           className="w-[min(100%,24rem)]"
           value={custom}
           onChange={(next) => {
-            if (next) onBusy?.()
+            if (!next) return
+            onBusy?.()
             onCustomChange(next)
           }}
           ariaLabel={t('statsWindowCustom')}

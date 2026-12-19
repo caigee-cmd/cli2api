@@ -12,7 +12,7 @@ import {
   type AggregationPreviewResult,
   type AggregationRecord,
 } from '@/api/modelPools'
-import { fetchAccounts, fetchModels, fetchProviders, watchModelsRefresh, type ProviderDescriptor } from '@/api/overview'
+import { fetchAccounts, fetchModels, fetchProvidersCached, watchModelsRefresh, type ProviderDescriptor } from '@/api/overview'
 import { fetchSystemSettings, updateSystemSettings } from '@/api/system'
 import type { ModelInfo } from '@/api/types'
 import { ProviderMark } from '@/components/ProviderMark'
@@ -137,7 +137,7 @@ export function ModelPoolEditorPage() {
       try {
         const [aggResult, providerResult, modelResult, accountResult, system] = await Promise.all([
           fetchAggregations(),
-          fetchProviders(),
+          fetchProvidersCached(),
           fetchModels(undefined, false, 'regional', { keepMembers: true }),
           fetchAccounts(),
           fetchSystemSettings(),
@@ -276,10 +276,17 @@ export function ModelPoolEditorPage() {
       const body = payload()
       if (isNew) {
         const saved = await createAggregation({ ...body, id: modelId.trim().toLowerCase() })
+        // Keep the editor state and the nested-pool list in sync, and mark the
+        // saved route as loaded so navigating to it does not refetch every
+        // provider/model/account/settings list a second time.
+        setAggregations((current) => [...current.filter((item) => item.id !== saved.id), saved])
+        hydrate(saved)
+        loadedKey.current = saved.id
         toast({ type: 'success', title: t('modelPoolSaved') })
         navigate(`/model-pool/${saved.id}`, { replace: true })
       } else {
         const saved = await updateAggregation(routeId, body)
+        setAggregations((current) => current.map((item) => item.id === saved.id ? saved : item))
         hydrate(saved)
         toast({ type: 'success', title: t('modelPoolSaved') })
       }
@@ -329,7 +336,7 @@ export function ModelPoolEditorPage() {
     setPreview(null)
     setPreviewError('')
     setPreviewBusy(false)
-  }, [doc, strategy, message])
+  }, [doc, strategy, message, allowFallbacks, maxAttempts])
 
   const draft = useMemo(
     () => draftPreview(doc, message, models, aggregations, t),

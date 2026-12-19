@@ -55,6 +55,10 @@ export function isDevecoProvider(provider?: string) {
   return String(provider || '').toLowerCase() === 'deveco'
 }
 
+export function isKiroProvider(provider?: string) {
+  return String(provider || '').toLowerCase() === 'kiro'
+}
+
 export function isMetaProvider(provider?: string) {
   const value = String(provider || '').toLowerCase()
   return value === 'meta' || value === 'muse'
@@ -78,6 +82,7 @@ export function accountProviderFamilyLabel(
   if (isCustomProvider(providerID)) return 'Custom API'
   if (isFreeMilkProvider(providerID)) return 'FreeMilk'
   if (isDevecoProvider(providerID)) return 'DevEco Code'
+  if (isKiroProvider(providerID)) return 'Kiro'
   if (isMetaProvider(providerID)) return 'Muse (Meta)'
   if (isQoderProvider(providerID)) return 'Qoder'
   return provider || t('account')
@@ -128,6 +133,9 @@ export function accountProviderLabel(
   }
   if (isDevecoProvider(providerID)) {
     return t('accountTypeDevecoCN')
+  }
+  if (isKiroProvider(providerID)) {
+    return regionID === 'eu-central-1' ? t('accountTypeKiroEU') : t('accountTypeKiroUS')
   }
   if (isMetaProvider(providerID)) {
     return t('accountTypeMetaGlobal')

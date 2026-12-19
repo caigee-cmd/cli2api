@@ -9,6 +9,7 @@ import { pressScale } from '@/hooks/useGsapReveal'
 import { useI18n } from '@/hooks/useI18n'
 import { useOverview } from '@/hooks/useOverview'
 import { useCrossProviderPool } from '@/hooks/useCrossProviderPool'
+import { useLiveFrame } from '@/hooks/useLive'
 
 const nav = [
   { to: '/', key: 'navOverview', icon: Gauge, section: 'workspace', end: true },
@@ -130,7 +131,10 @@ function SidebarStatusSkeleton({ label }: { label: string }) {
  */
 function InFlightIndicator({ initial, collapsed }: { initial: number; collapsed: boolean }) {
   const { t } = useI18n()
-  const value = initial
+  // Reuse the shared live snapshot when the Overview page is polling; other
+  // pages keep the overview summary count without starting another request.
+  const live = useLiveFrame()
+  const value = live?.in_flight ?? initial
 
   const label = t('sidebarInFlight', { count: value })
   return (
@@ -153,7 +157,13 @@ function InFlightIndicator({ initial, collapsed }: { initial: number; collapsed:
 export function AppSidebar({ mobileOpen, onClose }: Props) {
   const { t } = useI18n()
   const { overview, loading } = useOverview()
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem(COLLAPSE_KEY) === '1')
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem(COLLAPSE_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
   const proxyOk = Boolean(overview?.proxy?.ok)
   const workerOk = Boolean(overview?.worker?.ok)
   const healthy = proxyOk && workerOk
@@ -164,7 +174,11 @@ export function AppSidebar({ mobileOpen, onClose }: Props) {
   function toggleCollapsed() {
     setCollapsed((current) => {
       const next = !current
-      localStorage.setItem(COLLAPSE_KEY, next ? '1' : '0')
+      try {
+        localStorage.setItem(COLLAPSE_KEY, next ? '1' : '0')
+      } catch {
+        /* storage disabled: keep the in-memory state */
+      }
       return next
     })
   }

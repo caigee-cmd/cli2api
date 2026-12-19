@@ -3,20 +3,14 @@ package opencode
 import (
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
-var secretPattern = regexp.MustCompile(`(?i)bearer\s+\S+|sk-[A-Za-z0-9_\-]+`)
-
 func redactSecrets(text string) string {
-	if text == "" {
-		return text
-	}
-	return secretPattern.ReplaceAllString(text, "[redacted]")
+	return providers.RedactUpstreamBody(text, 0)
 }
 
 // Classify maps OpenCode HTTP errors onto the executor taxonomy.

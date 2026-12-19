@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -273,6 +275,52 @@ func TestChatSendsModeHeader(t *testing.T) {
 	}
 	if outcome.Content != "hi" || outcome.FinishReason != "stop" {
 		t.Fatalf("outcome %+v", outcome)
+	}
+}
+
+func TestChatNonStreamStalledCollectFailsStreamIdle(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/models" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]any{{
+				"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash", "mode": "m10",
+				"api_format": "chat_completions", "tier": "free", "context_window": 983040,
+			}}})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+
+	raw, _ := (Credential{AccessToken: "access-1", DeviceID: "device-1"}).Encode()
+	store := &memoryStore{
+		accounts:    map[string]accounts.Account{"acc": {}},
+		credentials: map[string][]byte{"acc": raw},
+	}
+	client := NewClient(store)
+	client.chatBase = server.URL
+	client.apiBase = server.URL
+	client.http = server.Client()
+	client.streamIdleTimeout = 60 * time.Millisecond
+
+	started := time.Now()
+	_, err := client.ChatNonStream(context.Background(), "acc", translate.ChatRequest{
+		Model:    "deepseek-v4.1-flash",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if !errors.Is(err, providers.ErrStreamIdle) {
+		t.Fatalf("err=%v, want ErrStreamIdle", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("stalled collect took %s; idle guard did not fire", elapsed)
 	}
 }
 

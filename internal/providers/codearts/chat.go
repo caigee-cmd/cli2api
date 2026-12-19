@@ -58,6 +58,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	upstream = providers.CollectedBody(upstream, c.streamIdleTimeout)
 	defer upstream.Body.Close()
 	completion, err := aggregateRaw(upstream.Body)
 	if err != nil {

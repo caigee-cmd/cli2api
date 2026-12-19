@@ -224,6 +224,26 @@ func (b *cancelOnCloseBody) Close() error {
 	return err
 }
 
+// CollectedBody applies the shared stream-idle guard to a response body that a
+// provider forces to SSE and collects inside ChatNonStream. A stalled body then
+// fails with ErrStreamIdle within the same idle window the streaming relay
+// uses, instead of waiting for the executor's much longer NonStreamTimeout. A
+// non-positive timeout resolves CLI2API_STREAM_IDLE_MS (default 90s); a nil
+// response or body is a no-op.
+func CollectedBody(resp *http.Response, timeout time.Duration) *http.Response {
+	if resp == nil || resp.Body == nil {
+		return resp
+	}
+	if timeout <= 0 {
+		timeout = ResolveStreamIdleTimeout()
+	}
+	if timeout <= 0 {
+		return resp
+	}
+	resp.Body = NewIdleBody(resp.Body, timeout)
+	return resp
+}
+
 // IdleBody turns a stream that stops producing bytes into ErrStreamIdle. The
 // timer resets on every successful read, so a long but progressing answer is
 // unaffected. Close stops the timer and is idempotent.

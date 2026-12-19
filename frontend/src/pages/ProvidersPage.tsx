@@ -1,10 +1,10 @@
-import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Button, Card, Chip, Table, Tooltip } from '@heroui/react'
 import { ArrowClockwise, CaretRight, MagnifyingGlass, Info, Lightning, GearSix } from '@phosphor-icons/react'
 import { useCollapse } from '@/hooks/useCollapse'
 import { useI18n } from '@/hooks/useI18n'
 import { useOverview } from '@/hooks/useOverview'
-import { checkModels, fetchAccounts, fetchModelsCached, fetchProviders, reloadModels, refreshModels, watchModelsRefresh, type ModelProbeResponse, type ModelProbeResult, type ProviderDescriptor } from '@/api/overview'
+import { checkModels, fetchAccounts, fetchModelsCached, fetchProvidersCached, reloadModels, refreshModels, watchModelsRefresh, type ModelProbeResponse, type ModelProbeResult, type ProviderDescriptor } from '@/api/overview'
 import { fetchProviderPolicies, type ProviderPolicy } from '@/api/providerSettings'
 import type { Overview } from '@/api/types'
 import { ProviderMark } from '@/components/ProviderMark'
@@ -17,6 +17,7 @@ import { PageAlert } from '@/components/ui/PageAlert'
 import { ProvidersPageSkeleton, ProvidersTableSkeleton } from '@/components/ui/PageSkeletons'
 import { SearchBar } from '@/components/ui/SearchBar'
 import { modelCreditsText, modelIsFree } from '@/lib/format'
+import { chunkModelIds, mergeProbeResponses } from '@/lib/modelProbe'
 import { accountProviderLabel } from '@/lib/provider'
 
 type ModelInfo = NonNullable<Overview['models']>[number]
@@ -398,24 +399,33 @@ export function ProvidersPage() {
   const [modelsLoading, setModelsLoading] = useState(true)
   const [checking, setChecking] = useState(false)
   const [probeResult, setProbeResult] = useState<ModelProbeResponse | null>(null)
+  const stopPollRef = useRef<(() => void) | null>(null)
   useEffect(() => {
     let cancelled = false
-    let stopPoll: (() => void) | undefined
     void fetchModelsCached(undefined, 'regional', { keepMembers: true })
       .then((data) => {
         if (cancelled) return
         setModels(data.data || [])
         if (data.catalog_refreshing) {
-          stopPoll = watchModelsRefresh((next) => setModels(next.data || []), undefined, 'regional', { keepMembers: true })
+          stopPollRef.current?.()
+          stopPollRef.current = watchModelsRefresh((next) => setModels(next.data || []), undefined, 'regional', { keepMembers: true })
         }
       })
-      .catch(() => undefined)
+      .catch((error) => {
+        if (cancelled) return
+        setMessageError(true)
+        setMessage(error instanceof Error ? error.message : String(error))
+      })
       .finally(() => { if (!cancelled) setModelsLoading(false) })
-    void fetchProviders()
+    void fetchProvidersCached()
       .then((result) => {
         if (!cancelled) setProviderOptions(providerRegionOptions(result.data || []))
       })
-      .catch(() => undefined)
+      .catch((error) => {
+        if (cancelled) return
+        setMessageError(true)
+        setMessage(error instanceof Error ? error.message : String(error))
+      })
       .finally(() => { if (!cancelled) setProvidersLoading(false) })
     void fetchAccounts(false)
       .then((result) => { if (!cancelled) setAccountList(result.data || []) })
@@ -434,7 +444,8 @@ export function ProvidersPage() {
       .finally(() => { if (!cancelled) setPoliciesLoading(false) })
     return () => {
       cancelled = true
-      stopPoll?.()
+      stopPollRef.current?.()
+      stopPollRef.current = null
     }
   }, [])
 
@@ -589,6 +600,11 @@ export function ProvidersPage() {
     try {
       const data = await refreshModels(undefined, 'regional', { keepMembers: true })
       setModels(data.data || [])
+      stopPollRef.current?.()
+      stopPollRef.current = null
+      if (data.catalog_refreshing) {
+        stopPollRef.current = watchModelsRefresh((next) => setModels(next.data || []), undefined, 'regional', { keepMembers: true })
+      }
     } catch (error) {
       setMessageError(true)
       setMessage(error instanceof Error ? error.message : String(error))
@@ -619,7 +635,8 @@ export function ProvidersPage() {
   }
 
   async function onCheckAllModels() {
-    if (!models.length) {
+    const batches = chunkModelIds(models.map((model) => model.id))
+    if (!batches.length) {
       setMessage(t('checkModelsEmpty'))
       setMessageError(false)
       return
@@ -628,8 +645,16 @@ export function ProvidersPage() {
     setProbeResult(null)
     setMessage('')
     setMessageError(false)
+    const parts: ModelProbeResponse[] = []
     try {
-      const result = await checkModels(models.map((model) => model.id))
+      // The backend accepts at most 100 unique ids per probe request; walk
+      // batches sequentially and merge them into one result table.
+      for (const batch of batches) {
+        const part = await checkModels(batch)
+        parts.push(part)
+        setProbeResult(mergeProbeResponses(parts))
+      }
+      const result = mergeProbeResponses(parts)
       setProbeResult(result)
       setMessage(t('checkModelsSummary', {
         passed: result.summary.passed,
@@ -640,6 +665,7 @@ export function ProvidersPage() {
     } catch (error) {
       setMessageError(true)
       setMessage(error instanceof Error ? error.message : String(error))
+      if (parts.length) setProbeResult(mergeProbeResponses(parts))
     } finally {
       setChecking(false)
     }

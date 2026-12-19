@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/core/transport"
@@ -47,6 +48,9 @@ type Client struct {
 	// cache estimates prompt-cache reads and writes Kiro does not report.
 	// A nil cache (tests build Client directly) estimates nothing.
 	cache *promptCache
+	// streamIdleTimeout bounds silence while ChatNonStream collects the
+	// streamed chat response. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
@@ -57,7 +61,8 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		cache: newPromptCache(),
+		cache:             newPromptCache(),
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -258,6 +263,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 	defer resp.Body.Close()
 	return collectOutcome(resp.Body, resolved.ReasoningLevel)
 }

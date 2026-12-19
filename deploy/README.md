@@ -66,6 +66,7 @@ Use **Accounts** to add an account with its supported login method:
 | MiniMax Code | Global / CN | Browser OAuth, `minimaxcode-oauth-v1` | Experimental |
 | OpenCode | Go / Zen | API key, `opencode-key-v1` | Experimental |
 | Custom API | API | Base URL + API key, `custom-api-v1` / `provider-spec-v1` | Experimental |
+| FreeMilk | Global | Browser OAuth, `freemilk-oauth-v1` | Experimental |
 | DevEco Code | CN | Browser OAuth, `deveco-oauth-v1` | Experimental |
 
 The Status column matches the console's account picker: Qoder, WorkBuddy, and
@@ -174,7 +175,10 @@ console; environment variables cannot replace it.
 | `SSL_CERT_FILE` | unset | Standard Go custom root CA bundle for an internal/self-signed upstream; use instead of disabling TLS verification |
 | `QODER_SSE_DIAGNOSTIC_MODELS` | empty | Comma-separated Qoder model IDs for redacted SSE diagnostics in Runtime Logs; `*` enables all |
 | `QODER_WORKER_BASE_PORT` | `32100` | Internal child-runtime port range |
-| `QODER_STREAM_TTFB_MS` | `60000` | Qoder stream first-byte deadline in ms (response head + first meaningful SSE data line after 200), Go side and worker; min `5000`; timeout fails over to the next account |
+| `CLI2API_STREAM_TTFB_MS` | `90000` | Shared stream first-byte deadline in ms (response head + first meaningful SSE event), every provider; min `5000`; timeout fails over to the next account |
+| `CLI2API_STREAM_IDLE_MS` | `90000` | Shared stream idle deadline in ms (resets on every read, including collected forced-SSE non-stream bodies); min `10000`; stalls fail over without cooling the account |
+| `CLI2API_NONSTREAM_TIMEOUT_MS` | `900000` | Total deadline for one buffered non-stream attempt in ms; min `30000` |
+| `QODER_STREAM_TTFB_MS` | `90000` | Legacy Qoder override for the stream first-byte deadline in ms; Go side and worker; min `5000`; falls back to `CLI2API_STREAM_TTFB_MS` |
 | `QODER_STREAM_TOTAL_MS` | `300000` | Qoder worker mid-stream stall timeout in ms: aborts only after this long with no new chunk (resets per chunk, not a wall-clock cap); never below the TTFB value |
 | `QODER_SIGNATURE_SECRET` | built-in | Override the COSY request-signing secret for in-process Qoder; leave unset unless upstream rotates it |
 | `QODER_PROXY_URL` | empty | Initial global outbound proxy: `http(s)://`, `direct`, or `none`; saved console settings take precedence |

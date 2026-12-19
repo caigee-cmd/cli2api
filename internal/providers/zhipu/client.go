@@ -40,6 +40,9 @@ type Client struct {
 
 	mu       sync.Mutex
 	catalogs map[string]catalogCache
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
@@ -48,7 +51,8 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		catalogs: map[string]catalogCache{},
+		catalogs:          map[string]catalogCache{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -129,13 +133,13 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 // pasted API key, exposed through the PAT tab.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:                  "zhipu",
-		Credential:          credentialCodec{},
-		Chat:                c,
-		Models:              c,
-		Classifier:          classifier{},
-		ImportExport:        importer{},
-		Prober:              c,
+		ID:              "zhipu",
+		Credential:      credentialCodec{},
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{},
+		Prober:          c,
 		UpstreamDialect: providers.DialectOpenAIChat,
 		NativeEntries:   []providers.NativeEntry{providers.NativeEntryChat},
 		NativeChat:      c,

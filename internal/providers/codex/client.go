@@ -66,6 +66,9 @@ type Client struct {
 	listener      net.Listener
 	refresh       map[string]*refreshCall
 	quotaCache    map[string]*providers.QuotaInfo
+	// streamIdleTimeout bounds silence while ChatNonStream collects the
+	// Responses stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 // refreshCall singleflights token refresh by account so concurrent requests
@@ -83,9 +86,10 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		pending:       map[string]*loginPending{},
-		pendingStates: map[string]string{},
-		refresh:       map[string]*refreshCall{},
+		pending:           map[string]*loginPending{},
+		pendingStates:     map[string]string{},
+		refresh:           map[string]*refreshCall{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -907,6 +911,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
 	}
+	resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 	outcome, err := aggregate(resp.Body, req.Model)
 	if err != nil {
 		return providers.ChatOutcome{}, err

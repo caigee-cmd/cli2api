@@ -58,6 +58,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	upstream = providers.CollectedBody(upstream, c.streamIdleTimeout)
 	defer upstream.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(upstream.Body, 8<<20))
 	if err != nil {

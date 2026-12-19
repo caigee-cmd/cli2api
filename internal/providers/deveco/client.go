@@ -56,6 +56,9 @@ type Client struct {
 
 	// realName caches a real-name verdict per (uid, accessToken) for 30s.
 	realName verdictCache
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
@@ -65,11 +68,12 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		logins:      map[string]*pendingLogin{},
-		refresh:     map[string]*refreshCall{},
-		catalogs:    map[string]catalogCache{},
-		gate:        newAccountGate(gateConfigFromEnv()),
-		exitTimeout: exitQueueTimeout,
+		logins:            map[string]*pendingLogin{},
+		refresh:           map[string]*refreshCall{},
+		catalogs:          map[string]catalogCache{},
+		gate:              newAccountGate(gateConfigFromEnv()),
+		exitTimeout:       exitQueueTimeout,
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 

@@ -45,6 +45,9 @@ type Direct struct {
 	// and, after a 200, for the first meaningful SSE data line
 	// (ensureMeaningfulUpstream). Zero falls back to defaultFirstByteTimeout.
 	ttfb time.Duration
+	// idle bounds silence between SSE chunks while ChatNonStream collects the
+	// forced-SSE response body. Zero resolves CLI2API_STREAM_IDLE_MS.
+	idle time.Duration
 	// guard is the optional per-account traffic limiter (default off).
 	guard *trafficGuard
 	// proxyStore applies Effective account/global proxy on chat egress via
@@ -63,6 +66,7 @@ func NewDirect(store CredentialStore, region func(context.Context, string) (stri
 		}),
 		now:   time.Now,
 		ttfb:  resolveFirstByteTimeout(),
+		idle:  providers.ResolveStreamIdleTimeout(),
 		guard: newTrafficGuard(trafficGuardConfigFromEnv()),
 	}
 	if ps, ok := any(store).(accountProxyLookup); ok {
@@ -279,6 +283,7 @@ func (d *Direct) chatNonStreamOnce(ctx context.Context, accountID string, req tr
 			release()
 			return providers.ChatOutcome{}, err
 		}
+		resp = providers.CollectedBody(resp, d.idle)
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		resp.Body.Close()
 		release()

@@ -40,6 +40,10 @@ type Client struct {
 	// upstream response head before failing over. Resolved from
 	// QODER_STREAM_TTFB_MS at construction; zero falls back to the default.
 	firstByteTimeout time.Duration
+	// streamIdleTimeout bounds silence while the legacy worker-path
+	// ChatNonStream buffers a response body. Zero resolves
+	// CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 
 	// direct is the in-process chat path. When set, chat does not enter the
 	// per-account Node worker. Login, catalog, and quota still use that worker.
@@ -75,16 +79,62 @@ type cachedBridge struct {
 
 func NewClient() *Client {
 	return &Client{
-		modelsHTTP:       providers.NewHTTPClient(15 * time.Second),
-		healthHTTP:       providers.NewHTTPClient(2 * time.Second),
-		quotaHTTP:        providers.NewHTTPClient(5 * time.Second),
-		adminHTTP:        providers.NewHTTPClient(120 * time.Second),
-		chatHTTP:         providers.NewHTTPClient(120 * time.Second),
-		loginTimeout:     90 * time.Second,
-		loginInterval:    200 * time.Millisecond,
-		firstByteTimeout: resolveFirstByteTimeout(),
-		bridges:          make(map[string]*cachedBridge),
+		modelsHTTP:        providers.NewHTTPClient(15 * time.Second),
+		healthHTTP:        providers.NewHTTPClient(2 * time.Second),
+		quotaHTTP:         providers.NewHTTPClient(5 * time.Second),
+		adminHTTP:         providers.NewHTTPClient(120 * time.Second),
+		chatHTTP:          providers.NewHTTPClient(120 * time.Second),
+		loginTimeout:      90 * time.Second,
+		loginInterval:     200 * time.Millisecond,
+		firstByteTimeout:  resolveFirstByteTimeout(),
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
+		bridges:           make(map[string]*cachedBridge),
 	}
+}
+
+type classifier struct{}
+
+func (classifier) Classify(status int, body string) providers.ClassifiedError {
+	return Classify(status, body)
+}
+
+// Classify maps Qoder worker/gateway HTTP failures onto the shared taxonomy.
+// Chat errors already carry Kind via providers.Error; this classifier covers
+// runtime probes and worker/admin responses that surface as raw status+body.
+func Classify(status int, body string) providers.ClassifiedError {
+	safe := providers.RedactUpstreamBody(body, 500)
+	lower := strings.ToLower(safe)
+	statusOr := func(fallback int) int {
+		if status > 0 {
+			return status
+		}
+		return fallback
+	}
+	message := func(fallback string) string {
+		if strings.TrimSpace(safe) != "" {
+			return safe
+		}
+		return fallback
+	}
+	switch {
+	case status == http.StatusUnauthorized || status == http.StatusForbidden ||
+		strings.Contains(lower, "unauthorized") || strings.Contains(lower, "token_expire"):
+		return providers.ClassifiedError{Kind: accounts.KindAuth, Status: statusOr(http.StatusUnauthorized), Message: message("qoder session dead; re-login required")}
+	case status == http.StatusPaymentRequired || strings.Contains(lower, "insufficient_quota") || strings.Contains(lower, "quota"):
+		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: statusOr(http.StatusPaymentRequired), Message: message("qoder quota exhausted")}
+	case status == http.StatusTooManyRequests || strings.Contains(lower, "10605") || strings.Contains(lower, "rate limit"):
+		return providers.ClassifiedError{Kind: accounts.KindRateLimit, Status: statusOr(http.StatusTooManyRequests), Message: message("qoder rate limited")}
+	case status == http.StatusNotFound:
+		return providers.ClassifiedError{Kind: accounts.KindModelNotAvailable, Status: status, Message: safe}
+	case status == http.StatusBadRequest || accounts.IsInvalidRequestText(safe):
+		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: statusOr(http.StatusBadRequest), Message: safe}
+	case status >= 500:
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: status, Message: message("qoder upstream unavailable")}
+	}
+	if safe != "" && status >= 400 {
+		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: status, Message: safe}
+	}
+	return providers.ClassifiedError{}
 }
 
 // SetDirect switches chat onto the in-process COSY client. A nil direct keeps
@@ -159,6 +209,7 @@ func (c *Client) Adapter() providers.Adapter {
 		Login:           c,
 		Chat:            c,
 		Models:          c,
+		Classifier:      classifier{},
 		Checkin:         c,
 		CheckinStatus:   c,
 		UpstreamDialect: providers.DialectCOSY,
@@ -638,6 +689,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, TransportError{Err: err}
 	}
+	resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 	defer resp.Body.Close()
 	// Non-stream completions can legitimately carry a long answer; match the
 	// direct COSY path's 16 MiB cap instead of truncating around 1 MiB (which

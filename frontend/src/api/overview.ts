@@ -507,6 +507,32 @@ export function fetchProviders() {
   return api<{ data?: ProviderDescriptor[] }>('/api/providers')
 }
 
+type ProvidersResponse = { data?: ProviderDescriptor[] }
+let providersMemory: { data: ProvidersResponse; at: number } | null = null
+let providersPending: Promise<ProvidersResponse> | null = null
+const PROVIDERS_TTL_MS = 5 * 60_000
+
+/**
+ * Provider descriptors are fixed for a server process (registered at boot).
+ * Share one request across pages/modals for a few minutes instead of
+ * re-fetching the registry on every navigation.
+ */
+export function fetchProvidersCached() {
+  if (providersMemory && Date.now() - providersMemory.at < PROVIDERS_TTL_MS) {
+    return Promise.resolve(providersMemory.data)
+  }
+  if (providersPending) return providersPending
+  providersPending = fetchProviders()
+    .then((data) => {
+      providersMemory = { data, at: Date.now() }
+      return data
+    })
+    .finally(() => {
+      providersPending = null
+    })
+  return providersPending
+}
+
 export function createAccount(
   name: string,
   provider = 'qoder',

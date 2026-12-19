@@ -85,6 +85,9 @@ type Client struct {
 	// refresh singleflights token refresh by account so concurrent near-expiry
 	// (and 401) callers share one exchange instead of racing SaveCredential.
 	refresh map[string]*refreshCall
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 // refreshCall shares one refresh round-trip across concurrent callers.
@@ -105,9 +108,10 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		pending:       map[string]*loginPending{},
-		pendingTraces: map[string]*loginPending{},
-		refresh:       map[string]*refreshCall{},
+		pending:           map[string]*loginPending{},
+		pendingTraces:     map[string]*loginPending{},
+		refresh:           map[string]*refreshCall{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -1162,6 +1166,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		if err != nil {
 			return providers.ChatOutcome{}, err
 		}
+		resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		resp.Body.Close()
 		if resp.StatusCode < 300 {
@@ -1343,8 +1348,8 @@ func Classify(status int, body string) providers.ClassifiedError {
 	switch {
 	case code == "1001" || status == 401 || strings.Contains(text, "unauthorized"):
 		return providers.ClassifiedError{Kind: accounts.KindAuth, Status: 401, Message: firstNonEmpty(body, "session dead; re-login required")}
-	case code == "1005" || (strings.Contains(text, "1005") && strings.Contains(text, "plan")):
-		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 429, Message: firstNonEmpty(body, "plan limit")}
+	case status == 402 || code == "1005" || (strings.Contains(text, "1005") && strings.Contains(text, "plan")):
+		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 402, Message: firstNonEmpty(body, "plan limit")}
 	case code == "4008":
 		return providers.ClassifiedError{Kind: accounts.KindQuota, Status: 429, Message: firstNonEmpty(body, "solo credits exhausted")}
 	case code == "4001":

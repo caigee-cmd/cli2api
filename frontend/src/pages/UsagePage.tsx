@@ -107,6 +107,7 @@ export function UsagePage() {
   const [loading, setLoading] = useState(true)
   const [frameKey, setFrameKey] = useState('loading')
   const [shownDim, setShownDim] = useState<RequestStatsDim>('model')
+  const [shownRequestKey, setShownRequestKey] = useState('')
   const [shareActive, setShareActive] = useState<string | null>(null)
   const [providerBreakdown, setProviderBreakdown] = useState<{ modelLabel: string; rows: ProviderCreditRow[] } | null>(null)
   const [error, setError] = useState('')
@@ -141,6 +142,7 @@ export function UsagePage() {
 
   const customFrom = customRange?.start?.toString() ?? ''
   const customTo = customRange?.end?.toString() ?? ''
+  const requestKey = [dim, statsWindow, customFrom, customTo, apiKeyFilter].join('\0')
   useEffect(() => {
     const query = statsQuery(statsWindow, customRange)
     if (!query) {
@@ -150,6 +152,8 @@ export function UsagePage() {
     const version = ++requestRef.current
     const nextKey = `${statsWindow}|${customFrom}|${customTo}`
     const nextDim = dim
+    const nextRequestKey = requestKey
+    setLoading(true)
     void fetchRequestStats({ ...query, dim: [dim], limit: USAGE_LIMIT, api_key: apiKeyFilter || undefined })
       .then((data) => {
         if (version !== requestRef.current) return
@@ -157,6 +161,7 @@ export function UsagePage() {
         setError('')
         setFrameKey(nextKey)
         setShownDim(nextDim)
+        setShownRequestKey(nextRequestKey)
       })
       .catch((err) => {
         if (version !== requestRef.current) return
@@ -166,7 +171,7 @@ export function UsagePage() {
       .finally(() => { if (version === requestRef.current) setLoading(false) })
     // customRange is tracked through its string form.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dim, statsWindow, customFrom, customTo, apiKeyFilter])
+  }, [dim, statsWindow, customFrom, customTo, apiKeyFilter, requestKey])
 
   const rows = useMemo(() => {
     const names = new Map(accounts.map((account) => [account.id, account.name || account.id]))
@@ -197,6 +202,10 @@ export function UsagePage() {
 
   const totals = stats?.totals
   const tokens = stats?.tokens
+  // A selection change renders once before the effect sets `loading`; treat
+  // stats from a different dim/window/key as pending so old rows never flash
+  // under the new selection (and dim=model responses lack the other lists).
+  const pending = loading || (stats !== null && shownRequestKey !== requestKey)
 
   /**
    * Drill-down from a usage row to the logs list for the same window. The
@@ -227,7 +236,7 @@ export function UsagePage() {
           onChange={setStatsWindow}
           custom={customRange}
           onCustomChange={setCustomRange}
-          onBusy={() => { if (!stats) setLoading(true) }}
+          onBusy={() => setLoading(true)}
           t={t}
         />
       </section>
@@ -246,9 +255,9 @@ export function UsagePage() {
           <Card key={item.label} className="gap-0 p-4">
             <div className="text-body text-muted">{item.label}</div>
             <div className="tabular mt-1.5 text-section font-semibold">
-              {!stats ? <SkeletonBlock className="h-5 w-16" /> : item.roll ? <CountUp value={item.roll.value} kind={item.roll.kind} /> : item.text}
+              {!stats || pending ? <SkeletonBlock className="h-5 w-16" /> : item.roll ? <CountUp value={item.roll.value} kind={item.roll.kind} /> : item.text}
             </div>
-            <div className="mono mt-1 truncate text-caption text-muted">{!stats ? <SkeletonBlock className="h-3 w-24" /> : item.detail || '\u00a0'}</div>
+            <div className="mono mt-1 truncate text-caption text-muted">{!stats || pending ? <SkeletonBlock className="h-3 w-24" /> : item.detail || '\u00a0'}</div>
           </Card>
         ))}
       </section>
@@ -265,9 +274,9 @@ export function UsagePage() {
               </Tabs.List>
             </Tabs.ListContainer>
           </Tabs>
-          <span className="mono text-caption text-muted">{!stats ? '' : t('usageRowCount', { count: rows.length })}</span>
+          <span className="mono text-caption text-muted">{!stats || pending ? '' : t('usageRowCount', { count: rows.length })}</span>
         </div>
-        {rows.some((row) => row.count > 0) ? (
+        {!pending && rows.some((row) => row.count > 0) ? (
           <div className="border-b border-separator">
             <BlurCrossfade id={shownDim}>
               <UsageShare
@@ -284,7 +293,7 @@ export function UsagePage() {
             </BlurCrossfade>
           </div>
         ) : null}
-        {loading && !stats ? (
+        {pending ? (
           <>
             <div className="divide-y divide-separator md:hidden" aria-busy="true">
               {Array.from({ length: 4 }, (_, index) => (

@@ -31,6 +31,20 @@ func TestRingKeepsLatestAndRedactsSecrets(t *testing.T) {
 	}
 }
 
+func TestRingRedactsBareKeyShapes(t *testing.T) {
+	ring := NewRing(5)
+	ring.Append(`upstream said invalid api key sk-proj-abc123456789 and pat_ABCDEFGH12345678 and user_abcdef123456`)
+	ring.Append(`jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature`)
+	entries := ring.Latest(5)
+	for _, entry := range entries {
+		for _, leak := range []string{"sk-proj-abc123456789", "pat_ABCDEFGH12345678", "user_abcdef123456", "eyJhbGciOiJIUzI1NiJ9"} {
+			if strings.Contains(entry.Message, leak) {
+				t.Fatalf("leaked %q in %q", leak, entry.Message)
+			}
+		}
+	}
+}
+
 func TestRingSnapshotFilters(t *testing.T) {
 	ring := NewRing(10)
 	ring.Append("ok line")

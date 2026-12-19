@@ -43,6 +43,9 @@ type Client struct {
 	sessions    map[string]*session
 	catalog     map[string]map[string]providers.ModelInfo
 	refresh     map[string]*refreshCall
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 // refreshCall singleflights token refresh by account. QwenWork rotates the
@@ -114,9 +117,10 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		loginStates: map[string]*loginState{},
-		sessions:    map[string]*session{},
-		refresh:     map[string]*refreshCall{},
+		loginStates:       map[string]*loginState{},
+		sessions:          map[string]*session{},
+		refresh:           map[string]*refreshCall{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -650,6 +654,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		if err != nil {
 			return providers.ChatOutcome{}, err
 		}
+		resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxChatBody+1))
 		resp.Body.Close()
 		if err != nil {

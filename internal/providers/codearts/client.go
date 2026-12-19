@@ -58,6 +58,9 @@ type Client struct {
 	images *imageCache
 	// availability is a learned per-account model verdict from real traffic.
 	availability map[string]modelAvailability
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
@@ -66,16 +69,17 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		baseURL:      CNBaseURL,
-		stsHost:      CNSTSHost,
-		portalHost:   CNPortalHost,
-		benefitBase:  BenefitHost,
-		catalogs:     map[string]catalogCache{},
-		locks:        map[string]*sync.Mutex{},
-		logins:       map[string]*loginState{},
-		images:       newImageCache(),
-		availability: map[string]modelAvailability{},
-		nowFn:        time.Now,
+		baseURL:           CNBaseURL,
+		stsHost:           CNSTSHost,
+		portalHost:        CNPortalHost,
+		benefitBase:       BenefitHost,
+		catalogs:          map[string]catalogCache{},
+		locks:             map[string]*sync.Mutex{},
+		logins:            map[string]*loginState{},
+		images:            newImageCache(),
+		availability:      map[string]modelAvailability{},
+		nowFn:             time.Now,
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 

@@ -46,6 +46,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	upstream = providers.CollectedBody(upstream, c.streamIdleTimeout)
 	var reader io.Reader
 	if protocol == protoChat {
 		normalized, err := ensureChatSSE(upstream, model)

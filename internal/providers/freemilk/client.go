@@ -40,6 +40,9 @@ type Client struct {
 	// auth-kill the account the same way WorkBuddy / QwenWork already guard
 	// against. Named apart from the refresh() method on Client.
 	refreshFlights map[string]*refreshCall
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 // refreshCall shares one refresh round-trip across concurrent callers.
@@ -57,23 +60,24 @@ func NewClient(store Store) *Client {
 		http: providers.NewHTTPClientWithRedirect(30*time.Second, func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}),
-		apiBase:        APIBase,
-		chatBase:       ChatBase,
-		pending:        map[string]*loginPending{},
-		refreshFlights: map[string]*refreshCall{},
+		apiBase:           APIBase,
+		chatBase:          ChatBase,
+		pending:           map[string]*loginPending{},
+		refreshFlights:    map[string]*refreshCall{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:                  ProviderID,
-		Credential:          credentialCodec{},
-		Login:               c,
-		Chat:                c,
-		Models:              c,
-		Classifier:          classifier{},
-		ImportExport:        c,
-		Prober:              c,
+		ID:              ProviderID,
+		Credential:      credentialCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    c,
+		Prober:          c,
 		UpstreamDialect: providers.DialectOpenAIChat,
 		NativeEntries:   []providers.NativeEntry{providers.NativeEntryChat},
 		NativeChat:      c,

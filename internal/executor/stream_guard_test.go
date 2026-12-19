@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -146,4 +147,59 @@ func (a *accountSwitchChat) ChatNonStream(ctx context.Context, accountID string,
 
 func (a *accountSwitchChat) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
 	return a.chat(accountID).ChatStream(ctx, accountID, req)
+}
+
+// idleCollectChat models a forced-SSE provider whose ChatNonStream collector
+// hit the shared stream-idle guard.
+type idleCollectChat struct{}
+
+func (f *idleCollectChat) ChatNonStream(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
+	return providers.ChatOutcome{}, fmt.Errorf("collect stream: %w", providers.ErrStreamIdle)
+}
+
+func (f *idleCollectChat) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	return nil, providers.ResolvedChat{}, errors.New("not used")
+}
+
+func TestChatNonStreamIdleCollectedStreamFailsOverWithoutCooldown(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "a", Provider: "custom", Models: []string{"m"}})
+	pool.Upsert(Item{ID: "b", Provider: "custom", Models: []string{"m"}})
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "custom", Chat: &accountSwitchChat{first: &idleCollectChat{}, second: &guardFakeChat{}}})
+	e := ChatExecutor{Pool: pool, Providers: registry, NonStreamTimeout: time.Minute}
+	result, err := e.ChatNonStream(context.Background(), translate.ChatRequest{Model: "m"}, "", "custom")
+	if err != nil {
+		t.Fatalf("non-stream failover: %v", err)
+	}
+	if result.AccountID != "b" {
+		t.Fatalf("account=%s, want b after idle collected stream", result.AccountID)
+	}
+	item, _ := pool.ByID("a")
+	if !item.DownUntil.IsZero() || len(item.ModelDownUntil) != 0 {
+		t.Fatalf("stalled collected stream must not cool the account: down=%v modelDown=%v", item.DownUntil, item.ModelDownUntil)
+	}
+	if !strings.Contains(item.LastError, "stream idle") {
+		t.Fatalf("last error=%q, want stream idle detail", item.LastError)
+	}
+}
+
+func TestChatNonStreamIdleCollectedStreamClassifiedGatewayTimeout(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "a", Provider: "custom", Models: []string{"m"}})
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "custom", Chat: &idleCollectChat{}})
+	e := ChatExecutor{Pool: pool, Providers: registry, NonStreamTimeout: time.Minute}
+	_, err := e.ChatNonStream(context.Background(), translate.ChatRequest{Model: "m"}, "", "custom")
+	var execErr *ExecutionError
+	if !errors.As(err, &execErr) {
+		t.Fatalf("err=%v, want *ExecutionError", err)
+	}
+	if execErr.Classified.Code != "stream_idle_timeout" || execErr.Classified.Cooldown != 0 || !execErr.Classified.Failover {
+		t.Fatalf("classified=%+v", execErr.Classified)
+	}
+	item, _ := pool.ByID("a")
+	if !item.DownUntil.IsZero() || len(item.ModelDownUntil) != 0 {
+		t.Fatalf("stalled collected stream must not cool the account: down=%v modelDown=%v", item.DownUntil, item.ModelDownUntil)
+	}
 }

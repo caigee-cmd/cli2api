@@ -1,5 +1,6 @@
 import type { AccountQuota, AccountQuotaWindow, Overview } from '@/api/types'
-import { accountScheduleClosed } from '@/lib/schedule'
+import type { AccountStateEvent } from '@/api/events'
+import { accountScheduleClosed } from './schedule.ts'
 
 export type AccountRow = NonNullable<Overview['accounts']>[number]
 export type AccountState = 'disabled' | 'quota_exhausted' | 'cooling' | 'scheduled' | 'hot' | 'ready' | 'login' | 'loading' | 'starting' | 'unavailable' | 'dead' | 'auth_failed'
@@ -67,6 +68,37 @@ export function accountState(account: AccountRow): AccountState {
 export function isAvailable(account: AccountRow) {
   const state = accountState(account)
   return state === 'hot' || state === 'ready'
+}
+
+/**
+ * Apply one SSE `account` event to an account row. Account events are full
+ * cooldown projections from the pool item, so an absent cooldown means the
+ * clocks were cleared. The persisted `status` column can still say "cooling"
+ * until the next API read reconciles it (the backend reconciles on read), so
+ * clear that stale status here to keep the card honest without a refresh.
+ */
+export function applyAccountStateEvent(account: AccountRow, data: AccountStateEvent): AccountRow {
+  const next = { ...account }
+  if (data.runtime_state) next.runtime_state = data.runtime_state
+  if (typeof data.ready === 'boolean') next.ready = data.ready
+  next.cooldown_until = data.cooldown_until || null
+  next.down_until = data.cooldown_until || undefined
+  if (data.upstream_down_until !== undefined) next.upstream_down_until = data.upstream_down_until || undefined
+  if (data.gateway_down_until !== undefined) next.gateway_down_until = data.gateway_down_until || undefined
+  if (data.last_error !== undefined) next.last_error = data.last_error
+  if (data.last_kind !== undefined) next.last_error_kind = data.last_kind || undefined
+  const cooldownActive = Boolean(accountCooldownParts(next).any)
+  if (!cooldownActive && account.status === 'cooling') {
+    const runtimeState = String(next.runtime_state || '').toLowerCase()
+    if (runtimeState === 'dead' || runtimeState === 'auth_failed' || runtimeState === 'starting' || runtimeState === 'login_required') {
+      next.status = runtimeState
+    } else {
+      next.status = 'ready'
+      next.last_error = ''
+      next.last_error_kind = undefined
+    }
+  }
+  return next
 }
 
 // checkedInToday mirrors the backend's CheckedInLocalDay: a check-in only

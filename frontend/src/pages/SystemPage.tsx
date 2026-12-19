@@ -66,6 +66,7 @@ export function SystemPage() {
   const { refresh: refreshOverview } = useOverview()
   const [consoleKey, setConsoleKey] = useState<ConsoleKeyView | null>(null)
   const [settings, setSettings] = useState<SystemSettings | null>(null)
+  const [settingsLoading, setSettingsLoading] = useState(true)
   const [proxyDraft, setProxyDraft] = useState('')
   const [settingsBusy, setSettingsBusy] = useState(false)
   const [consoleBusy, setConsoleBusy] = useState(false)
@@ -83,14 +84,23 @@ export function SystemPage() {
 
 
   useEffect(() => {
+    let active = true
     const timer = window.setTimeout(() => {
-      void fetchConsoleKey().then(setConsoleKey).catch(() => undefined)
+      void fetchConsoleKey().then((result) => { if (active) setConsoleKey(result) }).catch(() => undefined)
       void fetchSystemSettings().then((result) => {
+        if (!active) return
         setSettings(result)
         setProxyDraft(result.proxy_url || '')
-      }).catch((err) => setError(err instanceof Error ? err.message : String(err)))
+      }).catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : String(err))
+      }).finally(() => {
+        if (active) setSettingsLoading(false)
+      })
     }, 0)
-    return () => window.clearTimeout(timer)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+    }
   }, [setError])
 
 
@@ -213,7 +223,7 @@ export function SystemPage() {
     )
   }
 
-  if (loading && !info) return <SystemPageSkeleton />
+  if ((loading && !info) || (settingsLoading && !settings)) return <SystemPageSkeleton />
 
   return (
     <div className="space-y-6">
@@ -229,19 +239,19 @@ export function SystemPage() {
         <Tabs.ListContainer className="w-fit max-w-full overflow-x-auto">
           <Tabs.List aria-label={t('systemSettingsTitle')}>
             <Tab id="general" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
+              <Tabs.Indicator className="transition-none" />
               <GearSix size={13} />{t('settingsTabGeneral')}
             </Tab>
             <Tab id="routing" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
+              <Tabs.Indicator className="transition-none" />
               <ArrowsSplit size={13} />{t('settingsTabRouting')}
             </Tab>
             <Tab id="security" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
+              <Tabs.Indicator className="transition-none" />
               <ShieldCheck size={13} />{t('settingsTabSecurity')}
             </Tab>
             <Tab id="updates" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
+              <Tabs.Indicator className="transition-none" />
               <ArrowCircleUp size={13} />{t('settingsTabUpdates')}
             </Tab>
           </Tabs.List>
@@ -405,7 +415,10 @@ export function SystemPage() {
                 </div>
               </div>
               <Button size="sm" variant="ghost" isDisabled={settingsBusy} onPress={() => {
-                void fetchSystemSettings().then(setSettings).catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                void fetchSystemSettings().then((result) => {
+                  setSettings(result)
+                  setProxyDraft(result.proxy_url || '')
+                }).catch((err) => setError(err instanceof Error ? err.message : String(err)))
               }}>
                 <ArrowClockwise size={14} />{t('refresh')}
               </Button>

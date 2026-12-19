@@ -216,5 +216,11 @@ func (s Spec) Validate() error {
 	default:
 		return fmt.Errorf("spec.transform_profile %q unknown", s.TransformProfile)
 	}
+	if s.Capabilities.Stream && !s.Capabilities.Chat {
+		return fmt.Errorf("spec.capabilities.stream requires chat")
+	}
+	if s.Capabilities.BrowserLogin && !s.Capabilities.Login {
+		return fmt.Errorf("spec.capabilities.browser_login requires login")
+	}
 	return nil
 }

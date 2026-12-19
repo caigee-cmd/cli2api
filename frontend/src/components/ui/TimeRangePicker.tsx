@@ -10,6 +10,16 @@ import {
 
 export type DateRangeValue = { start: DateValue; end: DateValue }
 
+/** Last N hours as a local CalendarDateTime range; avoids an empty custom window. */
+export function defaultRangeValue(hours = 1): DateRangeValue {
+  const end = new Date()
+  const start = new Date(end.getTime() - hours * 3600 * 1000)
+  return {
+    start: toCalendarDateTime(parseAbsoluteToLocal(start.toISOString())),
+    end: toCalendarDateTime(parseAbsoluteToLocal(end.toISOString())),
+  }
+}
+
 /** DateValue (local wall time) → ISO instant; endOfMinute rounds the end up to :59.999. */
 export function dateValueToISO(value: DateValue | null | undefined, endOfMinute = false) {
   if (!value) return undefined

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -19,6 +20,29 @@ import (
 // policy, leaving a non-empty account proxy in place.
 type ProviderSettings struct {
 	runtime Runtime
+
+	// locksMu guards locks, a per-provider-region mutex table. Update performs
+	// a read-modify-write across several store calls plus live SyncAccount
+	// application; two console PATCHes for the same provider must not interleave
+	// or one can save a stale proxy/policy and apply syncs out of order.
+	locksMu sync.Mutex
+	locks   map[string]*sync.Mutex
+}
+
+// lockProvider returns the mutex serializing updates for one provider region.
+func (p *ProviderSettings) lockProvider(provider, region string) *sync.Mutex {
+	key := accounts.ProviderPolicyKey(provider, region)
+	p.locksMu.Lock()
+	defer p.locksMu.Unlock()
+	if p.locks == nil {
+		p.locks = map[string]*sync.Mutex{}
+	}
+	lock := p.locks[key]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		p.locks[key] = lock
+	}
+	return lock
 }
 
 func NewProviderSettings(runtime Runtime) *ProviderSettings {
@@ -258,6 +282,9 @@ func (p *ProviderSettings) Update(ctx context.Context, input accounts.ProviderPo
 	if err != nil {
 		return accounts.ProviderPolicy{}, err
 	}
+	lock := p.lockProvider(policy.Provider, policy.Region)
+	lock.Lock()
+	defer lock.Unlock()
 	store := p.store()
 	existing, found, err := store.GetProviderPolicy(ctx, policy.Provider, policy.Region)
 	if err != nil {

@@ -37,11 +37,14 @@ type kimiServer struct {
 	modelsBody string
 	modelsHits int
 
-	chatStatus       int
-	chatErrorBody    string
-	chatSSE          string
-	chatRequests     []capturedChat
-	unauthorizedOnce bool
+	chatStatus         int
+	chatErrorBody      string
+	chatSSE            string
+	chatStall          bool
+	chatProgressChunks int
+	chatProgressDelay  time.Duration
+	chatRequests       []capturedChat
+	unauthorizedOnce   bool
 
 	usageStatus int
 	usageBody   string
@@ -234,6 +237,9 @@ func (s *kimiServer) handleChat(w http.ResponseWriter, r *http.Request, body []b
 	errorBody := s.chatErrorBody
 	sse := s.chatSSE
 	unauthorized := s.unauthorizedOnce
+	stall := s.chatStall
+	progressChunks := s.chatProgressChunks
+	progressDelay := s.chatProgressDelay
 	if unauthorized {
 		s.unauthorizedOnce = false
 	}
@@ -251,6 +257,29 @@ func (s *kimiServer) handleChat(w http.ResponseWriter, r *http.Request, body []b
 			return
 		}
 		io.WriteString(w, `{"error":{"message":"upstream error"}}`)
+		return
+	}
+	if stall {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		return
+	}
+	if progressChunks > 0 {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		for i := 0; i < progressChunks; i++ {
+			chunk := fmt.Sprintf(`data: {"choices":[{"delta":{"content":%q},"finish_reason":null}]}`+"\n\n", string(rune('a'+i)))
+			io.WriteString(w, chunk)
+			flusher.Flush()
+			if i < progressChunks-1 {
+				time.Sleep(progressDelay)
+			}
+		}
+		io.WriteString(w, "data: [DONE]\n\n")
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -576,6 +605,46 @@ func TestChatNonStreamCollectsToolCallsAndUsage(t *testing.T) {
 	function := calls[0]["function"].(map[string]any)
 	if function["name"] != "Read" || function["arguments"] != `{"path":"a.go"}` {
 		t.Fatalf("tool call = %#v", calls[0])
+	}
+}
+
+func TestChatNonStreamStalledCollectFailsStreamIdle(t *testing.T) {
+	rig := newRig(t)
+	now := time.Unix(1_700_000_000, 0)
+	rig.seedCredential(t, "acc-1", "acct-1-at", "acct-1-rt", now.Add(2*time.Hour).Unix())
+	rig.client.streamIdleTimeout = 60 * time.Millisecond
+	rig.server.chatStall = true
+
+	started := time.Now()
+	_, err := rig.client.ChatNonStream(context.Background(), "acc-1", translate.ChatRequest{
+		Model:    "kimi-for-coding",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hello"}},
+	})
+	if !errors.Is(err, providers.ErrStreamIdle) {
+		t.Fatalf("err=%v, want ErrStreamIdle", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("stalled collect took %s; idle guard did not fire", elapsed)
+	}
+}
+
+func TestChatNonStreamProgressingLongCollectSucceeds(t *testing.T) {
+	rig := newRig(t)
+	now := time.Unix(1_700_000_000, 0)
+	rig.seedCredential(t, "acc-1", "acct-1-at", "acct-1-rt", now.Add(2*time.Hour).Unix())
+	rig.client.streamIdleTimeout = 60 * time.Millisecond
+	rig.server.chatProgressChunks = 6
+	rig.server.chatProgressDelay = 20 * time.Millisecond
+
+	outcome, err := rig.client.ChatNonStream(context.Background(), "acc-1", translate.ChatRequest{
+		Model:    "kimi-for-coding",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hello"}},
+	})
+	if err != nil {
+		t.Fatalf("progressing collect failed: %v", err)
+	}
+	if outcome.Content != "abcdef" {
+		t.Fatalf("content=%q, want abcdef", outcome.Content)
 	}
 }
 

@@ -41,23 +41,23 @@ go test ./internal/executor -bench='BenchmarkSessionKeyFor|BenchmarkShardKeyFor'
 go test ./internal/gateway -bench='Benchmark(RelayOpenAIStream|AnthropicStreamConversion)' -benchmem -count=1
 
 # Reference numbers (windows/amd64, i5-12500, 2026-12-19 local run; re-measure after hot-path edits):
-#   BenchmarkPickRouteRoundRobin        ~27 µs/op   ~19.2 KB   8 allocs
-#   BenchmarkPickRoutePreferAccount     ~0.6 µs/op  ~704 B     1 alloc
-#   BenchmarkPickRouteWeightedRoundRobin ~30 µs/op  ~22.8 KB   13 allocs
-#   BenchmarkPickRouteAdaptive          ~30 µs/op   ~20.8 KB   11 allocs
-#   BenchmarkSelectWRR                  ~2.3 µs/op  ~5.1 KB    4 allocs
-#   BenchmarkSelectFEFO                 ~3.9 µs/op  ~9.9 KB    5 allocs
-#   BenchmarkSelectRoundRobin           ~1.5 µs/op  ~5.1 KB    4 allocs
-#   BenchmarkSelectAdaptive             ~2.0 µs/op  ~5.8 KB    7 allocs
-#   BenchmarkSelectLeastBusy            ~1.6 µs/op  ~5.1 KB    4 allocs
+#   BenchmarkPickRouteRoundRobin        ~25 µs/op   ~80 B      3 allocs
+#   BenchmarkPickRoutePreferAccount     ~0.62 µs/op ~704 B     1 alloc
+#   BenchmarkPickRouteWeightedRoundRobin ~26 µs/op  ~88 B      4 allocs
+#   BenchmarkPickRouteAdaptive          ~27 µs/op   ~80 B      3 allocs
+#   BenchmarkSelectWRR                  ~1.45 µs/op  0 B       0 allocs
+#   BenchmarkSelectFEFO                 ~3.2 µs/op  ~4.9 KB    1 alloc
+#   BenchmarkSelectRoundRobin           ~0.72 µs/op  0 B       0 allocs
+#   BenchmarkSelectAdaptive             ~1.05 µs/op  0 B       0 allocs
+#   BenchmarkSelectLeastBusy            ~0.88 µs/op  0 B       0 allocs
 #   BenchmarkCanonicalModelID           ~103 ns/op  72 B       3 allocs (non-canonical input)
 #   BenchmarkCanonicalModelIDCanonical  ~5.6 ns/op  0 B        0 allocs
 #   BenchmarkNormalizeModelName         ~10.7 ns/op 0 B        0 allocs
-#   BenchmarkPrepareBodyLegacy          ~22.5 µs/op ~13.6 KB   276 allocs
-#   BenchmarkPrepareBodyV2              ~24.2 µs/op ~15.4 KB   282 allocs
-#   BenchmarkPrepareBodyObjLegacy       ~3.2 µs/op  ~3.3 KB    24 allocs
-#   BenchmarkPrepareBodyObjV2           ~2.8 µs/op  ~3.3 KB    24 allocs
-#   BenchmarkPrepareBodyKimi            ~14 µs/op   ~7.3 KB    151 allocs (4 transforms)
+#   BenchmarkPrepareBodyLegacy          ~23 µs/op   ~13.6 KB   276 allocs
+#   BenchmarkPrepareBodyV2              ~22 µs/op   ~14.3 KB   278 allocs
+#   BenchmarkPrepareBodyObjLegacy       ~5.0 µs/op  ~3.8 KB    58 allocs
+#   BenchmarkPrepareBodyObjV2           ~4.9 µs/op  ~3.8 KB    58 allocs
+#   BenchmarkPrepareBodyKimi            ~13.5 µs/op ~7.2 KB    149 allocs (4 transforms)
 #   BenchmarkParseChat                  ~48 µs/op   ~25 KB     199 allocs (20-message body)
 #   BenchmarkParseMessages              ~48 µs/op   ~16 KB     99 allocs (20-message body)
 #   BenchmarkParseResponses             ~127 µs/op  ~57 KB     133 allocs (input array, IR overlay no-op fast path)

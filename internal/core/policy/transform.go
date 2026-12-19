@@ -70,6 +70,9 @@ func Apply(body map[string]any, names []string) (map[string]any, []TraceEntry, e
 		body = map[string]any{}
 	}
 	var trace []TraceEntry
+	if len(names) > 0 {
+		trace = make([]TraceEntry, 0, len(names))
+	}
 	mu.RLock()
 	defer mu.RUnlock()
 	for _, name := range names {

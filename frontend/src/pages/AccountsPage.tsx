@@ -38,7 +38,7 @@ import {
   importAccountBundle,
   fetchAccounts,
   fetchModelCoverage,
-  fetchProviders,
+  fetchProvidersCached,
   completeLoginCallback,
   fetchLoginStatus,
   importAccount,
@@ -55,6 +55,7 @@ import { fetchSystemSettings, type SystemSettings } from '@/api/system'
 import { AccountsPageSkeleton } from '@/components/ui/PageSkeletons'
 import {
   accountState,
+  applyAccountStateEvent,
   formatQuotaAmount,
   type AccountRow,
 } from '@/lib/account'
@@ -104,7 +105,6 @@ function normalizeKiroImportBundle(bundle: Record<string, unknown>, region: Impo
   }
 }
 
-type AccountBusy = { id: string; kind: AccountBusyKind }
 type AccountFilter = 'all' | 'available' | 'attention' | 'disabled'
 const ALL_PROVIDERS = '__all__'
 
@@ -132,7 +132,18 @@ export function AccountsPage() {
   const [batchDetection, setBatchDetection] = useState<ImportDetectResult | null>(null)
   const [batchBundle, setBatchBundle] = useState<Record<string, unknown> | null>(null)
   const [batchFileName, setBatchFileName] = useState('')
-  const [busy, setBusy] = useState<AccountBusy | null>(null)
+  const [busyById, setBusyById] = useState<Partial<Record<string, AccountBusyKind>>>({})
+  const setAccountBusy = useCallback((id: string, kind: AccountBusyKind) => {
+    setBusyById((current) => ({ ...current, [id]: kind }))
+  }, [])
+  const clearAccountBusy = useCallback((id: string, kind: AccountBusyKind) => {
+    setBusyById((current) => {
+      if (current[id] !== kind) return current
+      const next = { ...current }
+      delete next[id]
+      return next
+    })
+  }, [])
   const [patById, setPatById] = useState<Record<string, string>>({})
   const [callbackById, setCallbackById] = useState<Record<string, string>>({})
   const [noteById, setNoteById] = useState<Record<string, string>>({})
@@ -155,6 +166,7 @@ export function AccountsPage() {
   const [quotaRefreshing, setQuotaRefreshing] = useState(false)
   const [checkinAllRunning, setCheckinAllRunning] = useState(false)
   const pageOpenedAt = useRef(Date.now())
+  const aliveRef = useRef(true)
   const reloadAccounts = useCallback(async (refresh = false) => {
     try {
       const [response, coverage] = await Promise.all([
@@ -210,28 +222,14 @@ export function AccountsPage() {
     if (event.type === 'account') {
       const data = (event.data || {}) as AccountStateEvent
       const id = data.account_id || event.account_id
-      if (!id) return
-      setAccounts((current) => current.map((account) => {
-        if (account.id !== id) return account
-        const next = { ...account }
-        if (data.runtime_state) next.runtime_state = data.runtime_state
-        if (typeof data.ready === 'boolean') next.ready = data.ready
-        // Account events are full cooldown projections from the pool item, so
-        // an absent cooldown_until means the clocks were cleared.
-        next.cooldown_until = data.cooldown_until || null
-        next.down_until = data.cooldown_until || undefined
-        if (data.upstream_down_until !== undefined) next.upstream_down_until = data.upstream_down_until || undefined
-        if (data.gateway_down_until !== undefined) next.gateway_down_until = data.gateway_down_until || undefined
-        if (data.last_error !== undefined) next.last_error = data.last_error
-        if (data.last_kind !== undefined) next.last_error_kind = data.last_kind || undefined
-        return next
-      }))
+      if (!id || !fresh()) return
+      setAccounts((current) => current.map((account) => account.id === id ? applyAccountStateEvent(account, data) : account))
       return
     }
     if (event.type === 'quota') {
       const data = (event.data || {}) as QuotaStateEvent
       const id = data.account_id || event.account_id
-      if (!id || !data.quota) return
+      if (!id || !data.quota || !fresh()) return
       setAccounts((current) => current.map((account) => account.id === id ? { ...account, quota: data.quota } : account))
       return
     }
@@ -279,11 +277,8 @@ export function AccountsPage() {
   useAccountEvents(onAccountEvent)
 
   useEffect(() => {
-    void reloadAccounts(false).catch(() => undefined)
-  }, [reloadAccounts])
-  useEffect(() => {
     let active = true
-    void Promise.all([fetchProviders(), fetchSystemSettings()]).then(([providerData, systemData]) => {
+    void Promise.all([fetchProvidersCached(), fetchSystemSettings()]).then(([providerData, systemData]) => {
       if (!active) return
       setProviders(providerData.data || [])
       setSettings(systemData)
@@ -292,21 +287,38 @@ export function AccountsPage() {
     })
     return () => { active = false }
   }, [])
-  // Each time the page mounts (navigated into), re-pull the real upstream
-  // quota and last check-in status so cards show the freshest state.
+  // One initial load per mount (list + coverage), then re-pull the real
+  // upstream quota and last check-in status so cards show the freshest state.
+  // Both used to run as separate effects, doubling the list and coverage calls.
   useEffect(() => {
     let active = true
+    aliveRef.current = true
     void reloadAccounts(false)
       .then((next) => {
         if (!active) return
         return refreshAccountsInBatches((next || []).map((account) => account.id))
       })
-      .catch(() => undefined)
-    return () => { active = false }
+      .catch((error) => {
+        if (active) setCheckinError(error instanceof Error ? error.message : String(error))
+      })
+    return () => {
+      active = false
+      aliveRef.current = false
+    }
   }, [reloadAccounts, refreshAccountsInBatches])
 
   function checkinPolicyFor(account: AccountRow) {
     return providers.find((provider) => provider.id === account.provider)?.regions.find((region) => region.id === account.region)?.checkin
+  }
+
+  function browserLoginFor(account: AccountRow) {
+    const descriptor = providers.find((provider) => provider.id === account.provider)
+    return descriptor ? descriptor.capabilities?.browser_login !== false : true
+  }
+
+  function patLoginFor(account: AccountRow) {
+    const descriptor = providers.find((provider) => provider.id === account.provider)
+    return descriptor ? descriptor.capabilities?.pat_login !== false : true
   }
 
   function checkinTimezoneFor(account: AccountRow) {
@@ -392,16 +404,20 @@ export function AccountsPage() {
   if (accountsLoading && !hasAccounts) return <AccountsPageSkeleton />
 
   async function run(id: string, kind: AccountBusyKind, action: () => Promise<void>) {
-    setBusy({ id, kind })
+    setAccountBusy(id, kind)
     setNoteById((current) => ({ ...current, [id]: '' }))
     try {
       await action()
       return true
     } catch (error) {
-      setNoteById((current) => ({ ...current, [id]: error instanceof Error ? error.message : String(error) }))
+      const message = error instanceof Error ? error.message : String(error)
+      setNoteById((current) => ({ ...current, [id]: message }))
+      // Card action errors used to live only in the auth-panel note, which is
+      // hidden while the panel is closed. Surface them as a toast as well.
+      toast({ type: 'error', title: t('toastFailed'), description: message })
       return false
     } finally {
-      setBusy(null)
+      clearAccountBusy(id, kind)
     }
   }
 
@@ -413,12 +429,23 @@ export function AccountsPage() {
       if (output.authUrl) {
         setUrlById((current) => ({ ...current, [id]: output.authUrl || '' }))
       }
+      let loginStatus = String(output.status || '')
       for (let attempt = 0; attempt < 60; attempt++) {
         await new Promise((resolve) => window.setTimeout(resolve, 2000))
+        if (!aliveRef.current) return
         const status = await fetchLoginStatus(id)
+        if (!aliveRef.current) return
         const login = status.login || {}
+        loginStatus = String(login.status || '')
         setNoteById((current) => ({ ...current, [id]: login.message || t('waitingQoderLogin') }))
-        if (login.status === 'ok' || login.status === 'error') break
+        if (loginStatus === 'ok' || loginStatus === 'error') break
+      }
+      if (loginStatus === 'ok') {
+        setAuthPanelId((current) => (current === id ? null : current))
+        setNoteById((current) => ({ ...current, [id]: '' }))
+        toast({ type: 'success', title: t('wizardAccountReady') })
+      } else if (loginStatus !== 'error') {
+        setNoteById((current) => ({ ...current, [id]: t('wizardLoginTimeout') }))
       }
       await reloadAccounts(false)
       await refreshAccountsInBatches([id])
@@ -456,14 +483,21 @@ export function AccountsPage() {
       setPatById((current) => ({ ...current, [id]: '' }))
       await reloadAccounts(false)
       await refreshAccountsInBatches([id])
+    }).then((ok) => {
+      if (!ok) return
+      setAuthPanelId((current) => (current === id ? null : current))
+      setNoteById((current) => ({ ...current, [id]: '' }))
+      toast({ type: 'success', title: t('patDone') })
     })
   }
 
   async function onExport(id: string) {
     await run(id, 'export', async () => {
       const bundle = await exportAccount(id)
-      await copyText(JSON.stringify(bundle, null, 2))
+      const copiedOk = await copyText(JSON.stringify(bundle, null, 2))
+      if (!copiedOk) throw new Error(t('keysCopyFailed'))
       setNoteById((current) => ({ ...current, [id]: t('credentialCopied') }))
+      toast({ type: 'success', title: t('credentialCopied') })
     })
   }
 
@@ -572,7 +606,7 @@ export function AccountsPage() {
 
   async function onPullOverage(id: string) {
     toast({ id: `overage-${id}`, type: 'loading', title: t('overagePull') })
-    setBusy({ id, kind: 'overage-pull' })
+    setAccountBusy(id, 'overage-pull')
     try {
       const refreshed = await pullAccountOverage(id)
       setAccounts((current) => current.map((account) => account.id === id ? refreshed : account))
@@ -585,13 +619,13 @@ export function AccountsPage() {
         description: error instanceof Error ? error.message : String(error),
       })
     } finally {
-      setBusy(null)
+      clearAccountBusy(id, 'overage-pull')
     }
   }
 
   async function onToggleOverage(id: string, enabled: boolean) {
     toast({ id: `overage-${id}`, type: 'loading', title: t('overageTitle') })
-    setBusy({ id, kind: 'overage-switch' })
+    setAccountBusy(id, 'overage-switch')
     try {
       const refreshed = await setAccountOverage(id, enabled)
       setAccounts((current) => current.map((account) => account.id === id ? refreshed : account))
@@ -604,13 +638,13 @@ export function AccountsPage() {
         description: error instanceof Error ? error.message : String(error),
       })
     } finally {
-      setBusy(null)
+      clearAccountBusy(id, 'overage-switch')
     }
   }
 
   async function onRefreshAccount(id: string) {
     toast({ id: `refresh-${id}`, type: 'loading', title: t('toastUpdatingAccountStatus') })
-    setBusy({ id, kind: 'refresh' })
+    setAccountBusy(id, 'refresh')
     setNoteById((current) => {
       const next = { ...current }
       delete next[id]
@@ -631,8 +665,15 @@ export function AccountsPage() {
       // re-filter against the just-refreshed per-account snapshots.
       await refreshDisplayCatalog().catch(() => undefined)
       toast({ id: `refresh-${id}`, type: 'success', title: t('toastAccountStatusUpdated') })
+    } catch (error) {
+      toast({
+        id: `refresh-${id}`,
+        type: 'error',
+        title: t('toastFailed'),
+        description: error instanceof Error ? error.message : String(error),
+      })
     } finally {
-      setBusy(null)
+      clearAccountBusy(id, 'refresh')
     }
   }
 
@@ -665,6 +706,13 @@ export function AccountsPage() {
       } else {
         toast({ id: 'refresh-account-status', type: 'success', title: t('toastAccountStatusUpdated') })
       }
+    } catch (error) {
+      toast({
+        id: 'refresh-account-status',
+        type: 'error',
+        title: t('toastFailed'),
+        description: error instanceof Error ? error.message : String(error),
+      })
     } finally {
       setQuotaRefreshing(false)
     }
@@ -862,7 +910,7 @@ export function AccountsPage() {
     setNameById((current) => ({ ...current, [id]: input.name }))
     setInflightById((current) => ({ ...current, [id]: input.max_inflight }))
     setPriorityById((current) => ({ ...current, [id]: input.priority }))
-    setBusy({ id, kind: 'settings' })
+    setAccountBusy(id, 'settings')
     try {
       await updateAccount(id, input)
       if (accounts.some((account) => account.id === id && account.provider === 'custom')) {
@@ -872,7 +920,7 @@ export function AccountsPage() {
     } catch (error) {
       throw error instanceof Error ? error : new Error(String(error))
     } finally {
-      setBusy(null)
+      clearAccountBusy(id, 'settings')
       setNameById((current) => {
         const next = { ...current }
         delete next[id]
@@ -1026,7 +1074,7 @@ export function AccountsPage() {
       <EditAccountModal
         key={editId ?? 'closed'}
         account={editAccount}
-        busy={Boolean(busy && busy.id === editId && busy.kind === 'settings')}
+        busy={Boolean(editId && busyById[editId] === 'settings')}
         t={t}
         onClose={() => setEditId(null)}
         onSave={(input) => onSaveSettings(editId || '', input)}
@@ -1039,7 +1087,7 @@ export function AccountsPage() {
         confirmLabel={t('delete')}
         cancelLabel={t('cancel')}
         closeLabel={t('close')}
-        isPending={busy?.id === confirmId && busy.kind === 'delete'}
+        isPending={Boolean(confirmId && busyById[confirmId] === 'delete')}
         onClose={() => setConfirmId(null)}
         onConfirm={() => {
           if (!confirmAccount) return
@@ -1085,8 +1133,10 @@ export function AccountsPage() {
             key={account.id}
             account={account}
             coverage={coverageByAccount[account.id]}
-            busyKind={busy?.id === account.id ? busy.kind : ''}
+            busyKind={busyById[account.id] || ''}
             authPanelOpen={authPanelId === account.id}
+            browserLogin={browserLoginFor(account)}
+            patLogin={patLoginFor(account)}
             authUrl={urlById[account.id]}
             note={noteById[account.id]}
             pat={patById[account.id] || ''}

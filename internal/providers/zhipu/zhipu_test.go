@@ -3,6 +3,7 @@ package zhipu
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -336,6 +337,68 @@ func TestChatStreamPostsBearerAndRelaysSSE(t *testing.T) {
 	}
 	if outcome.Content != "ok" || outcome.UsageSource != "upstream" || outcome.PromptTokens != 3 || outcome.CompletionTokens != 1 {
 		t.Fatalf("present usage must label source: %+v", outcome)
+	}
+}
+
+func TestChatNonStreamStalledCollectFailsStreamIdle(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer upstream.Close()
+
+	store := &memoryStore{payload: mustJSON(t, Credential{APIKey: "sk-live", BaseURL: upstream.URL + "/v4"})}
+	client := NewClient(store)
+	client.streamIdleTimeout = 60 * time.Millisecond
+	started := time.Now()
+	_, err := client.ChatNonStream(context.Background(), "acc", translate.ChatRequest{
+		Model:    "glm-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if !errors.Is(err, providers.ErrStreamIdle) {
+		t.Fatalf("err=%v, want ErrStreamIdle", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("stalled collect took %s; idle guard did not fire", elapsed)
+	}
+}
+
+func TestChatNonStreamProgressingLongCollectSucceeds(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		for i := 0; i < 6; i++ {
+			_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"content":"x"},"finish_reason":null}]}`+"\n\n")
+			flusher.Flush()
+			if i < 5 {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+		_, _ = io.WriteString(w, `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`+"\n\n")
+	}))
+	defer upstream.Close()
+
+	store := &memoryStore{payload: mustJSON(t, Credential{APIKey: "sk-live", BaseURL: upstream.URL + "/v4"})}
+	client := NewClient(store)
+	client.streamIdleTimeout = 60 * time.Millisecond
+	outcome, err := client.ChatNonStream(context.Background(), "acc", translate.ChatRequest{
+		Model:    "glm-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("progressing collect failed: %v", err)
+	}
+	if outcome.Content != "xxxxxx" {
+		t.Fatalf("content=%q, want xxxxxx", outcome.Content)
 	}
 }
 

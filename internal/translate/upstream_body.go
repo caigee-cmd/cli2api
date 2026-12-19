@@ -548,7 +548,7 @@ func buildAnthropicBody(req ChatRequest, model string) ([]byte, error) {
 	if len(systemParts) > 0 {
 		body["system"] = strings.Join(systemParts, "\n\n")
 	}
-	applyUpstreamSampling(body, req, true)
+	applyUpstreamSampling(body, req, true, true)
 	if topK, ok := upstreamJSONNumber(req.TopK); ok {
 		body["top_k"] = topK
 	}
@@ -669,9 +669,15 @@ func buildResponsesBody(req ChatRequest, model string) ([]byte, error) {
 	if len(req.MaxTokens) > 0 || len(req.MaxCompletionTokens) > 0 {
 		body["max_output_tokens"] = upstreamRequestMaxTokens(req)
 	}
-	applyUpstreamSampling(body, req, false)
+	applyUpstreamSampling(body, req, false, false)
+	if req.ParallelToolCalls != nil {
+		body["parallel_tool_calls"] = *req.ParallelToolCalls
+	}
 	if effort := upstreamForwardedEffort(req); effort != "" {
 		body["reasoning"] = map[string]any{"effort": effort}
+	}
+	if format, ok := upstreamResponsesTextFormat(req.ResponseFormat); ok {
+		body["text"] = map[string]any{"format": format}
 	}
 	if tools, choice, send := upstreamResponseTools(req); send {
 		if len(tools) > 0 {
@@ -773,6 +779,43 @@ func upstreamResponseUserContent(content any) []any {
 	return []any{map[string]any{"type": "input_text", "text": ""}}
 }
 
+func upstreamResponsesTextFormat(raw json.RawMessage) (map[string]any, bool) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return nil, false
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil, false
+	}
+	formatType, _ := obj["type"].(string)
+	switch strings.ToLower(strings.TrimSpace(formatType)) {
+	case "text":
+		return nil, false
+	case "json_object":
+		return map[string]any{"type": "json_object"}, true
+	case "json_schema":
+		nested, _ := obj["json_schema"].(map[string]any)
+		if nested == nil {
+			nested = obj
+		}
+		name, _ := nested["name"].(string)
+		schema, hasSchema := nested["schema"]
+		if strings.TrimSpace(name) == "" || !hasSchema || schema == nil {
+			return nil, false
+		}
+		format := map[string]any{"type": "json_schema", "name": name, "schema": schema}
+		if description, _ := nested["description"].(string); description != "" {
+			format["description"] = description
+		}
+		if strict, ok := nested["strict"].(bool); ok {
+			format["strict"] = strict
+		}
+		return format, true
+	default:
+		return nil, false
+	}
+}
+
 func upstreamForwardedEffort(req ChatRequest) string {
 	raw := strings.TrimSpace(string(req.ReasoningEffort))
 	if raw == "" || raw == "null" {
@@ -789,7 +832,7 @@ func upstreamForwardedEffort(req ChatRequest) string {
 	return ""
 }
 
-func applyUpstreamSampling(body map[string]any, req ChatRequest, anthropic bool) {
+func applyUpstreamSampling(body map[string]any, req ChatRequest, anthropic, includeStop bool) {
 	temperature, hasTemperature := upstreamJSONNumber(req.Temperature)
 	if hasTemperature {
 		body["temperature"] = temperature
@@ -798,6 +841,10 @@ func applyUpstreamSampling(body map[string]any, req ChatRequest, anthropic bool)
 	// Anthropic keeps temperature when both are present.
 	if topP, ok := upstreamJSONNumber(req.TopP); ok && !(anthropic && hasTemperature) {
 		body["top_p"] = topP
+	}
+	if !includeStop {
+		// OpenAI Responses has no stop parameter; forwarding it is a 400.
+		return
 	}
 	if stops := upstreamJSONStrings(req.Stop); len(stops) > 0 {
 		if anthropic {
@@ -1128,6 +1175,8 @@ func upstreamImageURLValue(value any) string {
 	case map[string]any:
 		url, _ := typed["url"].(string)
 		return url
+	case map[string]string:
+		return typed["url"]
 	default:
 		return ""
 	}

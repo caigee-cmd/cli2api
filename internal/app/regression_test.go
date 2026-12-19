@@ -147,9 +147,32 @@ func TestSaturatedPoolKeepsFiveSecondRetryAfter(t *testing.T) {
 	a := regressionApp(t)
 	h := a.Handler()
 	var calls atomic.Int32
-	worker := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		calls.Add(1)
-		t.Error("saturated pool must not call upstream")
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// App startup background loops may probe the worker's admin endpoints
+		// while this test sets up its saturated pool item. Answer those probes
+		// deterministically so they never mark the account unready or get
+		// mistaken for a chat request.
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "ready": true, "hot": true, "uid": "u-saturated",
+			})
+		case "/admin/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": "glm-5.2", "native_model": "glm-5.2"}},
+			})
+		case "/admin/quota":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"quota": map[string]any{
+					"isQuotaExceeded": false,
+					"fetchedAt":       "now",
+					"userQuota":       map[string]any{"total": 100.0, "used": 10.0, "remaining": 90.0, "unit": "credits"},
+				},
+			})
+		default:
+			calls.Add(1)
+			t.Error("saturated pool must not call upstream")
+		}
 	}))
 	defer worker.Close()
 	// Keep Enabled true: a disabled store row can be stripped from the pool by
