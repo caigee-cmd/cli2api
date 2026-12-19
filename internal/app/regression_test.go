@@ -98,7 +98,12 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 		fmt.Fprint(w, "data: {\"body\":{\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}}\n\n")
 	}))
 	defer worker.Close()
-	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{Name: "fake-worker", Enabled: false})
+	// Keep Enabled true: a disabled row can be stripped from routing by recovery
+	// after the placeholder child_process URL fails health, which flakes CI as
+	// no_accounts after the first chat.
+	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{
+		Name: "fake-worker", Provider: "qoder", Enabled: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,6 +117,7 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 	qoder.ChatEndpointHook = func(string) string { return worker.URL + "/algo/api/v2/service/pro/sse/agent_chat_generation?Encode=1" }
 	t.Cleanup(func() { qoder.ChatEndpointHook = original })
 	a.Pool.Upsert(executor.Item{ID: account.ID, Provider: "qoder", Runtime: "child_process", URL: "http://127.0.0.1:1", Models: []string{"glm-5.2"}})
+	a.Pool.MergeHealth(account.ID, true, true, 0, 0, "")
 	// Catalog probing is tested separately; keep the fake worker deterministic.
 	a.Gateway.Catalogs = nil
 	for _, path := range []string{"/v1/chat/completions", "/api/chat", "/v1/messages", "/v1/responses"} {
