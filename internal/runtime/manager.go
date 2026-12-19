@@ -89,6 +89,11 @@ type Manager struct {
 	restartBackoff map[string]int
 	recovering     map[string]bool
 	recoverPending map[string]string
+	// startEpoch increments whenever an external start claims an account. A
+	// recovery goroutine captures the epoch when launched and abandons its
+	// state writes once the epoch moves, so a re-enable cannot be clobbered
+	// by the previous recovery pass. Guarded by mu.
+	startEpoch map[string]uint64
 	// recoverUnwindHook runs (tests only) as a recovery goroutine starts unwinding.
 	recoverUnwindHook func(id string)
 	recoverDone       sync.WaitGroup
@@ -204,6 +209,7 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 		restartBackoff:    map[string]int{},
 		recovering:        map[string]bool{},
 		recoverPending:    map[string]string{},
+		startEpoch:        map[string]uint64{},
 		nextPort:          config.BasePort,
 		httpClient:        providers.NewHTTPClient(2 * time.Second),
 		runCtx:            runCtx,

@@ -46,13 +46,32 @@ func (m *Manager) beginAccountRecovery(id string, startErr error) {
 		m.restartBackoff[id]++
 	}
 	backoffLevel := m.restartBackoff[id]
+	epoch := m.startEpoch[id]
 	m.recoverDone.Add(1)
-	go m.recoverAccount(id, restarts, backoffLevel, message)
+	go m.recoverAccount(id, epoch, restarts, backoffLevel, message)
 	m.mu.Unlock()
-	m.pool.SetRuntimeState(id, "dead", time.Now().Add(m.restartDelay(backoffLevel)), backoffLevel, message)
+	m.setRecoveryState(id, epoch, "dead", time.Now().Add(m.restartDelay(backoffLevel)), backoffLevel, message)
 }
 
-func (m *Manager) recoverAccount(id string, restarts, backoffLevel int, message string) {
+// setRecoveryState writes pool recovery state only if no external start has
+// claimed the account since this recovery pass captured epoch.
+func (m *Manager) setRecoveryState(id string, epoch uint64, state string, nextRestartAt time.Time, backoffLevel int, message string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.startEpoch[id] != epoch {
+		return false
+	}
+	m.pool.SetRuntimeState(id, state, nextRestartAt, backoffLevel, message)
+	return true
+}
+
+func (m *Manager) recoveryEpochCurrent(id string, epoch uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.startEpoch[id] == epoch
+}
+
+func (m *Manager) recoverAccount(id string, epoch uint64, restarts, backoffLevel int, message string) {
 	defer func() {
 		m.mu.Lock()
 		hook := m.recoverUnwindHook
@@ -71,15 +90,18 @@ func (m *Manager) recoverAccount(id string, restarts, backoffLevel int, message 
 		m.recoverDone.Done()
 	}()
 
+	if !m.recoveryEpochCurrent(id, epoch) {
+		return
+	}
 	_ = m.store.Observe(context.Background(), id, "", "dead", message, KindUnavailable)
 
 	for {
-		if m.runCtx.Err() != nil {
+		if m.runCtx.Err() != nil || !m.recoveryEpochCurrent(id, epoch) {
 			return
 		}
 		account, err := m.store.Get(m.runCtx, id)
 		if errors.Is(err, ErrAccountNotFound) || (err == nil && !account.Enabled) {
-			m.pool.SetRuntimeState(id, "disabled", time.Time{}, restarts, message)
+			m.setRecoveryState(id, epoch, "disabled", time.Time{}, restarts, message)
 			return
 		}
 		if err != nil {
@@ -87,7 +109,9 @@ func (m *Manager) recoverAccount(id string, restarts, backoffLevel int, message 
 		}
 
 		delay := m.restartDelay(backoffLevel)
-		m.pool.SetRuntimeState(id, "dead", time.Now().Add(delay), backoffLevel, message)
+		if !m.setRecoveryState(id, epoch, "dead", time.Now().Add(delay), backoffLevel, message) {
+			return
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-timer.C:
@@ -101,32 +125,42 @@ func (m *Manager) recoverAccount(id string, restarts, backoffLevel int, message 
 			return
 		}
 
-		if m.runCtx.Err() != nil {
+		if m.runCtx.Err() != nil || !m.recoveryEpochCurrent(id, epoch) {
 			return
 		}
 		account, err = m.store.Get(m.runCtx, id)
 		if errors.Is(err, ErrAccountNotFound) || (err == nil && !account.Enabled) {
-			m.pool.SetRuntimeState(id, "disabled", time.Time{}, restarts, message)
+			m.setRecoveryState(id, epoch, "disabled", time.Time{}, restarts, message)
 			return
 		}
 		if err != nil {
 			message = err.Error()
 			m.mu.Lock()
+			if m.startEpoch[id] != epoch {
+				m.mu.Unlock()
+				return
+			}
 			m.restarts[id]++
 			restarts = m.restarts[id]
 			m.mu.Unlock()
 			continue
 		}
 
-		if m.runCtx.Err() != nil {
+		if m.runCtx.Err() != nil || !m.recoveryEpochCurrent(id, epoch) {
 			return
 		}
-		err = m.startAccount(m.runCtx, account)
+		// Recovery owns the attempt, so it calls the internal start without
+		// bumping the epoch it is checking against.
+		err = m.startAccountInternal(m.runCtx, account)
 		if err == nil || errors.Is(err, errManagerClosed) || m.runCtx.Err() != nil {
 			return
 		}
 		message = err.Error()
 		m.mu.Lock()
+		if m.startEpoch[id] != epoch {
+			m.mu.Unlock()
+			return
+		}
 		m.restarts[id]++
 		restarts = m.restarts[id]
 		if m.restartBackoff[id] < backoffMaxLevel {

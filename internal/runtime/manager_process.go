@@ -51,6 +51,17 @@ func (m *Manager) ReplaceProxyAPIKey(ctx context.Context, key string) error {
 }
 
 func (m *Manager) startAccount(ctx context.Context, account Account) error {
+	// An explicit start takes ownership from any in-flight recovery pass.
+	m.mu.Lock()
+	if m.startEpoch == nil {
+		m.startEpoch = map[string]uint64{}
+	}
+	m.startEpoch[account.ID]++
+	m.mu.Unlock()
+	return m.startAccountInternal(ctx, account)
+}
+
+func (m *Manager) startAccountInternal(ctx context.Context, account Account) error {
 	descriptor, _, err := providers.Resolve(account.Provider, account.ProviderRegion)
 	if err != nil {
 		return err
