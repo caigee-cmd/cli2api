@@ -14,7 +14,10 @@ func TestPrepareBodyObjDoesNotLegacyFallbackWhenEngineReturnsFalse(t *testing.T)
 		return false
 	})
 	body := map[string]any{"model": "m", "stream": false}
-	prepareBodyObj(context.Background(), body)
+	err := prepareBodyObj(context.Background(), body)
+	if err == nil {
+		t.Fatal("installed seam returning false must fail the prepare")
+	}
 	if body["seam"] != true {
 		t.Fatal("installed seam must still run")
 	}

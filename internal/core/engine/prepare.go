@@ -35,25 +35,24 @@ func MaybePrepareJSON(ctx context.Context, provider string, payload []byte, prep
 type LegacyPrepare func(src []byte) []byte
 
 // ApplyOutboundJSON runs Spec+Hooks prepare for a []byte OpenAI-style body
-// (exclusive). On transform error, falls back to legacy when provided.
+// (exclusive). On transform error the original src is returned unchanged; the
+// legacy parameter is retained for API compatibility and ignored.
 func ApplyOutboundJSON(ctx context.Context, provider string, src []byte, transformIDs []string, legacy LegacyPrepare) ([]byte, []policy.TraceEntry, error) {
 	_ = ctx
 	_ = provider
+	_ = legacy
 	out, trace, err := policy.ApplyJSON(src, transformIDs)
 	if err != nil {
-		if legacy != nil {
-			return legacy(src), nil, err
-		}
 		return src, nil, err
 	}
 	return out, trace, nil
 }
 
 // ApplyOutboundMap is the map-path Spec+Hooks entry used by live chat seams
-// (exclusive). Returns true when transforms applied in place. On failure
-// returns false; callers with an installed seam must fail closed (not run
-// prepareBodyObjLegacy). The legacy parameter is retained for API compatibility
-// and ignored.
+// (exclusive). Transforms run on a clone; dst is replaced only on full success.
+// On failure dst is left untouched and the function returns false so callers
+// fail closed (no prepareBodyObjLegacy). The legacy parameter is retained for
+// API compatibility and ignored.
 func ApplyOutboundMap(ctx context.Context, provider string, dst map[string]any, transformIDs []string, legacy LegacyPrepare) bool {
 	_ = ctx
 	_ = provider
@@ -61,6 +60,22 @@ func ApplyOutboundMap(ctx context.Context, provider string, dst map[string]any, 
 	if dst == nil {
 		return false
 	}
-	_, _, err := policy.Apply(dst, transformIDs)
-	return err == nil
+	raw, err := json.Marshal(dst)
+	if err != nil {
+		return false
+	}
+	var clone map[string]any
+	if err := json.Unmarshal(raw, &clone); err != nil || clone == nil {
+		return false
+	}
+	if _, _, err := policy.Apply(clone, transformIDs); err != nil {
+		return false
+	}
+	for key := range dst {
+		delete(dst, key)
+	}
+	for key, value := range clone {
+		dst[key] = value
+	}
+	return true
 }

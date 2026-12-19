@@ -561,7 +561,9 @@ func (c *Client) chatRequest(ctx context.Context, accountID string, credential C
 	}
 	body["model"] = c.upstreamModelID(req.Model)
 	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, "", caps)}
-	prepareBodyObj(ctx, body)
+	if err := prepareBodyObj(ctx, body); err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
 	bridgeAnthropicCacheRetention(body, req)
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -649,7 +651,9 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	body["model"] = model
 	body["stream"] = true
 	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, "", caps)}
-	prepareBodyObj(ctx, body)
+	if err := prepareBodyObj(ctx, body); err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
 	bridgeAnthropicCacheRetention(body, req)
 	prepared, err := json.Marshal(body)
 	if err != nil {
@@ -695,7 +699,9 @@ func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw jso
 	// Upstream always SSE (prepareBodyObj forces stream); do not stamp false
 	// here or every non-stream collect would LogInvent protocol_override.
 	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, "", caps)}
-	prepareBodyObj(ctx, body)
+	if err := prepareBodyObj(ctx, body); err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
 	bridgeAnthropicCacheRetention(body, req)
 	prepared, err := json.Marshal(body)
 	if err != nil {

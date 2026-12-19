@@ -60,3 +60,23 @@ func TestApplyOutboundMapMutatesUnderLegacyEnv(t *testing.T) {
 		t.Fatalf("ok=%v body=%#v", ok, body)
 	}
 }
+
+func TestApplyOutboundMapLeavesBodyUntouchedOnFailure(t *testing.T) {
+	engine.Refresh()
+	t.Cleanup(engine.Refresh)
+
+	okName := "test.apply_outbound.ok_then_fail"
+	_ = policy.Register(okName, policy.ClassProtocol, func(body map[string]any) policy.TraceEntry {
+		body["stream"] = true
+		body["touched"] = true
+		return policy.TraceEntry{Name: okName, Class: policy.ClassProtocol}
+	})
+	body := map[string]any{"stream": false, "model": "m"}
+	ok := engine.ApplyOutboundMap(context.Background(), "demo", body, []string{okName, "missing.transform"}, nil)
+	if ok {
+		t.Fatal("expected false when a later transform is missing")
+	}
+	if body["stream"] != false || body["touched"] != nil || body["model"] != "m" {
+		t.Fatalf("dst must stay untouched on failure: %#v", body)
+	}
+}

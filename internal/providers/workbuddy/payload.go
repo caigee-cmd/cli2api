@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -38,8 +39,8 @@ func PrepareBody(src []byte) []byte {
 
 // PrepareBodyObj is the live chat prepare entry (typed wire + raw decode).
 // Exported so adapter tests can exercise the engine seam without an import cycle.
-func PrepareBodyObj(body map[string]any) {
-	prepareBodyObj(context.Background(), body)
+func PrepareBodyObj(body map[string]any) error {
+	return prepareBodyObj(context.Background(), body)
 }
 
 // prepareBodyObj mutates an OpenAI chat map into WorkBuddy upstream form in
@@ -47,17 +48,21 @@ func PrepareBodyObj(body map[string]any) {
 // use this instead of Marshal→PrepareBody→Unmarshal.
 //
 // When Spec+Hooks is installed, the adapter seam owns the mutation. An
-// installed seam that returns false fails closed (no legacy re-apply). Legacy
-// runs only when the seam is unset (unit tests without adapters.LoadBuiltins).
-func prepareBodyObj(ctx context.Context, body map[string]any) {
+// installed seam that returns false fails closed (no legacy re-apply) and
+// returns an error so callers do not send a half-prepared body. Legacy runs
+// only when the seam is unset (unit tests without adapters.LoadBuiltins).
+func prepareBodyObj(ctx context.Context, body map[string]any) error {
 	if body == nil {
-		return
+		return nil
 	}
 	if fn := loadEnginePrepare(); fn != nil {
-		_ = fn(ctx, body)
-		return
+		if !fn(ctx, body) {
+			return fmt.Errorf("workbuddy: Spec+Hooks prepare failed")
+		}
+		return nil
 	}
 	prepareBodyObjLegacy(body)
+	return nil
 }
 
 // prepareBodyObjLegacy is the fallback mutation when the Spec+Hooks seam is

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/policy"
@@ -36,8 +37,8 @@ func PrepareBody(src []byte, fn string) []byte {
 
 // PrepareBodyObj is the live chat prepare entry (typed wire + raw decode).
 // Exported so adapter tests can exercise the engine seam without an import cycle.
-func PrepareBodyObj(obj map[string]any, fn string) {
-	prepareBodyObj(context.Background(), obj, fn)
+func PrepareBodyObj(obj map[string]any, fn string) error {
+	return prepareBodyObj(context.Background(), obj, fn)
 }
 
 // prepareBodyObj mutates an OpenAI chat map into Trae llm_utils_chat form in
@@ -45,17 +46,21 @@ func PrepareBodyObj(obj map[string]any, fn string) {
 // use this instead of Marshal→PrepareBody→Unmarshal.
 //
 // When Spec+Hooks is installed, the adapter seam owns the mutation. An
-// installed seam that returns false fails closed (no legacy re-apply). Legacy
-// runs only when the seam is unset (unit tests without adapters.LoadBuiltins).
-func prepareBodyObj(ctx context.Context, obj map[string]any, fn string) {
+// installed seam that returns false fails closed (no legacy re-apply) and
+// returns an error so callers do not send a half-prepared body. Legacy runs
+// only when the seam is unset (unit tests without adapters.LoadBuiltins).
+func prepareBodyObj(ctx context.Context, obj map[string]any, fn string) error {
 	if obj == nil {
-		return
+		return nil
 	}
 	if prep := loadEnginePrepare(); prep != nil {
-		_ = prep(ctx, obj, fn)
-		return
+		if !prep(ctx, obj, fn) {
+			return fmt.Errorf("trae: Spec+Hooks prepare failed")
+		}
+		return nil
 	}
 	prepareBodyObjLegacy(obj, fn)
+	return nil
 }
 
 // prepareBodyObjLegacy is the fallback mutation when the Spec+Hooks seam is
