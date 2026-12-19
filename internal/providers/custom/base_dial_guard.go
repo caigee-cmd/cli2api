@@ -16,6 +16,11 @@ import (
 
 const customBaseDNSLookupLimit = 5 * time.Second
 
+// customLookupIPAddr resolves hostnames for dial/CONNECT checks. Tests replace it.
+var customLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
 // withCustomBaseDialGuard rejects dials to link-local / multicast /
 // unspecified addresses so a hostname that DNS-rebounds to cloud metadata
 // cannot receive Authorization headers. RFC1918 and loopback stay allowed
@@ -39,7 +44,9 @@ func withCustomBaseDialGuard(base *http.Client) *http.Client {
 	prevDial := cloned.DialContext
 	if prevDial != nil {
 		cloned.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-			if err := checkCustomBaseDialAddress(address); err != nil {
+			// SOCKS dialers receive hostnames; resolve+validate then dial the
+			// original address so socks5h can keep remote DNS.
+			if err := allowCustomBaseDialTarget(ctx, address); err != nil {
 				return nil, err
 			}
 			return prevDial(ctx, network, address)
@@ -47,6 +54,7 @@ func withCustomBaseDialGuard(base *http.Client) *http.Client {
 	} else {
 		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 		dialer.Control = func(_, address string, _ syscall.RawConn) error {
+			// Control runs after the dialer resolved the host to an IP.
 			return checkCustomBaseDialAddress(address)
 		}
 		cloned.DialContext = dialer.DialContext
@@ -141,7 +149,7 @@ func pickCustomBaseIP(ctx context.Context, host string) (net.IP, error) {
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, customBaseDNSLookupLimit)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	addrs, err := customLookupIPAddr(lookupCtx, host)
 	if err != nil || len(addrs) == 0 {
 		return nil, fmt.Errorf("custom base url host %s could not be resolved", host)
 	}
@@ -168,6 +176,22 @@ func checkCustomBaseIP(ip net.IP) error {
 		return fmt.Errorf("custom base dial to %s is blocked", ip.String())
 	}
 	return nil
+}
+
+// allowCustomBaseDialTarget validates a dial address that may be either an IP
+// or a hostname. Hostnames are resolved and every answer must pass
+// checkCustomBaseIP; the caller still dials the original address (SOCKS/socks5h).
+func allowCustomBaseDialTarget(ctx context.Context, address string) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	host = strings.Trim(host, "[]")
+	if ip := net.ParseIP(host); ip != nil {
+		return checkCustomBaseIP(ip)
+	}
+	_, err = pickCustomBaseIP(ctx, host)
+	return err
 }
 
 func checkCustomBaseDialAddress(address string) error {
