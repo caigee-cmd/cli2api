@@ -198,6 +198,21 @@ func TestClassifyAuth(t *testing.T) {
 	}
 }
 
+func TestClassifyDoesNotTreatDigitSubstringAsAuth(t *testing.T) {
+	got := Classify(500, "upstream fail ref=req401abc", "", "", "")
+	if got.Kind == KindAuth {
+		t.Fatalf("req401abc must not classify as auth: %+v", got)
+	}
+	got = Classify(502, "gateway timeout id=x403y", "", "", "")
+	if got.Kind == KindAuth {
+		t.Fatalf("x403y must not classify as auth: %+v", got)
+	}
+	got = Classify(500, "http status 401 from token endpoint", "", "", "")
+	if got.Kind != KindAuth {
+		t.Fatalf("tokenized 401 must remain auth: %+v", got)
+	}
+}
+
 func TestClassifyFailoverHintOverrides(t *testing.T) {
 	got := Classify(429, "too many requests", "10", KindRateLimit, "0")
 	if got.Failover {

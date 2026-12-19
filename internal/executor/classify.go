@@ -428,15 +428,40 @@ func rateLike(lower string) bool {
 }
 
 func authLike(lower string) bool {
-	return strings.Contains(lower, "null pointer") ||
+	if strings.Contains(lower, "null pointer") ||
 		strings.Contains(lower, "forbidden") ||
 		strings.Contains(lower, "duplicate request") ||
 		strings.Contains(lower, "unauthorized") ||
-		strings.Contains(lower, "401") ||
-		strings.Contains(lower, "403") ||
 		strings.Contains(lower, "credential") ||
 		strings.Contains(lower, "refresh token") ||
-		strings.Contains(lower, "access token")
+		strings.Contains(lower, "access token") {
+		return true
+	}
+	// Match status codes as tokens, not digit substrings inside request ids
+	// or hex blobs ("req401abc" must not cool the account as auth).
+	return hasAuthStatusToken(lower, "401") || hasAuthStatusToken(lower, "403")
+}
+
+func hasAuthStatusToken(lower, code string) bool {
+	for idx := 0; idx < len(lower); {
+		i := strings.Index(lower[idx:], code)
+		if i < 0 {
+			return false
+		}
+		i += idx
+		beforeOK := i == 0 || !isAlnumByte(lower[i-1])
+		after := i + len(code)
+		afterOK := after >= len(lower) || !isAlnumByte(lower[after])
+		if beforeOK && afterOK {
+			return true
+		}
+		idx = i + 1
+	}
+	return false
+}
+
+func isAlnumByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func notReadyLike(lower string) bool {

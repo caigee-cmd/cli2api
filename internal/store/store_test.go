@@ -356,8 +356,20 @@ func TestStoreListsUpdatesAndDeletesAccounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 2 || items[0].Name != "Primary" || items[0].Enabled || items[0].MaxInFlight != 7 {
+	if len(items) != 2 {
 		t.Fatalf("accounts = %+v", items)
+	}
+	// List is ORDER BY created_at, id. Same-second creates can tie on
+	// created_at, so assert by id rather than assuming index 0.
+	var primary *accounts.Account
+	for i := range items {
+		if items[i].ID == first.ID {
+			primary = &items[i]
+			break
+		}
+	}
+	if primary == nil || primary.Name != "Primary" || primary.Enabled || primary.MaxInFlight != 7 {
+		t.Fatalf("updated account missing/wrong in %+v", items)
 	}
 	if err := store.Delete(ctx, first.ID); err != nil {
 		t.Fatal(err)

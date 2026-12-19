@@ -1670,7 +1670,11 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 		if !modelScopedCooldown(c.Kind) {
 			model = ""
 		}
-		p.recordAdaptiveFailureLocked(id, model)
+		// Invalid client requests must not demote seats in adaptive routing;
+		// ObserveStreamFailure already skips them — keep MarkClassified aligned.
+		if c.Kind != KindInvalidRequest {
+			p.recordAdaptiveFailureLocked(id, model)
+		}
 		var prevKind string
 		source := normalizeCooldownSource(c.Source)
 		if model != "" {

@@ -128,6 +128,18 @@ func TestMarkOKAndClassifiedUpdateAdaptive(t *testing.T) {
 	}
 }
 
+func TestMarkClassifiedInvalidRequestSkipsAdaptive(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", Provider: "qoder", Ready: boolPtr(true), Models: []string{"m"}})
+	p.MarkClassified("a", Classified{Kind: KindInvalidRequest, Model: "m", Message: "bad request", Failover: false})
+	p.mu.Lock()
+	sample := p.adaptive[adaptiveKey("a", "m")]
+	p.mu.Unlock()
+	if sample != nil && sample.errorEMA > 0 {
+		t.Fatalf("invalid request must not demote adaptive seat, got %+v", sample)
+	}
+}
+
 func TestAggregationAdaptiveAccepted(t *testing.T) {
 	got, err := accounts.PrepareCreateAggregation(accounts.CreateAggregation{
 		ID: "logic", Name: "Logic", Strategy: accounts.AggregationAdaptive,

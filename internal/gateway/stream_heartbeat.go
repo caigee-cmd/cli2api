@@ -165,11 +165,12 @@ func (h *streamHeartbeat) Arm(setHeaders, onCommitted func()) {
 		setHeaders()
 		h.w.WriteHeader(http.StatusOK)
 		h.flusher.Flush()
-		h.writeMu.Unlock()
-
+		// Mark committed before releasing writeMu so failover guards cannot
+		// observe flushed identity headers while headersCommitted is still false.
 		if onCommitted != nil {
 			onCommitted()
 		}
+		h.writeMu.Unlock()
 
 		h.mu.Lock()
 		h.state = heartbeatCommitted
