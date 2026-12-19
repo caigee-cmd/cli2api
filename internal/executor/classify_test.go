@@ -379,20 +379,6 @@ func TestObserveStreamFailureIgnoresRequestContextDone(t *testing.T) {
 	}
 }
 
-func TestObserveStreamFailureIgnoresRequestContextDone(t *testing.T) {
-	pool := NewPool(nil, nil)
-	pool.Upsert(Item{ID: "healthy"})
-	before, _ := pool.ByID("healthy")
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	// Same sentinel as ctx.Err(): requestContextDone must gate before cooldown.
-	NewChatExecutor(pool, "").ObserveStreamFailure(ctx, translate.ChatRequest{}, "healthy", ctx.Err(), "swe-2")
-	after, _ := pool.ByID("healthy")
-	if after.LastKind != "" || !after.DownUntil.IsZero() || after.StateVersion != before.StateVersion {
-		t.Fatalf("request-context cancel mutated pool: %+v", after)
-	}
-}
-
 func TestClassifyErrorUpstreamEmptyNoCooldown(t *testing.T) {
 	// A heartbeat-only empty upstream stream says nothing about the account's
 	// health: fail over, but never cool the account down.
