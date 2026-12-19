@@ -24,7 +24,13 @@ func (e *ExecutionError) Error() string {
 		return ""
 	}
 	if e.Err != nil {
-		return e.Err.Error()
+		// Prefer the sanitized classified message when present; otherwise
+		// redact credential shapes from the wrapped error before it reaches
+		// attempt history or console logs.
+		if e.Classified.Message != "" {
+			return e.Classified.Message
+		}
+		return truncateErr(e.Err.Error())
 	}
 	if e.Classified.Message != "" {
 		return e.Classified.Message
