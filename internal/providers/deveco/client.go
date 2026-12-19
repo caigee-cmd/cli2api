@@ -207,14 +207,17 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	if !credential.NeedsRefresh(time.Now()) {
 		return credential, nil
 	}
-	refreshed, err := c.singleFlightRefresh(ctx, accountID, credential)
+	refreshed, err := c.singleFlightRefresh(ctx, accountID, credential, false)
 	if err != nil {
 		return credential, nil
 	}
 	return refreshed, nil
 }
 
-func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+// singleFlightRefresh runs at most one refresh per account. force=true is the
+// 401 retry path: skip the expiry heuristic, but still reuse a peer that
+// already rotated access/JWT under the flight.
+func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
 	c.mu.Lock()
 	if call, ok := c.refresh[accountID]; ok {
 		c.mu.Unlock()
@@ -230,7 +233,7 @@ func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, cred
 	c.mu.Unlock()
 
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), requestTimeout)
-	refreshed, err := c.refreshIfStale(refreshCtx, accountID, credential)
+	refreshed, err := c.refreshIfStale(refreshCtx, accountID, credential, force)
 	cancel()
 	call.cred, call.err = refreshed, err
 	close(call.done)
@@ -243,12 +246,18 @@ func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, cred
 // refreshIfStale re-reads the store first: a caller that loaded the credential
 // before an earlier refresh finished still holds the pre-refresh pair, and
 // replaying it would read as an invalid session.
-func (c *Client) refreshIfStale(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+func (c *Client) refreshIfStale(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
 	stored, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return credential, err
 	}
-	if stored.JWTToken != credential.JWTToken || !stored.NeedsRefresh(time.Now()) {
+	if credential.AccessToken != "" && stored.AccessToken != "" && stored.AccessToken != credential.AccessToken {
+		return stored, nil
+	}
+	if credential.JWTToken != "" && stored.JWTToken != "" && stored.JWTToken != credential.JWTToken {
+		return stored, nil
+	}
+	if !force && !stored.NeedsRefresh(time.Now()) {
 		return stored, nil
 	}
 	return c.Refresh(ctx, accountID, stored)

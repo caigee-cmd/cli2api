@@ -177,10 +177,13 @@ func (c *Client) doSingleChat(ctx context.Context, accountID string, bundle chat
 		release()
 		return nil, providers.ResolvedChat{}, err
 	}
-	// One refresh+retry on 401, same as the reference proxy.
+	// One refresh+retry on 401, same as the reference proxy. Route through
+	// singleFlightRefresh(force) so concurrent 401s share one exchange and a
+	// peer-rotated access/JWT is reused instead of double-hitting the JWT
+	// refresh endpoint.
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
-		if refreshed, rerr := c.Refresh(ctx, accountID, bundle.credential); rerr == nil && refreshed.AccessToken != "" {
+		if refreshed, rerr := c.singleFlightRefresh(ctx, accountID, bundle.credential, true); rerr == nil && refreshed.AccessToken != "" {
 			bundle.credential = refreshed
 			if httpReq2, berr := build(refreshed); berr == nil {
 				if resp2, derr := client.Do(httpReq2); derr == nil {

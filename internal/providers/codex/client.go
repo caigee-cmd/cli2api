@@ -632,20 +632,120 @@ func (c *Client) refreshCredential(ctx context.Context, accountID string, stored
 	c.refresh[flightKey] = call
 	c.mu.Unlock()
 
-	refreshed, err := c.refreshTokens(ctx, accountID, stored, effective)
-	if err == nil {
-		if encoded, encErr := refreshed.Encode(); encErr == nil {
-			_ = c.store.SaveCredentialPayload(ctx, accountID, CredentialFormat, encoded)
-		}
-	} else {
-		_ = c.store.Observe(ctx, accountID, stored.AccountID, "login_required", err.Error(), accounts.KindAuth)
-	}
-	call.cred, call.err = refreshed, err
+	cred, err := c.leadRefreshCredential(ctx, accountID, stored, effective)
+	call.cred, call.err = cred, err
 	close(call.done)
 	c.mu.Lock()
 	delete(c.refresh, flightKey)
 	c.mu.Unlock()
-	return refreshed, err
+	return cred, err
+}
+
+// leadRefreshCredential is the singleflight leader path: reload before exchange
+// so a peer that already rotated this partition does not burn the refresh token,
+// merge the other partition on save so SIWC/Outer flights cannot clobber each
+// other, and only mark login_required on real auth denials.
+func (c *Client) leadRefreshCredential(ctx context.Context, accountID string, stored, effective Credential) (Credential, error) {
+	latest, err := c.loadStoredCredential(ctx, accountID)
+	if err != nil {
+		latest = stored
+	}
+	if partitionAlreadyRotated(latest, effective) {
+		return latest, nil
+	}
+	refreshed, err := c.refreshTokens(ctx, accountID, latest, effective)
+	if err != nil {
+		if isRefreshAuthDenial(err) {
+			_ = c.store.Observe(ctx, accountID, latest.AccountID, "login_required", err.Error(), accounts.KindAuth)
+		}
+		return latest, err
+	}
+	merged, err := c.mergeRefreshedCredential(ctx, accountID, refreshed, effective.refreshingOuter())
+	if err != nil {
+		return latest, err
+	}
+	return merged, nil
+}
+
+func (c *Client) loadStoredCredential(ctx context.Context, accountID string) (Credential, error) {
+	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
+	if err != nil {
+		return Credential{}, err
+	}
+	return DecodeCredential(payload)
+}
+
+// partitionAlreadyRotated reports that the store already moved past the
+// refresh/access pair the caller intended to exchange.
+func partitionAlreadyRotated(latest, effective Credential) bool {
+	if effective.refreshingOuter() {
+		if latest.Outer == nil {
+			return false
+		}
+		if effective.AccessToken != "" && latest.Outer.AccessToken != "" && latest.Outer.AccessToken != effective.AccessToken {
+			return true
+		}
+		if effective.RefreshToken != "" && latest.Outer.RefreshToken != "" && latest.Outer.RefreshToken != effective.RefreshToken {
+			return true
+		}
+		return false
+	}
+	if effective.AccessToken != "" && latest.AccessToken != "" && latest.AccessToken != effective.AccessToken {
+		return true
+	}
+	if effective.RefreshToken != "" && latest.RefreshToken != "" && latest.RefreshToken != effective.RefreshToken {
+		return true
+	}
+	return false
+}
+
+// mergeRefreshedCredential reloads before save so a concurrent SIWC/Outer flight
+// cannot overwrite the other partition's rotated tokens.
+func (c *Client) mergeRefreshedCredential(ctx context.Context, accountID string, refreshed Credential, outer bool) (Credential, error) {
+	current, err := c.loadStoredCredential(ctx, accountID)
+	if err != nil {
+		current = refreshed
+	}
+	var out Credential
+	if outer {
+		out = current
+		if refreshed.Outer != nil {
+			out.Outer = refreshed.Outer
+		}
+	} else {
+		out = refreshed
+		if current.UseSIWC || refreshed.UseSIWC {
+			out.UseSIWC = true
+			out.Outer = current.Outer
+		}
+	}
+	encoded, err := out.Encode()
+	if err != nil {
+		return current, fmt.Errorf("encode refreshed codex credential: %w", err)
+	}
+	if err := c.store.SaveCredentialPayload(ctx, accountID, CredentialFormat, encoded); err != nil {
+		return current, fmt.Errorf("persist refreshed codex credential: %w", err)
+	}
+	return out, nil
+}
+
+func isRefreshAuthDenial(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "refresh_token_reused"),
+		strings.Contains(msg, "invalid_grant"),
+		strings.Contains(msg, "login_required"),
+		strings.Contains(msg, "no refresh_token"),
+		strings.Contains(msg, "token refresh failed with status 400"),
+		strings.Contains(msg, "token refresh failed with status 401"),
+		strings.Contains(msg, "token refresh failed with status 403"):
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Client) refreshTokens(ctx context.Context, accountID string, stored, effective Credential) (Credential, error) {
