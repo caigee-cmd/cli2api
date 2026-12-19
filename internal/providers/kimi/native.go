@@ -67,7 +67,7 @@ func (c *Client) chatRaw(ctx context.Context, accountID string, raw json.RawMess
 		if Classify(resp.StatusCode, string(body)).Kind == accounts.KindModelNotAvailable {
 			return nil, providers.ResolvedChat{}, newProviderError(resp.StatusCode, string(body))
 		}
-		refreshed, refreshErr := c.forceRefresh(ctx, accountID)
+		refreshed, refreshErr := c.forceRefresh(ctx, accountID, credential.AccessToken)
 		if refreshErr != nil {
 			return nil, providers.ResolvedChat{}, refreshErr
 		}

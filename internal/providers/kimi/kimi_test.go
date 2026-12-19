@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -809,3 +810,28 @@ func TestLoadLocalCredentialMissing(t *testing.T) {
 		t.Fatal("missing local credential must fail")
 	}
 }
+
+func TestForceRefreshReusesPeerRotatedAccessToken(t *testing.T) {
+	store := newFakeStore()
+	store.addAccount("acc", "cn")
+	store.setCredential("acc", Credential{
+		Format: CredentialFormat, AccessToken: "access-2", RefreshToken: "refresh-2",
+		ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	})
+	client := NewClient(store)
+	client.http = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("refresh must not run when peer already rotated the access token")
+		return nil, fmt.Errorf("unreachable")
+	})}
+	got, err := client.forceRefresh(context.Background(), "acc", "access-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AccessToken != "access-2" || got.RefreshToken != "refresh-2" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

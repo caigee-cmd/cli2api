@@ -83,7 +83,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 		}
 		// A token can be revoked between probes; refresh once before failing
 		// the account so a rotated credential does not surface as an outage.
-		refreshed, refreshErr := c.forceRefresh(ctx, accountID)
+		refreshed, refreshErr := c.forceRefresh(ctx, accountID, credential.AccessToken)
 		if refreshErr != nil {
 			return nil, providers.ResolvedChat{}, refreshErr
 		}
@@ -114,13 +114,19 @@ func (c *Client) postChat(ctx context.Context, accountID string, credential Cred
 }
 
 // forceRefresh rotates the access token now, ignoring the expiry schedule.
-func (c *Client) forceRefresh(ctx context.Context, accountID string) (Credential, error) {
+// failedAccess is the bearer that got 401/403; if a peer already rotated past
+// it under the account lock, reuse the stored pair instead of burning Kimi's
+// single-use refresh token again.
+func (c *Client) forceRefresh(ctx context.Context, accountID, failedAccess string) (Credential, error) {
 	lock := c.accountLock(accountID)
 	lock.Lock()
 	defer lock.Unlock()
 	current, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
+	}
+	if failedAccess != "" && current.AccessToken != "" && current.AccessToken != failedAccess {
+		return current, nil
 	}
 	refreshed, err := c.refreshCredential(ctx, current)
 	if err != nil {
