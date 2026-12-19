@@ -19,6 +19,7 @@ import (
 )
 
 type memoryStore struct {
+	mu          sync.Mutex
 	accounts    map[string]accounts.Account
 	credentials map[string][]byte
 	secrets     map[string]string
@@ -26,6 +27,8 @@ type memoryStore struct {
 }
 
 func (s *memoryStore) Get(_ context.Context, id string) (accounts.Account, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	account, ok := s.accounts[id]
 	if !ok {
 		return accounts.Account{}, context.Canceled
@@ -34,14 +37,18 @@ func (s *memoryStore) Get(_ context.Context, id string) (accounts.Account, error
 }
 
 func (s *memoryStore) LoadCredentialPayload(_ context.Context, accountID string) (string, []byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	payload, ok := s.credentials[accountID]
 	if !ok {
 		return "", nil, context.Canceled
 	}
-	return CredentialFormat, payload, nil
+	return CredentialFormat, append([]byte(nil), payload...), nil
 }
 
 func (s *memoryStore) SaveCredentialPayload(_ context.Context, accountID, format string, payload []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if format != CredentialFormat {
 		return context.Canceled
 	}
@@ -50,11 +57,15 @@ func (s *memoryStore) SaveCredentialPayload(_ context.Context, accountID, format
 }
 
 func (s *memoryStore) Observe(_ context.Context, id, remoteUID, status, _, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.observed = id + ":" + remoteUID + ":" + status
 	return nil
 }
 
 func (s *memoryStore) GetSecret(_ context.Context, key string) (string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	value, ok := s.secrets[key]
 	return value, ok, nil
 }
