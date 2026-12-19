@@ -22,6 +22,9 @@ func TestMain(m *testing.M) {
 	// Package tests drive the adapter against httptest http origins.
 	acceptTestEndpoint = true
 	providers.CloudDialGuardExempt.Store(true)
+	// Keep catalog version discovery hermetic: without an explicit pin,
+	// WarmAsync can fetch the live npm feed and change the UA mid-test.
+	_ = os.Setenv("CLI2API_KIMI_VERSION", ClientVersion)
 	os.Exit(m.Run())
 }
 

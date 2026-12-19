@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,9 @@ import (
 
 func init() {
 	providers.CloudDialGuardExempt.Store(true)
+	// Keep catalog version discovery hermetic: without an explicit pin,
+	// WarmAsync can fetch the live npm feed and change the UA mid-test.
+	_ = os.Setenv("CLI2API_OPENCODE_VERSION", ClientVersion)
 }
 
 type fakeStore struct {
