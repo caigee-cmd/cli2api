@@ -46,8 +46,8 @@ func PrepareBodyObj(body map[string]any) {
 // place. Callers that already have a map (typed wire rebuild or raw decode)
 // use this instead of Marshal→PrepareBody→Unmarshal.
 //
-// When Spec+Hooks is installed and CLI2API_ENGINE is shadow|v2, the adapter
-// seam owns the mutation; otherwise the legacy path below runs (default).
+// When Spec+Hooks is installed, the adapter seam owns the mutation;
+// otherwise the legacy path below runs (tests / error fallback).
 func prepareBodyObj(ctx context.Context, body map[string]any) {
 	if body == nil {
 		return
@@ -58,8 +58,8 @@ func prepareBodyObj(ctx context.Context, body map[string]any) {
 	prepareBodyObjLegacy(body)
 }
 
-// prepareBodyObjLegacy is the production legacy mutation used when
-// CLI2API_ENGINE=legacy and as the shadow reference body.
+// prepareBodyObjLegacy is the fallback mutation when the Spec+Hooks seam is
+// unset or returns false (tests / error path). Production installs the seam.
 func prepareBodyObjLegacy(body map[string]any) {
 	shadow := policy.ShadowInvent()
 	var clientOnly []byte

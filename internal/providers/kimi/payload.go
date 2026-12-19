@@ -67,7 +67,7 @@ func buildChatBody(req translate.ChatRequest, model string, caps providers.Model
 	if err != nil {
 		return nil, err
 	}
-	// Zero-cost on ENGINE=legacy; shadow|v2 re-applies Spec+Hooks prepare.
+	// Spec+Hooks prepare runs via applyEnginePrepare on the live chat path.
 	return out, nil
 }
 

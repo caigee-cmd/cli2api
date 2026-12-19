@@ -810,8 +810,10 @@ func isInProcessItem(item Item) bool {
 // after the executor already returned a successful StreamResult; the relay
 // error is the first place the failure is observable. Same-account retry is
 // impossible at that point (bytes are on the wire), so this only records the
-// classified state for the next request's scheduling.
-func (e ChatExecutor) ObserveStreamFailure(accountID string, err error, model string) {
+// classified state for the next request's scheduling. Failover-class failures
+// also drop the sticky binding so the next turn rebinds instead of PreferAccount
+// thrashing against a cooled account (mirrors routeLoop.failover).
+func (e ChatExecutor) ObserveStreamFailure(ctx context.Context, req translate.ChatRequest, accountID string, err error, model string) {
 	if e.Pool == nil || accountID == "" || err == nil || requestContextDone(context.Background(), err) {
 		return
 	}
@@ -823,8 +825,17 @@ func (e ChatExecutor) ObserveStreamFailure(accountID string, err error, model st
 		// The request body was rejected; the account itself is healthy.
 		return
 	}
+	forgetSticky := func() {
+		if e.SessionAffinity == nil {
+			return
+		}
+		if key := resolveSessionKey(ctx, req); key != "" {
+			e.SessionAffinity.Forget(key)
+		}
+	}
 	if classified.Kind == accounts.KindModelNotAvailable {
 		e.handleModelAvailabilityFailure("", "stream_body", accountID, model, classified)
+		forgetSticky()
 		return
 	}
 	if classified.Kind == accounts.KindQuota && classified.Cooldown <= 0 {
@@ -834,6 +845,7 @@ func (e ChatExecutor) ObserveStreamFailure(accountID string, err error, model st
 		classified.Cooldown = NextLocalMidnightCooldown()
 	}
 	e.markClassified(accountID, classified, model)
+	forgetSticky()
 }
 
 // errEmptyStream means the upstream answered 200 and then closed the body
@@ -2430,7 +2442,7 @@ func (e ChatExecutor) nativeResponsesNonStream(ctx context.Context, req translat
 		OutputTokens: collected.OutputTokens, CachedTokens: collected.CachedTokens,
 	}
 	if err != nil {
-		e.ObserveStreamFailure(poolAccountID(upstream), err, req.Model)
+		e.ObserveStreamFailure(ctx, req, poolAccountID(upstream), err, req.Model)
 		return result, err
 	}
 	e.CommitSession(ctx, req, upstream.Routing, poolAccountID(upstream))

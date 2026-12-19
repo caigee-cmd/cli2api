@@ -380,6 +380,15 @@ func validateUsageURL(raw string) error {
 	if parsed.User != nil {
 		return fmt.Errorf("custom usage request url must not carry credentials")
 	}
+	// Reject non-public IP literals early (metadata / RFC1918). Hostname DNS
+	// and dial-time rebinding checks run in usageSend so offline template
+	// validation does not depend on network resolution.
+	host := parsed.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		if err := checkUsageHost(context.Background(), host, usageFetchAllowsPrivateHosts()); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -399,6 +408,9 @@ type usageHTTPResult struct {
 }
 
 func usageSend(ctx context.Context, client *http.Client, request usageRequest) (usageHTTPResult, error) {
+	if err := validateUsageURL(request.URL); err != nil {
+		return usageHTTPResult{}, err
+	}
 	var payload io.Reader
 	if request.Body != "" {
 		payload = strings.NewReader(request.Body)
@@ -417,7 +429,10 @@ func usageSend(ctx context.Context, client *http.Client, request usageRequest) (
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
 	httpReq.Header.Set("User-Agent", UserAgent)
-	resp, err := client.Do(httpReq)
+	allowPrivate := usageFetchAllowsPrivateHosts()
+	guarded, cleanup := usageGuardedClient(ctx, client, httpReq, allowPrivate)
+	defer cleanup()
+	resp, err := guarded.Do(httpReq)
 	if err != nil {
 		return usageHTTPResult{}, err
 	}

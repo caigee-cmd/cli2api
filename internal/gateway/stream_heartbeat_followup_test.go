@@ -175,6 +175,48 @@ func TestHeartbeatDisconnectIsNotRecordedAsStreamOpen(t *testing.T) {
 	}
 }
 
+func TestOpenAIStreamWritesDoneAfterHeartbeatCommittedProxyFailure(t *testing.T) {
+	// Env knobs floor at 1s; delay upstream past that so heartbeat commits
+	// headers before ChatStreamProxy returns the 502.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1500 * time.Millisecond)
+		http.Error(w, `{"error":{"message":"upstream boom","type":"api_error"}}`, http.StatusBadGateway)
+	}))
+	defer upstream.Close()
+
+	t.Setenv(heartbeatEnvAfter, "150")
+	t.Setenv(heartbeatEnvInterval, "100")
+
+	handler, closeAll := newHeartbeatFollowupHandler(t, upstream.URL, nil)
+	defer closeAll()
+
+	gateway := httptest.NewServer(handler)
+	defer gateway.Close()
+
+	resp, err := http.Post(gateway.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"qoder/mock","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d (want 200 after heartbeat commit), body = %s", resp.StatusCode, body)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	text := string(body)
+	if !strings.Contains(text, `"error"`) {
+		t.Fatalf("expected structured SSE error after heartbeat commit: %q", text)
+	}
+	if !strings.Contains(text, "data: [DONE]") {
+		t.Fatalf("expected terminal data: [DONE] after heartbeat-committed error: %q", text)
+	}
+}
+
 func newHeartbeatFollowupHandler(t *testing.T, upstreamURL string, recorder *applogs.RequestRecorder) (http.Handler, func()) {
 	t.Helper()
 	pool := executor.NewPool(nil, nil)

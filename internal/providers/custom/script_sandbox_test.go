@@ -103,3 +103,47 @@ func TestValidateUsageURLRejectsMetadataStyleCleartext(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateUsageURLRejectsMetadataHTTPS(t *testing.T) {
+	t.Setenv(usageFetchAllowPrivateEnv, "")
+	for _, raw := range []string{
+		"https://169.254.169.254/latest/meta-data/",
+		"https://10.0.0.5/usage",
+		"https://192.168.1.1/billing",
+		"https://100.64.0.1/usage",
+	} {
+		if err := validateUsageURL(raw); err == nil {
+			t.Errorf("validateUsageURL(%q) must reject private/metadata HTTPS", raw)
+		}
+	}
+	if err := validateUsageURL("https://127.0.0.1:8443/usage"); err != nil {
+		t.Fatalf("loopback HTTPS must stay allowed: %v", err)
+	}
+}
+
+func TestValidateUsageURLAllowsPrivateHTTPSWhenOptedIn(t *testing.T) {
+	t.Setenv(usageFetchAllowPrivateEnv, "1")
+	if err := validateUsageURL("https://10.0.0.5/usage"); err != nil {
+		t.Fatalf("opt-in must allow private HTTPS: %v", err)
+	}
+}
+
+func TestUsageSendRejectsPrivateHTTPSRedirect(t *testing.T) {
+	t.Setenv(usageFetchAllowPrivateEnv, "")
+	private := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer private.Close()
+	public := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer public.Close()
+
+	_, err := usageSend(context.Background(), public.Client(), usageRequest{URL: public.URL, Method: http.MethodGet})
+	if err == nil {
+		t.Fatal("redirect to metadata must be rejected")
+	}
+	if !strings.Contains(err.Error(), "redirect") && !strings.Contains(err.Error(), "public") && !strings.Contains(err.Error(), "non-public") {
+		t.Fatalf("error = %v, want redirect/private rejection", err)
+	}
+}

@@ -1,0 +1,182 @@
+package custom
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
+)
+
+// Usage-script URLs are operator-configured, but they carry API keys in
+// headers. Without host/dial checks a crafted template can point HTTPS at
+// cloud metadata or a LAN admin port. Loopback stays allowed (local billing
+// endpoints); other non-public targets require CLI2API_USAGE_FETCH_ALLOW_PRIVATE=1.
+const (
+	usageFetchAllowPrivateEnv = "CLI2API_USAGE_FETCH_ALLOW_PRIVATE"
+	usageMaxRedirects         = 3
+	usageDialTimeout          = 15 * time.Second
+	usageDNSLookupLimit       = 5 * time.Second
+)
+
+func usageFetchAllowsPrivateHosts() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(usageFetchAllowPrivateEnv))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+// isPublicUsageIP mirrors CodeArts image-fetch public-IP policy.
+func isPublicUsageIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		switch {
+		case v4[0] == 0:
+			return false
+		case v4[0] == 10:
+			return false
+		case v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127:
+			return false
+		case v4[0] == 127:
+			return false
+		case v4[0] == 169 && v4[1] == 254:
+			return false
+		case v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31:
+			return false
+		case v4[0] == 192 && v4[1] == 168:
+			return false
+		case v4[0] == 192 && v4[1] == 0 && (v4[2] == 0 || v4[2] == 2):
+			return false
+		case v4[0] == 198 && (v4[1] == 18 || v4[1] == 19):
+			return false
+		case v4[0] == 198 && v4[1] == 51 && v4[2] == 100:
+			return false
+		case v4[0] == 203 && v4[1] == 0 && v4[2] == 113:
+			return false
+		case v4[0] >= 224:
+			return false
+		}
+		return true
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	if len(ip) == net.IPv6len && ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
+		return false
+	}
+	return true
+}
+
+func checkUsageHost(ctx context.Context, host string, allowPrivate bool) error {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return fmt.Errorf("custom usage request url host is required")
+	}
+	// Loopback always allowed: matches cleartext localhost billing templates.
+	if isLoopbackHost(host) {
+		return nil
+	}
+	if allowPrivate {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicUsageIP(ip) {
+			return fmt.Errorf("custom usage request url host %s is not a public address", host)
+		}
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, usageDNSLookupLimit)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil || len(addrs) == 0 {
+		return fmt.Errorf("custom usage request url host %s could not be resolved", host)
+	}
+	for _, addr := range addrs {
+		if !isPublicUsageIP(addr.IP) {
+			return fmt.Errorf("custom usage request url host %s resolves to a non-public address", host)
+		}
+	}
+	return nil
+}
+
+func checkUsageDialAddress(address string) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return fmt.Errorf("custom usage dial address %q is not an IP address", address)
+	}
+	if ip.IsLoopback() {
+		return nil
+	}
+	if !isPublicUsageIP(ip) {
+		return fmt.Errorf("custom usage host resolves to a non-public address %s", ip.String())
+	}
+	return nil
+}
+
+// usageGuardedClient clones the base client with redirect + dial guards.
+func usageGuardedClient(ctx context.Context, base *http.Client, req *http.Request, allowPrivate bool) (*http.Client, func()) {
+	cleanup := func() {}
+	if base == nil {
+		return http.DefaultClient, cleanup
+	}
+	client := *base
+	checkRedirect := func(next *http.Request, via []*http.Request) error {
+		if len(via) > usageMaxRedirects {
+			return fmt.Errorf("custom usage request exceeded %d redirects", usageMaxRedirects)
+		}
+		if err := validateUsageURL(next.URL.String()); err != nil {
+			return fmt.Errorf("custom usage redirect rejected: %w", err)
+		}
+		if err := checkUsageHost(ctx, next.URL.Hostname(), allowPrivate); err != nil {
+			return fmt.Errorf("custom usage redirect rejected: %w", err)
+		}
+		return nil
+	}
+	prevRedirect := base.CheckRedirect
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if prevRedirect != nil {
+			if err := prevRedirect(next, via); err != nil {
+				return err
+			}
+		}
+		return checkRedirect(next, via)
+	}
+	raw := transport.UnwrapRoundTripper(base.Transport)
+	tr, ok := raw.(*http.Transport)
+	if !ok || tr == nil {
+		return &client, cleanup
+	}
+	cloned := tr.Clone()
+	cleanup = cloned.CloseIdleConnections
+	proxyFunc := cloned.Proxy
+	if proxyFunc == nil {
+		proxyFunc = http.ProxyFromEnvironment
+	}
+	proxyURL, err := proxyFunc(req)
+	if err != nil || proxyURL != nil {
+		client.Transport = cloned
+		return &client, cleanup
+	}
+	if !allowPrivate {
+		dialer := &net.Dialer{Timeout: usageDialTimeout, KeepAlive: 30 * time.Second}
+		dialer.Control = func(_, address string, _ syscall.RawConn) error {
+			return checkUsageDialAddress(address)
+		}
+		cloned.DialContext = dialer.DialContext
+	}
+	client.Transport = cloned
+	return &client, cleanup
+}

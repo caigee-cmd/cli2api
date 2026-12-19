@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -130,8 +129,11 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				h.finishRequestLog(requestID, started, req, publicModel, upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter), upstream.Routing, status, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
 				if status != accounts.RequestStatusCanceled {
 					// The connection is already in its error path; a failed
-					// write here cannot be acted on.
+					// write here cannot be acted on. Still close with [DONE]
+					// so OpenAI clients do not hang waiting for a terminal
+					// frame (same contract as the mid-stream relay path).
 					_ = writeStructuredStreamError(w, err)
+					closeOpenAIStreamDone(w)
 				}
 				return
 			}
@@ -189,17 +191,14 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			// PickRoute uses; publicModel may still carry "qoder/" and would
 			// write a cooldown that routing never hits.
 			if r.Context().Err() == nil && !errors.Is(relayErr, context.Canceled) && !errors.Is(relayErr, context.DeadlineExceeded) && !IsStreamClientDisconnect(relayErr) {
-				h.Executor.ObserveStreamFailure(firstNonEmpty(upstream.PoolAccountID, upstream.AccountID), relayErr, req.Model)
+				h.Executor.ObserveStreamFailure(r.Context(), req, firstNonEmpty(upstream.PoolAccountID, upstream.AccountID), relayErr, req.Model)
 			}
 			// RelayOpenAIStream already wrote a structured SSE error for an
 			// upstream read failure. Close the OpenAI stream with its normal
 			// terminal frame instead of aborting the handler: a dropped chunked
 			// connection is what clients report as a silent hang.
 			if !stats.SawDone && r.Context().Err() == nil && !IsStreamClientDisconnect(relayErr) {
-				_, _ = io.WriteString(w, "data: [DONE]\n\n")
-				if flusher, ok := w.(http.Flusher); ok {
-					flusher.Flush()
-				}
+				closeOpenAIStreamDone(w)
 			}
 			return
 		}

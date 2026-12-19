@@ -250,6 +250,19 @@ func restoreOpenAIStreamToolNames(payload map[string]any, names map[string]strin
 	}
 }
 
+// closeOpenAIStreamDone writes the OpenAI terminal frame and flushes when
+// possible. Used after structured mid-stream / heartbeat-committed errors so
+// clients waiting on [DONE] do not hang on a dropped chunked body.
+func closeOpenAIStreamDone(w http.ResponseWriter) {
+	if w == nil {
+		return
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
 func writeStructuredStreamError(writer io.Writer, err error) error {
 	if err == nil {
 		return nil

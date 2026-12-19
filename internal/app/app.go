@@ -136,7 +136,7 @@ func New(cfg config.Config) *App {
 	pool.SetDefaultCreditFloor(cfg.CreditFloor)
 	pool.SetDefaultPercentFloor(cfg.PercentFloor)
 	// Load Spec+Hooks builtins first so adapter init installs engine prepare
-	// seams before any chat request. Default ENGINE=legacy keeps behavior.
+	// seams before any chat request. CLI2API_ENGINE is a ModeV2 no-op.
 	specReg := coreregistry.New()
 	if err := adapters.LoadBuiltins(specReg); err != nil {
 		panic(err)

@@ -22,7 +22,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1
 ```
 
 Both launchers create `deploy/.env` if needed, pull the published image, fall
-back to a local build when necessary, and wait for `/health`.
+back to a local build when necessary, and wait for `/ready` (readiness). Use
+`/health` only as a liveness probe.
 
 To run Compose directly, create `deploy/.env` first (an empty file is enough
 for defaults; do not overwrite an existing file):
@@ -166,6 +167,7 @@ console; environment variables cannot replace it.
 | `CLI2API_HTTP_IDLE_CONN_TIMEOUT` | `90s` | Idle keep-alive connection expiry |
 | `TZ` | `Asia/Shanghai` | Container/log timezone |
 | `CLI2API_IMAGE_FETCH_ALLOW_PRIVATE` | unset | Client-supplied remote image URLs (CodeArts inlining) normally must resolve to public addresses only; set `1` to also allow LAN/loopback attachment hosts |
+| `CLI2API_USAGE_FETCH_ALLOW_PRIVATE` | unset | Custom usage-script HTTPS URLs normally must resolve to public addresses (loopback always allowed); set `1` to also allow LAN/RFC1918 billing endpoints |
 | `SSL_CERT_FILE` | unset | Standard Go custom root CA bundle for an internal/self-signed upstream; use instead of disabling TLS verification |
 | `QODER_SSE_DIAGNOSTIC_MODELS` | empty | Comma-separated Qoder model IDs for redacted SSE diagnostics in Runtime Logs; `*` enables all |
 | `QODER_WORKER_BASE_PORT` | `32100` | Internal child-runtime port range |

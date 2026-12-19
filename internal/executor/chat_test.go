@@ -773,7 +773,7 @@ func TestObserveStreamFailureCoolsDownQuotaAccount(t *testing.T) {
 	pool.Upsert(Item{ID: "acc-quota"})
 	ex := NewChatExecutor(pool, "")
 
-	ex.ObserveStreamFailure("acc-quota", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "acc-quota", &providers.Error{
 		Kind:    accounts.KindQuota,
 		Status:  429,
 		Message: "Your requests have exceeded the quota.",
@@ -923,7 +923,7 @@ func TestObserveStreamFailureDropsProvenModel(t *testing.T) {
 	}
 
 	ex := NewChatExecutor(pool, "")
-	ex.ObserveStreamFailure("ready", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "ready", &providers.Error{
 		Kind:    accounts.KindModelNotAvailable,
 		Status:  400,
 		Message: "model not available",
@@ -947,7 +947,7 @@ func TestObserveStreamCatalogUnavailablePreservesModel(t *testing.T) {
 	pool.MergeModels("ready", []string{"deepseek-v4-flash"})
 
 	ex := NewChatExecutor(pool, "")
-	ex.ObserveStreamFailure("ready", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "ready", &providers.Error{
 		Kind:    accounts.KindModelNotAvailable,
 		Status:  503,
 		Code:    "model_catalog_unavailable",
@@ -971,7 +971,7 @@ func TestObserveStreamFailureWithoutModelTakesAccountDown(t *testing.T) {
 	pool.Upsert(Item{ID: "acc-quota"})
 	ex := NewChatExecutor(pool, "")
 
-	ex.ObserveStreamFailure("acc-quota", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "acc-quota", &providers.Error{
 		Kind:    accounts.KindQuota,
 		Status:  429,
 		Message: "Your requests have exceeded the quota.",
@@ -996,7 +996,7 @@ func TestObserveStreamFailureUsesStrippedModel(t *testing.T) {
 
 	// Simulate the chat handler passing the bare model (req.Model after
 	// resolveProviderFilter), not the prefixed publicModel.
-	ex.ObserveStreamFailure("a", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "a", &providers.Error{
 		Kind:    accounts.KindRateLimit,
 		Status:  429,
 		Message: "too many requests",
@@ -1047,7 +1047,7 @@ func TestObserveStreamFailureScopesAutoModel(t *testing.T) {
 	})
 	ex := NewChatExecutor(pool, "")
 
-	ex.ObserveStreamFailure("a", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "a", &providers.Error{
 		Kind:    accounts.KindRateLimit,
 		Status:  429,
 		Message: "too many requests",
@@ -1072,18 +1072,38 @@ func TestObserveStreamFailureLeavesHealthyAccountAlone(t *testing.T) {
 
 	// The request body was rejected; retrying elsewhere cannot help and the
 	// account is not at fault, so it must stay schedulable.
-	ex.ObserveStreamFailure("acc-ok", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "acc-ok", &providers.Error{
 		Kind:    accounts.KindInvalidRequest,
 		Status:  400,
 		Message: "a message has empty content",
 	}, "glm-5.3")
 	// No error at all also means no state change.
-	ex.ObserveStreamFailure("acc-ok", nil, "glm-5.3")
-	ex.ObserveStreamFailure("", &providers.Error{Kind: accounts.KindQuota}, "glm-5.3")
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "acc-ok", nil, "glm-5.3")
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "", &providers.Error{Kind: accounts.KindQuota}, "glm-5.3")
 
 	item, _ := pool.ByID("acc-ok")
 	if item.LastKind != "" || !item.DownUntil.IsZero() {
 		t.Fatalf("account polluted: kind=%q down=%v", item.LastKind, item.DownUntil)
+	}
+}
+
+func TestObserveStreamFailureForgetsStickyBinding(t *testing.T) {
+	pool := NewPool([]string{"http://127.0.0.1:1"}, []string{"acc-quota"})
+	pool.Upsert(Item{ID: "acc-quota", Provider: "qoder", Region: "global", Models: []string{"glm-5.3"}})
+	ex := NewChatExecutor(pool, "")
+	ex.SessionAffinity = NewSessionAffinity(time.Hour, 16)
+	ex.SessionAffinity.Bind("sess-midstream", "acc-quota")
+
+	ctx := WithSessionKey(context.Background(), "sess-midstream")
+	ex.ObserveStreamFailure(ctx, translate.ChatRequest{Model: "glm-5.3"}, "acc-quota", &providers.Error{
+		Kind: accounts.KindQuota, Status: 429, Message: "quota exhausted",
+	}, "glm-5.3")
+
+	if _, ok := ex.SessionAffinity.Get("sess-midstream"); ok {
+		t.Fatal("mid-stream quota failure must Forget the sticky binding")
+	}
+	if item, _ := pool.ByID("acc-quota"); item.DownUntil.IsZero() {
+		t.Fatal("quota failure must still cool the account")
 	}
 }
 
