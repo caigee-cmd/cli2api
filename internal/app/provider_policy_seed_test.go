@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/app"
@@ -26,6 +27,9 @@ func TestAppStartupRestoresDistinctAccountProxies(t *testing.T) {
 		_ = store.Close()
 		t.Fatal(err)
 	}
+	// SeedMissing picks the oldest account's proxy; same-instant creates can
+	// tie on created_at and then fall back to random id order.
+	time.Sleep(2 * time.Millisecond)
 	other, err := store.Create(ctx, accounts.CreateAccount{
 		Name: "other", Provider: "trae", Region: "cn", Enabled: false,
 		ProxyURL: "http://other.example:9090",

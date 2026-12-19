@@ -169,10 +169,13 @@ func providerPolicySeed(provider, region string, group []accounts.Account) accou
 	if len(group) == 0 {
 		return policy
 	}
-	first := group[0]
+	// Same-second creates can reorder under ORDER BY created_at, id when IDs
+	// are random; always seed from the oldest account for a stable migration.
+	ordered := accountsOldestFirst(group)
+	first := ordered[0]
 	policy.CreditFloor = copyFloat(first.CreditFloor)
 	policy.PercentFloor = copyFloat(first.PercentFloor)
-	policy.ProxyURL = providerBaseProxy(accounts.ProviderPolicy{}, false, group, provider, region)
+	policy.ProxyURL = providerBaseProxy(accounts.ProviderPolicy{}, false, ordered, provider, region)
 	policy.EnabledModels = mergeProviderModels(group)
 	policy.ModelsRestricted = len(policy.EnabledModels) > 0
 	policy.CheckinTime = first.CheckinTime
@@ -180,6 +183,17 @@ func providerPolicySeed(provider, region string, group []accounts.Account) accou
 		policy.CheckinTime = first.WorkBuddyCheckinTime
 	}
 	return policy
+}
+
+func accountsOldestFirst(group []accounts.Account) []accounts.Account {
+	out := append([]accounts.Account(nil), group...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 func mergeProviderModels(group []accounts.Account) []string {
@@ -214,9 +228,10 @@ func providerBaseProxy(existing accounts.ProviderPolicy, found bool, all []accou
 		return existing.ProxyURL
 	}
 	// First save migrates the existing account values; the form was seeded from
-	// an account whose proxy may have been redacted by List. Prefer the first
-	// non-empty account proxy so a younger account's configuration is not lost.
-	for _, account := range all {
+	// an account whose proxy may have been redacted by List. Prefer the oldest
+	// non-empty account proxy so SeedMissing / Reconcile stay deterministic
+	// when several accounts share a provider region and created_at ties.
+	for _, account := range accountsOldestFirst(all) {
 		if account.Provider == provider && account.ProviderRegion == region && account.ProxyURL != "" {
 			return account.ProxyURL
 		}

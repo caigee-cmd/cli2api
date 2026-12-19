@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -268,6 +269,9 @@ func TestReconcileAccountProxyOverridesRunsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Seed picks the oldest account; same-second creates can tie on created_at
+	// when IDs are random, so separate the timestamps.
+	time.Sleep(2 * time.Millisecond)
 	distinct, err := st.Create(ctx, accounts.CreateAccount{
 		Name: "distinct", Provider: "trae", Region: "cn", Enabled: false,
 		ProxyURL: "http://distinct.example:9090",
@@ -275,6 +279,7 @@ func TestReconcileAccountProxyOverridesRunsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	time.Sleep(2 * time.Millisecond)
 	inherited, err := st.Create(ctx, accounts.CreateAccount{
 		Name: "inherited", Provider: "trae", Region: "cn", Enabled: false,
 	})
