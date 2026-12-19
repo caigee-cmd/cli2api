@@ -54,9 +54,10 @@ func TestTraceRoundTripperPreservesProviderTraceparent(t *testing.T) {
 func TestKeepAlivePoolEnvOverrides(t *testing.T) {
 	t.Setenv("CLI2API_HTTP_MAX_IDLE_CONNS", "300")
 	t.Setenv("CLI2API_HTTP_MAX_IDLE_CONNS_PER_HOST", "80")
+	t.Setenv("CLI2API_HTTP_MAX_CONNS_PER_HOST", "200")
 	t.Setenv("CLI2API_HTTP_IDLE_CONN_TIMEOUT", "45s")
 	cfg := LoadKeepAlivePoolConfig()
-	if cfg.MaxIdleConns != 300 || cfg.MaxIdleConnsPerHost != 80 || cfg.IdleConnTimeout.String() != "45s" {
+	if cfg.MaxIdleConns != 300 || cfg.MaxIdleConnsPerHost != 80 || cfg.MaxConnsPerHost != 200 || cfg.IdleConnTimeout.String() != "45s" {
 		t.Fatalf("pool config = %+v", cfg)
 	}
 }
@@ -64,9 +65,23 @@ func TestKeepAlivePoolEnvOverrides(t *testing.T) {
 func TestKeepAlivePoolInvalidEnvKeepsDefaults(t *testing.T) {
 	t.Setenv("CLI2API_HTTP_MAX_IDLE_CONNS", "nope")
 	t.Setenv("CLI2API_HTTP_MAX_IDLE_CONNS_PER_HOST", "-1")
+	t.Setenv("CLI2API_HTTP_MAX_CONNS_PER_HOST", "-3")
 	t.Setenv("CLI2API_HTTP_IDLE_CONN_TIMEOUT", "0")
 	cfg := LoadKeepAlivePoolConfig()
-	if cfg.MaxIdleConns != defaultMaxIdleConns || cfg.MaxIdleConnsPerHost != defaultMaxIdleConnsPerHost || cfg.IdleConnTimeout != defaultIdleConnTimeout {
+	if cfg.MaxIdleConns != defaultMaxIdleConns || cfg.MaxIdleConnsPerHost != defaultMaxIdleConnsPerHost || cfg.MaxConnsPerHost != defaultMaxConnsPerHost || cfg.IdleConnTimeout != defaultIdleConnTimeout {
 		t.Fatalf("pool config = %+v", cfg)
+	}
+}
+
+func TestKeepAlivePoolMaxConnsPerHostZeroMeansUnlimited(t *testing.T) {
+	t.Setenv("CLI2API_HTTP_MAX_CONNS_PER_HOST", "0")
+	cfg := LoadKeepAlivePoolConfig()
+	if cfg.MaxConnsPerHost != 0 {
+		t.Fatalf("MaxConnsPerHost=%d want 0 (unlimited)", cfg.MaxConnsPerHost)
+	}
+	tr := &http.Transport{}
+	cfg.applyTo(tr)
+	if tr.MaxConnsPerHost != 0 {
+		t.Fatalf("transport MaxConnsPerHost=%d want 0", tr.MaxConnsPerHost)
 	}
 }

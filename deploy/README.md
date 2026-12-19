@@ -164,6 +164,7 @@ console; environment variables cannot replace it.
 | `CLI2API_SHUTDOWN_TIMEOUT` | `5m` | Graceful drain window for in-flight requests/SSE streams after SIGTERM; keep Compose `stop_grace_period` above it |
 | `CLI2API_HTTP_MAX_IDLE_CONNS` | `256` | Shared egress keep-alive idle connection pool total |
 | `CLI2API_HTTP_MAX_IDLE_CONNS_PER_HOST` | `64` | Shared egress idle connections per upstream host |
+| `CLI2API_HTTP_MAX_CONNS_PER_HOST` | `128` | Active+idle dials per upstream host (`0` = unlimited) |
 | `CLI2API_HTTP_IDLE_CONN_TIMEOUT` | `90s` | Idle keep-alive connection expiry |
 | `TZ` | `Asia/Shanghai` | Container/log timezone |
 | `CLI2API_IMAGE_FETCH_ALLOW_PRIVATE` | unset | Client-supplied remote image URLs (CodeArts inlining) normally must resolve to public addresses only; set `1` to also allow LAN/loopback attachment hosts |
