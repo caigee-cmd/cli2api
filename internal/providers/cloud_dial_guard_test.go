@@ -152,3 +152,39 @@ func TestCloudDialGuardRejectsHostnameResolvingToLinkLocal(t *testing.T) {
 		t.Fatalf("prev dial called %d times on blocked hostname", prevCalls)
 	}
 }
+
+func TestCloudDialGuardAllowsLoopbackHTTPProxyDial(t *testing.T) {
+	prev := CloudDialGuardExempt
+	CloudDialGuardExempt = false
+	t.Cleanup(func() { CloudDialGuardExempt = prev })
+
+	proxyURL, err := url.Parse("http://127.0.0.1:7890")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevCalls := 0
+	prevDial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		prevCalls++
+		return nil, fmt.Errorf("upstream dial: %s", address)
+	}
+	base := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DialContext: prevDial}}
+	guarded := WithCloudDialGuard(base)
+	rt, ok := guarded.Transport.(*cloudPinningRT)
+	if !ok {
+		t.Fatalf("transport type = %T, want pinning RoundTripper under HTTP proxy", guarded.Transport)
+	}
+	if _, err := rt.base.DialContext(context.Background(), "tcp", "127.0.0.1:7890"); err == nil || !strings.Contains(err.Error(), "upstream dial") {
+		t.Fatalf("proxy dial error = %v, want inner dialer reached (loopback proxy allowed)", err)
+	}
+	if prevCalls != 1 {
+		t.Fatalf("prev dial calls = %d, want 1", prevCalls)
+	}
+	// Destination pin still blocks metadata.
+	req, err := http.NewRequest(http.MethodGet, "http://169.254.169.254/latest/meta-data/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pinCloudRequest(context.Background(), req, rt.base); err == nil || !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("pin error = %v, want blocked metadata", err)
+	}
+}

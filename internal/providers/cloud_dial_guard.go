@@ -53,6 +53,13 @@ func WithCloudDialGuard(base *http.Client) *http.Client {
 		return &client
 	}
 	cloned := tr.Clone()
+	// HTTP(S) forward proxies dial the proxy hop, not the upstream. Destination
+	// SSRF is enforced by CONNECT IP-pin; do not wrap DialContext or a local
+	// proxy like 127.0.0.1:7890 is mis-classified as a blocked cloud destination.
+	if usesHTTPForwardProxy(cloned.Proxy) {
+		client.Transport = &cloudPinningRT{base: cloned}
+		return &client
+	}
 	prevDial := cloned.DialContext
 	if prevDial != nil {
 		cloned.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -71,11 +78,7 @@ func WithCloudDialGuard(base *http.Client) *http.Client {
 		}
 		cloned.DialContext = dialer.DialContext
 	}
-	if usesHTTPForwardProxy(cloned.Proxy) {
-		client.Transport = &cloudPinningRT{base: cloned}
-	} else {
-		client.Transport = cloned
-	}
+	client.Transport = cloned
 	return &client
 }
 
