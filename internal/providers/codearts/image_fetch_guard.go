@@ -2,6 +2,7 @@ package codearts
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -155,19 +156,103 @@ func checkImageDialAddress(address string) error {
 	return nil
 }
 
+// pickPublicImageIP returns one validated public address for host, or an error
+// when any resolved address is non-public (same rule as checkImageHost).
+func pickPublicImageIP(ctx context.Context, host string) (net.IP, error) {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return nil, fmt.Errorf("image url host is required")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicImageIP(ip) {
+			return nil, fmt.Errorf("image host %s is not a public address", host)
+		}
+		return ip, nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, imageDNSLookupLimit)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil || len(addrs) == 0 {
+		return nil, fmt.Errorf("image host %s could not be resolved", host)
+	}
+	var picked net.IP
+	for _, addr := range addrs {
+		if !isPublicImageIP(addr.IP) {
+			return nil, fmt.Errorf("image host %s resolves to a non-public address", host)
+		}
+		if picked == nil {
+			picked = addr.IP
+		}
+	}
+	return picked, nil
+}
+
+// pinImageRequest rewrites req.URL to a concrete public IP so an HTTP proxy
+// CONNECT cannot follow a later DNS rebinding. The original hostname stays in
+// req.Host and TLS ServerName for certificate verification.
+func pinImageRequest(ctx context.Context, req *http.Request, tr *http.Transport, allowPrivate bool) error {
+	if req == nil || req.URL == nil || allowPrivate {
+		return nil
+	}
+	hostname := req.URL.Hostname()
+	if hostname == "" {
+		return fmt.Errorf("image url host is required")
+	}
+	ip, err := pickPublicImageIP(ctx, hostname)
+	if err != nil {
+		return err
+	}
+	port := req.URL.Port()
+	if port == "" {
+		if strings.EqualFold(req.URL.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if req.Host == "" {
+		if req.URL.Port() == "" {
+			req.Host = hostname
+		} else {
+			req.Host = net.JoinHostPort(hostname, req.URL.Port())
+		}
+	}
+	req.URL.Host = net.JoinHostPort(ip.String(), port)
+	if tr != nil && strings.EqualFold(req.URL.Scheme, "https") {
+		cfg := tr.TLSClientConfig
+		if cfg == nil {
+			cfg = &tls.Config{}
+		} else {
+			cfg = cfg.Clone()
+		}
+		cfg.ServerName = hostname
+		tr.TLSClientConfig = cfg
+	}
+	return nil
+}
+
 // imageFetchClient returns a client for one guarded image download.
 //
 // The base client's transport is cloned (never mutated) so the dial check only
 // applies to this fetch; the caller closes the clone's idle connections when
-// the download finishes. When the account/global proxy applies, the dialer
-// reaches the (operator-configured) proxy rather than the image host, so the
-// pre-flight check on every resolved address is the enforcement point.
+// the download finishes. Ambient HTTP(S)_PROXY is ignored so dial Control can
+// see the destination. An explicit Transport.Proxy keeps the proxy path, but
+// the request URL is IP-pinned so CONNECT cannot rebind to a private target.
+// When DialContext is already set (SOCKS), the dial guard wraps it instead of
+// replacing it.
 func imageFetchClient(ctx context.Context, base *http.Client, req *http.Request, allowPrivate bool) (*http.Client, func()) {
 	cleanup := func() {}
 	if base == nil {
 		return nil, cleanup
 	}
 	client := *base
+	raw := transport.UnwrapRoundTripper(base.Transport)
+	tr, ok := raw.(*http.Transport)
+	var cloned *http.Transport
+	if ok && tr != nil {
+		cloned = tr.Clone()
+		cleanup = cloned.CloseIdleConnections
+	}
 	checkRedirect := func(next *http.Request, via []*http.Request) error {
 		if len(via) > imageMaxRedirects {
 			return fmt.Errorf("image download exceeded %d redirects", imageMaxRedirects)
@@ -177,6 +262,11 @@ func imageFetchClient(ctx context.Context, base *http.Client, req *http.Request,
 		}
 		if err := checkImageHost(ctx, next.URL.Hostname(), allowPrivate); err != nil {
 			return fmt.Errorf("image redirect rejected: %w", err)
+		}
+		if cloned != nil {
+			if err := pinImageRequest(ctx, next, cloned, allowPrivate); err != nil {
+				return fmt.Errorf("image redirect rejected: %w", err)
+			}
 		}
 		return nil
 	}
@@ -189,13 +279,10 @@ func imageFetchClient(ctx context.Context, base *http.Client, req *http.Request,
 		}
 		return checkRedirect(next, via)
 	}
-	raw := transport.UnwrapRoundTripper(base.Transport)
-	tr, ok := raw.(*http.Transport)
-	if !ok || tr == nil {
+	if cloned == nil {
 		return &client, cleanup
 	}
-	cloned := tr.Clone()
-	cleanup = cloned.CloseIdleConnections
+	prevDial := cloned.DialContext
 	// Untrusted image URLs must dial the destination so Control can refuse
 	// DNS-rebinding to private/metadata IPs. Ambient HTTP(S)_PROXY would
 	// dial the proxy instead and skip that check; only an explicit
@@ -204,18 +291,39 @@ func imageFetchClient(ctx context.Context, base *http.Client, req *http.Request,
 		cloned.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
 	}
 	proxyURL, err := cloned.Proxy(req)
-	if err != nil || proxyURL != nil {
-		// Explicit operator proxy: pre-flight host checks are the enforcement.
+	useHTTPProxy := err != nil || proxyURL != nil
+	if useHTTPProxy {
+		if err := pinImageRequest(ctx, req, cloned, allowPrivate); err != nil {
+			client.Transport = roundTripError(err)
+			return &client, cleanup
+		}
 		client.Transport = cloned
 		return &client, cleanup
 	}
 	if !allowPrivate {
-		dialer := &net.Dialer{Timeout: imageDialTimeout, KeepAlive: 30 * time.Second}
-		dialer.Control = func(_, address string, _ syscall.RawConn) error {
-			return checkImageDialAddress(address)
+		if prevDial != nil {
+			cloned.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if err := checkImageDialAddress(address); err != nil {
+					return nil, err
+				}
+				return prevDial(ctx, network, address)
+			}
+		} else {
+			dialer := &net.Dialer{Timeout: imageDialTimeout, KeepAlive: 30 * time.Second}
+			dialer.Control = func(_, address string, _ syscall.RawConn) error {
+				return checkImageDialAddress(address)
+			}
+			cloned.DialContext = dialer.DialContext
 		}
-		cloned.DialContext = dialer.DialContext
 	}
 	client.Transport = cloned
 	return &client, cleanup
 }
+
+func roundTripError(err error) http.RoundTripper {
+	return imageFetchRoundTripFunc(func(*http.Request) (*http.Response, error) { return nil, err })
+}
+
+type imageFetchRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f imageFetchRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }

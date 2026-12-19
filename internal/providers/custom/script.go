@@ -430,6 +430,9 @@ func usageSend(ctx context.Context, client *http.Client, request usageRequest) (
 	}
 	httpReq.Header.Set("User-Agent", UserAgent)
 	allowPrivate := usageFetchAllowsPrivateHosts()
+	if err := checkUsageHost(ctx, httpReq.URL.Hostname(), allowPrivate); err != nil {
+		return usageHTTPResult{}, err
+	}
 	guarded, cleanup := usageGuardedClient(ctx, client, httpReq, allowPrivate)
 	defer cleanup()
 	resp, err := guarded.Do(httpReq)

@@ -2,6 +2,7 @@ package custom
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -127,6 +128,97 @@ func checkUsageDialAddress(address string) error {
 	return nil
 }
 
+// pickUsageDialIP chooses one address that checkUsageHost would accept.
+func pickUsageDialIP(ctx context.Context, host string, allowPrivate bool) (net.IP, error) {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return nil, fmt.Errorf("custom usage request url host is required")
+	}
+	if isLoopbackHost(host) {
+		if ip := net.ParseIP(host); ip != nil {
+			return ip, nil
+		}
+		return net.IPv4(127, 0, 0, 1), nil
+	}
+	if allowPrivate {
+		if ip := net.ParseIP(host); ip != nil {
+			return ip, nil
+		}
+		lookupCtx, cancel := context.WithTimeout(ctx, usageDNSLookupLimit)
+		defer cancel()
+		addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+		if err != nil || len(addrs) == 0 {
+			return nil, fmt.Errorf("custom usage request url host %s could not be resolved", host)
+		}
+		return addrs[0].IP, nil
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !isPublicUsageIP(ip) {
+			return nil, fmt.Errorf("custom usage request url host %s is not a public address", host)
+		}
+		return ip, nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, usageDNSLookupLimit)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil || len(addrs) == 0 {
+		return nil, fmt.Errorf("custom usage request url host %s could not be resolved", host)
+	}
+	var picked net.IP
+	for _, addr := range addrs {
+		if !isPublicUsageIP(addr.IP) {
+			return nil, fmt.Errorf("custom usage request url host %s resolves to a non-public address", host)
+		}
+		if picked == nil {
+			picked = addr.IP
+		}
+	}
+	return picked, nil
+}
+
+// pinUsageRequest rewrites req.URL to a concrete IP for HTTP-proxy CONNECT
+// while keeping the original hostname for Host / TLS SNI.
+func pinUsageRequest(ctx context.Context, req *http.Request, tr *http.Transport, allowPrivate bool) error {
+	if req == nil || req.URL == nil {
+		return nil
+	}
+	hostname := req.URL.Hostname()
+	if hostname == "" {
+		return fmt.Errorf("custom usage request url host is required")
+	}
+	ip, err := pickUsageDialIP(ctx, hostname, allowPrivate)
+	if err != nil {
+		return err
+	}
+	port := req.URL.Port()
+	if port == "" {
+		if strings.EqualFold(req.URL.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if req.Host == "" {
+		if req.URL.Port() == "" {
+			req.Host = hostname
+		} else {
+			req.Host = net.JoinHostPort(hostname, req.URL.Port())
+		}
+	}
+	req.URL.Host = net.JoinHostPort(ip.String(), port)
+	if tr != nil && strings.EqualFold(req.URL.Scheme, "https") {
+		cfg := tr.TLSClientConfig
+		if cfg == nil {
+			cfg = &tls.Config{}
+		} else {
+			cfg = cfg.Clone()
+		}
+		cfg.ServerName = hostname
+		tr.TLSClientConfig = cfg
+	}
+	return nil
+}
+
 // usageGuardedClient clones the base client with redirect + dial guards.
 func usageGuardedClient(ctx context.Context, base *http.Client, req *http.Request, allowPrivate bool) (*http.Client, func()) {
 	cleanup := func() {}
@@ -134,6 +226,13 @@ func usageGuardedClient(ctx context.Context, base *http.Client, req *http.Reques
 		return http.DefaultClient, cleanup
 	}
 	client := *base
+	raw := transport.UnwrapRoundTripper(base.Transport)
+	tr, ok := raw.(*http.Transport)
+	var cloned *http.Transport
+	if ok && tr != nil {
+		cloned = tr.Clone()
+		cleanup = cloned.CloseIdleConnections
+	}
 	checkRedirect := func(next *http.Request, via []*http.Request) error {
 		if len(via) > usageMaxRedirects {
 			return fmt.Errorf("custom usage request exceeded %d redirects", usageMaxRedirects)
@@ -143,6 +242,11 @@ func usageGuardedClient(ctx context.Context, base *http.Client, req *http.Reques
 		}
 		if err := checkUsageHost(ctx, next.URL.Hostname(), allowPrivate); err != nil {
 			return fmt.Errorf("custom usage redirect rejected: %w", err)
+		}
+		if cloned != nil {
+			if err := pinUsageRequest(ctx, next, cloned, allowPrivate); err != nil {
+				return fmt.Errorf("custom usage redirect rejected: %w", err)
+			}
 		}
 		return nil
 	}
@@ -155,13 +259,10 @@ func usageGuardedClient(ctx context.Context, base *http.Client, req *http.Reques
 		}
 		return checkRedirect(next, via)
 	}
-	raw := transport.UnwrapRoundTripper(base.Transport)
-	tr, ok := raw.(*http.Transport)
-	if !ok || tr == nil {
+	if cloned == nil {
 		return &client, cleanup
 	}
-	cloned := tr.Clone()
-	cleanup = cloned.CloseIdleConnections
+	prevDial := cloned.DialContext
 	// Untrusted usage URLs must dial the destination so Control can refuse
 	// DNS-rebinding to private/metadata IPs. Ambient HTTP(S)_PROXY would
 	// dial the proxy instead and skip that check; only an explicit
@@ -170,17 +271,39 @@ func usageGuardedClient(ctx context.Context, base *http.Client, req *http.Reques
 		cloned.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
 	}
 	proxyURL, err := cloned.Proxy(req)
-	if err != nil || proxyURL != nil {
+	useHTTPProxy := err != nil || proxyURL != nil
+	if useHTTPProxy {
+		if err := pinUsageRequest(ctx, req, cloned, allowPrivate); err != nil {
+			client.Transport = usageRoundTripError(err)
+			return &client, cleanup
+		}
 		client.Transport = cloned
 		return &client, cleanup
 	}
 	if !allowPrivate {
-		dialer := &net.Dialer{Timeout: usageDialTimeout, KeepAlive: 30 * time.Second}
-		dialer.Control = func(_, address string, _ syscall.RawConn) error {
-			return checkUsageDialAddress(address)
+		if prevDial != nil {
+			cloned.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if err := checkUsageDialAddress(address); err != nil {
+					return nil, err
+				}
+				return prevDial(ctx, network, address)
+			}
+		} else {
+			dialer := &net.Dialer{Timeout: usageDialTimeout, KeepAlive: 30 * time.Second}
+			dialer.Control = func(_, address string, _ syscall.RawConn) error {
+				return checkUsageDialAddress(address)
+			}
+			cloned.DialContext = dialer.DialContext
 		}
-		cloned.DialContext = dialer.DialContext
 	}
 	client.Transport = cloned
 	return &client, cleanup
 }
+
+func usageRoundTripError(err error) http.RoundTripper {
+	return usageRoundTripFunc(func(*http.Request) (*http.Response, error) { return nil, err })
+}
+
+type usageRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f usageRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }

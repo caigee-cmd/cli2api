@@ -2,6 +2,8 @@ package custom
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,7 +19,7 @@ func TestUsageGuardedClientIgnoresAmbientHTTPProxy(t *testing.T) {
 	t.Setenv("no_proxy", "")
 
 	base := &http.Client{Transport: &http.Transport{}}
-	req, err := http.NewRequest(http.MethodGet, "https://billing.example.com/usage", nil)
+	req, err := http.NewRequest(http.MethodGet, "https://1.1.1.1/usage", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +51,7 @@ func TestUsageGuardedClientKeepsExplicitProxy(t *testing.T) {
 	}
 	explicit := func(*http.Request) (*url.URL, error) { return proxyURL, nil }
 	base := &http.Client{Transport: &http.Transport{Proxy: explicit}}
-	req, err := http.NewRequest(http.MethodGet, "https://billing.example.com/usage", nil)
+	req, err := http.NewRequest(http.MethodGet, "https://1.1.1.1/usage", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,5 +70,62 @@ func TestUsageGuardedClientKeepsExplicitProxy(t *testing.T) {
 	}
 	if tr.DialContext != nil {
 		t.Fatal("explicit proxy path should not install destination dial Control")
+	}
+}
+
+func TestUsageGuardedClientPinsURLUnderExplicitProxy(t *testing.T) {
+	proxyURL, err := url.Parse("http://operator-proxy.example:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicit := func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+	base := &http.Client{Transport: &http.Transport{Proxy: explicit}}
+	req, err := http.NewRequest(http.MethodGet, "https://1.1.1.1/usage", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guarded, cleanup := usageGuardedClient(context.Background(), base, req, false)
+	defer cleanup()
+	if got, _, splitErr := net.SplitHostPort(req.URL.Host); splitErr != nil || got != "1.1.1.1" {
+		t.Fatalf("URL.Host = %q, want pinned 1.1.1.1", req.URL.Host)
+	}
+	tr, ok := guarded.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T", guarded.Transport)
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.ServerName != "1.1.1.1" {
+		t.Fatalf("TLS ServerName = %v, want 1.1.1.1", tr.TLSClientConfig)
+	}
+}
+
+func TestUsageGuardedClientWrapsExistingDialContext(t *testing.T) {
+	noProxy := func(*http.Request) (*url.URL, error) { return nil, nil }
+	prevCalls := 0
+	prev := func(ctx context.Context, network, address string) (net.Conn, error) {
+		prevCalls++
+		return nil, fmt.Errorf("upstream dial: %s", address)
+	}
+	base := &http.Client{Transport: &http.Transport{Proxy: noProxy, DialContext: prev}}
+	req, err := http.NewRequest(http.MethodGet, "https://1.1.1.1/usage", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guarded, cleanup := usageGuardedClient(context.Background(), base, req, false)
+	defer cleanup()
+	tr, ok := guarded.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T", guarded.Transport)
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "169.254.169.254:80"); err == nil || !strings.Contains(err.Error(), "non-public") {
+		t.Fatalf("dial error = %v, want non-public", err)
+	}
+	if prevCalls != 0 {
+		t.Fatalf("prev dial called %d times on blocked address", prevCalls)
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "1.1.1.1:80"); err == nil || !strings.Contains(err.Error(), "upstream dial") {
+		t.Fatalf("dial error = %v, want wrapped upstream dial", err)
+	}
+	if prevCalls != 1 {
+		t.Fatalf("prev dial calls = %d, want 1", prevCalls)
 	}
 }
