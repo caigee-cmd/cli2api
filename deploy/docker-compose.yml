@@ -53,8 +53,9 @@ services:
       timeout: 3s
       retries: 12
       start_period: 30s
-    # Must exceed CLI2API_SHUTDOWN_TIMEOUT so in-flight SSE streams drain
-    # before Docker sends SIGKILL.
+    # Must exceed CLI2API_READY_DRAIN_DELAY + CLI2API_SHUTDOWN_TIMEOUT so
+    # readiness probes observe 503 and in-flight SSE streams drain before
+    # Docker sends SIGKILL.
     stop_grace_period: 5m30s
     restart: unless-stopped
 

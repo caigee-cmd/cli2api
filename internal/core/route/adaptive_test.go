@@ -53,3 +53,15 @@ func TestAdaptiveScoreLatencyVsPeer(t *testing.T) {
 		t.Fatalf("peerMedian 0 must skip latency demotion: noPeer=%v base=%v", noPeer, base)
 	}
 }
+
+func TestAdaptiveScoreIgnoresColdLatencySample(t *testing.T) {
+	base := route.AdaptiveScore(10, 0, 0, nil, 100)
+	cold := route.AdaptiveScore(10, 0, 0, &route.AdaptiveSample{LatencyEMA: 5000, Samples: 1, Fresh: true}, 100)
+	if cold != base {
+		t.Fatalf("single TTFB sample must not demote: cold=%v base=%v", cold, base)
+	}
+	warm := route.AdaptiveScore(10, 0, 0, &route.AdaptiveSample{LatencyEMA: 5000, Samples: route.AdaptiveLatencyMinSamples, Fresh: true}, 100)
+	if !(warm < base) {
+		t.Fatalf("warm slow sample should demote: warm=%v base=%v", warm, base)
+	}
+}

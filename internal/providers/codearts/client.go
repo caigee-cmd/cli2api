@@ -219,13 +219,20 @@ func (c *Client) persistRefreshed(ctx context.Context, accountID string, credent
 	}
 }
 
-func (c *Client) forceRefresh(ctx context.Context, accountID string) (Credential, error) {
+// forceRefresh is used on a 401/403 retry. failedSecurityToken is the STS
+// security token that was rejected; if a peer already rotated past it under
+// the account lock, reuse the stored pair instead of burning the single-use
+// refresh token again.
+func (c *Client) forceRefresh(ctx context.Context, accountID, failedSecurityToken string) (Credential, error) {
 	lock := c.accountLock(accountID)
 	lock.Lock()
 	defer lock.Unlock()
 	current, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
+	}
+	if failedSecurityToken != "" && current.SecurityToken != "" && current.SecurityToken != failedSecurityToken {
+		return current, nil
 	}
 	refreshed, err := c.refreshCredential(ctx, current)
 	if err != nil {

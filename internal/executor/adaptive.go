@@ -220,7 +220,7 @@ func peerLatencyMedianIdx(items []Item, cand []int, samples map[string]*adaptive
 	for _, idx := range cand {
 		item := items[idx]
 		s := lookupAdaptiveSample(samples, item.ID, adaptiveRouteModel(item, q))
-		if s == nil || s.latencyEMA <= 0 || s.samples == 0 {
+		if s == nil || s.latencyEMA <= 0 || s.samples < route.AdaptiveLatencyMinSamples {
 			continue
 		}
 		if !s.updatedAt.IsZero() && now.Sub(s.updatedAt) > adaptiveSampleTTL {

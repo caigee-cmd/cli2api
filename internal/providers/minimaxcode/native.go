@@ -112,7 +112,7 @@ func (c *Client) messagesRaw(ctx context.Context, accountID string, raw json.Raw
 		if Classify(resp.StatusCode, string(payloadErr)).Kind == accounts.KindModelNotAvailable {
 			return nil, "", newProviderError(resp.StatusCode, string(payloadErr))
 		}
-		refreshed, refreshErr := c.forceRefresh(ctx, accountID)
+		refreshed, refreshErr := c.forceRefresh(ctx, accountID, credential.AccessToken)
 		if refreshErr != nil {
 			return nil, "", refreshErr
 		}

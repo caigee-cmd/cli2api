@@ -187,13 +187,19 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 }
 
 // forceRefresh is used on a 401 retry. It ignores the expiry heuristic.
-func (c *Client) forceRefresh(ctx context.Context, accountID string) (Credential, error) {
+// failedAccess is the bearer that got 401; if another caller already rotated
+// past it, reuse the stored pair instead of burning the single-use refresh
+// token again under the account lock.
+func (c *Client) forceRefresh(ctx context.Context, accountID, failedAccess string) (Credential, error) {
 	lock := c.accountLock(accountID)
 	lock.Lock()
 	defer lock.Unlock()
 	current, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
+	}
+	if failedAccess != "" && current.AccessToken != "" && current.AccessToken != failedAccess {
+		return current, nil
 	}
 	refreshed, err := c.refreshToken(ctx, accountID, current)
 	if err != nil {

@@ -1253,3 +1253,33 @@ func TestPreflightSSEEmbeddedImageRejectionIsInvalidRequest(t *testing.T) {
 		t.Fatalf("preflight err = %#v", err)
 	}
 }
+
+func TestForceRefreshReusesPeerRotatedSecurityToken(t *testing.T) {
+	rotated := Credential{
+		Format: CredentialFormat, AccessKeyID: "AK2", SecretAccessKey: "SK2",
+		SecurityToken: "STS2", RefreshToken: "refresh-2",
+		ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339Nano),
+		CodeVerifier: "verifier", ClientID: "client",
+	}
+	payload, err := rotated.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &memoryStore{payload: payload}
+	client := NewClient(store)
+	client.http = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("refresh must not run when peer already rotated the security token")
+		return nil, fmt.Errorf("unreachable")
+	})}
+	got, err := client.forceRefresh(context.Background(), "acc", "STS-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SecurityToken != "STS2" || got.RefreshToken != "refresh-2" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

@@ -69,7 +69,7 @@ func (c *Client) chatRaw(ctx context.Context, accountID string, raw json.RawMess
 			c.markModelUnusable(accountID, model)
 			return nil, providers.ResolvedChat{}, newProviderError(resp.StatusCode, string(body))
 		}
-		refreshed, refreshErr := c.forceRefresh(ctx, accountID)
+		refreshed, refreshErr := c.forceRefresh(ctx, accountID, credential.SecurityToken)
 		if refreshErr != nil {
 			return nil, providers.ResolvedChat{}, refreshErr
 		}

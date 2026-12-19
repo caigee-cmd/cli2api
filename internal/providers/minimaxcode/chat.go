@@ -136,7 +136,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 		if Classify(resp.StatusCode, string(payload)).Kind == accounts.KindModelNotAvailable {
 			return nil, "", "", newProviderError(resp.StatusCode, string(payload))
 		}
-		refreshed, refreshErr := c.forceRefresh(ctx, accountID)
+		refreshed, refreshErr := c.forceRefresh(ctx, accountID, credential.AccessToken)
 		if refreshErr != nil {
 			return nil, "", "", refreshErr
 		}

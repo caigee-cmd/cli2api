@@ -161,7 +161,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 			c.markModelUnusable(accountID, model)
 			return nil, "", newProviderError(resp.StatusCode, string(payload))
 		}
-		refreshed, refreshErr := c.forceRefresh(ctx, accountID)
+		refreshed, refreshErr := c.forceRefresh(ctx, accountID, credential.SecurityToken)
 		if refreshErr != nil {
 			return nil, "", refreshErr
 		}

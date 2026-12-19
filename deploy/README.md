@@ -161,7 +161,8 @@ console; environment variables cannot replace it.
 | `QODER_MAX_RETRY_ACCOUNTS` | `4` | Maximum accounts attempted for one request (1–256). Set 0 to try all eligible accounts, up to 256. |
 | `CLI2API_MAX_BODY_BYTES` | `67108864` (64 MiB) | Wire request body cap; over-limit returns 413 |
 | `CLI2API_MAX_DECOMPRESSED_BODY_BYTES` | same as `CLI2API_MAX_BODY_BYTES` | Decompressed gzip body cap; over-limit returns 413 instead of buffering a zip bomb |
-| `CLI2API_SHUTDOWN_TIMEOUT` | `5m` | Graceful drain window for in-flight requests/SSE streams after SIGTERM; keep Compose `stop_grace_period` above it |
+| `CLI2API_SHUTDOWN_TIMEOUT` | `5m` | Graceful drain window for in-flight requests/SSE streams after SIGTERM; keep Compose `stop_grace_period` above `READY_DRAIN_DELAY` + this value |
+| `CLI2API_READY_DRAIN_DELAY` | `12s` | After SIGTERM, keep serving with `/ready=503` this long so probes/LBs stop sending traffic before `Shutdown`; set `0` to skip |
 | `CLI2API_HTTP_MAX_IDLE_CONNS` | `256` | Shared egress keep-alive idle connection pool total |
 | `CLI2API_HTTP_MAX_IDLE_CONNS_PER_HOST` | `64` | Shared egress idle connections per upstream host |
 | `CLI2API_HTTP_MAX_CONNS_PER_HOST` | `128` | Active+idle dials per upstream host (`0` = unlimited) |

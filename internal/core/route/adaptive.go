@@ -8,6 +8,10 @@ const (
 	AdaptiveUtilWeight    = 0.25
 	AdaptiveLatencySlack  = 1.4 // only penalize when slower than peerMedian * slack
 	AdaptiveExploreFloor  = 0.08
+	// AdaptiveLatencyMinSamples ignores TTFB demotion until a seat has enough
+	// observations. One cold TLS/prefill sample must not park traffic on a
+	// small personal pool.
+	AdaptiveLatencyMinSamples = 3
 )
 
 // AdaptiveSample is a health snapshot for AdaptiveScore. Fresh=false treats
@@ -30,7 +34,9 @@ func AdaptiveScore(priority, inFlight, maxInFlight int, sample *AdaptiveSample, 
 	latencyEMA := 0.0
 	if sample != nil && sample.Samples > 0 && sample.Fresh {
 		errorEMA = sample.ErrorEMA
-		latencyEMA = sample.LatencyEMA
+		if sample.Samples >= AdaptiveLatencyMinSamples {
+			latencyEMA = sample.LatencyEMA
+		}
 	}
 	w := base * (1 - AdaptiveErrorWeight*clamp01(errorEMA))
 	if peerMedian > 0 && latencyEMA > 0 {
@@ -98,7 +104,7 @@ func peerLatencyMedian(cands []Candidate) float64 {
 	vals := make([]float64, 0, len(cands))
 	for _, it := range cands {
 		s := it.Adaptive
-		if s == nil || !s.Fresh || s.Samples == 0 || s.LatencyEMA <= 0 {
+		if s == nil || !s.Fresh || s.Samples < AdaptiveLatencyMinSamples || s.LatencyEMA <= 0 {
 			continue
 		}
 		vals = append(vals, s.LatencyEMA)

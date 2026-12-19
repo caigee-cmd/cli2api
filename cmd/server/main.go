@@ -42,10 +42,15 @@ func main() {
 		}
 	}()
 	<-ctx.Done()
-	// Flip readiness first, then stop accepting connections and drain in-flight
-	// SSE streams. ShutdownTimeout defaults to 5m so a long generation is not
-	// cut off by the former hard-coded 10s window.
+	// Flip readiness first so probes/LBs stop sending new traffic, wait for
+	// that 503 to propagate, then stop accepting and drain in-flight SSE.
+	// ShutdownTimeout defaults to 5m so a long generation is not cut off by
+	// the former hard-coded 10s window.
 	application.SetDraining()
+	if cfg.ReadyDrainDelay > 0 {
+		log.Printf("cli2api readiness draining for %s", cfg.ReadyDrainDelay)
+		time.Sleep(cfg.ReadyDrainDelay)
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 	log.Printf("cli2api draining for up to %s", cfg.ShutdownTimeout)

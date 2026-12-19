@@ -1214,3 +1214,29 @@ func TestChatStreamReusesStableMavisSession(t *testing.T) {
 		t.Fatalf("native session headers = %#v want %q", sessions, want)
 	}
 }
+
+func TestForceRefreshReusesPeerRotatedAccessToken(t *testing.T) {
+	store := &memoryStore{account: accounts.Account{Enabled: true}}
+	rotated := Credential{
+		Format: CredentialFormat, AccessToken: "access-2", RefreshToken: "refresh-2",
+		Site: "cn", Region: "cn", ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	}
+	payload, _ := rotated.Encode()
+	store.payload = payload
+	client := NewClient(store)
+	client.http = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("refresh must not run when peer already rotated the access token")
+		return nil, fmt.Errorf("unreachable")
+	})}
+	got, err := client.forceRefresh(context.Background(), "acc", "access-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AccessToken != "access-2" || got.RefreshToken != "refresh-2" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

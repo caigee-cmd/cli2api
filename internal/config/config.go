@@ -20,6 +20,9 @@ const DefaultCatalogRefreshInterval = 10 * time.Minute
 const (
 	DefaultMaxRequestBodyBytes int64 = 64 << 20
 	DefaultShutdownTimeout           = 5 * time.Minute
+	// DefaultReadyDrainDelay sits above the Compose healthcheck interval so
+	// probes observe /ready=503 before the listener stops accepting.
+	DefaultReadyDrainDelay = 12 * time.Second
 )
 
 type Config struct {
@@ -45,6 +48,9 @@ type Config struct {
 	MaxRequestBodyBytes    int64
 	MaxInflatedBodyBytes   int64
 	ShutdownTimeout        time.Duration
+	// ReadyDrainDelay is how long to wait after flipping /ready to 503 before
+	// http.Server.Shutdown. Zero disables the wait (tests / emergency stop).
+	ReadyDrainDelay time.Duration
 	// CreditFloor is the global default credit floor. Zero disables the gate;
 	// per-account credit_floor overrides it when set.
 	CreditFloor float64
@@ -72,6 +78,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	shutdownTimeout, err := parseDurationEnv("CLI2API_SHUTDOWN_TIMEOUT", os.Getenv("CLI2API_SHUTDOWN_TIMEOUT"), DefaultShutdownTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+	readyDrainDelay, err := parseOptionalDurationEnv("CLI2API_READY_DRAIN_DELAY", os.Getenv("CLI2API_READY_DRAIN_DELAY"), DefaultReadyDrainDelay)
 	if err != nil {
 		return Config{}, err
 	}
@@ -141,6 +151,7 @@ func Load() (Config, error) {
 		MaxRequestBodyBytes:    maxBody,
 		MaxInflatedBodyBytes:   maxInflated,
 		ShutdownTimeout:        shutdownTimeout,
+		ReadyDrainDelay:        readyDrainDelay,
 		CreditFloor:            creditFloor,
 		PercentFloor:           percentFloor,
 	}, nil
@@ -182,6 +193,28 @@ func parseDurationEnv(name, raw string, fallback time.Duration) (time.Duration, 
 		return time.Duration(seconds) * time.Second, nil
 	}
 	return 0, fmt.Errorf("%s must be a duration such as 5m or a number of seconds, got %q", name, value)
+}
+
+// parseOptionalDurationEnv is like parseDurationEnv but accepts 0 to disable
+// the wait (ready-drain delay). Unset keeps the fallback.
+func parseOptionalDurationEnv(name, raw string, fallback time.Duration) (time.Duration, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return fallback, nil
+	}
+	if d, err := time.ParseDuration(value); err == nil {
+		if d < 0 {
+			return 0, fmt.Errorf("%s must be >= 0, got %q", name, value)
+		}
+		return d, nil
+	}
+	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+		if seconds < 0 {
+			return 0, fmt.Errorf("%s must be >= 0, got %q", name, value)
+		}
+		return time.Duration(seconds) * time.Second, nil
+	}
+	return 0, fmt.Errorf("%s must be a duration such as 12s or a number of seconds, got %q", name, value)
 }
 
 // parseFloorEnv parses a unit-specific floor environment variable. Unset means
