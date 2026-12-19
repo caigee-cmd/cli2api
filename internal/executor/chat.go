@@ -2570,6 +2570,14 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 				return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
 			}
 			if loop.canFailover(classified) {
+				if streamHeadersCommitted(ctx) {
+					// Heartbeat already flushed 200 to the client; a fresh
+					// account attempt would be a from-scratch retry on a
+					// committed SSE response.
+					loop.failover(e, item)
+					release()
+					return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
+				}
 				release()
 				loop.failover(e, item)
 				continue
@@ -2617,8 +2625,11 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
 				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorMessage: loop.lastErr.Error(), LatencyMs: &latency,
 			})
-			release()
 			loop.failover(e, item)
+			release()
+			if streamHeadersCommitted(ctx) {
+				return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, loop.lastErr
+			}
 			continue
 		}
 		if account := resp.Header.Get("X-Qoder-Account"); account != "" {
@@ -2649,6 +2660,9 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 					ErrorMessage: truncateErr(msg), LatencyMs: &latency,
 				})
 				release()
+				if streamHeadersCommitted(ctx) {
+					return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
+				}
 				continue
 			}
 			e.recordAttempt(ctx, accounts.RequestAttempt{
@@ -2691,6 +2705,9 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 				})
 				loop.failover(e, poolItem)
 				release()
+				if streamHeadersCommitted(ctx) {
+					return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
+				}
 				continue
 			}
 			e.recordAttempt(ctx, accounts.RequestAttempt{

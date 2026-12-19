@@ -670,6 +670,47 @@ func TestChatStreamProxyFailsOverEmptyFirstStream(t *testing.T) {
 	}
 }
 
+// Once the gateway heartbeat has flushed SSE headers, ChatStreamProxy must not
+// start another account: that would be a from-scratch retry on a committed
+// response (wrong X-CLI2API-Account, mixed tokens).
+func TestChatStreamProxyStopsFailoverAfterHeadersCommitted(t *testing.T) {
+	var aHits, bHits atomic.Int32
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aHits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		// Empty body: probe fails and would normally failover.
+	}))
+	defer a.Close()
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bHits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer b.Close()
+
+	pool := NewPool([]string{a.URL, b.URL}, []string{"a", "b"})
+	ex := NewChatExecutor(pool, "")
+	ex.HTTPClient = a.Client()
+
+	hint := &StreamRouteHint{}
+	hint.MarkHeadersCommitted()
+	ctx := WithStreamRouteHint(context.Background(), hint)
+
+	_, err := ex.ChatStreamProxy(ctx, translate.ChatRequest{
+		Model:    "minimax-m3",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "a", "")
+	if err == nil {
+		t.Fatal("expected error when failover is blocked after headers commit")
+	}
+	if aHits.Load() != 1 || bHits.Load() != 0 {
+		t.Fatalf("aHits=%d bHits=%d: must not attempt account b after headers commit", aHits.Load(), bHits.Load())
+	}
+}
+
 // The worker turns an upstream failure before the first token into a structured
 // SSE error event. That event arrives before anything reaches the client, so it
 // must trigger a retry on another account instead of ending the stream.

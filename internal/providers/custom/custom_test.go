@@ -63,6 +63,15 @@ func TestDecodeCredentialAliasesAndValidation(t *testing.T) {
 	if err := ValidateCredential([]byte(`{"api_key":"k","base_url":"http://127.0.0.1:11434"}`)); err != nil {
 		t.Fatalf("local http endpoint should be accepted: %v", err)
 	}
+	if err := ValidateCredential([]byte(`{"api_key":"k","base_url":"http://192.168.1.10:8080"}`)); err != nil {
+		t.Fatalf("LAN admin endpoint should be accepted: %v", err)
+	}
+	if err := ValidateCredential([]byte(`{"api_key":"k","base_url":"http://169.254.169.254/"}`)); err == nil {
+		t.Fatal("cloud metadata link-local must be rejected")
+	}
+	if err := ValidateCredential([]byte(`{"api_key":"k","base_url":"http://metadata.google.internal/"}`)); err == nil {
+		t.Fatal("cloud metadata hostname must be rejected")
+	}
 }
 
 func TestJoinEndpoint(t *testing.T) {

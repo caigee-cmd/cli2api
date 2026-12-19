@@ -134,6 +134,7 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 	setHeaders := func() {
 		accountID, provider := routeHint.Get()
 		setCompatibilityStreamHeaders(w, accountID, firstNonEmpty(provider, execution.ProviderFilter))
+		routeHint.MarkHeadersCommitted()
 	}
 	heartbeat := newStreamHeartbeat(w)
 	heartbeat.Arm(setHeaders)

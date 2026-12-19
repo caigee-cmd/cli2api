@@ -106,6 +106,8 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			w.Header().Set("X-Accel-Buffering", "no")
 			accountID, provider := routeHint.Get()
 			applyStreamIdentityHeaders(accountID, firstNonEmpty(provider, providerFilter))
+			// Tell ChatStreamProxy failover is closed once 200 is on the wire.
+			routeHint.MarkHeadersCommitted()
 		}
 
 		// Start heartbeating before blocking on the upstream head. Silence

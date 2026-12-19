@@ -97,7 +97,18 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	return transport.Default().ClientWithBase(c.http, rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
+	if err != nil {
+		return nil, err
+	}
+	// Direct dials (no account/global proxy) get a link-local dial guard so a
+	// hostname that DNS-rebounds to cloud metadata cannot receive the API key.
+	// Proxied traffic dials the proxy instead; BaseURLValue still blocks
+	// literal metadata hosts at credential save time.
+	if strings.TrimSpace(rawProxy) == "" {
+		client = withCustomBaseDialGuard(client)
+	}
+	return client, nil
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {

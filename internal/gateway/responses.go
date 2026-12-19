@@ -151,6 +151,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	setHeaders := func() {
 		accountID, provider := routeHint.Get()
 		setCompatibilityStreamHeaders(w, accountID, firstNonEmpty(provider, execution.ProviderFilter))
+		routeHint.MarkHeadersCommitted()
 	}
 	heartbeat := newStreamHeartbeat(w)
 	heartbeat.Arm(setHeaders)
