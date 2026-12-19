@@ -95,6 +95,7 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
+	client = providers.ApplyCloudDialGuard(client)
 	client.Timeout = 0
 	return client, nil
 }

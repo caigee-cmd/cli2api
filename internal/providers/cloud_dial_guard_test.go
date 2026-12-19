@@ -1,0 +1,99 @@
+package providers
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+func TestCloudDialGuardPinsUnderHTTPProxy(t *testing.T) {
+	prev := CloudDialGuardExempt
+	CloudDialGuardExempt = false
+	t.Cleanup(func() { CloudDialGuardExempt = prev })
+
+	proxyURL, err := url.Parse("http://operator-proxy.example:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	guarded := WithCloudDialGuard(base)
+	rt, ok := guarded.Transport.(*cloudPinningRT)
+	if !ok {
+		t.Fatalf("transport type = %T, want pinning RoundTripper under HTTP proxy", guarded.Transport)
+	}
+	req, err := http.NewRequest(http.MethodPost, "https://8.8.8.8/v1/chat/completions", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pinCloudRequest(context.Background(), req, rt.base); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, splitErr := net.SplitHostPort(req.URL.Host); splitErr != nil || got != "8.8.8.8" {
+		t.Fatalf("URL.Host = %q, want pinned 8.8.8.8", req.URL.Host)
+	}
+	if req.Host != "8.8.8.8" {
+		t.Fatalf("Host = %q, want original hostname", req.Host)
+	}
+	if rt.base.TLSClientConfig == nil || rt.base.TLSClientConfig.ServerName != "8.8.8.8" {
+		t.Fatalf("TLS ServerName = %v, want 8.8.8.8", rt.base.TLSClientConfig)
+	}
+}
+
+func TestCloudDialGuardRejectsLinkLocalPin(t *testing.T) {
+	req, err := http.NewRequest(http.MethodGet, "http://169.254.169.254/latest/meta-data/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = pinCloudRequest(context.Background(), req, &http.Transport{})
+	if err == nil || !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("error = %v, want blocked link-local", err)
+	}
+}
+
+func TestCloudDialGuardRejectsLoopbackAndPrivateDial(t *testing.T) {
+	noProxy := func(*http.Request) (*url.URL, error) { return nil, nil }
+	prevCalls := 0
+	prev := func(ctx context.Context, network, address string) (net.Conn, error) {
+		prevCalls++
+		return nil, fmt.Errorf("upstream dial: %s", address)
+	}
+	base := &http.Client{Transport: &http.Transport{Proxy: noProxy, DialContext: prev}}
+	guarded := WithCloudDialGuard(base)
+	tr, ok := guarded.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T", guarded.Transport)
+	}
+	for _, addr := range []string{"169.254.169.254:443", "127.0.0.1:443", "10.0.0.1:443", "100.64.0.1:443"} {
+		if _, err := tr.DialContext(context.Background(), "tcp", addr); err == nil || !strings.Contains(err.Error(), "blocked") {
+			t.Fatalf("dial %s error = %v, want blocked", addr, err)
+		}
+	}
+	if prevCalls != 0 {
+		t.Fatalf("prev dial called %d times on blocked addresses", prevCalls)
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "8.8.8.8:443"); err == nil || !strings.Contains(err.Error(), "upstream dial") {
+		t.Fatalf("dial error = %v, want wrapped upstream dial for public IP", err)
+	}
+	if prevCalls != 1 {
+		t.Fatalf("prev dial calls = %d, want 1", prevCalls)
+	}
+}
+
+func TestApplyCloudDialGuardRespectsExempt(t *testing.T) {
+	prev := CloudDialGuardExempt
+	t.Cleanup(func() { CloudDialGuardExempt = prev })
+
+	base := &http.Client{Transport: &http.Transport{}}
+	CloudDialGuardExempt = true
+	if got := ApplyCloudDialGuard(base); got != base {
+		t.Fatal("exempt ApplyCloudDialGuard must return the same client")
+	}
+	CloudDialGuardExempt = false
+	if got := ApplyCloudDialGuard(base); got == base {
+		t.Fatal("non-exempt ApplyCloudDialGuard must wrap the client")
+	}
+}

@@ -22,6 +22,7 @@ import (
 func TestMain(m *testing.M) {
 	// Package tests drive Trae against httptest http origins.
 	acceptTestEndpoint = true
+	providers.CloudDialGuardExempt = true
 	os.Exit(m.Run())
 }
 

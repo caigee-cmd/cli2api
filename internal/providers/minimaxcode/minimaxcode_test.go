@@ -17,6 +17,10 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
+func init() {
+	providers.CloudDialGuardExempt = true
+}
+
 func TestValidateEndpointsRejectsMetadataHosts(t *testing.T) {
 	prev := acceptTestEndpoint
 	acceptTestEndpoint = false

@@ -21,6 +21,7 @@ import (
 func TestMain(m *testing.M) {
 	// Package tests drive the adapter against httptest http origins.
 	acceptTestEndpoint = true
+	providers.CloudDialGuardExempt = true
 	os.Exit(m.Run())
 }
 
@@ -79,6 +80,35 @@ func TestPrepareImportRejectsPrivateBaseURL(t *testing.T) {
 	raw = []byte(`{"access_token":"tok","refresh_token":"rt","base_url":"https://169.254.169.254/"}`)
 	if _, err := codec.PrepareImport(raw); err == nil {
 		t.Fatal("expected PrepareImport to reject metadata base_url")
+	}
+}
+
+func TestHTTPClientAppliesCloudDialGuard(t *testing.T) {
+	prevExempt := providers.CloudDialGuardExempt
+	providers.CloudDialGuardExempt = false
+	t.Cleanup(func() { providers.CloudDialGuardExempt = prevExempt })
+
+	store := newFakeStore()
+	store.addAccount("a1", "cn")
+	client := NewClient(store)
+	got, err := client.httpClient(context.Background(), "a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch rt := got.Transport.(type) {
+	case *http.Transport:
+		if _, err := rt.DialContext(context.Background(), "tcp", "169.254.169.254:443"); err == nil {
+			t.Fatal("expected dial guard to block link-local metadata")
+		}
+	default:
+		// HTTP forward-proxy path uses a pinning RoundTripper instead of DialContext.
+		req, err := http.NewRequest(http.MethodGet, "http://169.254.169.254/latest/meta-data/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := got.Transport.RoundTrip(req); err == nil {
+			t.Fatal("expected pinning RoundTripper to block link-local metadata")
+		}
 	}
 }
 

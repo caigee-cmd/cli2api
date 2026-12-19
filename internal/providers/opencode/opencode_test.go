@@ -17,6 +17,10 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
+func init() {
+	providers.CloudDialGuardExempt = true
+}
+
 type fakeStore struct {
 	account accounts.Account
 	payload []byte

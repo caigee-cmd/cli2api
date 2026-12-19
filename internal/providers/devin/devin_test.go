@@ -25,6 +25,7 @@ import (
 )
 
 func init() {
+	providers.CloudDialGuardExempt = true
 	acceptChatBase = func(parsed *url.URL) bool {
 		if parsed == nil || parsed.Host == "" {
 			return false

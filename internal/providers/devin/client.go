@@ -110,7 +110,11 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	return transport.Default().ClientWithBase(c.http, rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
+	if err != nil {
+		return nil, err
+	}
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {

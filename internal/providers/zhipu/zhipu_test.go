@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 func init() {
+	providers.CloudDialGuardExempt = true
 	acceptChatBase = func(parsed *url.URL) bool {
 		if parsed == nil || parsed.Host == "" {
 			return false
