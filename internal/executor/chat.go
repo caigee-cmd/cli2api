@@ -814,7 +814,9 @@ func isInProcessItem(item Item) bool {
 // also drop the sticky binding so the next turn rebinds instead of PreferAccount
 // thrashing against a cooled account (mirrors routeLoop.failover).
 func (e ChatExecutor) ObserveStreamFailure(ctx context.Context, req translate.ChatRequest, accountID string, err error, model string) {
-	if e.Pool == nil || accountID == "" || err == nil || requestContextDone(context.Background(), err) {
+	// Use the request ctx so client cancel/deadline matches requestContextDone;
+	// context.Background() here was a no-op (Err always nil) and skipped that gate.
+	if e.Pool == nil || accountID == "" || err == nil || requestContextDone(ctx, err) {
 		return
 	}
 	classified := e.classifyInProcessError(err)
