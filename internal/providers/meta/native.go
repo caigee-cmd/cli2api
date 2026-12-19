@@ -31,27 +31,41 @@ func (c *Client) ResponsesStream(ctx context.Context, accountID string, req *tra
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	base := credential.ChatBaseURL()
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+ResponsesPath, bytes.NewReader(body))
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	setChatHeaders(httpReq.Header, credential.Bearer())
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	client.Timeout = 0
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
+	authRetried := false
+	for {
+		base := credential.ChatBaseURL()
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+ResponsesPath, bytes.NewReader(body))
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		setChatHeaders(httpReq.Header, credential.Bearer())
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		if isAuthStatus(resp.StatusCode) && !authRetried && canRemint(credential) {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			fresh, remintErr := c.forceRemint(ctx, accountID, credential.Bearer())
+			if remintErr == nil {
+				credential = fresh
+				authRetried = true
+				continue
+			}
+			return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, errBody)
+		}
+		if resp.StatusCode >= 300 {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, errBody)
+		}
+		return resp, resolved, nil
 	}
-	if resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, errBody)
-	}
-	return resp, resolved, nil
 }
 
 func buildNativeBody(ctx context.Context, accountID string, req *translate.NativeResponsesRequest, options providers.RequestOptions, caps providers.ModelCapabilities) ([]byte, providers.ResolvedChat, error) {
