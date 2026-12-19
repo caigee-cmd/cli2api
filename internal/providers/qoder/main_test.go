@@ -9,6 +9,6 @@ import (
 
 func TestMain(m *testing.M) {
 	// Package tests drive Direct/qauth against httptest loopback origins.
-	providers.CloudDialGuardExempt = true
+	providers.CloudDialGuardExempt.Store(true)
 	os.Exit(m.Run())
 }

@@ -17,9 +17,9 @@ func TestDirectHTTPClientRejectsRedirects(t *testing.T) {
 		t.Fatalf("CheckRedirect=%v want ErrUseLastResponse", err)
 	}
 
-	prev := providers.CloudDialGuardExempt
-	providers.CloudDialGuardExempt = false
-	t.Cleanup(func() { providers.CloudDialGuardExempt = prev })
+	prev := providers.CloudDialGuardExempt.Load()
+	providers.CloudDialGuardExempt.Store(false)
+	t.Cleanup(func() { providers.CloudDialGuardExempt.Store(prev) })
 
 	got, err := direct.httpClient(context.Background(), "acc1")
 	if err != nil {

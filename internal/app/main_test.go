@@ -9,6 +9,6 @@ import (
 
 func TestMain(m *testing.M) {
 	// Regression tests hook Qoder Direct at httptest loopback origins.
-	providers.CloudDialGuardExempt = true
+	providers.CloudDialGuardExempt.Store(true)
 	os.Exit(m.Run())
 }

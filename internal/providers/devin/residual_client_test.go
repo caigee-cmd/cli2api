@@ -13,9 +13,9 @@ import (
 )
 
 func TestDefaultCloudHTTPClientAppliesDialGuard(t *testing.T) {
-	prev := providers.CloudDialGuardExempt
-	providers.CloudDialGuardExempt = false
-	t.Cleanup(func() { providers.CloudDialGuardExempt = prev })
+	prev := providers.CloudDialGuardExempt.Load()
+	providers.CloudDialGuardExempt.Store(false)
+	t.Cleanup(func() { providers.CloudDialGuardExempt.Store(prev) })
 
 	got := defaultCloudHTTPClient(time.Second)
 	if got.CheckRedirect == nil {

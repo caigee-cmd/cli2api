@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,13 +23,14 @@ var cloudLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, er
 }
 
 // CloudDialGuardExempt lets package tests drive httptest on loopback without
-// the public-IP dial pin. Production must leave this false.
-var CloudDialGuardExempt = false
+// the public-IP dial pin. Production must leave this false. atomic so dial-guard
+// tests can toggle it without racing ApplyCloudDialGuard on other goroutines.
+var CloudDialGuardExempt atomic.Bool
 
 // ApplyCloudDialGuard wraps client with a public-IP dial/CONNECT pin unless
 // CloudDialGuardExempt is set. Nil clients are returned unchanged.
 func ApplyCloudDialGuard(client *http.Client) *http.Client {
-	if client == nil || CloudDialGuardExempt {
+	if client == nil || CloudDialGuardExempt.Load() {
 		return client
 	}
 	return WithCloudDialGuard(client)

@@ -10,9 +10,9 @@ import (
 )
 
 func TestHTTPClientAppliesCloudDialGuard(t *testing.T) {
-	prev := providers.CloudDialGuardExempt
-	providers.CloudDialGuardExempt = false
-	t.Cleanup(func() { providers.CloudDialGuardExempt = prev })
+	prev := providers.CloudDialGuardExempt.Load()
+	providers.CloudDialGuardExempt.Store(false)
+	t.Cleanup(func() { providers.CloudDialGuardExempt.Store(prev) })
 
 	client := NewClient(&memoryStore{})
 	got, err := client.httpClientFor(context.Background(), accounts.Account{})

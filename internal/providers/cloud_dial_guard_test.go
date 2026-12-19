@@ -11,9 +11,9 @@ import (
 )
 
 func TestCloudDialGuardPinsUnderHTTPProxy(t *testing.T) {
-	prev := CloudDialGuardExempt
-	CloudDialGuardExempt = false
-	t.Cleanup(func() { CloudDialGuardExempt = prev })
+	prev := CloudDialGuardExempt.Load()
+	CloudDialGuardExempt.Store(false)
+	t.Cleanup(func() { CloudDialGuardExempt.Store(prev) })
 
 	proxyURL, err := url.Parse("http://operator-proxy.example:8080")
 	if err != nil {
@@ -84,15 +84,15 @@ func TestCloudDialGuardRejectsLoopbackAndPrivateDial(t *testing.T) {
 }
 
 func TestApplyCloudDialGuardRespectsExempt(t *testing.T) {
-	prev := CloudDialGuardExempt
-	t.Cleanup(func() { CloudDialGuardExempt = prev })
+	prev := CloudDialGuardExempt.Load()
+	t.Cleanup(func() { CloudDialGuardExempt.Store(prev) })
 
 	base := &http.Client{Transport: &http.Transport{}}
-	CloudDialGuardExempt = true
+	CloudDialGuardExempt.Store(true)
 	if got := ApplyCloudDialGuard(base); got != base {
 		t.Fatal("exempt ApplyCloudDialGuard must return the same client")
 	}
-	CloudDialGuardExempt = false
+	CloudDialGuardExempt.Store(false)
 	if got := ApplyCloudDialGuard(base); got == base {
 		t.Fatal("non-exempt ApplyCloudDialGuard must wrap the client")
 	}
@@ -154,9 +154,9 @@ func TestCloudDialGuardRejectsHostnameResolvingToLinkLocal(t *testing.T) {
 }
 
 func TestCloudDialGuardAllowsLoopbackHTTPProxyDial(t *testing.T) {
-	prev := CloudDialGuardExempt
-	CloudDialGuardExempt = false
-	t.Cleanup(func() { CloudDialGuardExempt = prev })
+	prev := CloudDialGuardExempt.Load()
+	CloudDialGuardExempt.Store(false)
+	t.Cleanup(func() { CloudDialGuardExempt.Store(prev) })
 
 	proxyURL, err := url.Parse("http://127.0.0.1:7890")
 	if err != nil {

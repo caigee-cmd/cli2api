@@ -21,7 +21,7 @@ import (
 func TestMain(m *testing.M) {
 	// Package tests drive the adapter against httptest http origins.
 	acceptTestEndpoint = true
-	providers.CloudDialGuardExempt = true
+	providers.CloudDialGuardExempt.Store(true)
 	os.Exit(m.Run())
 }
 
@@ -84,9 +84,9 @@ func TestPrepareImportRejectsPrivateBaseURL(t *testing.T) {
 }
 
 func TestHTTPClientAppliesCloudDialGuard(t *testing.T) {
-	prevExempt := providers.CloudDialGuardExempt
-	providers.CloudDialGuardExempt = false
-	t.Cleanup(func() { providers.CloudDialGuardExempt = prevExempt })
+	prevExempt := providers.CloudDialGuardExempt.Load()
+	providers.CloudDialGuardExempt.Store(false)
+	t.Cleanup(func() { providers.CloudDialGuardExempt.Store(prevExempt) })
 
 	store := newFakeStore()
 	store.addAccount("a1", "cn")

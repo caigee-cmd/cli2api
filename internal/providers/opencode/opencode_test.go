@@ -18,7 +18,7 @@ import (
 )
 
 func init() {
-	providers.CloudDialGuardExempt = true
+	providers.CloudDialGuardExempt.Store(true)
 }
 
 type fakeStore struct {

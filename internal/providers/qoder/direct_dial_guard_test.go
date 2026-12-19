@@ -9,9 +9,9 @@ import (
 )
 
 func TestDirectHTTPClientAppliesCloudDialGuard(t *testing.T) {
-	prev := providers.CloudDialGuardExempt
-	providers.CloudDialGuardExempt = false
-	t.Cleanup(func() { providers.CloudDialGuardExempt = prev })
+	prev := providers.CloudDialGuardExempt.Load()
+	providers.CloudDialGuardExempt.Store(false)
+	t.Cleanup(func() { providers.CloudDialGuardExempt.Store(prev) })
 
 	direct := &Direct{http: providers.NewHTTPClient(0)}
 	got, err := direct.httpClient(context.Background(), "acc1")
