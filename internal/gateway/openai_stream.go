@@ -22,6 +22,13 @@ func RelayOpenAIStream(w http.ResponseWriter, body io.Reader) (stats StreamRelay
 // function-name restore map. Upstream receives portable names; the client must
 // see the names it declared.
 func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolNames map[string]string) (stats StreamRelayStats, returnErr error) {
+	return relayOpenAIStreamWithUsageSource(w, body, toolNames, "")
+}
+
+// relayOpenAIStreamWithUsageSource is the shared relay implementation. The
+// defaultUsageSource labels usage frames that omit source without rewriting the
+// client-visible bytes; empty preserves sourceless (estimated) usage.
+func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, toolNames map[string]string, defaultUsageSource string) (stats StreamRelayStats, returnErr error) {
 	countedBody := &countingReader{Reader: body}
 	defer func() { stats.BytesRead = countedBody.Bytes() }()
 	var writer io.Writer = w
@@ -151,7 +158,7 @@ func RelayOpenAIStreamWithToolNames(w http.ResponseWriter, body io.Reader, toolN
 			if fr := SSEDeltaFinishReason(line); fr != "" {
 				stats.FinishReason = fr
 			}
-			if usage, ok := ParseStreamUsageLine(line); ok {
+			if usage, ok := parseStreamUsageLineWithSource(line, defaultUsageSource); ok {
 				usage.FirstTokenAt = stats.FirstTokenAt
 				usage.SSEEventCount = stats.SSEEventCount
 				usage.BytesRead = stats.BytesRead

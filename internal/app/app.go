@@ -112,6 +112,17 @@ func New(cfg config.Config) *App {
 	}
 	ring := applogs.NewRing(2000)
 	log.SetOutput(io.MultiWriter(os.Stderr, ring))
+	// Single-process SQLite deployment: any request row still open at startup
+	// belongs to a previous process that was replaced or crashed. Reconcile it
+	// before serving so stale started/streaming rows do not linger forever.
+	reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), 5*time.Second)
+	reconciled, reconcileErr := store.ReconcileOpenRequestLogs(reconcileCtx, time.Now().UTC())
+	cancelReconcile()
+	if reconcileErr != nil {
+		log.Printf("reconcile open request logs: %v", reconcileErr)
+	} else if reconciled > 0 {
+		log.Printf("reconciled %d abandoned request log(s) from previous process", reconciled)
+	}
 	manager := accountruntime.NewManager(accountruntime.ManagerConfig{
 		DataDir: runtimeDir, BasePort: cfg.WorkerBasePort, NodeBinary: cfg.NodeBinary,
 		DaemonPath: cfg.WorkerDaemonPath, QoderCLIPath: cfg.QoderCLIPath, QoderCNCLIPath: cfg.QoderCNCLIPath,

@@ -78,6 +78,9 @@ func (c *Client) Adapter() providers.Adapter {
 		Prober:          c,
 		Overage:         c,
 		UpstreamDialect: providers.DialectPrivate,
+		// Kiro derives token counts locally when upstream omits them; its
+		// streamUsage() emits explicit source "provider" only for stated counts.
+		LocalUsageEstimate: true,
 	}
 }
 

@@ -48,13 +48,13 @@ func compatibilityStreamWriter(w http.ResponseWriter) io.Writer {
 // relayAnthropicClientStream picks the single-hop path for /v1/messages.
 // Anthropic upstream SSE is relayed natively; OpenAI chat deltas convert once
 // via RelayAnthropicStream. Never collect into ChatOutcome then rebuild.
-func relayAnthropicClientStream(writer io.Writer, body io.Reader, requestID, model string, toolNames map[string]string, nativeAnthropic bool, streamFormat string) (StreamRelayStats, error) {
+func relayAnthropicClientStream(writer io.Writer, body io.Reader, requestID, model string, toolNames map[string]string, nativeAnthropic bool, streamFormat, usageSource string) (StreamRelayStats, error) {
 	hop := translate.SelectStreamHop(translate.ClientProtocolAnthropic, translate.ParseStreamFormat(streamFormat))
 	if nativeAnthropic || hop == translate.StreamHopPassthrough {
 		return relayNativeAnthropicStream(writer, body, toolNames)
 	}
 	// Primary single-hop: OpenAI chat SSE → Anthropic Messages SSE.
-	return RelayAnthropicStreamWithToolNames(writer, body, requestID, model, toolNames)
+	return relayAnthropicStreamWithToolNamesAndSource(writer, body, requestID, model, toolNames, usageSource)
 }
 
 // relayOpenAIClientStream picks the single-hop path for /v1/chat/completions.
@@ -73,7 +73,7 @@ func relayOpenAIClientStream(w http.ResponseWriter, upstream executor.StreamResu
 			}
 		}()
 		defer pr.Close()
-		return RelayOpenAIStreamWithToolNames(w, pr, toolNames)
+		return relayOpenAIStreamWithUsageSource(w, pr, toolNames, upstream.UsageSource)
 	case translate.StreamHopResponsesToOpenAI:
 		pr, pw := io.Pipe()
 		go func() {
@@ -83,9 +83,9 @@ func relayOpenAIClientStream(w http.ResponseWriter, upstream executor.StreamResu
 			}
 		}()
 		defer pr.Close()
-		return RelayOpenAIStreamWithToolNames(w, pr, toolNames)
+		return relayOpenAIStreamWithUsageSource(w, pr, toolNames, upstream.UsageSource)
 	default:
-		return RelayOpenAIStreamWithToolNames(w, body, toolNames)
+		return relayOpenAIStreamWithUsageSource(w, body, toolNames, upstream.UsageSource)
 	}
 }
 
@@ -598,7 +598,7 @@ func (o *streamedChatOutput) hasIncompleteTools() bool {
 	return unfinished
 }
 
-func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedChatOutput) error) (StreamRelayStats, streamedChatOutput, error) {
+func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedChatOutput) error, defaultUsageSource string) (StreamRelayStats, streamedChatOutput, error) {
 	var stats StreamRelayStats
 	var output streamedChatOutput
 	scanner := bufio.NewScanner(body)
@@ -622,7 +622,7 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 		if !json.Valid(payload) {
 			return nil
 		}
-		if usage, ok := ParseStreamUsageLine("data: " + string(payload)); ok {
+		if usage, ok := parseStreamUsageLineWithSource("data: "+string(payload), defaultUsageSource); ok {
 			usage.FirstTokenAt = stats.FirstTokenAt
 			usage.SawDone = stats.SawDone
 			stats.MergeUsage(usage)
@@ -675,6 +675,10 @@ func RelayAnthropicStream(writer io.Writer, body io.Reader, requestID, model str
 }
 
 func RelayAnthropicStreamWithToolNames(writer io.Writer, body io.Reader, requestID, model string, toolNames map[string]string) (StreamRelayStats, error) {
+	return relayAnthropicStreamWithToolNamesAndSource(writer, body, requestID, model, toolNames, "")
+}
+
+func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader, requestID, model string, toolNames map[string]string, defaultUsageSource string) (StreamRelayStats, error) {
 	messageID := "msg_" + requestID
 	if err := writeSSEEvent(writer, "message_start", map[string]any{"type": "message_start", "message": map[string]any{
 		"id": messageID, "type": "message", "role": "assistant", "model": model, "content": []any{}, "stop_reason": nil, "stop_sequence": nil,
@@ -799,7 +803,7 @@ func RelayAnthropicStreamWithToolNames(writer io.Writer, body io.Reader, request
 			}
 		}
 		return nil
-	})
+	}, defaultUsageSource)
 	if err != nil {
 		return stats, err
 	}
@@ -850,6 +854,10 @@ func (w *responsesEventWriter) write(event string, payload any) error {
 }
 
 func RelayResponsesStream(writer io.Writer, body io.Reader, requestID, model string, names map[string]translate.ResponseToolName) (StreamRelayStats, error) {
+	return relayResponsesStreamWithSource(writer, body, requestID, model, names, "")
+}
+
+func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID, model string, names map[string]translate.ResponseToolName, defaultUsageSource string) (StreamRelayStats, error) {
 	eventWriter := responsesEventWriter{writer: writer, toolNames: names}
 	responseID := "resp_" + requestID
 	created := time.Now().Unix()
@@ -979,7 +987,7 @@ func RelayResponsesStream(writer io.Writer, body io.Reader, requestID, model str
 			}
 		}
 		return nil
-	})
+	}, defaultUsageSource)
 	if err != nil {
 		return stats, err
 	}

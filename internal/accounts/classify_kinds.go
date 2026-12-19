@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"strings"
+	"time"
 )
 
 const (
@@ -37,6 +38,12 @@ func NormalizeCooldownSource(source string) string {
 // failures of the same kind. The classifier owns the duration math; this
 // bound is shared with persist/restore so a restart cannot resume past it.
 const BackoffMaxLevel = 8
+
+// MaxRateLimitCooldown is the maximum duration a rate_limit cooldown may be
+// set to, including a cooldown restored from SQLite after a restart. It
+// matches the executor's Retry-After clamp so an over-long upstream reset hint
+// cannot park an account for hours.
+const MaxRateLimitCooldown = 10 * time.Minute
 
 // ClampBackoffLevel bounds a persisted or restored backoff ladder value.
 func ClampBackoffLevel(level int) int {

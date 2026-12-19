@@ -26,6 +26,84 @@ type CatalogHealthRecorder interface {
 
 const modelCatalogTTL = 5 * time.Minute
 
+// catalogFailureBackoff and catalogFailureLogInterval keep a persistently
+// failing catalog refresh (e.g. custom GROUP_CLOSED while the group is outside
+// its open hours) from being retried on every request or spamming the log.
+// Manual/forced refreshes bypass the backoff; the last error stays visible in
+// CatalogHealth and the account row.
+const (
+	catalogFailureBackoff     = modelCatalogTTL
+	catalogFailureLogInterval = modelCatalogTTL
+)
+
+type catalogLogState struct {
+	signature string
+	loggedAt  time.Time
+}
+
+func (m *Manager) catalogNow() time.Time {
+	if m != nil && m.catalogClock != nil {
+		return m.catalogClock()
+	}
+	return time.Now()
+}
+
+func (m *Manager) catalogRefreshBlocked(id string) bool {
+	if m == nil || id == "" {
+		return false
+	}
+	now := m.catalogNow()
+	m.catalogMu.Lock()
+	defer m.catalogMu.Unlock()
+	until, ok := m.catalogRetryAt[id]
+	return ok && now.Before(until)
+}
+
+func (m *Manager) noteCatalogFailure(id string) {
+	if m == nil || id == "" {
+		return
+	}
+	now := m.catalogNow()
+	m.catalogMu.Lock()
+	if m.catalogRetryAt == nil {
+		m.catalogRetryAt = map[string]time.Time{}
+	}
+	m.catalogRetryAt[id] = now.Add(catalogFailureBackoff)
+	m.catalogMu.Unlock()
+}
+
+func (m *Manager) noteCatalogSuccess(id string) {
+	if m == nil || id == "" {
+		return
+	}
+	m.catalogMu.Lock()
+	delete(m.catalogRetryAt, id)
+	delete(m.catalogLogs, id)
+	m.catalogMu.Unlock()
+}
+
+// logCatalogFailure prints a catalog failure unless the same account already
+// emitted the identical message within catalogFailureLogInterval.
+func (m *Manager) logCatalogFailure(item Item, message string) {
+	if m == nil {
+		log.Print(message)
+		return
+	}
+	now := m.catalogNow()
+	m.catalogMu.Lock()
+	if m.catalogLogs == nil {
+		m.catalogLogs = map[string]catalogLogState{}
+	}
+	entry := m.catalogLogs[item.ID]
+	if entry.signature == message && !entry.loggedAt.IsZero() && now.Sub(entry.loggedAt) < catalogFailureLogInterval {
+		m.catalogMu.Unlock()
+		return
+	}
+	m.catalogLogs[item.ID] = catalogLogState{signature: message, loggedAt: now}
+	m.catalogMu.Unlock()
+	log.Print(message)
+}
+
 // EnsureModelCatalogs refreshes per-account catalogs that are missing, older
 // than the TTL, or stamped with a client version that lags versionfeed.
 // Failures leave the previous snapshot in place and never flip readiness or
@@ -34,7 +112,7 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	if m == nil || m.pool == nil {
 		return
 	}
-	now := time.Now()
+	now := m.catalogNow()
 	var stale []Item
 	// Scan under the pool lock; retain only the identity fields fetchAccountModels
 	// needs so fresh Catalog/Models/cooldown maps are never cloned here.
@@ -46,6 +124,15 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 		stale = append(stale, catalogRefreshTarget(item))
 		return true
 	})
+	if !force && len(stale) > 0 {
+		filtered := stale[:0]
+		for _, item := range stale {
+			if !m.catalogRefreshBlocked(item.ID) {
+				filtered = append(filtered, item)
+			}
+		}
+		stale = filtered
+	}
 	if len(stale) == 0 {
 		return
 	}
@@ -235,6 +322,7 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
 }
 
 func (m *Manager) recordCatalogSuccess(item Item, models int, clientVersion string) {
+	m.noteCatalogSuccess(item.ID)
 	if health := m.catalogHealth(); health != nil {
 		health.Success(item.Provider, models, clientVersion)
 	}
@@ -244,6 +332,7 @@ func (m *Manager) recordCatalogFailure(item Item, err error) {
 	if err == nil {
 		err = errors.New("catalog refresh failed")
 	}
+	m.noteCatalogFailure(item.ID)
 	if health := m.catalogHealth(); health != nil {
 		health.Failure(item.Provider, err)
 	}
@@ -254,11 +343,11 @@ func (m *Manager) logCatalogErr(item Item, err error) {
 	var statusErr providers.HTTPStatusError
 	switch {
 	case errors.As(err, &statusErr):
-		log.Printf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, providers.RedactUpstreamBody(statusErr.Body, 256))
+		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, providers.RedactUpstreamBody(statusErr.Body, 256)))
 	case errors.As(err, &transport):
-		log.Printf("catalog refresh failed account=%s provider=%s stage=http: %v", item.ID, item.Provider, err)
+		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=http: %v", item.ID, item.Provider, err))
 	default:
-		log.Printf("catalog refresh failed account=%s provider=%s stage=decode: %v", item.ID, item.Provider, err)
+		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=decode: %v", item.ID, item.Provider, err))
 	}
 }
 
@@ -267,16 +356,16 @@ func (m *Manager) logCatalogRefresh(item Item, status int, rawBody string, err e
 	var statusErr providers.HTTPStatusError
 	switch {
 	case errors.As(err, &statusErr):
-		log.Printf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, providers.RedactUpstreamBody(statusErr.Body, 256))
+		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, providers.RedactUpstreamBody(statusErr.Body, 256)))
 	case errors.As(err, &transport):
-		log.Printf("catalog refresh failed account=%s provider=%s stage=http: %v", item.ID, item.Provider, err)
+		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=http: %v", item.ID, item.Provider, err))
 	case err != nil && status == 0:
-		log.Printf("catalog refresh failed account=%s provider=%s stage=request: %v", item.ID, item.Provider, err)
+		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=request: %v", item.ID, item.Provider, err))
 	case err != nil:
-		log.Printf("catalog refresh failed account=%s provider=%s stage=decode: %v", item.ID, item.Provider, err)
+		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=decode: %v", item.ID, item.Provider, err))
 	default:
 		snippet := providers.RedactUpstreamBody(rawBody, 256)
-		log.Printf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, status, snippet)
+		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, status, snippet))
 	}
 }
 

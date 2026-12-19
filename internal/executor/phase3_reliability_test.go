@@ -433,6 +433,138 @@ func (f fakeInProcessChatFunc) ChatStream(context.Context, string, translate.Cha
 	return nil, providers.ResolvedChat{}, providers.ErrUnsupported
 }
 
+func TestInProcessStreamCarriesDefaultUsageSource(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		estimate   bool
+		wantSource string
+	}{
+		{name: "upstream adapter", estimate: false, wantSource: "upstream"},
+		{name: "local estimate adapter", estimate: true, wantSource: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			registry := providers.NewRegistry()
+			registry.Register(providers.Adapter{
+				ID: "workbuddy", Chat: &guardFakeChat{}, LocalUsageEstimate: test.estimate,
+			})
+			pool := NewPool(nil, nil)
+			pool.Upsert(Item{ID: "wb", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess), Models: []string{"m"}})
+			ex := NewChatExecutor(pool, "")
+			ex.Providers = registry
+			result, err := ex.ChatStreamProxy(context.Background(), translate.ChatRequest{Model: "m"}, "", "workbuddy")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer result.Response.Body.Close()
+			if result.UsageSource != test.wantSource {
+				t.Fatalf("UsageSource = %q, want %q", result.UsageSource, test.wantSource)
+			}
+		})
+	}
+}
+
+type fakeInProcessStreamFunc func(context.Context, string, translate.ChatRequest) (*http.Response, providers.ResolvedChat, error)
+
+func (f fakeInProcessStreamFunc) ChatNonStream(context.Context, string, translate.ChatRequest) (providers.ChatOutcome, error) {
+	return providers.ChatOutcome{}, providers.ErrUnsupported
+}
+
+func (f fakeInProcessStreamFunc) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	return f(ctx, accountID, req)
+}
+
+func TestInProcessTerminalAttemptStatusIsError(t *testing.T) {
+	rateLimit := &providers.Error{Kind: accounts.KindRateLimit, Status: http.StatusTooManyRequests, Message: "rate limited"}
+
+	t.Run("non-stream single account", func(t *testing.T) {
+		registry := providers.NewRegistry()
+		registry.Register(providers.Adapter{ID: "workbuddy", Chat: fakeInProcessChatFunc(func(context.Context, string, translate.ChatRequest) (providers.ChatOutcome, error) {
+			return providers.ChatOutcome{}, rateLimit
+		})})
+		pool := NewPool(nil, nil)
+		pool.Upsert(Item{ID: "a", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess), Models: []string{"glm-5.2"}})
+		ex := NewChatExecutor(pool, "")
+		ex.Providers = registry
+		var attempts []accounts.RequestAttempt
+		ex.OnAttempt = func(attempt accounts.RequestAttempt) { attempts = append(attempts, attempt) }
+		if _, err := ex.ChatNonStream(WithRequestID(context.Background(), "req-terminal"), translate.ChatRequest{Model: "glm-5.2"}, "", ""); err == nil {
+			t.Fatal("expected terminal rate_limit error")
+		}
+		if len(attempts) != 1 || attempts[0].Status != accounts.AttemptStatusError || attempts[0].ErrorKind != accounts.KindRateLimit {
+			t.Fatalf("attempts = %+v, want single terminal error", attempts)
+		}
+	})
+
+	t.Run("stream single account", func(t *testing.T) {
+		registry := providers.NewRegistry()
+		registry.Register(providers.Adapter{ID: "workbuddy", Chat: fakeInProcessStreamFunc(func(context.Context, string, translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+			return nil, providers.ResolvedChat{}, rateLimit
+		})})
+		pool := NewPool(nil, nil)
+		pool.Upsert(Item{ID: "a", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess), Models: []string{"glm-5.2"}})
+		ex := NewChatExecutor(pool, "")
+		ex.Providers = registry
+		ex.StreamFirstByte = time.Second
+		ex.StreamIdle = time.Second
+		var attempts []accounts.RequestAttempt
+		ex.OnAttempt = func(attempt accounts.RequestAttempt) { attempts = append(attempts, attempt) }
+		if _, err := ex.ChatStreamProxy(WithRequestID(context.Background(), "req-terminal-stream"), translate.ChatRequest{Model: "glm-5.2", Stream: true}, "", ""); err == nil {
+			t.Fatal("expected terminal stream rate_limit error")
+		}
+		if len(attempts) != 1 || attempts[0].Status != accounts.AttemptStatusError || attempts[0].ErrorKind != accounts.KindRateLimit {
+			t.Fatalf("attempts = %+v, want single terminal error", attempts)
+		}
+	})
+
+	t.Run("failover keeps failover status on first attempt", func(t *testing.T) {
+		registry := providers.NewRegistry()
+		registry.Register(providers.Adapter{ID: "workbuddy", Chat: fakeInProcessChatFunc(func(_ context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
+			if accountID == "a" {
+				return providers.ChatOutcome{}, rateLimit
+			}
+			return providers.ChatOutcome{Model: req.Model, Content: "ok", FinishReason: "stop"}, nil
+		})})
+		pool := NewPool(nil, nil)
+		pool.Upsert(Item{ID: "a", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess), Models: []string{"glm-5.2"}})
+		pool.Upsert(Item{ID: "b", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess), Models: []string{"glm-5.2"}})
+		ex := NewChatExecutor(pool, "")
+		ex.Providers = registry
+		var attempts []accounts.RequestAttempt
+		ex.OnAttempt = func(attempt accounts.RequestAttempt) { attempts = append(attempts, attempt) }
+		result, err := ex.ChatNonStream(WithRequestID(context.Background(), "req-failover"), translate.ChatRequest{Model: "glm-5.2"}, "", "")
+		if err != nil || result.AccountID != "b" {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+		if len(attempts) != 2 ||
+			attempts[0].Status != accounts.AttemptStatusFailover || attempts[0].ErrorKind != accounts.KindRateLimit ||
+			attempts[1].Status != accounts.AttemptStatusOK {
+			t.Fatalf("attempts = %+v", attempts)
+		}
+	})
+}
+
+func TestInProcessCanceledAttemptRecordsErrorKindCanceled(t *testing.T) {
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "workbuddy", Chat: fakeInProcessChatFunc(func(ctx context.Context, _ string, _ translate.ChatRequest) (providers.ChatOutcome, error) {
+		<-ctx.Done()
+		return providers.ChatOutcome{}, ctx.Err()
+	})})
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "a", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess), Models: []string{"glm-5.2"}})
+	ex := NewChatExecutor(pool, "")
+	ex.Providers = registry
+	var attempts []accounts.RequestAttempt
+	ex.OnAttempt = func(attempt accounts.RequestAttempt) { attempts = append(attempts, attempt) }
+	ctx, cancel := context.WithCancel(WithRequestID(context.Background(), "req-canceled"))
+	cancel()
+	if _, err := ex.ChatNonStream(ctx, translate.ChatRequest{Model: "glm-5.2"}, "", ""); err == nil {
+		t.Fatal("expected canceled request error")
+	}
+	if len(attempts) != 1 || attempts[0].Status != accounts.AttemptStatusError || attempts[0].ErrorKind != accounts.KindCanceled {
+		t.Fatalf("attempts = %+v, want canceled error attempt", attempts)
+	}
+}
+
 func TestClassifyCanceledHeaderMessageRedaction(t *testing.T) {
 	got := ClassifyError(ClassifyUpstreamBody(499, `{"error":{"message":"canceled Bearer sk-live-ABCDEFGHijklmnop"}}`))
 	if got.Kind != KindCanceled || strings.Contains(got.Message, "sk-live") {

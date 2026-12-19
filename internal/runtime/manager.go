@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -187,6 +188,15 @@ type Manager struct {
 	// that stays legitimately unready — waiting for login, for example — from
 	// being re-probed on every 30s tick. Guarded by mu.
 	reconcileAt map[string]time.Time
+
+	// catalogMu guards automatic catalog-refresh backoff and repeated-failure
+	// log throttling. A failed L0 refresh (for example a custom account whose
+	// upstream group is closed) must not be retried on every incoming request
+	// or log the same line continuously. catalogClock is a test seam.
+	catalogMu      sync.Mutex
+	catalogRetryAt map[string]time.Time
+	catalogLogs    map[string]catalogLogState
+	catalogClock   func() time.Time
 }
 
 func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter) *Manager {
@@ -231,6 +241,9 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 		quotaProbeLevels:  map[string]int{},
 		healthFailures:    map[string]int{},
 		reconcileAt:       map[string]time.Time{},
+		catalogRetryAt:    map[string]time.Time{},
+		catalogLogs:       map[string]catalogLogState{},
+		catalogClock:      time.Now,
 		events:            events.NewBus(),
 	}
 	manager.persistCond = sync.NewCond(&manager.persistMu)
@@ -474,6 +487,10 @@ func cooldownRows(item Item) []CooldownRow {
 // are registered. Managed updates recreate the container regularly, and
 // without this a rate-limited account would be retried immediately on boot.
 func (m *Manager) restoreCooldowns(ctx context.Context) {
+	m.restoreCooldownsAt(ctx, time.Now().UTC())
+}
+
+func (m *Manager) restoreCooldownsAt(ctx context.Context, now time.Time) {
 	rows, err := m.poolState.LoadCooldowns(ctx)
 	if err != nil {
 		log.Printf("restore cooldowns: %v", err)
@@ -491,13 +508,14 @@ func (m *Manager) restoreCooldowns(ctx context.Context) {
 			if level > item.BackoffLevel {
 				item.BackoffLevel = level
 			}
+			until := clampRestoredCooldown(row.DownUntil, row.Kind, now)
 			if source == accounts.CooldownSourceGateway {
-				item.GatewayDownUntil = row.DownUntil
+				item.GatewayDownUntil = until
 				if row.Kind != "" {
 					item.GatewayKind = row.Kind
 				}
 			} else {
-				item.UpstreamDownUntil = row.DownUntil
+				item.UpstreamDownUntil = until
 				if row.Kind != "" {
 					item.UpstreamKind = row.Kind
 				}
@@ -510,16 +528,21 @@ func (m *Manager) restoreCooldowns(ctx context.Context) {
 			// that a later account-wide failure starts at the model's
 			// level instead of 0. The account-wide BackoffLevel is
 			// restored exclusively from the account-wide row above.
+			kind := row.ModelKind
+			if strings.TrimSpace(kind) == "" {
+				kind = row.Kind
+			}
+			until := clampRestoredCooldown(row.DownUntil, kind, now)
 			if source == accounts.CooldownSourceGateway {
 				if item.ModelGatewayDownUntil == nil {
 					item.ModelGatewayDownUntil = map[string]time.Time{}
 				}
-				item.ModelGatewayDownUntil[row.Model] = row.DownUntil
+				item.ModelGatewayDownUntil[row.Model] = until
 			} else {
 				if item.ModelUpstreamDownUntil == nil {
 					item.ModelUpstreamDownUntil = map[string]time.Time{}
 				}
-				item.ModelUpstreamDownUntil[row.Model] = row.DownUntil
+				item.ModelUpstreamDownUntil[row.Model] = until
 			}
 			if item.ModelDownUntil == nil {
 				item.ModelDownUntil = map[string]time.Time{}
@@ -555,6 +578,20 @@ func (m *Manager) restoreCooldowns(ctx context.Context) {
 	if restored > 0 {
 		log.Printf("restored %d cooldown(s) from SQLite", restored)
 	}
+}
+
+// clampRestoredCooldown bounds a restored rate_limit deadline to the same
+// maximum used for a fresh rate-limit classification. Other kinds keep their
+// persisted semantics (quota may legitimately wait until the next window).
+func clampRestoredCooldown(until time.Time, kind string, now time.Time) time.Time {
+	if !strings.EqualFold(strings.TrimSpace(kind), accounts.KindRateLimit) {
+		return until
+	}
+	limit := now.Add(accounts.MaxRateLimitCooldown)
+	if until.After(limit) {
+		return limit
+	}
+	return until
 }
 
 func laterCooldownTime(a, b time.Time) time.Time {
@@ -757,6 +794,10 @@ func (m *Manager) TestCheckinOptedIn(ctx context.Context, now time.Time, schedul
 
 func (m *Manager) TestRestoreCooldowns(ctx context.Context) {
 	m.restoreCooldowns(ctx)
+}
+
+func (m *Manager) TestRestoreCooldownsAt(ctx context.Context, now time.Time) {
+	m.restoreCooldownsAt(ctx, now)
 }
 
 func (m *Manager) TestStartAccount(ctx context.Context, account Account) error {

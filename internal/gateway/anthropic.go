@@ -181,6 +181,7 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 		execution.ToolNames,
 		upstream.NativeAnthropic,
 		upstream.StreamFormat,
+		upstream.UsageSource,
 	)
 	status := streamLogStatus(relayErr, stats.SawDone, r.Context().Err() != nil)
 	h.recordStreamDiagnostic(execution.RequestID, upstream.Response, execution.Started, stats, relayErr, r.Context().Err())

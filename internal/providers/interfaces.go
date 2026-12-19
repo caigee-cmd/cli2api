@@ -436,6 +436,11 @@ type Adapter struct {
 	// StreamFormat declares the SSE dialect ChatStream returns (see
 	// StreamFormat* constants). Empty means chat-completions deltas.
 	StreamFormat string
+	// LocalUsageEstimate marks an adapter whose OpenAI SSE usage frames may
+	// contain locally estimated counts. Frames that omit source stay sourceless
+	// instead of being labeled upstream; stated upstream counts should carry an
+	// explicit source.
+	LocalUsageEstimate bool
 	// UpstreamDialect is the wire this adapter speaks. Empty defaults to
 	// DialectPrivate (always rebuild via ChatRequest).
 	UpstreamDialect UpstreamDialect
@@ -470,6 +475,16 @@ func (a Adapter) Dialect() UpstreamDialect {
 		return DialectPrivate
 	}
 	return a.UpstreamDialect
+}
+
+// DefaultStreamUsageSource is the source label for an OpenAI SSE usage frame
+// that carries token accounting but omits source. Locally estimating adapters
+// keep it empty so estimated counts retain their sourceless semantics.
+func (a Adapter) DefaultStreamUsageSource() string {
+	if a.LocalUsageEstimate {
+		return ""
+	}
+	return "upstream"
 }
 
 // AllowsNativeEntry reports whether this adapter may passthrough the given

@@ -82,6 +82,14 @@ func firstInt(values ...*int) *int {
 
 // ParseUsageLine extracts token usage from an OpenAI chat SSE data line.
 func ParseUsageLine(line string) (RelayStats, bool) {
+	return ParseUsageLineWithSource(line, "")
+}
+
+// ParseUsageLineWithSource is ParseUsageLine plus a default source for usage
+// frames that carry token accounting but omit source. An explicit source always
+// wins; empty usage objects stay sourceless so estimation paths keep their
+// existing semantics.
+func ParseUsageLineWithSource(line, defaultSource string) (RelayStats, bool) {
 	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 	if payload == "" || payload == "[DONE]" {
 		return RelayStats{}, false
@@ -132,6 +140,12 @@ func ParseUsageLine(line string) (RelayStats, bool) {
 	cacheWrite := firstInt(parsed.Usage.CacheWriteTokens, parsed.Usage.CacheCreationInputTokens, parsed.Usage.InputDetails.CacheWriteTokens)
 	cachedTokens := firstInt(parsed.Usage.PromptDetails.CachedTokens, parsed.Usage.InputDetails.CachedTokens, cacheRead)
 	source := strings.TrimSpace(parsed.Usage.Source)
+	hasUsage := parsed.Usage.PromptTokens != nil || parsed.Usage.CompletionTokens != nil ||
+		cacheRead != nil || cacheWrite != nil || cachedTokens != nil ||
+		parsed.Usage.OutputDetails.ReasoningTokens != nil || credits != nil
+	if source == "" && hasUsage {
+		source = strings.TrimSpace(defaultSource)
+	}
 	return RelayStats{
 		PromptTokens:     parsed.Usage.PromptTokens,
 		CompletionTokens: parsed.Usage.CompletionTokens,

@@ -112,8 +112,11 @@ type StreamResult struct {
 	// PoolAccountID is the pool routing key for AccountID. A worker may
 	// rewrite the response account label, but session affinity and cooldown
 	// bookkeeping must always address the pool item.
-	PoolAccountID  string
-	Provider       string
+	PoolAccountID string
+	Provider      string
+	// UsageSource labels streamed usage frames that carry accounting but omit
+	// source. Empty preserves sourceless (e.g. locally estimated) usage.
+	UsageSource    string
 	AttemptCount   int
 	TTFBMs         int
 	Routing        string
@@ -1748,7 +1751,8 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 		}
 		release := func() { e.releaseInFlight(loop.requestID, poolID) }
 		if isInProcessItem(item) || e.qoderDirect(item) {
-			result, classified, err := e.chatInProcessNonStreamAttempt(ctx, item, loop.dispatchRequest(item, req), i)
+			failedOver := false
+			result, _, err := e.chatInProcessNonStreamAttempt(ctx, item, loop.dispatchRequest(item, req), i, loop.canFailover, &failedOver)
 			if err == nil {
 				result.AttemptCount = i + 1
 				e.observeRouting(&loop.routing, poolID)
@@ -1764,7 +1768,7 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 				release()
 				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
 			}
-			if loop.canFailover(classified) {
+			if failedOver {
 				release()
 				loop.failover(e, item)
 				continue
@@ -1954,7 +1958,7 @@ func sanitizeForItem(item Item, req translate.ChatRequest) translate.ChatRequest
 	return req
 }
 
-func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, attemptIndex int) (out ChatResult, class Classified, returnErr error) {
+func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, attemptIndex int, canFailover func(Classified) bool, failedOver *bool) (out ChatResult, class Classified, returnErr error) {
 	// A provider adapter is third-party-facing code. A panic there must become
 	// one failed account attempt, not a broken HTTP handler that the client
 	// experiences as a silent hang. The route loop can then fail over to the
@@ -1969,6 +1973,9 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 			}
 			returnErr = NewExecutionError(class, fmt.Errorf("provider %s panic: %v", item.Provider, recovered))
 			out = ChatResult{AccountID: item.ID, Provider: item.Provider}
+			if canFailover != nil && canFailover(class) && failedOver != nil {
+				*failedOver = true
+			}
 		}
 	}()
 	adapter, _ := e.Providers.Get(itemProvider(item))
@@ -2038,6 +2045,12 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 	}
 	if err != nil {
 		if requestContextDone(ctx, err) {
+			classified := ClassifyError(err)
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+				Status: accounts.AttemptStatusError, ErrorKind: classified.Kind,
+				ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+			})
 			return ChatResult{AccountID: item.ID, Provider: item.Provider}, Classified{Kind: accounts.KindCanceled, Message: err.Error()}, err
 		}
 		classified := e.classifyInProcessError(err)
@@ -2056,8 +2069,11 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 		}
 		e.markClassified(item.ID, classified, req.Model)
 		status := accounts.AttemptStatusError
-		if classified.Failover {
+		if canFailover != nil && canFailover(classified) {
 			status = accounts.AttemptStatusFailover
+			if failedOver != nil {
+				*failedOver = true
+			}
 		}
 		e.recordAttempt(ctx, accounts.RequestAttempt{
 			AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
@@ -2103,7 +2119,7 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 	}, Classified{}, nil
 }
 
-func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, native *translate.NativeResponsesRequest, attemptIndex int, nativeMode nativeResponsesMode) (out StreamResult, class Classified, returnErr error) {
+func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, native *translate.NativeResponsesRequest, attemptIndex int, nativeMode nativeResponsesMode, canFailover func(Classified) bool, failedOver *bool) (out StreamResult, class Classified, returnErr error) {
 	// Keep a provider panic inside one attempt so it is classified and failed
 	// over instead of escaping the handler mid-stream.
 	defer func() {
@@ -2119,6 +2135,9 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 				_ = out.Response.Body.Close()
 			}
 			out = StreamResult{AccountID: item.ID, Provider: item.Provider}
+			if canFailover != nil && canFailover(class) && failedOver != nil {
+				*failedOver = true
+			}
 		}
 	}()
 	adapter, ok := e.Providers.Get(itemProvider(item))
@@ -2251,8 +2270,11 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 		}
 		e.markClassified(item.ID, classified, req.Model)
 		status := accounts.AttemptStatusError
-		if classified.Failover {
+		if canFailover != nil && canFailover(classified) {
 			status = accounts.AttemptStatusFailover
+			if failedOver != nil {
+				*failedOver = true
+			}
 		}
 		e.recordAttempt(ctx, accounts.RequestAttempt{
 			AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
@@ -2285,8 +2307,11 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 			e.markClassified(item.ID, classified, req.Model)
 		}
 		status := accounts.AttemptStatusError
-		if classified.Failover {
+		if canFailover != nil && canFailover(classified) {
 			status = accounts.AttemptStatusFailover
+			if failedOver != nil {
+				*failedOver = true
+			}
 		}
 		e.recordAttempt(ctx, accounts.RequestAttempt{
 			AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
@@ -2314,7 +2339,8 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 	}
 	return StreamResult{
 		Response: resp, AccountID: item.ID, PoolAccountID: item.ID, Provider: item.Provider,
-		TTFBMs: ttfb, ReasoningLevel: resolved.ReasoningLevel,
+		UsageSource: adapter.DefaultStreamUsageSource(),
+		TTFBMs:      ttfb, ReasoningLevel: resolved.ReasoningLevel,
 		NativeResponses: nativeResponses, NativeAnthropic: nativeAnthropic,
 		StreamFormat: streamFormat,
 	}, Classified{}, nil
@@ -2672,7 +2698,8 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 		}
 		release := func() { e.releaseInFlight(loop.requestID, poolID) }
 		if isInProcessItem(item) || e.qoderDirect(item) {
-			result, classified, err := e.chatInProcessStreamAttempt(ctx, item, loop.dispatchRequest(item, req), native, i, nativeMode)
+			failedOver := false
+			result, _, err := e.chatInProcessStreamAttempt(ctx, item, loop.dispatchRequest(item, req), native, i, nativeMode, loop.canFailover, &failedOver)
 
 			if err == nil {
 				result.AttemptCount = i + 1
@@ -2692,7 +2719,7 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 				release()
 				return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
 			}
-			if loop.canFailover(classified) {
+			if failedOver {
 				if streamHeadersCommitted(ctx) {
 					// Heartbeat already flushed 200 to the client; a fresh
 					// account attempt would be a from-scratch retry on a
@@ -2871,6 +2898,7 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			AccountID:      item.ID,
 			PoolAccountID:  poolID,
 			Provider:       loop.resultProvider(item),
+			UsageSource:    "upstream",
 			AttemptCount:   i + 1,
 			TTFBMs:         ttfb,
 			ReasoningLevel: resolved,

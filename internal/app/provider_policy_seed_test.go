@@ -89,3 +89,37 @@ func TestAppStartupRestoresDistinctAccountProxies(t *testing.T) {
 		t.Fatalf("effective override proxy = %q", otherEffective.ProxyURL)
 	}
 }
+
+func TestAppStartupReconcilesAbandonedRequestLogs(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := sqlstore.OpenStore(filepath.Join(dataDir, "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now().UTC().Add(-time.Hour)
+	if err := store.InsertRequestLog(ctx, accounts.RequestLog{
+		ID: "req_abandoned", CreatedAt: started, Stream: true,
+		Status: accounts.RequestStatusStreaming, RequestedModel: "deepseek-v4.1-flash",
+	}); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	a := app.New(config.Config{ProxyAPIKey: "key", QoderHome: t.TempDir(), DataDir: dataDir, RuntimeDir: t.TempDir()})
+	defer a.Close()
+
+	row, err := a.Recorder.Store().GetRequestLog(ctx, "req_abandoned")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Status != accounts.RequestStatusError ||
+		row.ErrorKind != accounts.KindUnavailable ||
+		row.ErrorCode != accounts.RequestErrorCodeGatewayRestart ||
+		row.FinishedAt == nil {
+		t.Fatalf("abandoned row not reconciled on startup: %+v", row)
+	}
+}

@@ -8,10 +8,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
-const maxRetryAfter = 10 * time.Minute
+const maxRetryAfter = accounts.MaxRateLimitCooldown
 const minRateLimitCooldown = 30 * time.Second
 const maxQuotaRetryAfter = 24 * time.Hour
 

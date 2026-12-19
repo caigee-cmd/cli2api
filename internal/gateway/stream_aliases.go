@@ -40,6 +40,10 @@ func ParseStreamUsageLine(line string) (StreamRelayStats, bool) {
 	return stream.ParseUsageLine(line)
 }
 
+func parseStreamUsageLineWithSource(line, defaultSource string) (StreamRelayStats, bool) {
+	return stream.ParseUsageLineWithSource(line, defaultSource)
+}
+
 func newStreamWriteError(err error) *StreamRelayWriteError {
 	return stream.NewWriteError(err)
 }

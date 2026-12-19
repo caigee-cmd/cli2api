@@ -15,7 +15,7 @@ func TestRelayAnthropicClientStreamOpenAIToAnthropicSingleHop(t *testing.T) {
 		"data: [DONE]\n\n"
 
 	var out strings.Builder
-	stats, err := relayAnthropicClientStream(&out, strings.NewReader(input), "req_hop", "m", nil, false, "")
+	stats, err := relayAnthropicClientStream(&out, strings.NewReader(input), "req_hop", "m", nil, false, "", "")
 	if err != nil {
 		t.Fatalf("relay: %v stats=%+v", err, stats)
 	}
@@ -42,7 +42,7 @@ func TestRelayAnthropicClientStreamPassthroughUsesNative(t *testing.T) {
 		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 
 	var out strings.Builder
-	stats, err := relayAnthropicClientStream(&out, strings.NewReader(input), "req", "m", nil, false, translate.StreamFormatAnthropic)
+	stats, err := relayAnthropicClientStream(&out, strings.NewReader(input), "req", "m", nil, false, translate.StreamFormatAnthropic, "")
 	if err != nil {
 		t.Fatalf("relay: %v", err)
 	}

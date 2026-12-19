@@ -203,7 +203,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 		// observe the terminal event for usage/finish accounting.
 		stats, relayErr = RelayNativeResponsesStream(writer, upstream.Response.Body, execution.ResponseToolNames)
 	} else {
-		stats, relayErr = RelayResponsesStream(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.ResponseToolNames)
+		stats, relayErr = relayResponsesStreamWithSource(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.ResponseToolNames, upstream.UsageSource)
 	}
 	completed := stats.SawDone || stats.FinishReason != ""
 	status := streamLogStatus(relayErr, completed, r.Context().Err() != nil)
