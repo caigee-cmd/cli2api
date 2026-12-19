@@ -187,12 +187,8 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			// executor's attempt loop never saw it. Feed the classified state
 			// back into the pool so the next request can route around a
 			// quota-exhausted account. Use req.Model (prefix-stripped by
-			// resolveProviderFilter) so the cooldown key matches the key
-			// PickRoute uses; publicModel may still carry "qoder/" and would
-			// write a cooldown that routing never hits.
-			if r.Context().Err() == nil && !errors.Is(relayErr, context.Canceled) && !errors.Is(relayErr, context.DeadlineExceeded) && !IsStreamClientDisconnect(relayErr) {
-				h.Executor.ObserveStreamFailure(r.Context(), req, firstNonEmpty(upstream.PoolAccountID, upstream.AccountID), relayErr, req.Model)
-			}
+			// resolveProviderFilter) so the cooldown key matches PickRoute.
+			h.observeCompatibilityStreamFailure(r, execution, upstream, relayErr)
 			// RelayOpenAIStream already wrote a structured SSE error for an
 			// upstream read failure. Close the OpenAI stream with its normal
 			// terminal frame instead of aborting the handler: a dropped chunked
