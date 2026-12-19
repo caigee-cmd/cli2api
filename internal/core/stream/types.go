@@ -23,6 +23,14 @@ func (w FlushWriter) Write(data []byte) (int, error) {
 	return n, err
 }
 
+// Flush implements http.Flusher so terminal SSE frames written through a
+// FlushWriter can still force a final flush after an error event.
+func (w FlushWriter) Flush() {
+	if w.F != nil {
+		w.F.Flush()
+	}
+}
+
 // RelayStats is accounting observed while relaying an upstream SSE body.
 type RelayStats struct {
 	PromptTokens     *int

@@ -711,6 +711,49 @@ func TestChatStreamProxyStopsFailoverAfterHeadersCommitted(t *testing.T) {
 	}
 }
 
+// If headers commit while the failing first attempt is still in flight, both
+// the continue-site guard and the post-pick re-check must keep account B idle,
+// and the route hint must stay frozen on A.
+func TestChatStreamProxyFreezesHintWhenCommitDuringFirstAttempt(t *testing.T) {
+	var aHits, bHits atomic.Int32
+	hint := &StreamRouteHint{}
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aHits.Add(1)
+		hint.Set("a", "qoder")
+		hint.MarkHeadersCommitted()
+		http.Error(w, `{"error":{"message":"upstream boom"}}`, http.StatusBadGateway)
+	}))
+	defer a.Close()
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bHits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer b.Close()
+
+	pool := NewPool([]string{a.URL, b.URL}, []string{"a", "b"})
+	ex := NewChatExecutor(pool, "")
+	ex.HTTPClient = a.Client()
+	ctx := WithStreamRouteHint(context.Background(), hint)
+
+	_, err := ex.ChatStreamProxy(ctx, translate.ChatRequest{
+		Model:    "minimax-m3",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "a", "")
+	if err == nil {
+		t.Fatal("expected error when headers commit during the first attempt")
+	}
+	if aHits.Load() != 1 || bHits.Load() != 0 {
+		t.Fatalf("aHits=%d bHits=%d: must not start B after headers commit", aHits.Load(), bHits.Load())
+	}
+	accountID, provider := hint.Get()
+	if accountID != "a" || provider != "qoder" {
+		t.Fatalf("hint = %s/%s after freeze; want a/qoder", accountID, provider)
+	}
+}
+
 // The worker turns an upstream failure before the first token into a structured
 // SSE error event. That event arrives before anything reaches the client, so it
 // must trigger a retry on another account instead of ending the stream.

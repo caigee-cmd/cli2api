@@ -303,12 +303,48 @@ func writeSSEEvent(writer io.Writer, event string, payload any) error {
 
 func writeAnthropicStreamError(writer io.Writer, err error) error {
 	classified := ClassifyAPIError(err)
-	return writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]string{"type": anthropicErrorType(classified.Kind), "message": classified.Message}})
+	if err := writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]string{"type": anthropicErrorType(classified.Kind), "message": classified.Message}}); err != nil {
+		return err
+	}
+	// Clients and proxies that treat message_stop as the stream end hang if we
+	// only emit the error event after an early-commit heartbeat or mid-relay
+	// failure (mirrors OpenAI's error + [DONE] close).
+	if err := writeSSEEvent(writer, "message_stop", map[string]string{"type": "message_stop"}); err != nil {
+		return err
+	}
+	flushStreamWriter(writer)
+	return nil
 }
 
 func writeResponsesStreamError(writer io.Writer, err error) error {
 	classified := ClassifyAPIError(err)
-	return writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]any{"type": classified.Type, "code": classified.Code, "message": classified.Message}})
+	if err := writeSSEEvent(writer, "error", map[string]any{"type": "error", "error": map[string]any{"type": classified.Type, "code": classified.Code, "message": classified.Message}}); err != nil {
+		return err
+	}
+	// Responses streams terminate on response.failed / completed / incomplete.
+	// Without response.failed after a committed error, clients wait forever.
+	code := firstNonEmpty(classified.Code, "upstream_error")
+	message := firstNonEmpty(classified.Message, code)
+	if err := writeSSEEvent(writer, "response.failed", map[string]any{
+		"type": "response.failed",
+		"response": map[string]any{
+			"status": "failed",
+			"error": map[string]any{
+				"code":    code,
+				"message": message,
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	flushStreamWriter(writer)
+	return nil
+}
+
+func flushStreamWriter(writer io.Writer) {
+	if flusher, ok := writer.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
 
 type streamedChatOutput struct {

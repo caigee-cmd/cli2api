@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -330,6 +332,71 @@ func TestRefreshReplacesExpiredAccessToken(t *testing.T) {
 	}
 	if credential.AccessToken != "access-2" || credential.RefreshToken != "refresh-1" {
 		t.Fatalf("credential %+v", credential)
+	}
+}
+
+func TestRefreshSingleFlightCoalescesConcurrentCallers(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/auth/refresh" {
+			http.NotFound(w, r)
+			return
+		}
+		if hits.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "access-shared",
+			"refresh_token": "refresh-2",
+			"expires_in":    1800,
+		})
+	}))
+	defer server.Close()
+
+	raw, _ := (Credential{
+		AccessToken:  "access-old",
+		RefreshToken: "refresh-1",
+		ExpiresAt:    time.Now().Add(-time.Minute),
+		DeviceID:     "device-1",
+	}).Encode()
+	store := &memoryStore{
+		accounts:    map[string]accounts.Account{"acc": {}},
+		credentials: map[string][]byte{"acc": raw},
+	}
+	client := NewClient(store)
+	client.apiBase = server.URL
+	client.http = server.Client()
+
+	var wg sync.WaitGroup
+	results := make([]Credential, 2)
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = client.credential(context.Background(), "acc")
+		}(i)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not start")
+	}
+	close(release)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d: %v", i, err)
+		}
+		if results[i].AccessToken != "access-shared" || results[i].RefreshToken != "refresh-2" {
+			t.Fatalf("caller %d credential %+v", i, results[i])
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("refresh hits=%d, want 1 singleflight exchange", hits.Load())
 	}
 }
 

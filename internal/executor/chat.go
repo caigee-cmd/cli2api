@@ -853,7 +853,12 @@ func (e ChatExecutor) ObserveStreamFailure(ctx context.Context, req translate.Ch
 // errEmptyStream means the upstream answered 200 and then closed the body
 // before sending a single SSE line. Historically quota-exhausted accounts did
 // this and the executor recorded it as a success.
-var errEmptyStream = errors.New("upstream answered 200 but the stream was empty before the first event")
+var (
+	errEmptyStream = errors.New("upstream answered 200 but the stream was empty before the first event")
+	// errStreamHeadersCommitted is returned when a failover hop would start
+	// after the gateway already flushed SSE headers for a prior attempt.
+	errStreamHeadersCommitted = errors.New("stream headers already committed; refusing further failover")
+)
 
 // replayReadCloser replays the bytes consumed by the probe and then continues
 // reading from the live upstream body.
@@ -2543,6 +2548,15 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			return StreamResult{}, pickErr
 		}
 		noteStreamRoute(ctx, item.ID, loop.resultProvider(item))
+		// Re-check after pick: the heartbeat can MarkHeadersCommitted in the
+		// window between a prior failover continue and this new attempt. Starting
+		// account B under account A's already-flushed headers is forbidden.
+		if i > 0 && streamHeadersCommitted(ctx) {
+			if loop.lastErr != nil {
+				return StreamResult{AttemptCount: i, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
+			}
+			return StreamResult{AttemptCount: i, AccountID: item.ID, Provider: loop.resultProvider(item)}, errStreamHeadersCommitted
+		}
 		poolID := item.ID
 		if !e.acquireInFlight(loop.requestID, poolID) {
 			loop.exclude(item)

@@ -35,15 +35,28 @@ type Client struct {
 	pending  map[string]*loginPending
 	mu       sync.Mutex
 	catalogs catalogCache
+	// refreshFlights singleflights token refresh by account. milq may rotate
+	// the refresh token; concurrent exchanges with the same token can
+	// auth-kill the account the same way WorkBuddy / QwenWork already guard
+	// against. Named apart from the refresh() method on Client.
+	refreshFlights map[string]*refreshCall
+}
+
+// refreshCall shares one refresh round-trip across concurrent callers.
+type refreshCall struct {
+	done chan struct{}
+	cred Credential
+	err  error
 }
 
 func NewClient(store Store) *Client {
 	return &Client{
-		store:    store,
-		http:     providers.NewHTTPClient(30 * time.Second),
-		apiBase:  APIBase,
-		chatBase: ChatBase,
-		pending:  map[string]*loginPending{},
+		store:          store,
+		http:           providers.NewHTTPClient(30 * time.Second),
+		apiBase:        APIBase,
+		chatBase:       ChatBase,
+		pending:        map[string]*loginPending{},
+		refreshFlights: map[string]*refreshCall{},
 	}
 }
 
@@ -112,11 +125,7 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
-	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
-	if err != nil {
-		return Credential{}, err
-	}
-	credential, err := DecodeCredential(payload)
+	credential, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
 	}
@@ -126,16 +135,65 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	if !credential.NeedsRefresh(time.Now()) {
 		return credential, nil
 	}
+	return c.singleFlightRefresh(ctx, accountID, credential)
+}
+
+func (c *Client) loadCredential(ctx context.Context, accountID string) (Credential, error) {
+	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
+	if err != nil {
+		return Credential{}, err
+	}
+	return DecodeCredential(payload)
+}
+
+// singleFlightRefresh runs at most one refresh per account. The leader
+// re-reads the store first so a waiter that loaded the old refresh token does
+// not replay a consumed one. The exchange uses a detached timeout so one
+// cancelled caller cannot fail waiters or drop the rotated pair before save.
+func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+	c.mu.Lock()
+	if call, ok := c.refreshFlights[accountID]; ok {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.cred, call.err
+		case <-ctx.Done():
+			return credential, ctx.Err()
+		}
+	}
+	call := &refreshCall{done: make(chan struct{})}
+	c.refreshFlights[accountID] = call
+	c.mu.Unlock()
+
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	refreshed, err := c.refreshIfNeeded(refreshCtx, accountID, credential)
+	cancel()
+	call.cred, call.err = refreshed, err
+	close(call.done)
+	c.mu.Lock()
+	delete(c.refreshFlights, accountID)
+	c.mu.Unlock()
+	return refreshed, err
+}
+
+func (c *Client) refreshIfNeeded(ctx context.Context, accountID string, credential Credential) (Credential, error) {
+	stored, err := c.loadCredential(ctx, accountID)
+	if err != nil {
+		return credential, err
+	}
+	if stored.RefreshToken != credential.RefreshToken || !stored.NeedsRefresh(time.Now()) {
+		return stored, nil
+	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
-		return Credential{}, err
+		return credential, err
 	}
-	refreshed, err := c.refresh(ctx, client, credential)
+	refreshed, err := c.refresh(ctx, client, stored)
 	if err != nil {
-		return Credential{}, err
+		return credential, err
 	}
 	if err := c.saveCredential(ctx, accountID, refreshed); err != nil {
-		return Credential{}, err
+		return credential, err
 	}
 	return refreshed, nil
 }

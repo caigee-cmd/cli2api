@@ -29,9 +29,15 @@ func (h *StreamRouteHint) Set(accountID, provider string) {
 		return
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	// Once the gateway has flushed SSE headers, the account identity on the
+	// wire is fixed. Later failover picks must not rewrite the hint or the
+	// client would see account B under account A's committed headers.
+	if h.headersCommitted {
+		return
+	}
 	h.accountID = accountID
 	h.provider = provider
-	h.mu.Unlock()
 }
 
 func (h *StreamRouteHint) Get() (accountID, provider string) {
