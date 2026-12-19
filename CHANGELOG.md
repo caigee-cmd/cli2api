@@ -3,10 +3,11 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
-## 0.8.19 - 2026-12-18
+## 0.8.19 - 2026-12-19
 
 ### English
 
+- Overnight availability windows now keep the early-morning hours on the weekday that started the shift (for example Fri 22:00–Sat 06:00 still follows Friday), and accounts waiting for their window no longer count as “Needs attention.”
 - Codex requests present the official stable CLI identity, `codex_cli_rs/0.179.0`.
 - Preserve prompt-cache usage readings and stable OpenCode conversation sessions so cache-hit counts and account affinity survive long sessions.
 - Add GET /ready (SQLite readiness plus draining state), keep GET /health liveness-only, and drain in-flight streams for CLI2API_SHUTDOWN_TIMEOUT (default 5m).
@@ -19,6 +20,7 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### 中文
 
+- 跨午夜可用时段的凌晨段归入开窗那天的星期（例如周五 22:00–周六 06:00 仍按周五判断）；未到开启时间的账号不再计入「需要关注」。
 - Codex 请求使用官方稳定版 CLI 身份 `codex_cli_rs/0.179.0`。
 - 保留 prompt 缓存用量读数与稳定的 OpenCode 会话，让长会话中的缓存命中统计与账号粘性不丢失。
 - 新增 GET /ready（检查 SQLite 与排空状态），GET /health 仅表示存活；SIGTERM 后按 CLI2API_SHUTDOWN_TIMEOUT（默认 5 分钟）排空在途流。
