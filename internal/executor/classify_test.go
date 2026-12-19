@@ -285,6 +285,16 @@ func TestClassifyErrorKeepsExecutionErrorClassification(t *testing.T) {
 	}
 }
 
+func TestClassifyErrorUnsupportedIsNotAccountFailure(t *testing.T) {
+	got := ClassifyError(providers.ErrUnsupported)
+	if got.Kind != KindInvalidRequest || got.Failover || got.Cooldown != 0 || got.Status != 400 {
+		t.Fatalf("ErrUnsupported classified as account failure: %+v", got)
+	}
+	if got.Code != "unsupported" {
+		t.Fatalf("code=%q", got.Code)
+	}
+}
+
 func TestStreamReadErrorClassifiesProviderOnce(test *testing.T) {
 	original := &providers.Error{Kind: KindQuota, Status: 429, Code: "quota_exhausted", Message: "quota exhausted"}
 	wrapped := fmt.Errorf("Connect trailer: %w", original)

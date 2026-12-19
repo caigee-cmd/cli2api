@@ -144,6 +144,16 @@ func classifyErrorRaw(err error) Classified {
 			Code: "request_canceled", Message: err.Error(),
 		}
 	}
+	if errors.Is(err, providers.ErrUnsupported) {
+		// Capability gap on this adapter/path — not account health. Match the
+		// stream special-case: no cooldown, no failover stampede.
+		return Classified{
+			Kind: accounts.KindInvalidRequest, Status: http.StatusBadRequest,
+			Failover: false, Cooldown: 0, RetryAfter: 0,
+			Code: "unsupported", Message: err.Error(),
+			Source: CooldownSourceGateway,
+		}
+	}
 	if isTransportFailure(err) {
 		// The request never reached one upstream: a dial, TLS handshake, or
 		// reset failure says nothing about that account's credential, quota,
