@@ -484,6 +484,35 @@ func (o *streamedChatOutput) calls() []proxyToolCall {
 	return calls
 }
 
+// hasIncompleteTools mirrors openAIToolNormalizer: finish_reason without [DONE]
+// must not salvage a turn whose tool arguments would only normalize by inventing.
+func (o *streamedChatOutput) hasIncompleteTools() bool {
+	named := 0
+	unfinished := false
+	for _, call := range o.toolCalls {
+		if call == nil {
+			continue
+		}
+		if call.Name == "" {
+			if strings.TrimSpace(call.Arguments) != "" || call.ID != "" {
+				return true
+			}
+			continue
+		}
+		named++
+		if translate.ToolArgumentsUnfinished(call.Arguments) {
+			unfinished = true
+		}
+	}
+	switch o.finishReason {
+	case "tool_calls", "function_call":
+		if named == 0 {
+			return true
+		}
+	}
+	return unfinished
+}
+
 func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedChatOutput) error) (StreamRelayStats, streamedChatOutput, error) {
 	var stats StreamRelayStats
 	var output streamedChatOutput
@@ -542,9 +571,10 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 	if !sawDone {
 		// Several OpenAI-compatible gateways close the connection after the
 		// finish_reason frame without writing [DONE]. Once a finish reason is
-		// present the turn is structurally complete; treating the missing marker
-		// as a truncated stream turns a successful answer into a retryable error.
-		if output.finishReason == "" {
+		// present and tool arguments are complete enough, the turn is
+		// structurally salvageable; unfinished tool args stay incomplete so
+		// converters do not invent a successful tool_use / function_call turn.
+		if output.finishReason == "" || output.hasIncompleteTools() {
 			return stats, output, executor.StreamIncompleteError()
 		}
 	}

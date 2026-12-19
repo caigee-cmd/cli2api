@@ -72,6 +72,63 @@ func TestAnthropicStreamMatrix(t *testing.T) {
 	}
 }
 
+func TestCompatStreamIncompleteWhenToolArgsUnfinishedWithoutDone(t *testing.T) {
+	// Shared consumeOpenAIStream salvage path used by Anthropic + Responses hops.
+	input := openAIChunk(map[string]any{"tool_calls": []any{map[string]any{
+		"index": 0, "id": "call_1", "type": "function",
+		"function": map[string]any{"name": "run_command", "arguments": `{"cmd":"rm -rf /tmp/fo`},
+	}}}) + openAIFinishChunk("tool_calls")
+
+	var anth strings.Builder
+	if _, err := RelayAnthropicStream(&anth, strings.NewReader(input), "req_inc", "m"); err == nil {
+		t.Fatal("Anthropic hop: expected StreamIncompleteError for unfinished tool args without [DONE]")
+	}
+	var resp strings.Builder
+	if _, err := RelayResponsesStream(&resp, strings.NewReader(input), "req_inc", "m", nil); err == nil {
+		t.Fatal("Responses hop: expected StreamIncompleteError for unfinished tool args without [DONE]")
+	}
+}
+
+func TestCompatStreamSalvagesCompleteToolCallsWithoutDone(t *testing.T) {
+	input := openAIChunk(map[string]any{"tool_calls": []any{map[string]any{
+		"index": 0, "id": "call_1", "type": "function",
+		"function": map[string]any{"name": "read_file", "arguments": `{"path":"a.go"}`},
+	}}}) + openAIFinishChunk("tool_calls")
+
+	var anth strings.Builder
+	if _, err := RelayAnthropicStream(&anth, strings.NewReader(input), "req_ok", "m"); err != nil {
+		t.Fatalf("Anthropic hop salvage: %v", err)
+	}
+	var resp strings.Builder
+	if _, err := RelayResponsesStream(&resp, strings.NewReader(input), "req_ok", "m", nil); err != nil {
+		t.Fatalf("Responses hop salvage: %v", err)
+	}
+}
+
+func TestRelayAnthropicStreamIncompleteWhenToolArgsUnfinishedWithoutDone(t *testing.T) {
+	input := openAIChunk(map[string]any{"tool_calls": []any{map[string]any{
+		"index": 0, "id": "call_1", "type": "function",
+		"function": map[string]any{"name": "run_command", "arguments": `{"cmd":"rm -rf /tmp/fo`},
+	}}}) + openAIFinishChunk("tool_calls")
+	var out strings.Builder
+	_, err := RelayAnthropicStream(&out, strings.NewReader(input), "req_incomplete", "m")
+	if err == nil {
+		t.Fatal("expected StreamIncompleteError for unfinished tool args without [DONE]")
+	}
+}
+
+func TestRelayResponsesStreamIncompleteWhenToolArgsUnfinishedWithoutDone(t *testing.T) {
+	input := openAIChunk(map[string]any{"tool_calls": []any{map[string]any{
+		"index": 0, "id": "call_1", "type": "function",
+		"function": map[string]any{"name": "run_command", "arguments": `{"cmd":"rm -rf /tmp/fo`},
+	}}}) + openAIFinishChunk("tool_calls")
+	var out strings.Builder
+	_, err := RelayResponsesStream(&out, strings.NewReader(input), "req_incomplete", "m", nil)
+	if err == nil {
+		t.Fatal("expected StreamIncompleteError for unfinished tool args without [DONE]")
+	}
+}
+
 func parseAnthropicEvents(t *testing.T, raw string) []map[string]any {
 	t.Helper()
 	var events []map[string]any
