@@ -32,6 +32,11 @@ const (
 	imageDNSLookupLimit = 5 * time.Second
 )
 
+// imageLookupIPAddr resolves hostnames for dial/CONNECT checks. Tests replace it.
+var imageLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
 func imageFetchAllowsPrivateHosts() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(imageFetchAllowPrivateEnv))) {
 	case "1", "true", "yes", "on":
@@ -126,7 +131,7 @@ func checkImageHost(ctx context.Context, host string, allowPrivate bool) error {
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, imageDNSLookupLimit)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	addrs, err := imageLookupIPAddr(lookupCtx, host)
 	if err != nil || len(addrs) == 0 {
 		return fmt.Errorf("image host %s could not be resolved", host)
 	}
@@ -141,6 +146,22 @@ func checkImageHost(ctx context.Context, host string, allowPrivate bool) error {
 // checkImageDialAddress validates the concrete IP:port handed to the dialer.
 // The kernel-resolved address is what actually gets connected, so checking it
 // here closes the DNS-rebinding window between pre-flight lookup and dial.
+// allowImageDialTarget validates a dial address that may be either an IP or a
+// hostname. Hostnames are resolved and every answer must be public; the caller
+// still dials the original address (required for SOCKS/socks5h).
+func allowImageDialTarget(ctx context.Context, address string) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	host = strings.Trim(host, "[]")
+	if ip := net.ParseIP(host); ip != nil {
+		return checkImageDialAddress(address)
+	}
+	_, err = pickPublicImageIP(ctx, host)
+	return err
+}
+
 func checkImageDialAddress(address string) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -171,7 +192,7 @@ func pickPublicImageIP(ctx context.Context, host string) (net.IP, error) {
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, imageDNSLookupLimit)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	addrs, err := imageLookupIPAddr(lookupCtx, host)
 	if err != nil || len(addrs) == 0 {
 		return nil, fmt.Errorf("image host %s could not be resolved", host)
 	}
@@ -303,7 +324,9 @@ func imageFetchClient(ctx context.Context, base *http.Client, req *http.Request,
 	if !allowPrivate {
 		if prevDial != nil {
 			cloned.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-				if err := checkImageDialAddress(address); err != nil {
+				// SOCKS dialers receive hostnames; resolve+validate then dial the
+				// original address so socks5h can keep remote DNS.
+				if err := allowImageDialTarget(ctx, address); err != nil {
 					return nil, err
 				}
 				return prevDial(ctx, network, address)
@@ -311,6 +334,7 @@ func imageFetchClient(ctx context.Context, base *http.Client, req *http.Request,
 		} else {
 			dialer := &net.Dialer{Timeout: imageDialTimeout, KeepAlive: 30 * time.Second}
 			dialer.Control = func(_, address string, _ syscall.RawConn) error {
+				// Control runs after the dialer resolved the host to an IP.
 				return checkImageDialAddress(address)
 			}
 			cloned.DialContext = dialer.DialContext

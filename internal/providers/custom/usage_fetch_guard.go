@@ -98,7 +98,7 @@ func checkUsageHost(ctx context.Context, host string, allowPrivate bool) error {
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, usageDNSLookupLimit)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	addrs, err := usageLookupIPAddr(lookupCtx, host)
 	if err != nil || len(addrs) == 0 {
 		return fmt.Errorf("custom usage request url host %s could not be resolved", host)
 	}
@@ -108,6 +108,27 @@ func checkUsageHost(ctx context.Context, host string, allowPrivate bool) error {
 		}
 	}
 	return nil
+}
+
+// usageLookupIPAddr resolves hostnames for dial/CONNECT checks. Tests replace it.
+var usageLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+// allowUsageDialTarget validates a dial address that may be either an IP or a
+// hostname. Hostnames are resolved and every answer must pass usage public-IP
+// rules; the caller still dials the original address (SOCKS/socks5h).
+func allowUsageDialTarget(ctx context.Context, address string, allowPrivate bool) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	host = strings.Trim(host, "[]")
+	if ip := net.ParseIP(host); ip != nil {
+		return checkUsageDialAddress(address)
+	}
+	_, err = pickUsageDialIP(ctx, host, allowPrivate)
+	return err
 }
 
 func checkUsageDialAddress(address string) error {
@@ -146,7 +167,7 @@ func pickUsageDialIP(ctx context.Context, host string, allowPrivate bool) (net.I
 		}
 		lookupCtx, cancel := context.WithTimeout(ctx, usageDNSLookupLimit)
 		defer cancel()
-		addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+		addrs, err := usageLookupIPAddr(lookupCtx, host)
 		if err != nil || len(addrs) == 0 {
 			return nil, fmt.Errorf("custom usage request url host %s could not be resolved", host)
 		}
@@ -160,7 +181,7 @@ func pickUsageDialIP(ctx context.Context, host string, allowPrivate bool) (net.I
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, usageDNSLookupLimit)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	addrs, err := usageLookupIPAddr(lookupCtx, host)
 	if err != nil || len(addrs) == 0 {
 		return nil, fmt.Errorf("custom usage request url host %s could not be resolved", host)
 	}
@@ -283,7 +304,9 @@ func usageGuardedClient(ctx context.Context, base *http.Client, req *http.Reques
 	if !allowPrivate {
 		if prevDial != nil {
 			cloned.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-				if err := checkUsageDialAddress(address); err != nil {
+				// SOCKS dialers receive hostnames; resolve+validate then dial the
+				// original address so socks5h can keep remote DNS.
+				if err := allowUsageDialTarget(ctx, address, allowPrivate); err != nil {
 					return nil, err
 				}
 				return prevDial(ctx, network, address)
@@ -291,6 +314,7 @@ func usageGuardedClient(ctx context.Context, base *http.Client, req *http.Reques
 		} else {
 			dialer := &net.Dialer{Timeout: usageDialTimeout, KeepAlive: 30 * time.Second}
 			dialer.Control = func(_, address string, _ syscall.RawConn) error {
+				// Control runs after the dialer resolved the host to an IP.
 				return checkUsageDialAddress(address)
 			}
 			cloned.DialContext = dialer.DialContext
