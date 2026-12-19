@@ -9,6 +9,22 @@ import (
 	"testing"
 )
 
+func TestHealthPayloadHasStablePhase(t *testing.T) {
+	s := New(Server{Ready: func(ctx context.Context) error { return nil }})
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, `"ui-preview"`) {
+		t.Fatalf("liveness must not advertise ui-preview: %s", body)
+	}
+	if !strings.Contains(body, `"phase":"stable"`) {
+		t.Fatalf("expected phase=stable in %s", body)
+	}
+}
+
 func TestReadyProbeChecksDependency(t *testing.T) {
 	down := errors.New("sqlite down")
 	s := New(Server{Ready: func(ctx context.Context) error { return down }})

@@ -31,7 +31,7 @@ type HTTPStatusError struct {
 
 func (e HTTPStatusError) Error() string {
 	if e.Body != "" {
-		return fmt.Sprintf("worker %s status %d body=%q", e.Op, e.Status, e.Body)
+		return fmt.Sprintf("worker %s status %d body=%q", e.Op, e.Status, RedactUpstreamBody(e.Body, 256))
 	}
 	return fmt.Sprintf("worker %s status %d", e.Op, e.Status)
 }

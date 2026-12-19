@@ -254,7 +254,7 @@ func (m *Manager) logCatalogErr(item Item, err error) {
 	var statusErr providers.HTTPStatusError
 	switch {
 	case errors.As(err, &statusErr):
-		log.Printf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, statusErr.Body)
+		log.Printf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, providers.RedactUpstreamBody(statusErr.Body, 256))
 	case errors.As(err, &transport):
 		log.Printf("catalog refresh failed account=%s provider=%s stage=http: %v", item.ID, item.Provider, err)
 	default:
@@ -267,7 +267,7 @@ func (m *Manager) logCatalogRefresh(item Item, status int, rawBody string, err e
 	var statusErr providers.HTTPStatusError
 	switch {
 	case errors.As(err, &statusErr):
-		log.Printf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, statusErr.Body)
+		log.Printf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, providers.RedactUpstreamBody(statusErr.Body, 256))
 	case errors.As(err, &transport):
 		log.Printf("catalog refresh failed account=%s provider=%s stage=http: %v", item.ID, item.Provider, err)
 	case err != nil && status == 0:
@@ -275,10 +275,7 @@ func (m *Manager) logCatalogRefresh(item Item, status int, rawBody string, err e
 	case err != nil:
 		log.Printf("catalog refresh failed account=%s provider=%s stage=decode: %v", item.ID, item.Provider, err)
 	default:
-		snippet := strings.TrimSpace(rawBody)
-		if len(snippet) > 512 {
-			snippet = snippet[:512]
-		}
+		snippet := providers.RedactUpstreamBody(rawBody, 256)
 		log.Printf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, status, snippet)
 	}
 }

@@ -24,7 +24,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"service":                   "cli2api",
 		"providers":                 providerIDs(),
 		"cross_provider_model_pool": s.crossProviderOn(),
-		"phase":                     "ui-preview",
+		"phase":                     "stable",
 		"chat_url":                  endpoint.ChatCompletionsPath,
 		"time":                      time.Now().UTC().Format(time.RFC3339),
 		"version":                   buildinfo.Version,
