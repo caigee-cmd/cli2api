@@ -112,4 +112,15 @@ run('Asia/Shanghai timezone closes UTC noon for 09–18 window', () => {
   assert.equal(scheduleAvailableAt(weekdays, shanghaiNoon), true)
 })
 
+run('overnight weekday window continues past midnight', () => {
+  const night: AvailabilitySchedule = { start: '22:00', end: '06:00', days: '1,2,3,4,5' }
+  // Friday 2026-03-13
+  assert.equal(scheduleAvailableAt(night, atLocal(2026, 3, 13, 23, 0)), true)
+  // Saturday 03:00 continues Friday's shift
+  assert.equal(scheduleAvailableAt(night, atLocal(2026, 3, 14, 3, 0)), true)
+  assert.equal(scheduleAvailableAt(night, atLocal(2026, 3, 14, 12, 0)), false)
+  // Sunday 03:00 — Saturday was not an allowed start day
+  assert.equal(scheduleAvailableAt(night, atLocal(2026, 3, 15, 3, 0)), false)
+})
+
 console.log('schedule.test.ts passed')

@@ -341,7 +341,8 @@ export function AccountsPage() {
       const state = accountState(account)
       if (state === 'hot' || state === 'ready') counts.available += 1
       else if (state === 'disabled') counts.disabled += 1
-      if (account.enabled && state !== 'hot' && state !== 'ready') counts.attention += 1
+      // Outside the availability window is intentional scheduling, not a fault.
+      if (account.enabled && state !== 'hot' && state !== 'ready' && state !== 'scheduled') counts.attention += 1
     }
     return counts
   }, [displayRows])
@@ -363,7 +364,7 @@ export function AccountsPage() {
       const state = accountState(account)
       const matchesFilter = filter === 'all'
         || (filter === 'available' && (state === 'hot' || state === 'ready'))
-        || (filter === 'attention' && account.enabled && state !== 'hot' && state !== 'ready')
+        || (filter === 'attention' && account.enabled && state !== 'hot' && state !== 'ready' && state !== 'scheduled')
         || (filter === 'disabled' && state === 'disabled')
       if (!matchesFilter) return false
       if (providerFilter && String(account.provider || 'qoder').toLowerCase() !== providerFilter) return false

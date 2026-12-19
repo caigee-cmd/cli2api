@@ -101,13 +101,10 @@ func ScheduleAvailableAt(s AvailabilitySchedule, now time.Time) bool {
 		return true
 	}
 	local := scheduleNow(s.Timezone, now)
-	if !dayAllowed(s.Days, local.Weekday()) {
-		return false
-	}
 	start := strings.TrimSpace(s.Start)
 	end := strings.TrimSpace(s.End)
 	if start == "" && end == "" {
-		return true
+		return dayAllowed(s.Days, local.Weekday())
 	}
 	if start == "" || end == "" {
 		return true
@@ -118,13 +115,23 @@ func ScheduleAvailableAt(s AvailabilitySchedule, now time.Time) bool {
 		return true
 	}
 	if sm == em {
-		return true
+		return dayAllowed(s.Days, local.Weekday())
 	}
 	cur := local.Hour()*60 + local.Minute()
 	if sm < em {
-		return cur >= sm && cur < em
+		return dayAllowed(s.Days, local.Weekday()) && cur >= sm && cur < em
 	}
-	return cur >= sm || cur < em
+	// Overnight window: the evening leg belongs to today's weekday; the early
+	// morning leg continues yesterday's shift (Fri 22:00 → Sat 06:00 stays on
+	// Friday's allow-list). Checking only the calendar day would close Sat
+	// 03:00 even though it is still Friday night's window.
+	if cur >= sm {
+		return dayAllowed(s.Days, local.Weekday())
+	}
+	if cur < em {
+		return dayAllowed(s.Days, local.AddDate(0, 0, -1).Weekday())
+	}
+	return false
 }
 
 // ScheduleNextOpen returns the next open instant for the full schedule.

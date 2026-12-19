@@ -23,6 +23,15 @@ func fillAccountProxyView(view *AccountView, account Account) {
 	}
 }
 
+// accountScheduleOpen mirrors pool itemScheduleOpen so console ready matches
+// chat routing (outside the daily window is not ready).
+func accountScheduleOpen(account Account, now time.Time) bool {
+	return accounts.ScheduleAvailableAt(accounts.AvailabilitySchedule{
+		Start: account.AvailableStart, End: account.AvailableEnd,
+		Timezone: account.AvailableTimezone, Days: account.AvailableDays,
+	}, now)
+}
+
 // Process start/stop/sync helpers used by control.Accounts. Persistence and
 // enable/import order live in control; these methods only mutate processes and
 // the live pool. They do not own Manager.mu, persist channels, or SQLite writes
@@ -212,8 +221,9 @@ func (m *Manager) AccountView(ctx context.Context, id string) (AccountView, erro
 	}
 	view := AccountView{Account: account, Quota: account.Quota}
 	fillAccountProxyView(&view, account)
+	now := time.Now()
 	if item, ok := m.pool.ByID(account.ID); ok {
-		view.Ready = item.Ready == nil || *item.Ready
+		view.Ready = (item.Ready == nil || *item.Ready) && accountScheduleOpen(account, now)
 		view.Hot = item.Hot != nil && *item.Hot
 		view.InFlight = item.InFlight
 		if !item.InFlightSince.IsZero() {
@@ -222,7 +232,7 @@ func (m *Manager) AccountView(ctx context.Context, id string) (AccountView, erro
 		view.Restarts = item.Restarts
 		view.RuntimeState = item.RuntimeState
 		view.RestartBackoffLevel = item.RestartBackoffLevel
-		if !item.NextRestartAt.IsZero() && time.Now().Before(item.NextRestartAt) {
+		if !item.NextRestartAt.IsZero() && now.Before(item.NextRestartAt) {
 			view.NextRestartAt = item.NextRestartAt.UTC().Format(time.RFC3339)
 		}
 		if item.Quota != nil {
@@ -237,7 +247,7 @@ func (m *Manager) AccountView(ctx context.Context, id string) (AccountView, erro
 		}
 	}
 	m.markOverageWritable(ctx, &view)
-	reconcileExpiredCooldown(&view, time.Now())
+	reconcileExpiredCooldown(&view, now)
 	return view, nil
 }
 
@@ -256,7 +266,7 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 		view := AccountView{Account: account, Quota: account.Quota}
 		fillAccountProxyView(&view, account)
 		if slot, ok := poolIndex[account.ID]; ok {
-			view.Ready = slot.Ready == nil || *slot.Ready
+			view.Ready = (slot.Ready == nil || *slot.Ready) && accountScheduleOpen(account, now)
 			view.Hot = slot.Hot != nil && *slot.Hot
 			view.InFlight = slot.InFlight
 			if !slot.InFlightSince.IsZero() {

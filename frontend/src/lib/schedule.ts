@@ -105,18 +105,26 @@ function addCivilDays(year: number, month: number, day: number, add: number) {
 
 export function scheduleAvailableAt(schedule: AvailabilitySchedule, now: Date = new Date()): boolean {
   const local = scheduleNowParts(schedule.timezone, now)
-  if (!dayAllowed(schedule.days, local.weekday)) return false
   const start = (schedule.start || '').trim()
   const end = (schedule.end || '').trim()
-  if (!start && !end) return true
+  if (!start && !end) return dayAllowed(schedule.days, local.weekday)
   if (!start || !end) return true
   const sm = parseHHMMMinutes(start)
   const em = parseHHMMMinutes(end)
   if (sm == null || em == null) return true
-  if (sm === em) return true
+  if (sm === em) return dayAllowed(schedule.days, local.weekday)
   const cur = local.hour * 60 + local.minute
-  if (sm < em) return cur >= sm && cur < em
-  return cur >= sm || cur < em
+  if (sm < em) {
+    return dayAllowed(schedule.days, local.weekday) && cur >= sm && cur < em
+  }
+  // Overnight: evening uses today's weekday; early morning continues yesterday's shift.
+  if (cur >= sm) return dayAllowed(schedule.days, local.weekday)
+  if (cur < em) {
+    const yesterday = addCivilDays(local.year, local.month, local.day, -1)
+    const yOpen = zonedCivilToDate(yesterday.year, yesterday.month, yesterday.day, 12, 0, schedule.timezone)
+    return dayAllowed(schedule.days, scheduleNowParts(schedule.timezone, yOpen).weekday)
+  }
+  return false
 }
 
 /** Next open instant, or null when already open / always-on. */
