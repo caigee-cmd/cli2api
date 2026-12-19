@@ -226,10 +226,120 @@ func newHeartbeatFollowupHandler(t *testing.T, upstreamURL string, recorder *app
 	handler := &Handler{Executor: exec, Pool: pool, Recorder: recorder}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", handler.HandleChatCompletions)
+	mux.HandleFunc("/v1/messages", handler.HandleAnthropicMessages)
+	mux.HandleFunc("/v1/responses", handler.HandleResponses)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := auth.WithIdentity(r.Context(), auth.Identity{Kind: auth.KindKey, KeyID: "test"})
 		mux.ServeHTTP(w, r.WithContext(ctx))
 	}), func() {}
+}
+
+func TestAnthropicHeartbeatCommitsAccountHeadersOnLiveStream(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(3 * time.Second)
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}` + "\n\n"))
+		flusher.Flush()
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	t.Setenv(heartbeatEnvAfter, "150")
+	t.Setenv(heartbeatEnvInterval, "100")
+
+	handler, closeAll := newHeartbeatFollowupHandler(t, upstream.URL, nil)
+	defer closeAll()
+
+	gateway := httptest.NewServer(handler)
+	defer gateway.Close()
+
+	resp, err := http.Post(gateway.URL+"/v1/messages", "application/json",
+		strings.NewReader(`{"model":"qoder/mock","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("X-CLI2API-Account"); got != "acct" {
+		t.Fatalf("X-CLI2API-Account = %q, want acct", got)
+	}
+
+	sawKeepalive := false
+	reader := bufio.NewReader(resp.Body)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		line, err := reader.ReadString('\n')
+		if strings.HasPrefix(line, ": keepalive") {
+			sawKeepalive = true
+			break
+		}
+		if err != nil {
+			break
+		}
+	}
+	if !sawKeepalive {
+		t.Fatal("expected Anthropic stream heartbeat before upstream body")
+	}
+}
+
+func TestResponsesHeartbeatCommitsAccountHeadersOnLiveStream(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(3 * time.Second)
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}` + "\n\n"))
+		flusher.Flush()
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	t.Setenv(heartbeatEnvAfter, "150")
+	t.Setenv(heartbeatEnvInterval, "100")
+
+	handler, closeAll := newHeartbeatFollowupHandler(t, upstream.URL, nil)
+	defer closeAll()
+
+	gateway := httptest.NewServer(handler)
+	defer gateway.Close()
+
+	resp, err := http.Post(gateway.URL+"/v1/responses", "application/json",
+		strings.NewReader(`{"model":"qoder/mock","stream":true,"input":"hi"}`))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("X-CLI2API-Account"); got != "acct" {
+		t.Fatalf("X-CLI2API-Account = %q, want acct", got)
+	}
+
+	sawKeepalive := false
+	reader := bufio.NewReader(resp.Body)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		line, err := reader.ReadString('\n')
+		if strings.HasPrefix(line, ": keepalive") {
+			sawKeepalive = true
+			break
+		}
+		if err != nil {
+			break
+		}
+	}
+	if !sawKeepalive {
+		t.Fatal("expected Responses stream heartbeat before upstream body")
+	}
 }
 
 type recordingRequestStore struct {

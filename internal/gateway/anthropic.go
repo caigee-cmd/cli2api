@@ -127,18 +127,48 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.Request, execution Execution) {
+	// Same early-commit heartbeat as /v1/chat/completions: keep proxies and
+	// clients alive while ChatStreamProxy waits on the upstream head.
+	routeHint := &executor.StreamRouteHint{}
+	execution.Context = executor.WithStreamRouteHint(execution.Context, routeHint)
+	setHeaders := func() {
+		accountID, provider := routeHint.Get()
+		setCompatibilityStreamHeaders(w, accountID, firstNonEmpty(provider, execution.ProviderFilter))
+	}
+	heartbeat := newStreamHeartbeat(w)
+	heartbeat.Arm(setHeaders)
+
 	upstream, err := h.Executor.ChatStreamProxy(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
 	if err != nil {
+		if heartbeat.Abandon() {
+			status := accounts.RequestStatusError
+			if heartbeat.clientGone() != nil || r.Context().Err() != nil {
+				status = accounts.RequestStatusCanceled
+				err = context.Canceled
+			}
+			h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, status, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
+			if status != accounts.RequestStatusCanceled {
+				_ = writeAnthropicStreamError(w, err)
+			}
+			return
+		}
 		h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusError, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
 		writeAnthropicCompatibilityError(w, err)
 		return
 	}
+	committed := heartbeat.Adopt()
 	defer upstream.Response.Body.Close()
+	if heartbeat.clientGone() != nil || r.Context().Err() != nil {
+		h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusCanceled, upstream.TTFBMs, nil, context.Canceled, upstream.AttemptCount, upstream.ReasoningLevel)
+		return
+	}
 	h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusStreaming, upstream.TTFBMs, nil, nil, upstream.AttemptCount, upstream.ReasoningLevel)
-	setCompatibilityStreamHeaders(w, upstream.AccountID, firstNonEmpty(upstream.Provider, execution.ProviderFilter))
-	w.WriteHeader(http.StatusOK)
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
+	if !committed {
+		setCompatibilityStreamHeaders(w, upstream.AccountID, firstNonEmpty(upstream.Provider, execution.ProviderFilter))
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
 	}
 	writer := compatibilityStreamWriter(w)
 	stats, relayErr := relayAnthropicClientStream(
