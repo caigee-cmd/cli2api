@@ -108,8 +108,12 @@ func (e modelListEntry) modelInfo() providers.ModelInfo {
 
 func NewClient(store Store) *Client {
 	return &Client{
-		store:       store,
-		http:        providers.NewHTTPClient(120 * time.Second),
+		store: store,
+		// Redirects must not become SSRF: a 302 to link-local would otherwise
+		// be followed and treated as a successful upstream body.
+		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		loginStates: map[string]*loginState{},
 		sessions:    map[string]*session{},
 		refresh:     map[string]*refreshCall{},
@@ -153,7 +157,11 @@ func (c *Client) httpClientFor(ctx context.Context, account accounts.Account) (*
 	if err != nil {
 		return nil, err
 	}
-	return transport.Default().ClientWithBase(c.http, rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
+	if err != nil {
+		return nil, err
+	}
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) do(ctx context.Context, accountID, method, rawURL string, body []byte, setHeaders func(http.Header)) ([]byte, int, error) {

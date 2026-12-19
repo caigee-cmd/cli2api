@@ -51,8 +51,12 @@ type refreshCall struct {
 
 func NewClient(store Store) *Client {
 	return &Client{
-		store:          store,
-		http:           providers.NewHTTPClient(30 * time.Second),
+		store: store,
+		// Redirects must not become SSRF: a 302 to link-local would otherwise
+		// be followed and treated as a successful upstream body.
+		http: providers.NewHTTPClientWithRedirect(30*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		apiBase:        APIBase,
 		chatBase:       ChatBase,
 		pending:        map[string]*loginPending{},
@@ -121,7 +125,11 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	return transport.Default().ClientWithBase(c.http, rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
+	if err != nil {
+		return nil, err
+	}
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
