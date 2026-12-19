@@ -48,7 +48,9 @@ func (c *Client) forceRemint(ctx context.Context, accountID, failedBearer string
 
 func applyMinted(cred Credential, minted mintedKeyResponse, now time.Time) Credential {
 	cred.APIKey = strings.TrimSpace(minted.APIKey)
-	if base := normalizeBase(minted.BaseURL); base != "" {
+	// Refuse to persist a mint base_url that fails the same host/scheme checks
+	// as ValidateCredential (link-local / metadata / non-https).
+	if base := safeMintBase(minted.BaseURL); base != "" {
 		cred.BaseURL = base
 	}
 	if email := strings.TrimSpace(minted.UserEmail); email != "" {

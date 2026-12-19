@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,18 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
+
+func init() {
+	acceptChatBase = func(parsed *url.URL) bool {
+		if parsed == nil || parsed.Host == "" {
+			return false
+		}
+		if strings.EqualFold(parsed.Scheme, "https") {
+			return rejectOverrideHost(parsed.Hostname()) == nil
+		}
+		return parsed.Scheme == "http" && (parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost")
+	}
+}
 
 type fakeStore struct {
 	mu       sync.Mutex
@@ -136,6 +149,51 @@ func TestDecodeCredentialCPAShape(t *testing.T) {
 	}
 	if err := ValidateCredential(raw); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestValidateCredentialRejectsMetadataBaseURL(t *testing.T) {
+	prev := acceptChatBase
+	acceptChatBase = func(parsed *url.URL) bool {
+		if parsed == nil || parsed.Host == "" || !strings.EqualFold(parsed.Scheme, "https") {
+			return false
+		}
+		return rejectOverrideHost(parsed.Hostname()) == nil
+	}
+	t.Cleanup(func() { acceptChatBase = prev })
+
+	for _, raw := range []string{
+		`{"format":"key","api_key":"mk-test","base_url":"http://169.254.169.254/"}`,
+		`{"format":"key","api_key":"mk-test","base_url":"https://169.254.169.254/"}`,
+		`{"format":"key","api_key":"mk-test","base_url":"https://metadata.google.internal/"}`,
+	} {
+		if err := ValidateCredential([]byte(raw)); err == nil {
+			t.Fatalf("expected reject for %s", raw)
+		}
+	}
+	poisoned := Credential{Format: CredentialFormatKey, APIKey: "mk", BaseURL: "https://169.254.169.254/"}
+	if got := poisoned.ChatBaseURL(); got != ChatBase {
+		t.Fatalf("ChatBaseURL must ignore poisoned override, got %q", got)
+	}
+}
+
+func TestApplyMintedIgnoresBadBaseURL(t *testing.T) {
+	prev := acceptChatBase
+	acceptChatBase = func(parsed *url.URL) bool {
+		if parsed == nil || parsed.Host == "" || !strings.EqualFold(parsed.Scheme, "https") {
+			return false
+		}
+		return rejectOverrideHost(parsed.Hostname()) == nil
+	}
+	t.Cleanup(func() { acceptChatBase = prev })
+
+	cred := Credential{Format: CredentialFormatOAuth, APIKey: "old", DCAToken: "dca:x", BaseURL: ChatBase}
+	got := applyMinted(cred, mintedKeyResponse{APIKey: "new", BaseURL: "https://169.254.169.254/"}, time.Now())
+	if got.APIKey != "new" {
+		t.Fatalf("api key = %q", got.APIKey)
+	}
+	if got.BaseURL != ChatBase {
+		t.Fatalf("bad mint base must not persist, got %q", got.BaseURL)
 	}
 }
 
