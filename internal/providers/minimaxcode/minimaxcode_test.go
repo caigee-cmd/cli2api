@@ -17,6 +17,36 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
+func TestValidateEndpointsRejectsMetadataHosts(t *testing.T) {
+	prev := acceptTestEndpoint
+	acceptTestEndpoint = false
+	t.Cleanup(func() { acceptTestEndpoint = prev })
+
+	for _, pair := range [][2]string{
+		{"https://169.254.169.254/", ""},
+		{"", "https://169.254.169.254/"},
+		{"https://metadata.google.internal/", ""},
+		{"", "https://metadata.google.internal/"},
+	} {
+		if err := ValidateEndpoints(pair[0], pair[1]); err == nil {
+			t.Fatalf("expected reject for account=%q agent=%q", pair[0], pair[1])
+		}
+	}
+	if err := ValidateEndpoints(sites["cn"].Account, sites["cn"].Agent); err != nil {
+		t.Fatalf("official endpoints rejected: %v", err)
+	}
+	poisoned := Credential{
+		AccessToken: "tok", Site: "cn",
+		AccountBase: "https://169.254.169.254/", AgentBase: "https://metadata.google.internal/",
+	}
+	if got := poisoned.accountBase(); got != sites["cn"].Account {
+		t.Fatalf("accountBase must fall back, got %q", got)
+	}
+	if got := poisoned.agentBase(); got != sites["cn"].Agent {
+		t.Fatalf("agentBase must fall back, got %q", got)
+	}
+}
+
 type memoryStore struct {
 	mu         sync.Mutex
 	payload    []byte

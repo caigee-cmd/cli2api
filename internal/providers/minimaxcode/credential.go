@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -106,14 +107,19 @@ func (c Credential) NeedsRefresh(now time.Time) bool {
 
 func (c Credential) accountBase() string {
 	if base := normalizeURL(c.AccountBase); base != "" {
-		return base
+		if err := validateEndpointURL(base); err == nil {
+			return base
+		}
+		// Poisoned override: fall through to site default.
 	}
 	return sites[c.Site].Account
 }
 
 func (c Credential) agentBase() string {
 	if base := normalizeURL(c.AgentBase); base != "" {
-		return base
+		if err := validateEndpointURL(base); err == nil {
+			return base
+		}
 	}
 	return sites[c.Site].Agent
 }
@@ -143,13 +149,41 @@ func ValidateEndpoints(accountBase, agentBase string) error {
 		if raw == "" {
 			continue
 		}
-		parsed, err := url.Parse(raw)
-		if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-			return fmt.Errorf("minimaxcode endpoint must be an absolute URL without credentials or query")
+		if err := validateEndpointURL(raw); err != nil {
+			return err
 		}
-		if !strings.EqualFold(parsed.Scheme, "https") && !acceptTestEndpoint {
-			return fmt.Errorf("minimaxcode endpoint must be an https URL")
-		}
+	}
+	return nil
+}
+
+func validateEndpointURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("minimaxcode endpoint must be an absolute URL without credentials or query")
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") && !acceptTestEndpoint {
+		return fmt.Errorf("minimaxcode endpoint must be an https URL")
+	}
+	if acceptTestEndpoint && (parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost") {
+		return nil
+	}
+	return rejectOverrideHost(parsed.Hostname())
+}
+
+func rejectOverrideHost(host string) error {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return fmt.Errorf("minimaxcode endpoint host is required")
+	}
+	if host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
+		return fmt.Errorf("minimaxcode endpoint must not target cloud metadata")
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return fmt.Errorf("minimaxcode endpoint must not target link-local, multicast, or unspecified addresses")
 	}
 	return nil
 }

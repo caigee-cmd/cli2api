@@ -24,6 +24,39 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestValidateEndpointsRejectsMetadataHosts(t *testing.T) {
+	prev := acceptTestEndpoint
+	acceptTestEndpoint = false
+	t.Cleanup(func() { acceptTestEndpoint = prev })
+
+	for _, raw := range []struct {
+		oauth, base string
+	}{
+		{"https://169.254.169.254/", ""},
+		{"", "https://169.254.169.254/"},
+		{"https://metadata.google.internal/", ""},
+		{"", "https://metadata.google.internal/"},
+	} {
+		if err := ValidateEndpoints(raw.oauth, raw.base); err == nil {
+			t.Fatalf("expected reject for oauth=%q base=%q", raw.oauth, raw.base)
+		}
+	}
+	if err := ValidateEndpoints(CNOAuthHost, CNBaseURL); err != nil {
+		t.Fatalf("official endpoints rejected: %v", err)
+	}
+	poisoned := Credential{AccessToken: "tok", BaseURL: "https://169.254.169.254/", OAuthHost: "https://metadata.google.internal/"}
+	if poisoned.ChatBase() != "" {
+		t.Fatalf("ChatBase must ignore poison, got %q", poisoned.ChatBase())
+	}
+	if poisoned.AuthHost() != "" {
+		t.Fatalf("AuthHost must ignore poison, got %q", poisoned.AuthHost())
+	}
+	client := &Client{}
+	if got := client.apiBase(poisoned); got != CNBaseURL {
+		t.Fatalf("apiBase must fall back to CN default, got %q", got)
+	}
+}
+
 type fakeStore struct {
 	mu       sync.Mutex
 	accounts map[string]accounts.Account
