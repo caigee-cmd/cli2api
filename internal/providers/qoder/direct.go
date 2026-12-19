@@ -241,42 +241,52 @@ func (d *Direct) ChatNonStream(ctx context.Context, accountID string, req transl
 }
 
 func (d *Direct) chatNonStreamOnce(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
-	prepared, err := d.prepare(ctx, accountID, req)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	release, err := d.guard.acquire(ctx, accountID)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	defer release()
-	// The upstream always answers as SSE even for buffered callers, so the
-	// response head arrives fast in the healthy case. Without this deadline a
-	// black-holed gateway connection (accepted, never answered, no FIN/RST)
-	// hangs until the kernel TCP retransmission timeout (~170s observed) and
-	// the executor never gets a chance to fail over.
-	client, err := d.httpClient(ctx, accountID)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	resp, err := doWithFirstByteTimeout(client, prepared.request, d.ttfb)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	if resp.StatusCode >= 300 {
+	refreshed := false
+	for {
+		prepared, err := d.prepare(ctx, accountID, req)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		release, err := d.guard.acquire(ctx, accountID)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		// The upstream always answers as SSE even for buffered callers, so the
+		// response head arrives fast in the healthy case. Without this deadline a
+		// black-holed gateway connection (accepted, never answered, no FIN/RST)
+		// hangs until the kernel TCP retransmission timeout (~170s observed) and
+		// the executor never gets a chance to fail over.
+		client, err := d.httpClient(ctx, accountID)
+		if err != nil {
+			release()
+			return providers.ChatOutcome{}, err
+		}
+		resp, err := doWithFirstByteTimeout(client, prepared.request, d.ttfb)
+		if err != nil {
+			release()
+			return providers.ChatOutcome{}, err
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close()
+		release()
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		if resp.StatusCode < 300 {
+			outcome, err := outcomeFromUpstreamSSE(prepared.model, raw, prepared.allowed)
+			if err != nil {
+				return providers.ChatOutcome{}, err
+			}
+			outcome.ReasoningLevel = prepared.level
+			return outcome, nil
+		}
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+			!refreshed && d.forceRefreshBridge(ctx, accountID) {
+			refreshed = true
+			continue
+		}
 		return providers.ChatOutcome{}, upstreamStatusError(resp.StatusCode, raw)
 	}
-	outcome, err := outcomeFromUpstreamSSE(prepared.model, raw, prepared.allowed)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	outcome.ReasoningLevel = prepared.level
-	return outcome, nil
 }
 
 func (d *Direct) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
@@ -295,44 +305,69 @@ func (d *Direct) ChatStream(ctx context.Context, accountID string, req translate
 }
 
 func (d *Direct) chatStreamOnce(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
-	prepared, err := d.prepare(ctx, accountID, req)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
+	refreshed := false
+	for {
+		prepared, err := d.prepare(ctx, accountID, req)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		release, err := d.guard.acquire(ctx, accountID)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		client, err := d.httpClient(ctx, accountID)
+		if err != nil {
+			release()
+			return nil, providers.ResolvedChat{}, err
+		}
+		resp, err := doWithFirstByteTimeout(client, prepared.request, d.ttfb)
+		if err != nil {
+			release()
+			return nil, providers.ResolvedChat{}, err
+		}
+		if resp.StatusCode >= 300 {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			release()
+			if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
+				!refreshed && d.forceRefreshBridge(ctx, accountID) {
+				refreshed = true
+				continue
+			}
+			return nil, providers.ResolvedChat{}, upstreamStatusError(resp.StatusCode, raw)
+		}
+		resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
+		guarded, err := ensureMeaningfulUpstream(resp, d.ttfb)
+		if err != nil {
+			// ensureMeaningfulUpstream closes the body on failure; no client bytes
+			// have been written yet, so the executor can still fail over.
+			release()
+			return nil, providers.ResolvedChat{}, err
+		}
+		if detail := peekUpstreamErrorDetail(guarded); isImageConversionTimeoutMessage(detail) {
+			_ = guarded.Body.Close()
+			release()
+			return nil, providers.ResolvedChat{}, imageConversionTimeoutError(detail)
+		}
+		return rewriteUpstreamSSE(guarded, prepared.model, prepared.allowed), providers.ResolvedChat{ReasoningLevel: prepared.level}, nil
 	}
-	release, err := d.guard.acquire(ctx, accountID)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
+}
+
+// forceRefreshBridge rotates a PAT-backed session after a 401/403 before any
+// client bytes were produced. Legacy CLI-blob accounts have no Bridge and
+// return false so the original auth error surfaces.
+func (d *Direct) forceRefreshBridge(ctx context.Context, accountID string) bool {
+	if d == nil || d.bridgeOf == nil {
+		return false
 	}
-	client, err := d.httpClient(ctx, accountID)
-	if err != nil {
-		release()
-		return nil, providers.ResolvedChat{}, err
+	b, err := d.bridgeOf(ctx, accountID)
+	if err != nil || b == nil {
+		return false
 	}
-	resp, err := doWithFirstByteTimeout(client, prepared.request, d.ttfb)
-	if err != nil {
-		release()
-		return nil, providers.ResolvedChat{}, err
+	if b.Region != nil && b.Region.NeedsOpenAPIToken {
+		b.invalidateOpenAPIBearer()
 	}
-	if resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		release()
-		return nil, providers.ResolvedChat{}, upstreamStatusError(resp.StatusCode, raw)
-	}
-	resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
-	guarded, err := ensureMeaningfulUpstream(resp, d.ttfb)
-	if err != nil {
-		// ensureMeaningfulUpstream closes the body on failure; no client bytes
-		// have been written yet, so the executor can still fail over.
-		release()
-		return nil, providers.ResolvedChat{}, err
-	}
-	if detail := peekUpstreamErrorDetail(guarded); isImageConversionTimeoutMessage(detail) {
-		_ = guarded.Body.Close()
-		release()
-		return nil, providers.ResolvedChat{}, imageConversionTimeoutError(detail)
-	}
-	return rewriteUpstreamSSE(guarded, prepared.model, prepared.allowed), providers.ResolvedChat{ReasoningLevel: prepared.level}, nil
+	return b.ForceRefresh(ctx) == nil
 }
 
 // defaultQueueRetryAfter is used when a 10605 queue rejection carries no
