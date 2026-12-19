@@ -97,3 +97,58 @@ func TestApplyCloudDialGuardRespectsExempt(t *testing.T) {
 		t.Fatal("non-exempt ApplyCloudDialGuard must wrap the client")
 	}
 }
+
+func TestCloudDialGuardAllowsSOCKSHostnameDial(t *testing.T) {
+	prevLookup := cloudLookupIPAddr
+	t.Cleanup(func() { cloudLookupIPAddr = prevLookup })
+	cloudLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		if host != "api.example.com" {
+			t.Fatalf("unexpected host %q", host)
+		}
+		return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}}, nil
+	}
+
+	prevCalls := 0
+	var sawAddress string
+	prev := func(ctx context.Context, network, address string) (net.Conn, error) {
+		prevCalls++
+		sawAddress = address
+		return nil, fmt.Errorf("upstream dial: %s", address)
+	}
+	// SOCKS-shaped transport: Proxy nil + custom DialContext (hostnames).
+	base := &http.Client{Transport: &http.Transport{Proxy: nil, DialContext: prev}}
+	guarded := WithCloudDialGuard(base)
+	tr, ok := guarded.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T, want *http.Transport for SOCKS path", guarded.Transport)
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "api.example.com:443"); err == nil || !strings.Contains(err.Error(), "upstream dial") {
+		t.Fatalf("dial error = %v, want wrapped upstream dial", err)
+	}
+	if prevCalls != 1 || sawAddress != "api.example.com:443" {
+		t.Fatalf("prev dial calls=%d address=%q, want original hostname", prevCalls, sawAddress)
+	}
+}
+
+func TestCloudDialGuardRejectsHostnameResolvingToLinkLocal(t *testing.T) {
+	prevLookup := cloudLookupIPAddr
+	t.Cleanup(func() { cloudLookupIPAddr = prevLookup })
+	cloudLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}}, nil
+	}
+
+	prevCalls := 0
+	prev := func(ctx context.Context, network, address string) (net.Conn, error) {
+		prevCalls++
+		return nil, fmt.Errorf("upstream dial: %s", address)
+	}
+	base := &http.Client{Transport: &http.Transport{Proxy: nil, DialContext: prev}}
+	guarded := WithCloudDialGuard(base)
+	tr := guarded.Transport.(*http.Transport)
+	if _, err := tr.DialContext(context.Background(), "tcp", "evil.example:443"); err == nil || !strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("dial error = %v, want blocked", err)
+	}
+	if prevCalls != 0 {
+		t.Fatalf("prev dial called %d times on blocked hostname", prevCalls)
+	}
+}

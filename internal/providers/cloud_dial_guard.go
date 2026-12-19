@@ -16,6 +16,11 @@ import (
 
 const cloudDialDNSLookupLimit = 5 * time.Second
 
+// cloudLookupIPAddr resolves hostnames for dial/CONNECT checks. Tests replace it.
+var cloudLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
 // CloudDialGuardExempt lets package tests drive httptest on loopback without
 // the public-IP dial pin. Production must leave this false.
 var CloudDialGuardExempt = false
@@ -51,7 +56,9 @@ func WithCloudDialGuard(base *http.Client) *http.Client {
 	prevDial := cloned.DialContext
 	if prevDial != nil {
 		cloned.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-			if err := checkCloudDialAddress(address); err != nil {
+			// SOCKS dialers receive hostnames; resolve+validate then dial the
+			// original address so socks5h can keep remote DNS.
+			if err := allowCloudDialTarget(ctx, address); err != nil {
 				return nil, err
 			}
 			return prevDial(ctx, network, address)
@@ -59,6 +66,7 @@ func WithCloudDialGuard(base *http.Client) *http.Client {
 	} else {
 		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 		dialer.Control = func(_, address string, _ syscall.RawConn) error {
+			// Control runs after the dialer resolved the host to an IP.
 			return checkCloudDialAddress(address)
 		}
 		cloned.DialContext = dialer.DialContext
@@ -157,7 +165,7 @@ func pickCloudDialIP(ctx context.Context, host string) (net.IP, error) {
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, cloudDialDNSLookupLimit)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	addrs, err := cloudLookupIPAddr(lookupCtx, host)
 	if err != nil || len(addrs) == 0 {
 		return nil, fmt.Errorf("cloud endpoint host %s could not be resolved", host)
 	}
@@ -181,6 +189,22 @@ func checkCloudDialIP(ip net.IP) error {
 		return fmt.Errorf("cloud dial to %s is blocked", ip.String())
 	}
 	return nil
+}
+
+// allowCloudDialTarget validates a dial address that may be either an IP or a
+// hostname. Hostnames are resolved and every answer must be public; the caller
+// still dials the original address (required for SOCKS/socks5h).
+func allowCloudDialTarget(ctx context.Context, address string) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	host = strings.Trim(host, "[]")
+	if ip := net.ParseIP(host); ip != nil {
+		return checkCloudDialIP(ip)
+	}
+	_, err = pickCloudDialIP(ctx, host)
+	return err
 }
 
 func checkCloudDialAddress(address string) error {
