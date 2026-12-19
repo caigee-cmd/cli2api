@@ -77,7 +77,9 @@ func CollectPipeline(id, document string, catalog map[string]accounts.Aggregatio
 // CompilePipeline selects one path and builds the seats for a single request.
 // labels maps ClassifierTarget.Key to the label a classifier returned. An
 // empty label falls through to keywords and then the fallback path.
-func CompilePipeline(agg accounts.Aggregation, catalog map[string]accounts.Aggregation, text string, labels map[string]string, allowed map[string]bool) (accounts.Aggregation, []accounts.RouteSeat, string, error) {
+// allowedGrants is the caller's API key grant list (nil/empty = no filter).
+// Region-scoped entries are honored per member/seat via GrantsAllowed.
+func CompilePipeline(agg accounts.Aggregation, catalog map[string]accounts.Aggregation, text string, labels map[string]string, allowedGrants []string) (accounts.Aggregation, []accounts.RouteSeat, string, error) {
 	if strings.TrimSpace(agg.Document) == "" {
 		return agg, nil, "", nil
 	}
@@ -91,8 +93,8 @@ func CompilePipeline(agg accounts.Aggregation, catalog map[string]accounts.Aggre
 	if err != nil {
 		return accounts.Aggregation{}, nil, "", err
 	}
-	members = filterMembers(members, allowed)
-	seats = filterSeats(seats, allowed)
+	members = filterMembers(members, allowedGrants)
+	seats = filterSeats(seats, allowedGrants)
 	if len(members) == 0 {
 		return accounts.Aggregation{}, nil, "", fmt.Errorf("aggregation %s has no reachable members", agg.ID)
 	}
@@ -555,33 +557,33 @@ func walkClassifiers(self string, steps []pipelineStep, depth int, stack map[str
 	return nil
 }
 
-func filterMembers(members []accounts.AggregationMember, allowed map[string]bool) []accounts.AggregationMember {
-	if allowed == nil {
+func filterMembers(members []accounts.AggregationMember, allowedGrants []string) []accounts.AggregationMember {
+	if len(allowedGrants) == 0 {
 		return members
 	}
 	out := make([]accounts.AggregationMember, 0, len(members))
 	for _, member := range members {
-		if memberProviderAllowed(member.Provider, allowed) {
+		if memberGrantAllowed(member.Provider, member.Region, allowedGrants) {
 			out = append(out, member)
 		}
 	}
 	return out
 }
 
-func filterSeats(seats []accounts.RouteSeat, allowed map[string]bool) []accounts.RouteSeat {
-	if allowed == nil {
+func filterSeats(seats []accounts.RouteSeat, allowedGrants []string) []accounts.RouteSeat {
+	if len(allowedGrants) == 0 {
 		return seats
 	}
 	out := make([]accounts.RouteSeat, 0, len(seats))
 	for _, seat := range seats {
 		switch seat.Kind {
 		case "member":
-			if memberProviderAllowed(seat.Member.Provider, allowed) {
+			if memberGrantAllowed(seat.Member.Provider, seat.Member.Region, allowedGrants) {
 				out = append(out, seat)
 			}
 		case "group":
-			seat.GroupMembers = filterMembers(seat.GroupMembers, allowed)
-			seat.GroupSeats = filterSeats(seat.GroupSeats, allowed)
+			seat.GroupMembers = filterMembers(seat.GroupMembers, allowedGrants)
+			seat.GroupSeats = filterSeats(seat.GroupSeats, allowedGrants)
 			if len(seat.GroupMembers) > 0 || len(seat.GroupSeats) > 0 {
 				out = append(out, seat)
 			}
@@ -590,15 +592,16 @@ func filterSeats(seats []accounts.RouteSeat, allowed map[string]bool) []accounts
 	return out
 }
 
-// memberProviderAllowed accepts both a stored provider family and its raw
-// spelling. An empty provider never inherits accounts.NormalizeProviderFamily's qoder
-// default: an unnamed member must not become an allowed qoder route.
-func memberProviderAllowed(provider string, allowed map[string]bool) bool {
+// memberGrantAllowed accepts both a stored provider family and its raw
+// spelling, and honors region-scoped API key grants. An empty provider never
+// inherits accounts.NormalizeProviderFamily's qoder default: an unnamed member
+// must not become an allowed qoder route.
+func memberGrantAllowed(provider, region string, allowedGrants []string) bool {
 	raw := strings.ToLower(strings.TrimSpace(provider))
 	if raw == "" {
 		return false
 	}
-	return allowed[raw] || allowed[accounts.NormalizeProviderFamily(raw)]
+	return accounts.GrantsAllowed(raw, region, allowedGrants)
 }
 
 func hasGroup(seats []accounts.RouteSeat) bool {

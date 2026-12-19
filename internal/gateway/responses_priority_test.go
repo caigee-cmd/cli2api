@@ -18,7 +18,7 @@ import (
 
 type priorityAggregationResolver struct{ agg accounts.Aggregation }
 
-func (r priorityAggregationResolver) Resolve(_ context.Context, _ string, _ map[string]bool) (accounts.Aggregation, error) {
+func (r priorityAggregationResolver) Resolve(_ context.Context, _ string, _ []string) (accounts.Aggregation, error) {
 	return r.agg, nil
 }
 

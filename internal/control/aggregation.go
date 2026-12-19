@@ -248,10 +248,11 @@ func (a *Aggregations) resolveSnapshot(ctx context.Context) (aggregationSnapshot
 }
 
 // Resolve returns an immutable snapshot of one aggregation's members, already
-// filtered by the caller's allowed providers. The executor calls this once per
-// request before taking the Pool lock, and the result is read-only. The hot
-// path is served from an in-memory snapshot, so normal requests add no SQL.
-func (a *Aggregations) Resolve(ctx context.Context, id string, allowedProviders map[string]bool) (accounts.Aggregation, error) {
+// filtered by the caller's API key grants (including region scope). The
+// executor calls this once per request before taking the Pool lock, and the
+// result is read-only. The hot path is served from an in-memory snapshot, so
+// normal requests add no SQL. nil/empty allowedGrants means no member filter.
+func (a *Aggregations) Resolve(ctx context.Context, id string, allowedGrants []string) (accounts.Aggregation, error) {
 	snapshot, err := a.resolveSnapshot(ctx)
 	if err != nil {
 		return accounts.Aggregation{}, err
@@ -274,8 +275,11 @@ func (a *Aggregations) Resolve(ctx context.Context, id string, allowedProviders 
 		if raw := strings.ToLower(strings.TrimSpace(member.Provider)); raw == "" {
 			provider = ""
 		}
-		if allowedProviders != nil && !allowedProviders[provider] {
-			continue
+		// Empty provider must not inherit the qoder family default under grants.
+		if len(allowedGrants) > 0 {
+			if provider == "" || !accounts.GrantsAllowed(provider, member.Region, allowedGrants) {
+				continue
+			}
 		}
 		if provider != "" {
 			member.Provider = provider

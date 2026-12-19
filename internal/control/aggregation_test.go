@@ -20,12 +20,32 @@ func TestAggregationResolveFiltersByProviderAndOrders(t *testing.T) {
 	}}
 	svc := NewAggregations(store)
 	// Allow only qoder and workbuddy; trae member must be filtered out.
-	got, err := svc.Resolve(context.Background(), "my-model", map[string]bool{"qoder": true, "workbuddy": true})
+	got, err := svc.Resolve(context.Background(), "my-model", []string{"qoder", "workbuddy"})
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
 	if len(got.Members) != 2 || got.Members[0].Provider != "qoder" || got.Members[1].Provider != "workbuddy" {
 		t.Fatalf("unexpected members: %+v", got.Members)
+	}
+}
+
+func TestAggregationResolveHonorsRegionScopedGrants(t *testing.T) {
+	store := &aggTestStore{agg: accounts.Aggregation{
+		ID: "pool", Name: "Pool", Enabled: true,
+		Strategy: accounts.AggregationPriority, AllowFallbacks: true, MaxAttempts: 3,
+		Members: []accounts.AggregationMember{
+			{Provider: "workbuddy", Region: "global", Model: "m", Priority: 0},
+			{Provider: "workbuddy", Region: "cn", Model: "m", Priority: 1},
+			{Provider: "qoder", Region: "cn", Model: "m", Priority: 2},
+		},
+	}}
+	svc := NewAggregations(store)
+	got, err := svc.Resolve(context.Background(), "pool", []string{"workbuddy:cn"})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(got.Members) != 1 || got.Members[0].Provider != "workbuddy" || got.Members[0].Region != "cn" {
+		t.Fatalf("region-scoped grant must keep only workbuddy:cn, got %+v", got.Members)
 	}
 }
 

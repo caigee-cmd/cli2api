@@ -136,14 +136,14 @@ type stubAggregationResolver struct {
 	agg accounts.Aggregation
 }
 
-func (s stubAggregationResolver) Resolve(_ context.Context, id string, allowed map[string]bool) (accounts.Aggregation, error) {
+func (s stubAggregationResolver) Resolve(_ context.Context, id string, allowedGrants []string) (accounts.Aggregation, error) {
 	if id != s.agg.ID {
 		return accounts.Aggregation{}, context.Canceled
 	}
 	out := s.agg
 	out.Members = nil
 	for _, member := range s.agg.Members {
-		if allowed == nil || allowed[member.Provider] {
+		if len(allowedGrants) == 0 || accounts.GrantsAllowed(member.Provider, member.Region, allowedGrants) {
 			out.Members = append(out.Members, member)
 		}
 	}
@@ -583,6 +583,36 @@ func TestPrepareQoder1MToggleFlowsToUpstreamBody(t *testing.T) {
 	modelCfg, _ := body["model_config"].(map[string]any)
 	if got, ok := modelCfg["max_input_tokens"].(int); !ok || got != 1000000 {
 		t.Errorf("model_config.max_input_tokens = %v, want 1000000 (1M must reach upstream)", modelCfg["max_input_tokens"])
+	}
+}
+
+func TestPrepareAggregationDropsOutOfRegionMembers(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "wb-cn", Provider: "workbuddy", Region: "cn", Models: []string{"m"}})
+	ex := NewChatExecutor(pool, "")
+	identity := auth.KeyIdentity(accounts.APIKey{
+		ID: "key_cn", Name: "cn", Providers: []string{"workbuddy:cn"}, Enabled: true, ModelAggregation: true,
+	})
+	resolver := stubAggregationResolver{agg: accounts.Aggregation{
+		ID: "pool", Enabled: true, Strategy: accounts.AggregationPriority, AllowFallbacks: true, MaxAttempts: 3,
+		Members: []accounts.AggregationMember{
+			{Provider: "workbuddy", Region: "global", Model: "m", Priority: 0},
+			{Provider: "workbuddy", Region: "cn", Model: "m", Priority: 1},
+		},
+	}}
+	got, err := ex.Prepare(PrepareInput{
+		Request: translate.ChatRequest{Model: "pool", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
+		Identity: identity, ModelAggregation: true, Aggregations: resolver, CrossProviderPool: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := aggregatePlanFrom(got.Context)
+	if plan == nil || len(plan.Members) != 1 {
+		t.Fatalf("plan members = %+v", plan)
+	}
+	if plan.Members[0].Region != "cn" || plan.Members[0].Provider != "workbuddy" {
+		t.Fatalf("expected workbuddy:cn only, got %+v", plan.Members[0])
 	}
 }
 

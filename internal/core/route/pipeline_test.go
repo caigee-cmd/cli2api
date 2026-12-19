@@ -208,3 +208,24 @@ func TestPipelineSeatGroupIsNotSerialized(t *testing.T) {
 		t.Fatalf("SeatGroup must stay compile-time only, got %s", canonical)
 	}
 }
+
+func TestCompilePipelineHonorsRegionScopedGrants(t *testing.T) {
+	doc := `{"version":1,"steps":[
+	  {"id":"g","kind":"member","provider":"workbuddy","region":"global","model":"m"},
+	  {"id":"c","kind":"member","provider":"workbuddy","region":"cn","model":"m"},
+	  {"id":"q","kind":"member","provider":"qoder","region":"cn","model":"m"}
+	]}`
+	agg, seats, _, err := route.CompilePipeline(
+		accounts.Aggregation{ID: "pool", Document: doc, Strategy: accounts.AggregationPriority},
+		nil, "", nil, []string{"workbuddy:cn"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seats != nil {
+		t.Fatalf("flat path should not become seats: %+v", seats)
+	}
+	if len(agg.Members) != 1 || agg.Members[0].Provider != "workbuddy" || agg.Members[0].Region != "cn" {
+		t.Fatalf("region-scoped grant must keep only workbuddy:cn, got %+v", agg.Members)
+	}
+}

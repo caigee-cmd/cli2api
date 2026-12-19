@@ -16,7 +16,7 @@ type aggResolverStub struct {
 	hit int
 }
 
-func (s *aggResolverStub) Resolve(_ context.Context, id string, _ map[string]bool) (accounts.Aggregation, error) {
+func (s *aggResolverStub) Resolve(_ context.Context, id string, _ []string) (accounts.Aggregation, error) {
 	s.hit++
 	if id != s.agg.ID {
 		return accounts.Aggregation{}, accounts.ErrAggregationNotFound

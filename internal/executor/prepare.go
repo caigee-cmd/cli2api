@@ -42,8 +42,11 @@ type CatalogPreparer interface {
 // AggregationResolver resolves a logical model ID to a read-only snapshot of
 // its provider/model members. Implemented by control.Aggregations and injected
 // by the gateway. The executor never imports control directly.
+// allowedGrants is the caller's API key grant list (e.g. "workbuddy:cn");
+// nil/empty means no member filtering. Region-scoped entries must drop
+// out-of-region members, not collapse to a family-only allow map.
 type AggregationResolver interface {
-	Resolve(ctx context.Context, id string, allowedProviders map[string]bool) (accounts.Aggregation, error)
+	Resolve(ctx context.Context, id string, allowedGrants []string) (accounts.Aggregation, error)
 }
 
 // AggregationCatalog is implemented by the control facade. Prepare uses it to
@@ -274,26 +277,16 @@ func shadowPrepareInvent(provider string, request translate.ChatRequest, request
 
 // resolveAggregation attempts to resolve a bare public model ID as a logical
 // aggregation model. It returns false for ordinary models so the normal route
-// path is unchanged. Provider grants are reduced to a family set used to
-// filter members; an empty allowlist means "all providers allowed" (nil map).
+// path is unchanged. Grants are passed through with region scope intact so
+// "workbuddy:cn" cannot keep a global member in the plan; an empty allowlist
+// means "all providers allowed" (nil grants).
 func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver AggregationResolver, model string, grants []string, request translate.ChatRequest) (*AggregatePlan, bool) {
-	allowed := map[string]bool(nil)
+	var allowed []string
 	// An aggregation-only key must not filter members by its own sentinel
 	// grant (that would drop every real provider). nil means "no member
 	// filtering"; the pool-level allowlist is cleared for these requests too.
-	if accounts.IsAggregationOnly(grants) {
-		allowed = nil
-	} else if len(grants) > 0 {
-		allowed = make(map[string]bool, len(grants))
-		for _, entry := range grants {
-			// ParseProviderGrant already lowercases and trims; do not pre-fold
-			// here so malformed entries keep their strict fail-closed behavior.
-			grant, err := accounts.ParseProviderGrant(entry)
-			if err != nil || grant.Provider == accounts.AggregationProvider {
-				continue
-			}
-			allowed[grant.Provider] = true
-		}
+	if !accounts.IsAggregationOnly(grants) && len(grants) > 0 {
+		allowed = grants
 	}
 	agg, err := resolver.Resolve(ctx, model, allowed)
 	if err != nil || (strings.TrimSpace(agg.Document) == "" && len(agg.Members) == 0) {
@@ -314,7 +307,7 @@ func (e ChatExecutor) resolveAggregation(ctx context.Context, resolver Aggregati
 				// context is installed. Give them the same non-aggregation
 				// grants so a provider-scoped key cannot send the user's text
 				// to an out-of-scope provider named in the pipeline.
-				if !accounts.IsAggregationOnly(grants) && len(grants) > 0 {
+				if allowed != nil {
 					classifyCtx = WithAllowedProviders(ctx, grants)
 				}
 				labels = e.ClassifyIntent(classifyCtx, targets, text)
