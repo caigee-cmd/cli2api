@@ -281,7 +281,7 @@ func (m *Manager) ReloadProxyURL(ctx context.Context, value string) error {
 	}
 	var joined error
 	for _, account := range accounts {
-		if !m.shouldRestartForGlobalProxy(account) {
+		if !m.shouldRestartForGlobalProxy(ctx, account) {
 			continue
 		}
 		if err := m.stopAccount(account.ID); err != nil {
@@ -304,14 +304,22 @@ func (m *Manager) ReloadProxyURL(ctx context.Context, value string) error {
 }
 
 // shouldRestartForGlobalProxy reports whether a global proxy change must
-// restart the account's worker: only enabled child-process (Qoder) accounts
-// with no per-account proxy inherit the global setting.
-func (m *Manager) shouldRestartForGlobalProxy(account Account) bool {
+// restart the account's worker: only enabled child-process accounts with no
+// per-account proxy inherit the global setting. PAT / in-process credentials
+// (qoder-pat-v1) skip the restart — there is no worker process to recycle.
+func (m *Manager) shouldRestartForGlobalProxy(ctx context.Context, account Account) bool {
 	descriptor, _, err := providers.Resolve(account.Provider, account.ProviderRegion)
-	return err == nil &&
-		account.Enabled &&
-		strings.TrimSpace(account.ProxyURL) == "" &&
-		descriptor.Runtime == providers.RuntimeChildProcess
+	if err != nil || !account.Enabled || strings.TrimSpace(account.ProxyURL) != "" {
+		return false
+	}
+	if descriptor.Runtime != providers.RuntimeChildProcess {
+		return false
+	}
+	worker := m.workerRuntimeFor(account.Provider)
+	if worker != nil && m.accountUsesInProcessCredential(ctx, account.ID, worker) {
+		return false
+	}
+	return true
 }
 
 func (m *Manager) SyncCredential(ctx context.Context, id, authType string) error {

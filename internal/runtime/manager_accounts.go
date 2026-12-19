@@ -94,18 +94,40 @@ func (m *Manager) SyncAccount(ctx context.Context, before, after Account) error 
 	}
 	if before.Enabled && after.Enabled && before.ProxyURL != after.ProxyURL {
 		descriptor, _, resolveErr := providers.Resolve(after.Provider, after.ProviderRegion)
+		// Restart only accounts that actually run a child-process worker.
+		// Qoder's registry Runtime is child_process, but qoder-pat-v1 accounts
+		// are in-process — stopping them would drop pool state for a worker
+		// that does not exist. Legacy qoder-native-v1 still needs a restart so
+		// the daemon picks up the new proxy env.
 		if resolveErr == nil && descriptor.Runtime == providers.RuntimeChildProcess {
-			if err := m.stopAccount(after.ID); err != nil {
-				return err
+			worker := m.workerRuntimeFor(after.Provider)
+			if worker == nil || !m.accountUsesInProcessCredential(ctx, after.ID, worker) {
+				if err := m.stopAccount(after.ID); err != nil {
+					return err
+				}
+				return m.startAccountWithRecovery(ctx, after)
 			}
-			return m.startAccountWithRecovery(ctx, after)
 		}
 	}
 	if before.Enabled && after.Enabled && before.MaxInFlight != after.MaxInFlight {
-		if err := m.stopAccount(after.ID); err != nil {
-			return err
+		descriptor, _, resolveErr := providers.Resolve(after.Provider, after.ProviderRegion)
+		// Child-process workers must restart so the daemon sees the new cap.
+		// In-process / PAT accounts only need the pool item updated — stop would
+		// drop cooldown and sticky-relevant state for a process that does not exist.
+		if resolveErr == nil && descriptor.Runtime == providers.RuntimeChildProcess {
+			worker := m.workerRuntimeFor(after.Provider)
+			if worker == nil || !m.accountUsesInProcessCredential(ctx, after.ID, worker) {
+				if err := m.stopAccount(after.ID); err != nil {
+					return err
+				}
+				return m.startAccountWithRecovery(ctx, after)
+			}
 		}
-		return m.startAccountWithRecovery(ctx, after)
+		if item, ok := m.pool.ByID(after.ID); ok {
+			item.MaxInFlight = after.MaxInFlight
+			m.pool.Upsert(item)
+		}
+		return nil
 	}
 	return nil
 }
