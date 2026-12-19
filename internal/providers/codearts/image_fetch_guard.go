@@ -196,13 +196,16 @@ func imageFetchClient(ctx context.Context, base *http.Client, req *http.Request,
 	}
 	cloned := tr.Clone()
 	cleanup = cloned.CloseIdleConnections
-	proxyFunc := cloned.Proxy
-	if proxyFunc == nil {
-		proxyFunc = http.ProxyFromEnvironment
+	// Untrusted image URLs must dial the destination so Control can refuse
+	// DNS-rebinding to private/metadata IPs. Ambient HTTP(S)_PROXY would
+	// dial the proxy instead and skip that check; only an explicit
+	// Transport.Proxy (operator account/global proxy) may keep the proxy path.
+	if cloned.Proxy == nil {
+		cloned.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
 	}
-	proxyURL, err := proxyFunc(req)
+	proxyURL, err := cloned.Proxy(req)
 	if err != nil || proxyURL != nil {
-		// Proxy path: pre-flight already validated every resolved address.
+		// Explicit operator proxy: pre-flight host checks are the enforcement.
 		client.Transport = cloned
 		return &client, cleanup
 	}

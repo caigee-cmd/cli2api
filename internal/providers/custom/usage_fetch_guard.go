@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"syscall"
@@ -161,11 +162,14 @@ func usageGuardedClient(ctx context.Context, base *http.Client, req *http.Reques
 	}
 	cloned := tr.Clone()
 	cleanup = cloned.CloseIdleConnections
-	proxyFunc := cloned.Proxy
-	if proxyFunc == nil {
-		proxyFunc = http.ProxyFromEnvironment
+	// Untrusted usage URLs must dial the destination so Control can refuse
+	// DNS-rebinding to private/metadata IPs. Ambient HTTP(S)_PROXY would
+	// dial the proxy instead and skip that check; only an explicit
+	// Transport.Proxy (operator account/global proxy) may keep the proxy path.
+	if cloned.Proxy == nil {
+		cloned.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
 	}
-	proxyURL, err := proxyFunc(req)
+	proxyURL, err := cloned.Proxy(req)
 	if err != nil || proxyURL != nil {
 		client.Transport = cloned
 		return &client, cleanup

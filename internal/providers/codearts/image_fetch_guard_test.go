@@ -175,3 +175,37 @@ func TestImageFetchClientGuardsActualDialAddress(t *testing.T) {
 		t.Fatal("guard must clone the base transport instead of mutating it")
 	}
 }
+
+func TestImageFetchClientIgnoresAmbientHTTPProxy(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:9")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+	t.Setenv("http_proxy", "http://127.0.0.1:9")
+	t.Setenv("https_proxy", "http://127.0.0.1:9")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	base := &http.Client{Transport: &http.Transport{}}
+	req, err := http.NewRequest(http.MethodGet, "http://images.example.com/a.png", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guarded, cleanup := imageFetchClient(context.Background(), base, req, false)
+	defer cleanup()
+	tr, ok := guarded.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T", guarded.Transport)
+	}
+	if tr.DialContext == nil {
+		t.Fatal("expected dial Control when ambient HTTP_PROXY is set")
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "169.254.169.254:80"); err == nil || !strings.Contains(err.Error(), "non-public") {
+		t.Fatalf("dial error = %v, want non-public address rejection", err)
+	}
+	proxyURL, err := tr.Proxy(req)
+	if err != nil {
+		t.Fatalf("Proxy: %v", err)
+	}
+	if proxyURL != nil {
+		t.Fatalf("Proxy = %v, want direct dial (ignore ambient HTTP_PROXY)", proxyURL)
+	}
+}

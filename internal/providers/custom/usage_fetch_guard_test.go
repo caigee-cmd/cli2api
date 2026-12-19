@@ -1,0 +1,72 @@
+package custom
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+func TestUsageGuardedClientIgnoresAmbientHTTPProxy(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:9")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+	t.Setenv("http_proxy", "http://127.0.0.1:9")
+	t.Setenv("https_proxy", "http://127.0.0.1:9")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	base := &http.Client{Transport: &http.Transport{}}
+	req, err := http.NewRequest(http.MethodGet, "https://billing.example.com/usage", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guarded, cleanup := usageGuardedClient(context.Background(), base, req, false)
+	defer cleanup()
+	tr, ok := guarded.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T", guarded.Transport)
+	}
+	if tr.DialContext == nil {
+		t.Fatal("expected dial Control when ambient HTTP_PROXY is set")
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "169.254.169.254:80"); err == nil || !strings.Contains(err.Error(), "non-public") {
+		t.Fatalf("dial error = %v, want non-public address rejection", err)
+	}
+	proxyURL, err := tr.Proxy(req)
+	if err != nil {
+		t.Fatalf("Proxy: %v", err)
+	}
+	if proxyURL != nil {
+		t.Fatalf("Proxy = %v, want direct dial (no ambient HTTP_PROXY)", proxyURL)
+	}
+}
+
+func TestUsageGuardedClientKeepsExplicitProxy(t *testing.T) {
+	proxyURL, err := url.Parse("http://operator-proxy.example:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicit := func(*http.Request) (*url.URL, error) { return proxyURL, nil }
+	base := &http.Client{Transport: &http.Transport{Proxy: explicit}}
+	req, err := http.NewRequest(http.MethodGet, "https://billing.example.com/usage", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guarded, cleanup := usageGuardedClient(context.Background(), base, req, false)
+	defer cleanup()
+	tr, ok := guarded.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T", guarded.Transport)
+	}
+	got, err := tr.Proxy(req)
+	if err != nil {
+		t.Fatalf("Proxy: %v", err)
+	}
+	if got == nil || got.String() != proxyURL.String() {
+		t.Fatalf("Proxy = %v, want explicit operator proxy", got)
+	}
+	if tr.DialContext != nil {
+		t.Fatal("explicit proxy path should not install destination dial Control")
+	}
+}
