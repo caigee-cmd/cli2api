@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 )
 
 const AgentProtocolVersion = 2
+const maxAgentResponseBytes = 1 << 20
 
 type PrepareRequest struct {
 	CurrentVersion string `json:"current_version"`
@@ -156,6 +159,10 @@ func (c *AgentClient) doJSON(ctx context.Context, method, path string, input, ou
 	if c.baseURL == "" {
 		return fmt.Errorf("updater endpoint required")
 	}
+	parsed, err := url.Parse(c.baseURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return fmt.Errorf("updater endpoint must be an http(s) URL without credentials")
+	}
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
 	if err != nil {
 		return err
@@ -175,14 +182,22 @@ func (c *AgentClient) doJSON(ctx context.Context, method, path string, input, ou
 		var failure struct {
 			Error string `json:"error"`
 		}
-		_ = json.NewDecoder(resp.Body).Decode(&failure)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = json.Unmarshal(raw, &failure)
 		if failure.Error == "" {
 			failure.Error = resp.Status
 		}
 		return fmt.Errorf("updater: %s", failure.Error)
 	}
 	if output != nil {
-		if err := json.NewDecoder(resp.Body).Decode(output); err != nil {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAgentResponseBytes+1))
+		if err != nil {
+			return fmt.Errorf("read updater response: %w", err)
+		}
+		if len(raw) > maxAgentResponseBytes {
+			return fmt.Errorf("updater response exceeds %d bytes", maxAgentResponseBytes)
+		}
+		if err := json.Unmarshal(raw, output); err != nil {
 			return fmt.Errorf("decode updater response: %w", err)
 		}
 	}

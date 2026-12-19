@@ -356,6 +356,16 @@ func (e ChatExecutor) prepareRouting(ctx context.Context, prefer, providerFilter
 		e.SessionAffinity.RecordEscape("provider_mismatch")
 		return "", providerFilter, "", planRoute
 	}
+	regionFilter := regionFilterFromContext(ctx)
+	if regionFilter == "" && providerFilter != "" {
+		if granted, narrowed := keyGrantedSingleRegion(providerFilter, allowedProvidersFrom(ctx)); narrowed {
+			regionFilter = granted
+		}
+	}
+	if regionFilter != "" && accounts.NormalizeRegion(item.Region) != regionFilter {
+		e.SessionAffinity.RecordEscape("region_mismatch")
+		return "", providerFilter, "", planRoute
+	}
 	if !accounts.ProviderRegionAllowed(itemProvider(item), accounts.NormalizeRegion(item.Region), allowedProvidersFrom(ctx)) {
 		e.SessionAffinity.RecordEscape("provider_not_allowed")
 		return "", providerFilter, "", planRoute
@@ -1787,24 +1797,33 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 		}
 		if err != nil {
 			cancelAttempt()
+			finished := time.Now().UTC()
+			latency := int(finished.Sub(started).Milliseconds())
 			if requestContextDone(ctx, err) {
-				latency := int(time.Since(started).Milliseconds())
+				classified := ClassifyError(err)
 				e.recordAttempt(ctx, accounts.RequestAttempt{
-					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
-					Status: accounts.AttemptStatusError, ErrorKind: accounts.KindUnavailable, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
 				})
 				release()
 				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
 			}
-			classified := Classify(0, err.Error(), "", accounts.KindUnavailable, "")
-			if errors.Is(err, providers.ErrNonStreamTimeout) {
-				classified = ClassifyError(err)
+			classified := ClassifyError(err)
+			if classified.Kind == "" {
+				classified = Classify(0, err.Error(), "", accounts.KindUnavailable, "")
 			}
 			loop.lastErr = NewExecutionError(classified, fmt.Errorf("worker %s request failed: %w", item.ID, err))
 			e.markClassified(item.ID, classified, loop.attemptModel(item, req))
-			latency := int(time.Since(started).Milliseconds())
+			if !loop.canFailover(classified) {
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorMessage: truncateErr(loop.lastErr.Error()), LatencyMs: &latency,
+				})
+				release()
+				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, loop.lastErr
+			}
 			e.recordAttempt(ctx, accounts.RequestAttempt{
-				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
+				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
 				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorMessage: truncateErr(loop.lastErr.Error()), LatencyMs: &latency,
 			})
 			release()
@@ -1819,15 +1838,34 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 		resp.Body.Close()
 		cancelAttempt()
 		if readErr != nil {
-			classified := Classify(0, readErr.Error(), "", accounts.KindUnavailable, "")
-			if errors.Is(readErr, providers.ErrStreamIdle) || errors.Is(readErr, providers.ErrNonStreamTimeout) {
-				classified = ClassifyError(readErr)
+			finished := time.Now().UTC()
+			latency := int(finished.Sub(started).Milliseconds())
+			if requestContextDone(ctx, readErr) {
+				classified := ClassifyError(readErr)
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorMessage: truncateErr(readErr.Error()), LatencyMs: &latency,
+				})
+				release()
+				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, NewExecutionError(classified, readErr)
+			}
+			classified := ClassifyError(readErr)
+			if classified.Kind == "" {
+				classified = Classify(0, readErr.Error(), "", accounts.KindUnavailable, "")
 			}
 			loop.lastErr = NewExecutionError(classified, fmt.Errorf("worker %s response read failed: %w", item.ID, readErr))
 			e.markClassified(item.ID, classified, loop.attemptModel(item, req))
+			if !loop.canFailover(classified) {
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorMessage: truncateErr(readErr.Error()), LatencyMs: &latency,
+				})
+				release()
+				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, loop.lastErr
+			}
 			e.recordAttempt(ctx, accounts.RequestAttempt{
-				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
-				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorMessage: truncateErr(readErr.Error()), LatencyMs: ptrInt(int(time.Since(started).Milliseconds())),
+				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorMessage: truncateErr(readErr.Error()), LatencyMs: &latency,
 			})
 			release()
 			loop.failover(e, item)
@@ -2000,9 +2038,19 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 	}
 	if err != nil {
 		if requestContextDone(ctx, err) {
-			return ChatResult{AccountID: item.ID, Provider: item.Provider}, Classified{Kind: accounts.KindUnavailable, Message: err.Error()}, err
+			return ChatResult{AccountID: item.ID, Provider: item.Provider}, Classified{Kind: accounts.KindCanceled, Message: err.Error()}, err
 		}
 		classified := e.classifyInProcessError(err)
+		if classified.Kind == accounts.KindCanceled {
+			// Upstream 499/canceled is not account health; record the attempt
+			// for observability but never cool, demote, or rotate the account.
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+				Status: accounts.AttemptStatusError, ErrorKind: accounts.KindCanceled,
+				ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+			})
+			return ChatResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, err)
+		}
 		if classified.Kind == accounts.KindModelNotAvailable {
 			e.handleModelAvailabilityFailure(RequestIDFromContext(ctx), "provider_non_stream", item.ID, req.Model, classified)
 		}
@@ -2183,10 +2231,21 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 			return StreamResult{AccountID: item.ID, Provider: item.Provider}, Classified{Kind: accounts.KindInvalidRequest, Message: err.Error()}, err
 		}
 		if requestContextDone(ctx, err) {
-
-			return StreamResult{AccountID: item.ID, Provider: item.Provider}, Classified{Kind: accounts.KindUnavailable, Message: err.Error()}, err
+			classified := ClassifyError(err)
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+				Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+			})
+			return StreamResult{AccountID: item.ID, Provider: item.Provider}, classified, err
 		}
 		classified := e.classifyInProcessError(err)
+		if classified.Kind == accounts.KindCanceled {
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+				Status: accounts.AttemptStatusError, ErrorKind: accounts.KindCanceled, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+			})
+			return StreamResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, err)
+		}
 		if classified.Kind == accounts.KindModelNotAvailable {
 			e.handleModelAvailabilityFailure(RequestIDFromContext(ctx), "provider_stream", item.ID, req.Model, classified)
 		}
@@ -2209,13 +2268,22 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 			// The client went away before the first event. Report the
 			// cancellation and leave the account's cooldown untouched.
 			classified := ClassifyError(probeErr)
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+				Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorMessage: truncateErr(probeErr.Error()), LatencyMs: &latency,
+			})
 			return StreamResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, probeErr)
 		}
 		classified := probeClassified
 		if classified.Kind == "" {
 			classified = Classify(0, probeErr.Error(), "", accounts.KindUnavailable, "")
 		}
-		e.markClassified(item.ID, classified, req.Model)
+		if classified.Kind == accounts.KindModelNotAvailable {
+			e.handleModelAvailabilityFailure(RequestIDFromContext(ctx), "provider_stream_probe", item.ID, req.Model, classified)
+		}
+		if classified.Kind != accounts.KindCanceled {
+			e.markClassified(item.ID, classified, req.Model)
+		}
 		status := accounts.AttemptStatusError
 		if classified.Failover {
 			status = accounts.AttemptStatusFailover
@@ -2608,6 +2676,7 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 
 			if err == nil {
 				result.AttemptCount = i + 1
+				result.TTFBMs = int(time.Since(startedAll).Milliseconds())
 				e.observeRouting(&loop.routing, poolID)
 				// Bind at response headers, not after the stream body ends. A
 				// follow-up turn can start while the first stream is still
@@ -2659,24 +2728,33 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			resp.Body = providers.NewIdleBody(resp.Body, e.StreamIdle)
 		}
 		if err != nil {
+			finished := time.Now().UTC()
+			latency := int(finished.Sub(started).Milliseconds())
 			if requestContextDone(ctx, err) {
-				latency := int(time.Since(started).Milliseconds())
+				classified := ClassifyError(err)
 				e.recordAttempt(ctx, accounts.RequestAttempt{
-					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
-					Status: accounts.AttemptStatusError, ErrorKind: accounts.KindUnavailable, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
 				})
 				release()
 				return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
 			}
-			classified := Classify(0, err.Error(), "", accounts.KindUnavailable, "")
-			if errors.Is(err, providers.ErrFirstByteTimeout) || errors.Is(err, providers.ErrStreamIdle) {
-				classified = ClassifyError(err)
+			classified := ClassifyError(err)
+			if classified.Kind == "" {
+				classified = Classify(0, err.Error(), "", accounts.KindUnavailable, "")
 			}
 			loop.lastErr = NewExecutionError(classified, fmt.Errorf("worker %s stream request failed: %w", item.ID, err))
 			e.markClassified(item.ID, classified, loop.attemptModel(item, req))
-			latency := int(time.Since(started).Milliseconds())
+			if !loop.canFailover(classified) {
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorMessage: truncateErr(loop.lastErr.Error()), LatencyMs: &latency,
+				})
+				release()
+				return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, loop.lastErr
+			}
 			e.recordAttempt(ctx, accounts.RequestAttempt{
-				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
+				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
 				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorMessage: truncateErr(loop.lastErr.Error()), LatencyMs: &latency,
 			})
 			loop.failover(e, item)
@@ -2773,12 +2851,13 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
 		}
 		resp.Body = probed
+		attemptLatency := int(time.Since(started).Milliseconds())
 		ttfb := int(time.Since(startedAll).Milliseconds())
-		e.markOKLatency(poolID, loop.attemptModel(item, req), ttfb)
+		e.markOKLatency(poolID, loop.attemptModel(item, req), attemptLatency)
 		headerAt := time.Now().UTC()
 		e.recordAttempt(ctx, accounts.RequestAttempt{
 			AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &headerAt,
-			Status: accounts.AttemptStatusOK, HTTPStatus: ptrInt(resp.StatusCode), LatencyMs: &ttfb,
+			Status: accounts.AttemptStatusOK, HTTPStatus: ptrInt(resp.StatusCode), LatencyMs: &attemptLatency,
 		})
 		e.observeRouting(&loop.routing, poolID)
 		e.bindSession(loop.routing, poolID)

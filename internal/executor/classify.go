@@ -13,6 +13,14 @@ import (
 
 const maxRetryAfter = 10 * time.Minute
 const minRateLimitCooldown = 30 * time.Second
+const maxQuotaRetryAfter = 24 * time.Hour
+
+// Test seams: cooldown jitter and Retry-After parsing are deterministic when
+// tests install fixed clock/random sources.
+var (
+	retryAfterNow       = time.Now
+	cooldownJitterInt63 = rand.Int63n
+)
 
 type Classified struct {
 	Kind       string
@@ -68,18 +76,21 @@ func applyCooldownJitter(d time.Duration) time.Duration {
 	if span <= 0 {
 		return d
 	}
-	return d - span + time.Duration(rand.Int63n(int64(2*span)+1))
+	return d - span + time.Duration(cooldownJitterInt63(int64(2*span)+1))
 }
 
 func ParseRetryAfterHint(body, header string, fallback time.Duration) time.Duration {
-	now := time.Now()
+	return clampRetryAfter(parseRetryAfterHintValue(body, header, fallback, retryAfterNow()))
+}
+
+func parseRetryAfterHintValue(body, header string, fallback time.Duration, now time.Time) time.Duration {
 	if parsed := parseRetryAfterValue(header, now); parsed > 0 {
-		return clampRetryAfter(parsed)
+		return parsed
 	}
 	if parsed := retryAfterFromBody(body, now); parsed > 0 {
-		return clampRetryAfter(parsed)
+		return parsed
 	}
-	return clampRetryAfter(fallback)
+	return fallback
 }
 
 func parseRetryAfterValue(raw string, now time.Time) time.Duration {
@@ -188,6 +199,8 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 			kind = KindModelNotAvailable
 		case notReadyLike(lower):
 			kind = KindNotReady
+		case status == 499:
+			kind = KindCanceled
 		case IsInvalidRequestText(lower) || typeHint == KindInvalidRequest:
 			kind = KindInvalidRequest
 		case (authLike(lower) && !quotaLike(lower, code, typ) && !rateLike(lower)) || typeHint == KindAuth:
@@ -230,9 +243,23 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 		// When every account is exhausted the route itself stops with
 		// insufficient_quota (see quotaBlockedMessage / coolingPickError).
 		out.Failover = true
-		out.Cooldown = NextLocalMidnightCooldown()
+		if hint := parseRetryAfterHintValue(body, retryAfter, 0, retryAfterNow()); hint > 0 {
+			if hint > maxQuotaRetryAfter {
+				hint = maxQuotaRetryAfter
+			}
+			out.Cooldown = hint
+		} else {
+			out.Cooldown = NextLocalMidnightCooldown()
+		}
 		out.Code = firstNonEmpty(code, "insufficient_quota")
 		out.Type = "insufficient_quota"
+	case KindCanceled:
+		out.Status = 499
+		out.Failover = false
+		out.Cooldown = 0
+		out.Code = firstNonEmpty(code, "request_canceled")
+		out.Type = firstNonEmpty(typ, "api_error")
+		out.Source = CooldownSourceGateway
 	case KindRateLimit:
 		out.Status = 429
 		if code == providers.CodeUpstreamQueued {

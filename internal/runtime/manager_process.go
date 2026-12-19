@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +15,97 @@ import (
 
 // Child-process lifecycle. HOME/CLI/daemon spawn live in providers/qoder;
 // this file owns process tables, restart, and pool upsert.
+
+// allocatePortLocked hands out a worker port from the configured range,
+// preferring released ports before advancing the cursor and wrapping at 65535.
+// Caller must hold m.mu.
+func (m *Manager) allocatePortLocked(accountID string) (int, error) {
+	base := m.config.BasePort
+	if base <= 0 || base > 65535 {
+		base = 32100
+	}
+	if m.usedPorts == nil {
+		m.usedPorts = map[int]string{}
+	}
+	if m.ports == nil {
+		m.ports = map[string]int{}
+	}
+	for len(m.freePorts) > 0 {
+		port := m.freePorts[len(m.freePorts)-1]
+		m.freePorts = m.freePorts[:len(m.freePorts)-1]
+		if port < base || port > 65535 {
+			continue
+		}
+		if _, used := m.usedPorts[port]; used {
+			continue
+		}
+		m.usedPorts[port] = accountID
+		m.ports[accountID] = port
+		return port, nil
+	}
+	span := 65536 - base
+	start := m.nextPort
+	if start < base || start > 65535 {
+		start = base
+	}
+	for offset := 0; offset < span; offset++ {
+		port := base + (start-base+offset)%span
+		if _, used := m.usedPorts[port]; used {
+			continue
+		}
+		m.usedPorts[port] = accountID
+		m.ports[accountID] = port
+		m.nextPort = base + (port-base+1)%span
+		return port, nil
+	}
+	return 0, fmt.Errorf("no worker ports available in range %d-65535", base)
+}
+
+// releasePortLocked returns accountID's port to the allocator. Caller must hold m.mu.
+func (m *Manager) releasePortLocked(accountID string) {
+	port, ok := m.ports[accountID]
+	if !ok {
+		return
+	}
+	delete(m.ports, accountID)
+	if owner, used := m.usedPorts[port]; used && owner == accountID {
+		delete(m.usedPorts, port)
+	}
+	if len(m.freePorts) < 1024 {
+		m.freePorts = append(m.freePorts, port)
+	}
+}
+
+// releasePortValueLocked releases one specific reservation without touching a
+// newer port another attempt may have stored for the same account.
+func (m *Manager) releasePortValueLocked(accountID string, port int) {
+	if owner, used := m.usedPorts[port]; used && owner == accountID {
+		delete(m.usedPorts, port)
+	}
+	if current, ok := m.ports[accountID]; ok && current == port {
+		delete(m.ports, accountID)
+	}
+	if len(m.freePorts) < 1024 {
+		m.freePorts = append(m.freePorts, port)
+	}
+}
+
+// stopChildProcess removes a child process from the table, stops it, and only
+// then releases its port so a replacement cannot race the old listener.
+func (m *Manager) stopChildProcess(id string) error {
+	m.mu.Lock()
+	process := m.processes[id]
+	delete(m.processes, id)
+	m.mu.Unlock()
+	var stopErr error
+	if process != nil {
+		stopErr = process.Stop()
+	}
+	m.mu.Lock()
+	m.releasePortLocked(id)
+	m.mu.Unlock()
+	return stopErr
+}
 
 func (m *Manager) ReplaceProxyAPIKey(ctx context.Context, key string) error {
 	if m == nil {
@@ -61,12 +153,26 @@ func (m *Manager) startAccount(ctx context.Context, account Account) error {
 	return m.startAccountInternal(ctx, account)
 }
 
+func (m *Manager) ensureNoChildWorker(accountID string) error {
+	if err := m.stopChildProcess(accountID); err != nil {
+		return err
+	}
+	runtimeDir := filepath.Join(m.config.DataDir, "runtime", accountID)
+	if err := os.RemoveAll(runtimeDir); err != nil {
+		log.Printf("cleanup legacy worker home account=%s: %v", accountID, err)
+	}
+	return nil
+}
+
 func (m *Manager) startAccountInternal(ctx context.Context, account Account) error {
 	descriptor, _, err := providers.Resolve(account.Provider, account.ProviderRegion)
 	if err != nil {
 		return err
 	}
 	if descriptor.Runtime == providers.RuntimeInProcess {
+		if err := m.ensureNoChildWorker(account.ID); err != nil {
+			return err
+		}
 		if m.runCtx.Err() != nil {
 			return errManagerClosed
 		}
@@ -85,10 +191,15 @@ func (m *Manager) startAccountInternal(ctx context.Context, account Account) err
 	// credential format that runs fully in-process instead (Qoder PAT accounts
 	// signing/fetching through the adapter). Skip the per-account Node+WASM
 	// worker spawn for those accounts; legacy blobs fall through to the worker
-	// path until the operator re-logs them.
+	// path until the operator re-logs them. A live legacy worker for the same
+	// account is stopped and its HOME removed so it cannot keep running or
+	// leave credentials behind after the PAT conversion.
 	worker := m.workerRuntimeFor(descriptor.ID)
 	if worker != nil && m.accountUsesInProcessCredential(ctx, account.ID, worker) {
 		log.Printf("[%s] account %s: in-process credential stored, skipping worker spawn", descriptor.ID, account.ID)
+		if err := m.ensureNoChildWorker(account.ID); err != nil {
+			return err
+		}
 		if m.runCtx.Err() != nil {
 			return errManagerClosed
 		}
@@ -113,8 +224,17 @@ func (m *Manager) startAccountInternal(ctx context.Context, account Account) err
 		m.mu.Unlock()
 		return nil
 	}
-	port := m.nextPort
-	m.nextPort++
+	// A port reservation without a process means another start for this
+	// account is still spawning. Do not spawn a second worker.
+	if _, reserved := m.ports[account.ID]; reserved {
+		m.mu.Unlock()
+		return nil
+	}
+	port, err := m.allocatePortLocked(account.ID)
+	if err != nil {
+		m.mu.Unlock()
+		return fmt.Errorf("start account %s: %w", account.ID, err)
+	}
 	m.mu.Unlock()
 	notReady := false
 	m.pool.Upsert(Item{
@@ -128,29 +248,45 @@ func (m *Manager) startAccountInternal(ctx context.Context, account Account) err
 	})
 
 	if worker == nil {
+		m.mu.Lock()
+		m.releasePortValueLocked(account.ID, port)
+		m.mu.Unlock()
 		return fmt.Errorf("start account %s: no child-process worker runtime registered", account.ID)
 	}
 	home := filepath.Join(m.config.DataDir, "runtime", account.ID)
 	if err := worker.MaterializeHome(ctx, nativeCredentialStore{store: m.store}, account.ID, account.ProviderRegion, home); err != nil {
+		m.mu.Lock()
+		m.releasePortValueLocked(account.ID, port)
+		m.mu.Unlock()
 		return err
 	}
 	process, err := m.starter.Start(ctx, account, home, port)
 	if err != nil {
+		m.mu.Lock()
+		m.releasePortValueLocked(account.ID, port)
+		m.mu.Unlock()
 		return fmt.Errorf("start account %s: %w", account.ID, err)
 	}
 	m.mu.Lock()
 	if m.runCtx.Err() != nil {
 		m.mu.Unlock()
 		_ = process.Stop()
+		m.mu.Lock()
+		m.releasePortValueLocked(account.ID, port)
+		m.mu.Unlock()
 		return errManagerClosed
 	}
 	if _, exists := m.processes[account.ID]; exists {
 		m.mu.Unlock()
 		_ = process.Stop()
+		m.mu.Lock()
+		m.releasePortValueLocked(account.ID, port)
+		m.mu.Unlock()
 		return nil
 	}
 	m.processes[account.ID] = process
 	restarts := m.restarts[account.ID]
+	m.watchWG.Add(1)
 	m.mu.Unlock()
 	m.pool.Upsert(Item{
 		ID: account.ID, URL: process.URL(), Provider: descriptor.ID,
@@ -347,15 +483,8 @@ func (m *Manager) SyncCredential(ctx context.Context, id, authType string) error
 }
 
 func (m *Manager) stopAccount(id string) error {
-	m.mu.Lock()
-	process := m.processes[id]
-	delete(m.processes, id)
-	m.mu.Unlock()
 	m.pool.Remove(id)
-	if process == nil {
-		return nil
-	}
-	return process.Stop()
+	return m.stopChildProcess(id)
 }
 
 func (m *Manager) AccountURL(id string) (string, bool) {

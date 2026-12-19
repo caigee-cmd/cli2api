@@ -1647,7 +1647,7 @@ func (p *Pool) MarkDown(id string, d time.Duration, err string) {
 }
 
 func (p *Pool) MarkClassified(id string, c Classified) {
-	if p == nil || id == "" || c.Kind == KindModelNotAvailable {
+	if p == nil || id == "" || c.Kind == KindModelNotAvailable || c.Kind == KindCanceled {
 		return
 	}
 	var changed *Item

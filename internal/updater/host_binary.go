@@ -86,20 +86,23 @@ func (e *Executor) CommitHostBinary() error {
 	return replaceRunningBinary(hostPath, staged)
 }
 
+var renameFile = os.Rename
+
 func replaceRunningBinary(currentPath, nextPath string) error {
 	backupPath := currentPath + ".backup"
 	_ = os.Remove(backupPath)
+	hadCurrent := false
 	if _, err := os.Stat(currentPath); err == nil {
-		if err := os.Rename(currentPath, backupPath); err != nil {
+		hadCurrent = true
+		if err := renameFile(currentPath, backupPath); err != nil {
 			return fmt.Errorf("backup host updater: %w", err)
 		}
 	}
-	if err := os.Rename(nextPath, currentPath); err != nil {
-		if runtime.GOOS == "windows" {
-			return nil
-		}
-		if restoreErr := os.Rename(backupPath, currentPath); restoreErr != nil && !os.IsNotExist(restoreErr) {
-			return fmt.Errorf("replace host updater: %w (restore error: %v)", err, restoreErr)
+	if err := renameFile(nextPath, currentPath); err != nil {
+		if hadCurrent {
+			if restoreErr := renameFile(backupPath, currentPath); restoreErr != nil && !os.IsNotExist(restoreErr) {
+				return fmt.Errorf("replace host updater: %w (restore error: %v)", err, restoreErr)
+			}
 		}
 		return fmt.Errorf("replace host updater: %w", err)
 	}
@@ -169,14 +172,17 @@ func validateHostBinaryURL(raw string) error {
 	if err != nil {
 		return fmt.Errorf("invalid download URL")
 	}
-	if parsed.Scheme != "https" || parsed.User != nil {
+	if parsed.Scheme != "https" || parsed.User != nil || parsed.Hostname() == "" {
 		return fmt.Errorf("untrusted download URL")
 	}
-	host := strings.ToLower(parsed.Host)
+	if port := parsed.Port(); port != "" && port != "443" {
+		return fmt.Errorf("untrusted download port %s", port)
+	}
+	host := strings.ToLower(parsed.Hostname())
 	if host == "github.com" || strings.HasSuffix(host, ".github.com") || host == "objects.githubusercontent.com" || strings.HasSuffix(host, ".githubusercontent.com") {
 		return nil
 	}
-	return fmt.Errorf("untrusted download host %s", parsed.Host)
+	return fmt.Errorf("untrusted download host %s", parsed.Hostname())
 }
 
 func verifyHostBinaryChecksum(asset string, body, checksums []byte) error {

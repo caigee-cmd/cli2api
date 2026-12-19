@@ -2,7 +2,6 @@ package executor
 
 import (
 	"errors"
-	"math/rand"
 	"strconv"
 	"strings"
 	"time"
@@ -62,7 +61,7 @@ func (e ChatExecutor) orderedSeats(plan *AggregatePlan, publicModel string, allo
 	opts := route.SeatOrderOptions{
 		RotateKey:   plan.ID + "|seats",
 		Advance:     advance,
-		RandFloat64: rand.Float64,
+		RandFloat64: adaptiveRandFloat64,
 	}
 	if e.Pool != nil {
 		opts.RotateIDs = e.Pool.RotateIDs

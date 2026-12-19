@@ -30,6 +30,10 @@ type ManagerConfig struct {
 	MaxLogWriters   io.Writer
 	RestartDelay    time.Duration
 	RestartMaxDelay time.Duration
+	// StartupTimeout bounds how long a freshly spawned child-process worker may
+	// stay unreachable before the watchdog restarts it with backoff. Zero uses
+	// defaultWorkerStartupTimeout.
+	StartupTimeout time.Duration
 }
 
 type ManagedProcess interface {
@@ -98,6 +102,10 @@ type Manager struct {
 	recoverUnwindHook func(id string)
 	recoverDone       sync.WaitGroup
 	nextPort          int
+	ports             map[string]int
+	usedPorts         map[int]string
+	freePorts         []int
+	watchWG           sync.WaitGroup
 	httpClient        *http.Client
 	runCtx            context.Context
 	cancel            context.CancelFunc
@@ -211,6 +219,8 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 		recoverPending:    map[string]string{},
 		startEpoch:        map[string]uint64{},
 		nextPort:          config.BasePort,
+		ports:             map[string]int{},
+		usedPorts:         map[int]string{},
 		httpClient:        providers.NewHTTPClient(2 * time.Second),
 		runCtx:            runCtx,
 		cancel:            cancel,
@@ -635,6 +645,7 @@ func (m *Manager) Close() error {
 	m.bgClosed = true
 	m.cancel()
 	m.mu.Unlock()
+	m.watchWG.Wait()
 	m.bgWG.Wait()
 	m.recoverDone.Wait()
 	m.quotaAfterUseDone.Wait()
@@ -644,6 +655,9 @@ func (m *Manager) Close() error {
 		processes = append(processes, process)
 	}
 	m.processes = map[string]ManagedProcess{}
+	m.ports = map[string]int{}
+	m.usedPorts = map[int]string{}
+	m.freePorts = nil
 	m.mu.Unlock()
 	var joined error
 	for _, process := range processes {

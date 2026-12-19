@@ -29,6 +29,9 @@ const (
 	adaptiveSampleTTL = 15 * time.Minute
 )
 
+// adaptiveRandFloat64 is a deterministic test seam for weighted picks/seats.
+var adaptiveRandFloat64 = rand.Float64
+
 // adaptiveSample is the live health of one account[/model] for adaptive pick.
 type adaptiveSample struct {
 	errorEMA   float64 // 0..1, higher = worse
@@ -269,7 +272,7 @@ func adaptiveScoreWeight(item Item, sample *adaptiveSample, peerMedian float64, 
 // Must be called with p.mu held. The [0,1) roll is stored on p.lastAdaptiveRoll
 // so SelectStateful can replay the same AdaptivePickWeighted decision.
 func (p *Pool) pickAdaptiveIdx(items []Item, cand []int, q RouteQuery, lastID string) Item {
-	roll := rand.Float64()
+	roll := adaptiveRandFloat64()
 	p.lastAdaptiveRoll = roll
 	if len(cand) == 1 {
 		return items[cand[0]]

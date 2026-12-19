@@ -149,6 +149,7 @@ func classifyErrorRaw(err error) Classified {
 		return Classified{
 			Kind: accounts.KindCanceled, Status: 499, Failover: false,
 			Code: "request_canceled", Message: err.Error(),
+			Source: CooldownSourceGateway,
 		}
 	}
 	if errors.Is(err, providers.ErrUnsupported) {
@@ -210,6 +211,16 @@ func classifyErrorRaw(err error) Classified {
 	if message == "" {
 		message = providerErr.Error()
 	}
+	if providerErr.Kind == accounts.KindCanceled {
+		// An upstream 499/canceled answer is not an account failure: never
+		// cool or rotate for it, and attribute the cancellation locally.
+		return Classified{
+			Kind: accounts.KindCanceled, Status: 499, Failover: false,
+			Code: firstNonEmpty(providerErr.Code, "request_canceled"),
+			Type: firstNonEmpty(providerErr.Type, "api_error"),
+			Message: message, Source: CooldownSourceGateway,
+		}
+	}
 	classified := Classify(providerErr.Status, message, "", providerErr.Kind, "")
 	if classified.Source == "" {
 		classified.Source = CooldownSourceUpstream
@@ -232,7 +243,7 @@ func classifyErrorRaw(err error) Classified {
 		classified.Status = http.StatusTooManyRequests
 		classified.Failover = false
 		classified.Cooldown = 0
-		classified.RetryAfter = providerErr.RetryAfter
+		classified.RetryAfter = clampRetryAfter(providerErr.RetryAfter)
 		return classified
 	case providers.CodeClientVersionTooLow:
 		classified.Failover = false
@@ -277,7 +288,7 @@ func classifyErrorRaw(err error) Classified {
 		case providerErr.Code == "4011" && providerErr.RetryAfter <= 0:
 			classified.Cooldown = 5 * time.Minute
 		case providerErr.RetryAfter > 0:
-			classified.Cooldown = providerErr.RetryAfter
+			classified.Cooldown = clampRetryAfter(providerErr.RetryAfter)
 			if classified.Cooldown < 30*time.Second {
 				classified.Cooldown = 30 * time.Second
 			}
@@ -287,6 +298,9 @@ func classifyErrorRaw(err error) Classified {
 		// Quota stays account-wide; Classify already marks it for failover.
 		if providerErr.RetryAfter > 0 {
 			classified.Cooldown = providerErr.RetryAfter
+			if classified.Cooldown > maxQuotaRetryAfter {
+				classified.Cooldown = maxQuotaRetryAfter
+			}
 		}
 	}
 	classified.RetryAfter = classified.Cooldown

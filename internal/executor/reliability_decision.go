@@ -170,10 +170,10 @@ func Decide(c Classified, hasPeer bool, kindLeft int) Decision {
 		Duration: c.Cooldown,
 		Wait:     c.RetryAfter,
 	}
-	if c.Kind == KindModelNotAvailable || c.Kind == KindInvalidRequest {
+	if c.Kind == KindModelNotAvailable || c.Kind == KindInvalidRequest || c.Kind == KindCanceled {
 		d.Scope = CoolScopeNone
 		d.Cool = false
-		if c.Failover && hasPeer && kindLeft > 0 {
+		if c.Failover && c.Kind != KindCanceled && hasPeer && kindLeft > 0 {
 			d.Action = ActionRetry
 		} else {
 			d.Action = ActionTerminal

@@ -46,6 +46,12 @@ func (m *Manager) StopAccount(id string) error {
 }
 
 func (m *Manager) RemoveAccount(id string) error {
+	// Stop any live worker before deleting its HOME: on Windows a running
+	// process keeps files locked, and even on Unix an orphaned worker would
+	// keep serving an account that no longer exists.
+	if err := m.stopAccount(id); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	delete(m.restarts, id)
 	delete(m.restartBackoff, id)
@@ -53,6 +59,8 @@ func (m *Manager) RemoveAccount(id string) error {
 	// another probe to clear these, so the maps would grow with every removal.
 	delete(m.healthFailures, id)
 	delete(m.reconcileAt, id)
+	delete(m.recoverPending, id)
+	delete(m.startEpoch, id)
 	m.mu.Unlock()
 	runtimeDir := filepath.Join(m.config.DataDir, "runtime", id)
 	if err := os.RemoveAll(runtimeDir); err != nil {

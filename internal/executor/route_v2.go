@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"math/rand"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/core/route"
@@ -43,7 +42,7 @@ func (p *Pool) pickViaCoreLocked(items []Item, cand []int, q RouteQuery, strateg
 		cands = append(cands, c)
 	}
 	p.coreCands = cands
-	roll := rand.Float64()
+	roll := adaptiveRandFloat64()
 	p.lastAdaptiveRoll = roll
 	st := route.State{
 		LastID:       p.lastPicked[key],

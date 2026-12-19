@@ -1150,6 +1150,9 @@ func (manager *Manager) restartStuckWorker(id string, probeErr error) {
 			log.Printf("worker liveness: stop %s failed: %v", id, perr)
 		}
 	}
+	manager.mu.Lock()
+	manager.releasePortLocked(id)
+	manager.mu.Unlock()
 	reason := "worker liveness probe failed"
 	if probeErr != nil {
 		reason = "worker liveness probe failed: " + probeErr.Error()

@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -179,25 +180,69 @@ func (m *Manager) resetRestartBackoff(id string) {
 	delete(m.restartBackoff, id)
 	m.mu.Unlock()
 }
+const defaultWorkerStartupTimeout = 2 * time.Minute
+
 func (m *Manager) watchAccount(id string, process ManagedProcess) {
+	defer m.watchWG.Done()
+	startupTimeout := m.config.StartupTimeout
+	if startupTimeout <= 0 {
+		startupTimeout = defaultWorkerStartupTimeout
+	}
+	startupTimer := time.NewTimer(startupTimeout)
+	defer startupTimer.Stop()
+	startupC := startupTimer.C
 	var exitErr error
-	select {
-	case exitErr = <-process.Done():
-	case <-m.runCtx.Done():
-		return
+	for {
+		select {
+		case exitErr = <-process.Done():
+			m.mu.Lock()
+			if m.processes[id] != process {
+				m.mu.Unlock()
+				return
+			}
+			delete(m.processes, id)
+			m.releasePortLocked(id)
+			m.mu.Unlock()
+			message := "account daemon exited"
+			if exitErr != nil {
+				message = exitErr.Error()
+			}
+			m.beginAccountRecovery(id, errors.New(message))
+			return
+		case <-m.runCtx.Done():
+			return
+		case <-startupC:
+			startupC = nil
+			item, ok := m.pool.ByID(id)
+			if !ok || item.RuntimeState == "ready" || item.RuntimeState == "hot" || item.RuntimeState == "dead" ||
+				(item.Ready != nil && *item.Ready) {
+				continue
+			}
+			// The process may be alive and serving /health while still
+			// warming up or waiting for login. Only restart when the port is
+			// genuinely unreachable past the startup deadline.
+			probeCtx, cancel := context.WithTimeout(m.runCtx, 2*time.Second)
+			alive, _ := m.probeHealthOnly(probeCtx, item)
+			cancel()
+			if alive || m.runCtx.Err() != nil {
+				continue
+			}
+			m.mu.Lock()
+			if m.processes[id] != process {
+				m.mu.Unlock()
+				return
+			}
+			delete(m.processes, id)
+			m.mu.Unlock()
+			m.pool.Remove(id)
+			_ = process.Stop()
+			m.mu.Lock()
+			m.releasePortLocked(id)
+			m.mu.Unlock()
+			m.beginAccountRecovery(id, fmt.Errorf("worker startup timed out after %s", startupTimeout))
+			return
+		}
 	}
-	m.mu.Lock()
-	if m.processes[id] != process {
-		m.mu.Unlock()
-		return
-	}
-	delete(m.processes, id)
-	m.mu.Unlock()
-	message := "account daemon exited"
-	if exitErr != nil {
-		message = exitErr.Error()
-	}
-	m.beginAccountRecovery(id, errors.New(message))
 }
 
 func (m *Manager) restartDelay(level int) time.Duration {

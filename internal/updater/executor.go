@@ -79,8 +79,23 @@ type dataMount struct {
 
 func newDownloadHTTPClient() *http.Client {
 	// Asset downloads 302 to objects.githubusercontent.com; follow redirects
-	// but strip Authorization off api.github.com and pin public-IP dials.
-	return providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(10*time.Minute, stripGitHubAuthOnRedirect))
+	// but validate every redirect target against the trusted GitHub release
+	// hosts, strip Authorization off api.github.com, and pin public-IP dials.
+	return providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(10*time.Minute, func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("too many download redirects")
+		}
+		if req == nil || req.URL == nil {
+			return fmt.Errorf("invalid download redirect")
+		}
+		if err := validateHostBinaryURL(req.URL.String()); err != nil {
+			return err
+		}
+		if !isTrustedGitHubAPIHost(req.URL) {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}))
 }
 
 func NewExecutor(config ExecutorConfig) *Executor {
@@ -114,13 +129,6 @@ func NewExecutor(config ExecutorConfig) *Executor {
 		// but strip Authorization off api.github.com and pin public-IP dials.
 		download: newDownloadHTTPClient(),
 	}
-}
-
-func stripGitHubAuthOnRedirect(req *http.Request, via []*http.Request) error {
-	if req != nil && !isTrustedGitHubAPIHost(req.URL) {
-		req.Header.Del("Authorization")
-	}
-	return nil
 }
 
 func isTrustedGitHubAPIHost(value *url.URL) bool {

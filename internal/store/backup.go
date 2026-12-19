@@ -4,15 +4,22 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
+
 	_ "modernc.org/sqlite"
 )
+
+// sqliteBackupNamePattern matches only files produced by Backup. Pruning must
+// never delete an unrelated qoder-*.db file an operator placed in the backup
+// directory.
+var sqliteBackupNamePattern = regexp.MustCompile(`^qoder-[0-9]{8}T[0-9]{6}\.[0-9]{9}Z\.db$`)
 
 func (s *Store) Backup(ctx context.Context, directory string, keep int) (accounts.Backup, error) {
 	if s == nil || s.db == nil {
@@ -30,22 +37,26 @@ func (s *Store) Backup(ctx context.Context, directory string, keep int) (account
 	finalPath := filepath.Join(directory, name)
 	tempPath := finalPath + ".tmp"
 	_ = os.Remove(tempPath)
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(tempPath)
+		}
+	}()
 
 	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", tempPath); err != nil {
 		return accounts.Backup{}, fmt.Errorf("snapshot sqlite: %w", err)
 	}
 	if err := verifySQLiteBackup(ctx, tempPath); err != nil {
-		_ = os.Remove(tempPath)
 		return accounts.Backup{}, err
 	}
 	if err := os.Chmod(tempPath, 0o600); err != nil {
-		_ = os.Remove(tempPath)
 		return accounts.Backup{}, fmt.Errorf("secure sqlite backup: %w", err)
 	}
 	if err := os.Rename(tempPath, finalPath); err != nil {
-		_ = os.Remove(tempPath)
 		return accounts.Backup{}, fmt.Errorf("publish sqlite backup: %w", err)
 	}
+	published = true
 	if keep <= 0 {
 		keep = 5
 	}
@@ -69,6 +80,17 @@ func verifySQLiteBackup(ctx context.Context, path string) error {
 	if result != "ok" {
 		return fmt.Errorf("verify sqlite backup: %s", result)
 	}
+	rows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("verify sqlite backup foreign keys: %w", err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return fmt.Errorf("verify sqlite backup: foreign key violation")
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("verify sqlite backup foreign keys: %w", err)
+	}
 	return nil
 }
 
@@ -79,20 +101,17 @@ func pruneSQLiteBackups(directory string, keep int) error {
 	}
 	type candidate struct {
 		name string
-		time time.Time
 	}
 	backups := make([]candidate, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "qoder-") || !strings.HasSuffix(entry.Name(), ".db") {
+		if entry.IsDir() || !sqliteBackupNamePattern.MatchString(entry.Name()) {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil {
-			return fmt.Errorf("inspect sqlite backup: %w", err)
-		}
-		backups = append(backups, candidate{name: entry.Name(), time: info.ModTime()})
+		backups = append(backups, candidate{name: entry.Name()})
 	}
-	sort.Slice(backups, func(i, j int) bool { return backups[i].time.After(backups[j].time) })
+	// Names embed a fixed-width UTC timestamp; sorting by name keeps the
+	// newest backup even when mtimes were altered by a copy or backup tool.
+	sort.Slice(backups, func(i, j int) bool { return backups[i].name > backups[j].name })
 	if len(backups) <= keep {
 		return nil
 	}

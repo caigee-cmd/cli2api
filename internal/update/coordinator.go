@@ -757,6 +757,8 @@ func (c *Coordinator) monitor(jobID, agentJobID string) {
 			}
 			if status.State == "succeeded" {
 				c.Finish(jobID, "succeeded", "", true)
+				c.Maintenance.Store(false)
+				c.Running.Store(false)
 				return
 			}
 		}
