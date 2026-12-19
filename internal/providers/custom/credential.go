@@ -156,23 +156,11 @@ func NormalizeModels(raw []string) []string {
 	return out
 }
 
-// acceptBaseURL allows http for local gateways (Ollama, LM Studio, a LAN
-// relay) and rejects credentials, queries, and fragments in the address.
-// RFC1918 / loopback stay allowed: custom base_url is admin-configured for
-// personal LAN models. Link-local (including 169.254.169.254 cloud metadata),
-// multicast, and unspecified addresses are always rejected.
-var acceptBaseURL = func(parsed *url.URL) bool {
-	if parsed == nil || parsed.Host == "" {
-		return false
-	}
-	switch strings.ToLower(parsed.Scheme) {
-	case "http", "https":
-		return rejectCustomBaseHost(parsed.Hostname()) == nil
-	default:
-		return false
-	}
-}
-
+// rejectCustomBaseHost rejects link-local (including 169.254.169.254 cloud
+// metadata), multicast, and unspecified addresses. RFC1918 / loopback stay
+// allowed: custom base_url is admin-configured for personal LAN models
+// (Ollama, LM Studio, a LAN relay). Scheme, credentials, query, and fragment
+// checks live in BaseURLValue.
 func rejectCustomBaseHost(host string) error {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if host == "" {

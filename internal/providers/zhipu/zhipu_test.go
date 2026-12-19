@@ -45,6 +45,30 @@ func TestCredentialDefaultsToPayGAndRejectsBadBase(t *testing.T) {
 	}
 }
 
+func TestRejectOverrideHostBlocksMetadata(t *testing.T) {
+	if err := rejectOverrideHost("169.254.169.254"); err == nil {
+		t.Fatal("link-local metadata must be rejected")
+	}
+	if err := rejectOverrideHost("metadata.google.internal"); err == nil {
+		t.Fatal("GCP metadata host must be rejected")
+	}
+	if err := rejectOverrideHost("open.bigmodel.cn"); err != nil {
+		t.Fatalf("official host rejected: %v", err)
+	}
+	prev := acceptChatBase
+	acceptChatBase = func(parsed *url.URL) bool {
+		if parsed == nil || parsed.Host == "" || !strings.EqualFold(parsed.Scheme, "https") {
+			return false
+		}
+		return rejectOverrideHost(parsed.Hostname()) == nil
+	}
+	t.Cleanup(func() { acceptChatBase = prev })
+	bad := Credential{APIKey: "sk-test", BaseURL: "https://169.254.169.254/"}
+	if err := ValidateCredential(mustJSON(t, bad)); err == nil {
+		t.Fatal("link-local https base must be rejected under production acceptChatBase")
+	}
+}
+
 func TestChatEndpointKeepsV4(t *testing.T) {
 	got := chatEndpoint(CodingBaseURL, "/v1/chat/completions")
 	want := CodingBaseURL + "/chat/completions"

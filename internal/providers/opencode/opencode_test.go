@@ -82,6 +82,12 @@ func TestCredentialRoundTrip(t *testing.T) {
 	if err := ValidateCredential([]byte(`{"api_key":"sk-test","base_url":"http://127.0.0.1"}`)); err == nil {
 		t.Fatal("http base must be rejected")
 	}
+	if err := ValidateCredential([]byte(`{"api_key":"sk-test","base_url":"https://169.254.169.254/"}`)); err == nil {
+		t.Fatal("link-local metadata base must be rejected")
+	}
+	if err := ValidateCredential([]byte(`{"api_key":"sk-test","base_url":"https://metadata.google.internal/"}`)); err == nil {
+		t.Fatal("GCP metadata host must be rejected")
+	}
 }
 
 func TestParseCatalogDropsUnsupported(t *testing.T) {
