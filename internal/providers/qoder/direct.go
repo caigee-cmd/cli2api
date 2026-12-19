@@ -56,10 +56,14 @@ func NewDirect(store CredentialStore, region func(context.Context, string) (stri
 	d := &Direct{
 		store:  store,
 		region: region,
-		http:   providers.NewHTTPClient(0),
-		now:    time.Now,
-		ttfb:   resolveFirstByteTimeout(),
-		guard:  newTrafficGuard(trafficGuardConfigFromEnv()),
+		// Match checkin: redirects must not become SSRF or smuggle Cosy-* headers
+		// across hosts (Go strips Authorization on host change, not Cosy headers).
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		now:   time.Now,
+		ttfb:  resolveFirstByteTimeout(),
+		guard: newTrafficGuard(trafficGuardConfigFromEnv()),
 	}
 	if ps, ok := any(store).(accountProxyLookup); ok {
 		d.proxyStore = ps

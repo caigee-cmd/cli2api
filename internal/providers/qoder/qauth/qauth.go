@@ -673,7 +673,10 @@ func proxyURLFrom(ctx context.Context) string {
 // HTTPClient returns a short-lived client. When ctx carries WithProxyURL, the
 // egress proxy comes from core/transport.Factory.
 func HTTPClient(ctx context.Context, timeout time.Duration) *http.Client {
-	base := providers.NewHTTPClient(timeout)
+	// Match checkin: do not follow redirects (Cosy-* headers survive host changes).
+	base := providers.NewHTTPClientWithRedirect(timeout, func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	})
 	client, err := transport.Default().ClientWithBase(base, proxyURLFrom(ctx))
 	if err != nil || client == nil {
 		return providers.ApplyCloudDialGuard(base)
