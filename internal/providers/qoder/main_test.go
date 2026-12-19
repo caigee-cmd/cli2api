@@ -1,0 +1,14 @@
+package qoder
+
+import (
+	"os"
+	"testing"
+
+	"github.com/caigee-cmd/cli2api/internal/providers"
+)
+
+func TestMain(m *testing.M) {
+	// Package tests drive Direct/qauth against httptest loopback origins.
+	providers.CloudDialGuardExempt = true
+	os.Exit(m.Run())
+}

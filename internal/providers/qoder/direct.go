@@ -82,21 +82,30 @@ func (d *Direct) SetHTTP(client *http.Client) {
 }
 
 func (d *Direct) httpClient(ctx context.Context, accountID string) (*http.Client, error) {
+	var (
+		client *http.Client
+		err    error
+	)
 	if d.proxyStore == nil {
-		return transport.Default().ClientWithBase(d.http, "")
+		client, err = transport.Default().ClientWithBase(d.http, "")
+	} else {
+		account, getErr := d.proxyStore.Get(ctx, accountID)
+		if getErr != nil {
+			return nil, getErr
+		}
+		global := ""
+		if value, found, secErr := d.proxyStore.GetSecret(ctx, "proxy_url"); secErr != nil {
+			return nil, fmt.Errorf("load global proxy setting: %w", secErr)
+		} else if found {
+			global = strings.TrimSpace(value)
+		}
+		raw := transport.EffectiveProxy(account.ProxyURL, global)
+		client, err = transport.Default().ClientWithBase(d.http, raw)
 	}
-	account, err := d.proxyStore.Get(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
-	global := ""
-	if value, found, err := d.proxyStore.GetSecret(ctx, "proxy_url"); err != nil {
-		return nil, fmt.Errorf("load global proxy setting: %w", err)
-	} else if found {
-		global = strings.TrimSpace(value)
-	}
-	raw := transport.EffectiveProxy(account.ProxyURL, global)
-	return transport.Default().ClientWithBase(d.http, raw)
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 type directPrepared struct {

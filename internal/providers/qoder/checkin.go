@@ -493,10 +493,10 @@ type checkinRequester func(path, method string, refreshed bool) (map[string]any,
 // checkinHTTPClient is dedicated to OpenAPI calls so a slow campaigns
 // endpoint does not pin a chat-stream transport. It is unexported so tests
 // can swap it via a package var if needed (mirrors qauth.SetStreamTimeouts).
-var checkinHTTPClient = providers.NewHTTPClientWithRedirect(15*time.Second, func(*http.Request, []*http.Request) error {
+var checkinHTTPClient = providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(15*time.Second, func(*http.Request, []*http.Request) error {
 	// redirect: manual — see doRequest.
 	return http.ErrUseLastResponse
-})
+}))
 
 const checkinCampaignsPath = "/sash/api/v1/me/campaigns"
 

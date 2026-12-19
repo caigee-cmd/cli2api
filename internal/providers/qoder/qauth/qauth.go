@@ -676,9 +676,9 @@ func HTTPClient(ctx context.Context, timeout time.Duration) *http.Client {
 	base := providers.NewHTTPClient(timeout)
 	client, err := transport.Default().ClientWithBase(base, proxyURLFrom(ctx))
 	if err != nil || client == nil {
-		return base
+		return providers.ApplyCloudDialGuard(base)
 	}
-	return client
+	return providers.ApplyCloudDialGuard(client)
 }
 
 func postEncoded(ctx context.Context, urlStr string, obj interface{}, machineID, machineToken, machineType string) (map[string]interface{}, error) {
