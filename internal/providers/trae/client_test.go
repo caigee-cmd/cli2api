@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,36 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
+
+func TestMain(m *testing.M) {
+	// Package tests drive Trae against httptest http origins.
+	acceptTestEndpoint = true
+	os.Exit(m.Run())
+}
+
+func TestValidateCredentialRejectsMetadataAPIHost(t *testing.T) {
+	prev := acceptTestEndpoint
+	acceptTestEndpoint = false
+	t.Cleanup(func() { acceptTestEndpoint = prev })
+
+	for _, host := range []string{
+		"http://169.254.169.254",
+		"https://169.254.169.254/",
+		"https://metadata.google.internal/",
+	} {
+		raw := `{"refresh_token":"rt","uid":"u","api_host":"` + host + `"}`
+		if err := ValidateCredential([]byte(raw)); err == nil {
+			t.Fatalf("expected reject for api_host=%q", host)
+		}
+	}
+	if err := ValidateCredential([]byte(`{"refresh_token":"rt","uid":"u","api_host":"https://api.trae.com.cn"}`)); err != nil {
+		t.Fatalf("official host rejected: %v", err)
+	}
+	poisoned := Credential{RefreshToken: "rt", UID: "u", APIHost: "https://169.254.169.254/"}
+	if got := poisoned.AuthBase(); got != OAuthHost {
+		t.Fatalf("AuthBase must ignore poison, got %q", got)
+	}
+}
 
 type memStore struct {
 	// mu guards every field below. Redemption runs on a background goroutine
