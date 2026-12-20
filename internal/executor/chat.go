@@ -45,6 +45,10 @@ type ChatExecutor struct {
 	RetryPolicy RetryPolicy
 	// RouteWallClock caps the whole failover walk. Zero derives from StreamFirstByte.
 	RouteWallClock time.Duration
+	// Reliability, when set, carries the live retry / wall-clock shared by
+	// executor copies. App installs one pointer on the constructed executor so
+	// console changes reach the value copy the gateway serves from.
+	Reliability *ReliabilityState
 	// OnInFlightAcquire/Release mirror Pool.Acquire/Release onto RequestRecorder
 	// open-request tracking (same plane as recent_completions). Optional.
 	OnInFlightAcquire func(requestID, accountID string)
@@ -1536,8 +1540,12 @@ func (l *routeLoop) wallClockExpired() bool {
 // timeouts cannot hold a personal client for many minutes. An explicit
 // RouteWallClock wins; otherwise derive 3× first-byte (floor 2m, cap 5m).
 func (e ChatExecutor) routeWallClockBudget() time.Duration {
-	if e.RouteWallClock > 0 {
-		return e.RouteWallClock
+	wall := e.RouteWallClock
+	if _, live, ok := e.reliabilitySnapshot(); ok {
+		wall = live
+	}
+	if wall > 0 {
+		return wall
 	}
 	fb := e.StreamFirstByte
 	if fb <= 0 {
@@ -1553,8 +1561,19 @@ func (e ChatExecutor) routeWallClockBudget() time.Duration {
 	return budget
 }
 
+func (e ChatExecutor) reliabilitySnapshot() (RetryPolicy, time.Duration, bool) {
+	if e.Reliability == nil {
+		return RetryPolicy{}, 0, false
+	}
+	return e.Reliability.Snapshot()
+}
+
 func (e ChatExecutor) effectiveRetryPolicy() RetryPolicy {
-	normalized, err := NormalizeReliabilitySettings(ReliabilitySettings{Retry: e.RetryPolicy})
+	policy := e.RetryPolicy
+	if live, _, ok := e.reliabilitySnapshot(); ok {
+		policy = live
+	}
+	normalized, err := NormalizeReliabilitySettings(ReliabilitySettings{Retry: policy})
 	if err != nil {
 		return DefaultRetryPolicy()
 	}
@@ -1580,14 +1599,21 @@ func (e *ChatExecutor) ApplyReliabilitySettings(settings ReliabilitySettings) {
 	} else {
 		e.RouteWallClock = 0
 	}
+	// Copies of this executor (gateway handler, console snapshot) read the
+	// shared pointer, so publish there as well.
+	e.Reliability.Set(normalized.Retry, e.RouteWallClock)
 }
 
 // RoutingHealth builds a console snapshot of reliability + adaptive state.
 func (e ChatExecutor) RoutingHealth() RoutingHealth {
 	settings := PersonalReliabilitySettings()
 	settings.Retry = e.effectiveRetryPolicy()
-	if e.RouteWallClock > 0 {
-		settings.WallClockSeconds = int(e.RouteWallClock / time.Second)
+	wall := e.RouteWallClock
+	if _, live, ok := e.reliabilitySnapshot(); ok {
+		wall = live
+	}
+	if wall > 0 {
+		settings.WallClockSeconds = int(wall / time.Second)
 	}
 	health := RoutingHealth{
 		RetryPolicy:  settings.Retry,

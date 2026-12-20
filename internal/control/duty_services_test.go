@@ -382,8 +382,29 @@ func TestKeyRotationPersistsPublishesAndReloads(t *testing.T) {
 	if store.secrets["proxy_api_key"] != "new-secret" || runtime.proxyAPIKey != "new-secret" {
 		t.Fatalf("store=%q runtime=%q", store.secrets["proxy_api_key"], runtime.proxyAPIKey)
 	}
-	if got := log.names; !equalCalls(got, []string{"store.SetSecret", "runtime.ReplaceProxyAPIKey"}) {
+	if got := log.names; !equalCalls(got, []string{"store.GetSecret", "runtime.ReplaceProxyAPIKey", "store.SetSecret"}) {
 		t.Fatalf("calls=%v", got)
+	}
+}
+
+// A worker reload failure must not persist the new secret: otherwise the
+// browser keeps the old key while SQLite and the verifier already moved on.
+func TestKeyRotationLeavesStoreUntouchedWhenReloadFails(t *testing.T) {
+	svc, runtime, store, _ := newTestServices()
+	store.secrets["proxy_api_key"] = "old-secret"
+	runtime.proxyAPIKey = "old-secret"
+	runtime.replaceErr = errors.New("worker restart failed")
+	var published string
+	rot := &KeyRotation{
+		Keys: svc.Keys, Accounts: svc.Accounts, Mu: &sync.Mutex{},
+		Generate: func() (string, error) { return "new-secret", nil },
+		Publish:  func(secret string) { published = secret },
+	}
+	if _, err := rot.Rotate(context.Background()); err == nil {
+		t.Fatal("expected reload error")
+	}
+	if store.secrets["proxy_api_key"] != "old-secret" || published != "" {
+		t.Fatalf("store=%q published=%q", store.secrets["proxy_api_key"], published)
 	}
 }
 

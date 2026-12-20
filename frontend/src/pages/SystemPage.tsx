@@ -239,19 +239,15 @@ export function SystemPage() {
         <Tabs.ListContainer className="w-fit max-w-full overflow-x-auto">
           <Tabs.List aria-label={t('systemSettingsTitle')}>
             <Tab id="general" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               <GearSix size={13} />{t('settingsTabGeneral')}
             </Tab>
             <Tab id="routing" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               <ArrowsSplit size={13} />{t('settingsTabRouting')}
             </Tab>
             <Tab id="security" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               <ShieldCheck size={13} />{t('settingsTabSecurity')}
             </Tab>
             <Tab id="updates" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               <ArrowCircleUp size={13} />{t('settingsTabUpdates')}
             </Tab>
           </Tabs.List>

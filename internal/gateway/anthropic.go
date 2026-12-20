@@ -78,6 +78,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	execution.Context = executor.WithRawRequest(execution.Context, translate.ClientProtocolAnthropic, rawBody)
 	releaseKey, ok := h.reserveKeySlot(r)
 	if !ok {
+		h.finishCompatibility(execution, "", execution.ProviderFilter, "", accounts.RequestStatusError, 0, nil, errKeyConcurrencyLimited, 0, "")
 		writeAnthropicKeyConcurrencyLimited(w)
 		return
 	}

@@ -74,7 +74,13 @@ func New(cfg config.Config) *App {
 		panic(err)
 	}
 	if initialized {
-		log.Printf("[security] initialized API key and stored it in SQLite: %s", proxyAPIKey)
+		// Never log the secret itself: it is both the console key and an
+		// unrestricted /v1 key, and container logs outlive the container.
+		prefix := proxyAPIKey
+		if len(prefix) > 8 {
+			prefix = prefix[:8]
+		}
+		log.Printf("[security] initialized API key and stored it in SQLite: %s***", prefix)
 	}
 	proxyURL, err := EnsureProxyURL(context.Background(), store, cfg.ProxyURL)
 	if err != nil {
@@ -188,6 +194,8 @@ func New(cfg config.Config) *App {
 	}
 	// Soft-open + retry + wall-clock from persisted reliability settings
 	// (defaults to PersonalReliabilitySettings on first boot).
+	// The pointer is shared with the value copies the gateway and console hold.
+	chatExecutor.Reliability = &executor.ReliabilityState{}
 	chatExecutor.ApplyReliabilitySettings(reliabilitySettings)
 	a := &App{
 		Cfg:          cfg,

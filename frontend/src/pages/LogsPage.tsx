@@ -692,11 +692,9 @@ export function LogsPage() {
         <Tabs.ListContainer className="w-fit">
           <Tabs.List>
             <Tab id="requests" className="gap-1.5">
-              <Tabs.Indicator className="transition-none" />
               <Scroll size={13} />{t('logsRequests')}
             </Tab>
             <Tab id="runtime" className="gap-1.5">
-              <Tabs.Indicator className="transition-none" />
               <TerminalWindow size={13} />{t('logsRuntime')}
             </Tab>
           </Tabs.List>

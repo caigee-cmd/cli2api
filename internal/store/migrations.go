@@ -329,6 +329,10 @@ ALTER TABLE accounts ADD COLUMN available_timezone TEXT NOT NULL DEFAULT '';
 ALTER TABLE accounts ADD COLUMN available_days TEXT NOT NULL DEFAULT '';`},
 	{filename: "042_request_logs_created_id.sql", sql: `
 CREATE INDEX IF NOT EXISTS request_logs_created_at_id ON request_logs(created_at DESC, id DESC);`},
+	{filename: "043_drop_unused_request_log_indexes.sql", sql: `
+DROP INDEX IF EXISTS request_logs_created_at;
+DROP INDEX IF EXISTS request_logs_provider;
+DROP INDEX IF EXISTS request_logs_routing;`},
 }
 
 const schemaMigrationsDDL = `

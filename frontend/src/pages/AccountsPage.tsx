@@ -167,7 +167,9 @@ export function AccountsPage() {
   const [checkinAllRunning, setCheckinAllRunning] = useState(false)
   const pageOpenedAt = useRef(Date.now())
   const aliveRef = useRef(true)
+  const reloadSeq = useRef(0)
   const reloadAccounts = useCallback(async (refresh = false) => {
+    const seq = ++reloadSeq.current
     try {
       const [response, coverage] = await Promise.all([
         fetchAccounts(refresh),
@@ -175,6 +177,10 @@ export function AccountsPage() {
         fetchModelCoverage().catch(() => null),
       ])
       const next = response.data || EMPTY_ACCOUNTS
+      // Mount, add, toggle, check-in, cooldown clear, settings save, import and
+      // the SSE handler all reload concurrently; without this guard a slow
+      // early response overwrites a newer toggle/rename/quota state.
+      if (seq !== reloadSeq.current) return next
       setAccounts(next)
       const byAccount: Record<string, ModelCoverageAccount> = {}
       for (const entry of coverage?.accounts || []) {
@@ -183,7 +189,7 @@ export function AccountsPage() {
       setCoverageByAccount(byAccount)
       return next
     } finally {
-      setAccountsLoading(false)
+      if (seq === reloadSeq.current) setAccountsLoading(false)
     }
   }, [])
 

@@ -140,12 +140,12 @@ SELECT request_logs.created_at,
        error_kind,
        COALESCE(NULLIF(requested_model, ''), '(unknown)'),
        COALESCE(NULLIF(account_id, ''), '(unassigned)'),
-       `+providerKeyExpr+`,
+       `+providerKeyExprJoined+`,
        stream,
        latency_ms, ttfb_ms,
        prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
        `+creditExprNullable+`
-FROM request_logs`+requestLogsCreditJoin+where, args...)
+FROM request_logs`+requestLogsCreditJoin+requestLogsAccountJoin+where, args...)
 	if err != nil {
 		return accounts.RequestStats{}, fmt.Errorf("summarize request logs: %w", err)
 	}

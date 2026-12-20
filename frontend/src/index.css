@@ -808,12 +808,11 @@ body {
     font-size: var(--text-body);
   }
   .tabs__tab[data-selected="true"] {
-    color: var(--foreground);
+    color: var(--accent-soft-foreground);
+    background: var(--accent-soft);
   }
-  .tabs__indicator {
-    border-radius: calc(var(--radius) - 3px);
-    background: var(--segment);
-    box-shadow: 0 0 0 1px var(--hairline), var(--surface-shadow);
+  .tabs__tab[data-selected="true"]:hover {
+    background: var(--accent-soft-hover);
   }
 
   /* Chips: small pills, h-5. */

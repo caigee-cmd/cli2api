@@ -67,6 +67,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	releaseKey, ok := h.reserveKeySlot(r)
 	if !ok {
+		h.finishCompatibility(execution, "", execution.ProviderFilter, "", accounts.RequestStatusError, 0, nil, errKeyConcurrencyLimited, 0, "")
 		writeKeyConcurrencyLimited(w)
 		return
 	}
