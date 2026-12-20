@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers/qoder/qauth"
@@ -365,6 +366,18 @@ func randomUUID() (string, error) {
 }
 
 func rsaEncryptPKCS1(plain []byte) ([]byte, error) {
+	key, err := cosyServerPublicKey()
+	if err != nil {
+		return nil, err
+	}
+	//lint:ignore SA1019 the Qoder COSY auth protocol requires RSA PKCS#1 v1.5 encryption; OAEP is not accepted by the upstream endpoint.
+	return rsa.EncryptPKCS1v15(rand.Reader, key, plain)
+}
+
+// cosyServerPublicKey parses the pinned certificate once. Every chat prepare
+// used to PEM-decode and DER-parse it again, which is pure CPU on the request
+// path for a constant that never changes.
+var cosyServerPublicKey = sync.OnceValues(func() (*rsa.PublicKey, error) {
 	block, _ := pem.Decode([]byte(cosyServerPubKeyPEM))
 	if block == nil {
 		return nil, fmt.Errorf("decode qoder cosy public key")
@@ -377,9 +390,8 @@ func rsaEncryptPKCS1(plain []byte) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("qoder cosy public key is not RSA")
 	}
-	//lint:ignore SA1019 the Qoder COSY auth protocol requires RSA PKCS#1 v1.5 encryption; OAEP is not accepted by the upstream endpoint.
-	return rsa.EncryptPKCS1v15(rand.Reader, key, plain)
-}
+	return key, nil
+})
 
 func aesCBCEncrypt(plain, key, iv []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)

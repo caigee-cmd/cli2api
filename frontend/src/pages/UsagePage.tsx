@@ -17,6 +17,7 @@ import { PageAlert } from '@/components/ui/PageAlert'
 import { SkeletonBlock } from '@/components/ui/PageSkeletons'
 import type { DateRangeValue } from '@/components/ui/TimeRangePicker'
 import { useI18n } from '@/hooks/useI18n'
+import { useMediaQuery } from '@/hooks/useMediaQuery'
 import { useApiKeyOptions } from '@/hooks/useApiKeyOptions'
 import { formatCompact, formatCredits, formatLatency, formatPercent } from '@/lib/format'
 import { logsHref } from '@/lib/logsLink'
@@ -117,6 +118,10 @@ export function UsagePage() {
   const [apiKeyFilter, setApiKeyFilter] = useState(() => new URLSearchParams(window.location.search).get('api_key') ?? '')
   const { options: apiKeyOptions } = useApiKeyOptions()
   const requestRef = useRef(0)
+  // Only one of the two row layouts is mounted: with the server cap at 500
+  // rows, keeping the desktop table and the mobile cards alive together made
+  // every hover on the share bar re-render 1000 rows.
+  const isDesktop = useMediaQuery('(min-width: 768px)')
 
   // The key filter lives in the URL so a refresh or a shared link keeps it.
   // Only api_key is mirrored; the window and dimension stay page state.
@@ -324,7 +329,7 @@ export function UsagePage() {
           <div className="flex items-center gap-2 px-5 py-10 text-body text-muted"><ChartBar size={16} />{t('usageEmpty')}</div>
         ) : (
           <>
-            <div className="divide-y divide-separator md:hidden">
+            {isDesktop ? null : <div className="divide-y divide-separator md:hidden">
               {rows.map((row) => {
                 const clickable = Boolean(row.filter && stats)
                 const creditNeedsBreakdown = dim === 'model' && (row.providerCredits?.length ?? 0) > 1
@@ -385,8 +390,8 @@ export function UsagePage() {
                   </article>
                 )
               })}
-            </div>
-            <Table className="usage-table hidden md:block">
+            </div>}
+            {isDesktop ? <Table className="usage-table hidden md:block">
               <Table.ScrollContainer className="min-w-0 overflow-x-auto">
                 <Table.Content
                   aria-label={t('usageTitle')}
@@ -455,7 +460,7 @@ export function UsagePage() {
                   </Table.Body>
                 </Table.Content>
               </Table.ScrollContainer>
-            </Table>
+            </Table> : null}
           </>
         )}
       </Card>
