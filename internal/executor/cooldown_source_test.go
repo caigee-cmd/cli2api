@@ -12,7 +12,7 @@ func TestMarkClassifiedSplitsUpstreamAndGatewayClocks(t *testing.T) {
 	p.Upsert(Item{ID: "a1", Provider: "qoder", Region: "global"})
 
 	p.MarkClassified("a1", Classified{
-		Kind: KindRateLimit, Cooldown: time.Hour, Message: "429",
+		Kind: KindQuota, Cooldown: time.Hour, Message: "quota",
 		Source: CooldownSourceUpstream,
 	})
 	item, _ := p.ByID("a1")
@@ -84,14 +84,16 @@ func TestClearAccountQuotaCooldownIgnoresGatewayClock(t *testing.T) {
 func TestClearAccountQuotaCooldownRefusesNonQuotaUpstream(t *testing.T) {
 	p := NewPool(nil, nil)
 	p.Upsert(Item{ID: "a1", Provider: "qoder", Region: "global"})
+	// Auth is account-scoped non-quota; rate_limit without a model must not
+	// invent an account clock.
 	p.MarkClassified("a1", Classified{
-		Kind: KindRateLimit, Cooldown: time.Hour, Message: "rate limited",
+		Kind: KindAuth, Cooldown: time.Hour, Message: "unauthorized",
 		Source: CooldownSourceUpstream,
 	})
 	p.ClearAccountQuotaCooldown("a1")
 	item, _ := p.ByID("a1")
-	if item.UpstreamDownUntil.IsZero() || item.UpstreamKind != KindRateLimit {
-		t.Fatalf("rate-limit clock must survive quota recovery: %+v", item)
+	if item.UpstreamDownUntil.IsZero() || item.UpstreamKind != KindAuth {
+		t.Fatalf("auth clock must survive quota recovery: %+v", item)
 	}
 }
 
@@ -103,7 +105,7 @@ func TestMarkOKClearsSplitKindsAndUpsertCarriesClocks(t *testing.T) {
 		Source: CooldownSourceUpstream,
 	})
 	p.MarkClassified("a1", Classified{
-		Kind: KindUnavailable, Cooldown: 20 * time.Second, Message: "idle",
+		Kind: KindNotReady, Cooldown: 20 * time.Second, Message: "idle",
 		Source: CooldownSourceGateway,
 	})
 	// A runtime re-register builds a bare Item; the split clocks must survive.
@@ -112,7 +114,7 @@ func TestMarkOKClearsSplitKindsAndUpsertCarriesClocks(t *testing.T) {
 	if item.UpstreamDownUntil.IsZero() || item.GatewayDownUntil.IsZero() {
 		t.Fatalf("Upsert dropped split clocks: up=%v gw=%v", item.UpstreamDownUntil, item.GatewayDownUntil)
 	}
-	if item.UpstreamKind != KindQuota || item.GatewayKind != KindUnavailable {
+	if item.UpstreamKind != KindQuota || item.GatewayKind != KindNotReady {
 		t.Fatalf("Upsert dropped source kinds: up=%q gw=%q", item.UpstreamKind, item.GatewayKind)
 	}
 	if item.DownUntil.Before(item.UpstreamDownUntil) {

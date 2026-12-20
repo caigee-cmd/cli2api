@@ -38,8 +38,9 @@ func TestPickRouteRespectsProviderFamilyAndCooldown(t *testing.T) {
 	p.Upsert(Item{ID: "w1", Provider: "workbuddy", Runtime: "in_process"})
 	p.Upsert(Item{ID: "w2", Provider: "workbuddy", Runtime: "in_process"})
 
-	// Baseline failover stays inside one provider family.
-	p.MarkClassified("w1", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Message: "429", Failover: true})
+	// Baseline failover stays inside one provider family. Account-wide park
+	// (auth) so provider-only picks without a PublicModel still skip w1.
+	p.MarkClassified("w1", Classified{Kind: KindAuth, Cooldown: time.Hour, Message: "401", Failover: true})
 	next, ok := p.PickRoute(RouteQuery{ProviderFilter: "workbuddy"})
 	if !ok || next.ID != "w2" {
 		t.Fatalf("workbuddy failover = %+v ok=%v", next, ok)
@@ -235,7 +236,7 @@ func TestPickRouteKeepsQoderFailoverInsideRegion(t *testing.T) {
 	p.Upsert(Item{ID: "g2", URL: "http://g2", Provider: "qoder", Region: "global", Runtime: "child_process"})
 	p.Upsert(Item{ID: "c1", URL: "http://c1", Provider: "qoder", Region: "cn", Runtime: "child_process"})
 
-	p.MarkClassified("g1", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Message: "429", Failover: true})
+	p.MarkClassified("g1", Classified{Kind: KindAuth, Cooldown: time.Hour, Message: "401", Failover: true})
 	next, ok := p.PickRoute(RouteQuery{ProviderFilter: "qoder", RegionFilter: "global"})
 	if !ok || next.ID != "g2" {
 		t.Fatalf("global failover = %+v ok=%v", next, ok)
@@ -246,7 +247,7 @@ func TestPickRouteKeepsQoderFailoverInsideRegion(t *testing.T) {
 		t.Fatalf("cn pick = %+v ok=%v", cn, ok)
 	}
 
-	p.MarkClassified("c1", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Message: "429", Failover: true})
+	p.MarkClassified("c1", Classified{Kind: KindAuth, Cooldown: time.Hour, Message: "401", Failover: true})
 	escaped, ok := p.PickRoute(RouteQuery{ProviderFilter: "qoder", RegionFilter: "cn", PreferAccount: "c1"})
 	if !ok || escaped.Region == "global" {
 		t.Fatalf("cooling CN pin escaped to %+v ok=%v", escaped, ok)
@@ -369,9 +370,10 @@ func TestPickRouteRegionScopedFailoverStaysInsideGrant(t *testing.T) {
 	p.Upsert(Item{ID: "wc2", Provider: "workbuddy", Region: "cn", Runtime: "in_process"})
 	p.Upsert(Item{ID: "wg1", Provider: "workbuddy", Region: "global", Runtime: "in_process"})
 
-	// Failover after a cn account 429 must land on the other cn account,
-	// never on the global one.
-	p.MarkClassified("wc1", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Message: "429", Failover: true})
+	// Failover after a cn account park must land on the other cn account,
+	// never on the global one. Excluded already drops wc1; auth park covers
+	// PreferAccount paths that omit PublicModel.
+	p.MarkClassified("wc1", Classified{Kind: KindAuth, Cooldown: time.Hour, Message: "401", Failover: true})
 	got, ok := p.PickRoute(RouteQuery{AllowedProviders: []string{"workbuddy:cn"}, Excluded: map[string]struct{}{"wc1": {}}})
 	if !ok || got.ID != "wc2" {
 		t.Fatalf("failover inside grant = %+v ok=%v, want wc2", got, ok)

@@ -22,6 +22,10 @@ func TestDecideAccountVsModelScope(t *testing.T) {
 	if exhausted.Action != ActionTerminal {
 		t.Fatalf("kind budget exhausted must terminate, got %+v", exhausted)
 	}
+	nameless := Decide(Classified{Kind: KindRateLimit, Failover: true, Cooldown: time.Minute}, true, 2)
+	if nameless.Scope != CoolScopeNone || nameless.Cool {
+		t.Fatalf("nameless rate_limit must not cool, got %+v", nameless)
+	}
 }
 
 func TestKindBudgetConsumesPerKind(t *testing.T) {

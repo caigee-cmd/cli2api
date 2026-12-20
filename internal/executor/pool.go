@@ -1643,7 +1643,9 @@ func (p *Pool) RetryAfter(item Item, publicModel string, resolver ...func(Item) 
 }
 
 func (p *Pool) MarkDown(id string, d time.Duration, err string) {
-	p.MarkClassified(id, Classified{Kind: KindUnavailable, Cooldown: d, Message: err})
+	// Intentional account-wide park (tests / operator helpers). KindUnavailable
+	// is model-scoped and would no-op without a Model; not_ready is account-wide.
+	p.MarkClassified(id, Classified{Kind: KindNotReady, Cooldown: d, Message: err})
 }
 
 func (p *Pool) MarkClassified(id string, c Classified) {
@@ -1669,12 +1671,18 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 		// work. Adaptive samples use the same scope so a flaky model does not
 		// demote siblings on the same personal account.
 		model := cooldownModelKey(c.Model)
-		if !modelScopedCooldown(c.Kind) {
+		accountWide := !modelScopedCooldown(c.Kind)
+		if accountWide {
 			model = ""
 		}
+		// Model-scoped kinds (rate_limit / 5xx / timeout / …) without a model
+		// name must not invent an account-wide park. Decide/coolScopeFor already
+		// treat that as CoolScopeNone; MarkClassified must match so only auth,
+		// quota, and not_ready can take the whole account offline.
+		skipCooldownClock := !accountWide && model == ""
 		// Invalid client requests must not demote seats in adaptive routing;
 		// ObserveStreamFailure already skips them — keep MarkClassified aligned.
-		if c.Kind != KindInvalidRequest {
+		if c.Kind != KindInvalidRequest && !skipCooldownClock {
 			p.recordAdaptiveFailureLocked(id, model)
 		}
 		var prevKind string
@@ -1683,16 +1691,18 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 			if p.items[i].ModelLastKind != nil {
 				prevKind = p.items[i].ModelLastKind[model]
 			}
-		} else if source == CooldownSourceGateway {
-			prevKind = p.items[i].GatewayKind
-		} else {
-			prevKind = p.items[i].UpstreamKind
+		} else if !skipCooldownClock {
+			if source == CooldownSourceGateway {
+				prevKind = p.items[i].GatewayKind
+			} else {
+				prevKind = p.items[i].UpstreamKind
+			}
 		}
-		if prevKind == "" {
+		if prevKind == "" && !skipCooldownClock {
 			// Items built by older paths / tests only carried LastKind.
 			prevKind = p.items[i].LastKind
 		}
-		if c.Kind != KindInvalidRequest {
+		if c.Kind != KindInvalidRequest && !skipCooldownClock {
 			if model != "" {
 				// Copy-on-write: ModelLastKind is a shared immutable snapshot.
 				p.items[i].ModelLastKind = cowStringMap(p.items[i].ModelLastKind)
@@ -1701,7 +1711,7 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 				p.items[i].LastKind = c.Kind
 			}
 		}
-		if c.Cooldown > 0 && !(p.items[i].NoCooldown && poolModeSkipsCooldown(c.Kind)) {
+		if c.Cooldown > 0 && !skipCooldownClock && !(p.items[i].NoCooldown && poolModeSkipsCooldown(c.Kind)) {
 			scope := CoolScopeAccount
 			if model != "" {
 				scope = CoolScopeModel
