@@ -1179,7 +1179,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 			if err != nil {
 				return providers.ChatOutcome{}, err
 			}
-			c.enrichAggregateUsage(ctx, client, credential, &aggregate)
+			c.enrichAggregateUsage(ctx, client, credential, accountID, &aggregate)
 			outcome, err := outcomeFromAggregate(aggregate, req.Model)
 			if err != nil {
 				return providers.ChatOutcome{}, err
@@ -1222,7 +1222,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 			return nil, providers.ResolvedChat{}, err
 		}
 		if resp.StatusCode < 300 {
-			streamResp, err := rewriteSoloStream(resp.Body, req.Model, c.newSessionUsageEnricher(ctx, client, credential))
+			streamResp, err := rewriteSoloStream(resp.Body, req.Model, c.newSessionUsageEnricher(ctx, client, credential, accountID))
 			if err != nil {
 				return nil, providers.ResolvedChat{}, err
 			}

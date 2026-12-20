@@ -694,7 +694,7 @@ func TestTraeSessionCacheEnrichmentContextCancellation(t *testing.T) {
 	// Pre-canceled context: no billing call at all.
 	canceledCtx, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
-	enricher := client.newSessionUsageEnricher(canceledCtx, client.http, credential)
+	enricher := client.newSessionUsageEnricher(canceledCtx, client.http, credential, "acc1")
 	if _, ok := enricher.enrich("sess-cancel", 100, 5); ok {
 		t.Fatal("canceled context must not enrich")
 	}
@@ -704,7 +704,7 @@ func TestTraeSessionCacheEnrichmentContextCancellation(t *testing.T) {
 
 	// Cancel while the billing request is in flight.
 	ctx, cancel := context.WithCancel(context.Background())
-	enricher = client.newSessionUsageEnricher(ctx, client.http, credential)
+	enricher = client.newSessionUsageEnricher(ctx, client.http, credential, "acc1")
 	done := make(chan bool, 1)
 	go func() {
 		_, ok := enricher.enrich("sess-cancel", 100, 5)
