@@ -51,7 +51,7 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - Usage, cost, and log views replace stale rows with skeletons while filters change and ignore out-of-order responses, custom time ranges start with a valid default, model probes run in batches of 100, and the dead live-detail link was removed.
 - /health now reports phase: stable instead of the stale ui-preview label; readiness remains on /ready.
 - Catalog and worker error logs redact Bearer / sk- / pat_ / JWT snippets before writing upstream body fragments.
-- Kimi 
+- Kimi
 - Reject Kimi and MiniMax Code endpoint overrides (`base_url` / `oauth_host` / `account_base` / `agent_base`) that target link-local, multicast, unspecified, or cloud-metadata hosts; outbound calls fall back to regional defaults.
 - Apply the cloud public-IP dial/CONNECT guard to Kiro chat/refresh/login egress and stop following redirects so a 302 cannot SSRF link-local metadata.
 - Kiro retries once after HTTP 401/403 by force-refreshing under the account lock with peer short-circuit, so a still-dated but rejected access token can rotate before the account is cooled.
@@ -101,7 +101,7 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - Spec protocol matrix test: LoadBuiltins Specs are checked against the production RegisterProviders ID set and Spec-only shells (`openaicompat`).
 - Session affinity now cross-provider-escapes when the bound provider is fully cooling or has no ready accounts (same as concurrency saturation), so another provider that can serve the model is tried instead of failing closed.
 - SSE heartbeat commit now closes stream failover: once 200 is on the wire, ChatStreamProxy will not start another account. Custom provider `base_url` rejects cloud metadata / link-local targets while still allowing admin LAN gateways, with a dial-time guard against DNS rebinding.
-- After an early-commit SSE heartbeat, Anthropic and Responses stream errors now close with message_stop / 
+- After an early-commit SSE heartbeat, Anthropic and Responses stream errors now close with message_stop /
 - Stream failover re-checks committed SSE headers after each account pick and freezes the route hint once the heartbeat has flushed, so a later attempt cannot run under another account identity.
 - FreeMilk OAuth refresh is now single-flighted per account (store re-read before exchange) to avoid concurrent refresh-token stampede.
 - Mid-stream SSE failures now clear session affinity bindings so the next turn rebinds instead of PreferAccount-thrashing a cooled account.
@@ -128,6 +128,10 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - Harden client-supplied remote image fetching (CodeArts inlining): only public addresses are dialed, every redirect hop and resolved IP is validated (DNS rebinding is checked at dial time), and non-image responses are rejected; set `CLI2API_IMAGE_FETCH_ALLOW_PRIVATE=1` for LAN/loopback attachment hosts.
 - Bound custom usage scripts further: oversized usage responses are rejected instead of truncated, and the goja runtime now caps call-stack depth alongside the existing timeout interrupt.
 - Enforce the 256-account per-request ceiling for exhaustive failover and aggregated priority routes, so an oversized pool can never turn one request into an unbounded account walk.
+- Qoder streams no longer come back empty when the upstream head frame is malformed: the first-frame check and the relay now agree on which frames count as content.
+- Upstream error code and message survive when the Cosy body is a plain string instead of a JSON object, so a failed request reports the real reason instead of a generic error.
+- Qoder streaming does less work per frame: one decode pass for the head check, one walk for tool-tag recovery, and a table-driven request-body encoder.
+- Every streaming request holds a smaller read buffer while waiting for the first upstream event, cutting per-request memory on the shared relay path.
 
 ### 中文
 
@@ -225,7 +229,7 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - Spec 协议矩阵测试：对照生产 RegisterProviders ID 与仅 Spec 壳（`openaicompat`）校验 LoadBuiltins。
 - 会话粘性在绑定供应商整组冷却或没有可用账号时会跨供应商逃逸（与并发打满一致），从而改试仍能服务该模型的其他供应商，而不是直接失败。
 - SSE heartbeat 提交后关闭流式 failover：客户端已收到 200 时 ChatStreamProxy 不再换号重试。Custom 的 `base_url` 拒绝云元数据 / 链路本地地址，仍允许管理员局域网网关，并在拨号时防 DNS 重绑定。
-- 早期提交 SSE heartbeat 之后，Anthropic 与 Responses 流式错误路径会分别补上 message_stop / 
+- 早期提交 SSE heartbeat 之后，Anthropic 与 Responses 流式错误路径会分别补上 message_stop /
 - 流式 failover 在每次选号后会再次检查已提交的 SSE 响应头，heartbeat 刷新后会冻结路由提示，避免后续尝试套用其他账号身份。
 - FreeMilk OAuth 刷新现按账号 singleflight（兑换前重读仓储），避免并发刷新令牌冲突。
 - 流式中途失败现在会清除会话粘性绑定，下一轮会重新绑定账号，而不是对已冷却账号反复 PreferAccount。
@@ -252,6 +256,10 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - 加固客户端提交的远程图片抓取（CodeArts 内联）：仅允许拨号公网地址，逐跳校验重定向与解析出的所有 IP（拨号时再次校验以防 DNS rebinding），并拒绝非图片响应；如需访问局域网/回环附件主机可设置 `CLI2API_IMAGE_FETCH_ALLOW_PRIVATE=1`。
 - 进一步约束自定义用量脚本：超限的用量响应直接拒绝而非截断，goja 运行时在既有超时中断之外新增调用栈深度上限。
 - 普通路由与聚合优先级路由的单请求穷举重试统一封顶 256 个账号，账号池再大也不会让一次请求无界遍历全部账号。
+- 上游首帧格式异常时，Qoder 流式响应不再返回空内容：首帧判定与转发对「哪些帧算有效内容」的口径已经一致。
+- Cosy body 为纯字符串而非 JSON 对象时，上游错误码与错误信息不再丢失，失败请求会给出真实原因而不是笼统报错。
+- Qoder 流式每帧开销更低：首帧判定只解码一次，工具标签恢复只遍历一次，请求体编码改为查表。
+- 等待上游首个事件期间，每个流式请求占用的读缓冲更小，公共转发链路的单请求内存下降。
 
 ## 0.8.18 - 2026-12-16
 
