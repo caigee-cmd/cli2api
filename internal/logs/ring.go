@@ -76,13 +76,14 @@ func (r *Ring) Snapshot(afterID uint64, limit, offset int, level, query, account
 		offset = 0
 	}
 	level = strings.ToLower(strings.TrimSpace(level))
-	query = strings.TrimSpace(query)
+	query = strings.ToLower(strings.TrimSpace(query))
 	accountID = strings.TrimSpace(accountID)
 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	// Walk newest→oldest so the page is already in console order (no reverse).
 	matched := make([]Entry, 0, r.count)
-	for i := 0; i < r.count; i++ {
+	for i := r.count - 1; i >= 0; i-- {
 		entry := r.entries[(r.start+i)%r.size]
 		if entry.ID <= afterID {
 			continue
@@ -93,16 +94,13 @@ func (r *Ring) Snapshot(afterID uint64, limit, offset int, level, query, account
 		if accountID != "" && entry.AccountID != accountID {
 			continue
 		}
-		if query != "" && !strings.Contains(strings.ToLower(entry.Message), strings.ToLower(query)) &&
-			!strings.Contains(strings.ToLower(entry.AccountID), strings.ToLower(query)) {
+		if query != "" && !strings.Contains(strings.ToLower(entry.Message), query) &&
+			!strings.Contains(strings.ToLower(entry.AccountID), query) {
 			continue
 		}
 		matched = append(matched, entry)
 	}
 	total := len(matched)
-	for i, j := 0, total-1; i < j; i, j = i+1, j-1 {
-		matched[i], matched[j] = matched[j], matched[i]
-	}
 	if offset >= total {
 		return []Entry{}, total
 	}
