@@ -160,7 +160,7 @@ func TestRecoverToolTagStreamRewritesFakeXML(t *testing.T) {
 	upstream := "data: " + `{"body":{"choices":[{"delta":{"content":"[assistant 请求调用工具] <tool_call> Bash {\"command\":\"pwd\"} </tool_call>"}}]}}` + "\n\n" +
 		"data: " + `{"body":{"choices":[{"delta":{},"finish_reason":"stop"}]}}` + "\n\n"
 	var out strings.Builder
-	if err := writeOpenAIChunks(&out, recoverToolTagStream(strings.NewReader(upstream), allowed), "m"); err != nil {
+	if err := writeOpenAIChunksWithToolTags(&out, strings.NewReader(upstream), "m", allowed); err != nil {
 		t.Fatal(err)
 	}
 	body := out.String()
@@ -183,7 +183,7 @@ func TestRecoverToolTagStreamSkipsWhenStructuredToolsPresent(t *testing.T) {
 		"data: " + `{"body":{"choices":[{"delta":{"content":"<tool_call> Bash {\"command\":\"pwd\"} </tool_call>"},"finish_reason":null}]}}` + "\n\n" +
 		"data: " + `{"body":{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":2}}}` + "\n\n"
 	var out strings.Builder
-	if err := writeOpenAIChunks(&out, recoverToolTagStream(strings.NewReader(upstream), allowed), "m"); err != nil {
+	if err := writeOpenAIChunksWithToolTags(&out, strings.NewReader(upstream), "m", allowed); err != nil {
 		t.Fatal(err)
 	}
 	body := out.String()

@@ -191,6 +191,22 @@ func (s *Session) Sign(body, rawURL string, now time.Time) (headers map[string]s
 	}, nil
 }
 
+// cosyAlphabetLUT maps a standard base64 byte to its Cosy substitute in one
+// indexed load. IndexByte over the 64-char alphabet cost a scan per output
+// byte on every chat request body; the table is built once from the same two
+// constants so the mapping cannot drift. Non-alphabet bytes map to themselves,
+// which keeps the previous pass-through behavior (including '=' -> '$').
+var cosyAlphabetLUT = func() (table [256]byte) {
+	for i := range table {
+		table[i] = byte(i)
+	}
+	for i := 0; i < len(cosyStdAlphabet); i++ {
+		table[cosyStdAlphabet[i]] = cosyCustomAlphabet[i]
+	}
+	table['='] = '$'
+	return table
+}()
+
 // EncodeBody is the custom base64 used when the chat URL carries Encode=1.
 func EncodeBody(plain []byte) string {
 	std := base64.StdEncoding.EncodeToString(plain)
@@ -198,18 +214,9 @@ func EncodeBody(plain []byte) string {
 	a := n / 3
 	rearranged := std[n-a:] + std[a:n-a] + std[:a]
 	var b strings.Builder
-	b.Grow(len(rearranged))
-	for i := 0; i < len(rearranged); i++ {
-		c := rearranged[i]
-		if c == '=' {
-			b.WriteByte('$')
-			continue
-		}
-		if idx := strings.IndexByte(cosyStdAlphabet, c); idx >= 0 {
-			b.WriteByte(cosyCustomAlphabet[idx])
-			continue
-		}
-		b.WriteByte(c)
+	b.Grow(n)
+	for i := 0; i < n; i++ {
+		b.WriteByte(cosyAlphabetLUT[rearranged[i]])
 	}
 	return b.String()
 }
