@@ -379,7 +379,7 @@ func TestEnsureMeaningfulUpstreamTimesOutHeartbeatOnly(t *testing.T) {
 	}()
 	resp := &http.Response{StatusCode: http.StatusOK, Body: pr}
 	started := time.Now()
-	out, err := ensureMeaningfulUpstream(resp, 60*time.Millisecond)
+	out, _, err := ensureMeaningfulUpstream(resp, 60*time.Millisecond)
 	elapsed := time.Since(started)
 	if err == nil {
 		out.Body.Close()
@@ -402,9 +402,12 @@ func TestEnsureMeaningfulUpstreamPreservesBufferedBytes(t *testing.T) {
 		"data: {\"body\":{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}}\n\n" +
 		"data: {\"body\":{\"choices\":[{\"delta\":{\"content\":\" more\"}}]}}\n\n"
 	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
-	out, err := ensureMeaningfulUpstream(resp, time.Second)
+	out, detail, err := ensureMeaningfulUpstream(resp, time.Second)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if detail != "" {
+		t.Fatalf("content frame must not report an error detail: %q", detail)
 	}
 	defer out.Body.Close()
 	got, _ := io.ReadAll(out.Body)

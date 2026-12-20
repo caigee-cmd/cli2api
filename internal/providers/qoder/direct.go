@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
-	"github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -356,14 +355,14 @@ func (d *Direct) chatStreamOnce(ctx context.Context, accountID string, req trans
 			return nil, providers.ResolvedChat{}, upstreamStatusError(resp.StatusCode, raw)
 		}
 		resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
-		guarded, err := ensureMeaningfulUpstream(resp, d.ttfb)
+		guarded, detail, err := ensureMeaningfulUpstream(resp, d.ttfb)
 		if err != nil {
 			// ensureMeaningfulUpstream closes the body on failure; no client bytes
 			// have been written yet, so the executor can still fail over.
 			release()
 			return nil, providers.ResolvedChat{}, err
 		}
-		if detail := peekUpstreamErrorDetail(guarded); isImageConversionTimeoutMessage(detail) {
+		if isImageConversionTimeoutMessage(detail) {
 			_ = guarded.Body.Close()
 			release()
 			return nil, providers.ResolvedChat{}, imageConversionTimeoutError(detail)
@@ -463,9 +462,12 @@ func emptyUpstreamError() error {
 // upstream closes the body and returns emptyUpstreamError so the executor
 // can fail over instead of hanging forever (doWithFirstByteTimeout only
 // covers headers).
-func ensureMeaningfulUpstream(resp *http.Response, timeout time.Duration) (*http.Response, error) {
+// The peek also returns the error detail of that first meaningful frame when
+// it is error-only, so the caller can catch an image conversion timeout
+// without scanning the same head a second time.
+func ensureMeaningfulUpstream(resp *http.Response, timeout time.Duration) (*http.Response, string, error) {
 	if resp == nil || resp.Body == nil {
-		return nil, emptyUpstreamError()
+		return nil, "", emptyUpstreamError()
 	}
 	if timeout <= 0 {
 		timeout = defaultFirstByteTimeout
@@ -494,26 +496,38 @@ func ensureMeaningfulUpstream(resp *http.Response, timeout time.Duration) (*http
 		line, readErr := br.ReadString('\n')
 		if line != "" {
 			pending.WriteString(line)
-			if data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:"); ok && meaningfulDataLine(strings.TrimSpace(data)) {
-				stopTimer()
-				if expired.Load() {
-					closeBody()
-					return nil, emptyUpstreamError()
+			if data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:"); ok {
+				payload := strings.TrimSpace(data)
+				if payload != "" && payload != "[DONE]" {
+					if cosy, ok := decodeCosyPayload(payload); ok {
+						frame := frameFromCosy(cosy, nil)
+						if meaningfulFrame(frame) {
+							stopTimer()
+							if expired.Load() {
+								closeBody()
+								return nil, "", emptyUpstreamError()
+							}
+							resp.Body = peekedBody{Reader: io.MultiReader(&pending, br), Closer: resp.Body}
+							detail := ""
+							if frame.errText != "" && frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
+								detail = frame.errText
+							}
+							return resp, detail, nil
+						}
+					}
 				}
-				resp.Body = peekedBody{Reader: io.MultiReader(&pending, br), Closer: resp.Body}
-				return resp, nil
 			}
 		}
 		if readErr != nil {
 			stopTimer()
 			closeBody()
 			if expired.Load() {
-				return nil, emptyUpstreamError()
+				return nil, "", emptyUpstreamError()
 			}
 			if errors.Is(readErr, io.EOF) {
-				return nil, emptyUpstreamError()
+				return nil, "", emptyUpstreamError()
 			}
-			return nil, &providers.Error{
+			return nil, "", &providers.Error{
 				Kind:    accounts.KindUnavailable,
 				Status:  http.StatusBadGateway,
 				Code:    "upstream_stream_interrupted",
@@ -534,27 +548,26 @@ type peekedBody struct {
 // any payload a relayed completion needs: content, reasoning, tool calls, a
 // terminal finish_reason, usage, or an error. Heartbeat and empty-delta
 // frames are not meaningful.
+//
+// The decode is the same typed Cosy walk the relay uses, so "meaningful"
+// means "a frame writeOpenAIChunks can actually emit": a frame the typed
+// decoder rejects is skipped by the relay too, and must not stop the peek.
+// This runs on every pre-meaningful data line (including empty-delta
+// heartbeats), so it must not build a map[string]any per line.
 func meaningfulDataLine(payload string) bool {
 	if payload == "" || payload == "[DONE]" {
 		return false
 	}
-	var outer map[string]any
-	if json.Unmarshal([]byte(payload), &outer) != nil {
+	cosy, ok := decodeCosyPayload(payload)
+	if !ok {
 		return false
 	}
-	body := outer
-	if nested, ok := outer["body"]; ok {
-		switch typed := nested.(type) {
-		case string:
-			var inner map[string]any
-			if json.Unmarshal([]byte(typed), &inner) == nil {
-				body = inner
-			}
-		case map[string]any:
-			body = typed
-		}
-	}
-	frame := frameFromBody(body, nil)
+	return meaningfulFrame(frameFromCosy(cosy, nil))
+}
+
+// meaningfulFrame is the predicate shared by the peek loop (which already has
+// the decoded frame) and meaningfulDataLine.
+func meaningfulFrame(frame upstreamFrame) bool {
 	return frame.content != "" || frame.reasoning != "" || len(frame.tools) > 0 || frame.finish != "" || frame.usage != nil || frame.errText != ""
 }
 
@@ -1431,86 +1444,34 @@ func upstreamError(body map[string]any) (string, int, string) {
 	return message, status, kind
 }
 
-func walkUpstream(r io.Reader, fn func(map[string]any) error) error {
-	scanner, release := stream.NewScanner(r, 4<<20)
-	defer release()
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "[DONE]" {
-			// Explicit terminator: finish without waiting for transport EOF.
-			return nil
-		}
-		if data == "" {
-			continue
-		}
-		// Unwrap Cosy envelopes without a second map for the outer frame;
-		// tool-tag recovery still needs map[string]any for passthrough emit.
-		raw := unwrapCosyBytes([]byte(data))
-		var body map[string]any
-		if json.Unmarshal(raw, &body) != nil {
-			continue
-		}
-		if err := fn(body); err != nil {
-			return err
-		}
-	}
-	return scanner.Err()
-}
+// The map-based upstream walk that used to live here is gone: every relay
+// path now uses walkUpstreamCosy. The old shape is kept in
+// tool_stream_reference_test.go as the equivalence oracle for tool-tag
+// recovery.
 
-// peekUpstreamErrorDetail inspects the already-peeked SSE head for an
-// error-only envelope (used to catch image conversion timeouts before any
-// client bytes are written so Direct can retry the same account once).
-func peekUpstreamErrorDetail(resp *http.Response) string {
-	if resp == nil || resp.Body == nil {
-		return ""
-	}
-	br := bufio.NewReader(resp.Body)
-	var pending bytes.Buffer
-	for {
-		line, err := br.ReadString('\n')
-		if line != "" {
-			pending.WriteString(line)
-			trimmed := strings.TrimSpace(line)
-			if data, ok := strings.CutPrefix(trimmed, "data:"); ok {
-				payload := strings.TrimSpace(data)
-				if meaningfulDataLine(payload) {
-					if cosy, ok := decodeCosyPayload(payload); ok {
-						frame := frameFromCosy(cosy, nil)
-						resp.Body = peekedBody{Reader: io.MultiReader(&pending, br), Closer: resp.Body}
-						if frame.errText != "" && frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
-							return frame.errText
-						}
-						return ""
-					}
-					resp.Body = peekedBody{Reader: io.MultiReader(&pending, br), Closer: resp.Body}
-					return ""
-				}
-			}
-		}
-		if err != nil {
-			resp.Body = peekedBody{Reader: io.MultiReader(&pending, br), Closer: resp.Body}
-			return ""
-		}
-	}
-}
+// peekUpstreamErrorDetail used to re-scan the already-peeked head for an
+// error-only envelope. ensureMeaningfulUpstream now reports that detail from
+// the frame it decoded, so the head is read once.
 
 func rewriteUpstreamSSE(resp *http.Response, model string, names ...map[string]struct{}) *http.Response {
+	var allowed map[string]struct{}
+	if len(names) > 0 {
+		allowed = names[0]
+	}
 	pr, pw := io.Pipe()
 	// Both the converter goroutine and the caller may close upstream; Once
 	// keeps non-idempotent wrappers (cancelOnCloseBody) race-free.
 	closeUpstream := sync.OnceValue(resp.Body.Close)
 	go func() {
 		defer func() { _ = closeUpstream() }()
-		recovered := recoverToolTagStream(resp.Body, names...)
-		defer recovered.Close()
-		err := writeOpenAIChunks(pw, recovered, model)
+		var err error
+		if len(allowed) == 0 {
+			err = writeOpenAIChunks(pw, resp.Body, model)
+		} else {
+			// One walk, one goroutine: tool-tag recovery emits typed frames
+			// straight into the chunk writer.
+			err = writeOpenAIChunksWithToolTags(pw, resp.Body, model, allowed)
+		}
 		_ = pw.CloseWithError(err)
 	}()
 	headers := resp.Header.Clone()
@@ -1549,134 +1510,175 @@ func newCompletionID() string {
 	return "chatcmpl-" + strings.ReplaceAll(id, "-", "")
 }
 
-func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
-	completionID := newCompletionID()
-	var sawFinish, sawTools, sawPayload, sawError bool
-	var lastUsage any
-	var lastChunkEmittedHadUsage bool
+// openAIChunkWriter turns decoded Cosy frames into OpenAI chat.completion
+// chunks. The plain relay and the tool-tag recovery walk share it, so the
+// same frame sequence produces the same chunks either way.
+type openAIChunkWriter struct {
+	w                        io.Writer
+	completionID             string
+	model                    string
+	sawFinish                bool
+	sawTools                 bool
+	sawPayload               bool
+	sawError                 bool
+	lastUsage                any
+	lastChunkEmittedHadUsage bool
 	// One accumulator for the whole stream: a reused index on a later frame
 	// must keep the slot assigned on the earlier frame.
-	var toolSlots toolCallAccumulator
-	err := walkUpstreamCosy(src, func(payload cosyPayload) error {
-		if upstreamModel := strings.TrimSpace(payload.Model); upstreamModel != "" {
-			model = upstreamModel
-		}
-		frame := frameFromCosy(payload, &toolSlots)
-		if frame.finish != "" {
-			sawFinish = true
-		}
-		if frame.content != "" || frame.reasoning != "" || len(frame.tools) > 0 || frame.usage != nil {
-			sawPayload = true
-		}
-		if len(frame.tools) > 0 {
-			sawTools = true
-		}
-		if frame.errText != "" && frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
-			sawError = true
-			errPayload := map[string]any{"message": frame.errText, "type": "api_error", "code": frame.busyCode}
-			if frame.busyCode != "" {
-				// Preserve the model-level queue semantics across the relay so
-				// the gateway classifies it as 429 upstream_queued instead of a
-				// generic 502 (or the upstream_empty misreport).
-				errPayload["status"] = frame.errStatus
-				errPayload["kind"] = frame.errKind
-				if frame.retryAfter > 0 {
-					seconds := int((frame.retryAfter + time.Second - 1) / time.Second)
-					if seconds < 1 {
-						seconds = 1
-					}
-					errPayload["retry_after"] = seconds
+	toolSlots toolCallAccumulator
+}
+
+func newOpenAIChunkWriter(w io.Writer, model string) *openAIChunkWriter {
+	return &openAIChunkWriter{w: w, completionID: newCompletionID(), model: model}
+}
+
+func (c *openAIChunkWriter) payload(payload cosyPayload) error {
+	if upstreamModel := strings.TrimSpace(payload.Model); upstreamModel != "" {
+		c.model = upstreamModel
+	}
+	frame := frameFromCosy(payload, &c.toolSlots)
+	if frame.finish != "" {
+		c.sawFinish = true
+	}
+	if frame.content != "" || frame.reasoning != "" || len(frame.tools) > 0 || frame.usage != nil {
+		c.sawPayload = true
+	}
+	if len(frame.tools) > 0 {
+		c.sawTools = true
+	}
+	if frame.errText != "" && frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
+		c.sawError = true
+		errPayload := map[string]any{"message": frame.errText, "type": "api_error", "code": frame.busyCode}
+		if frame.busyCode != "" {
+			// Preserve the model-level queue semantics across the relay so
+			// the gateway classifies it as 429 upstream_queued instead of a
+			// generic 502 (or the upstream_empty misreport).
+			errPayload["status"] = frame.errStatus
+			errPayload["kind"] = frame.errKind
+			if frame.retryAfter > 0 {
+				seconds := int((frame.retryAfter + time.Second - 1) / time.Second)
+				if seconds < 1 {
+					seconds = 1
 				}
+				errPayload["retry_after"] = seconds
 			}
-			out, _ := json.Marshal(map[string]any{"error": errPayload})
-			_, err := fmt.Fprintf(w, "data: %s\n\n", out)
-			return err
 		}
-		chunk := map[string]any{
-			"id": completionID, "object": "chat.completion.chunk", "model": model,
-			"choices": []any{map[string]any{"index": 0, "delta": deltaOf(frame), "finish_reason": emptyOrNil(frame.finish)}},
-		}
-		if len(frame.usage) > 0 {
-			var rawUsage any
-			if json.Unmarshal(frame.usage, &rawUsage) == nil {
-				if usage, ok := rawUsage.(map[string]any); ok {
-					normalizePromptCacheUsage(usage)
-					chunk["usage"] = usage
-					lastUsage = usage
-				} else {
-					chunk["usage"] = rawUsage
-					lastUsage = rawUsage
-				}
-			}
-		} else if frame.finish != "" && lastUsage != nil {
-			chunk["usage"] = lastUsage
-		}
-		lastChunkEmittedHadUsage = chunk["usage"] != nil
-		out, err := json.Marshal(chunk)
-		if err != nil {
-			return err
-		}
-		_, err = fmt.Fprintf(w, "data: %s\n\n", out)
+		out, _ := json.Marshal(map[string]any{"error": errPayload})
+		_, err := fmt.Fprintf(c.w, "data: %s\n\n", out)
 		return err
-	})
+	}
+	chunk := map[string]any{
+		"id": c.completionID, "object": "chat.completion.chunk", "model": c.model,
+		"choices": []any{map[string]any{"index": 0, "delta": deltaOf(frame), "finish_reason": emptyOrNil(frame.finish)}},
+	}
+	if len(frame.usage) > 0 {
+		var rawUsage any
+		if json.Unmarshal(frame.usage, &rawUsage) == nil {
+			if usage, ok := rawUsage.(map[string]any); ok {
+				normalizePromptCacheUsage(usage)
+				chunk["usage"] = usage
+				c.lastUsage = usage
+			} else {
+				chunk["usage"] = rawUsage
+				c.lastUsage = rawUsage
+			}
+		}
+	} else if frame.finish != "" && c.lastUsage != nil {
+		chunk["usage"] = c.lastUsage
+	}
+	c.lastChunkEmittedHadUsage = chunk["usage"] != nil
+	out, err := json.Marshal(chunk)
 	if err != nil {
 		return err
 	}
+	_, err = fmt.Fprintf(c.w, "data: %s\n\n", out)
+	return err
+}
+
+// close emits the terminal salvage chunks and [DONE].
+func (c *openAIChunkWriter) close() error {
 	// Secondary salvage only when Cosy never sent a finish_reason. If the
 	// upstream already closed with tool_calls/finish/usage, leave it alone.
-	if !sawFinish {
-		if sawPayload {
+	if !c.sawFinish {
+		if c.sawPayload {
 			// Upstream streamed real content but was cut before a terminal
 			// finish_reason. Derive tool_calls from present tool payloads;
 			// otherwise omit finish_reason rather than inventing "stop".
 			// Still emit a trailing usage chunk when usage never rode the
 			// last frame.
-			if sawTools || (lastUsage != nil && !lastChunkEmittedHadUsage) {
+			if c.sawTools || (c.lastUsage != nil && !c.lastChunkEmittedHadUsage) {
 				choice := map[string]any{"index": 0, "delta": map[string]any{}}
-				if sawTools {
+				if c.sawTools {
 					choice["finish_reason"] = "tool_calls"
 				}
 				chunk := map[string]any{
-					"id": completionID, "object": "chat.completion.chunk", "model": model,
+					"id": c.completionID, "object": "chat.completion.chunk", "model": c.model,
 					"choices": []any{choice},
 				}
-				if lastUsage != nil {
-					chunk["usage"] = lastUsage
+				if c.lastUsage != nil {
+					chunk["usage"] = c.lastUsage
 				}
 				payload, err := json.Marshal(chunk)
 				if err != nil {
 					return err
 				}
-				if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+				if _, err := fmt.Fprintf(c.w, "data: %s\n\n", payload); err != nil {
 					return err
 				}
 			}
-		} else if !sawError {
+		} else if !c.sawError {
 			// Empty upstream stream that slipped past the pre-relay guard:
 			// surface it as an error frame so the gateway classifies and logs
 			// the failure instead of reporting a successful empty answer.
 			err := emptyUpstreamError()
 			payload, _ := json.Marshal(map[string]any{"error": map[string]any{"message": err.Error(), "type": "api_error"}})
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+			if _, err := fmt.Fprintf(c.w, "data: %s\n\n", payload); err != nil {
 				return err
 			}
 		}
-	} else if !lastChunkEmittedHadUsage && lastUsage != nil {
+	} else if !c.lastChunkEmittedHadUsage && c.lastUsage != nil {
 		chunk := map[string]any{
-			"id": completionID, "object": "chat.completion.chunk", "model": model,
+			"id": c.completionID, "object": "chat.completion.chunk", "model": c.model,
 			"choices": []any{},
-			"usage":   lastUsage,
+			"usage":   c.lastUsage,
 		}
 		payload, err := json.Marshal(chunk)
 		if err != nil {
 			return err
 		}
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+		if _, err := fmt.Fprintf(c.w, "data: %s\n\n", payload); err != nil {
 			return err
 		}
 	}
-	_, err = io.WriteString(w, "data: [DONE]\n\n")
+	_, err := io.WriteString(c.w, "data: [DONE]\n\n")
 	return err
+}
+
+func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
+	chunks := newOpenAIChunkWriter(w, model)
+	if err := walkUpstreamCosy(src, chunks.payload); err != nil {
+		return err
+	}
+	return chunks.close()
+}
+
+// writeOpenAIChunksWithToolTags folds fake-XML tool-tag recovery into the same
+// Cosy walk that emits chunks. The previous shape decoded the stream into
+// maps, remarshalled a synthetic Cosy envelope through a pipe, and decoded it
+// again: two scans, one remarshal and an extra goroutine per tool-bearing
+// request. Recovery now hands typed frames straight to the chunk writer.
+func writeOpenAIChunksWithToolTags(w io.Writer, src io.Reader, model string, allowed map[string]struct{}) error {
+	chunks := newOpenAIChunkWriter(w, model)
+	recovery := &toolTagRecovery{allowed: allowed}
+	if err := walkUpstreamCosy(src, func(payload cosyPayload) error {
+		return recovery.step(payload, chunks.payload)
+	}); err != nil {
+		return err
+	}
+	if err := recovery.flush(chunks.payload); err != nil {
+		return err
+	}
+	return chunks.close()
 }
 
 func normalizePromptCacheUsage(usage map[string]any) {

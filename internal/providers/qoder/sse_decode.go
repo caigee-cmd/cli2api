@@ -59,7 +59,11 @@ func unwrapCosyBytes(raw []byte) []byte {
 	case '"':
 		var nested string
 		if json.Unmarshal(body, &nested) == nil {
-			if trimmed := strings.TrimSpace(nested); trimmed != "" {
+			// Only a nested JSON object replaces the envelope. A non-JSON
+			// (or non-object) body string must fall back to the envelope so
+			// its own code/message/error still classify the frame, instead
+			// of handing the decoder a payload it can only reject.
+			if trimmed := strings.TrimSpace(nested); strings.HasPrefix(trimmed, "{") {
 				return []byte(trimmed)
 			}
 		}
@@ -69,10 +73,29 @@ func unwrapCosyBytes(raw []byte) []byte {
 	return raw
 }
 
+// cosyFrame decodes both Cosy wire shapes in a single JSON pass: the bare
+// OpenAI-shaped payload (promoted fields) and the {"body": {...}} envelope
+// whose body is an object. Only a body carried as a JSON *string* needs the
+// second pass in unwrapCosyBytes, so the dominant heartbeat/delta shapes are
+// scanned once instead of once per nesting level.
+type cosyFrame struct {
+	cosyPayload
+	Body *cosyPayload `json:"body"`
+}
+
 func decodeCosyPayload(data string) (cosyPayload, bool) {
-	raw := unwrapCosyBytes([]byte(data))
+	raw := []byte(data)
+	var frame cosyFrame
+	if json.Unmarshal(raw, &frame) == nil {
+		if frame.Body != nil {
+			return *frame.Body, true
+		}
+		return frame.cosyPayload, true
+	}
+	// String-bodied envelope, or a shape the inline decode rejected. Peel the
+	// envelope without a map[string]any and decode the inner document.
 	var payload cosyPayload
-	if json.Unmarshal(raw, &payload) != nil {
+	if json.Unmarshal(unwrapCosyBytes(raw), &payload) != nil {
 		return cosyPayload{}, false
 	}
 	return payload, true

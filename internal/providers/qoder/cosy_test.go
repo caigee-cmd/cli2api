@@ -1,6 +1,7 @@
 package qoder
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
@@ -24,6 +25,76 @@ func TestEncodeBodyRoundTrip(t *testing.T) {
 	}
 	if string(got) != string(plain) {
 		t.Fatalf("round trip = %q", got)
+	}
+}
+
+// encodeBodyReference is the pre-LUT implementation: per-byte IndexByte over
+// the standard alphabet. Kept in the test so the lookup table is proven to
+// produce byte-identical output, including padding and non-alphabet bytes.
+func encodeBodyReference(plain []byte) string {
+	std := base64.StdEncoding.EncodeToString(plain)
+	n := len(std)
+	a := n / 3
+	rearranged := std[n-a:] + std[a:n-a] + std[:a]
+	var b strings.Builder
+	b.Grow(len(rearranged))
+	for i := 0; i < len(rearranged); i++ {
+		c := rearranged[i]
+		if c == '=' {
+			b.WriteByte('$')
+			continue
+		}
+		if idx := strings.IndexByte(cosyStdAlphabet, c); idx >= 0 {
+			b.WriteByte(cosyCustomAlphabet[idx])
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func TestEncodeBodyLookupTableMatchesReference(t *testing.T) {
+	// Cover every base64 padding case (len%3 == 0,1,2) and a large body so the
+	// three-way rearrangement is exercised at more than one split point.
+	for size := 0; size <= 300; size++ {
+		plain := make([]byte, size)
+		for i := range plain {
+			plain[i] = byte(i * 7)
+		}
+		if got, want := EncodeBody(plain), encodeBodyReference(plain); got != want {
+			t.Fatalf("size=%d lut=%q reference=%q", size, got, want)
+		}
+		if size > 0 {
+			decoded, err := DecodeBody(EncodeBody(plain))
+			if err != nil || string(decoded) != string(plain) {
+				t.Fatalf("size=%d round trip err=%v got=%d bytes", size, err, len(decoded))
+			}
+		}
+	}
+	large := make([]byte, 64<<10)
+	for i := range large {
+		large[i] = byte(i)
+	}
+	if EncodeBody(large) != encodeBodyReference(large) {
+		t.Fatal("64KiB body must match the reference encoding")
+	}
+}
+
+func BenchmarkEncodeBodyLookupTable(b *testing.B) {
+	plain := bytes.Repeat([]byte(`{"messages":[{"role":"user","content":"hello qoder"}]}`), 400)
+	b.SetBytes(int64(len(plain)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = EncodeBody(plain)
+	}
+}
+
+func BenchmarkEncodeBodyReference(b *testing.B) {
+	plain := bytes.Repeat([]byte(`{"messages":[{"role":"user","content":"hello qoder"}]}`), 400)
+	b.SetBytes(int64(len(plain)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = encodeBodyReference(plain)
 	}
 }
 
