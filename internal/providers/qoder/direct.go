@@ -1265,46 +1265,26 @@ func collectUpstream(r io.Reader, names ...map[string]struct{}) (upstreamFrame, 
 	var frame upstreamFrame
 	var content, reasoning strings.Builder
 	var acc toolCallAccumulator
-	err := walkUpstream(r, func(body map[string]any) error {
-		if busy := busyFromSSEBody(body); busy != nil {
-			busyErrorToFrame(&frame, busy)
-		} else if errText, status, kind := upstreamError(body); errText != "" {
-			frame.errText = errText
-			frame.errStatus = status
-			frame.errKind = kind
+	err := walkUpstreamCosy(r, func(payload cosyPayload) error {
+		part := frameFromCosy(payload, &acc)
+		if part.errText != "" {
+			frame.errText = part.errText
+			frame.errStatus = part.errStatus
+			frame.errKind = part.errKind
+			frame.busyCode = part.busyCode
+			frame.retryAfter = part.retryAfter
 		}
-		if usage, ok := body["usage"]; ok && usage != nil {
-			raw, _ := json.Marshal(usage)
-			frame.usage = raw
+		if len(part.usage) > 0 {
+			frame.usage = part.usage
 		}
-		choices, _ := body["choices"].([]any)
-		if len(choices) == 0 {
-			return nil
+		if part.finish != "" {
+			frame.finish = part.finish
 		}
-		choice, _ := choices[0].(map[string]any)
-		if choice == nil {
-			return nil
+		if part.content != "" {
+			content.WriteString(part.content)
 		}
-		if finish, _ := choice["finish_reason"].(string); finish != "" {
-			frame.finish = finish
-		}
-		delta, _ := choice["delta"].(map[string]any)
-		message, _ := choice["message"].(map[string]any)
-		part := delta
-		if part == nil {
-			part = message
-		}
-		if part == nil {
-			return nil
-		}
-		if text, _ := part["content"].(string); text != "" {
-			content.WriteString(text)
-		}
-		if text, _ := part["reasoning_content"].(string); text != "" {
-			reasoning.WriteString(text)
-		}
-		if tools, _ := part["tool_calls"].([]any); len(tools) > 0 {
-			acc.add(tools)
+		if part.reasoning != "" {
+			reasoning.WriteString(part.reasoning)
 		}
 		return nil
 	})
@@ -1470,21 +1450,12 @@ func walkUpstream(r io.Reader, fn func(map[string]any) error) error {
 		if data == "" {
 			continue
 		}
-		var outer map[string]any
-		if json.Unmarshal([]byte(data), &outer) != nil {
+		// Unwrap Cosy envelopes without a second map for the outer frame;
+		// tool-tag recovery still needs map[string]any for passthrough emit.
+		raw := unwrapCosyBytes([]byte(data))
+		var body map[string]any
+		if json.Unmarshal(raw, &body) != nil {
 			continue
-		}
-		body := outer
-		if nested, ok := outer["body"]; ok {
-			switch typed := nested.(type) {
-			case string:
-				var inner map[string]any
-				if json.Unmarshal([]byte(typed), &inner) == nil {
-					body = inner
-				}
-			case map[string]any:
-				body = typed
-			}
 		}
 		if err := fn(body); err != nil {
 			return err
@@ -1510,21 +1481,8 @@ func peekUpstreamErrorDetail(resp *http.Response) string {
 			if data, ok := strings.CutPrefix(trimmed, "data:"); ok {
 				payload := strings.TrimSpace(data)
 				if meaningfulDataLine(payload) {
-					var outer map[string]any
-					if json.Unmarshal([]byte(payload), &outer) == nil {
-						body := outer
-						if nested, ok := outer["body"]; ok {
-							switch typed := nested.(type) {
-							case string:
-								var inner map[string]any
-								if json.Unmarshal([]byte(typed), &inner) == nil {
-									body = inner
-								}
-							case map[string]any:
-								body = typed
-							}
-						}
-						frame := frameFromBody(body, nil)
+					if cosy, ok := decodeCosyPayload(payload); ok {
+						frame := frameFromCosy(cosy, nil)
 						resp.Body = peekedBody{Reader: io.MultiReader(&pending, br), Closer: resp.Body}
 						if frame.errText != "" && frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
 							return frame.errText
@@ -1599,11 +1557,11 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 	// One accumulator for the whole stream: a reused index on a later frame
 	// must keep the slot assigned on the earlier frame.
 	var toolSlots toolCallAccumulator
-	err := walkUpstream(src, func(body map[string]any) error {
-		if upstreamModel, _ := body["model"].(string); strings.TrimSpace(upstreamModel) != "" {
-			model = strings.TrimSpace(upstreamModel)
+	err := walkUpstreamCosy(src, func(payload cosyPayload) error {
+		if upstreamModel := strings.TrimSpace(payload.Model); upstreamModel != "" {
+			model = upstreamModel
 		}
-		frame := frameFromBody(body, &toolSlots)
+		frame := frameFromCosy(payload, &toolSlots)
 		if frame.finish != "" {
 			sawFinish = true
 		}
@@ -1630,8 +1588,8 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 					errPayload["retry_after"] = seconds
 				}
 			}
-			payload, _ := json.Marshal(map[string]any{"error": errPayload})
-			_, err := fmt.Fprintf(w, "data: %s\n\n", payload)
+			out, _ := json.Marshal(map[string]any{"error": errPayload})
+			_, err := fmt.Fprintf(w, "data: %s\n\n", out)
 			return err
 		}
 		chunk := map[string]any{
@@ -1654,11 +1612,11 @@ func writeOpenAIChunks(w io.Writer, src io.Reader, model string) error {
 			chunk["usage"] = lastUsage
 		}
 		lastChunkEmittedHadUsage = chunk["usage"] != nil
-		payload, err := json.Marshal(chunk)
+		out, err := json.Marshal(chunk)
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintf(w, "data: %s\n\n", payload)
+		_, err = fmt.Fprintf(w, "data: %s\n\n", out)
 		return err
 	})
 	if err != nil {
