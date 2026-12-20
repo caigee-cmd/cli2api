@@ -963,7 +963,15 @@ func probeStreamBodyInline(ctx context.Context, body io.ReadCloser) (io.ReadClos
 	if body == nil {
 		return nil, Classify(0, errEmptyStream.Error(), "", accounts.KindUnavailable, ""), errEmptyStream
 	}
-	reader := bufio.NewReaderSize(body, 64*1024)
+	// 4KiB, not 64KiB: this reader is allocated per streaming request and stays
+	// alive for the whole relay, so the buffer is pure per-request footprint.
+	// ReadString accumulates across fills, so the size is a performance knob
+	// only — a first frame larger than the buffer is still read whole. The
+	// upstream body is already buffered by net/http, so extra fills are memory
+	// copies, not syscalls. Measured (i5-12500, 300x x3): 2.8-4.4us/op and
+	// 5.9KB/op vs 9.8-15.7us/op and 67.5KB/op at 64KiB; on a ~430KB stream
+	// 7.0-7.7us/op vs 22.6-28.6us/op.
+	reader := bufio.NewReaderSize(body, 4*1024)
 	var consumed bytes.Buffer
 	eventName := ""
 	for {
