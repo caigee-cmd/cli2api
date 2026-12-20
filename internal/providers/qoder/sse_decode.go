@@ -1,7 +1,6 @@
 package qoder
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/providers/qoder/qauth"
 )
@@ -79,8 +79,8 @@ func decodeCosyPayload(data string) (cosyPayload, bool) {
 }
 
 func walkUpstreamCosy(r io.Reader, fn func(cosyPayload) error) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	scanner, release := stream.NewScanner(r, 4<<20)
+	defer release()
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, ":") || !strings.HasPrefix(line, "data:") {
