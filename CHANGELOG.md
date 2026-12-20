@@ -3,6 +3,26 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.23 - 2026-12-20
+
+### English
+
+- Model-scoped failures (rate limit, 5xx, timeout) without a model name no longer park the whole account; only auth, quota, and not_ready take an account offline.
+- Clear apk cache in the runtime image, add a container healthcheck on `/health`, reclaim SQLite freelist with VACUUM after request-log purge when enough pages are free, and avoid per-line string copies on the native Anthropic SSE relay path.
+- Decode Qoder Cosy SSE deltas with typed structs instead of per-line map[string]any, and resolve request-log credits with a LEFT JOIN instead of a correlated subquery.
+- Reuse the pooled SSE scan buffer in Qoder walkUpstreamCosy instead of allocating a fresh 64KiB scanner buffer per Cosy walk.
+- Keep the console log ring O(1) when full and page newest-first without reversing or re-lowercasing the query, sample live heap without stopping the world, ship a slimmer Alpine runtime that copies only the Node binary (no npm layers), and reuse the pooled SSE scan buffer across provider upstream streams.
+- Give SQLite an 8 MiB page cache and in-memory temps, and index request log list order by (created_at, id).
+
+### 中文
+
+- 未带模型名的模型级失败（限流、5xx、超时）不再整号冷却；只有鉴权、额度、未就绪才会让整号下线。
+- 运行时镜像清理 apk 缓存，并为 `/health` 增加容器健康检查；请求日志清理后在空闲页足够时 VACUUM 回收 SQLite；原生 Anthropic SSE 中继避免逐行 string 拷贝。
+- Qoder Cosy SSE 差分改为类型化解析，避免逐行 map[string]any；请求日志 credits 改为 LEFT JOIN，不再用相关子查询。
+- Qoder walkUpstreamCosy 改为复用池化 SSE 扫描缓冲，避免每次 Cosy 遍历新分配 64KiB scanner buffer。
+- 控制台日志环满后保持 O(1) 写入，分页按最新优先选遍历且查询不再重复 ToLower；堆采样不再全停；运行时改为 Alpine 只拷贝 Node 二进制（无 npm 层）；各 provider 上游 SSE 复用扫描缓冲池。
+- SQLite 页缓存提到约 8 MiB，临时表放内存；请求日志列表按 (created_at, id) 增加索引。
+
 ## 0.8.22 - 2026-12-20
 
 ### English

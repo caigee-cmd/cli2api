@@ -1,5 +1,0 @@
-### English
-- Model-scoped failures (rate limit, 5xx, timeout) without a model name no longer park the whole account; only auth, quota, and not_ready take an account offline.
-
-### 中文
-- 未带模型名的模型级失败（限流、5xx、超时）不再整号冷却；只有鉴权、额度、未就绪才会让整号下线。
