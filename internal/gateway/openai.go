@@ -67,6 +67,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 	releaseKey, ok := h.reserveKeySlot(r)
 	if !ok {
+		h.finishRequestLog(execution.RequestID, execution.Started, execution.Request, execution.PublicModel, "", execution.ProviderFilter, "", accounts.RequestStatusError, 0, nil, errKeyConcurrencyLimited, 0, "")
 		writeKeyConcurrencyLimited(w)
 		return
 	}

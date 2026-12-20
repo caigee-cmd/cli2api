@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"time"
 
@@ -63,7 +64,9 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		if err := s.Ready(ctx); err != nil {
 			base["ready"] = false
 			base["reason"] = "dependency_unavailable"
-			base["error"] = err.Error()
+			// Detail goes to the process log: /ready is unauthenticated and the
+			// raw error can carry absolute data paths or filesystem state.
+			log.Printf("[ready] dependency check failed: %v", err)
 			writeJSON(w, http.StatusServiceUnavailable, base)
 			return
 		}

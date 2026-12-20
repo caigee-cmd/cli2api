@@ -366,6 +366,8 @@ type fakeRuntime struct {
 
 	clearedCooldown  string
 	clearCooldownErr error
+
+	replaceErr error
 }
 
 func (r *fakeRuntime) StartAccount(_ context.Context, account accounts.Account) error {
@@ -449,6 +451,9 @@ func (r *fakeRuntime) ReloadProxyURL(_ context.Context, value string) error {
 }
 func (r *fakeRuntime) ReplaceProxyAPIKey(_ context.Context, key string) error {
 	r.log.add("runtime.ReplaceProxyAPIKey")
+	if r.replaceErr != nil {
+		return r.replaceErr
+	}
 	r.proxyAPIKey = key
 	return nil
 }

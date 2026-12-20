@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"errors"
 	"net/http"
 	"sync"
 
@@ -68,6 +69,10 @@ func writeKeyConcurrencyLimited(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "1")
 	writeErr(w, http.StatusTooManyRequests, "rate_limit", "API key concurrency limit reached")
 }
+
+// errKeyConcurrencyLimited closes the request log row opened by Prepare when
+// the key slot is already full; otherwise the row stays "started" forever.
+var errKeyConcurrencyLimited = errors.New("API key concurrency limit reached")
 
 func writeAnthropicKeyConcurrencyLimited(w http.ResponseWriter) {
 	w.Header().Set("Retry-After", "1")

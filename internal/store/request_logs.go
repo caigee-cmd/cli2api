@@ -125,12 +125,12 @@ func (s *Store) ListRequestLogs(ctx context.Context, filter accounts.RequestLogF
 
 	query := `
 			SELECT request_logs.id, request_logs.created_at, finished_at, stream, status, requested_model, mapped_model, requested_reasoning, resolved_reasoning, account_id, api_key_id,
-			       COALESCE(NULLIF(request_logs.provider, ''), (SELECT provider FROM accounts WHERE accounts.id = request_logs.account_id), ''), routing,
+			       COALESCE(NULLIF(request_logs.provider, ''), rac.rac_provider, ''), routing,
 			       prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_source,
 			       COALESCE(request_logs.credits, rud.credit),
 			       latency_ms, ttfb_ms, error_kind, error_code, error_message, attempt_count, detail_expired, message_count, empty_message_indexes, message_roles
 			FROM request_logs
-			LEFT JOIN request_usage_details AS rud ON rud.request_id = request_logs.id` + where + ` ORDER BY request_logs.created_at DESC, request_logs.id DESC LIMIT ? OFFSET ?`
+			LEFT JOIN request_usage_details AS rud ON rud.request_id = request_logs.id` + requestLogsAccountJoin + where + ` ORDER BY request_logs.created_at DESC, request_logs.id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -159,12 +159,19 @@ func (s *Store) ListRequestLogs(ctx context.Context, filter accounts.RequestLogF
 // native request_logs.credits, else request_usage_details.credit, else NULL.
 // NULL means "unobserved" and is how SummarizeRequestUsage excludes samples.
 // creditExprOrZero adds the trailing 0 used by SummarizeRequestLogs (#361) so
-// traffic totals never see NULL. Keep these two as one expression + wrapper —
-// do not fork the COALESCE body again.
+// traffic totals never see NULL. Keep these two as one expression + wrapper 鈥?// do not fork the COALESCE body again.
 //
 // Callers that use creditExpr* must FROM request_logs with requestLogsCreditJoin
 // so rud.credit resolves without a per-row correlated subquery.
 const requestLogsCreditJoin = ` LEFT JOIN request_usage_details AS rud ON rud.request_id = request_logs.id`
+
+// requestLogsAccountJoin resolves the account behind a row once per query
+// instead of a correlated subquery per row. Columns are renamed so request_logs
+// keeps owning `id`, `provider`, and every other shared name.
+const requestLogsAccountJoin = ` LEFT JOIN (SELECT id AS rac_id, provider AS rac_provider, provider_region AS rac_region FROM accounts) AS rac ON rac.rac_id = request_logs.account_id`
+
+// sqliteSecondLayout is the timestamp prefix stored for created_at bounds.
+const sqliteSecondLayout = "2006-01-02T15:04:05"
 const creditExprNullable = `COALESCE(request_logs.credits, rud.credit)`
 const creditExprOrZero = `COALESCE(` + creditExprNullable + `, 0)`
 
@@ -172,6 +179,11 @@ const creditExprOrZero = `COALESCE(` + creditExprNullable + `, 0)`
 const creditExpr = creditExprOrZero
 
 const providerKeyExpr = "COALESCE(NULLIF(request_logs.provider, ''), (SELECT provider FROM accounts WHERE accounts.id = request_logs.account_id), '(unknown)')"
+
+// providerKeyExprJoined is the same value resolved through requestLogsAccountJoin.
+// Read paths use it; buildRequestLogWhere keeps the subquery form so DELETE
+// statements that reuse the WHERE clause stay single-table.
+const providerKeyExprJoined = "COALESCE(NULLIF(request_logs.provider, ''), rac.rac_provider, '(unknown)')"
 
 // SummarizeRequestLogs keeps the original overview contract: all three
 // grouped lists, top RequestStatsDefaultLimit rows each.
@@ -187,13 +199,16 @@ func (s *Store) SummarizeRequestLogsWith(ctx context.Context, opts accounts.Requ
 
 // requestCreditExpr is the nullable form used by SummarizeRequestUsage so
 // CreditSamples / CreditTokens can tell "0 credits observed" from "no reading".
-// Alias of creditExprNullable — see comment above.
+// Alias of creditExprNullable 鈥?see comment above.
 const requestCreditExpr = creditExprNullable
 
 // requestRealmExpr resolves the region ("realm") of the account behind a row.
 // request_logs has no realm column; each account carries a provider_region
 // (global / cn). Unknown or unassigned accounts fall back to '(unknown)'.
 const requestRealmExpr = `COALESCE(NULLIF((SELECT provider_region FROM accounts WHERE accounts.id = request_logs.account_id), ''), '(unknown)')`
+
+// requestRealmExprJoined resolves the same realm through requestLogsAccountJoin.
+const requestRealmExprJoined = `COALESCE(NULLIF(rac.rac_region, ''), '(unknown)')`
 
 // SummarizeRequestUsage aggregates the token / cache / latency / credit
 // breakdown the Overview usage panels need. It reuses the request_logs window
@@ -297,7 +312,7 @@ FROM request_logs`+requestLogsCreditJoin+where, args...)
 func (s *Store) summarizeUsageRows(ctx context.Context, where string, args []any, keyExpr string, withRealm bool) ([]accounts.RequestUsageRow, error) {
 	realmSel := "''"
 	if withRealm {
-		realmSel = requestRealmExpr
+		realmSel = requestRealmExprJoined
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT `+keyExpr+` AS k,
@@ -308,7 +323,7 @@ SELECT `+keyExpr+` AS k,
 	  COALESCE(SUM(COALESCE(completion_tokens, 0)), 0),
 	  COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
 	  AVG(CASE WHEN latency_ms IS NOT NULL THEN latency_ms END)
-FROM request_logs`+where+`
+FROM request_logs`+requestLogsAccountJoin+where+`
 GROUP BY k ORDER BY SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)) DESC, k ASC LIMIT 20`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("summarize request usage rows: %w", err)
@@ -341,11 +356,11 @@ GROUP BY k ORDER BY SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens,
 
 // summarizeCreditRows groups request_logs by key and returns the credit ledger.
 // CreditSamples / CreditTokens only count rows where a credit value was
-// observed, so the 兑换率 never divides a credit total by unrelated tokens.
+// observed, so the 鍏戞崲鐜?never divides a credit total by unrelated tokens.
 func (s *Store) summarizeCreditRows(ctx context.Context, where string, args []any, keyExpr string, withRealm bool) ([]accounts.RequestUsageCreditRow, error) {
 	realmSel := "''"
 	if withRealm {
-		realmSel = requestRealmExpr
+		realmSel = requestRealmExprJoined
 	}
 	rows, err := s.db.QueryContext(ctx, `
 SELECT `+keyExpr+` AS k,
@@ -356,7 +371,7 @@ SELECT `+keyExpr+` AS k,
 	  COALESCE(SUM(CASE WHEN `+requestCreditExpr+` IS NOT NULL THEN COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0) ELSE 0 END), 0),
 	  COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
 	  COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0)
-FROM request_logs`+requestLogsCreditJoin+where+`
+FROM request_logs`+requestLogsCreditJoin+requestLogsAccountJoin+where+`
 GROUP BY k ORDER BY COALESCE(SUM(`+requestCreditExpr+`), 0) DESC, k ASC LIMIT 20`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("summarize request usage credits: %w", err)
@@ -430,11 +445,11 @@ func percentileNearestRank(sorted []int, percentile int) int {
 func (s *Store) GetRequestLog(ctx context.Context, id string) (accounts.RequestLog, error) {
 	row := s.db.QueryRowContext(ctx, `
 			SELECT request_logs.id, request_logs.created_at, finished_at, stream, status, requested_model, mapped_model, requested_reasoning, resolved_reasoning, account_id, api_key_id,
-			       COALESCE(NULLIF(request_logs.provider, ''), (SELECT provider FROM accounts WHERE accounts.id = request_logs.account_id), ''), routing,
+			       COALESCE(NULLIF(request_logs.provider, ''), rac.rac_provider, ''), routing,
 			       prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_source,
 			       COALESCE(request_logs.credits, rud.credit),
 			       latency_ms, ttfb_ms, error_kind, error_code, error_message, attempt_count, detail_expired, message_count, empty_message_indexes, message_roles
-			FROM request_logs`+requestLogsCreditJoin+` WHERE request_logs.id = ?`, strings.TrimSpace(id))
+			FROM request_logs`+requestLogsCreditJoin+requestLogsAccountJoin+` WHERE request_logs.id = ?`, strings.TrimSpace(id))
 	log, err := scanRequestLog(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return accounts.RequestLog{}, accounts.ErrRequestLogNotFound
@@ -632,9 +647,8 @@ var requestLogChildTables = []string{
 
 // ExpireRequestLogDetail reduces logs older than olderThan to totals: the child
 // rows are deleted and the columns that only the log-detail view reads are
-// blanked. Everything the usage aggregates touch — status, stream, model,
-// account, key, provider, tokens, cache, credits, latency, ttfb, error_kind —
-// is preserved, so the totals for that hour stay exact.
+// blanked. Everything the usage aggregates touch 鈥?status, stream, model,
+// account, key, provider, tokens, cache, credits, latency, ttfb, error_kind 鈥?// is preserved, so the totals for that hour stay exact.
 //
 // This is the stage that actually bounds the file: on a live deployment the
 // child tables were 90% of the bytes, while every text column of request_logs
@@ -820,13 +834,17 @@ func buildRequestLogWhere(filter accounts.RequestLogFilter) (string, []any) {
 		args = append(args, "%"+query+"%")
 	}
 	if filter.From != nil && !filter.From.IsZero() {
-		// Qualify created_at so LEFT JOIN request_usage_details stays unambiguous.
-		clauses = append(clauses, "substr(request_logs.created_at, 1, 19) >= ?")
-		args = append(args, filter.From.UTC().Format("2006-01-02T15:04:05"))
+		// Compare the stored timestamp directly so the (created_at, id) index
+		// can range-seek; substr() wrapped the column and forced a full scan.
+		// The bound is a 19-char prefix, so equal-second rows still match.
+		clauses = append(clauses, "request_logs.created_at >= ?")
+		args = append(args, filter.From.UTC().Truncate(time.Second).Format(sqliteSecondLayout))
 	}
 	if filter.To != nil && !filter.To.IsZero() {
-		clauses = append(clauses, "substr(request_logs.created_at, 1, 19) <= ?")
-		args = append(args, filter.To.UTC().Format("2006-01-02T15:04:05"))
+		// Exclusive bound one second past `to` keeps the previous inclusive
+		// whole-second semantics without wrapping the column.
+		clauses = append(clauses, "request_logs.created_at < ?")
+		args = append(args, filter.To.UTC().Truncate(time.Second).Add(time.Second).Format(sqliteSecondLayout))
 	}
 	if len(clauses) == 0 {
 		return "", args
@@ -1011,15 +1029,15 @@ func (s *Store) SummarizeModelCosts(ctx context.Context, from, to time.Time, api
 	rows, err := s.db.QueryContext(ctx, `
 SELECT
   COALESCE(NULLIF(TRIM(mapped_model), ''), NULLIF(TRIM(requested_model), ''), '') AS model_id,
-  `+providerKeyExpr+` AS provider,
+  `+providerKeyExprJoined+` AS provider,
   substr(request_logs.created_at, 1, 13) AS hour_key,
   COALESCE(SUM(CASE WHEN prompt_tokens IS NOT NULL OR completion_tokens IS NOT NULL THEN 1 ELSE 0 END), 0),
   COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
   COALESCE(SUM(CASE WHEN prompt_tokens IS NULL THEN 0 ELSE MAX(prompt_tokens - COALESCE(cache_read_tokens, 0), 0) END), 0),
   COALESCE(SUM(COALESCE(completion_tokens, 0)), 0),
   COALESCE(SUM(`+creditExpr+`), 0)
-FROM request_logs`+requestLogsCreditJoin+where+`
-GROUP BY model_id, `+providerKeyExpr+`, hour_key`, args...)
+FROM request_logs`+requestLogsCreditJoin+requestLogsAccountJoin+where+`
+GROUP BY model_id, `+providerKeyExprJoined+`, hour_key`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("summarize model costs: %w", err)
 	}
@@ -1055,3 +1073,4 @@ GROUP BY model_id, `+providerKeyExpr+`, hour_key`, args...)
 	}
 	return out, rows.Err()
 }
+

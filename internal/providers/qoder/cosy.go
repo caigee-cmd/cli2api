@@ -160,9 +160,21 @@ func (s *Session) Sign(body, rawURL string, now time.Time) (headers map[string]s
 		return nil, err
 	}
 	date := fmt.Sprintf("%d", now.Unix())
-	raw := payload + "\n" + s.cosyKey + "\n" + date + "\n" + body + "\n" + path
-	sum := md5.Sum([]byte(raw))
-	bearer := "Bearer COSY." + payload + "." + hex.EncodeToString(sum[:])
+	// Hash the parts directly: concatenating payload + key + body + path copies
+	// the whole request body twice per attempt, and chat bodies are routinely
+	// 10-200 KB.
+	h := md5.New()
+	h.Write([]byte(payload))
+	h.Write([]byte("\n"))
+	h.Write([]byte(s.cosyKey))
+	h.Write([]byte("\n"))
+	h.Write([]byte(date))
+	h.Write([]byte("\n"))
+	h.Write([]byte(body))
+	h.Write([]byte("\n"))
+	h.Write([]byte(path))
+	sum := h.Sum(nil)
+	bearer := "Bearer COSY." + payload + "." + hex.EncodeToString(sum)
 	return map[string]string{
 		"Accept":                "text/event-stream",
 		"Authorization":         bearer,

@@ -646,10 +646,55 @@ func (s *Store) loadAccountRouting(ctx context.Context, account *accounts.Accoun
 }
 
 func (s *Store) loadAccountRoutingList(ctx context.Context, list []accounts.Account) error {
+	if len(list) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(list))
 	for i := range list {
-		if err := s.loadAccountRouting(ctx, &list[i]); err != nil {
+		if list[i].ID != "" {
+			ids = append(ids, list[i].ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	// One chunked query instead of one SELECT per account: the account list is
+	// reloaded on Manager start, /api/accounts and every provider-settings read.
+	enabled := make(map[string][]string, len(ids))
+	const chunk = 400
+	for start := 0; start < len(ids); start += chunk {
+		end := start + chunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		args := make([]any, 0, end-start)
+		for _, id := range ids[start:end] {
+			args = append(args, id)
+		}
+		query := `SELECT account_id, model_id FROM account_enabled_models WHERE account_id IN (?` +
+			strings.Repeat(",?", end-start-1) + `) ORDER BY account_id, model_id`
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("load enabled models: %w", err)
+		}
+		for rows.Next() {
+			var accountID, modelID string
+			if err := rows.Scan(&accountID, &modelID); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan enabled model: %w", err)
+			}
+			enabled[accountID] = append(enabled[accountID], modelID)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
 			return err
 		}
+		rows.Close()
+	}
+	for i := range list {
+		models := enabled[list[i].ID]
+		list[i].EnabledModels = models
+		list[i].ModelsRestricted = len(models) > 0
 	}
 	return nil
 }

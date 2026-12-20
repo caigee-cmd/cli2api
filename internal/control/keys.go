@@ -170,8 +170,17 @@ func (k *Keys) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-func (k *Keys) SetConsoleSecret(ctx context.Context, secretName, secret string) error {
-	return k.store.SetSecret(ctx, secretName, secret)
+func (s *Keys) SetConsoleSecret(ctx context.Context, secretName, secret string) error {
+	return s.store.SetSecret(ctx, secretName, secret)
+}
+
+// ConsoleSecret reads the currently persisted console secret so a rotation can
+// roll back if persisting the replacement fails.
+func (s *Keys) ConsoleSecret(ctx context.Context, secretName string) (string, bool, error) {
+	if s == nil || s.store == nil {
+		return "", false, nil
+	}
+	return s.store.GetSecret(ctx, secretName)
 }
 
 func (k *Keys) Touch(ctx context.Context, id string) error {

@@ -268,9 +268,9 @@ export function UsagePage() {
           <Tabs selectedKey={dim} onSelectionChange={(key) => setDim(String(key) as RequestStatsDim)}>
             <Tabs.ListContainer className="w-fit">
               <Tabs.List aria-label={t('usageTitle')}>
-                <Tab id="model" className="gap-1.5 whitespace-nowrap"><Tabs.Indicator className="transition-none" /><Cube size={14} />{t('usageByModel')}</Tab>
-                <Tab id="account" className="gap-1.5 whitespace-nowrap"><Tabs.Indicator className="transition-none" /><UsersThree size={14} />{t('usageByAccount')}</Tab>
-                <Tab id="provider" className="gap-1.5 whitespace-nowrap"><Tabs.Indicator className="transition-none" /><Stack size={14} />{t('usageByProvider')}</Tab>
+                <Tab id="model" className="gap-1.5 whitespace-nowrap"><Cube size={14} />{t('usageByModel')}</Tab>
+                <Tab id="account" className="gap-1.5 whitespace-nowrap"><UsersThree size={14} />{t('usageByAccount')}</Tab>
+                <Tab id="provider" className="gap-1.5 whitespace-nowrap"><Stack size={14} />{t('usageByProvider')}</Tab>
               </Tabs.List>
             </Tabs.ListContainer>
           </Tabs>
@@ -490,11 +490,9 @@ export function UsagePage() {
         <Tabs.ListContainer className="w-fit">
           <Tabs.List aria-label={t('usageTitle')}>
             <Tab id="stats" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               {t('usageStatsTab')}
             </Tab>
             <Tab id="cost" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               {t('usageCostTab')}
             </Tab>
           </Tabs.List>
