@@ -1,7 +1,6 @@
 package kiro
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
@@ -517,8 +517,8 @@ func writeEventStream(body io.ReadCloser, model string, names map[string]string,
 }
 
 func collectOutcome(body io.Reader, level string) (providers.ChatOutcome, error) {
-	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64<<10), maxResponsesSSELine)
+	scanner, release := stream.NewScanner(body, maxResponsesSSELine)
+	defer release()
 	var content, reasoning strings.Builder
 	type call struct {
 		id, name, args string

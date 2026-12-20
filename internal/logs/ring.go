@@ -21,6 +21,8 @@ type Ring struct {
 	mu      sync.RWMutex
 	entries []Entry
 	size    int
+	start   int // index of the oldest entry once the ring has wrapped
+	count   int
 	nextID  atomic.Uint64
 }
 
@@ -40,7 +42,7 @@ func NewRing(size int) *Ring {
 		size = 2000
 	}
 	return &Ring{
-		entries: make([]Entry, 0, size),
+		entries: make([]Entry, size),
 		size:    size,
 	}
 }
@@ -79,8 +81,9 @@ func (r *Ring) Snapshot(afterID uint64, limit, offset int, level, query, account
 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	matched := make([]Entry, 0, len(r.entries))
-	for _, entry := range r.entries {
+	matched := make([]Entry, 0, r.count)
+	for i := 0; i < r.count; i++ {
+		entry := r.entries[(r.start+i)%r.size]
 		if entry.ID <= afterID {
 			continue
 		}
@@ -127,7 +130,6 @@ func (r *Ring) appendLine(line string) Entry {
 		accountID = strings.TrimSpace(match[1])
 	}
 	entry := Entry{
-		ID:        r.nextID.Add(1),
 		Time:      time.Now().UTC(),
 		Level:     detectLevel(line),
 		AccountID: accountID,
@@ -135,14 +137,17 @@ func (r *Ring) appendLine(line string) Entry {
 		Message:   redactSecrets(line),
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.entries) >= r.size {
-		copy(r.entries, r.entries[1:])
-		r.entries[len(r.entries)-1] = entry
-		r.entries = r.entries[:r.size]
+	entry.ID = r.nextID.Add(1)
+	if r.count < r.size {
+		r.entries[(r.start+r.count)%r.size] = entry
+		r.count++
 	} else {
-		r.entries = append(r.entries, entry)
+		// Overwrite the oldest slot, then advance. This stays O(1); sliding
+		// the whole slice on every line held the write lock for 2000 entries.
+		r.entries[r.start] = entry
+		r.start = (r.start + 1) % r.size
 	}
+	r.mu.Unlock()
 	return entry
 }
 

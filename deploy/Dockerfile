@@ -31,32 +31,38 @@ RUN npm install -g @qoder-ai/qodercli@1.1.32 @qodercn-ai/qoderclicn@1.1.32 \
   && test -s /opt/cli/qodercli.js \
   && test -s /opt/cli/qoderclicn.js
 
-# ---- single runtime (alpine + CLI bundles only) ----
-FROM node:22-alpine
-RUN apk add --no-cache ca-certificates curl tini tzdata \
-  && rm -rf /var/cache/apk/* \
+# ---- worker npm deps only (undici); keep npm out of the final image ----
+FROM node:22-alpine AS worker-deps
+WORKDIR /worker
+COPY worker/package.json worker/package-lock.json ./
+RUN npm ci --omit=dev --cache /tmp/npm-cache \
   && npm cache clean --force \
-  && rm -rf /root/.npm /tmp/npm-*
+  && rm -rf /tmp/npm-cache /root/.npm \
+  && test -d /worker/node_modules/undici
+
+# ---- runtime: alpine + node binary (no npm/corepack layers) ----
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates curl tini tzdata libstdc++ \
+  && rm -rf /var/cache/apk/*
+COPY --from=node:22-alpine /usr/local/bin/node /usr/local/bin/node
 WORKDIR /app
 COPY --from=build /out/qoder-api-proxy /app/qoder-api-proxy
 COPY --from=build /out/cli2api-updater /app/cli2api-updater
 COPY --from=qoder-cli /opt/cli/qodercli.js /opt/qodercli.js
 COPY --from=qoder-cli /opt/cli/qoderclicn.js /opt/qoderclicn.js
 COPY worker/package.json worker/package-lock.json /app/worker/
-RUN cd /app/worker && npm ci --omit=dev --cache /tmp/npm-cache \
-  && npm cache clean --force \
-  && rm -rf /tmp/npm-cache /root/.npm \
-  && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
-  && rm -rf /opt/yarn-v* /usr/local/bin/yarn /usr/local/bin/yarnpkg
+COPY --from=worker-deps /worker/node_modules /app/worker/node_modules
 COPY worker/src /app/worker
 COPY worker/NOTICE /app/worker/NOTICE
 COPY worker/last-plain.sample.json /app/worker/last-plain.sample.json
-RUN test -f /app/worker/daemon.mjs \
+RUN test -x /usr/local/bin/node \
+  && test -f /app/worker/daemon.mjs \
   && test -f /app/worker/compat.mjs \
   && test -d /app/worker/node_modules/undici \
   && test -s /opt/qodercli.js \
   && test -s /opt/qoderclicn.js \
   && test ! -e /usr/local/bin/npm \
+  && test ! -e /usr/local/bin/npx \
   && test ! -e /usr/local/bin/yarn
 RUN mkdir -p /data && chmod 700 /data
 ENV TZ=Asia/Shanghai \

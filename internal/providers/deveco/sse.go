@@ -1,10 +1,11 @@
 package deveco
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
 	"strings"
+
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 )
 
 // DevEco reports context overflow in its own dialect: streaming turns end
@@ -132,8 +133,8 @@ func wrapOverflowSSE(body io.ReadCloser) io.ReadCloser {
 	pr, pw := io.Pipe()
 	go func() {
 		defer body.Close()
-		scanner := bufio.NewScanner(body)
-		scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+		scanner, release := stream.NewScanner(body, 8*1024*1024)
+		defer release()
 		var writeErr error
 		for scanner.Scan() {
 			line := rewriteContextOverflowSseLine(scanner.Text())

@@ -1,6 +1,9 @@
 package stream
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestScanBufPoolReusesCapacity(t *testing.T) {
 	a := AcquireScanBuf()
@@ -28,4 +31,15 @@ func TestScanBufPoolDropsOversized(t *testing.T) {
 		t.Fatalf("pool retained oversized cap=%d", cap(*got))
 	}
 	ReleaseScanBuf(got)
+}
+
+func TestNewScannerReleasesBuffer(t *testing.T) {
+	sc, release := NewScanner(strings.NewReader("a\n"), 1024)
+	if sc == nil || release == nil {
+		t.Fatal("nil scanner or release")
+	}
+	if !sc.Scan() || sc.Text() != "a" {
+		t.Fatalf("scan = %q err=%v", sc.Text(), sc.Err())
+	}
+	release()
 }

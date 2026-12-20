@@ -1,13 +1,13 @@
 package meta
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -67,8 +67,8 @@ func (c *streamConverter) run(body io.Reader) {
 // closes; otherwise the first fragment would be dropped and a split
 // response.completed would lose usage.
 func scanCodexSSE(body io.Reader, handle func(event, payload string)) {
-	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
+	scanner, release := stream.NewScanner(body, maxSSELineSize)
+	defer release()
 	var eventName, data strings.Builder
 	holding := false
 	flush := func() {

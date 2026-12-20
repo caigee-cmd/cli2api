@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 )
 
 type soloEvent struct {
@@ -555,8 +557,8 @@ func encodeSoloEvent(ev soloEvent) []byte {
 }
 
 func scanSolo(reader io.Reader, handle func(soloEvent) error) error {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	scanner, release := stream.NewScanner(reader, 16*1024*1024)
+	defer release()
 	var event string
 	var data bytes.Buffer
 	flush := func() error {
