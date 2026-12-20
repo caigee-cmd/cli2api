@@ -503,7 +503,7 @@ func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion string)
 		fail("backup unavailable")
 		return
 	}
-	backup, err := c.Backup(ctx, filepath.Join(c.DataDir, "backups"), 5)
+	backup, err := c.Backup(ctx, filepath.Join(c.DataDir, "backups"), 3)
 	if err != nil {
 		fail(err.Error())
 		return
@@ -553,7 +553,7 @@ func (c *Coordinator) applyPrepared(jobID string) {
 		c.Running.Store(false)
 		return
 	}
-	backup, err := c.Backup(ctx, filepath.Join(c.DataDir, "backups"), 5)
+	backup, err := c.Backup(ctx, filepath.Join(c.DataDir, "backups"), 3)
 	if err != nil {
 		c.Finish(jobID, "failed", err.Error(), true)
 		c.Maintenance.Store(false)

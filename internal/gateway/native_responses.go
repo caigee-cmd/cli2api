@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -24,8 +25,10 @@ import (
 // byte-for-byte.
 func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[string]translate.ResponseToolName) (StreamRelayStats, error) {
 	var stats StreamRelayStats
+	scanBuf := stream.AcquireScanBuf()
+	defer stream.ReleaseScanBuf(scanBuf)
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
+	scanner.Buffer(*scanBuf, maxSSELineSize)
 	var frame []string
 	var sawTerminal bool
 	flush := func() error {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -36,8 +37,10 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 		writer = StreamFlushWriter{W: w, F: flusher}
 	}
 
+	scanBuf := stream.AcquireScanBuf()
+	defer stream.ReleaseScanBuf(scanBuf)
 	scanner := bufio.NewScanner(countedBody)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
+	scanner.Buffer(*scanBuf, maxSSELineSize)
 	sawDone := false
 	var frame []string
 	var streamErr error

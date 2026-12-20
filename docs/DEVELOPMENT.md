@@ -46,7 +46,7 @@ go test ./internal/gateway -bench='Benchmark(RelayOpenAIStream|AnthropicStreamCo
 #   BenchmarkPickRouteWeightedRoundRobin ~26 µs/op  ~88 B      4 allocs
 #   BenchmarkPickRouteAdaptive          ~27 µs/op   ~80 B      3 allocs
 #   BenchmarkSelectWRR                  ~1.45 µs/op  0 B       0 allocs
-#   BenchmarkSelectFEFO                 ~3.2 µs/op  ~4.9 KB    1 alloc
+#   BenchmarkSelectFEFO                 ~3.1 µs/op  ~4.9 KB    1 alloc
 #   BenchmarkSelectRoundRobin           ~0.72 µs/op  0 B       0 allocs
 #   BenchmarkSelectAdaptive             ~1.05 µs/op  0 B       0 allocs
 #   BenchmarkSelectLeastBusy            ~0.88 µs/op  0 B       0 allocs
@@ -67,8 +67,8 @@ go test ./internal/gateway -bench='Benchmark(RelayOpenAIStream|AnthropicStreamCo
 #   BenchmarkSessionKeyForHeader        ~223 ns/op  176 B      3 allocs (header-only fast path)
 #   BenchmarkSessionKeyForContentSeed   ~2.2 µs/op  ~1.2 KB    12 allocs (content-derived key)
 #   BenchmarkShardKeyFor                ~1.6 µs/op  ~841 B     11 allocs
-#   BenchmarkRelayOpenAIStream          ~1.2 ms/op  ~643 KB    9944 allocs (201 SSE events + usage + [DONE])
-#   BenchmarkAnthropicStreamConversion  ~1.95 ms/op ~1.10 MB   16411 allocs
+#   BenchmarkRelayOpenAIStream          ~1.15 ms/op ~564 KB    9943 allocs (201 SSE events + usage + [DONE]; pooled scan buf)
+#   BenchmarkAnthropicStreamConversion  ~1.89 ms/op ~1.01 MB   16412 allocs
 
 # Local pprof archive (gitignored): docs/PERF.md → artifacts/perf/
 # CLI2API_ENGINE is a no-op ModeV2 env: docs/MIGRATION.md

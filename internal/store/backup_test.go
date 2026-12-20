@@ -187,6 +187,37 @@ func TestStoreBackupPrunesOlderSnapshots(t *testing.T) {
 	}
 }
 
+func TestPruneSQLiteBackupsRemovesDeployCutoverResidue(t *testing.T) {
+	dir := t.TempDir()
+	keepName := "qoder-20261220T010203.000000000Z.db"
+	dropName := "qoder.db.pre-v0821-20261220-132613"
+	for _, name := range []string{keepName, dropName, "qoder.db.pre-old.db-wal", "operator-notes.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pruneSQLiteBackups(dir, 3); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, entry := range entries {
+		got[entry.Name()] = true
+	}
+	if !got[keepName] {
+		t.Fatalf("missing official backup %s (%v)", keepName, got)
+	}
+	if !got["operator-notes.txt"] {
+		t.Fatalf("pruned unrelated operator file (%v)", got)
+	}
+	if got[dropName] || got["qoder.db.pre-old.db-wal"] {
+		t.Fatalf("deploy residue still present (%v)", got)
+	}
+}
+
 func TestStoreRecordsImmutableMigrationChecksums(t *testing.T) {
 	ctx := context.Background()
 	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
