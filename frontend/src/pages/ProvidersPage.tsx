@@ -377,7 +377,7 @@ function ProviderGroupCard({
 
 export function ProvidersPage() {
   const { t } = useI18n()
-  const { overview, loading } = useOverview()
+  const { loading } = useOverview()
   const [filter, setFilter] = useState('')
   const [providerFilter, setProviderFilter] = useState('')
   const [providerOptions, setProviderOptions] = useState<ProviderRegionOption[]>([])
@@ -581,7 +581,10 @@ export function ProvidersPage() {
     ? providerPolicyFor(providerPolicies, settingsTarget.provider, settingsTarget.region)
     : null
 
-  if ((loading && !overview) || modelsLoading || accountsLoading || providersLoading) return <ProvidersPageSkeleton />
+  // Skeleton only until the first payload arrives. Refreshes keep the warm
+  // table mounted, so returning to the page or a header refresh no longer
+  // flashes a full-page skeleton and loses scroll position.
+  if (models.length === 0 && (loading || modelsLoading || accountsLoading || providersLoading)) return <ProvidersPageSkeleton />
 
 
   function toggleProviderGroup(key: string) {
@@ -846,7 +849,7 @@ export function ProvidersPage() {
         </Card>
       ) : null}
 
-      {busy || loading ? (
+      {(busy || loading) && groupedFiltered.length === 0 ? (
         <Card data-gsap-reveal className="overflow-hidden p-0">
           <ProvidersTableSkeleton />
         </Card>
@@ -855,7 +858,7 @@ export function ProvidersPage() {
           <EmptyPanel
             icon={<MagnifyingGlass size={22} />}
             title={models.length ? t('noModelsMatch') : t('noProviders')}
-            hint={models.length ? t('noModelsMatch') : t('noModelsYet')}
+            hint={models.length ? undefined : t('noModelsYet')}
           />
         </Card>
       ) : (
