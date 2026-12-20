@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -102,8 +103,10 @@ func relayOpenAIClientStream(w http.ResponseWriter, upstream executor.StreamResu
 // with a tiny struct so content deltas never pay a full json.Unmarshal.
 func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]string) (StreamRelayStats, error) {
 	stats := StreamRelayStats{}
+	scanBuf := stream.AcquireScanBuf()
+	defer stream.ReleaseScanBuf(scanBuf)
 	scanner := bufio.NewScanner(src)
-	scanner.Buffer(make([]byte, 64*1024), maxSSELineSize)
+	scanner.Buffer(*scanBuf, maxSSELineSize)
 	eventName := ""
 	var frameErr error
 	for scanner.Scan() {
@@ -601,8 +604,10 @@ func (o *streamedChatOutput) hasIncompleteTools() bool {
 func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedChatOutput) error, defaultUsageSource string) (StreamRelayStats, streamedChatOutput, error) {
 	var stats StreamRelayStats
 	var output streamedChatOutput
+	scanBuf := stream.AcquireScanBuf()
+	defer stream.ReleaseScanBuf(scanBuf)
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
+	scanner.Buffer(*scanBuf, maxSSELineSize)
 	var frame []string
 	sawDone := false
 	flush := func() error {

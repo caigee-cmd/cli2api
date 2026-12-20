@@ -58,7 +58,7 @@ func (s *Store) Backup(ctx context.Context, directory string, keep int) (account
 	}
 	published = true
 	if keep <= 0 {
-		keep = 5
+		keep = 3
 	}
 	if err := pruneSQLiteBackups(directory, keep); err != nil {
 		return accounts.Backup{}, err
@@ -104,10 +104,23 @@ func pruneSQLiteBackups(directory string, keep int) error {
 	}
 	backups := make([]candidate, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() || !sqliteBackupNamePattern.MatchString(entry.Name()) {
+		if entry.IsDir() {
 			continue
 		}
-		backups = append(backups, candidate{name: entry.Name()})
+		name := entry.Name()
+		// Deploy cutover dumps (qoder.db.pre-*) and leftover WAL sidecars are
+		// not Backup() outputs; drop them so /data/backups cannot silently
+		// grow to hundreds of megabytes across releases.
+		if isDeployCutoverResidue(name) {
+			if err := os.Remove(filepath.Join(directory, name)); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("prune deploy residue %s: %w", name, err)
+			}
+			continue
+		}
+		if !sqliteBackupNamePattern.MatchString(name) {
+			continue
+		}
+		backups = append(backups, candidate{name: name})
 	}
 	// Names embed a fixed-width UTC timestamp; sorting by name keeps the
 	// newest backup even when mtimes were altered by a copy or backup tool.
@@ -121,4 +134,14 @@ func pruneSQLiteBackups(directory string, keep int) error {
 		}
 	}
 	return nil
+}
+
+func isDeployCutoverResidue(name string) bool {
+	if strings.HasPrefix(name, "qoder.db.pre-") {
+		return true
+	}
+	if strings.HasPrefix(name, "qoder.db.bak") {
+		return true
+	}
+	return strings.HasSuffix(name, ".db-shm") || strings.HasSuffix(name, ".db-wal")
 }

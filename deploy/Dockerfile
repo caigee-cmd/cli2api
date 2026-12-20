@@ -19,26 +19,44 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=frontend /web/dist/ ./internal/webui/static/
-	RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags "-s -w -X github.com/caigee-cmd/cli2api/internal/buildinfo.Version=${APP_VERSION} -X github.com/caigee-cmd/cli2api/internal/buildinfo.Commit=${APP_COMMIT}" -o /out/qoder-api-proxy ./cmd/server \
-	  && CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags "-s -w -X github.com/caigee-cmd/cli2api/internal/buildinfo.Version=${APP_VERSION} -X github.com/caigee-cmd/cli2api/internal/buildinfo.Commit=${APP_COMMIT}" -o /out/cli2api-updater ./cmd/updater
+RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags "-s -w -X github.com/caigee-cmd/cli2api/internal/buildinfo.Version=${APP_VERSION} -X github.com/caigee-cmd/cli2api/internal/buildinfo.Commit=${APP_COMMIT}" -o /out/qoder-api-proxy ./cmd/server \
+  && CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags "-s -w -X github.com/caigee-cmd/cli2api/internal/buildinfo.Version=${APP_VERSION} -X github.com/caigee-cmd/cli2api/internal/buildinfo.Commit=${APP_COMMIT}" -o /out/cli2api-updater ./cmd/updater
 
-# ---- single runtime ----
-FROM node:22-bookworm-slim
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl tini tzdata \
-  && rm -rf /var/lib/apt/lists/* \
-	  && npm install -g @qoder-ai/qodercli@1.1.32 @qodercn-ai/qoderclicn@1.1.32
+# ---- extract only the pinned CLI JS bundles (drop npm package trees from runtime) ----
+FROM node:22-alpine AS qoder-cli
+RUN npm install -g @qoder-ai/qodercli@1.1.32 @qodercn-ai/qoderclicn@1.1.32 \
+  && mkdir -p /opt/cli \
+  && cp /usr/local/lib/node_modules/@qoder-ai/qodercli/bundle/qodercli.js /opt/cli/qodercli.js \
+  && cp /usr/local/lib/node_modules/@qodercn-ai/qoderclicn/bundle/qoderclicn.js /opt/cli/qoderclicn.js \
+  && test -s /opt/cli/qodercli.js \
+  && test -s /opt/cli/qoderclicn.js
+
+# ---- single runtime (alpine + CLI bundles only) ----
+FROM node:22-alpine
+RUN apk add --no-cache ca-certificates curl tini tzdata \
+  && npm cache clean --force \
+  && rm -rf /root/.npm /tmp/npm-*
 WORKDIR /app
 COPY --from=build /out/qoder-api-proxy /app/qoder-api-proxy
 COPY --from=build /out/cli2api-updater /app/cli2api-updater
+COPY --from=qoder-cli /opt/cli/qodercli.js /opt/qodercli.js
+COPY --from=qoder-cli /opt/cli/qoderclicn.js /opt/qoderclicn.js
 COPY worker/package.json worker/package-lock.json /app/worker/
-RUN cd /app/worker && npm ci --omit=dev
+RUN cd /app/worker && npm ci --omit=dev --cache /tmp/npm-cache \
+  && npm cache clean --force \
+  && rm -rf /tmp/npm-cache /root/.npm \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx \
+  && rm -rf /opt/yarn-v* /usr/local/bin/yarn /usr/local/bin/yarnpkg
 COPY worker/src /app/worker
 COPY worker/NOTICE /app/worker/NOTICE
 COPY worker/last-plain.sample.json /app/worker/last-plain.sample.json
 RUN test -f /app/worker/daemon.mjs \
   && test -f /app/worker/compat.mjs \
-  && test -d /app/worker/node_modules/undici
+  && test -d /app/worker/node_modules/undici \
+  && test -s /opt/qodercli.js \
+  && test -s /opt/qoderclicn.js \
+  && test ! -e /usr/local/bin/npm \
+  && test ! -e /usr/local/bin/yarn
 RUN mkdir -p /data && chmod 700 /data
 ENV TZ=Asia/Shanghai \
     HOST=0.0.0.0 \
@@ -47,10 +65,10 @@ ENV TZ=Asia/Shanghai \
     QODER_RUNTIME_DIR=/run/cli2api \
     QODER_NODE_BINARY=/usr/local/bin/node \
     QODER_WORKER_DAEMON=/app/worker/daemon.mjs \
-    QODERCLI_JS=/usr/local/lib/node_modules/@qoder-ai/qodercli/bundle/qodercli.js \
-    QODERCNCLI_JS=/usr/local/lib/node_modules/@qodercn-ai/qoderclicn/bundle/qoderclicn.js \
+    QODERCLI_JS=/opt/qodercli.js \
+    QODERCNCLI_JS=/opt/qoderclicn.js \
     PLAIN_TEMPLATE_PATH=/app/worker/last-plain.sample.json \
     QODER_WORKER_BASE_PORT=32100
 EXPOSE 3010
-ENTRYPOINT ["/usr/bin/tini","--"]
+ENTRYPOINT ["/sbin/tini","--"]
 CMD ["/app/qoder-api-proxy"]

@@ -194,8 +194,8 @@ console; environment variables cannot replace it.
 | `CLI2API_TRAE_CACHE_ENRICH_DEBUG` | `0` | When `1`/`true`, logs up to 50 bounded Trae cache-enrichment skip diagnostics per process (no credentials/response bodies; session ids masked) |
 | `QODER_SIGNATURE_SECRET` | built-in | Override the COSY request-signing secret for in-process Qoder; leave unset unless upstream rotates it |
 | `QODER_PROXY_URL` | empty | Initial global outbound proxy: `http(s)://`, `direct`, or `none`; saved console settings take precedence |
-| `QODERCLI_JS` | image default | Pinned Qoder Global CLI bundle |
-| `QODERCNCLI_JS` | image default | Pinned Qoder CN CLI bundle |
+| `QODERCLI_JS` | `/opt/qodercli.js` | Pinned Qoder Global CLI bundle (image copies JS only; no npm package tree) |
+| `QODERCNCLI_JS` | `/opt/qoderclicn.js` | Pinned Qoder CN CLI bundle |
 | `UPDATE_GITHUB_TOKEN` | empty | Optional GitHub token for release checks |
 | `UPDATE_AGENT_URL` | empty | Docker Desktop host updater URL, written by the installer |
 | `UPDATE_AGENT_TOKEN` | empty | Docker Desktop updater token, written by the installer |
@@ -322,8 +322,8 @@ Development builds without a semantic version cannot use managed updates.
 Updates jump directly to the latest stable release. The console shows skipped
 versions and offers rollback to one of the three previous stable releases.
 If an upgrade fails its health check or updater replacement, the updater restores
-the previous image and pre-update database snapshot. The five most recent
-snapshots are retained in `/data/backups`.
+the previous image and pre-update database snapshot. The three most recent
+official snapshots are retained in `/data/backups` (deploy cutover dumps are pruned).
 
 The flow is implemented, but live upgrade / rollback acceptance remains pending.
 Keep a separate database backup before upgrading.
