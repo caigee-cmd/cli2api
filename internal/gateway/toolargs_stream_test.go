@@ -11,7 +11,11 @@ func feedChunks(t *testing.T, chunks ...string) *streamedChatOutput {
 	t.Helper()
 	output := &streamedChatOutput{}
 	for _, chunk := range chunks {
-		output.add([]byte(chunk))
+		var frame openAIDeltaFrame
+		if err := json.Unmarshal([]byte(chunk), &frame); err != nil {
+			t.Fatalf("decode chunk: %v", err)
+		}
+		output.apply(&frame)
 	}
 	return output
 }

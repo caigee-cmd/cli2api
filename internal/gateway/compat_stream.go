@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -346,18 +347,54 @@ func streamTTFB(started time.Time, fallback int, stats StreamRelayStats) int {
 	return ttfb
 }
 
+// sseEventBufPool reuses the frame buffer writeSSEEvent assembles, so a relay
+// does not allocate a fresh scratch slice per event.
+const sseEventBufRetain = 32 << 10
+
+var sseEventBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 512)
+		return &buf
+	},
+}
+
+// anthropicDeltaEvent is the hot content_block_delta frame written as a typed
+// struct instead of nested maps, so a token chunk costs one marshal and no map
+// construction.
+type anthropicDeltaEvent struct {
+	Type  string             `json:"type"`
+	Index int                `json:"index"`
+	Delta anthropicDeltaBody `json:"delta"`
+}
+
+type anthropicDeltaBody struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Thinking string `json:"thinking,omitempty"`
+}
+
 func writeSSEEvent(writer io.Writer, event string, payload any) error {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
+	slot := sseEventBufPool.Get().(*[]byte)
+	buf := (*slot)[:0]
 	if event != "" {
-		if _, err := fmt.Fprintf(writer, "event: %s\n", event); err != nil {
-			return newStreamWriteError(err)
-		}
+		buf = append(buf, "event: "...)
+		buf = append(buf, event...)
+		buf = append(buf, '\n')
 	}
-	if _, err := fmt.Fprintf(writer, "data: %s\n\n", encoded); err != nil {
-		return newStreamWriteError(err)
+	buf = append(buf, "data: "...)
+	buf = append(buf, encoded...)
+	buf = append(buf, '\n', '\n')
+	_, writeErr := writer.Write(buf)
+	if cap(buf) <= sseEventBufRetain {
+		*slot = buf[:0]
+		sseEventBufPool.Put(slot)
+	}
+	if writeErr != nil {
+		return newStreamWriteError(writeErr)
 	}
 	return nil
 }
@@ -408,6 +445,31 @@ func flushStreamWriter(writer io.Writer) {
 	}
 }
 
+// openAIToolCallDelta is one streamed tool_call fragment. Arguments stays raw
+// so a partial JSON string is never re-encoded on the way to the accumulator.
+type openAIToolCallDelta struct {
+	Index    *int   `json:"index"`
+	ID       string `json:"id"`
+	Function struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	} `json:"function"`
+}
+
+// openAIDeltaFrame is the decoded OpenAI chat SSE chunk shared by the
+// accumulator and both streaming converters, so each frame is decoded once
+// instead of once per consumer.
+type openAIDeltaFrame struct {
+	Choices []struct {
+		FinishReason string `json:"finish_reason"`
+		Delta        struct {
+			Content          string                `json:"content"`
+			ReasoningContent string                `json:"reasoning_content"`
+			ToolCalls        []openAIToolCallDelta `json:"tool_calls"`
+		} `json:"delta"`
+	} `json:"choices"`
+}
+
 type streamedChatOutput struct {
 	content      strings.Builder
 	reasoning    strings.Builder
@@ -418,25 +480,8 @@ type streamedChatOutput struct {
 	resolved []int
 }
 
-func (o *streamedChatOutput) add(payload json.RawMessage) {
-	var chunk struct {
-		Choices []struct {
-			FinishReason string `json:"finish_reason"`
-			Delta        struct {
-				Content          string `json:"content"`
-				ReasoningContent string `json:"reasoning_content"`
-				ToolCalls        []struct {
-					Index    *int   `json:"index"`
-					ID       string `json:"id"`
-					Function struct {
-						Name      string          `json:"name"`
-						Arguments json.RawMessage `json:"arguments"`
-					} `json:"function"`
-				} `json:"tool_calls"`
-			} `json:"delta"`
-		} `json:"choices"`
-	}
-	if json.Unmarshal(payload, &chunk) != nil {
+func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) {
+	if chunk == nil {
 		return
 	}
 	o.resolved = o.resolved[:0]
@@ -610,7 +655,7 @@ func (o *streamedChatOutput) hasIncompleteTools() bool {
 	return unfinished
 }
 
-func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedChatOutput) error, defaultUsageSource string) (StreamRelayStats, streamedChatOutput, error) {
+func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streamedChatOutput) error, defaultUsageSource string) (StreamRelayStats, streamedChatOutput, error) {
 	var stats StreamRelayStats
 	var output streamedChatOutput
 	scanBuf := stream.AcquireScanBuf()
@@ -636,20 +681,29 @@ func consumeOpenAIStream(body io.Reader, handle func(json.RawMessage, *streamedC
 		if !json.Valid(payload) {
 			return nil
 		}
-		if usage, ok := parseStreamUsageLineWithSource("data: "+string(payload), defaultUsageSource); ok {
-			usage.FirstTokenAt = stats.FirstTokenAt
-			usage.SawDone = stats.SawDone
-			stats.MergeUsage(usage)
-			stats.FirstTokenAt = usage.FirstTokenAt
-			stats.SawDone = usage.SawDone
+		if stream.PayloadMayCarryUsage(payload) {
+			if usage, ok := parseStreamUsagePayloadWithSource(payload, defaultUsageSource); ok {
+				usage.FirstTokenAt = stats.FirstTokenAt
+				usage.SawDone = stats.SawDone
+				stats.MergeUsage(usage)
+				stats.FirstTokenAt = usage.FirstTokenAt
+				stats.SawDone = usage.SawDone
+			}
 		}
 		beforeContent := output.content.Len()
-		output.add(payload)
+		var chunk openAIDeltaFrame
+		decoded := json.Unmarshal(payload, &chunk) == nil
+		if decoded {
+			output.apply(&chunk)
+		}
 		if stats.FirstTokenAt == nil && output.content.Len() > beforeContent {
 			now := time.Now()
 			stats.FirstTokenAt = &now
 		}
-		return handle(payload, &output)
+		if !decoded {
+			return nil
+		}
+		return handle(&chunk, &output)
 	}
 	for scanner.Scan() {
 		line := strings.TrimSuffix(scanner.Text(), "\r")
@@ -726,26 +780,7 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 		textStarted = false
 		return nil
 	}
-	stats, output, err := consumeOpenAIStream(body, func(payload json.RawMessage, current *streamedChatOutput) error {
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content          string `json:"content"`
-					ReasoningContent string `json:"reasoning_content"`
-					ToolCalls        []struct {
-						Index    *int   `json:"index"`
-						ID       string `json:"id"`
-						Function struct {
-							Name      string          `json:"name"`
-							Arguments json.RawMessage `json:"arguments"`
-						} `json:"function"`
-					} `json:"tool_calls"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
-		if json.Unmarshal(payload, &chunk) != nil {
-			return nil
-		}
+	stats, output, err := consumeOpenAIStream(body, func(chunk *openAIDeltaFrame, current *streamedChatOutput) error {
 		for _, choice := range chunk.Choices {
 			if reasoning := choice.Delta.ReasoningContent; reasoning != "" {
 				// Anthropic streams cannot keep a text block open while a
@@ -764,7 +799,7 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 					}
 					thinkingStarted = true
 				}
-				if err := writeSSEEvent(writer, "content_block_delta", map[string]any{"type": "content_block_delta", "index": thinkingBlockIndex, "delta": map[string]string{"type": "thinking_delta", "thinking": reasoning}}); err != nil {
+				if err := writeSSEEvent(writer, "content_block_delta", anthropicDeltaEvent{Type: "content_block_delta", Index: thinkingBlockIndex, Delta: anthropicDeltaBody{Type: "thinking_delta", Thinking: reasoning}}); err != nil {
 					return err
 				}
 			}
@@ -780,7 +815,7 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 					}
 					textStarted = true
 				}
-				if err := writeSSEEvent(writer, "content_block_delta", map[string]any{"type": "content_block_delta", "index": textBlockIndex, "delta": map[string]string{"type": "text_delta", "text": content}}); err != nil {
+				if err := writeSSEEvent(writer, "content_block_delta", anthropicDeltaEvent{Type: "content_block_delta", Index: textBlockIndex, Delta: anthropicDeltaBody{Type: "text_delta", Text: content}}); err != nil {
 					return err
 				}
 			}
@@ -906,26 +941,7 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 		reasoningStarted = false
 		return nil
 	}
-	stats, output, err := consumeOpenAIStream(body, func(payload json.RawMessage, current *streamedChatOutput) error {
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content          string `json:"content"`
-					ReasoningContent string `json:"reasoning_content"`
-					ToolCalls        []struct {
-						Index    *int   `json:"index"`
-						ID       string `json:"id"`
-						Function struct {
-							Name      string          `json:"name"`
-							Arguments json.RawMessage `json:"arguments"`
-						} `json:"function"`
-					} `json:"tool_calls"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
-		if json.Unmarshal(payload, &chunk) != nil {
-			return nil
-		}
+	stats, output, err := consumeOpenAIStream(body, func(chunk *openAIDeltaFrame, current *streamedChatOutput) error {
 		for _, choice := range chunk.Choices {
 			if reasoning := choice.Delta.ReasoningContent; reasoning != "" {
 				if !reasoningStarted {

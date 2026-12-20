@@ -44,6 +44,12 @@ func parseStreamUsageLineWithSource(line, defaultSource string) (StreamRelayStat
 	return stream.ParseUsageLineWithSource(line, defaultSource)
 }
 
+// parseStreamUsagePayloadWithSource decodes an already-unwrapped SSE data
+// payload, so relays that hold the bytes avoid rebuilding a "data: " line.
+func parseStreamUsagePayloadWithSource(payload []byte, defaultSource string) (StreamRelayStats, bool) {
+	return stream.ParseUsagePayloadWithSource(payload, defaultSource)
+}
+
 func newStreamWriteError(err error) *StreamRelayWriteError {
 	return stream.NewWriteError(err)
 }

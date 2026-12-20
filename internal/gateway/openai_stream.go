@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"log"
@@ -339,42 +340,89 @@ func classifyStreamSSEError(eventName, data string) error {
 }
 
 func streamJSONLooksLikeError(raw string) bool {
-	var value any
-	if json.Unmarshal([]byte(strings.TrimSpace(raw)), &value) != nil {
-		return false
-	}
-	return streamValueLooksLikeError(value)
+	return rawPayloadLooksLikeError([]byte(strings.TrimSpace(raw)))
 }
 
-func streamValueLooksLikeError(value any) bool {
-	object, ok := value.(map[string]any)
-	if !ok {
-		if nested, ok := value.(string); ok {
-			var parsed any
-			return json.Unmarshal([]byte(strings.TrimSpace(nested)), &parsed) == nil && streamValueLooksLikeError(parsed)
+// streamErrorProbe is the typed shape streamValueLooksLikeError inspects. Key
+// presence is what matters for choices/error/code/msgCode/kind, so they stay
+// RawMessage: nil means "key absent", any non-nil value (including null) means
+// "present". This keeps the predicate on the hot relay path free of the
+// map[string]any decode it used to pay per frame.
+type streamErrorProbe struct {
+	Choices json.RawMessage `json:"choices"`
+	Error   json.RawMessage `json:"error"`
+	Body    json.RawMessage `json:"body"`
+	Status  *float64        `json:"status"`
+	Code    json.RawMessage `json:"code"`
+	MsgCode json.RawMessage `json:"msgCode"`
+	Kind    json.RawMessage `json:"kind"`
+	Message *string         `json:"message"`
+}
+
+// streamErrorKeyNeedles are the top-level keys that can make
+// streamErrorProbe.looksLikeError report true. A payload containing none of
+// them cannot be an error frame, so content deltas skip the JSON decode.
+var streamErrorKeyNeedles = [][]byte{
+	[]byte(`"error"`),
+	[]byte(`"body"`),
+	[]byte(`"status"`),
+	[]byte(`"code"`),
+	[]byte(`"msgCode"`),
+	[]byte(`"kind"`),
+	[]byte(`"message"`),
+}
+
+func rawPayloadLooksLikeError(raw []byte) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return false
+	}
+	switch raw[0] {
+	case '{':
+		if !rawJSONMayLookLikeError(raw) {
+			return false
 		}
-		return false
+		var probe streamErrorProbe
+		if json.Unmarshal(raw, &probe) != nil {
+			return false
+		}
+		return probe.looksLikeError()
+	case '"':
+		var nested string
+		if json.Unmarshal(raw, &nested) != nil {
+			return false
+		}
+		return rawPayloadLooksLikeError([]byte(strings.TrimSpace(nested)))
 	}
-	if _, ok := object["choices"]; ok {
-		return false
-	}
-	if _, ok := object["error"]; ok {
-		return true
-	}
-	if nested, ok := object["body"]; ok {
-		if streamValueLooksLikeError(nested) {
+	return false
+}
+
+func rawJSONMayLookLikeError(raw []byte) bool {
+	for _, needle := range streamErrorKeyNeedles {
+		if bytes.Contains(raw, needle) {
 			return true
 		}
 	}
-	if status, ok := object["status"].(float64); ok && status >= 400 {
+	return false
+}
+
+func (p streamErrorProbe) looksLikeError() bool {
+	if p.Choices != nil {
+		return false
+	}
+	if p.Error != nil {
 		return true
 	}
-	for _, key := range []string{"code", "msgCode", "kind"} {
-		if _, ok := object[key]; ok {
-			return true
-		}
+	if p.Body != nil && rawPayloadLooksLikeError(p.Body) {
+		return true
 	}
-	if message, ok := object["message"].(string); ok && strings.TrimSpace(message) != "" {
+	if p.Status != nil && *p.Status >= 400 {
+		return true
+	}
+	if p.Code != nil || p.MsgCode != nil || p.Kind != nil {
+		return true
+	}
+	if p.Message != nil && strings.TrimSpace(*p.Message) != "" {
 		return true
 	}
 	return false
