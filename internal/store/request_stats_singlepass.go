@@ -135,7 +135,7 @@ func (s *Store) summarizeRequestLogsSinglePass(ctx context.Context, opts account
 	var creditSum kahanSum
 
 	rows, err := s.db.QueryContext(ctx, `
-SELECT created_at,
+SELECT request_logs.created_at,
        status,
        error_kind,
        COALESCE(NULLIF(requested_model, ''), '(unknown)'),
@@ -145,7 +145,7 @@ SELECT created_at,
        latency_ms, ttfb_ms,
        prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
        `+creditExprNullable+`
-FROM request_logs`+where, args...)
+FROM request_logs`+requestLogsCreditJoin+where, args...)
 	if err != nil {
 		return accounts.RequestStats{}, fmt.Errorf("summarize request logs: %w", err)
 	}

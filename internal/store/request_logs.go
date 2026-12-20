@@ -124,12 +124,13 @@ func (s *Store) ListRequestLogs(ctx context.Context, filter accounts.RequestLogF
 	}
 
 	query := `
-			SELECT id, created_at, finished_at, stream, status, requested_model, mapped_model, requested_reasoning, resolved_reasoning, account_id, api_key_id,
-			       COALESCE(NULLIF(provider, ''), (SELECT provider FROM accounts WHERE accounts.id = request_logs.account_id), ''), routing,
+			SELECT request_logs.id, request_logs.created_at, finished_at, stream, status, requested_model, mapped_model, requested_reasoning, resolved_reasoning, account_id, api_key_id,
+			       COALESCE(NULLIF(request_logs.provider, ''), (SELECT provider FROM accounts WHERE accounts.id = request_logs.account_id), ''), routing,
 			       prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_source,
-			       COALESCE(credits, (SELECT credit FROM request_usage_details WHERE request_usage_details.request_id = request_logs.id)),
+			       COALESCE(request_logs.credits, rud.credit),
 			       latency_ms, ttfb_ms, error_kind, error_code, error_message, attempt_count, detail_expired, message_count, empty_message_indexes, message_roles
-			FROM request_logs` + where + ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+			FROM request_logs
+			LEFT JOIN request_usage_details AS rud ON rud.request_id = request_logs.id` + where + ` ORDER BY request_logs.created_at DESC, request_logs.id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -160,7 +161,11 @@ func (s *Store) ListRequestLogs(ctx context.Context, filter accounts.RequestLogF
 // creditExprOrZero adds the trailing 0 used by SummarizeRequestLogs (#361) so
 // traffic totals never see NULL. Keep these two as one expression + wrapper —
 // do not fork the COALESCE body again.
-const creditExprNullable = `COALESCE(credits, (SELECT credit FROM request_usage_details WHERE request_usage_details.request_id = request_logs.id))`
+//
+// Callers that use creditExpr* must FROM request_logs with requestLogsCreditJoin
+// so rud.credit resolves without a per-row correlated subquery.
+const requestLogsCreditJoin = ` LEFT JOIN request_usage_details AS rud ON rud.request_id = request_logs.id`
+const creditExprNullable = `COALESCE(request_logs.credits, rud.credit)`
 const creditExprOrZero = `COALESCE(` + creditExprNullable + `, 0)`
 
 // creditExpr is the #361 alias used by SummarizeRequestLogs / namedStats.
@@ -235,7 +240,7 @@ SELECT
 	  COALESCE(SUM(`+requestCreditExpr+`), 0),
 	  COALESCE(SUM(CASE WHEN `+requestCreditExpr+` IS NOT NULL THEN 1 ELSE 0 END), 0),
 	  COALESCE(SUM(CASE WHEN `+requestCreditExpr+` IS NOT NULL THEN COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0) ELSE 0 END), 0)
-FROM request_logs`+where, args...)
+FROM request_logs`+requestLogsCreditJoin+where, args...)
 	var avgLatency sql.NullFloat64
 	if err := totalRow.Scan(
 		&usage.Totals.Requests, &usage.Totals.Errors,
@@ -351,7 +356,7 @@ SELECT `+keyExpr+` AS k,
 	  COALESCE(SUM(CASE WHEN `+requestCreditExpr+` IS NOT NULL THEN COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0) ELSE 0 END), 0),
 	  COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
 	  COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0)
-FROM request_logs`+where+`
+FROM request_logs`+requestLogsCreditJoin+where+`
 GROUP BY k ORDER BY COALESCE(SUM(`+requestCreditExpr+`), 0) DESC, k ASC LIMIT 20`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("summarize request usage credits: %w", err)
@@ -424,12 +429,12 @@ func percentileNearestRank(sorted []int, percentile int) int {
 
 func (s *Store) GetRequestLog(ctx context.Context, id string) (accounts.RequestLog, error) {
 	row := s.db.QueryRowContext(ctx, `
-			SELECT id, created_at, finished_at, stream, status, requested_model, mapped_model, requested_reasoning, resolved_reasoning, account_id, api_key_id,
-			       COALESCE(NULLIF(provider, ''), (SELECT provider FROM accounts WHERE accounts.id = request_logs.account_id), ''), routing,
+			SELECT request_logs.id, request_logs.created_at, finished_at, stream, status, requested_model, mapped_model, requested_reasoning, resolved_reasoning, account_id, api_key_id,
+			       COALESCE(NULLIF(request_logs.provider, ''), (SELECT provider FROM accounts WHERE accounts.id = request_logs.account_id), ''), routing,
 			       prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_source,
-			       COALESCE(credits, (SELECT credit FROM request_usage_details WHERE request_usage_details.request_id = request_logs.id)),
+			       COALESCE(request_logs.credits, rud.credit),
 			       latency_ms, ttfb_ms, error_kind, error_code, error_message, attempt_count, detail_expired, message_count, empty_message_indexes, message_roles
-			FROM request_logs WHERE id = ?`, strings.TrimSpace(id))
+			FROM request_logs`+requestLogsCreditJoin+` WHERE request_logs.id = ?`, strings.TrimSpace(id))
 	log, err := scanRequestLog(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return accounts.RequestLog{}, accounts.ErrRequestLogNotFound
@@ -815,11 +820,12 @@ func buildRequestLogWhere(filter accounts.RequestLogFilter) (string, []any) {
 		args = append(args, "%"+query+"%")
 	}
 	if filter.From != nil && !filter.From.IsZero() {
-		clauses = append(clauses, "substr(created_at, 1, 19) >= ?")
+		// Qualify created_at so LEFT JOIN request_usage_details stays unambiguous.
+		clauses = append(clauses, "substr(request_logs.created_at, 1, 19) >= ?")
 		args = append(args, filter.From.UTC().Format("2006-01-02T15:04:05"))
 	}
 	if filter.To != nil && !filter.To.IsZero() {
-		clauses = append(clauses, "substr(created_at, 1, 19) <= ?")
+		clauses = append(clauses, "substr(request_logs.created_at, 1, 19) <= ?")
 		args = append(args, filter.To.UTC().Format("2006-01-02T15:04:05"))
 	}
 	if len(clauses) == 0 {
@@ -1006,14 +1012,14 @@ func (s *Store) SummarizeModelCosts(ctx context.Context, from, to time.Time, api
 SELECT
   COALESCE(NULLIF(TRIM(mapped_model), ''), NULLIF(TRIM(requested_model), ''), '') AS model_id,
   `+providerKeyExpr+` AS provider,
-  substr(created_at, 1, 13) AS hour_key,
+  substr(request_logs.created_at, 1, 13) AS hour_key,
   COALESCE(SUM(CASE WHEN prompt_tokens IS NOT NULL OR completion_tokens IS NOT NULL THEN 1 ELSE 0 END), 0),
   COALESCE(SUM(COALESCE(cache_read_tokens, 0)), 0),
   COALESCE(SUM(CASE WHEN prompt_tokens IS NULL THEN 0 ELSE MAX(prompt_tokens - COALESCE(cache_read_tokens, 0), 0) END), 0),
   COALESCE(SUM(COALESCE(completion_tokens, 0)), 0),
   COALESCE(SUM(`+creditExpr+`), 0)
-FROM request_logs`+where+`
-GROUP BY model_id, provider, hour_key`, args...)
+FROM request_logs`+requestLogsCreditJoin+where+`
+GROUP BY model_id, `+providerKeyExpr+`, hour_key`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("summarize model costs: %w", err)
 	}
