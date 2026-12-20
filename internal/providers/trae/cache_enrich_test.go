@@ -58,16 +58,24 @@ func cacheTestZeroUsage(prompt, completion int) map[string]any {
 }
 
 func cacheTestBillingJSON(sessionID string, input, output, read, write int) string {
-	payload, _ := json.Marshal(map[string]any{
-		"user_usage_group_by_session": map[string]any{
-			"session_id": sessionID,
-			"extra_info": map[string]any{
-				"input_token":       input,
-				"output_token":      output,
-				"cache_read_token":  read,
-				"cache_write_token": write,
-			},
+	return cacheTestBillingJSONCredits(sessionID, input, output, read, write, nil)
+}
+
+func cacheTestBillingJSONCredits(sessionID string, input, output, read, write int, credits *float64) string {
+	record := map[string]any{
+		"session_id": sessionID,
+		"extra_info": map[string]any{
+			"input_token":       input,
+			"output_token":      output,
+			"cache_read_token":  read,
+			"cache_write_token": write,
 		},
+	}
+	if credits != nil {
+		record["credits_float"] = *credits
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"user_usage_group_by_session": record,
 	})
 	return string(payload)
 }

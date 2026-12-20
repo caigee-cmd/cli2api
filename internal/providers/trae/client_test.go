@@ -67,6 +67,7 @@ type memStore struct {
 	region   string
 	settings map[string]accounts.ProviderModelSetting
 	lookups  []string
+	secrets  map[string]string
 
 	accountProxyURL string
 	secretValue     string
@@ -91,7 +92,21 @@ func (s *memStore) GetSecret(ctx context.Context, key string) (string, bool, err
 	if s.secretErr != nil {
 		return "", false, s.secretErr
 	}
+	if s.secrets != nil {
+		if value, ok := s.secrets[key]; ok {
+			return value, true, nil
+		}
+	}
 	return s.secretValue, s.secretFound, nil
+}
+func (s *memStore) SetSecret(ctx context.Context, key, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.secrets == nil {
+		s.secrets = map[string]string{}
+	}
+	s.secrets[key] = value
+	return nil
 }
 func (s *memStore) LoadCredentialPayload(ctx context.Context, accountID string) (string, []byte, error) {
 	s.mu.Lock()
@@ -1697,12 +1712,18 @@ func TestQuotaShowsOnlyGeneralBucket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Work bucket (600/600, exhausted) must NOT be shown.
+	// Primary meter stays General-only; Work is detail-only via HasAddOn.
 	if info.Total != 2000 || info.Remaining != 1500 || info.Used != 500 {
 		t.Fatalf("quota must be General-only: %+v", info)
 	}
 	if info.Exceeded || len(info.Windows) != 0 {
-		t.Fatalf("work bucket leaked: %+v", info)
+		t.Fatalf("work bucket leaked into primary meter: %+v", info)
+	}
+	if !info.HasAddOn || info.AddOnTotal != 600 || info.AddOnUsed != 600 || info.AddOnRemaining != 0 {
+		t.Fatalf("work bucket missing from HasAddOn: %+v", info)
+	}
+	if info.AddOnAvailable == nil || *info.AddOnAvailable {
+		t.Fatalf("exhausted work bucket must set AddOnAvailable=false: %+v", info)
 	}
 }
 

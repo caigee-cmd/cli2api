@@ -35,6 +35,13 @@ type SecretReader interface {
 	GetSecret(context.Context, string) (string, bool, error)
 }
 
+// SecretWriter is optional. Trae uses it to persist the session-usage billing
+// baseline across process restarts so the first post-restart enrich can still
+// compute a cumulative delta. Missing it keeps the cache memory-only.
+type SecretWriter interface {
+	SetSecret(context.Context, string, string) error
+}
+
 // ModelSettingReader is optional. Missing it falls through to the legacy
 // max-mode-only assertion when the request did not set IsMaxMode.
 type ModelSettingReader interface {
@@ -1275,6 +1282,10 @@ func outcomeFromAggregate(aggregate soloAggregate, fallbackModel string) (provid
 		}
 		out.CacheReadTokens = cacheRead
 		out.CacheWriteTokens = aggregate.Usage.CacheWriteTokens
+		if aggregate.Usage.Credits != nil {
+			credits := *aggregate.Usage.Credits
+			out.Credits = &credits
+		}
 	}
 	return out, nil
 }
@@ -1415,12 +1426,14 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 	if err != nil {
 		return nil, err
 	}
-	general, _, err := c.UserEntUsage(ctx, accountID, credential)
+	general, work, err := c.UserEntUsage(ctx, accountID, credential)
 	if err != nil {
 		return nil, err
 	}
-	// Only the General bucket is surfaced. The Work-only bucket is parsed (see
-	// parseEntitlementBuckets) but deliberately not summed in or shown.
+	// Primary meter stays General-only so Solo routing exhaustion matches the
+	// shared credits bucket. Work 专属 is exposed as HasAddOn detail so the
+	// account card can reconcile against the Trae dashboard without mixing
+	// the two into one Total/Remaining.
 	remain, used, total := general.remain, general.used, general.total
 	if total <= 0 && remain > 0 {
 		total = remain
@@ -1438,7 +1451,7 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 			percentage = 100
 		}
 	}
-	return &providers.QuotaInfo{
+	info := &providers.QuotaInfo{
 		Used:       float64(used),
 		Total:      float64(total),
 		Remaining:  float64(remain),
@@ -1446,7 +1459,18 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 		Unit:       QuotaUnit,
 		Exceeded:   total > 0 && remain <= 0,
 		FetchedAt:  time.Now().UTC().Format(time.RFC3339),
-	}, nil
+		ProviderID: "trae",
+	}
+	if work.total > 0 || work.remain > 0 || work.used > 0 {
+		available := work.remain > 0
+		info.HasAddOn = true
+		info.AddOnUsed = float64(work.used)
+		info.AddOnTotal = float64(work.total)
+		info.AddOnRemaining = float64(work.remain)
+		info.AddOnUnit = QuotaUnit
+		info.AddOnAvailable = &available
+	}
+	return info, nil
 }
 
 func (c *Client) UserEntUsage(ctx context.Context, accountID string, credential Credential) (general, work entitlementBucket, err error) {

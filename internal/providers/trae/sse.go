@@ -176,6 +176,7 @@ type soloUsage struct {
 	CacheWriteTokens     *int
 	PromptCacheHitTokens *int
 	CachedTokensDetails  *int
+	Credits              *float64
 }
 
 // Aggregate converts a Solo SSE stream into a typed completion fold.

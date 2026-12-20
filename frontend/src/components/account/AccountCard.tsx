@@ -469,7 +469,7 @@ export function AccountCard({
             label={t('quota')}
             usedLabel={t('quotaUsed')}
             remainingLabel={t('quotaRemaining')}
-            addOnLabel={t('quotaAddOn')}
+            addOnLabel={account.provider === 'trae' ? t('quotaWorkCredits') : t('quotaAddOn')}
             resourcePackageLabel={t('quotaResourcePackage')}
             exceededLabel={t('quotaExceeded')}
             provider={account.provider}

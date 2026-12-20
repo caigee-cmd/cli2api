@@ -21,6 +21,7 @@ type cumulativeTurn struct {
 	completion int
 	cacheRead  int
 	cacheWrite int
+	credits    float64
 }
 
 type cumulativeSessionState struct {
@@ -87,6 +88,10 @@ func (b *cumulativeBackend) handler(t *testing.T) http.Handler {
 			st.totals.output += int64(turn.completion)
 			st.totals.cacheRead += int64(turn.cacheRead)
 			st.totals.cacheWrite += int64(turn.cacheWrite)
+			if turn.credits != 0 || st.totals.hasCredits {
+				st.totals.credits += turn.credits
+				st.totals.hasCredits = true
+			}
 			b.mu.Unlock()
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = io.WriteString(w, cacheTestSSE(sid, "deepseek-v4.1-flash", cacheTestZeroUsage(turn.prompt, turn.completion)))
@@ -109,7 +114,12 @@ func (b *cumulativeBackend) handler(t *testing.T) http.Handler {
 				}
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, cacheTestBillingJSON(sid, int(current.input), int(current.output), int(current.cacheRead), int(current.cacheWrite)))
+			var credits *float64
+			if current.hasCredits {
+				value := current.credits
+				credits = &value
+			}
+			_, _ = io.WriteString(w, cacheTestBillingJSONCredits(sid, int(current.input), int(current.output), int(current.cacheRead), int(current.cacheWrite), credits))
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
@@ -168,13 +178,30 @@ func assertEnrichedOutcome(t *testing.T, out providers.ChatOutcome, wantRead, wa
 	}
 }
 
+func assertCredits(t *testing.T, out providers.ChatOutcome, want float64) {
+	t.Helper()
+	if out.Credits == nil {
+		t.Fatalf("credits = nil, want %v", want)
+	}
+	if *out.Credits != want {
+		t.Fatalf("credits = %v, want %v", *out.Credits, want)
+	}
+}
+
+func assertNoCredits(t *testing.T, out providers.ChatOutcome) {
+	t.Helper()
+	if out.Credits != nil {
+		t.Fatalf("credits = %v, want nil", *out.Credits)
+	}
+}
+
 func TestTraeCacheEnrichCumulativeFirstSeenFallbackThenDelta(t *testing.T) {
 	backend := &cumulativeBackend{
-		history: sessionUsageTotals{input: 5000, output: 200, cacheRead: 4000, cacheWrite: 100},
+		history: sessionUsageTotals{input: 5000, output: 200, cacheRead: 4000, cacheWrite: 100, credits: 1.5, hasCredits: true},
 		turns: []cumulativeTurn{
-			{prompt: 1000, completion: 50, cacheRead: 900, cacheWrite: 10},
-			{prompt: 1200, completion: 60, cacheRead: 1100, cacheWrite: 5},
-			{prompt: 1300, completion: 70, cacheRead: 1000, cacheWrite: 0},
+			{prompt: 1000, completion: 50, cacheRead: 900, cacheWrite: 10, credits: 0.12},
+			{prompt: 1200, completion: 60, cacheRead: 1100, cacheWrite: 5, credits: 0.08},
+			{prompt: 1300, completion: 70, cacheRead: 1000, cacheWrite: 0, credits: 0.05},
 		},
 	}
 	client := newCumulativeClient(t, backend)
@@ -182,15 +209,18 @@ func TestTraeCacheEnrichCumulativeFirstSeenFallbackThenDelta(t *testing.T) {
 
 	first := runCumulativeChat(t, client, "conv-cumulative")
 	assertFallbackOutcome(t, first)
+	assertNoCredits(t, first)
 	if backend.calls() != defaultCacheEnrichAttempts {
 		t.Fatalf("billing calls after first request = %d, want %d retry attempts", backend.calls(), defaultCacheEnrichAttempts)
 	}
 
 	second := runCumulativeChat(t, client, "conv-cumulative")
 	assertEnrichedOutcome(t, second, 1100, 5)
+	assertCredits(t, second, 0.08)
 
 	third := runCumulativeChat(t, client, "conv-cumulative")
 	assertEnrichedOutcome(t, third, 1000, 0)
+	assertCredits(t, third, 0.05)
 
 	wantCalls := defaultCacheEnrichAttempts + 2
 	if backend.calls() != wantCalls {
@@ -671,8 +701,8 @@ func TestTraeCacheEnrichCumulativeProcessRestart(t *testing.T) {
 	second := runCumulativeChat(t, client1, "conv-restart")
 	assertEnrichedOutcome(t, second, 1100, 5)
 
-	// New client simulates a process restart: the cache is empty, so the
-	// first request after restart falls back and re-establishes a baseline.
+	// Memory-only restart (no shared SecretWriter snapshot): the cache is
+	// empty, so the first request after restart falls back and re-baselines.
 	third := runCumulativeChat(t, client2, "conv-restart")
 	assertFallbackOutcome(t, third)
 	fourth := runCumulativeChat(t, client2, "conv-restart")
@@ -681,6 +711,78 @@ func TestTraeCacheEnrichCumulativeProcessRestart(t *testing.T) {
 	wantCalls := 2 * (defaultCacheEnrichAttempts + 1)
 	if backend.calls() != wantCalls {
 		t.Fatalf("billing calls = %d, want %d", backend.calls(), wantCalls)
+	}
+}
+
+func TestTraeCacheEnrichCumulativeProcessRestartPersisted(t *testing.T) {
+	backend := &cumulativeBackend{
+		history: sessionUsageTotals{input: 5000, output: 200, cacheRead: 4000, cacheWrite: 100, credits: 2.0, hasCredits: true},
+		turns: []cumulativeTurn{
+			{prompt: 1000, completion: 50, cacheRead: 900, cacheWrite: 10, credits: 0.12},
+			{prompt: 1200, completion: 60, cacheRead: 1100, cacheWrite: 5, credits: 0.08},
+			{prompt: 1300, completion: 70, cacheRead: 1000, cacheWrite: 0, credits: 0.05},
+			{prompt: 1400, completion: 80, cacheRead: 1200, cacheWrite: 10, credits: 0.09},
+		},
+	}
+	handler := backend.handler(t)
+	client1, store := newTestClient(t, handler)
+	store.items = map[string][]byte{"acc1": cacheTestPayload(t)}
+	tuneCumulativeTimeouts(client1)
+
+	first := runCumulativeChat(t, client1, "conv-restart-persist")
+	assertFallbackOutcome(t, first)
+	assertNoCredits(t, first)
+	second := runCumulativeChat(t, client1, "conv-restart-persist")
+	assertEnrichedOutcome(t, second, 1100, 5)
+	assertCredits(t, second, 0.08)
+	client1.sessionUsageState().flushSessionUsagePersist()
+
+	payload, found, err := store.GetSecret(context.Background(), sessionUsageCacheSecretName)
+	if err != nil || !found || strings.TrimSpace(payload) == "" {
+		t.Fatalf("expected persisted session usage cache, found=%v err=%v payload=%q", found, err, payload)
+	}
+	if !strings.Contains(payload, `"c":`) {
+		t.Fatalf("persisted payload missing credits: %s", payload)
+	}
+
+	// New client + shared store simulates process restart with hydrated baselines.
+	client2 := NewClient(store)
+	client2.http = client1.http
+	tuneCumulativeTimeouts(client2)
+
+	third := runCumulativeChat(t, client2, "conv-restart-persist")
+	assertEnrichedOutcome(t, third, 1000, 0)
+	assertCredits(t, third, 0.05)
+	fourth := runCumulativeChat(t, client2, "conv-restart-persist")
+	assertEnrichedOutcome(t, fourth, 1200, 10)
+	assertCredits(t, fourth, 0.09)
+}
+
+func TestSessionUsageCachePersistRoundTrip(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	cache := newSessionUsageCache()
+	cache.now = func() time.Time { return now }
+	cache.put("acc|uid|sess", sessionUsageTotals{
+		input: 5000, output: 200, cacheRead: 4000, cacheWrite: 100,
+		credits: 3.25, hasCredits: true,
+	})
+	payload := cache.encodePersisted()
+	if payload == "" {
+		t.Fatal("encodePersisted returned empty payload")
+	}
+
+	restored := newSessionUsageCache()
+	restored.now = func() time.Time { return now }
+	restored.loadPersisted(payload)
+	got, ok := restored.get("acc|uid|sess")
+	if !ok {
+		t.Fatal("hydrated cache missing entry")
+	}
+	if got.input != 5000 || got.output != 200 || got.cacheRead != 4000 || got.cacheWrite != 100 {
+		t.Fatalf("hydrated totals = %+v", got)
+	}
+	if !got.hasCredits || got.credits != 3.25 {
+		t.Fatalf("hydrated credits = %+v", got)
 	}
 }
 

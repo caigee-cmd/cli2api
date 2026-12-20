@@ -43,9 +43,14 @@ const (
 
 	// Cumulative session billing state is kept in a bounded in-memory cache.
 	// Entries expire so a restarted/reused session falls back to first-seen
-	// behaviour instead of trusting stale totals forever.
+	// behaviour instead of trusting stale totals forever. When a SecretWriter
+	// is available the same snapshot is also persisted so a process restart
+	// can reload baselines and enrich the first post-restart turn via delta.
 	defaultSessionUsageCacheMaxEntries = 1024
 	defaultSessionUsageCacheTTL        = 24 * time.Hour
+	sessionUsageCacheSecretName        = "trae_session_usage_cache_v1"
+	sessionUsageCachePersistVersion    = 1
+	sessionUsageCacheFlushDelay        = 200 * time.Millisecond
 	maxDiagKeyNames                    = 8
 	maxDiagKeyBytes                    = 32
 	maxDiagKeySetChars                 = 200
@@ -81,8 +86,9 @@ const (
 var defaultCacheEnrichDiagnostics = newCacheEnrichDiagnostics()
 
 type sessionCacheTokens struct {
-	Read  int
-	Write int
+	Read    int
+	Write   int
+	Credits *float64
 }
 
 type sessionUsageTotals struct {
@@ -90,6 +96,8 @@ type sessionUsageTotals struct {
 	output     int64
 	cacheRead  int64
 	cacheWrite int64
+	credits    float64
+	hasCredits bool
 }
 
 func (t sessionUsageTotals) validCumulative() bool {
@@ -122,6 +130,29 @@ type sessionUsageCache struct {
 
 	locksMu sync.Mutex
 	locks   map[string]*sessionUsageLock
+
+	// Optional durable snapshot. persist is called with a JSON payload from a
+	// background flusher; nil keeps the cache memory-only (tests / no store).
+	persist        func(payload string)
+	persistMu      sync.Mutex
+	dirty          bool
+	flushScheduled bool
+	flushDelay     time.Duration
+}
+
+type persistedSessionUsageEntry struct {
+	Key        string   `json:"k"`
+	Input      int64    `json:"i"`
+	Output     int64    `json:"o"`
+	CacheRead  int64    `json:"cr"`
+	CacheWrite int64    `json:"cw"`
+	Credits    *float64 `json:"c,omitempty"`
+	Updated    string   `json:"u"`
+}
+
+type persistedSessionUsageCache struct {
+	Version int                         `json:"v"`
+	Entries []persistedSessionUsageEntry `json:"e"`
 }
 
 func newSessionUsageCache() *sessionUsageCache {
@@ -131,6 +162,7 @@ func newSessionUsageCache() *sessionUsageCache {
 		ttl:        defaultSessionUsageCacheTTL,
 		now:        time.Now,
 		locks:      map[string]*sessionUsageLock{},
+		flushDelay: sessionUsageCacheFlushDelay,
 	}
 }
 
@@ -169,7 +201,6 @@ func (c *sessionUsageCache) put(key string, totals sessionUsageTotals) {
 	}
 	now := c.currentTime()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.entries == nil {
 		c.entries = map[string]sessionUsageSnapshot{}
 	}
@@ -199,6 +230,162 @@ func (c *sessionUsageCache) put(key string, totals sessionUsageTotals) {
 		}
 	}
 	c.entries[key] = sessionUsageSnapshot{totals: totals, updated: now}
+	c.mu.Unlock()
+	c.markDirty()
+}
+
+func (c *sessionUsageCache) markDirty() {
+	if c == nil || c.persist == nil {
+		return
+	}
+	c.persistMu.Lock()
+	c.dirty = true
+	if c.flushScheduled {
+		c.persistMu.Unlock()
+		return
+	}
+	c.flushScheduled = true
+	delay := c.flushDelay
+	if delay <= 0 {
+		delay = sessionUsageCacheFlushDelay
+	}
+	c.persistMu.Unlock()
+	go func() {
+		time.Sleep(delay)
+		for {
+			c.persistMu.Lock()
+			if !c.dirty {
+				c.flushScheduled = false
+				c.persistMu.Unlock()
+				return
+			}
+			c.dirty = false
+			persist := c.persist
+			c.persistMu.Unlock()
+			if persist == nil {
+				continue
+			}
+			if payload := c.encodePersisted(); payload != "" {
+				persist(payload)
+			}
+		}
+	}()
+}
+
+func (c *sessionUsageCache) encodePersisted() string {
+	if c == nil {
+		return ""
+	}
+	now := c.currentTime()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ttl := c.ttl
+	if ttl <= 0 {
+		ttl = defaultSessionUsageCacheTTL
+	}
+	out := persistedSessionUsageCache{
+		Version: sessionUsageCachePersistVersion,
+		Entries: make([]persistedSessionUsageEntry, 0, len(c.entries)),
+	}
+	for key, snap := range c.entries {
+		if snap.updated.IsZero() || now.Sub(snap.updated) > ttl {
+			continue
+		}
+		if !snap.totals.validCumulative() || strings.TrimSpace(key) == "" {
+			continue
+		}
+		entry := persistedSessionUsageEntry{
+			Key:        key,
+			Input:      snap.totals.input,
+			Output:     snap.totals.output,
+			CacheRead:  snap.totals.cacheRead,
+			CacheWrite: snap.totals.cacheWrite,
+			Updated:    snap.updated.UTC().Format(time.RFC3339Nano),
+		}
+		if snap.totals.hasCredits {
+			credits := snap.totals.credits
+			entry.Credits = &credits
+		}
+		out.Entries = append(out.Entries, entry)
+	}
+	if len(out.Entries) == 0 {
+		return `{"v":1,"e":[]}`
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func (c *sessionUsageCache) loadPersisted(payload string) {
+	if c == nil {
+		return
+	}
+	payload = strings.TrimSpace(payload)
+	if payload == "" {
+		return
+	}
+	var doc persistedSessionUsageCache
+	if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+		return
+	}
+	if doc.Version != sessionUsageCachePersistVersion {
+		return
+	}
+	now := c.currentTime()
+	ttl := c.ttl
+	if ttl <= 0 {
+		ttl = defaultSessionUsageCacheTTL
+	}
+	maxEntries := c.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultSessionUsageCacheMaxEntries
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]sessionUsageSnapshot{}
+	}
+	type ranked struct {
+		key  string
+		snap sessionUsageSnapshot
+	}
+	rankedEntries := make([]ranked, 0, len(doc.Entries))
+	for _, entry := range doc.Entries {
+		key := strings.TrimSpace(entry.Key)
+		if key == "" {
+			continue
+		}
+		updated, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(entry.Updated))
+		if err != nil {
+			updated, err = time.Parse(time.RFC3339, strings.TrimSpace(entry.Updated))
+		}
+		if err != nil || updated.IsZero() || now.Sub(updated) > ttl {
+			continue
+		}
+		totals := sessionUsageTotals{
+			input: entry.Input, output: entry.Output,
+			cacheRead: entry.CacheRead, cacheWrite: entry.CacheWrite,
+		}
+		if entry.Credits != nil && !math.IsNaN(*entry.Credits) && !math.IsInf(*entry.Credits, 0) && *entry.Credits >= 0 {
+			totals.credits = *entry.Credits
+			totals.hasCredits = true
+		}
+		if !totals.validCumulative() {
+			continue
+		}
+		rankedEntries = append(rankedEntries, ranked{key: key, snap: sessionUsageSnapshot{totals: totals, updated: updated}})
+	}
+	sort.Slice(rankedEntries, func(i, j int) bool {
+		return rankedEntries[i].snap.updated.After(rankedEntries[j].snap.updated)
+	})
+	if len(rankedEntries) > maxEntries {
+		rankedEntries = rankedEntries[:maxEntries]
+	}
+	for _, entry := range rankedEntries {
+		c.entries[entry.key] = entry.snap
+	}
 }
 
 func (c *sessionUsageCache) releaseLockRef(key string, lock *sessionUsageLock) {
@@ -481,8 +668,52 @@ func (c *Client) sessionUsageState() *sessionUsageCache {
 		if c.sessionCache == nil {
 			c.sessionCache = newSessionUsageCache()
 		}
+		c.wireSessionUsagePersist(c.sessionCache)
 	})
 	return c.sessionCache
+}
+
+func (c *Client) wireSessionUsagePersist(cache *sessionUsageCache) {
+	if c == nil || cache == nil || c.store == nil {
+		return
+	}
+	if reader, ok := c.store.(SecretReader); ok {
+		payload, found, err := reader.GetSecret(context.Background(), sessionUsageCacheSecretName)
+		if err == nil && found {
+			cache.loadPersisted(payload)
+		}
+	}
+	if _, ok := c.store.(SecretWriter); !ok {
+		return
+	}
+	store := c.store
+	cache.persist = func(payload string) {
+		writer, ok := store.(SecretWriter)
+		if !ok || writer == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = writer.SetSecret(ctx, sessionUsageCacheSecretName, payload)
+	}
+}
+
+// flushSessionUsagePersist writes the current cache snapshot immediately.
+// Tests use it to avoid waiting on the debounced background flusher.
+func (c *sessionUsageCache) flushSessionUsagePersist() {
+	if c == nil {
+		return
+	}
+	c.persistMu.Lock()
+	c.dirty = false
+	persist := c.persist
+	c.persistMu.Unlock()
+	if persist == nil {
+		return
+	}
+	if payload := c.encodePersisted(); payload != "" {
+		persist(payload)
+	}
 }
 
 func (c *Client) newSessionUsageEnricher(ctx context.Context, client *http.Client, credential Credential, accountID string) *sessionUsageEnricher {
@@ -616,10 +847,7 @@ func (e *sessionUsageEnricher) enrich(sessionID string, promptTokens, completion
 		}
 		if last.ok {
 			if e.cache != nil && last.hasBill {
-				totals := sessionUsageTotals{
-					input: last.billInput, output: last.billOutput,
-					cacheRead: last.billCacheRead, cacheWrite: last.billCacheWrite,
-				}
+				totals := last.totals
 				if totals.validCumulative() {
 					e.cache.put(key, totals)
 				}
@@ -636,10 +864,7 @@ func (e *sessionUsageEnricher) enrich(sessionID string, promptTokens, completion
 		}
 	}
 	if e.cache != nil && lastParsed.hasBill {
-		totals := sessionUsageTotals{
-			input: lastParsed.billInput, output: lastParsed.billOutput,
-			cacheRead: lastParsed.billCacheRead, cacheWrite: lastParsed.billCacheWrite,
-		}
+		totals := lastParsed.totals
 		if totals.validCumulative() {
 			// Realign the baseline on a failed reconciliation (first-seen
 			// cumulative history, lagging/merged turns, or a concurrent
@@ -686,6 +911,7 @@ type cacheEnrichAttempt struct {
 	billOutput     int64
 	billCacheRead  int64
 	billCacheWrite int64
+	totals         sessionUsageTotals
 	hasBill        bool
 	shape          sessionUsageShape
 	mode           string
@@ -755,7 +981,7 @@ func (e *sessionUsageEnricher) fetchOnce(parent context.Context, sessionID strin
 		reason: eval.reason, detail: eval.detail,
 		billInput: parsed.bill.input, billOutput: parsed.bill.output,
 		billCacheRead: parsed.bill.cacheRead, billCacheWrite: parsed.bill.cacheWrite,
-		hasBill: true, shape: parsed.bill.shape, mode: eval.mode,
+		totals: billTotals(parsed.bill), hasBill: true, shape: parsed.bill.shape, mode: eval.mode,
 		hasPrev: eval.hasPrev, prev: eval.prev, hasDelta: eval.hasDelta, delta: eval.delta,
 		retryable: parent.Err() == nil,
 	}
@@ -807,6 +1033,8 @@ type sessionUsageBill struct {
 	cacheRead     int64
 	cacheWrite    int64
 	hasCacheWrite bool
+	credits       float64
+	hasCredits    bool
 	shape         sessionUsageShape
 }
 
@@ -907,6 +1135,10 @@ func parseSessionUsageBill(payload []byte, sessionID string) sessionUsageBillRes
 	bill.cacheRead = cacheRead.value
 	bill.cacheWrite = cacheWrite.value
 	bill.hasCacheWrite = cacheWrite.present
+	if credits := lookupFloat(sources, "credits_float", "credits", "credit"); credits.present && credits.valid {
+		bill.credits = credits.value
+		bill.hasCredits = true
+	}
 	return sessionUsageBillResult{bill: bill, ok: true}
 }
 
@@ -969,6 +1201,7 @@ func evaluateSessionUsageBill(prev *sessionUsageTotals, bill sessionUsageBill, p
 			return eval
 		}
 		eval.tokens = sessionCacheTokens{Read: int(bill.cacheRead), Write: int(bill.cacheWrite)}
+		attachSessionCredits(&eval.tokens, nil, bill)
 		eval.ok = true
 		return eval
 	}
@@ -1036,8 +1269,47 @@ func evaluateSessionUsageBill(prev *sessionUsageTotals, bill sessionUsageBill, p
 		return eval
 	}
 	eval.tokens = sessionCacheTokens{Read: int(delta.cacheRead), Write: int(delta.cacheWrite)}
+	attachSessionCredits(&eval.tokens, prev, bill)
 	eval.ok = true
 	return eval
+}
+
+// attachSessionCredits copies a fail-closed per-request credit amount onto the
+// enrich result. Missing or negative deltas leave Credits nil so Usage stats
+// keep the "not sampled" semantic instead of recording a fake zero.
+func attachSessionCredits(tokens *sessionCacheTokens, prev *sessionUsageTotals, bill sessionUsageBill) {
+	if tokens == nil || !bill.hasCredits {
+		return
+	}
+	if math.IsNaN(bill.credits) || math.IsInf(bill.credits, 0) || bill.credits < 0 {
+		return
+	}
+	value := bill.credits
+	if prev != nil {
+		if !prev.hasCredits {
+			return
+		}
+		value = bill.credits - prev.credits
+		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+			return
+		}
+	}
+	// Round to micro-credits so float subtraction noise does not leak into
+	// Usage / Cost aggregates.
+	value = math.Round(value*1e6) / 1e6
+	tokens.Credits = &value
+}
+
+func billTotals(bill sessionUsageBill) sessionUsageTotals {
+	totals := sessionUsageTotals{
+		input: bill.input, output: bill.output,
+		cacheRead: bill.cacheRead, cacheWrite: bill.cacheWrite,
+	}
+	if bill.hasCredits && !math.IsNaN(bill.credits) && !math.IsInf(bill.credits, 0) && bill.credits >= 0 {
+		totals.credits = bill.credits
+		totals.hasCredits = true
+	}
+	return totals
 }
 
 func parseSessionUsageDetailed(payload []byte, sessionID string, promptTokens, completionTokens int) sessionUsageParseResult {
@@ -1337,6 +1609,71 @@ func lookupToken(sources []map[string]any, aliases ...string) tokenLookup {
 	return tokenLookup{field: field}
 }
 
+type floatLookup struct {
+	value   float64
+	present bool
+	valid   bool
+	field   string
+}
+
+func lookupFloat(sources []map[string]any, aliases ...string) floatLookup {
+	for _, source := range sources {
+		if source == nil {
+			continue
+		}
+		for _, alias := range aliases {
+			raw, ok := lookupKeyFold(source, alias)
+			if !ok || raw == nil {
+				continue
+			}
+			value, ok := parseExactFloat64(raw)
+			if !ok {
+				return floatLookup{present: true, valid: false, field: alias}
+			}
+			return floatLookup{value: value, present: true, valid: true, field: alias}
+		}
+	}
+	field := ""
+	if len(aliases) > 0 {
+		field = aliases[0]
+	}
+	return floatLookup{field: field}
+}
+
+func parseExactFloat64(raw any) (float64, bool) {
+	switch value := raw.(type) {
+	case json.Number:
+		parsed, err := value.Float64()
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return 0, false
+		}
+		return parsed, true
+	case string:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return 0, false
+		}
+		return parsed, true
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return 0, false
+		}
+		return value, true
+	case float32:
+		parsed := float64(value)
+		if math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+			return 0, false
+		}
+		return parsed, true
+	case int:
+		return float64(value), true
+	case int64:
+		return float64(value), true
+	default:
+		return 0, false
+	}
+}
+
 func parseExactInt64(raw any) (int64, bool) {
 	switch value := raw.(type) {
 	case json.Number:
@@ -1485,6 +1822,9 @@ func applyCacheEnrichmentToMap(m map[string]any, tokens sessionCacheTokens) {
 	if _, ok := m["cache_creation_tokens"]; ok {
 		m["cache_creation_tokens"] = tokens.Write
 	}
+	if tokens.Credits != nil {
+		m["credits"] = *tokens.Credits
+	}
 	m["source"] = sessionUsageSource
 }
 
@@ -1498,6 +1838,10 @@ func applyCacheEnrichmentToUsage(usage *soloUsage, tokens sessionCacheTokens) {
 	usage.PromptCacheHitTokens = &read
 	usage.CachedTokensDetails = &read
 	usage.CacheWriteTokens = &write
+	if tokens.Credits != nil {
+		credits := *tokens.Credits
+		usage.Credits = &credits
+	}
 }
 
 func enrichStreamUsage(enricher *sessionUsageEnricher, sessionID string, usage any) any {
