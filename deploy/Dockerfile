@@ -34,6 +34,7 @@ RUN npm install -g @qoder-ai/qodercli@1.1.32 @qodercn-ai/qoderclicn@1.1.32 \
 # ---- single runtime (alpine + CLI bundles only) ----
 FROM node:22-alpine
 RUN apk add --no-cache ca-certificates curl tini tzdata \
+  && rm -rf /var/cache/apk/* \
   && npm cache clean --force \
   && rm -rf /root/.npm /tmp/npm-*
 WORKDIR /app
@@ -70,5 +71,7 @@ ENV TZ=Asia/Shanghai \
     PLAIN_TEMPLATE_PATH=/app/worker/last-plain.sample.json \
     QODER_WORKER_BASE_PORT=32100
 EXPOSE 3010
+HEALTHCHECK --interval=30s --timeout=3s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:3010/health >/dev/null || exit 1
 ENTRYPOINT ["/sbin/tini","--"]
 CMD ["/app/qoder-api-proxy"]

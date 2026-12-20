@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -109,14 +110,19 @@ func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]s
 	scanner.Buffer(*scanBuf, maxSSELineSize)
 	eventName := ""
 	var frameErr error
+	newline := []byte{'\n'}
 	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		stats.BytesRead += int64(len(line) + 1)
-		if strings.HasPrefix(line, "event:") {
-			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		raw := scanner.Bytes()
+		if n := len(raw); n > 0 && raw[n-1] == '\r' {
+			raw = raw[:n-1]
 		}
-		if strings.HasPrefix(line, "data:") {
-			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		stats.BytesRead += int64(len(raw) + 1)
+		if bytes.HasPrefix(raw, []byte("event:")) {
+			eventName = string(bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("event:"))))
+		}
+		out := raw
+		if bytes.HasPrefix(raw, []byte("data:")) {
+			payload := string(bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("data:"))))
 			if payload != "" && payload != "[DONE]" {
 				stats.SSEEventCount++
 				if anthropicFrameLooksLikeError(eventName, payload) {
@@ -142,17 +148,20 @@ func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]s
 						var event map[string]any
 						if json.Unmarshal([]byte(payload), &event) == nil && restoreAnthropicEventNames(event, names) {
 							if encoded, err := json.Marshal(event); err == nil {
-								line = "data: " + string(encoded)
+								out = append([]byte("data: "), encoded...)
 							}
 						}
 					}
 				}
 			}
 		}
-		if _, err := io.WriteString(dst, line+"\n"); err != nil {
+		if _, err := dst.Write(out); err != nil {
 			return stats, newStreamWriteError(err)
 		}
-		if line == "" {
+		if _, err := dst.Write(newline); err != nil {
+			return stats, newStreamWriteError(err)
+		}
+		if len(raw) == 0 {
 			eventName = ""
 			if frameErr != nil {
 				return stats, frameErr

@@ -85,6 +85,30 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// sqliteFreelistReclaimPages is the freelist threshold before VACUUM. Below
+// this, the rewrite cost outweighs reclaim (512 pages ≈ 2MiB at 4KiB pages).
+const sqliteFreelistReclaimPages = 512
+
+// ReclaimSQLiteFreelist runs VACUUM when freelist_count is high enough to be
+// worth the exclusive lock. MaxOpenConns=1 means VACUUM stalls other store
+// work for the duration; callers should invoke it from the hourly purge path
+// only after rows were actually deleted or detail-expired.
+func (s *Store) ReclaimSQLiteFreelist(ctx context.Context) (reclaimed bool, freelist int, err error) {
+	if s == nil || s.db == nil {
+		return false, 0, fmt.Errorf("sqlite store unavailable")
+	}
+	if err := s.db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freelist); err != nil {
+		return false, 0, fmt.Errorf("pragma freelist_count: %w", err)
+	}
+	if freelist < sqliteFreelistReclaimPages {
+		return false, freelist, nil
+	}
+	if _, err := s.db.ExecContext(ctx, `VACUUM`); err != nil {
+		return false, freelist, fmt.Errorf("vacuum: %w", err)
+	}
+	return true, freelist, nil
+}
+
 // DB exposes the SQLite handle for tests that close or reopen the same file
 // while a Manager persist goroutine is still running.
 func (s *Store) DB() *sql.DB {
