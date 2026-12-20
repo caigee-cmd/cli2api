@@ -51,7 +51,9 @@ func sqliteDSN(path string) string {
 	// foreign_keys / busy_timeout stay on every pooled connection. WAL is the
 	// durable journal for personal deploys (crash recovery + concurrent readers
 	// against MaxOpenConns=1 writers). synchronous=NORMAL pairs with WAL.
-	return path + "?_foreign_keys=on&_busy_timeout=5000&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	// cache_size(-8192) ≈ 8 MiB page cache (negative = KiB); temp_store=MEMORY
+	// keeps usage-summary temps off disk. Bounded RSS trade for fewer reads.
+	return path + "?_foreign_keys=on&_busy_timeout=5000&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)"
 }
 
 func OpenStore(path string) (*Store, error) {

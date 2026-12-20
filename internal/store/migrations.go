@@ -327,6 +327,8 @@ ALTER TABLE accounts ADD COLUMN available_end TEXT NOT NULL DEFAULT '';`},
 	{filename: "041_account_available_schedule.sql", sql: `
 ALTER TABLE accounts ADD COLUMN available_timezone TEXT NOT NULL DEFAULT '';
 ALTER TABLE accounts ADD COLUMN available_days TEXT NOT NULL DEFAULT '';`},
+	{filename: "042_request_logs_created_id.sql", sql: `
+CREATE INDEX IF NOT EXISTS request_logs_created_at_id ON request_logs(created_at DESC, id DESC);`},
 }
 
 const schemaMigrationsDDL = `

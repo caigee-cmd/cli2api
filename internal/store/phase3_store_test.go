@@ -40,6 +40,21 @@ func TestOpenStoreAppliesConnectionPragmasAfterRecycle(t *testing.T) {
 	if !strings.EqualFold(journal, "wal") {
 		t.Fatalf("journal_mode = %q, want wal", journal)
 	}
+	var cacheSize int
+	if err := store.DB().QueryRow("PRAGMA cache_size").Scan(&cacheSize); err != nil {
+		t.Fatal(err)
+	}
+	if cacheSize != -8192 {
+		t.Fatalf("cache_size = %d, want -8192 (~8MiB)", cacheSize)
+	}
+	var tempStore int
+	if err := store.DB().QueryRow("PRAGMA temp_store").Scan(&tempStore); err != nil {
+		t.Fatal(err)
+	}
+	// 0=default, 1=file, 2=memory
+	if tempStore != 2 {
+		t.Fatalf("temp_store = %d, want 2 (MEMORY)", tempStore)
+	}
 }
 
 func TestApplyMigrationRollsBackPartialDDLAndIsIdempotent(t *testing.T) {
