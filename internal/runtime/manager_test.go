@@ -1041,7 +1041,9 @@ func TestManagerPersistsSchedulerCooldown(t *testing.T) {
 	}
 	manager := accountruntime.NewManager(accountruntime.ManagerConfig{DataDir: t.TempDir()}, store, &fakeStarter{})
 	manager.Pool().Upsert(executor.Item{ID: account.ID, URL: "http://127.0.0.1:1"})
-	manager.Pool().MarkClassified(account.ID, executor.Classified{Kind: accounts.KindRateLimit, Message: "429", Cooldown: time.Minute, Failover: true})
+	// Account-scoped kinds persist CooldownUntil on the account row; nameless
+	// rate_limit must not invent an account park.
+	manager.Pool().MarkClassified(account.ID, executor.Classified{Kind: accounts.KindAuth, Message: "401", Cooldown: time.Minute, Failover: true})
 	// The observer persists asynchronously through a single drainer
 	// goroutine; wait for it to catch up before asserting SQLite state.
 	manager.Flush()
@@ -1049,7 +1051,7 @@ func TestManagerPersistsSchedulerCooldown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updated.LastErrorKind != accounts.KindRateLimit || updated.LastError != "429" || updated.CooldownUntil == nil {
+	if updated.LastErrorKind != accounts.KindAuth || updated.LastError != "401" || updated.CooldownUntil == nil {
 		t.Fatalf("persisted account = %+v", updated)
 	}
 }

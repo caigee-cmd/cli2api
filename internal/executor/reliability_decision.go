@@ -198,9 +198,10 @@ func coolScopeFor(c Classified) CoolScope {
 		return CoolScopeAccount
 	}
 	if strings.TrimSpace(c.Model) == "" {
-		// Model-scoped kinds without a model name still must not invent an
-		// account-wide park; callers should fill Model before Decide.
-		return CoolScopeModel
+		// Model-scoped kinds without a model name must not invent an
+		// account-wide park. Callers should fill Model before Decide; until
+		// they do, treat as no cooldown clock (same as MarkClassified skip).
+		return CoolScopeNone
 	}
 	return CoolScopeModel
 }

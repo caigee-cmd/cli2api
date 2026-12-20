@@ -132,9 +132,9 @@ func TestClearAccountQuotaCooldownLeavesModelCooldown(t *testing.T) {
 
 func TestMarkOKClearsCooldown(t *testing.T) {
 	p := NewPool([]string{"http://a:3020", "http://b:3020"}, []string{"a", "b"})
-	p.MarkClassified("a", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Message: "429", Failover: true})
+	p.MarkClassified("a", Classified{Kind: KindAuth, Cooldown: time.Hour, Message: "401", Failover: true})
 	if item, _ := p.ByID("a"); item.DownUntil.IsZero() {
-		t.Fatal("expected cooldown")
+		t.Fatal("expected account cooldown")
 	}
 	p.MarkOK("a", "")
 	if item, _ := p.ByID("a"); !item.DownUntil.IsZero() || item.LastError != "" {
@@ -145,7 +145,7 @@ func TestMarkOKClearsCooldown(t *testing.T) {
 func TestBackoffLevelIsCapped(t *testing.T) {
 	p := NewPool([]string{"http://a:3020"}, []string{"a"})
 	for i := 0; i < backoffMaxLevel+20; i++ {
-		p.MarkClassified("a", Classified{Kind: KindUnavailable, Cooldown: time.Second, Failover: true})
+		p.MarkClassified("a", Classified{Kind: KindAuth, Cooldown: time.Second, Failover: true})
 	}
 	item, _ := p.ByID("a")
 	if item.BackoffLevel != backoffMaxLevel {
@@ -179,10 +179,10 @@ func TestPickSkipsQuotaCooldownOnlyWhenMarkedDown(t *testing.T) {
 	if !ok || first.ID != "a" {
 		t.Fatalf("quota should not take the account out of rotation, got %+v", first)
 	}
-	p.MarkClassified("a", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Message: "429", Failover: true})
+	p.MarkClassified("a", Classified{Kind: KindAuth, Cooldown: time.Hour, Message: "401", Failover: true})
 	next, ok := p.Pick("", nil)
 	if !ok || next.ID != "b" {
-		t.Fatalf("rate-limited a should be skipped, got %+v", next)
+		t.Fatalf("auth-cooled a should be skipped, got %+v", next)
 	}
 }
 
@@ -452,7 +452,8 @@ func TestModelFailureDoesNotParkTheAccount(t *testing.T) {
 
 func TestAccountCooldownBlocksEveryModel(t *testing.T) {
 	p := NewPool([]string{"http://a:3020", "http://b:3020"}, []string{"a", "b"})
-	p.MarkClassified("a", Classified{Kind: KindUnavailable, Cooldown: time.Hour, Failover: true})
+	// Only auth/quota/not_ready may park the whole account.
+	p.MarkClassified("a", Classified{Kind: KindAuth, Cooldown: time.Hour, Failover: true})
 	counts := map[string]int{}
 	for i := 0; i < 4; i++ {
 		item, _ := p.PickRoute(RouteQuery{PublicModel: "glm-5.3"})
@@ -463,16 +464,33 @@ func TestAccountCooldownBlocksEveryModel(t *testing.T) {
 	}
 }
 
+// Model-scoped kinds without a model name must not invent an account-wide park.
+func TestModelScopedKindWithoutModelDoesNotParkAccount(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", Models: []string{"glm-5.3", "deepseek-v4-flash"}})
+	p.MarkClassified("a", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Failover: true, Message: "429"})
+	item, _ := p.ByID("a")
+	if !item.DownUntil.IsZero() {
+		t.Fatalf("nameless rate_limit parked account until %v", item.DownUntil)
+	}
+	if len(item.ModelDownUntil) != 0 {
+		t.Fatalf("nameless rate_limit must not invent a model clock: %+v", item.ModelDownUntil)
+	}
+	if picked, ok := p.PickRoute(RouteQuery{PublicModel: "glm-5.3"}); !ok || picked.ID != "a" {
+		t.Fatalf("account must stay routable, got %+v ok=%v", picked, ok)
+	}
+}
+
 func TestRepeatedFailuresBackOff(t *testing.T) {
 	p := NewPool([]string{"http://a:3020"}, []string{"a"})
 	base := 30 * time.Second
-	p.MarkClassified("a", Classified{Kind: KindRateLimit, Cooldown: base, Failover: true})
+	p.MarkClassified("a", Classified{Kind: KindAuth, Cooldown: base, Failover: true})
 	first, _ := p.ByID("a")
 
 	// Windows timers can resolve coarser than the two consecutive calls; let
 	// the clock advance so the extended deadline is observable.
 	time.Sleep(10 * time.Millisecond)
-	p.MarkClassified("a", Classified{Kind: KindRateLimit, Cooldown: base, Failover: true})
+	p.MarkClassified("a", Classified{Kind: KindAuth, Cooldown: base, Failover: true})
 	second, _ := p.ByID("a")
 	if !second.DownUntil.After(first.DownUntil) {
 		t.Fatalf("repeat failure must extend the cooldown: %v then %v", first.DownUntil, second.DownUntil)
@@ -575,11 +593,12 @@ func TestMarkOKScopedToModelLeavesOthers(t *testing.T) {
 }
 
 // P1#3: backoff only climbs on a repeat of the same kind. A change in kind
-// (rate_limit -> auth) must restart the ladder, not keep climbing.
+// (quota -> auth) must restart the ladder, not keep climbing. Both kinds are
+// account-scoped; model-scoped kinds without a Model must not park the account.
 func TestBackoffResetsOnKindChange(t *testing.T) {
 	p := NewPool([]string{"http://a:3020"}, []string{"a"})
 	base := 30 * time.Second
-	p.MarkClassified("a", Classified{Kind: KindRateLimit, Cooldown: base, Failover: true})
+	p.MarkClassified("a", Classified{Kind: KindQuota, Cooldown: base, Failover: true})
 	first, _ := p.ByID("a")
 	// Different kind with the same base cooldown: ladder restarts, so the
 	// cooldown must not exceed (and should equal) the base. Wait for the
