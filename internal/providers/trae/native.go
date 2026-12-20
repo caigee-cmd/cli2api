@@ -57,7 +57,7 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 		resp.Body.Close()
 		return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
 	}
-	streamResp, err := rewriteSoloStream(resp.Body, req.Model)
+	streamResp, err := rewriteSoloStream(resp.Body, req.Model, c.newSessionUsageEnricher(ctx, client, credential))
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}

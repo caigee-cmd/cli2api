@@ -32,6 +32,8 @@ services:
       CLI2API_HTTP_IDLE_CONN_TIMEOUT: "${CLI2API_HTTP_IDLE_CONN_TIMEOUT:-90s}"
       # Client-supplied remote image URLs (CodeArts inlining): public addresses only by default.
       CLI2API_IMAGE_FETCH_ALLOW_PRIVATE: "${CLI2API_IMAGE_FETCH_ALLOW_PRIVATE:-0}"
+      # Trae CN session cache backfill from the billing API (bounded, fail-closed).
+      CLI2API_TRAE_CACHE_ENRICH: "${CLI2API_TRAE_CACHE_ENRICH:-1}"
       # Request-log retention: default 7 days / 20k rows. Raise both when the
       # usage/cost panel needs a longer history (~0.7 KB/row; ~150 MB at 90d @ 1.5k rows/day).
       CLI2API_LOG_RETENTION_DAYS: "${CLI2API_LOG_RETENTION_DAYS:-7}"

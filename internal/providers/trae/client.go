@@ -88,6 +88,11 @@ type Client struct {
 	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
 	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
 	streamIdleTimeout time.Duration
+	// Session cache enrichment tuning. Zero values resolve the package
+	// defaults (bounded under one second). Tests set shorter windows.
+	cacheEnrichTotalTimeout   time.Duration
+	cacheEnrichAttemptTimeout time.Duration
+	cacheEnrichRetryDelays    []time.Duration
 }
 
 // refreshCall shares one refresh round-trip across concurrent callers.
@@ -1174,6 +1179,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 			if err != nil {
 				return providers.ChatOutcome{}, err
 			}
+			c.enrichAggregateUsage(ctx, client, credential, &aggregate)
 			outcome, err := outcomeFromAggregate(aggregate, req.Model)
 			if err != nil {
 				return providers.ChatOutcome{}, err
@@ -1216,7 +1222,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 			return nil, providers.ResolvedChat{}, err
 		}
 		if resp.StatusCode < 300 {
-			streamResp, err := rewriteSoloStream(resp.Body, req.Model)
+			streamResp, err := rewriteSoloStream(resp.Body, req.Model, c.newSessionUsageEnricher(ctx, client, credential))
 			if err != nil {
 				return nil, providers.ResolvedChat{}, err
 			}
@@ -1251,6 +1257,9 @@ func outcomeFromAggregate(aggregate soloAggregate, fallbackModel string) (provid
 	if aggregate.Usage != nil {
 		// Pass-through: only label usage.source when upstream actually sent usage.
 		out.UsageSource = "upstream"
+		if aggregate.UsageSource != "" {
+			out.UsageSource = aggregate.UsageSource
+		}
 		out.PromptTokens = aggregate.Usage.PromptTokens
 		out.CompletionTokens = aggregate.Usage.CompletionTokens
 		cacheRead := aggregate.Usage.CacheReadTokens

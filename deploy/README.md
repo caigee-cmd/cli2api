@@ -190,6 +190,7 @@ console; environment variables cannot replace it.
 | `CLI2API_STREAM_HEARTBEAT_AFTER_MS` | `20000` | SSE early-commit delay before `: keepalive` comment frames start while waiting for the upstream head; min `1000` |
 | `CLI2API_STREAM_HEARTBEAT_INTERVAL_MS` | `10000` | Keepalive frame interval once SSE headers are committed; min `1000` |
 | `CLI2API_WORKBUDDY_CACHE_RETENTION` | unset | Default `cache_retention` value (for example `long`) for WorkBuddy requests that omit it; an explicit client value wins; the Anthropic-inbound bridge fills `long` only when neither is set |
+| `CLI2API_TRAE_CACHE_ENRICH` | `1` | Trae CN backfills missing or zero SSE cache tokens from the session billing API after the response ends (bounded under 1s, fail-closed); set `0`/`false`/`off` to disable |
 | `QODER_SIGNATURE_SECRET` | built-in | Override the COSY request-signing secret for in-process Qoder; leave unset unless upstream rotates it |
 | `QODER_PROXY_URL` | empty | Initial global outbound proxy: `http(s)://`, `direct`, or `none`; saved console settings take precedence |
 | `QODERCLI_JS` | image default | Pinned Qoder Global CLI bundle |

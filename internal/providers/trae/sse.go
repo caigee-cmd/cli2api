@@ -131,29 +131,7 @@ func parseSoloUsage(raw []byte) *soloUsage {
 	if !ok || m == nil {
 		return nil
 	}
-	u := &soloUsage{
-		PromptTokens:     intFromAny(m["prompt_tokens"]),
-		CompletionTokens: intFromAny(m["completion_tokens"]),
-	}
-	if v, ok := m["cache_read_tokens"]; ok && v != nil {
-		n := intFromAny(v)
-		u.CacheReadTokens = &n
-	}
-	if v, ok := m["prompt_cache_hit_tokens"]; ok && v != nil {
-		n := intFromAny(v)
-		u.PromptCacheHitTokens = &n
-	}
-	if v, ok := m["cache_write_tokens"]; ok && v != nil {
-		n := intFromAny(v)
-		u.CacheWriteTokens = &n
-	}
-	if details, ok := m["prompt_tokens_details"].(map[string]any); ok {
-		if v, ok := details["cached_tokens"]; ok && v != nil {
-			n := intFromAny(v)
-			u.CachedTokensDetails = &n
-		}
-	}
-	return u
+	return soloUsageFromMap(m)
 }
 
 func intFromAny(v any) int {
@@ -181,6 +159,12 @@ type soloAggregate struct {
 	ToolCalls    json.RawMessage
 	FinishReason string
 	Usage        *soloUsage
+	// SessionID is the upstream Solo metadata.session_id; session cache
+	// enrichment must query billing with this exact id.
+	SessionID string
+	// UsageSource overrides the default "upstream" label when the usage was
+	// enriched from the session billing endpoint.
+	UsageSource string
 }
 
 // soloUsage holds the cache-normalized token counts from a Solo token_usage
@@ -203,16 +187,21 @@ func Aggregate(reader io.Reader) (soloAggregate, error) {
 	sawDone := false
 	var usage *soloUsage
 	model := ""
+	sessionID := ""
 
 	if err := scanSolo(reader, func(ev soloEvent) error {
 		switch ev.Name {
 		case "metadata":
 			var meta struct {
-				Model string `json:"model"`
+				Model     string `json:"model"`
+				SessionID string `json:"session_id"`
 			}
 			_ = json.Unmarshal(ev.Data, &meta)
 			if meta.Model != "" {
 				model = meta.Model
+			}
+			if sid := strings.TrimSpace(meta.SessionID); sid != "" {
+				sessionID = sid
 			}
 		case "output":
 			var out struct {
@@ -261,6 +250,7 @@ func Aggregate(reader io.Reader) (soloAggregate, error) {
 		Reasoning:    reasoning.String(),
 		FinishReason: normalizeFinishReason(finishReason, len(toolCalls) > 0),
 		Usage:        usage,
+		SessionID:    sessionID,
 	}
 	if len(toolCalls) > 0 {
 		sort.Ints(order)
@@ -275,7 +265,7 @@ func Aggregate(reader io.Reader) (soloAggregate, error) {
 	return agg, nil
 }
 
-func rewriteSoloStream(src io.ReadCloser, model string) (*http.Response, error) {
+func rewriteSoloStream(src io.ReadCloser, model string, enricher *sessionUsageEnricher) (*http.Response, error) {
 	buf := bufio.NewReader(src)
 	var replay []byte
 	for i := 0; i < 16; i++ {
@@ -301,18 +291,18 @@ func rewriteSoloStream(src io.ReadCloser, model string) (*http.Response, error) 
 			continue
 		default:
 			rest := io.NopCloser(io.MultiReader(bytes.NewReader(replay), buf))
-			return wrapSoloStream(rest, src, model), nil
+			return wrapSoloStream(rest, src, model, enricher), nil
 		}
 	}
 	rest := io.NopCloser(io.MultiReader(bytes.NewReader(replay), buf))
-	return wrapSoloStream(rest, src, model), nil
+	return wrapSoloStream(rest, src, model, enricher), nil
 }
 
 // wrapSoloStream starts the rewrite and attaches the deferred terminal-error
 // probe so a Solo `error` event arriving after the first content event is
 // still reported once the body is drained.
-func wrapSoloStream(rest io.ReadCloser, upstream io.Closer, model string) *http.Response {
-	resp, drainErr := startSoloRewrite(rest, upstream, model)
+func wrapSoloStream(rest io.ReadCloser, upstream io.Closer, model string, enricher *sessionUsageEnricher) *http.Response {
+	resp, drainErr := startSoloRewrite(rest, upstream, model, enricher)
 	if drainErr == nil {
 		return resp
 	}
@@ -343,7 +333,7 @@ func (s *streamErrorResponse) Close() error {
 	return s.resp.Body.Close()
 }
 
-func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*http.Response, func() error) {
+func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string, enricher *sessionUsageEnricher) (*http.Response, func() error) {
 	pr, pw := io.Pipe()
 	// Solo emits upstream 200 headers first and may deliver a terminal `error`
 	// event after content has already flowed. The caller cannot retry on a
@@ -357,9 +347,9 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 		id := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 		created := time.Now().Unix()
 		fallbackModel := model
-		var pendingUsage any
 		var lastUsage any
 		var soloFinish string
+		var sessionID string
 		ended := false
 		hasToolCalls := false
 		wroteFinish := false
@@ -387,12 +377,16 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 			switch ev.Name {
 			case "metadata":
 				var meta struct {
-					Model string `json:"model"`
+					Model     string `json:"model"`
+					SessionID string `json:"session_id"`
 				}
 				_ = json.Unmarshal(ev.Data, &meta)
 				if meta.Model != "" {
 					// Prefer Solo's model over the request fallback.
 					model = meta.Model
+				}
+				if sid := strings.TrimSpace(meta.SessionID); sid != "" {
+					sessionID = sid
 				}
 			case "output":
 				var out struct {
@@ -420,12 +414,12 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 				if delta.Content == "" && delta.ReasoningContent == "" && delta.ToolCalls == nil {
 					return nil
 				}
-				usage := pendingUsage
-				pendingUsage = nil
-				return writeChunk(delta, "", usage)
+				// Usage rides on the terminal frame after the upstream stream
+				// ends, so cache enrichment can run first without a duplicate
+				// usage frame on content deltas.
+				return writeChunk(delta, "", nil)
 			case "token_usage":
 				lastUsage = normalizeTraeUsage(ev.Data)
-				pendingUsage = lastUsage
 			case "done":
 				ended = true
 				var done struct {
@@ -439,11 +433,7 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 					reason = soloFinish
 				}
 				finish := normalizeFinishReason(reason, hasToolCalls)
-				usage := pendingUsage
-				if usage == nil && lastUsage != nil {
-					usage = lastUsage
-				}
-				pendingUsage = nil
+				usage := enrichStreamUsage(enricher, sessionID, lastUsage)
 				if err := writeChunk(streamDelta{}, finish, usage); err != nil {
 					return err
 				}
@@ -467,10 +457,7 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 			if model == "" {
 				model = fallbackModel
 			}
-			usage := pendingUsage
-			if usage == nil && lastUsage != nil {
-				usage = lastUsage
-			}
+			usage := enrichStreamUsage(enricher, sessionID, lastUsage)
 			// Pass-through: do not invent finish_reason "stop" when Solo omitted it.
 			_ = writeChunk(streamDelta{}, normalizeFinishReason(soloFinish, hasToolCalls), usage)
 			_, _ = io.WriteString(pw, "data: [DONE]\n\n")

@@ -70,6 +70,7 @@ const (
 	DeviceOSBuild = "10.0.26100"
 
 	pathChat          = "/api/agent/v3/llm_utils_chat"
+	pathSessionUsage  = "/api/v1/commercial/get_session_usage"
 	pathModels        = "/api/ide/v1/get_detail_param"
 	pathExchange      = "/cloudide/api/v3/trae/oauth/ExchangeToken"
 	pathExchangeCode  = "/trae/api/v3/oauth/ExchangeToken"
