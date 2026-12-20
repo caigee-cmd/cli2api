@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,15 @@ const (
 	defaultCacheEnrichLogInterval = 5 * time.Minute
 	maxCacheEnrichLogEntries      = 256
 	maxCacheEnrichDebugLines      = 50
+
+	// Cumulative session billing state is kept in a bounded in-memory cache.
+	// Entries expire so a restarted/reused session falls back to first-seen
+	// behaviour instead of trusting stale totals forever.
+	defaultSessionUsageCacheMaxEntries = 1024
+	defaultSessionUsageCacheTTL        = 24 * time.Hour
+	maxDiagKeyNames                    = 8
+	maxDiagKeyBytes                    = 32
+	maxDiagKeySetChars                 = 200
 )
 
 var defaultCacheEnrichRetryDelays = []time.Duration{
@@ -65,6 +75,7 @@ const (
 	cacheEnrichReasonSessionMismatch = "session_mismatch"
 	cacheEnrichReasonTokenMismatch   = "token_mismatch"
 	cacheEnrichReasonInvalidValues   = "invalid_values"
+	cacheEnrichReasonSessionBusy     = "session_busy"
 )
 
 var defaultCacheEnrichDiagnostics = newCacheEnrichDiagnostics()
@@ -74,12 +85,164 @@ type sessionCacheTokens struct {
 	Write int
 }
 
+type sessionUsageTotals struct {
+	input      int64
+	output     int64
+	cacheRead  int64
+	cacheWrite int64
+}
+
+func (t sessionUsageTotals) validCumulative() bool {
+	return t.input > 0 && t.output >= 0 &&
+		t.cacheRead >= 0 && t.cacheRead <= t.input &&
+		t.cacheWrite >= 0 && t.cacheWrite <= t.input
+}
+
+type sessionUsageSnapshot struct {
+	totals  sessionUsageTotals
+	updated time.Time
+}
+
+type sessionUsageLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// sessionUsageCache tracks the last observed cumulative billing totals per
+// (account/credential, session id). Billing returns session-wide sums, so a
+// request's cache counts are the delta from the previous observed total. The
+// cache is bounded, TTL'd, and its per-key TryLock keeps concurrent requests
+// for the same session from interleaving and misattributing deltas.
+type sessionUsageCache struct {
+	mu         sync.Mutex
+	entries    map[string]sessionUsageSnapshot
+	maxEntries int
+	ttl        time.Duration
+	now        func() time.Time
+
+	locksMu sync.Mutex
+	locks   map[string]*sessionUsageLock
+}
+
+func newSessionUsageCache() *sessionUsageCache {
+	return &sessionUsageCache{
+		entries:    map[string]sessionUsageSnapshot{},
+		maxEntries: defaultSessionUsageCacheMaxEntries,
+		ttl:        defaultSessionUsageCacheTTL,
+		now:        time.Now,
+		locks:      map[string]*sessionUsageLock{},
+	}
+}
+
+func (c *sessionUsageCache) currentTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *sessionUsageCache) get(key string) (sessionUsageTotals, bool) {
+	if c == nil || key == "" {
+		return sessionUsageTotals{}, false
+	}
+	now := c.currentTime()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	snap, ok := c.entries[key]
+	if !ok {
+		return sessionUsageTotals{}, false
+	}
+	ttl := c.ttl
+	if ttl <= 0 {
+		ttl = defaultSessionUsageCacheTTL
+	}
+	if snap.updated.IsZero() || now.Sub(snap.updated) > ttl {
+		delete(c.entries, key)
+		return sessionUsageTotals{}, false
+	}
+	return snap.totals, true
+}
+
+func (c *sessionUsageCache) put(key string, totals sessionUsageTotals) {
+	if c == nil || key == "" {
+		return
+	}
+	now := c.currentTime()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]sessionUsageSnapshot{}
+	}
+	maxEntries := c.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultSessionUsageCacheMaxEntries
+	}
+	ttl := c.ttl
+	if ttl <= 0 {
+		ttl = defaultSessionUsageCacheTTL
+	}
+	for k, snap := range c.entries {
+		if snap.updated.IsZero() || now.Sub(snap.updated) > ttl {
+			delete(c.entries, k)
+		}
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for k, snap := range c.entries {
+			if oldestKey == "" || snap.updated.Before(oldest) {
+				oldestKey, oldest = k, snap.updated
+			}
+		}
+		if oldestKey != "" {
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.entries[key] = sessionUsageSnapshot{totals: totals, updated: now}
+}
+
+func (c *sessionUsageCache) releaseLockRef(key string, lock *sessionUsageLock) {
+	c.locksMu.Lock()
+	defer c.locksMu.Unlock()
+	lock.refs--
+	if lock.refs <= 0 && c.locks[key] == lock {
+		delete(c.locks, key)
+	}
+}
+
+func (c *sessionUsageCache) tryLock(key string) (func(), bool) {
+	if c == nil || key == "" {
+		return func() {}, true
+	}
+	c.locksMu.Lock()
+	if c.locks == nil {
+		c.locks = map[string]*sessionUsageLock{}
+	}
+	lock := c.locks[key]
+	if lock == nil {
+		lock = &sessionUsageLock{}
+		c.locks[key] = lock
+	}
+	lock.refs++
+	c.locksMu.Unlock()
+	if !lock.mu.TryLock() {
+		c.releaseLockRef(key, lock)
+		return nil, false
+	}
+	return func() {
+		lock.mu.Unlock()
+		c.releaseLockRef(key, lock)
+	}, true
+}
+
 type sessionUsageEnricher struct {
 	ctx          context.Context
 	client       *http.Client
 	credential   Credential
 	accountID    string
 	diag         *cacheEnrichDiagnostics
+	cache        *sessionUsageCache
+	identity     string
 	totalTimeout time.Duration
 	attemptTO    time.Duration
 	retryDelays  []time.Duration
@@ -87,19 +250,27 @@ type sessionUsageEnricher struct {
 }
 
 type cacheEnrichLogRecord struct {
-	reason        string
-	detail        string
-	status        int
-	sessionID     string
-	ssePrompt     int
-	sseCompletion int
-	billInput     int64
-	billOutput    int64
-	attempts      int
-	elapsed       time.Duration
-	read          int
-	write         int
-	tooLargeBytes int
+	reason         string
+	detail         string
+	status         int
+	sessionID      string
+	ssePrompt      int
+	sseCompletion  int
+	billInput      int64
+	billOutput     int64
+	billCacheRead  int64
+	billCacheWrite int64
+	mode           string
+	hasPrev        bool
+	prev           sessionUsageTotals
+	hasDelta       bool
+	delta          sessionUsageTotals
+	shape          sessionUsageShape
+	attempts       int
+	elapsed        time.Duration
+	read           int
+	write          int
+	tooLargeBytes  int
 }
 
 type cacheEnrichLogEntry struct {
@@ -197,6 +368,9 @@ func (d *cacheEnrichDiagnostics) logOutcome(accountID string, rec cacheEnrichLog
 	if rec.detail != "" {
 		key += "|" + rec.detail
 	}
+	if rec.mode != "" && (rec.reason == cacheEnrichReasonTokenMismatch || rec.reason == cacheEnrichReasonInvalidValues) {
+		key += "|" + rec.mode
+	}
 	shouldLog, suppressed := d.shouldLog(key, nowFn())
 	if !shouldLog {
 		return
@@ -208,8 +382,12 @@ func (d *cacheEnrichDiagnostics) logOutcome(accountID string, rec cacheEnrichLog
 	}
 	var b strings.Builder
 	if rec.reason == cacheEnrichReasonSuccess {
-		fmt.Fprintf(&b, "trae cache enrich: ok account=%s session=%s read=%d write=%d attempts=%d elapsed_ms=%d",
-			accountID, session, rec.read, rec.write, rec.attempts, elapsedMS)
+		fmt.Fprintf(&b, "trae cache enrich: ok account=%s session=%s", accountID, session)
+		if rec.mode != "" {
+			fmt.Fprintf(&b, " mode=%s", rec.mode)
+		}
+		fmt.Fprintf(&b, " read=%d write=%d attempts=%d elapsed_ms=%d",
+			rec.read, rec.write, rec.attempts, elapsedMS)
 	} else {
 		fmt.Fprintf(&b, "trae cache enrich: failed account=%s reason=%s session=%s attempts=%d elapsed_ms=%d",
 			accountID, rec.reason, session, rec.attempts, elapsedMS)
@@ -221,10 +399,36 @@ func (d *cacheEnrichDiagnostics) logOutcome(accountID string, rec cacheEnrichLog
 		}
 		switch rec.reason {
 		case cacheEnrichReasonTokenMismatch, cacheEnrichReasonInvalidValues:
-			fmt.Fprintf(&b, " sse_prompt=%d sse_completion=%d bill_input=%d bill_output=%d",
-				rec.ssePrompt, rec.sseCompletion, rec.billInput, rec.billOutput)
+			fmt.Fprintf(&b, " sse_prompt=%d sse_completion=%d bill_input=%d bill_output=%d bill_cache_read=%d bill_cache_write=%d",
+				rec.ssePrompt, rec.sseCompletion, rec.billInput, rec.billOutput, rec.billCacheRead, rec.billCacheWrite)
+			if rec.mode != "" {
+				fmt.Fprintf(&b, " mode=%s", rec.mode)
+			}
+			if rec.hasPrev {
+				fmt.Fprintf(&b, " prev_input=%d prev_output=%d prev_cache_read=%d prev_cache_write=%d",
+					rec.prev.input, rec.prev.output, rec.prev.cacheRead, rec.prev.cacheWrite)
+			}
+			if rec.hasDelta {
+				fmt.Fprintf(&b, " delta_input=%d delta_output=%d delta_cache_read=%d delta_cache_write=%d",
+					rec.delta.input, rec.delta.output, rec.delta.cacheRead, rec.delta.cacheWrite)
+			}
 		case cacheEnrichReasonInvalidUsage:
 			fmt.Fprintf(&b, " sse_prompt=%d sse_completion=%d", rec.ssePrompt, rec.sseCompletion)
+		}
+		if rec.shape.rootKeys != "" || rec.shape.sessionKeys != "" || rec.shape.extraKeys != "" {
+			rootKeys := rec.shape.rootKeys
+			if rootKeys == "" {
+				rootKeys = "-"
+			}
+			sessionKeys := rec.shape.sessionKeys
+			if sessionKeys == "" {
+				sessionKeys = "-"
+			}
+			extraKeys := rec.shape.extraKeys
+			if extraKeys == "" {
+				extraKeys = "-"
+			}
+			fmt.Fprintf(&b, " root_keys=%s session_keys=%s extra_keys=%s", rootKeys, sessionKeys, extraKeys)
 		}
 		if rec.tooLargeBytes > 0 {
 			fmt.Fprintf(&b, " bytes=%d", rec.tooLargeBytes)
@@ -269,6 +473,18 @@ func cacheEnrichDisabled() bool {
 	return false
 }
 
+func (c *Client) sessionUsageState() *sessionUsageCache {
+	if c == nil {
+		return nil
+	}
+	c.sessionCacheOnce.Do(func() {
+		if c.sessionCache == nil {
+			c.sessionCache = newSessionUsageCache()
+		}
+	})
+	return c.sessionCache
+}
+
 func (c *Client) newSessionUsageEnricher(ctx context.Context, client *http.Client, credential Credential, accountID string) *sessionUsageEnricher {
 	if c == nil || client == nil {
 		return nil
@@ -282,6 +498,8 @@ func (c *Client) newSessionUsageEnricher(ctx context.Context, client *http.Clien
 		credential:   credential,
 		accountID:    accountID,
 		diag:         defaultCacheEnrichDiagnostics,
+		cache:        c.sessionUsageState(),
+		identity:     strings.TrimSpace(accountID) + "|" + strings.TrimSpace(credential.UID),
 		totalTimeout: c.cacheEnrichTotalTimeout,
 		attemptTO:    c.cacheEnrichAttemptTimeout,
 		retryDelays:  c.cacheEnrichRetryDelays,
@@ -339,6 +557,24 @@ func (e *sessionUsageEnricher) enrich(sessionID string, promptTokens, completion
 		return sessionCacheTokens{}, false
 	}
 
+	key := ""
+	var prevPtr *sessionUsageTotals
+	if e.cache != nil {
+		key = e.identity + "|" + sessionID
+		unlock, locked := e.cache.tryLock(key)
+		if !locked {
+			e.diag.logOutcome(e.accountID, cacheEnrichLogRecord{
+				reason: cacheEnrichReasonSessionBusy, sessionID: sessionID, elapsed: time.Since(started),
+			})
+			return sessionCacheTokens{}, false
+		}
+		defer unlock()
+		if prev, ok := e.cache.get(key); ok {
+			prevCopy := prev
+			prevPtr = &prevCopy
+		}
+	}
+
 	total := e.totalTimeout
 	if total <= 0 {
 		total = defaultCacheEnrichTotalTimeout
@@ -359,6 +595,7 @@ func (e *sessionUsageEnricher) enrich(sessionID string, promptTokens, completion
 	}
 	attempted := 0
 	var last cacheEnrichAttempt
+	var lastParsed cacheEnrichAttempt
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
 			delay := delays[len(delays)-1]
@@ -373,11 +610,24 @@ func (e *sessionUsageEnricher) enrich(sessionID string, promptTokens, completion
 			break
 		}
 		attempted++
-		last = e.fetchOnce(deadlineCtx, sessionID, promptTokens, completionTokens)
+		last = e.fetchOnce(deadlineCtx, sessionID, promptTokens, completionTokens, prevPtr)
+		if last.hasBill {
+			lastParsed = last
+		}
 		if last.ok {
+			if e.cache != nil && last.hasBill {
+				totals := sessionUsageTotals{
+					input: last.billInput, output: last.billOutput,
+					cacheRead: last.billCacheRead, cacheWrite: last.billCacheWrite,
+				}
+				if totals.validCumulative() {
+					e.cache.put(key, totals)
+				}
+			}
 			e.diag.logOutcome(e.accountID, cacheEnrichLogRecord{
-				reason: cacheEnrichReasonSuccess, sessionID: sessionID, attempts: attempted,
-				elapsed: time.Since(started), read: last.tokens.Read, write: last.tokens.Write,
+				reason: cacheEnrichReasonSuccess, sessionID: sessionID, mode: last.mode,
+				attempts: attempted, elapsed: time.Since(started),
+				read: last.tokens.Read, write: last.tokens.Write,
 			})
 			return last.tokens, true
 		}
@@ -385,10 +635,26 @@ func (e *sessionUsageEnricher) enrich(sessionID string, promptTokens, completion
 			break
 		}
 	}
+	if e.cache != nil && lastParsed.hasBill {
+		totals := sessionUsageTotals{
+			input: lastParsed.billInput, output: lastParsed.billOutput,
+			cacheRead: lastParsed.billCacheRead, cacheWrite: lastParsed.billCacheWrite,
+		}
+		if totals.validCumulative() {
+			// Realign the baseline on a failed reconciliation (first-seen
+			// cumulative history, lagging/merged turns, or a concurrent
+			// request). The failed request still falls back to SSE usage, but
+			// the next request can compute a clean delta from this snapshot.
+			e.cache.put(key, totals)
+		}
+	}
 	rec := cacheEnrichLogRecord{
 		reason: last.reason, detail: last.detail, status: last.status, sessionID: sessionID,
 		ssePrompt: promptTokens, sseCompletion: completionTokens,
 		billInput: last.billInput, billOutput: last.billOutput,
+		billCacheRead: last.billCacheRead, billCacheWrite: last.billCacheWrite,
+		mode: last.mode, hasPrev: last.hasPrev, prev: last.prev,
+		hasDelta: last.hasDelta, delta: last.delta, shape: last.shape,
 		attempts: attempted, elapsed: time.Since(started), tooLargeBytes: last.tooLargeBytes,
 	}
 	if rec.reason == "" {
@@ -410,18 +676,27 @@ func (e *sessionUsageEnricher) enrich(sessionID string, promptTokens, completion
 }
 
 type cacheEnrichAttempt struct {
-	tokens        sessionCacheTokens
-	ok            bool
-	retryable     bool
-	reason        string
-	detail        string
-	status        int
-	billInput     int64
-	billOutput    int64
-	tooLargeBytes int
+	tokens         sessionCacheTokens
+	ok             bool
+	retryable      bool
+	reason         string
+	detail         string
+	status         int
+	billInput      int64
+	billOutput     int64
+	billCacheRead  int64
+	billCacheWrite int64
+	hasBill        bool
+	shape          sessionUsageShape
+	mode           string
+	hasPrev        bool
+	prev           sessionUsageTotals
+	hasDelta       bool
+	delta          sessionUsageTotals
+	tooLargeBytes  int
 }
 
-func (e *sessionUsageEnricher) fetchOnce(parent context.Context, sessionID string, promptTokens, completionTokens int) cacheEnrichAttempt {
+func (e *sessionUsageEnricher) fetchOnce(parent context.Context, sessionID string, promptTokens, completionTokens int, prev *sessionUsageTotals) cacheEnrichAttempt {
 	attemptTO := e.attemptTO
 	if attemptTO <= 0 {
 		attemptTO = defaultCacheEnrichAttemptTimeout
@@ -465,17 +740,25 @@ func (e *sessionUsageEnricher) fetchOnce(parent context.Context, sessionID strin
 			reason: cacheEnrichReasonResponseTooBig, tooLargeBytes: len(payload),
 		}
 	}
-	parsed := parseSessionUsageDetailed(payload, sessionID, promptTokens, completionTokens)
+	parsed := parseSessionUsageBill(payload, sessionID)
 	if !parsed.ok {
 		// The row can be absent, malformed, or stale while billing catches up;
 		// retry inside the same bounded deadline.
 		return cacheEnrichAttempt{
-			reason: parsed.reason, detail: parsed.detail,
-			billInput: parsed.billInput, billOutput: parsed.billOutput,
+			reason: parsed.reason, detail: parsed.detail, shape: parsed.bill.shape,
 			retryable: parent.Err() == nil,
 		}
 	}
-	return cacheEnrichAttempt{tokens: parsed.tokens, ok: true}
+	eval := evaluateSessionUsageBill(prev, parsed.bill, promptTokens, completionTokens)
+	return cacheEnrichAttempt{
+		tokens: eval.tokens, ok: eval.ok,
+		reason: eval.reason, detail: eval.detail,
+		billInput: parsed.bill.input, billOutput: parsed.bill.output,
+		billCacheRead: parsed.bill.cacheRead, billCacheWrite: parsed.bill.cacheWrite,
+		hasBill: true, shape: parsed.bill.shape, mode: eval.mode,
+		hasPrev: eval.hasPrev, prev: eval.prev, hasDelta: eval.hasDelta, delta: eval.delta,
+		retryable: parent.Err() == nil,
+	}
 }
 
 func transportFailure(parent, attemptCtx context.Context, err error) cacheEnrichAttempt {
@@ -512,25 +795,61 @@ type sessionUsageParseResult struct {
 	billOutput int64
 }
 
-func parseSessionUsageDetailed(payload []byte, sessionID string, promptTokens, completionTokens int) sessionUsageParseResult {
+type sessionUsageShape struct {
+	rootKeys    string
+	sessionKeys string
+	extraKeys   string
+}
+
+type sessionUsageBill struct {
+	input         int64
+	output        int64
+	cacheRead     int64
+	cacheWrite    int64
+	hasCacheWrite bool
+	shape         sessionUsageShape
+}
+
+type sessionUsageBillResult struct {
+	bill   sessionUsageBill
+	ok     bool
+	reason string
+	detail string
+}
+
+// parseSessionUsageBill decodes the session billing record into cumulative
+// totals. It only checks structure, session identity, and numeric field
+// validity; per-request vs cumulative delta validation happens in
+// evaluateSessionUsageBill.
+func parseSessionUsageBill(payload []byte, sessionID string) sessionUsageBillResult {
 	decoded, ok := decodeJSONValue(payload)
 	if !ok {
-		return sessionUsageParseResult{reason: cacheEnrichReasonInvalidJSON}
+		return sessionUsageBillResult{reason: cacheEnrichReasonInvalidJSON}
 	}
 	root, ok := decoded.(map[string]any)
 	if !ok {
-		return sessionUsageParseResult{reason: cacheEnrichReasonShapeMissing, detail: "root"}
+		return sessionUsageBillResult{reason: cacheEnrichReasonShapeMissing, detail: "root"}
 	}
+	shape := sessionUsageShape{rootKeys: formatDiagKeySet(root)}
 	record, reason, detail := findSessionRecord(root, sessionID)
 	if reason != "" {
-		return sessionUsageParseResult{reason: reason, detail: detail}
+		return sessionUsageBillResult{
+			bill: sessionUsageBill{shape: shape}, reason: reason, detail: detail,
+		}
 	}
+	shape.sessionKeys = formatDiagKeySet(record)
 	responseSessionID, ok := lookupStringFold(record, "session_id", "sessionId")
 	if !ok || strings.TrimSpace(responseSessionID) == "" {
-		return sessionUsageParseResult{reason: cacheEnrichReasonShapeMissing, detail: "session_id"}
+		return sessionUsageBillResult{
+			bill:   sessionUsageBill{shape: shape},
+			reason: cacheEnrichReasonShapeMissing, detail: "session_id",
+		}
 	}
 	if strings.TrimSpace(responseSessionID) != sessionID {
-		return sessionUsageParseResult{reason: cacheEnrichReasonSessionMismatch, detail: "different"}
+		return sessionUsageBillResult{
+			bill:   sessionUsageBill{shape: shape},
+			reason: cacheEnrichReasonSessionMismatch, detail: "different",
+		}
 	}
 
 	var sources []map[string]any
@@ -538,9 +857,13 @@ func parseSessionUsageDetailed(payload []byte, sessionID string, promptTokens, c
 	if rawExtra, hasExtra := lookupKeyFold(record, "extra_info", "extraInfo"); hasExtra {
 		if extra, ok := decodeExtraInfo(rawExtra); ok {
 			sources = append(sources, extra)
+			shape.extraKeys = formatDiagKeySet(extra)
 		} else {
 			extraInvalid = true
+			shape.extraKeys = "invalid"
 		}
+	} else {
+		shape.extraKeys = "-"
 	}
 	sources = append(sources, record)
 
@@ -549,12 +872,13 @@ func parseSessionUsageDetailed(payload []byte, sessionID string, promptTokens, c
 	cacheRead := lookupToken(sources, "cache_read_token", "cache_read_tokens", "cached_tokens", "cacheReadToken")
 	cacheWrite := lookupToken(sources, "cache_write_token", "cache_write_tokens", "cache_creation_input_tokens", "cacheWriteToken")
 
-	missing := func(field string) sessionUsageParseResult {
+	bill := sessionUsageBill{shape: shape}
+	missing := func(field string) sessionUsageBillResult {
 		detail := field
 		if extraInvalid {
 			detail = "extra_info"
 		}
-		return sessionUsageParseResult{reason: cacheEnrichReasonShapeMissing, detail: detail}
+		return sessionUsageBillResult{bill: bill, reason: cacheEnrichReasonShapeMissing, detail: detail}
 	}
 	for _, check := range []struct {
 		field  string
@@ -568,26 +892,165 @@ func parseSessionUsageDetailed(payload []byte, sessionID string, promptTokens, c
 			return missing(check.field)
 		}
 		if !check.lookup.valid {
-			return sessionUsageParseResult{reason: cacheEnrichReasonShapeMissing, detail: check.lookup.field}
+			return sessionUsageBillResult{
+				bill: bill, reason: cacheEnrichReasonShapeMissing, detail: check.lookup.field,
+			}
 		}
 	}
 	if cacheWrite.present && !cacheWrite.valid {
-		return sessionUsageParseResult{reason: cacheEnrichReasonShapeMissing, detail: cacheWrite.field}
+		return sessionUsageBillResult{
+			bill: bill, reason: cacheEnrichReasonShapeMissing, detail: cacheWrite.field,
+		}
+	}
+	bill.input = input.value
+	bill.output = output.value
+	bill.cacheRead = cacheRead.value
+	bill.cacheWrite = cacheWrite.value
+	bill.hasCacheWrite = cacheWrite.present
+	return sessionUsageBillResult{bill: bill, ok: true}
+}
+
+type sessionUsageEvaluation struct {
+	tokens   sessionCacheTokens
+	ok       bool
+	reason   string
+	detail   string
+	mode     string
+	hasPrev  bool
+	prev     sessionUsageTotals
+	delta    sessionUsageTotals
+	hasDelta bool
+}
+
+func mismatchDetail(billInput, billOutput int64, promptTokens, completionTokens int) string {
+	inputMismatch := billInput != int64(promptTokens)
+	outputMismatch := billOutput != int64(completionTokens)
+	switch {
+	case inputMismatch && outputMismatch:
+		return "both"
+	case inputMismatch:
+		return "input"
+	case outputMismatch:
+		return "output"
+	default:
+		return ""
+	}
+}
+
+// evaluateSessionUsageBill validates a billing snapshot against the request.
+//
+// Without a prior snapshot the bill must equal the per-request SSE counts
+// (first turn / single-turn session / exact billing). With a prior snapshot,
+// billing is session-cumulative, so the delta from the previous observed
+// totals must equal the SSE input/output exactly and the cache deltas must be
+// non-negative and no larger than the input delta. Any mismatch fails closed.
+func evaluateSessionUsageBill(prev *sessionUsageTotals, bill sessionUsageBill, promptTokens, completionTokens int) sessionUsageEvaluation {
+	eval := sessionUsageEvaluation{}
+	if prev == nil {
+		eval.mode = "per_request"
+		if bill.input != int64(promptTokens) || bill.output != int64(completionTokens) {
+			eval.reason = cacheEnrichReasonTokenMismatch
+			eval.detail = mismatchDetail(bill.input, bill.output, promptTokens, completionTokens)
+			return eval
+		}
+		if bill.input <= 0 {
+			eval.reason = cacheEnrichReasonInvalidValues
+			eval.detail = "input_token"
+			return eval
+		}
+		if bill.cacheRead < 0 || bill.cacheRead > bill.input {
+			eval.reason = cacheEnrichReasonInvalidValues
+			eval.detail = "cache_read_token"
+			return eval
+		}
+		if bill.hasCacheWrite && (bill.cacheWrite < 0 || bill.cacheWrite > bill.input) {
+			eval.reason = cacheEnrichReasonInvalidValues
+			eval.detail = "cache_write_token"
+			return eval
+		}
+		eval.tokens = sessionCacheTokens{Read: int(bill.cacheRead), Write: int(bill.cacheWrite)}
+		eval.ok = true
+		return eval
 	}
 
-	billInput, billOutput := input.value, output.value
-	if billInput != int64(promptTokens) || billOutput != int64(completionTokens) {
-		detail := "output"
-		inputMismatch := billInput != int64(promptTokens)
-		outputMismatch := billOutput != int64(completionTokens)
-		switch {
-		case inputMismatch && outputMismatch:
-			detail = "both"
-		case inputMismatch:
-			detail = "input"
+	eval.mode = "delta"
+	eval.hasPrev = true
+	eval.prev = *prev
+	if bill.input < 0 || bill.output < 0 {
+		eval.reason = cacheEnrichReasonInvalidValues
+		if bill.input < 0 {
+			eval.detail = "input_token"
+		} else {
+			eval.detail = "output_token"
 		}
+		return eval
+	}
+	// Reject negative cache counters before subtracting: prev is non-negative,
+	// so this also avoids signed overflow on a malformed MinInt64 payload.
+	if bill.cacheRead < 0 {
+		eval.reason = cacheEnrichReasonInvalidValues
+		eval.detail = "cache_read_token"
+		return eval
+	}
+	if bill.cacheWrite < 0 {
+		eval.reason = cacheEnrichReasonInvalidValues
+		eval.detail = "cache_write_token"
+		return eval
+	}
+	delta := sessionUsageTotals{
+		input:      bill.input - prev.input,
+		output:     bill.output - prev.output,
+		cacheRead:  bill.cacheRead - prev.cacheRead,
+		cacheWrite: bill.cacheWrite - prev.cacheWrite,
+	}
+	eval.delta = delta
+	eval.hasDelta = true
+	if delta.input != int64(promptTokens) || delta.output != int64(completionTokens) {
+		eval.reason = cacheEnrichReasonTokenMismatch
+		eval.detail = mismatchDetail(delta.input, delta.output, promptTokens, completionTokens)
+		return eval
+	}
+	if bill.input <= 0 {
+		eval.reason = cacheEnrichReasonInvalidValues
+		eval.detail = "input_token"
+		return eval
+	}
+	if bill.cacheRead < 0 || bill.cacheRead > bill.input {
+		eval.reason = cacheEnrichReasonInvalidValues
+		eval.detail = "cache_read_token"
+		return eval
+	}
+	if bill.hasCacheWrite && (bill.cacheWrite < 0 || bill.cacheWrite > bill.input) {
+		eval.reason = cacheEnrichReasonInvalidValues
+		eval.detail = "cache_write_token"
+		return eval
+	}
+	if delta.cacheRead < 0 || delta.cacheRead > delta.input {
+		eval.reason = cacheEnrichReasonInvalidValues
+		eval.detail = "cache_read_token"
+		return eval
+	}
+	if delta.cacheWrite < 0 || delta.cacheWrite > delta.input {
+		eval.reason = cacheEnrichReasonInvalidValues
+		eval.detail = "cache_write_token"
+		return eval
+	}
+	eval.tokens = sessionCacheTokens{Read: int(delta.cacheRead), Write: int(delta.cacheWrite)}
+	eval.ok = true
+	return eval
+}
+
+func parseSessionUsageDetailed(payload []byte, sessionID string, promptTokens, completionTokens int) sessionUsageParseResult {
+	parsed := parseSessionUsageBill(payload, sessionID)
+	if !parsed.ok {
+		return sessionUsageParseResult{reason: parsed.reason, detail: parsed.detail}
+	}
+	bill := parsed.bill
+	billInput, billOutput := bill.input, bill.output
+	if billInput != int64(promptTokens) || billOutput != int64(completionTokens) {
 		return sessionUsageParseResult{
-			reason: cacheEnrichReasonTokenMismatch, detail: detail,
+			reason:    cacheEnrichReasonTokenMismatch,
+			detail:    mismatchDetail(billInput, billOutput, promptTokens, completionTokens),
 			billInput: billInput, billOutput: billOutput,
 		}
 	}
@@ -597,24 +1060,20 @@ func parseSessionUsageDetailed(payload []byte, sessionID string, promptTokens, c
 			billInput: billInput, billOutput: billOutput,
 		}
 	}
-	if cacheRead.value < 0 || cacheRead.value > billInput {
+	if bill.cacheRead < 0 || bill.cacheRead > billInput {
 		return sessionUsageParseResult{
 			reason: cacheEnrichReasonInvalidValues, detail: "cache_read_token",
 			billInput: billInput, billOutput: billOutput,
 		}
 	}
-	var write int64
-	if cacheWrite.present {
-		write = cacheWrite.value
-		if write < 0 || write > billInput {
-			return sessionUsageParseResult{
-				reason: cacheEnrichReasonInvalidValues, detail: "cache_write_token",
-				billInput: billInput, billOutput: billOutput,
-			}
+	if bill.hasCacheWrite && (bill.cacheWrite < 0 || bill.cacheWrite > billInput) {
+		return sessionUsageParseResult{
+			reason: cacheEnrichReasonInvalidValues, detail: "cache_write_token",
+			billInput: billInput, billOutput: billOutput,
 		}
 	}
 	return sessionUsageParseResult{
-		tokens: sessionCacheTokens{Read: int(cacheRead.value), Write: int(write)},
+		tokens: sessionCacheTokens{Read: int(bill.cacheRead), Write: int(bill.cacheWrite)},
 		ok:     true,
 	}
 }
@@ -695,6 +1154,62 @@ func decodeExtraInfoDepth(raw any, depth int) (map[string]any, bool) {
 	default:
 		return nil, false
 	}
+}
+
+// sanitizeDiagKey keeps key names safe for single-line logs: only ASCII
+// identifier characters survive, anything else becomes '?', and long keys are
+// truncated. Values are never logged by this path.
+func sanitizeDiagKey(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "?"
+	}
+	var b strings.Builder
+	truncated := false
+	for _, r := range raw {
+		if b.Len() >= maxDiagKeyBytes {
+			truncated = true
+			break
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('?')
+		}
+	}
+	if truncated {
+		s := b.String()
+		if len(s) > maxDiagKeyBytes-2 {
+			s = s[:maxDiagKeyBytes-2]
+		}
+		return s + ".."
+	}
+	return b.String()
+}
+
+func formatDiagKeySet(m map[string]any) string {
+	if len(m) == 0 {
+		return "-"
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, sanitizeDiagKey(k))
+	}
+	sort.Strings(keys)
+	extra := 0
+	if len(keys) > maxDiagKeyNames {
+		extra = len(keys) - maxDiagKeyNames
+		keys = keys[:maxDiagKeyNames]
+	}
+	out := strings.Join(keys, ",")
+	if extra > 0 {
+		out += "+" + strconv.Itoa(extra)
+	}
+	if len(out) > maxDiagKeySetChars {
+		out = out[:maxDiagKeySetChars-2] + ".."
+	}
+	return out
 }
 
 func looksLikeSessionRecord(m map[string]any) bool {

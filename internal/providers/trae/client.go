@@ -93,6 +93,10 @@ type Client struct {
 	cacheEnrichTotalTimeout   time.Duration
 	cacheEnrichAttemptTimeout time.Duration
 	cacheEnrichRetryDelays    []time.Duration
+	// sessionCache remembers per-session cumulative billing totals for delta
+	// reconciliation. Lazily created once per Client and bounded by the cache.
+	sessionCacheOnce sync.Once
+	sessionCache     *sessionUsageCache
 }
 
 // refreshCall shares one refresh round-trip across concurrent callers.
