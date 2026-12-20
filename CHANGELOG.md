@@ -3,7 +3,7 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
-## 0.8.23 - 2026-12-20
+## 0.8.19 - 2026-12-20
 
 ### English
 
@@ -13,46 +13,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - Reuse the pooled SSE scan buffer in Qoder walkUpstreamCosy instead of allocating a fresh 64KiB scanner buffer per Cosy walk.
 - Keep the console log ring O(1) when full and page newest-first without reversing or re-lowercasing the query, sample live heap without stopping the world, ship a slimmer Alpine runtime that copies only the Node binary (no npm layers), and reuse the pooled SSE scan buffer across provider upstream streams.
 - Give SQLite an 8 MiB page cache and in-memory temps, and index request log list order by (created_at, id).
-
-### 中文
-
-- 未带模型名的模型级失败（限流、5xx、超时）不再整号冷却；只有鉴权、额度、未就绪才会让整号下线。
-- 运行时镜像清理 apk 缓存，并为 `/health` 增加容器健康检查；请求日志清理后在空闲页足够时 VACUUM 回收 SQLite；原生 Anthropic SSE 中继避免逐行 string 拷贝。
-- Qoder Cosy SSE 差分改为类型化解析，避免逐行 map[string]any；请求日志 credits 改为 LEFT JOIN，不再用相关子查询。
-- Qoder walkUpstreamCosy 改为复用池化 SSE 扫描缓冲，避免每次 Cosy 遍历新分配 64KiB scanner buffer。
-- 控制台日志环满后保持 O(1) 写入，分页按最新优先选遍历且查询不再重复 ToLower；堆采样不再全停；运行时改为 Alpine 只拷贝 Node 二进制（无 npm 层）；各 provider 上游 SSE 复用扫描缓冲池。
-- SQLite 页缓存提到约 8 MiB，临时表放内存；请求日志列表按 (created_at, id) 增加索引。
-
-## 0.8.22 - 2026-12-20
-
-### English
-
 - Slim the runtime image to Alpine and ship only the pinned Qoder CLI JS bundles at `/opt`, cut managed SQLite backup retention to 3, and prune deploy cutover dumps from `/data/backups` so disk cannot accumulate multi-hundred-megabyte residues.
 - Reuse pooled SSE scanner buffers on the OpenAI / Anthropic / Responses relay paths to cut per-stream allocations.
-
-### 中文
-
-- 运行时镜像改为 Alpine，仅打入钉选的 Qoder CLI JS bundle 到 `/opt`；托管 SQLite 备份保留数降为 3，并清理 `/data/backups` 中的部署切流残留，避免磁盘堆到数百 MB。
-- OpenAI / Anthropic / Responses SSE 中继复用 scanner buffer 池，降低每条流的分配。
-
-## 0.8.21 - 2026-12-20
-
-### English
-
 - Trae session billing baselines for cache-token enrichment now persist across process restarts, so the first chat after a restart can still report real cache hits via cumulative delta instead of falling back to SSE zeros.
 - Trae chat now records per-request credits from the session billing credits_float delta (same enrich path), so Usage / Cost / request logs can show Trae credit consumption instead of always staying empty.
 - Trae account cards still meter General credits only, and now also show Work credits as a separate detail line for dashboard reconciliation.
-
-### 中文
-
-- Trae 会话计费基线现会在进程重启后保留，重启后的首轮聊天仍可通过累计差值回填真实缓存命中，而不必回退到 SSE 的零值。
-- Trae 聊天现从会话计费的 credits_float 差值记录单次请求积分（与缓存回填同路），Usage / Cost / 请求日志可显示 Trae 积分消耗，不再始终为空。
-- Trae 账号卡仍只用通用积分做主计量，同时另行展示 Work 专属积分，方便与官网用量页对账。
-
-## 0.8.20 - 2026-12-20
-
-### English
-
 - Aggregation resolve and pipeline compile honor region-scoped API key grants (`workbuddy:cn`), so out-of-region members no longer enter the per-request plan.
 - Attempt history and `ExecutionError.Error()` always redact credential shapes; failover/probe paths no longer persist raw `err.Error()` into request attempts.
 - Account list tests assert by id so same-second SQLite creates under WAL do not flake on `ORDER BY created_at, id`.
@@ -87,7 +52,6 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - /health now reports phase: stable instead of the stale ui-preview label; readiness remains on /ready.
 - Catalog and worker error logs redact Bearer / sk- / pat_ / JWT snippets before writing upstream body fragments.
 - Kimi 
-orceRefresh reuses a peer-rotated access token under the account lock instead of burning the single-use refresh token again on concurrent 401/403 retries.
 - Reject Kimi and MiniMax Code endpoint overrides (`base_url` / `oauth_host` / `account_base` / `agent_base`) that target link-local, multicast, unspecified, or cloud-metadata hosts; outbound calls fall back to regional defaults.
 - Apply the cloud public-IP dial/CONNECT guard to Kiro chat/refresh/login egress and stop following redirects so a 302 cannot SSRF link-local metadata.
 - Kiro retries once after HTTP 401/403 by force-refreshing under the account lock with peer short-circuit, so a still-dated but rejected access token can rotate before the account is cooled.
@@ -138,7 +102,6 @@ orceRefresh reuses a peer-rotated access token under the account lock instead of
 - Session affinity now cross-provider-escapes when the bound provider is fully cooling or has no ready accounts (same as concurrency saturation), so another provider that can serve the model is tried instead of failing closed.
 - SSE heartbeat commit now closes stream failover: once 200 is on the wire, ChatStreamProxy will not start another account. Custom provider `base_url` rejects cloud metadata / link-local targets while still allowing admin LAN gateways, with a dial-time guard against DNS rebinding.
 - After an early-commit SSE heartbeat, Anthropic and Responses stream errors now close with message_stop / 
-esponse.failed so clients do not hang waiting for a terminal frame (matching OpenAI [DONE]).
 - Stream failover re-checks committed SSE headers after each account pick and freezes the route hint once the heartbeat has flushed, so a later attempt cannot run under another account identity.
 - FreeMilk OAuth refresh is now single-flighted per account (store re-read before exchange) to avoid concurrent refresh-token stampede.
 - Mid-stream SSE failures now clear session affinity bindings so the next turn rebinds instead of PreferAccount-thrashing a cooled account.
@@ -155,9 +118,30 @@ esponse.failed so clients do not hang waiting for a terminal frame (matching Ope
 - Guard the host-updater download fallback client with the cloud dial pin and share the update agent's no-redirect transport.
 - Stop pinning the updater health-check client to public IPs so loopback health checks succeed after container recreate; asset downloads stay dial-pinned.
 - Pin versionfeed npm registry clients with the cloud dial guard and refuse redirects (kimi / WorkBuddy / OpenCode Register sites).
+- Overnight availability windows now keep the early-morning hours on the weekday that started the shift (for example Fri 22:00–Sat 06:00 still follows Friday), and accounts waiting for their window no longer count as “Needs attention.”
+- Codex requests present the official stable CLI identity, `codex_cli_rs/0.179.0`.
+- Preserve prompt-cache usage readings and stable OpenCode conversation sessions so cache-hit counts and account affinity survive long sessions.
+- Add GET /ready (SQLite readiness plus draining state), keep GET /health liveness-only, and drain in-flight streams for CLI2API_SHUTDOWN_TIMEOUT (default 5m).
+- Make inbound body limits (wire and decompressed) and shared egress keep-alive pool sizes configurable by environment; oversized requests now reliably return 413.
+- Classify bare upstream 4xx responses as non-retryable invalid requests instead of cooling down accounts, and add X-CLI2API-Error-Source plus W3C trace propagation (X-Trace-Id / traceparent).
+- Set the container timezone to Asia/Shanghai and document an SSE-safe Nginx reverse-proxy example.
+- Harden client-supplied remote image fetching (CodeArts inlining): only public addresses are dialed, every redirect hop and resolved IP is validated (DNS rebinding is checked at dial time), and non-image responses are rejected; set `CLI2API_IMAGE_FETCH_ALLOW_PRIVATE=1` for LAN/loopback attachment hosts.
+- Bound custom usage scripts further: oversized usage responses are rejected instead of truncated, and the goja runtime now caps call-stack depth alongside the existing timeout interrupt.
+- Enforce the 256-account per-request ceiling for exhaustive failover and aggregated priority routes, so an oversized pool can never turn one request into an unbounded account walk.
 
 ### 中文
 
+- 未带模型名的模型级失败（限流、5xx、超时）不再整号冷却；只有鉴权、额度、未就绪才会让整号下线。
+- 运行时镜像清理 apk 缓存，并为 `/health` 增加容器健康检查；请求日志清理后在空闲页足够时 VACUUM 回收 SQLite；原生 Anthropic SSE 中继避免逐行 string 拷贝。
+- Qoder Cosy SSE 差分改为类型化解析，避免逐行 map[string]any；请求日志 credits 改为 LEFT JOIN，不再用相关子查询。
+- Qoder walkUpstreamCosy 改为复用池化 SSE 扫描缓冲，避免每次 Cosy 遍历新分配 64KiB scanner buffer。
+- 控制台日志环满后保持 O(1) 写入，分页按最新优先选遍历且查询不再重复 ToLower；堆采样不再全停；运行时改为 Alpine 只拷贝 Node 二进制（无 npm 层）；各 provider 上游 SSE 复用扫描缓冲池。
+- SQLite 页缓存提到约 8 MiB，临时表放内存；请求日志列表按 (created_at, id) 增加索引。
+- 运行时镜像改为 Alpine，仅打入钉选的 Qoder CLI JS bundle 到 `/opt`；托管 SQLite 备份保留数降为 3，并清理 `/data/backups` 中的部署切流残留，避免磁盘堆到数百 MB。
+- OpenAI / Anthropic / Responses SSE 中继复用 scanner buffer 池，降低每条流的分配。
+- Trae 会话计费基线现会在进程重启后保留，重启后的首轮聊天仍可通过累计差值回填真实缓存命中，而不必回退到 SSE 的零值。
+- Trae 聊天现从会话计费的 credits_float 差值记录单次请求积分（与缓存回填同路），Usage / Cost / 请求日志可显示 Trae 积分消耗，不再始终为空。
+- Trae 账号卡仍只用通用积分做主计量，同时另行展示 Work 专属积分，方便与官网用量页对账。
 - 聚合 Resolve 与管线编译会尊重带区域的 API Key 授权（如 `workbuddy:cn`），跨区域成员不再进入单次请求计划。
 - 请求尝试记录与 `ExecutionError.Error()` 一律脱敏凭证形态；failover/探测路径不再把原始 `err.Error()` 写入 attempt 历史。
 - 账号列表测试按 id 断言，避免 WAL 下同秒创建在 `ORDER BY created_at, id` 上偶发错序。
@@ -242,7 +226,6 @@ esponse.failed so clients do not hang waiting for a terminal frame (matching Ope
 - 会话粘性在绑定供应商整组冷却或没有可用账号时会跨供应商逃逸（与并发打满一致），从而改试仍能服务该模型的其他供应商，而不是直接失败。
 - SSE heartbeat 提交后关闭流式 failover：客户端已收到 200 时 ChatStreamProxy 不再换号重试。Custom 的 `base_url` 拒绝云元数据 / 链路本地地址，仍允许管理员局域网网关，并在拨号时防 DNS 重绑定。
 - 早期提交 SSE heartbeat 之后，Anthropic 与 Responses 流式错误路径会分别补上 message_stop / 
-esponse.failed 终止帧，避免客户端一直等待（与 OpenAI [DONE] 行为对齐）。
 - 流式 failover 在每次选号后会再次检查已提交的 SSE 响应头，heartbeat 刷新后会冻结路由提示，避免后续尝试套用其他账号身份。
 - FreeMilk OAuth 刷新现按账号 singleflight（兑换前重读仓储），避免并发刷新令牌冲突。
 - 流式中途失败现在会清除会话粘性绑定，下一轮会重新绑定账号，而不是对已冷却账号反复 PreferAccount。
@@ -259,24 +242,6 @@ esponse.failed 终止帧，避免客户端一直等待（与 OpenAI [DONE] 行�
 - 为宿主机更新器下载回退客户端加上云 dial 钉选，并让更新代理客户端复用共享传输层且禁止重定向。
 - 更新器健康检查客户端不再钉选公网 IP，确保容器重建后回环健康检查成功；资源下载仍保留 dial 钉选。
 - 为 versionfeed npm 源客户端加上云 dial 钉选并禁止跟随重定向（kimi / WorkBuddy / OpenCode 注册点）。
-
-## 0.8.19 - 2026-12-19
-
-### English
-
-- Overnight availability windows now keep the early-morning hours on the weekday that started the shift (for example Fri 22:00–Sat 06:00 still follows Friday), and accounts waiting for their window no longer count as “Needs attention.”
-- Codex requests present the official stable CLI identity, `codex_cli_rs/0.179.0`.
-- Preserve prompt-cache usage readings and stable OpenCode conversation sessions so cache-hit counts and account affinity survive long sessions.
-- Add GET /ready (SQLite readiness plus draining state), keep GET /health liveness-only, and drain in-flight streams for CLI2API_SHUTDOWN_TIMEOUT (default 5m).
-- Make inbound body limits (wire and decompressed) and shared egress keep-alive pool sizes configurable by environment; oversized requests now reliably return 413.
-- Classify bare upstream 4xx responses as non-retryable invalid requests instead of cooling down accounts, and add X-CLI2API-Error-Source plus W3C trace propagation (X-Trace-Id / traceparent).
-- Set the container timezone to Asia/Shanghai and document an SSE-safe Nginx reverse-proxy example.
-- Harden client-supplied remote image fetching (CodeArts inlining): only public addresses are dialed, every redirect hop and resolved IP is validated (DNS rebinding is checked at dial time), and non-image responses are rejected; set `CLI2API_IMAGE_FETCH_ALLOW_PRIVATE=1` for LAN/loopback attachment hosts.
-- Bound custom usage scripts further: oversized usage responses are rejected instead of truncated, and the goja runtime now caps call-stack depth alongside the existing timeout interrupt.
-- Enforce the 256-account per-request ceiling for exhaustive failover and aggregated priority routes, so an oversized pool can never turn one request into an unbounded account walk.
-
-### 中文
-
 - 跨午夜可用时段的凌晨段归入开窗那天的星期（例如周五 22:00–周六 06:00 仍按周五判断）；未到开启时间的账号不再计入「需要关注」。
 - Codex 请求使用官方稳定版 CLI 身份 `codex_cli_rs/0.179.0`。
 - 保留 prompt 缓存用量读数与稳定的 OpenCode 会话，让长会话中的缓存命中统计与账号粘性不丢失。
