@@ -1,6 +1,10 @@
 package stream
 
-import "sync"
+import (
+	"bufio"
+	"io"
+	"sync"
+)
 
 const scanBufCap = 64 * 1024
 
@@ -30,4 +34,16 @@ func ReleaseScanBuf(buf *[]byte) {
 	}
 	*buf = (*buf)[:0]
 	scanBufPool.Put(buf)
+}
+
+// NewScanner wraps bufio.NewScanner with a pooled 64KiB start buffer. Call the
+// returned release func after Scan completes (typically via defer).
+func NewScanner(r io.Reader, maxLine int) (*bufio.Scanner, func()) {
+	buf := AcquireScanBuf()
+	scanner := bufio.NewScanner(r)
+	if maxLine <= 0 {
+		maxLine = scanBufRetainCap
+	}
+	scanner.Buffer(*buf, maxLine)
+	return scanner, func() { ReleaseScanBuf(buf) }
 }

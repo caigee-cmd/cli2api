@@ -1,7 +1,6 @@
 package workbuddy
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -9,6 +8,8 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 )
 
 // chatAggregate is the typed non-stream fold of a WorkBuddy SSE. Callers map
@@ -40,8 +41,8 @@ func Aggregate(reader io.Reader) (chatAggregate, error) {
 	sawDone := false
 	var agg chatAggregate
 
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	scanner, release := stream.NewScanner(reader, 16*1024*1024)
+	defer release()
 	for scanner.Scan() {
 		line := strings.TrimSuffix(scanner.Text(), "\r")
 		if !strings.HasPrefix(line, "data:") {
@@ -200,8 +201,8 @@ func rewriteChatStream(resp *http.Response) *http.Response {
 }
 
 func copySanitizedSSE(src io.Reader, dst io.Writer) error {
-	scanner := bufio.NewScanner(src)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	scanner, release := stream.NewScanner(src, 16*1024*1024)
+	defer release()
 	sentRole := false
 	for scanner.Scan() {
 		line := strings.TrimSuffix(scanner.Text(), "\r")

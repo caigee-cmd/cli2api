@@ -60,6 +60,29 @@ func TestRingSnapshotFilters(t *testing.T) {
 	}
 }
 
+func TestRingWrapKeepsNewestInOrder(t *testing.T) {
+	ring := NewRing(3)
+	for i := 1; i <= 7; i++ {
+		ring.Append(fmt.Sprintf("line %d", i))
+	}
+	entries := ring.Latest(10)
+	if len(entries) != 3 {
+		t.Fatalf("len=%d entries=%+v", len(entries), entries)
+	}
+	for i, want := range []string{"line 7", "line 6", "line 5"} {
+		if !strings.Contains(entries[i].Message, want) {
+			t.Fatalf("entry %d = %q, want %s", i, entries[i].Message, want)
+		}
+	}
+	if entries[0].ID <= entries[1].ID || entries[1].ID <= entries[2].ID {
+		t.Fatalf("ids not newest-first: %+v", entries)
+	}
+	page, total := ring.Snapshot(entries[1].ID, 10, 0, "", "", "")
+	if total != 1 || len(page) != 1 || !strings.Contains(page[0].Message, "line 7") {
+		t.Fatalf("afterID page=%+v total=%d", page, total)
+	}
+}
+
 func TestRingSnapshotPaginatesNewestFirst(t *testing.T) {
 	ring := NewRing(20)
 	for i := 1; i <= 5; i++ {

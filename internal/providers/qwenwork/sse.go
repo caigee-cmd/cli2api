@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -142,8 +143,8 @@ func numberField(value any) (int, bool) {
 // walkUpstream walks the wrapped SSE body and calls fn with each unwrapped
 // chunk plus the frame status it arrived with.
 func walkUpstream(r io.Reader, fn func(body map[string]any, frameStatus int) error) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	scanner, release := stream.NewScanner(r, 4<<20)
+	defer release()
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, ":") || !strings.HasPrefix(line, "data:") {

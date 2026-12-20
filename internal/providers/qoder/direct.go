@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -1451,8 +1452,8 @@ func upstreamError(body map[string]any) (string, int, string) {
 }
 
 func walkUpstream(r io.Reader, fn func(map[string]any) error) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	scanner, release := stream.NewScanner(r, 4<<20)
+	defer release()
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, ":") {
