@@ -62,6 +62,8 @@ func (m *Manager) RemoveAccount(id string) error {
 	delete(m.recoverPending, id)
 	delete(m.startEpoch, id)
 	m.mu.Unlock()
+	// Catalog bookkeeping lives under catalogMu, not m.mu.
+	m.forgetCatalogState(id)
 	runtimeDir := filepath.Join(m.config.DataDir, "runtime", id)
 	if err := os.RemoveAll(runtimeDir); err != nil {
 		return fmt.Errorf("remove account runtime: %w", err)

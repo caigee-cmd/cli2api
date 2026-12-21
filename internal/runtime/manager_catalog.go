@@ -34,6 +34,14 @@ const modelCatalogTTL = 5 * time.Minute
 const (
 	catalogFailureBackoff     = modelCatalogTTL
 	catalogFailureLogInterval = modelCatalogTTL
+	// A refresh that keeps failing is retried less and less often. A broken
+	// credential (an expired refresh token, for example) otherwise costs one
+	// upstream call and one log line every five minutes for as long as the
+	// account stays in the pool, and the operator cannot tell a permanent auth
+	// failure from a transient outage. A successful refresh resets the ladder.
+	catalogFailureSecondBackoff = 15 * time.Minute
+	catalogFailureMaxBackoff    = time.Hour
+	catalogFailureEscalateLevel = 3
 )
 
 type catalogLogState struct {
@@ -59,17 +67,33 @@ func (m *Manager) catalogRefreshBlocked(id string) bool {
 	return ok && now.Before(until)
 }
 
-func (m *Manager) noteCatalogFailure(id string) {
+// noteCatalogFailure records a failed refresh and returns the backoff it just
+// applied plus the consecutive failure count, so the caller can announce a
+// permanent-looking failure once without logging under the lock.
+func (m *Manager) noteCatalogFailure(id string) (time.Duration, int) {
 	if m == nil || id == "" {
-		return
+		return catalogFailureBackoff, 0
 	}
 	now := m.catalogNow()
 	m.catalogMu.Lock()
 	if m.catalogRetryAt == nil {
 		m.catalogRetryAt = map[string]time.Time{}
 	}
-	m.catalogRetryAt[id] = now.Add(catalogFailureBackoff)
+	if m.catalogFailures == nil {
+		m.catalogFailures = map[string]int{}
+	}
+	m.catalogFailures[id]++
+	level := m.catalogFailures[id]
+	backoff := catalogFailureBackoff
+	switch {
+	case level >= catalogFailureEscalateLevel:
+		backoff = catalogFailureMaxBackoff
+	case level == 2:
+		backoff = catalogFailureSecondBackoff
+	}
+	m.catalogRetryAt[id] = now.Add(backoff)
 	m.catalogMu.Unlock()
+	return backoff, level
 }
 
 func (m *Manager) noteCatalogSuccess(id string) {
@@ -79,6 +103,32 @@ func (m *Manager) noteCatalogSuccess(id string) {
 	m.catalogMu.Lock()
 	delete(m.catalogRetryAt, id)
 	delete(m.catalogLogs, id)
+	delete(m.catalogFailures, id)
+	m.catalogMu.Unlock()
+}
+
+// resetCatalogFailureLevel restarts the escalation ladder without touching the
+// retry deadline, so a forced attempt cannot make the automatic refresh cadence
+// jump to the top of the ladder.
+func (m *Manager) resetCatalogFailureLevel(id string) {
+	if m == nil || id == "" {
+		return
+	}
+	m.catalogMu.Lock()
+	delete(m.catalogFailures, id)
+	m.catalogMu.Unlock()
+}
+
+// forgetCatalogState drops the per-account catalog bookkeeping so a removed
+// account leaves nothing behind in the retry, log or failure maps.
+func (m *Manager) forgetCatalogState(id string) {
+	if m == nil || id == "" {
+		return
+	}
+	m.catalogMu.Lock()
+	delete(m.catalogRetryAt, id)
+	delete(m.catalogLogs, id)
+	delete(m.catalogFailures, id)
 	m.catalogMu.Unlock()
 }
 
@@ -135,6 +185,14 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	}
 	if len(stale) == 0 {
 		return
+	}
+	if force {
+		// A forced refresh (startup or an operator action) restarts the
+		// escalation ladder for the accounts it covers, so a single forced
+		// attempt cannot push the automatic cadence out by an hour.
+		for _, item := range stale {
+			m.resetCatalogFailureLevel(item.ID)
+		}
 	}
 	if ctx.Err() != nil {
 		return
@@ -332,9 +390,16 @@ func (m *Manager) recordCatalogFailure(item Item, err error) {
 	if err == nil {
 		err = errors.New("catalog refresh failed")
 	}
-	m.noteCatalogFailure(item.ID)
+	backoff, level := m.noteCatalogFailure(item.ID)
 	if health := m.catalogHealth(); health != nil {
 		health.Failure(item.Provider, err)
+	}
+	if level == catalogFailureEscalateLevel {
+		// Announce the change of cadence once: the operator needs to know the
+		// account is not going to recover by itself (typically an expired
+		// credential that needs a re-login).
+		log.Printf("catalog refresh keeps failing account=%s provider=%s consecutive=%d next_attempt_in=%s",
+			item.ID, item.Provider, level, backoff)
 	}
 }
 
