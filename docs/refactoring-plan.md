@@ -41,6 +41,7 @@ last-updated: 2026-12-21
 | R21 | 聚合密钥模型列表以调度组为准 | 正确性 | 已完成 |
 | R22 | aggregation-only grant 逻辑路由一致 | 正确性 | 已完成 |
 | R23 | WorkBuddy 11102 跨供应商 failover | 正确性 | 已完成 |
+| R24 | 控制台密钥暴力尝试限流 | 安全 | 已完成 |
 
 ---
 
@@ -200,11 +201,17 @@ last-updated: 2026-12-21
 - **完成标准**：模型列表可见性与逻辑请求的可解析性一致，且不扩大真实模型直连权限。
 
 ## R23 WorkBuddy 11102 跨供应商 failover（已完成）
-
 - **问题**：WorkBuddy 对账号未接入模型返回 HTTP 400 + code 11102，provider 分类器按通用 400 标记 invalid_request，聚合请求不切换下一供应商。
 - **方案**：provider 先按 envelope 语义码分类，再回退 HTTP 状态；11102 和模型缺失文案归为 model_not_available。executor 提取顶层 `msg`，对错误 hint 做二次提升，失败仅剔除该账号的模型并设置 15 分钟模型级负缓存，不冷却整个账号。attempt 明细持久化 error_code 与 route_model，045 迁移兼容已有列但无迁移记录的数据库。
 - **验证**：provider/executor 分类测试与 WorkBuddy→custom 聚合流式 failover 回归测试。
 - **完成标准**：11102 在当前请求内越过失效成员并落到下一供应商，坏模型从对应账号目录移除。
+
+## R24 控制台密钥暴力尝试限流（已完成）
+
+- **问题**：控制台 `/api/*` 使用单个静态密钥，生产入口直接监听公网，连续错误 key 没有应用层退避。
+- **方案**：按直连客户端地址统计失败，1 分钟内 10 次失败后阻断 1 分钟，返回 `429` 和 `Retry-After`；成功认证清除计数，不把成功请求计入失败预算。
+- **边界**：不信任客户端可伪造的 `X-Forwarded-For`；反向代理部署时需在可信代理层配置真实客户端地址。
+- **验证**：`TestConsoleAuthLimiterBlocksAndRecovers`、`TestWithConsoleKeyRateLimitsInvalidSecrets`、`TestConsoleAuthClientKeyUsesRemotePeerOnly`。
 
 ## R17 前端逐页视觉验收（已完成）
 

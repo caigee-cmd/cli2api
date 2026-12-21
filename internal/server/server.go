@@ -24,8 +24,9 @@ type Server struct {
 	// is considered ready until it starts draining.
 	Ready func(ctx context.Context) error
 
-	draining *atomic.Bool
-	mux      *http.ServeMux
+	draining           *atomic.Bool
+	mux                *http.ServeMux
+	consoleAuthLimiter *consoleAuthLimiter
 }
 
 func New(cfg Server) *Server {
@@ -35,6 +36,9 @@ func New(cfg Server) *Server {
 	}
 	if s.draining == nil {
 		s.draining = &atomic.Bool{}
+	}
+	if s.consoleAuthLimiter == nil {
+		s.consoleAuthLimiter = newConsoleAuthLimiter()
 	}
 	out := s
 	out.routes()

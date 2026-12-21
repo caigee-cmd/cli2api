@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -148,12 +149,38 @@ func (s *Server) withAPIKey(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) withConsoleKey(next http.HandlerFunc) http.HandlerFunc {
-	return s.withAPIKey(func(w http.ResponseWriter, r *http.Request) {
-		identity, _ := auth.IdentityFrom(r.Context())
+	return func(w http.ResponseWriter, r *http.Request) {
+		client := consoleAuthClientKey(r)
+		if s.consoleAuthLimiter != nil {
+			if allowed, retryAfter := s.consoleAuthLimiter.allow(client); !allowed {
+				setConsoleAuthRetryAfter(w, retryAfter)
+				writeErr(w, http.StatusTooManyRequests, "rate_limit", "Too many invalid console key attempts")
+				return
+			}
+		}
+		identity, ok := s.Auth.Authenticate(r.Context(), r)
+		if !ok {
+			if s.consoleAuthLimiter != nil {
+				s.consoleAuthLimiter.failure(client)
+			}
+			writeErr(w, http.StatusUnauthorized, "invalid_api_key", "Missing/invalid API key")
+			return
+		}
+		if s.consoleAuthLimiter != nil {
+			s.consoleAuthLimiter.success(client)
+		}
 		if !identity.Console() {
 			writeErr(w, http.StatusForbidden, "console_key_required", "This endpoint requires the console API key")
 			return
 		}
-		next(w, r)
-	})
+		next(w, r.WithContext(auth.WithIdentity(r.Context(), identity)))
+	}
+}
+
+func setConsoleAuthRetryAfter(w http.ResponseWriter, retryAfter time.Duration) {
+	seconds := int(retryAfter.Round(time.Second) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(seconds))
 }

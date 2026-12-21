@@ -66,7 +66,7 @@ func TestManagementRoutesRequireAPIKey(t *testing.T) {
 	defer srv.Close()
 	h := srv.Handler()
 
-	for _, path := range []string{
+	for i, path := range []string{
 		"/api/overview",
 		"/api/overview/summary",
 		"/api/models",
@@ -85,6 +85,9 @@ func TestManagementRoutesRequireAPIKey(t *testing.T) {
 			method = http.MethodPost
 		}
 		req := httptest.NewRequest(method, path, bytes.NewReader([]byte("{}")))
+		// Use a distinct peer for each route: the console auth limiter is an
+		// intentional per-peer guard, not a global test fixture counter.
+		req.RemoteAddr = fmt.Sprintf("198.51.100.%d:54321", i+1)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -133,8 +136,9 @@ func TestOpenAIEndpointsAllowCORSPreflightWithoutAPIKey(t *testing.T) {
 		t.Fatalf("unauthenticated chat missing CORS headers: %v", chatRec.Header())
 	}
 
-	for _, path := range []string{"/api/chat", "/api/keys", "/api/accounts"} {
+	for i, path := range []string{"/api/chat", "/api/keys", "/api/accounts"} {
 		management := httptest.NewRequest(http.MethodOptions, path, nil)
+		management.RemoteAddr = fmt.Sprintf("203.0.113.%d:54321", i+1)
 		management.Header.Set("Origin", "chrome-extension://example")
 		managementRec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(managementRec, management)
