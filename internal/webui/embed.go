@@ -123,7 +123,10 @@ func gzipAsset(raw []byte) []byte {
 
 func assetETag(raw []byte) string {
 	sum := sha256.Sum256(raw)
-	return `"` + hex.EncodeToString(sum[:8]) + `"`
+	// Weak validator: the same resource has identity and gzip representations,
+	// and a strong ETag would let a shared cache hand a gzip body to a client
+	// that did not negotiate it.
+	return `W/"` + hex.EncodeToString(sum[:8]) + `"`
 }
 
 var contentTypeByExt = map[string]string{
@@ -209,10 +212,11 @@ func etagMatches(header, etag string) bool {
 	if header == "*" {
 		return true
 	}
+	want := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
 	for _, candidate := range strings.Split(header, ",") {
 		candidate = strings.TrimSpace(candidate)
 		candidate = strings.TrimPrefix(candidate, "W/")
-		if candidate == etag {
+		if candidate == want {
 			return true
 		}
 	}
