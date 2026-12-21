@@ -202,7 +202,7 @@ last-updated: 2026-12-21
 ## R23 WorkBuddy 11102 跨供应商 failover（已完成）
 
 - **问题**：WorkBuddy 对账号未接入模型返回 HTTP 400 + code 11102，provider 分类器按通用 400 标记 invalid_request，聚合请求不切换下一供应商。
-- **方案**：provider 先按 envelope 语义码分类，再回退 HTTP 状态；11102 和模型缺失文案归为 model_not_available。executor 提取顶层 `msg`，对错误 hint 做二次提升，失败仅剔除该账号的模型，不冷却整个账号。attempt 明细持久化 error_code 与 route_model，045 迁移兼容已有列但无迁移记录的数据库。
+- **方案**：provider 先按 envelope 语义码分类，再回退 HTTP 状态；11102 和模型缺失文案归为 model_not_available。executor 提取顶层 `msg`，对错误 hint 做二次提升，失败仅剔除该账号的模型并设置 15 分钟模型级负缓存，不冷却整个账号。attempt 明细持久化 error_code 与 route_model，045 迁移兼容已有列但无迁移记录的数据库。
 - **验证**：provider/executor 分类测试与 WorkBuddy→custom 聚合流式 failover 回归测试。
 - **完成标准**：11102 在当前请求内越过失效成员并落到下一供应商，坏模型从对应账号目录移除。
 

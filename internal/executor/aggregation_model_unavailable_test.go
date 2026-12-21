@@ -87,6 +87,12 @@ func TestAggregateStreamFailsOverWorkBuddyModelUnavailable(t *testing.T) {
 	if !ok || ItemCouldServeModel(item, "real-workbuddy") {
 		t.Fatalf("unavailable model was not evicted from the WorkBuddy account: %+v", item)
 	}
+	if until := item.ModelUpstreamDownUntil["real-workbuddy"]; until.IsZero() || !time.Now().Before(until) {
+		t.Fatalf("unavailable model was not placed on a hold: %+v", item.ModelUpstreamDownUntil)
+	}
+	if !item.DownUntil.IsZero() {
+		t.Fatalf("model-unavailable hold must not cool the whole account: %+v", item)
+	}
 	if len(attempts) != 2 || attempts[0].Status != accounts.AttemptStatusFailover ||
 		attempts[0].ErrorKind != accounts.KindModelNotAvailable || attempts[0].ErrorCode != "11102" ||
 		attempts[1].Status != accounts.AttemptStatusOK {

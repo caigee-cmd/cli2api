@@ -2538,6 +2538,28 @@ func (p *Pool) RemoveModel(id, model string) {
 	}
 }
 
+// HoldModel puts one route model on a model-scoped hold without changing the
+// account or adaptive health. It is used after an upstream proves the model is
+// unavailable despite still appearing in its catalog, preventing catalog
+// refresh churn from immediately re-enabling the dead deployment.
+func (p *Pool) HoldModel(id, model string, d time.Duration) {
+	want := routeModel(model)
+	if p == nil || id == "" || want == "" || d <= 0 {
+		return
+	}
+	until := time.Now().Add(d)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.items {
+		if p.items[i].ID != id {
+			continue
+		}
+		setModelCooldownSource(&p.items[i], want, CooldownSourceUpstream, until)
+		p.catalogGeneration.Add(1)
+		return
+	}
+}
+
 // modelInfoMatches reports whether a rich catalog entry uses the canonical
 // model id as any of the spellings MergeCatalog exposes to routing.
 func modelInfoMatches(entry providers.ModelInfo, want string) bool {

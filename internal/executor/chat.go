@@ -1074,12 +1074,19 @@ func (e ChatExecutor) handleModelAvailabilityFailure(requestID, source, accountI
 	action := "preserve_catalog"
 	if shouldEvictUnavailableModel(classified) {
 		e.Pool.RemoveModel(accountID, model)
+		// Some providers keep advertising a model that their chat endpoint
+		// rejects as unconfigured (WorkBuddy 11102). Hold the model briefly so
+		// the immediate stale-catalog refresh cannot put it back and make every
+		// subsequent request probe the same dead deployment again.
+		e.Pool.HoldModel(accountID, model, modelUnavailableHoldoff)
 		action = "evict_model"
 	}
 	log.Printf("model route account failure request_id=%q source=%q account=%q provider=%q region=%q model=%q kind=%q code=%q status=%d action=%q message=%q account_state=%s",
 		requestID, source, accountID, item.Provider, item.Region, model, classified.Kind, classified.Code,
 		classified.Status, action, truncateLogValue(classified.Message, 300), modelRouteAccountSummary(item, model, nil))
 }
+
+const modelUnavailableHoldoff = 15 * time.Minute
 
 func shouldEvictUnavailableModel(classified Classified) bool {
 	if classified.Kind != accounts.KindModelNotAvailable {

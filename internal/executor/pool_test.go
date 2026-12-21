@@ -864,6 +864,37 @@ func TestRemoveModelCopyOnWritesNativeModels(t *testing.T) {
 	}
 }
 
+func TestHoldModelSurvivesCatalogRefreshAndKeepsSiblingsRoutable(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", Provider: "workbuddy", Region: "cn"})
+	p.Upsert(Item{ID: "b", Provider: "workbuddy", Region: "cn"})
+	catalog := []providers.ModelInfo{{PublicModel: "dead-model"}, {PublicModel: "sibling"}}
+	p.MergeCatalog("a", catalog, "", "")
+	p.MergeCatalog("b", catalog, "", "")
+
+	p.RemoveModel("a", "dead-model")
+	p.HoldModel("a", "dead-model", time.Minute)
+	// The upstream catalog still advertises the dead model; refresh must not
+	// make it immediately routable again on account a.
+	p.MergeCatalog("a", catalog, "", "")
+	item, ok := p.ByID("a")
+	if !ok || item.DownUntil != (time.Time{}) {
+		t.Fatalf("hold changed account state: %+v", item)
+	}
+	if until := item.ModelUpstreamDownUntil["dead-model"]; until.IsZero() || !time.Now().Before(until) {
+		t.Fatalf("model hold missing after refresh: %+v", item.ModelUpstreamDownUntil)
+	}
+	if ready := p.ReadyItems(RouteQuery{PublicModel: "dead-model"}); len(ready) != 1 || ready[0].ID != "b" {
+		t.Fatalf("dead model ready accounts = %+v, want only sibling account b", ready)
+	}
+	if picked, ok := p.PickRoute(RouteQuery{PublicModel: "dead-model"}); !ok || picked.ID != "b" {
+		t.Fatalf("dead model picked account %+v ok=%v, want b", picked, ok)
+	}
+	if ready := p.ReadyItems(RouteQuery{PublicModel: "sibling"}); len(ready) != 2 {
+		t.Fatalf("model hold leaked to sibling model: ready=%+v", ready)
+	}
+}
+
 // RoutableItems / model probes use cloneProbe: after under-lock route
 // matching, Catalog/Quota/cooldown maps are dropped so a long probe batch
 // does not pin those headers. Models/NativeModels/ProvenModels stay for
