@@ -35,6 +35,8 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - Codex refresh reloads before token exchange, merges SIWC/Outer partitions on save so concurrent flights cannot clobber each other, fails the flight when persist fails, and only marks `login_required` on real auth denials (not network errors).
 - Devin Eco 401 retries route through `singleFlightRefresh(force)` with peer short-circuit on rotated access/JWT tokens.
 - Reject Command and Devin `base_url` overrides that target link-local, multicast, unspecified, or cloud-metadata hosts; outbound calls ignore a poisoned override.
+- The accounts page no longer forces an upstream quota refresh for every account on each visit; only accounts that have never reported quota are refreshed, and live events plus the per-card refresh keep the rest current.
+- Console cards and fields use HeroUI's documented radius again (8px base, 12px fields) instead of local overrides that produced 30px cards and 8px fields, and the last inline `rounded-md` surfaces now use the rounded-lg tier.
 - OpenAI→Anthropic and OpenAI→Responses SSE conversion now treat `finish_reason` without `[DONE]` as incomplete when tool arguments are unfinished (would only normalize by inventing `{}`), matching the OpenAI chat relay. Complete tool turns without `[DONE]` still salvage.
 - `/v1/messages` and `/v1/responses` streaming now use the same early-commit SSE heartbeat as `/v1/chat/completions`, so slow upstream heads no longer sit silent under proxy/client idle timeouts.
 - Custom provider chat/catalog/probe clients always apply the link-local dial guard, including under an operator HTTP proxy (IP-pin CONNECT) and SOCKS (`DialContext` wrap), so a rebinding `base_url` cannot send Authorization to cloud metadata; LAN and loopback remain allowed.
@@ -276,6 +278,8 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - Qoder 聊天不再每次尝试都重新解析钉选的 COSY 公钥，证书每个进程只解析一次。
 - 用量页只挂载一套行布局：在服务端 500 行上限下，桌面表格与移动卡片原本同时存在，分享条上移动一次鼠标就会重渲染上千行。
 - 供应商页刷新时保留已有表格，不再整页换成骨架屏；空状态也不再重复同一句话。
+- 账号页不再每次进入都强制向上游刷新所有账号的配额：只有从未上报过配额的账号会被刷新，其余依赖实时事件与单卡刷新保持最新。
+- 控制台卡片与字段恢复使用 HeroUI 文档规定的圆角（基准 8px、字段 12px），不再用本地覆盖产生 30px 卡片与 8px 字段；剩余内联 `rounded-md` 表面改为 rounded-lg 档位。
 
 ## 0.8.18 - 2026-12-16
 

@@ -203,6 +203,36 @@ def insert_version_section(original: str, title: str, notes: dict[str, str]) -> 
     return original[:start].rstrip() + "\n\n" + section + "\n" + original[start:]
 
 
+def replace_version_section(original: str, version: str, title: str, notes: dict[str, str]) -> str:
+    """Rewrite one version section in place with fresh published notes.
+
+    The GitHub Release body is authoritative once a tag is public. Re-publishing
+    the same version (a rerun after a failed pre-publication job, or a re-tag)
+    can leave the archived section behind that body; the archive job updates the
+    section instead of failing the whole release run.
+    """
+    section = render_version_section(title, notes).rstrip()
+    lines = original.splitlines()
+    start: int | None = None
+    end = len(lines)
+    for index, line in enumerate(lines):
+        match = H2_RE.match(line)
+        if not match:
+            continue
+        if start is None:
+            if section_heading_version(match.group(1).strip()) == version:
+                start = index
+            continue
+        end = index
+        break
+    if start is None:
+        raise ChangelogError(f"CHANGELOG.md has no {version} section")
+    head = "\n".join(lines[:start]).rstrip()
+    tail = "\n".join(lines[end:]).rstrip()
+    parts = [part for part in (head, section, tail) if part]
+    return "\n\n".join(parts) + "\n"
+
+
 def load_changelog(path: Path) -> list[tuple[str, list[str]]]:
     if not path.is_file():
         raise ChangelogError(f"missing {path}")
@@ -355,19 +385,21 @@ def consume(
 
     published = parse_rendered_notes(notes_text)
     original = changelog.read_text(encoding="utf-8")
-    found = False
+    archived: dict[str, str] | None = None
     for title, notes in validate_changelog(changelog):
-        existing = section_heading_version(title)
-        if existing != version:
+        if section_heading_version(title) != version:
             continue
-        if notes != published:
-            raise ChangelogError(f"{version} already exists with different notes")
-        found = True
+        archived = notes
         break
 
     rewritten = original
-    if not found:
+    if archived is None:
         rewritten = insert_version_section(original, f"{version} - {date}", published)
+    elif archived != published:
+        # The GitHub Release body wins: re-publishing a version can differ from
+        # the section an earlier archive run wrote. Update the archive so the
+        # job succeeds after `publish` instead of failing the whole run.
+        rewritten = replace_version_section(original, version, f"{version} - {date}", published)
     if not rewritten.startswith("# Changelog"):
         rewritten = CHANGELOG_INTRO + "\n" + rewritten.lstrip()
 
@@ -452,6 +484,48 @@ Published user-facing notes.
         remaining = extract_unreleased(unreleased)
         assert "Keep leftover work" in remaining
         assert "Add host updater" not in remaining
+        assert consume(changelog, unreleased, "0.1.1", "2026-08-24", notes, ["host-updater.md"]) is False
+
+    with _temp_tree() as (root, changelog, unreleased):
+        # A rerun/re-tag publishes a different body for a version whose section
+        # an earlier archive run already wrote. The archive job must update the
+        # section from the published release body, not fail after the tag.
+        changelog.write_text(
+            sample_archive
+            + """
+## 0.1.1 - 2026-08-23
+
+### English
+
+- Old archived body
+
+### 中文
+
+- 旧归档内容
+""",
+            encoding="utf-8",
+        )
+        (unreleased / "host-updater.md").write_text(
+            """### English
+
+- Add host updater
+
+### 中文
+
+- 增加本机更新器
+""",
+            encoding="utf-8",
+        )
+        notes = extract_for_release(changelog, unreleased, "v0.1.1")
+        assert consume(changelog, unreleased, "0.1.1", "2026-08-24", notes, ["host-updater.md"]) is True
+        replay = changelog.read_text(encoding="utf-8")
+        assert "## 0.1.1 - 2026-08-24" in replay
+        assert "- Add host updater" in replay
+        assert "Old archived body" not in replay
+        assert replay.count("## 0.1.1") == 1
+        assert "\n\n## 0.1.0 - 2026-08-22\n" in replay
+        assert not (unreleased / "host-updater.md").exists()
+        # A second identical run is a no-op.
         assert consume(changelog, unreleased, "0.1.1", "2026-08-24", notes, ["host-updater.md"]) is False
 
     with _temp_tree() as (root, changelog, unreleased):
