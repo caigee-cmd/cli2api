@@ -216,6 +216,14 @@ FEFO 只按 credit package 的最近到期日分组，provider 已经上报的 `
 
 验证：`TestAggregationKeyModelsUsesConfiguredSetWithoutFullCatalog` 覆盖目录只包含一个成员但返回全部两组；`TestAggregationKeyModelsAppliesProviderGrantsWithoutCatalog` 覆盖 provider grant 与 aggregation-only sentinel；`TestAggregationKeyModelsComesFromConfiguredGroups` 覆盖 app 接线；gateway 测试覆盖缓存头。
 
+### 2.25 aggregation-only grant 能列模型但无法解析成员（正确性，已修复）
+
+`aggregation` sentinel 在目录投影中被视为“可遍历全部逻辑组”，但 `Aggregations.Resolve` 仍用真实 provider grant 规则过滤所有成员，结果逻辑模型会出现在 `/v1/models`，实际请求却因成员为空返回 not-found。
+
+修复：只含 `aggregation` sentinel 的 grant 现在允许逻辑组的具体成员通过 Resolve，但仍不允许直接调用真实 provider 模型；混合真实 provider grant 时继续按真实 grant 过滤。
+
+验证：`TestAggregationResolveAggregationOnlyGrantKeepsLogicalMembers` 覆盖 sentinel 保留 qoder/trae 成员，既有 `TestAggregationGrantDoesNotAllowRealProvider` 继续守卫直接访问边界。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

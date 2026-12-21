@@ -270,13 +270,18 @@ func (a *Aggregations) Resolve(ctx context.Context, id string, allowedGrants []s
 		return accounts.Aggregation{}, ErrAggregationNotFound
 	}
 	members := make([]accounts.AggregationMember, 0, len(agg.Members))
+	// The aggregation sentinel authorizes logical routing, not direct access
+	// to a real provider. Its concrete members must therefore pass through this
+	// filter just like an unrestricted key; otherwise /v1/models can advertise
+	// a logical model whose Resolve result is empty.
+	ignoreMemberGrants := len(allowedGrants) == 0 || accounts.IsAggregationOnly(allowedGrants)
 	for _, member := range agg.Members {
 		provider := accounts.NormalizeProviderFamily(member.Provider)
 		if raw := strings.ToLower(strings.TrimSpace(member.Provider)); raw == "" {
 			provider = ""
 		}
 		// Empty provider must not inherit the qoder family default under grants.
-		if len(allowedGrants) > 0 {
+		if !ignoreMemberGrants {
 			if provider == "" || !accounts.GrantsAllowed(provider, member.Region, allowedGrants) {
 				continue
 			}

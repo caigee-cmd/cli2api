@@ -39,6 +39,7 @@ last-updated: 2026-12-21
 | R19 | SQLite 读写连接分离 | 可靠性 | 已完成 |
 | R20 | 请求日志明细上限保留汇总 | 可靠性 | 已完成 |
 | R21 | 聚合密钥模型列表以调度组为准 | 正确性 | 已完成 |
+| R22 | aggregation-only grant 逻辑路由一致 | 正确性 | 已完成 |
 
 ---
 
@@ -189,6 +190,13 @@ last-updated: 2026-12-21
 - **方案**：`control.AggregationKeyModels` 直接枚举已启用调度组，目录只补充能力字段；真实 provider grant 仍过滤不可路由成员。gateway 增加 `Cache-Control: no-store` 与 `Vary: Authorization, X-Api-Key`。
 - **验证**：control 覆盖空/部分目录、provider grant、aggregation-only sentinel；app 覆盖真实接线；gateway 覆盖缓存隔离头。
 - **完成标准**：密钥返回集合与已启用调度组一致，供应商目录变化不会改变集合，切换聚合开关后客户端不会复用旧列表。
+
+## R22 aggregation-only grant 逻辑路由一致（已完成）
+
+- **问题**：`aggregation` sentinel 可以在模型列表中展开全部调度组，但 Resolve 会过滤掉所有真实 provider 成员，导致可见不可调用。
+- **方案**：Resolve 对 aggregation-only grant 放行逻辑组成员，真实 provider 直连仍由 ProviderAllowed 保持拒绝；混合 grant 继续按真实 provider/region 过滤。
+- **验证**：control 新增 aggregation-only Resolve 测试，accounts 既有真实 provider 拒绝测试继续通过。
+- **完成标准**：模型列表可见性与逻辑请求的可解析性一致，且不扩大真实模型直连权限。
 
 ## R17 前端逐页视觉验收（已完成）
 

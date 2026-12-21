@@ -49,6 +49,24 @@ func TestAggregationResolveHonorsRegionScopedGrants(t *testing.T) {
 	}
 }
 
+func TestAggregationResolveAggregationOnlyGrantKeepsLogicalMembers(t *testing.T) {
+	store := &aggTestStore{agg: accounts.Aggregation{
+		ID: "pool", Name: "Pool", Enabled: true,
+		Strategy: accounts.AggregationPriority, AllowFallbacks: true, MaxAttempts: 3,
+		Members: []accounts.AggregationMember{
+			{Provider: "qoder", Region: "global", Model: "logical", Priority: 0},
+			{Provider: "trae", Region: "cn", Model: "logical", Priority: 1},
+		},
+	}}
+	got, err := NewAggregations(store).Resolve(context.Background(), "pool", []string{accounts.AggregationProvider})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(got.Members) != 2 {
+		t.Fatalf("aggregation-only grant lost logical members: %+v", got.Members)
+	}
+}
+
 func TestAggregationResolveKeepsDocumentWithoutStoredMembers(t *testing.T) {
 	store := &aggTestStore{agg: accounts.Aggregation{
 		ID: "my-model", Enabled: true, Document: `{"version":1,"steps":[{"id":"m","kind":"member","provider":"qoder","model":"m1"}]}`,
