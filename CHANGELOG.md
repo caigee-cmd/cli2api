@@ -19,283 +19,37 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - 中继链路的错误帧判定改为类型化探测加廉价关键字预扫描，普通内容增量不再构造动态 map。
 - 不含 usage 对象的帧直接跳过用量统计；SSE 事件改为走一个池化缓冲写出，不再逐字段格式化输出。
 
-## 0.8.19 - 2026-12-20
+## 0.8.19 - 2026-12-21
 
 ### English
 
-- Model-scoped failures (rate limit, 5xx, timeout) without a model name no longer park the whole account; only auth, quota, and not_ready take an account offline.
-- Clear apk cache in the runtime image, add a container healthcheck on `/health`, reclaim SQLite freelist with VACUUM after request-log purge when enough pages are free, and avoid per-line string copies on the native Anthropic SSE relay path.
-- Decode Qoder Cosy SSE deltas with typed structs instead of per-line map[string]any, and resolve request-log credits with a LEFT JOIN instead of a correlated subquery.
-- Reuse the pooled SSE scan buffer in Qoder walkUpstreamCosy instead of allocating a fresh 64KiB scanner buffer per Cosy walk.
-- Keep the console log ring O(1) when full and page newest-first without reversing or re-lowercasing the query, sample live heap without stopping the world, ship a slimmer Alpine runtime that copies only the Node binary (no npm layers), and reuse the pooled SSE scan buffer across provider upstream streams.
-- Give SQLite an 8 MiB page cache and in-memory temps, and index request log list order by (created_at, id).
-- Slim the runtime image to Alpine and ship only the pinned Qoder CLI JS bundles at `/opt`, cut managed SQLite backup retention to 3, and prune deploy cutover dumps from `/data/backups` so disk cannot accumulate multi-hundred-megabyte residues.
-- Reuse pooled SSE scanner buffers on the OpenAI / Anthropic / Responses relay paths to cut per-stream allocations.
-- Trae session billing baselines for cache-token enrichment now persist across process restarts, so the first chat after a restart can still report real cache hits via cumulative delta instead of falling back to SSE zeros.
-- Trae chat now records per-request credits from the session billing credits_float delta (same enrich path), so Usage / Cost / request logs can show Trae credit consumption instead of always staying empty.
-- Trae account cards still meter General credits only, and now also show Work credits as a separate detail line for dashboard reconciliation.
-- Aggregation resolve and pipeline compile honor region-scoped API key grants (`workbuddy:cn`), so out-of-region members no longer enter the per-request plan.
-- Attempt history and `ExecutionError.Error()` always redact credential shapes; failover/probe paths no longer persist raw `err.Error()` into request attempts.
-- Account list tests assert by id so same-second SQLite creates under WAL do not flake on `ORDER BY created_at, id`.
-- Auth-like body classification matches `401`/`403` as tokens, not digit substrings inside request ids.
-- `MarkClassified` no longer demotes adaptive seats on `KindInvalidRequest`.
-- Stream heartbeat marks headers committed under the write lock immediately after Flush so failover cannot race flushed identity headers.
-- Reject OpenCode and Zhipu `base_url` overrides that target link-local, multicast, unspecified, or cloud-metadata hosts; drop an unused custom `acceptBaseURL` helper that failed staticcheck.
-- Classified API errors now redact Bearer/sk-/pat_/JWT shapes at the executor boundary (`ClassifyError` / `NewExecutionError`) and again in `WriteClassifiedErr`, so every provider path is covered once without relying on per-adapter redaction.
-- Make CloudDialGuardExempt an atomic flag so dial-guard tests can toggle it without racing ApplyCloudDialGuard under go test -race.
-- Pin cloud provider outbound dials to public IPs so hostname overrides cannot resolve or rebind to loopback, private, CGNAT, or link-local metadata hosts (Kimi, Trae, Meta, MiniMax Code, Command, Devin, OpenCode, Zhipu).
-- Stop applying cloud destination dial checks to HTTP(S) forward-proxy hops so local proxies such as 127.0.0.1:7890 work; upstream SSRF remains covered by CONNECT IP-pinning.
-- Fix cloud dial guard under SOCKS proxies: resolve and validate hostnames before dialing, while still passing the original hostname to the SOCKS dialer (socks5h).
-- Reject cloud provider endpoint overrides that target loopback, private, or CGNAT addresses (and localhost hostnames); Kimi PrepareImport now validates raw base_url/oauth_host so poisoned imports cannot bypass the guard.
-- Apply the cloud public-IP dial/CONNECT guard to Codex, CodeArts chat, and Deveco egress (redirects were already blocked).
-- Codex refresh reloads before token exchange, merges SIWC/Outer partitions on save so concurrent flights cannot clobber each other, fails the flight when persist fails, and only marks `login_required` on real auth denials (not network errors).
-- Devin Eco 401 retries route through `singleFlightRefresh(force)` with peer short-circuit on rotated access/JWT tokens.
-- Reject Command and Devin `base_url` overrides that target link-local, multicast, unspecified, or cloud-metadata hosts; outbound calls ignore a poisoned override.
-- The accounts page no longer forces an upstream quota refresh for every account on each visit; only accounts that have never reported quota are refreshed, and live events plus the per-card refresh keep the rest current.
-- Console cards and fields use HeroUI's documented radius again (8px base, 12px fields) instead of local overrides that produced 30px cards and 8px fields, and the last inline `rounded-md` surfaces now use the rounded-lg tier.
-- OpenAI→Anthropic and OpenAI→Responses SSE conversion now treat `finish_reason` without `[DONE]` as incomplete when tool arguments are unfinished (would only normalize by inventing `{}`), matching the OpenAI chat relay. Complete tool turns without `[DONE]` still salvage.
-- `/v1/messages` and `/v1/responses` streaming now use the same early-commit SSE heartbeat as `/v1/chat/completions`, so slow upstream heads no longer sit silent under proxy/client idle timeouts.
-- Custom provider chat/catalog/probe clients always apply the link-local dial guard, including under an operator HTTP proxy (IP-pin CONNECT) and SOCKS (`DialContext` wrap), so a rebinding `base_url` cannot send Authorization to cloud metadata; LAN and loopback remain allowed.
-- Fix custom base dial guard under SOCKS proxies: resolve and validate hostnames before dialing, while still passing the original hostname to the SOCKS dialer (LAN/loopback remain allowed).
-- Guard Devin login/catalog/status helper HTTP clients with the cloud dial pin and no-follow redirects, and release the login mutex before OAuth code exchange.
-- Provider `ErrUnsupported` is classified as an invalid request with no cooldown or failover, so a native-path capability miss no longer parks the account as unavailable.
-- WorkBuddy/Trae classified error messages and executor attempt logs now run through `RedactUpstreamBody` so Bearer/sk-/pat_/JWT snippets from upstream bodies do not reach API clients or request history.
-- Fix CodeArts image fetch and custom usage fetch dial guards under SOCKS proxies: resolve and validate hostnames before dialing, while still passing the original hostname to the SOCKS dialer.
-- Custom usage-script fetches and CodeArts remote image downloads ignore ambient `HTTP_PROXY`/`HTTPS_PROXY` so dial-time SSRF checks still run; operator-configured account/global `Transport.Proxy` is unchanged.
-- Custom usage and CodeArts image fetches IP-pin destinations under an explicit HTTP proxy (CONNECT cannot DNS-rebind) and wrap existing SOCKS `DialContext` with dial-time SSRF checks instead of replacing it. Usage scripts also pre-check the initial request host.
-- Console pages now share one provider-list cache, one system-update status and poller, and a single account-list load on mount, avoiding duplicate `/api/providers`, `/api/system/update`, and `/api/accounts` requests; signing in no longer fetches the overview summary twice.
-- Account cards clear expired cooldown status from live events, surface card action failures as toasts, keep concurrent account actions independent, and only offer browser or PAT login methods the provider supports.
-- Kiro region and OpenCode Go/Zen labels are localized, aggregation-only API keys no longer render with a Qoder mark, and newly created key secrets stay only in the one-time reveal modal.
-- Usage, cost, and log views replace stale rows with skeletons while filters change and ignore out-of-order responses, custom time ranges start with a valid default, model probes run in batches of 100, and the dead live-detail link was removed.
-- /health now reports phase: stable instead of the stale ui-preview label; readiness remains on /ready.
-- Catalog and worker error logs redact Bearer / sk- / pat_ / JWT snippets before writing upstream body fragments.
-- Kimi
-- Reject Kimi and MiniMax Code endpoint overrides (`base_url` / `oauth_host` / `account_base` / `agent_base`) that target link-local, multicast, unspecified, or cloud-metadata hosts; outbound calls fall back to regional defaults.
-- Apply the cloud public-IP dial/CONNECT guard to Kiro chat/refresh/login egress and stop following redirects so a 302 cannot SSRF link-local metadata.
-- Kiro retries once after HTTP 401/403 by force-refreshing under the account lock with peer short-circuit, so a still-dated but rejected access token can rotate before the account is cooled.
-- Shared egress HTTP transport now sets `MaxConnsPerHost` (default 128, override with `CLI2API_HTTP_MAX_CONNS_PER_HOST`; `0` = unlimited) so idle pool sizing is paired with an active-connection ceiling per host.
-- Reject Meta `base_url` overrides and remint mint origins that target link-local, multicast, unspecified, or cloud-metadata hosts; poisoned overrides are ignored at chat time.
-- Meta Muse OAuth accounts remint a fresh chat API key from the stored DCA token once on upstream 401/403 (chat + Responses), with per-account locking so concurrent failures share one mint; pasted key-only credentials stay fail-closed.
-- `ObserveStreamFailure` now passes the request context into `requestContextDone` (previously `context.Background()` made that gate a no-op), so client cancel matching the request context cannot cool an account.
-- Forced-SSE non-stream providers now share the stream idle guard, so a stalled collected stream fails over with `stream_idle_timeout` instead of waiting for the long non-stream deadline or cooling the account.
-- Provider error classifiers now redact bare hyphenated keys, PATs, user keys, and JWTs consistently; Qoder, Trae, and Codex gained missing 401/402 mapping.
-- Cross-protocol translation preserves Responses `temperature`, `parallel_tool_calls`, and JSON mode (`response_format`/`text.format`), stops sending invalid `stop` fields to Responses upstreams, and keeps image URLs in Anthropic/Responses tool results.
-- Concurrent provider-settings saves are serialized per provider region, credential export/reveal responses are marked `no-store`, CORS preflight header reflection is sanitized, worker response headers are filtered, and log redaction covers bare key shapes.
-- Deployment docs and defaults align: the container runtime uses Node 22, the worker and Go stream first-byte default is 90s, shared stream timeout variables are documented, and FreeMilk is listed in provider tables.
-- Canceled upstream responses (HTTP 499 / provider `canceled`) are now terminal: they no longer cool, demote, or rotate accounts, and worker transport failures use the same classified `upstream_unreachable` policy without inventing a cooldown. Provider rate-limit and queued retry hints are clamped, and quota reset hints from headers/bodies replace the local-midnight fallback.
-- Sticky sessions now escape cleanly when the bound account is outside a requested provider region (including model-prefix and single-region API-key scopes), and content-seed affinity keys are isolated by API-key namespace even when the executor is called directly.
-- Legacy Qoder child workers release and reuse ports, are stopped with a bounded graceful-then-kill wait that reaps the process, get a startup timeout watchdog that restarts unreachable workers without disturbing warming/login workers, and are stopped with their HOME removed when an account converts to in-process PAT credentials.
-- SQLite backup pruning only considers real timestamped backup files and sorts by name instead of mtime, backup verification checks foreign keys and removes temp files on failure, and connection pragmas (`busy_timeout`, `synchronous=NORMAL`, WAL, foreign keys) are regression-tested after connection recycle.
-- Managed updates validate every download redirect host, restore the previous host updater binary if replacement fails, clear maintenance/running flags after a successful update job, and reject invalid or oversized updater agent responses.
-- Spec+Hooks `ApplyOutboundMap` now transforms a clone and only replaces the live body on full success, so a mid-list transform failure cannot leave a half-mutated outbound request.
-- WorkBuddy and Trae `prepareBodyObj` return an error when the installed Spec+Hooks seam returns false, so chat paths fail closed instead of sending a partially prepared body. `ApplyOutboundJSON` no longer falls back to legacy prepare on transform errors.
-- Clamp restored rate-limit cooldowns to the 10-minute maximum so a pre-upgrade over-long deadline cannot keep an account parked for hours.
-- Reconcile request rows left open by a previous process at startup, marking them terminal with `gateway_restart` instead of leaving stale `streaming`/`started` rows.
-- Record `upstream` on streamed request usage from real upstream usage frames while keeping locally estimated usage sourceless.
-- Mark terminal failed attempts as `error` in attempt history instead of `failover`, and record client-canceled attempts with `error_kind=canceled`.
-- Back off automatic catalog refresh retries after failures and throttle identical failure logs while keeping the last error visible.
-- Production provider ID set is centralized in `adapters.ProductionProviderIDs()`; RegisterProviders panics on registry drift, and the Spec protocol matrix derives membership from that list.
-- Seed provider policies from the oldest account in a provider/region group so same-second creates no longer pick a random proxy and break startup reconcile.
-- Qoder Direct chat retries once after HTTP 401/403 by calling Bridge `ForceRefresh` (and invalidating OpenAPI bearer when needed) before surfacing auth cool-down, matching the check-in path.
-- Stop Qoder Direct and qauth HTTP clients from following redirects (match checkin), and exempt app package tests from the cloud dial guard so httptest regressions stay green.
-- Qoder PAT (in-process) accounts no longer stop/restart when proxy URL or MaxInFlight changes; only legacy native workers recycle. Pool cooldown state is preserved.
-- Apply the cloud public-IP dial/CONNECT guard to Qoder in-process Direct, qauth, and check-in clients, plus WorkBuddy chat/refresh egress (worker localhost clients stay unguarded).
-- Apply the cloud public-IP dial/CONNECT guard to QwenWork and FreeMilk chat/refresh/login egress and stop following redirects so a 302 cannot SSRF link-local metadata.
-- CodeArts and MiniMax Code 401 retries reuse a peer-rotated credential instead of burning the single-use refresh token again.
-- SIGTERM now waits `CLI2API_READY_DRAIN_DELAY` (default 12s) with `/ready=503` before shutting down so probes stop sending traffic.
-- Adaptive routing ignores TTFB demotion until a seat has at least three latency samples, avoiding cold-start bias on small pools.
-- `/ready` returns 503 with `reason=maintenance` while a managed update is in progress; `/health` stays 200 so orchestrators drain traffic without restarting the process.
-- Stream heartbeat marks headers committed only after `WriteHeader`+`Flush`, closing the TOCTOU window where failover could still switch accounts after an early SSE commit.
-- SQLite opens with WAL + `synchronous=NORMAL` on every pooled connection via the DSN.
-- Adaptive routing prunes stale latency samples past the sample TTL so cold seats do not keep demoting forever on expired data.
-- WorkBuddy and Trae now single-flight concurrent access-token refreshes per account (same pattern as QwenWork/Codex). Near-expiry chat bursts and 401/Keepalive paths share one upstream exchange so a rotated refresh token is not replayed as session-dead.
-- Responses `response.failed` events and Anthropic error frames now classify through their nested error code/message (including rate-limit and invalid-request errors), and incomplete non-stream Responses streams no longer cool the account.
-- Concurrent provider-settings saves preserve every provider entry, evicted models disappear from the projected display catalog immediately, and full-day weekday schedules report the next open at local midnight.
-- Legacy Qoder worker admin/quota responses are bounded, and Qoder non-stream worker completions above 1 MiB are no longer truncated.
-- Stop stale recovery passes from overwriting a re-enabled account's runtime state with an epoch guard.
-- Keep the saturated-pool regression account enabled so recovery cannot strip it and flake CI as no_accounts instead of capacity Retry-After.
-- WorkBuddy/Trae Spec+Hooks prepare seams fail closed: an installed seam that returns false no longer re-enters the legacy mutator (ModeV2 exclusive).
-- OpenAI chat SSE: when upstream sends `finish_reason` without `[DONE]` and tool-call arguments are unfinished (would only normalize by inventing `{}`), the gateway now reports stream incomplete instead of synthesizing a fake `[DONE]`. Complete tool turns without `[DONE]` still salvage the terminal frame.
-- Spec protocol matrix test: LoadBuiltins Specs are checked against the production RegisterProviders ID set and Spec-only shells (`openaicompat`).
-- Session affinity now cross-provider-escapes when the bound provider is fully cooling or has no ready accounts (same as concurrency saturation), so another provider that can serve the model is tried instead of failing closed.
-- SSE heartbeat commit now closes stream failover: once 200 is on the wire, ChatStreamProxy will not start another account. Custom provider `base_url` rejects cloud metadata / link-local targets while still allowing admin LAN gateways, with a dial-time guard against DNS rebinding.
-- After an early-commit SSE heartbeat, Anthropic and Responses stream errors now close with message_stop /
-- Stream failover re-checks committed SSE headers after each account pick and freezes the route hint once the heartbeat has flushed, so a later attempt cannot run under another account identity.
-- FreeMilk OAuth refresh is now single-flighted per account (store re-read before exchange) to avoid concurrent refresh-token stampede.
-- Mid-stream SSE failures now clear session affinity bindings so the next turn rebinds instead of PreferAccount-thrashing a cooled account.
-- OpenAI streams that already committed SSE headers via heartbeat now append `data: [DONE]` after a structured error, matching the mid-stream failure contract so clients do not hang.
-- Custom usage-script HTTPS fetches reject private/metadata hosts (and redirects to them) unless `CLI2API_USAGE_FETCH_ALLOW_PRIVATE=1`; loopback remains allowed for local billing endpoints.
-- Stream first-byte / idle / non-stream timeout peer hops now consume the `Timeout=4` KindBudget lane (via Classify `Code`) instead of `Unavailable=8`, so hung seats cannot stack more than four ~TTFB waits per request.
-- Reject Trae `api_host` overrides that target link-local, multicast, unspecified, or cloud-metadata hosts; OAuth and GetUserInfo fall back to the official AuthBase.
-- Trae CN streaming and non-streaming chat now backfill missing or zero cache-token counts from the session billing API after the response ends (bounded under one second, fail-closed), so OpenAI Chat, Anthropic Messages, and Responses clients and request logs show real cache hits; set `CLI2API_TRAE_CACHE_ENRICH=0` to disable.
-- Enrichment now accepts wrapped, camelCase, and numeric-string billing payloads, sends the full Solo device identity headers, and emits throttled redacted diagnostics (failure reason, attempts, elapsed time, masked session id, token counts on mismatch) plus low-volume success lines; set `CLI2API_TRAE_CACHE_ENRICH_DEBUG=1` for a bounded skip-reason debug log.
-- Session billing totals are cumulative per upstream session, so enrichment now keeps a bounded in-memory per-account/session snapshot and validates the delta from the previous total against SSE input/output and cache counts; the first request for an unseen session falls back and records a baseline, lagging or mismatched rows retry inside the existing one-second bound and realign the baseline, and concurrent enrichment for the same session skips safely instead of misattributing usage.
-- Mismatch diagnostics now include redacted response-shape key names (top-level, session record, `extra_info`), cache token counts, and per-request vs delta mode with previous/delta totals so cumulative billing can be confirmed from logs; key names are sanitized and capped, and lines stay throttled.
-- Trae, QwenWork, and FreeMilk chat paths retry once after HTTP 401 via `singleFlightRefresh(force)` with peer short-circuit, so a rotatable session is not cooled as `login_required` before refresh is attempted.
-- Pin console GitHub release checks and host-updater download/health HTTP clients with the cloud dial guard; stop following redirects on release listing, and strip Authorization when download redirects leave api.github.com.
-- Guard the host-updater download fallback client with the cloud dial pin and share the update agent's no-redirect transport.
-- Stop pinning the updater health-check client to public IPs so loopback health checks succeed after container recreate; asset downloads stay dial-pinned.
-- Pin versionfeed npm registry clients with the cloud dial guard and refuse redirects (kimi / WorkBuddy / OpenCode Register sites).
-- Overnight availability windows now keep the early-morning hours on the weekday that started the shift (for example Fri 22:00–Sat 06:00 still follows Friday), and accounts waiting for their window no longer count as “Needs attention.”
-- Codex requests present the official stable CLI identity, `codex_cli_rs/0.179.0`.
-- Preserve prompt-cache usage readings and stable OpenCode conversation sessions so cache-hit counts and account affinity survive long sessions.
-- Add GET /ready (SQLite readiness plus draining state), keep GET /health liveness-only, and drain in-flight streams for CLI2API_SHUTDOWN_TIMEOUT (default 5m).
-- Make inbound body limits (wire and decompressed) and shared egress keep-alive pool sizes configurable by environment; oversized requests now reliably return 413.
-- Classify bare upstream 4xx responses as non-retryable invalid requests instead of cooling down accounts, and add X-CLI2API-Error-Source plus W3C trace propagation (X-Trace-Id / traceparent).
-- Set the container timezone to Asia/Shanghai and document an SSE-safe Nginx reverse-proxy example.
-- Harden client-supplied remote image fetching (CodeArts inlining): only public addresses are dialed, every redirect hop and resolved IP is validated (DNS rebinding is checked at dial time), and non-image responses are rejected; set `CLI2API_IMAGE_FETCH_ALLOW_PRIVATE=1` for LAN/loopback attachment hosts.
-- Bound custom usage scripts further: oversized usage responses are rejected instead of truncated, and the goja runtime now caps call-stack depth alongside the existing timeout interrupt.
-- Enforce the 256-account per-request ceiling for exhaustive failover and aggregated priority routes, so an oversized pool can never turn one request into an unbounded account walk.
-- Qoder streams no longer come back empty when the upstream head frame is malformed: the first-frame check and the relay now agree on which frames count as content.
-- Upstream error code and message survive when the Cosy body is a plain string instead of a JSON object, so a failed request reports the real reason instead of a generic error.
-- Qoder streaming does less work per frame: one decode pass for the head check, one walk for tool-tag recovery, and a table-driven request-body encoder.
-- Every streaming request holds a smaller read buffer while waiting for the first upstream event, cutting per-request memory on the shared relay path.
-- Request-log windows now range-seek the `(created_at, id)` index instead of `substr()`-scanning every row; account provider/region resolves with one join per query instead of a correlated subquery per row; account model routing loads in two queries instead of one per account; and three unused request-log indexes were dropped to cut write cost.
-- Console reliability changes now reach live traffic: the retry budget and failover wall clock are shared with the serving handler instead of only updating the console snapshot. Console-key rotation reloads workers before persisting, so a failed reload can no longer lock the operator out.
-- Requests rejected at the API-key concurrency cap are recorded as errors instead of leaving permanent `started` rows; `/ready` no longer returns raw dependency error text; the boot log prints only a key prefix.
-- Qoder request signing hashes the body in place instead of copying the whole payload twice per attempt.
-- Console tabs use the documented accent-soft selection instead of a white indicator pill, and the account list ignores stale reload responses.
-- Qoder chat no longer re-parses the pinned COSY public key on every attempt; the certificate is decoded once per process.
-- The usage page mounts one row layout instead of both: at the server's 500-row cap the desktop table and the mobile card list were alive together, so a single hover on the share bar re-rendered a thousand rows.
-- The providers page keeps its warm table during refreshes instead of replacing it with a full-page skeleton, and its empty state no longer prints the same sentence twice.
+- Console assets now ship with cache validators and precompressed bodies: content-hashed bundles are immutable for a year, the SPA shell revalidates every navigation, and gzip cuts a cold console load from about 3 MB to about 0.9 MB.
+- The OpenAI streaming relay no longer decodes every content chunk twice: a frame is JSON-parsed only when it can actually carry `finish_reason` or a `usage` object.
+- Relay frames are compacted in place and one outbound buffer is reused for the whole stream, so a 201-event stream now costs about 0.20 ms and 453 allocations instead of 0.77 ms and 4484.
+- A final chunk that carries `finish_reason` together with `usage` no longer clears the finish reason. A complete turn without a trailing `[DONE]` was reported to clients as `upstream_stream_incomplete` (HTTP 502) instead of a clean completion.
+- Session identity is derived lazily: bodies without any session alias are not decoded into a map, so header-driven agents (Codex and similar) skip a full-body parse of every request. A 128 KB body with a session header costs about 12 µs instead of about 311 µs.
+- Tool names that are already portable are no longer decoded and re-encoded on every request, and the Anthropic thinking rectifier returns early for bodies that contain no thinking block or signature.
+- The per-request reasoning trace lines are now opt-in behind `CLI2API_REASONING_DEBUG`. The requested and resolved level stay in the request log and in the console, so the two stderr lines per request were duplicate accounting.
+- `/v1/models` rejects non-GET methods instead of answering them with a model list, every `405` now carries an `Allow` header, and an unknown `/v1/...` path answers with the JSON error envelope instead of the SPA's plain-text `404 page not found`.
+- Request-log retention now runs on its own goroutine. It used to share the drop-on-full write queue, so a busy gateway could silently stop pruning and grow the database without bound.
+- Every log line is redacted before it reaches stderr as well as before it reaches the console log ring, so a credential that appeared in a log statement no longer survives in the container log.
+- A quota cool-down now triggers a quota re-probe for every provider, not only Devin, so an account parked on a 429 no longer keeps a stale snapshot for the whole cool-down window.
+- The console key is now published to `admin-key.txt` in the data directory (mode 0600) instead of being printed to the log. The old line printed only an eight-character prefix and the environment cannot seed the key, so a fresh installation could not be signed into at all; the file is refreshed whenever the key is rotated.
 
 ### 中文
 
-- 未带模型名的模型级失败（限流、5xx、超时）不再整号冷却；只有鉴权、额度、未就绪才会让整号下线。
-- 运行时镜像清理 apk 缓存，并为 `/health` 增加容器健康检查；请求日志清理后在空闲页足够时 VACUUM 回收 SQLite；原生 Anthropic SSE 中继避免逐行 string 拷贝。
-- Qoder Cosy SSE 差分改为类型化解析，避免逐行 map[string]any；请求日志 credits 改为 LEFT JOIN，不再用相关子查询。
-- Qoder walkUpstreamCosy 改为复用池化 SSE 扫描缓冲，避免每次 Cosy 遍历新分配 64KiB scanner buffer。
-- 控制台日志环满后保持 O(1) 写入，分页按最新优先选遍历且查询不再重复 ToLower；堆采样不再全停；运行时改为 Alpine 只拷贝 Node 二进制（无 npm 层）；各 provider 上游 SSE 复用扫描缓冲池。
-- SQLite 页缓存提到约 8 MiB，临时表放内存；请求日志列表按 (created_at, id) 增加索引。
-- 运行时镜像改为 Alpine，仅打入钉选的 Qoder CLI JS bundle 到 `/opt`；托管 SQLite 备份保留数降为 3，并清理 `/data/backups` 中的部署切流残留，避免磁盘堆到数百 MB。
-- OpenAI / Anthropic / Responses SSE 中继复用 scanner buffer 池，降低每条流的分配。
-- Trae 会话计费基线现会在进程重启后保留，重启后的首轮聊天仍可通过累计差值回填真实缓存命中，而不必回退到 SSE 的零值。
-- Trae 聊天现从会话计费的 credits_float 差值记录单次请求积分（与缓存回填同路），Usage / Cost / 请求日志可显示 Trae 积分消耗，不再始终为空。
-- Trae 账号卡仍只用通用积分做主计量，同时另行展示 Work 专属积分，方便与官网用量页对账。
-- 聚合 Resolve 与管线编译会尊重带区域的 API Key 授权（如 `workbuddy:cn`），跨区域成员不再进入单次请求计划。
-- 请求尝试记录与 `ExecutionError.Error()` 一律脱敏凭证形态；failover/探测路径不再把原始 `err.Error()` 写入 attempt 历史。
-- 账号列表测试按 id 断言，避免 WAL 下同秒创建在 `ORDER BY created_at, id` 上偶发错序。
-- Auth 类错误正文仅把 `401`/`403` 当作独立 token 匹配，不再误伤 request id 中的数字子串。
-- `MarkClassified` 对 `KindInvalidRequest` 不再降低 Adaptive 座位权重。
-- 流式心跳在写锁内 Flush 后立即标记 headers 已提交，避免 failover 与已刷出的身份头竞态。
-- 拒绝指向链路本地、组播、未指定地址或云元数据主机的 OpenCode / Zhipu `base_url` 覆盖；删除触发 staticcheck 的未使用 custom `acceptBaseURL` 辅助函数。
-- 分类后的 API 错误现于 executor 边界（`ClassifyError` / `NewExecutionError`）及 `WriteClassifiedErr` 再次脱敏 Bearer/sk-/pat_/JWT，所有 Provider 路径统一覆盖，不再依赖各适配器各自实现。
-- 将 CloudDialGuardExempt 改为原子标志，避免 dial 护栏测试在 go test -race 下与 ApplyCloudDialGuard 竞态。
-- 云厂商出站拨号锁定到公网 IP，避免主机名覆盖解析或重绑到回环、私网、CGNAT 或链路本地元数据主机（Kimi、Trae、Meta、MiniMax Code、Command、Devin、OpenCode、Zhipu）。
-- 不再对 HTTP(S) 前向代理跳应用云目的地拨号检查，以便 127.0.0.1:7890 等本地代理可用；上游 SSRF 仍由 CONNECT IP-pin 覆盖。
-- 修复 SOCKS 代理下的云拨号护栏：先解析并校验主机名，仍将原始主机名交给 SOCKS dialer（socks5h）。
-- 拒绝指向回环、私网或 CGNAT 地址（以及 localhost 主机名）的云厂商端点覆盖；Kimi PrepareImport 改为校验原始 base_url/oauth_host，避免毒化导入绕过护栏。
-- 将云公网 IP dial/CONNECT 护栏应用到 Codex、CodeArts 聊天与 Deveco 出站（重定向此前已阻断）。
-- Codex 刷新在换票前重载凭证，保存时合并 SIWC/Outer 分区以免并发航班互相覆盖；持久化失败会失败该航班；仅在真实鉴权拒绝时标记 `login_required`（网络错误不标）。
-- Deveco 的 401 重试走 `singleFlightRefresh(force)`，并对已轮转的 access/JWT 做对等短路径复用。
-- 拒绝指向链路本地、组播、未指定地址或云元数据主机的 Command / Devin `base_url` 覆盖；出站调用忽略已污染的覆盖。
-- OpenAI→Anthropic / OpenAI→Responses 转换路径：在只有 `finish_reason`、没有 `[DONE]`，且工具参数未完成（归一化只能凭空变成 `{}`）时，改为流不完整，与 OpenAI chat 中继一致。参数完整的 tool_calls 仍可补终端。
-- `/v1/messages` 与 `/v1/responses` 流式路径现与 `/v1/chat/completions` 一样使用早期提交的 SSE heartbeat，避免上游首字节过慢时被代理/客户端空闲超时掐断。
-- Custom 供应商的 chat/catalog/probe 客户端始终启用链路本地拨号防护，包括运营配置的 HTTP 代理（CONNECT IP 固定）与 SOCKS（包裹 `DialContext`），避免 `base_url` DNS 重绑定把 Authorization 打到云元数据；局域网与回环仍可用。
-- 修复 SOCKS 代理下的 custom base 拨号护栏：先解析并校验主机名，仍将原始主机名交给 SOCKS dialer（私网/回环仍允许）。
-- 为 Devin 登录/目录/状态辅助 HTTP 客户端加上云 dial 钉选与禁止跟随重定向，并在 OAuth 换票前释放登录互斥锁。
-- Provider `ErrUnsupported` 现归类为无效请求且不冷却、不 failover，原生路径能力缺失不会再把账号误标为不可用。
-- WorkBuddy/Trae 的分类错误文案与 executor 尝试日志现经 `RedactUpstreamBody` 处理，上游响应体中的 Bearer/sk-/pat_/JWT 片段不会进入 API 客户端或请求历史。
-- 修复 SOCKS 代理下 CodeArts 图片拉取与 custom usage 拉取拨号护栏：先解析并校验主机名，仍将原始主机名交给 SOCKS dialer。
-- 自定义用量脚本拉取与 CodeArts 远程图片下载忽略环境变量 `HTTP_PROXY`/`HTTPS_PROXY`，确保拨号阶段 SSRF 检查仍然生效；运营配置的账号/全局 `Transport.Proxy` 行为不变。
-- 自定义用量与 CodeArts 图片拉取在显式 HTTP 代理下会对目标 IP 固定（CONNECT 无法 DNS 重绑定），并对已有 SOCKS `DialContext` 包裹拨号 SSRF 检查而非替换。用量脚本也会预先校验首次请求主机。
-- 控制台各页面共享供应商列表缓存、系统更新状态与轮询器，账号页首次挂载只加载一次账号列表，避免重复请求 `/api/providers`、`/api/system/update` 和 `/api/accounts`；登录时也不再重复拉取概览摘要。
-- 账号卡片会根据实时事件清除过期的「冷却中」状态，卡片操作失败会弹出提示，多个账号的并发操作互不覆盖，并且只展示供应商实际支持的浏览器登录或 PAT 登录方式。
-- Kiro 区域与 OpenCode Go/Zen 的账号与供应商标签已本地化，仅聚合模型的 API 密钥不再显示 Qoder 图标，新建密钥的明文只保留在一次性展示弹窗中。
-- 用量、费用和日志视图在切换筛选时用骨架屏替换旧数据并忽略乱序响应，自定义时间范围会预填有效默认值，模型检查按每批 100 个分批执行，并移除了指向不存在页面的实时详情链接。
-- /health 现在报告 phase: stable，不再使用过时的 ui-preview；就绪探针仍为 /ready。
-- 目录与 worker 错误日志在写入上游 body 片段前会遮盖 Bearer / sk- / pat_ / JWT。
-- Kimi 在账号锁下若对等请求已轮转 access token，则复用存储凭证，避免并发 401/403 重试再次消耗一次性 refresh token。
-- 拒绝指向链路本地、组播、未指定地址或云元数据主机的 Kimi / MiniMax Code 端点覆盖（`base_url` / `oauth_host` / `account_base` / `agent_base`）；出站调用回退到区域默认。
-- 将云公网 IP dial/CONNECT 护栏应用到 Kiro 聊天/刷新/登录出站，并停止跟随重定向，避免 302 SSRF 链路本地元数据。
-- Kiro 在 HTTP 401/403 后于账号锁下强制刷新并做对等短路径复用，使仍未过期但被拒绝的 access token 能先轮转，再考虑冷却账号。
-- 共享出站 HTTP Transport 增加 `MaxConnsPerHost`（默认 128，可用 `CLI2API_HTTP_MAX_CONNS_PER_HOST` 覆盖；`0` 表示不限制），让空闲连接池与每主机活跃连接上限一并受控。
-- 拒绝指向链路本地、组播、未指定地址或云元数据主机的 Meta `base_url` 覆盖与 remint 下发原点；聊天路径忽略已污染的覆盖。
-- Meta Muse OAuth 账号在上游 401/403 时用已存 DCA token 重新铸造一次聊天 API key（chat 与 Responses），并按账号加锁让并发失败共享一次 mint；仅粘贴 key 的凭证仍直接失败。
-- `ObserveStreamFailure` 将请求 context 传入 `requestContextDone`（此前误用 `context.Background()` 使该门槛失效），与请求 context 匹配的客户端取消不会再冷却账号。
-- 强制 SSE 的非流式供应商现在共用流空闲保护：收集响应体卡住时会以 `stream_idle_timeout` 失败切换，不再等待较长的非流式总超时或错误冷却账号。
-- 供应商错误分类器统一脱敏裸的连字符密钥、PAT、用户密钥与 JWT；Qoder、Trae、Codex 补齐了缺失的 401/402 映射。
-- 跨协议转换保留 Responses 的 `temperature`、`parallel_tool_calls` 与 JSON 模式（`response_format`/`text.format`），不再向 Responses 上游发送无效的 `stop` 字段，并保留 Anthropic/Responses 工具结果中的图片 URL。
-- 同一供应商区域的并发设置保存已串行化；凭据导出/明文查看响应标记 `no-store`；CORS 预检请求头反射已做白名单清洗；worker 响应头经过过滤；日志脱敏覆盖裸密钥形态。
-- 部署文档与默认值对齐：容器运行时使用 Node 22，worker 与 Go 的流首字节默认值统一为 90 秒，补充共享流超时环境变量说明，并在供应商表格中补充 FreeMilk。
-- 上游返回取消（HTTP 499 / provider `canceled`）现在按终止错误处理：不再冷却、降权或切换账号；worker 传输失败使用统一的 `upstream_unreachable` 分类，不再凭空产生冷却时间。供应商限流与排队重试提示会被上限截断，响应头/响应体中的配额重置提示会覆盖本地午夜回退值。
-- 当粘性会话绑定的账号不在请求指定的供应商区域（包括模型前缀与单区域 API Key 授权范围）时，会正常转义到可用区域；内容指纹回退生成的亲和键也按 API Key 命名空间隔离。
-- 旧版 Qoder 子进程 worker 会释放并复用端口，停止时先优雅中断再强制结束并等待回收进程；新增启动超时看门狗，只重启真正不可达的 worker 而不打扰预热/待登录 worker；账号切换为进程内 PAT 凭据时会停止旧 worker 并清理其 HOME。
-- SQLite 备份清理只处理真实时间戳命名的备份文件并按文件名排序，备份校验增加外键检查且失败时清理临时文件；连接回收后的 `busy_timeout`、`synchronous=NORMAL`、WAL 与外键 pragma 均有回归测试。
-- 托管更新会校验每次下载重定向的目标主机，主机更新器替换失败时恢复原二进制，更新任务成功后清除维护/运行标记，并拒绝非法或过大的 updater agent 响应。
-- Spec+Hooks 的 `ApplyOutboundMap` 改为在克隆上执行变换，仅在全部成功后写回，避免中间步骤失败留下半成品出站请求。
-- WorkBuddy / Trae 的 `prepareBodyObj` 在 Spec+Hooks 接缝返回 false 时返回错误，聊天路径失败关闭而不是发送半成品。`ApplyOutboundJSON` 在变换失败时不再回退到 legacy prepare。
-- 启动恢复限流冷却时将其限制在 10 分钟上限内，避免升级前遗留的超长截止时间让账号长时间停用。
-- 启动时把上一进程遗留的未结束请求行标记为终态并写入 `gateway_restart`，不再保留过期的 `streaming`/`started` 行。
-- 流式请求日志根据真实上游用量帧记录 `upstream`，同时保持本地估算用量不虚构来源。
-- 尝试历史中把最终失败的尝试标记为 `error` 而非 `failover`，并为客户端取消的尝试记录 `error_kind=canceled`。
-- 目录自动刷新失败后按退避间隔重试，并抑制重复的相同错误日志，同时保留最近一次错误信息可见。
-- 生产供应商 ID 集中在 `adapters.ProductionProviderIDs()`；RegisterProviders 在注册表漂移时 panic，Spec 协议矩阵从该列表派生成员资格。
-- 按最早账号种子化供应商策略，避免同秒创建时随机选中代理导致启动 reconcile 失败。
-- Qoder Direct 聊天在 HTTP 401/403 后先走 Bridge `ForceRefresh`（必要时使 OpenAPI bearer 失效）再重试一次，与签到路径一致，避免可刷新会话被直接冷却。
-- 停止 Qoder Direct 与 qauth HTTP 客户端跟随重定向（与签到一致），并为 app 包测试豁免云 dial 护栏，使 httptest 回归保持通过。
-- Qoder PAT（进程内）账号在代理 URL 或 MaxInFlight 变更时不再停止/重启；仅旧版 native worker 会回收。账号池冷却状态会保留。
-- 将云公网 IP dial/CONNECT 护栏应用到 Qoder 进程内 Direct、qauth、签到客户端，以及 WorkBuddy 聊天/刷新出站（worker localhost 客户端仍不加护栏）。
-- 将云公网 IP dial/CONNECT 护栏应用到 QwenWork 与 FreeMilk 聊天/刷新/登录出站，并停止跟随重定向，避免 302 SSRF 链路本地元数据。
-- CodeArts 与 MiniMax Code 在 401 重试时会复用对端已轮转的凭证，避免再次消耗一次性 refresh token。
-- SIGTERM 后会先以 `/ready=503` 等待 `CLI2API_READY_DRAIN_DELAY`（默认 12s）再关闭，让探针停止继续打量。
-- Adaptive 路由在座位至少有 3 个时延样本后才做 TTFB 降权，减轻小账号池冷启动偏置。
-- 托管更新进入 Maintenance 时 `/ready` 返回 503（`reason=maintenance`），`/health` 仍为 200，便于编排层排空流量而不误杀进程。
-- 流式心跳仅在 `WriteHeader`+`Flush` 之后标记 headers 已提交，避免 early SSE commit 与 failover 之间的竞态窗口。
-- SQLite 通过 DSN 在每个连接上启用 WAL 与 `synchronous=NORMAL`。
-- Adaptive 路由按样本 TTL 清理过期延迟样本，避免冷座位被过期数据长期降权。
-- WorkBuddy 与 Trae 现按账号单飞并发刷新 access token（与 QwenWork/Codex 同模式）。临近过期的聊天突发与 401/Keepalive 路径共用一次上游交换，避免已轮换的 refresh token 被二次消费判为 session-dead。
-- Responses 的 `response.failed` 事件与 Anthropic 错误帧现按嵌套的错误码/消息分类（含限流与无效请求错误），非流式 Responses 流不完整时也不会再冷却账号。
-- 并发保存供应商设置不再丢失条目，被移除的模型会立即从展示目录投影中消失，整日可用且按星期限制的排程会把下次开放时间报告为本地零点。
-- 旧版 Qoder worker 的管理/配额响应有大小上限，Qoder 非流式 worker 响应超过 1 MiB 时不再被截断。
-- 为恢复流程加入代际保护，避免旧的恢复协程覆盖重新启用账号的运行状态。
-- 饱和池回归测试账号保持启用，避免 recovery 摘掉后把 CI 打成 no_accounts 而非容量 Retry-After。
-- WorkBuddy/Trae 的 Spec+Hooks prepare 接缝失败时失败闭合：已安装接缝返回 false 时不再回退到 legacy 变形（ModeV2 独占）。
-- OpenAI chat SSE：上游只给了 `finish_reason` 没有 `[DONE]`，且工具参数未完成（归一化只能凭空变成 `{}`）时，网关改为标记流不完整，不再伪造 `[DONE]`。参数完整的 tool_calls 仍会补终端帧。
-- Spec 协议矩阵测试：对照生产 RegisterProviders ID 与仅 Spec 壳（`openaicompat`）校验 LoadBuiltins。
-- 会话粘性在绑定供应商整组冷却或没有可用账号时会跨供应商逃逸（与并发打满一致），从而改试仍能服务该模型的其他供应商，而不是直接失败。
-- SSE heartbeat 提交后关闭流式 failover：客户端已收到 200 时 ChatStreamProxy 不再换号重试。Custom 的 `base_url` 拒绝云元数据 / 链路本地地址，仍允许管理员局域网网关，并在拨号时防 DNS 重绑定。
-- 早期提交 SSE heartbeat 之后，Anthropic 与 Responses 流式错误路径会分别补上 message_stop /
-- 流式 failover 在每次选号后会再次检查已提交的 SSE 响应头，heartbeat 刷新后会冻结路由提示，避免后续尝试套用其他账号身份。
-- FreeMilk OAuth 刷新现按账号 singleflight（兑换前重读仓储），避免并发刷新令牌冲突。
-- 流式中途失败现在会清除会话粘性绑定，下一轮会重新绑定账号，而不是对已冷却账号反复 PreferAccount。
-- 已通过心跳提交 SSE 响应头的 OpenAI 流，在结构化错误之后会补写 `data: [DONE]`，与中途失败路径一致，避免客户端悬挂等待终止帧。
-- 自定义用量脚本的 HTTPS 请求默认拒绝私网/元数据主机（及重定向到它们的情况），除非设置 `CLI2API_USAGE_FETCH_ALLOW_PRIVATE=1`；回环地址仍可用于本机计费接口。
-- 流式首字节 / 空闲 / 非流式总超时的账号跳转现在按 Classify 的 `Code` 消耗 `Timeout=4` KindBudget，而不再误用 `Unavailable=8`，避免单个请求在挂起座位上叠超过四次约 TTFB 等待。
-- 拒绝指向链路本地、组播、未指定地址或云元数据主机的 Trae `api_host` 覆盖；OAuth 与 GetUserInfo 回退到官方 AuthBase.
-- Trae CN 的流式与非流式聊天会在响应结束后从会话计费接口回填缺失或为 0 的缓存 token 计数（总耗时限制在 1 秒内，失败时保留原始用量），让 OpenAI Chat、Anthropic Messages、Responses 客户端和请求日志显示真实缓存命中；可设置 `CLI2API_TRAE_CACHE_ENRICH=0` 关闭。
-- 回填现在兼容带包装层、驼峰命名和数字字符串形式的计费响应，补齐 Solo 设备身份请求头，并输出限流脱敏诊断日志（失败原因、尝试次数、耗时、脱敏会话 ID、token 不匹配时的计数）以及低频成功日志；设置 `CLI2API_TRAE_CACHE_ENRICH_DEBUG=1` 可开启有上限的跳过原因调试日志。
-- 会话计费返回的是同一上游会话的累计值，因此回填现在维护有上限的进程内“账号/会话”累计快照，并用当前值相对上次值的增量校验 SSE 输入/输出与缓存计数；首次见到某个会话时会回退并记录基线，账单滞后或不一致会在现有 1 秒上限内重试并在失败后重对齐基线，同一会话的并发回填会安全跳过而不会错配用量。
-- 不匹配诊断现在会附带脱敏后的响应结构键名（顶层、会话记录、`extra_info`）、缓存 token 计数，以及单请求/增量模式与上次值/增量值，便于从日志确认累计计费口径；键名会清洗并限长，日志保持限流。
-- Trae、QwenWork、FreeMilk 聊天路径在 HTTP 401 后经 `singleFlightRefresh(force)` 重试一次（含对等短路径），避免可刷新会话在换票前被当成 `login_required` 冷却。
-- 为控制台 GitHub 发版检查与主机 updater 下载/健康检查 HTTP 客户端加上云 dial 护栏；发版列表停止跟随重定向，下载离开 api.github.com 时剥离 Authorization。
-- 为宿主机更新器下载回退客户端加上云 dial 钉选，并让更新代理客户端复用共享传输层且禁止重定向。
-- 更新器健康检查客户端不再钉选公网 IP，确保容器重建后回环健康检查成功；资源下载仍保留 dial 钉选。
-- 为 versionfeed npm 源客户端加上云 dial 钉选并禁止跟随重定向（kimi / WorkBuddy / OpenCode 注册点）。
-- 跨午夜可用时段的凌晨段归入开窗那天的星期（例如周五 22:00–周六 06:00 仍按周五判断）；未到开启时间的账号不再计入「需要关注」。
-- Codex 请求使用官方稳定版 CLI 身份 `codex_cli_rs/0.179.0`。
-- 保留 prompt 缓存用量读数与稳定的 OpenCode 会话，让长会话中的缓存命中统计与账号粘性不丢失。
-- 新增 GET /ready（检查 SQLite 与排空状态），GET /health 仅表示存活；SIGTERM 后按 CLI2API_SHUTDOWN_TIMEOUT（默认 5 分钟）排空在途流。
-- 入站请求体限制（原始字节与解压后字节）和共享出站 keep-alive 连接池支持环境变量配置；超限请求稳定返回 413。
-- 上游裸 4xx 归类为不可重试的无效请求，不再冷却账号；新增 X-CLI2API-Error-Source 与 W3C trace 贯穿（X-Trace-Id / traceparent）。
-- 容器时区默认 Asia/Shanghai，并补充 SSE 安全的 Nginx 反向代理示例。
-- 加固客户端提交的远程图片抓取（CodeArts 内联）：仅允许拨号公网地址，逐跳校验重定向与解析出的所有 IP（拨号时再次校验以防 DNS rebinding），并拒绝非图片响应；如需访问局域网/回环附件主机可设置 `CLI2API_IMAGE_FETCH_ALLOW_PRIVATE=1`。
-- 进一步约束自定义用量脚本：超限的用量响应直接拒绝而非截断，goja 运行时在既有超时中断之外新增调用栈深度上限。
-- 普通路由与聚合优先级路由的单请求穷举重试统一封顶 256 个账号，账号池再大也不会让一次请求无界遍历全部账号。
-- 上游首帧格式异常时，Qoder 流式响应不再返回空内容：首帧判定与转发对「哪些帧算有效内容」的口径已经一致。
-- Cosy body 为纯字符串而非 JSON 对象时，上游错误码与错误信息不再丢失，失败请求会给出真实原因而不是笼统报错。
-- Qoder 流式每帧开销更低：首帧判定只解码一次，工具标签恢复只遍历一次，请求体编码改为查表。
-- 等待上游首个事件期间，每个流式请求占用的读缓冲更小，公共转发链路的单请求内存下降。
-- 请求日志的时间窗口改为直接走 `(created_at, id)` 索引，不再用 `substr()` 全表扫描；账号的 provider/region 由每行相关子查询改为每条查询一次 JOIN；账号可用模型改为两条查询而不是每个账号一条；并删除三个不再被读取的请求日志索引以降低写入开销。
-- 控制台的可靠性设置现在真正作用到线上流量：重试预算与故障切换总时长与服务端共享，而不是只刷新控制台展示。控制台密钥轮换改为先重载 worker 再落库，重载失败不会再把人锁在门外。
-- 在 API Key 并发上限处被拒绝的请求会记录为错误，不再留下永久的 `started` 行；`/ready` 不再返回原始依赖错误文本；启动日志只打印密钥前缀。
-- Qoder 请求签名改为原地哈希请求体，不再每次尝试复制两遍整个负载。
-- 控制台标签页改用设计规范要求的 accent-soft 选中样式，不再是白色浮层指示块；账号列表会忽略过期的刷新响应。
-- Qoder 聊天不再每次尝试都重新解析钉选的 COSY 公钥，证书每个进程只解析一次。
-- 用量页只挂载一套行布局：在服务端 500 行上限下，桌面表格与移动卡片原本同时存在，分享条上移动一次鼠标就会重渲染上千行。
-- 供应商页刷新时保留已有表格，不再整页换成骨架屏；空状态也不再重复同一句话。
-- 账号页不再每次进入都强制向上游刷新所有账号的配额：只有从未上报过配额的账号会被刷新，其余依赖实时事件与单卡刷新保持最新。
-- 控制台卡片与字段恢复使用 HeroUI 文档规定的圆角（基准 8px、字段 12px），不再用本地覆盖产生 30px 卡片与 8px 字段；剩余内联 `rounded-md` 表面改为 rounded-lg 档位。
+- 控制台静态资源改为带校验与预压缩：带哈希的包长期 immutable 缓存，SPA 外壳每次导航都重新校验，gzip 让首次打开控制台从约 3 MB 降到约 0.9 MB。
+- OpenAI 流式转发不再对每个内容分片解码两次：只有确实可能带 `finish_reason` 或 `usage` 对象的帧才会走 JSON 解析。
+- 帧改为原地压缩，整条流复用一个输出缓冲区；201 个事件的流转发开销从 0.77 ms / 4484 次分配降到约 0.20 ms / 453 次分配。
+- 最后一个分片同时带 `finish_reason` 与 `usage` 时不再清空结束原因。此前缺少尾部 `[DONE]` 的完整回合会被当作 `upstream_stream_incomplete`（HTTP 502）返回给客户端，而不是正常结束。
+- 会话标识改为按需解析：不含任何会话别名的请求体不再被解码成 map，由请求头驱动的 Agent（Codex 等）因此省掉每次请求的整包解析。128 KB 请求体带会话头时耗时约 12 微秒，而不是约 311 微秒。
+- 已经合规的工具名不再每次请求都解码再编码；Anthropic thinking 清理器在请求体不含 thinking 块或签名字段时直接返回。
+- 每次请求的 reasoning 轨迹日志改为由 `CLI2API_REASONING_DEBUG` 显式开启。请求级别与实际下发级别已经记录在请求日志与控制台中，原来的两行 stderr 属于重复记账。
+- `/v1/models` 对非 GET 方法改为拒绝，而不是照样返回模型列表；所有 `405` 响应带上 `Allow` 头；未知的 `/v1/...` 路径返回 JSON 错误结构，而不是 SPA 的纯文本 `404 page not found`。
+- 请求日志的保留期清理改到独立 goroutine 执行。它原先共用一个「满了就丢弃」的写队列，繁忙时可能悄悄停止清理，让数据库无界增长。
+- 所有日志行在写入 stderr 之前也会先脱敏，与写入控制台日志环一致，因此出现在日志语句里的凭据不会再残留在容器日志中。
+- 配额冷却现在会触发所有 provider 的配额重新探测，而不再只有 Devin；被 429 停用的账号不会在整个冷却窗口内一直保留过期快照。
+- 控制台密钥改为写入数据目录下的 `admin-key.txt`（权限 0600），不再打印到日志。原来的日志只输出 8 位前缀，而环境变量又无法注入密钥，导致全新安装根本无法登录；密钥轮换后该文件会在下次启动时刷新。
 
 ## 0.8.18 - 2026-12-16
 
