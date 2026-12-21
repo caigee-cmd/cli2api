@@ -38,7 +38,8 @@ go test ./internal/adapters/workbuddy -bench=BenchmarkPrepareBody -benchmem -cou
 go test ./internal/adapters/kimi -bench=BenchmarkPrepareBodyKimi -benchmem -count=1
 go test ./internal/translate -bench='BenchmarkParse|BenchmarkContentSessionSeed|BenchmarkPrefixSessionSeed' -benchmem -count=1
 go test ./internal/executor -bench='BenchmarkSessionKeyFor|BenchmarkShardKeyFor' -benchmem -count=1
-go test ./internal/gateway -bench='Benchmark(RelayOpenAIStream|AnthropicStreamConversion)' -benchmem -count=1
+go test ./internal/gateway -bench='Benchmark(RelayOpenAIStream|AnthropicStreamConversion|ConversationID)' -benchmem -count=1
+go test ./internal/translate -bench='BenchmarkSanitizeChatToolNames' -benchmem -count=1
 
 # Reference numbers (windows/amd64, i5-12500, 2026-12-19 local run; re-measure after hot-path edits):
 #   BenchmarkPickRouteRoundRobin        ~25 µs/op   ~80 B      3 allocs
@@ -67,8 +68,11 @@ go test ./internal/gateway -bench='Benchmark(RelayOpenAIStream|AnthropicStreamCo
 #   BenchmarkSessionKeyForHeader        ~223 ns/op  176 B      3 allocs (header-only fast path)
 #   BenchmarkSessionKeyForContentSeed   ~2.2 µs/op  ~1.2 KB    12 allocs (content-derived key)
 #   BenchmarkShardKeyFor                ~1.6 µs/op  ~841 B     11 allocs
-#   BenchmarkRelayOpenAIStream          ~0.77 ms/op ~290 KB     4484 allocs (201 SSE events + usage + [DONE]; one decode + pooled buffer)
-#   BenchmarkAnthropicStreamConversion  ~0.70 ms/op ~341 KB     3540 allocs
+#   BenchmarkRelayOpenAIStream          ~0.26 ms/op ~104 MB/s   1059 allocs (201 SSE events + usage + [DONE]; byte-gated finish/usage decode, pooled buffer)
+#   BenchmarkAnthropicStreamConversion  ~0.70-0.83 ms/op ~341 KB 3540 allocs
+#   BenchmarkConversationIDFromRequestHeaderBigBody ~12 us/op  32 B     2 allocs (128 KB body + session header; body not decoded)
+#   BenchmarkConversationIDFromRequestBodyAlias     ~311 us/op 58 KB    29 allocs (same body, alias inside the payload)
+#   BenchmarkSanitizeChatToolNamesPortable40        ~360 us/op 129 KB 1822 allocs (decode only; portable names are not re-encoded)
 
 # Local pprof archive (gitignored): docs/PERF.md → artifacts/perf/
 # CLI2API_ENGINE is a no-op ModeV2 env: docs/MIGRATION.md
