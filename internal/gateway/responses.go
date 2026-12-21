@@ -23,6 +23,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
+	timing, r := ensureRequestTiming(r)
 	maxBody := h.maxInflatedBodyBytes()
 	bodyReader := decodeRequestBody(w, r, h.maxRequestBodyBytes(), maxBody)
 	defer bodyReader.Close()
@@ -61,6 +62,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	if compatErr == nil {
 		compatRequest = translated.Chat
 	}
+	timing.MarkParsed(time.Now().UTC())
 	execution, err := h.PrepareNativeResponsesExecution(r, native, compatRequest)
 	if err != nil {
 		writeCompatibilityOpenAIError(w, err)

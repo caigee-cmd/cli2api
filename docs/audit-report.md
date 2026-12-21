@@ -162,27 +162,31 @@ Anthropic Messages 入口为判断 rectifier 单独解码 `model`，随后又整
 
 验证：`TestParseMessagesEnvelopeCarriesWireAndSession` 与 `TestConversationIDFromMessagesMatchesLegacyParser` 覆盖 wire 字段、会话别名、metadata 和 header 优先级。
 
+### 2.18 网关自身耗时不可分段（可观测性，已修复）
+
+`request_logs` 只有 `ttfb_ms` / `latency_ms`，无法把入站体解析、路由准备和首个上游尝试分开；出现慢请求时只能看到总延迟，不能证明时间花在网关还是上游。
+
+修复：新增 migration `044_request_log_gateway_timing.sql` 的两个可空列 `parse_ms` / `upstream_start_ms`。gateway 在请求入口建立 request-local 计时样本，解析完成后标记一次；executor 在创建异步 request log 时写入解析耗时；recorder 只在首个 provider attempt 上计算 `started_at - request_open.started_at`，后续 failover 不会移动这个边界。统计接口新增 `gateway.parse_*` / `gateway.upstream_start_*` 的 avg、p50、p95，概览和日志详情直接显示；日志写入仍走原有异步队列。
+
+验证：`TestChatRequestLogsGatewayTiming` 覆盖真实网关到 recorder 的端到端链路；`TestRecorderPublishesFirstUpstreamStart` 覆盖首个 attempt 边界与 failover 不变性；`TestRequestLogGatewayTimingRoundTripAndStats` 覆盖 migration、读写与统计；`TestSampleTracksFirstMilestones` / `TestSampleRejectsBackwardsMilestones` 覆盖计时样本边界。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
-### 3.1 网关自身耗时没有分段（中）
-
-`request_logs` 有 `ttfb_ms` / `latency_ms`，但没有「入站解析完成」「上游开始发送」两个时刻，因此无法在控制台证明网关自身开销占比。补这一项需要新的 migration（追加列，不可改已发布 SQL）并同步 INSERT/UPDATE 与扫描路径，列入 `docs/refactoring-plan.md` R15。
-
-### 3.2 `checkin_records` 没有保留期（低）
+### 3.1 `checkin_records` 没有保留期（低）
 
 唯一不会被清理的日志表。审计快照中 422 行、每天约 19 行，一年约 7k 行，量级可忽略。补清理会删除操作历史，收益不足。
 
-### 3.3 `request_logs` 行数上限只统计“仍带明细”的行（低）
+### 3.2 `request_logs` 行数上限只统计“仍带明细”的行（低）
 
 `store.PurgeRequestLogs` 的 20,000 行上限基于 `detail_expired = 0`。流量高于上限时，最老的明细行会被整体删除（连同汇总列），实际明细窗口会短于 7 天。当前生产约 1,880 行/天，未触及上限。
 
 
-### 3.4 认证在“无密钥”时 fail-open（低，仅测试可触发）
+### 3.3 认证在“无密钥”时 fail-open（低，仅测试可触发）
 
 `auth.Verifier.Authenticate` 在 `consoleKey == "" && keys == nil` 时返回 `KindNone`，而 `Identity.Console()` 把 `KindNone` 视为 console。生产路径不可达（`control.EnsureProxyAPIKey` 总会生成并持久化密钥），因此本轮只记录不修改：直接改语义会与 `verifier_test.go` 的既有契约冲突，收益低于风险。
 
-### 3.5 生产把 3010 直接发布在 0.0.0.0（部署事实，非代码缺陷）
+### 3.4 生产把 3010 直接发布在 0.0.0.0（部署事实，非代码缺陷）
 
 容器把 `3010` 映射到 `0.0.0.0`，控制台由单个静态密钥保护，无速率限制。个人网关下可接受，但这与 `AGENTS.md` 的“不要把管理端口暴露到公网”不一致。部署脚本建议改为 `127.0.0.1:3010:3010` 加反代；本轮未改，因为会中断现有客户端的连接方式，属于需要操作者决策的变更。
 

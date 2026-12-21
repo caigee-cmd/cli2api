@@ -21,6 +21,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicError(w, http.StatusMethodNotAllowed, "invalid_request_error", "POST only")
 		return
 	}
+	timing, r := ensureRequestTiming(r)
 	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()
 	if body.err != nil {
@@ -70,6 +71,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	timing.MarkParsed(time.Now().UTC())
 	execution, err := h.PrepareCompatibilityExecution(r, request)
 	if err != nil {
 		writeAnthropicCompatibilityError(w, err)

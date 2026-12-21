@@ -47,6 +47,7 @@ const EMPTY_STATS: RequestStats = {
   window: { from: '', to: '', hours: 24 },
   totals: { requests: 0, ok: 0, incomplete: 0, error: 0, canceled: 0, streaming: 0, success_rate: 0 },
   latency: {},
+  gateway: {},
   tokens: { prompt: 0, completion: 0, cache_read: 0, total: 0 },
   status: [],
   errors: [],
@@ -468,6 +469,25 @@ export function OverviewPage() {
                   <div className="mono mt-1 text-body font-medium">{!stats ? <SkeletonBlock className="h-4 w-16" /> : value}</div>
                 </div>
               ))}
+            </div>
+            <div className="mt-4 border-t border-separator pt-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-1">
+                <div className="text-caption font-medium">{t('statsGatewayTiming')}</div>
+                <div className="text-caption text-muted">{t('statsGatewayTimingHint')}</div>
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4 sm:gap-3">
+                {[
+                  [`${t('statsGatewayParse')} ${t('statsLatencyP50')}`, formatLatency(traffic.gateway.parse_p50_ms)],
+                  [`${t('statsGatewayParse')} ${t('statsLatencyP95')}`, formatLatency(traffic.gateway.parse_p95_ms)],
+                  [`${t('statsGatewayUpstreamStart')} ${t('statsLatencyP50')}`, formatLatency(traffic.gateway.upstream_start_p50_ms)],
+                  [`${t('statsGatewayUpstreamStart')} ${t('statsLatencyP95')}`, formatLatency(traffic.gateway.upstream_start_p95_ms)],
+                ].map(([label, value]) => (
+                  <div key={String(label)}>
+                    <div className="text-caption text-muted">{label}</div>
+                    <div className="mono mt-1 text-body font-medium">{!stats ? <SkeletonBlock className="h-4 w-16" /> : value}</div>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         </Card>

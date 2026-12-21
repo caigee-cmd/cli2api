@@ -52,6 +52,8 @@ type RequestLog struct {
 	Credits            *float64   `json:"credits,omitempty"`
 	LatencyMs          *int       `json:"latency_ms,omitempty"`
 	TTFBMs             *int       `json:"ttfb_ms,omitempty"`
+	ParseMs            *int       `json:"parse_ms,omitempty"`
+	UpstreamStartMs    *int       `json:"upstream_start_ms,omitempty"`
 	ErrorKind          string     `json:"error_kind,omitempty"`
 	ErrorCode          string     `json:"error_code,omitempty"`
 	ErrorMessage       string     `json:"error_message,omitempty"`
@@ -108,6 +110,9 @@ type RequestAttempt struct {
 	PromptTokens     *int       `json:"prompt_tokens,omitempty"`
 	CompletionTokens *int       `json:"completion_tokens,omitempty"`
 	UsageSource      string     `json:"usage_source,omitempty"`
+	// UpstreamStartMs is transient telemetry inserted by the recorder. It moves
+	// the first attempt's receipt-to-upstream duration onto request_logs.
+	UpstreamStartMs *int `json:"-"`
 }
 
 type RequestLogFilter struct {
@@ -140,6 +145,7 @@ type RequestStats struct {
 	Window    RequestStatsWindow   `json:"window"`
 	Totals    RequestStatsTotals   `json:"totals"`
 	Latency   RequestStatsLatency  `json:"latency"`
+	Gateway   RequestStatsGateway  `json:"gateway"`
 	Tokens    RequestStatsTokens   `json:"tokens"`
 	Status    []RequestStatsBucket `json:"status"`
 	Errors    []RequestStatsBucket `json:"errors"`
@@ -177,6 +183,18 @@ type RequestStatsLatency struct {
 	P50Ms     *int `json:"p50_ms,omitempty"`
 	P95Ms     *int `json:"p95_ms,omitempty"`
 	TTFBAvgMs *int `json:"ttfb_avg_ms,omitempty"`
+}
+
+// RequestStatsGateway separates client-body parsing from pre-upstream routing
+// work. Both durations are measured from request receipt; values stay nil until
+// the corresponding milestone was observed.
+type RequestStatsGateway struct {
+	ParseAvgMs         *int `json:"parse_avg_ms,omitempty"`
+	ParseP50Ms         *int `json:"parse_p50_ms,omitempty"`
+	ParseP95Ms         *int `json:"parse_p95_ms,omitempty"`
+	UpstreamStartAvgMs *int `json:"upstream_start_avg_ms,omitempty"`
+	UpstreamStartP50Ms *int `json:"upstream_start_p50_ms,omitempty"`
+	UpstreamStartP95Ms *int `json:"upstream_start_p95_ms,omitempty"`
 }
 
 type RequestStatsTokens struct {

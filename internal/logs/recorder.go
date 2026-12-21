@@ -172,6 +172,9 @@ type OpenRequest struct {
 	// BoundAt is when BindAccount attached the pool slot (elapsed-in-cell).
 	// Zero while unbound; cleared on UnbindAccount.
 	BoundAt time.Time
+	// UpstreamAt is the first provider attempt observed for this request. It
+	// records receipt-to-upstream latency once; failovers do not move it.
+	UpstreamAt time.Time
 }
 
 type RequestRecorder struct {
@@ -517,6 +520,17 @@ func (r *RequestRecorder) trimOpenLocked() {
 }
 
 func (r *RequestRecorder) Attempt(attempt accounts.RequestAttempt) {
+	if r != nil && attempt.RequestID != "" && !attempt.StartedAt.IsZero() {
+		r.openMu.Lock()
+		if open := r.open[attempt.RequestID]; open != nil && open.UpstreamAt.IsZero() {
+			open.UpstreamAt = attempt.StartedAt.UTC()
+			if !open.StartedAt.IsZero() && !open.UpstreamAt.Before(open.StartedAt) {
+				ms := int(open.UpstreamAt.Sub(open.StartedAt).Milliseconds())
+				attempt.UpstreamStartMs = &ms
+			}
+		}
+		r.openMu.Unlock()
+	}
 	r.enqueue(func() {
 		if err := r.store.InsertRequestAttempt(context.Background(), attempt); err != nil {
 			logf("insert request attempt: %v", err)

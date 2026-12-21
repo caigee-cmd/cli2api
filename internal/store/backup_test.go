@@ -123,6 +123,7 @@ func TestPublishedMigrationsKeepOrderedFilenameAndSQLDigest(t *testing.T) {
 		{"041_account_available_schedule.sql", "707a9e41adc4526d9296b26772aae50104afe5b449fca03b27710d059e92ff30"},
 		{"042_request_logs_created_id.sql", "b7675a7820d3e845cda11338272d977de502f2251c5987a0f951177b7f2a8bc3"},
 		{"043_drop_unused_request_log_indexes.sql", "4a7a0e4164913055984bfca4bf94f8de682fcd70f71c87597433b299419701e1"},
+		{"044_request_log_gateway_timing.sql", "95c6ecc91a5415d0d79cc08eab6d7630e841156233708282e4fe0e5a64f6f7e1"},
 	}
 	if len(sqliteMigrations) != len(want) {
 		t.Fatalf("migration count = %d, want %d", len(sqliteMigrations), len(want))

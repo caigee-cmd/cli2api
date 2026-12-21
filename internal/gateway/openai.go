@@ -27,6 +27,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
+	timing, r := ensureRequestTiming(r)
 	var req translate.ChatRequest
 	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()
@@ -61,6 +62,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	timing.MarkParsed(time.Now().UTC())
 	execution, err := h.PrepareChatExecution(r, req)
 	if err != nil {
 		writeChatHTTPError(w, err)

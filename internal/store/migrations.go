@@ -333,6 +333,9 @@ CREATE INDEX IF NOT EXISTS request_logs_created_at_id ON request_logs(created_at
 DROP INDEX IF EXISTS request_logs_created_at;
 DROP INDEX IF EXISTS request_logs_provider;
 DROP INDEX IF EXISTS request_logs_routing;`},
+	{filename: "044_request_log_gateway_timing.sql", sql: `
+ALTER TABLE request_logs ADD COLUMN parse_ms INTEGER;
+ALTER TABLE request_logs ADD COLUMN upstream_start_ms INTEGER;`},
 }
 
 const schemaMigrationsDDL = `

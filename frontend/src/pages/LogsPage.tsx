@@ -1133,6 +1133,8 @@ export function LogsPage() {
                           />
                         ) : null}
                         <DetailField mono label={t('logsColTTFT')} value={formatLatency(selected.ttfb_ms)} />
+                        <DetailField mono label={t('logsGatewayParse')} value={formatLatency(selected.parse_ms)} />
+                        <DetailField mono label={t('logsGatewayUpstreamStart')} value={formatLatency(selected.upstream_start_ms)} />
                         <DetailField mono label={t('logsLatencyTotal')} value={formatLatency(selected.latency_ms)} />
                         <DetailField
                           mono

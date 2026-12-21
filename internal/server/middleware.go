@@ -3,8 +3,10 @@ package server
 import (
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/reqtiming"
 	"github.com/caigee-cmd/cli2api/internal/core/tracectx"
 	"github.com/caigee-cmd/cli2api/internal/endpoint"
 	appupdate "github.com/caigee-cmd/cli2api/internal/update"
@@ -13,6 +15,9 @@ import (
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, trace := tracectx.WithRequest(r.Context(), r.Header.Get("traceparent"))
+		if isGatewayTimingPath(r.URL.Path) {
+			ctx = reqtiming.With(ctx, reqtiming.New(time.Now().UTC()))
+		}
 		r = r.WithContext(ctx)
 		w.Header().Set("X-Trace-Id", trace.TraceID)
 		if isOpenAIEndpoint(r.URL.Path) {
@@ -28,6 +33,15 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.mux.ServeHTTP(w, r)
 	})
+}
+
+func isGatewayTimingPath(path string) bool {
+	switch path {
+	case endpoint.ChatCompletionsPath, endpoint.MessagesPath, endpoint.ResponsesPath, "/api/chat":
+		return true
+	default:
+		return false
+	}
 }
 
 func isOpenAIEndpoint(path string) bool {

@@ -7,16 +7,32 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/reqtiming"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 type chatHTTPError = executor.PrepareError
 
+// ensureRequestTiming reuses the sample created by server middleware so the
+// measurement includes auth and routing. Direct handler callers (including
+// focused tests) still get a request-local fallback.
+func ensureRequestTiming(r *http.Request) (*reqtiming.Sample, *http.Request) {
+	if r == nil {
+		return reqtiming.New(time.Now().UTC()), r
+	}
+	if timing := reqtiming.FromContext(r.Context()); timing != nil {
+		return timing, r
+	}
+	timing := reqtiming.New(time.Now().UTC())
+	return timing, r.WithContext(reqtiming.With(r.Context(), timing))
+}
+
 type Execution struct {
 	Context            context.Context
 	RequestID          string
 	Started            time.Time
+	Timing             *reqtiming.Sample
 	Request            translate.ChatRequest
 	NativeRequest      *translate.NativeResponsesRequest
 	UseNativeResponses bool
@@ -82,8 +98,14 @@ func (h *Handler) prepareExecution(r *http.Request, request translate.ChatReques
 	if h != nil {
 		aggregations = h.Aggregations
 	}
+	timing := reqtiming.FromContext(ctx)
+	var requestStarted time.Time
+	if timing != nil {
+		requestStarted = timing.ReceivedAt()
+	}
 	got, err := h.Executor.Prepare(executor.PrepareInput{
 		Context:       ctx,
+		Now:           requestStarted,
 		Request:       request,
 		NativeRequest: native,
 		Identity:      identity,
@@ -105,6 +127,7 @@ func (h *Handler) prepareExecution(r *http.Request, request translate.ChatReques
 		Context:       got.Context,
 		RequestID:     got.RequestID,
 		Started:       got.Started,
+		Timing:        timing,
 		Request:       got.Request,
 		NativeRequest: got.NativeRequest,
 		PublicModel:   got.PublicModel,

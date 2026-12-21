@@ -12,6 +12,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/reqtiming"
 	"github.com/caigee-cmd/cli2api/internal/core/route"
 	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -190,6 +191,10 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	}
 	// Pass-through: aggregation reasoning_effort is catalog advertisement only.
 	// Do not invent a level when the client sent none.
+	var parseMs *int
+	if timing := reqtiming.FromContext(in.Context); timing != nil {
+		parseMs = timing.ParseMilliseconds()
+	}
 	if in.Logs != nil {
 		in.Logs.Start(accounts.RequestLog{
 			ID:                  requestID,
@@ -202,6 +207,7 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 			MessageCount:        len(request.Messages),
 			EmptyMessageIndexes: translate.EmptyMessageIndexes(request.Messages),
 			MessageRoles:        translate.MessageRoles(request.Messages),
+			ParseMs:             parseMs,
 		})
 	}
 	effectiveAllow := in.Identity.AllowedProviders

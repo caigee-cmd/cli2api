@@ -32,7 +32,7 @@ last-updated: 2026-12-21
 | R12 | 安全策略单一入口 | 结构 | 未开始 |
 | R13 | 管理面版本化 | 结构 | 未开始 |
 | R14 | 配额窗口重置预测 | 调度 | 未开始（依赖上游信号） |
-| R15 | 网关自身耗时分段 | 可观测 | 未开始 |
+| R15 | 网关自身耗时分段 | 可观测 | 已完成 |
 | R16 | 转换流不再缓存整段回复 | 内存 | 已完成 |
 | R17 | 前端逐页视觉验收 | 前端 | 进行中 |
 | R18 | 全新安装拿不到控制台密钥 | 可用性 | 已完成 |
@@ -144,10 +144,13 @@ last-updated: 2026-12-21
 - **约束**：只在 provider 真实上报重置时间时参与排序；缺失就不发明（与 `AGENTS.md` 禁止发明能力/档位一致）。
 - **完成标准**：FEFO 在“剩余量相同”时能按重置时间打破平局，且无信号时不改变行为。
 
-## R15 网关自身耗时分段（未开始）
+## R15 网关自身耗时分段（已完成）
 
-- **方案**：新增 migration 追加“解析完成时刻”“上游开始发送时刻”列，把网关开销与上游耗时分开。
-- **约束**：`store/migrations.go` 只能追加新编号，已发布 SQL 字节不可改。
+- **问题**：请求日志只有总延迟和 TTFB，无法区分入站解析、路由准备与首个上游尝试的耗时。
+- **方案**：新增 migration `044_request_log_gateway_timing.sql` 追加可空列 `parse_ms` / `upstream_start_ms`；request-local `reqtiming.Sample` 记录请求接收、解析完成，recorder 在首个 provider attempt 上写入 `upstream_start_ms`，failover 不移动边界。
+- **兼容**：两个新列均可空，旧记录保持 NULL；`request_logs` 的异步写入队列和既有统计口径不变。
+- **可观测性**：`/api/logs/stats` 增加 `gateway.parse_{avg,p50,p95}_ms` 与 `gateway.upstream_start_{avg,p50,p95}_ms`，概览流量卡和日志详情显示分段值。
+- **验证**：`TestChatRequestLogsGatewayTiming`、`TestRecorderPublishesFirstUpstreamStart`、`TestRequestLogGatewayTimingRoundTripAndStats`、`TestSampleTracksFirstMilestones`、`TestSampleRejectsBackwardsMilestones`。
 - **完成标准**：控制台能显示网关自身耗时分布，且 `request_logs` 写入仍异步。
 
 ## R16 转换流不再缓存整段回复（已完成）

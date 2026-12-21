@@ -303,6 +303,9 @@ func newHeartbeatFollowupHandler(t *testing.T, upstreamURL string, recorder *app
 	pool.Upsert(executor.Item{ID: "acct", URL: upstreamURL, Provider: "qoder", Region: "global", Runtime: "child_process"})
 	exec := executor.NewChatExecutor(pool, "")
 	exec.HTTPClient = &http.Client{Timeout: 10 * time.Second}
+	if recorder != nil {
+		exec.OnAttempt = recorder.Attempt
+	}
 	handler := &Handler{Executor: exec, Pool: pool, Recorder: recorder}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", handler.HandleChatCompletions)

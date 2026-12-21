@@ -37,7 +37,7 @@ cmd/server
         ├── internal/runtime  账号生命周期、Qoder worker、刷新与维护循环
         ├── internal/executor 选号、请求准备、分类、冷却与 failover
         ├── internal/adapters Spec+Hooks 装配、RegisterProviders
-        ├── internal/core     入站 IR/codec、engine、policy、route、stream、transport、tracectx
+        ├── internal/core     入站 IR/codec、engine、policy、route、stream、transport、tracectx、reqtiming
         ├── internal/translate 入站解析与公共协议转换
         ├── internal/store    SQLite、迁移、持久化请求记录
         ├── internal/providers provider 注册、协议客户端、adapter 实现
