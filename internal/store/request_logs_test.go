@@ -363,7 +363,7 @@ func TestRequestLogsPaginationAndTimeFilter(t *testing.T) {
 	}
 }
 
-func TestRequestLogsCapPurgeKeepsNewest(t *testing.T) {
+func TestRequestLogsCapExpiresOldestDetailAndKeepsTotals(t *testing.T) {
 	ctx := context.Background()
 	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
 	if err != nil {
@@ -372,23 +372,96 @@ func TestRequestLogsCapPurgeKeepsNewest(t *testing.T) {
 	defer store.Close()
 
 	base := time.Now().UTC()
-	for i := 0; i < 5; i++ {
-		if err := store.InsertRequestLog(ctx, accounts.RequestLog{
-			ID: accounts.NewRequestID(), CreatedAt: base.Add(time.Duration(i) * time.Second),
-			Status: accounts.RequestStatusOK, RequestedModel: "m",
-		}); err != nil {
-			t.Fatal(err)
-		}
+	ids := []string{"req_cap_0", "req_cap_1", "req_cap_2", "req_cap_3", "req_cap_4"}
+	for i, id := range ids {
+		seedExpiringLog(t, store, id, base.Add(time.Duration(i)*time.Second), float64(i+1))
 	}
-	if _, err := store.PurgeRequestLogs(ctx, 30*24*time.Hour, 3); err != nil {
+	from, to := base.Add(-time.Minute), base.Add(time.Minute)
+	before, err := store.SummarizeRequestLogs(ctx, from, to)
+	if err != nil {
 		t.Fatal(err)
+	}
+	beforeCosts, err := store.SummarizeModelCosts(ctx, from, to, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeUsage, err := store.SummarizeRequestUsage(ctx, from, to, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if affected, err := store.PurgeRequestLogs(ctx, 30*24*time.Hour, 3); err != nil || affected != 2 {
+		t.Fatalf("purge affected=%d err=%v, want 2 expired rows", affected, err)
 	}
 	list, err := store.ListRequestLogs(ctx, accounts.RequestLogFilter{Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if list.Total != 3 {
-		t.Fatalf("expected 3 rows after cap purge, got %d", list.Total)
+	if list.Total != 5 {
+		t.Fatalf("detail cap must keep totals, got %d rows", list.Total)
+	}
+
+	rows, err := store.DB().QueryContext(ctx, `SELECT detail_expired FROM request_logs ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var flags []bool
+	for rows.Next() {
+		var expired bool
+		if err := rows.Scan(&expired); err != nil {
+			t.Fatal(err)
+		}
+		flags = append(flags, expired)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(flags) != 5 {
+		t.Fatalf("detail flags = %v, want 5 rows", flags)
+	}
+	for i, expired := range flags {
+		wantExpired := i < 2
+		if expired != wantExpired {
+			t.Fatalf("row %d detail_expired=%v, want %v (flags=%v)", i, expired, wantExpired, flags)
+		}
+	}
+	for i, id := range ids {
+		wantChildren := 1
+		if i < 2 {
+			wantChildren = 0
+		}
+		for _, table := range requestLogChildTables {
+			if got := countRows(t, store, `SELECT COUNT(*) FROM `+table+` WHERE request_id = ?`, id); got != wantChildren {
+				t.Fatalf("%s child rows for %s = %d, want %d", table, id, got, wantChildren)
+			}
+		}
+	}
+
+	after, err := store.SummarizeRequestLogs(ctx, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Totals.Requests != before.Totals.Requests || after.Totals.Credits != before.Totals.Credits || after.Tokens != before.Tokens {
+		t.Fatalf("detail cap changed totals: before=%+v/%+v after=%+v/%+v", before.Totals, before.Tokens, after.Totals, after.Tokens)
+	}
+	afterCosts, err := store.SummarizeModelCosts(ctx, from, to, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterCosts) != len(beforeCosts) {
+		t.Fatalf("cost rows = %d, want %d", len(afterCosts), len(beforeCosts))
+	}
+	for i := range beforeCosts {
+		if afterCosts[i].Credits != beforeCosts[i].Credits || afterCosts[i].Usage != beforeCosts[i].Usage {
+			t.Fatalf("cost row %d changed: before=%+v after=%+v", i, beforeCosts[i], afterCosts[i])
+		}
+	}
+	afterUsage, err := store.SummarizeRequestUsage(ctx, from, to, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterUsage.Totals.Credits != beforeUsage.Totals.Credits || afterUsage.Totals.TotalTokens != beforeUsage.Totals.TotalTokens {
+		t.Fatalf("usage totals changed: before=%+v after=%+v", beforeUsage.Totals, afterUsage.Totals)
 	}
 }
 

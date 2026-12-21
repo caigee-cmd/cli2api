@@ -683,11 +683,25 @@ func (s *Store) ExpireRequestLogDetail(ctx context.Context, olderThan time.Durat
 	}
 	defer tx.Rollback()
 
+	expired, err := expireRequestLogDetailWhere(ctx, tx, "created_at < ?", cutoff)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit request log detail expiry: %w", err)
+	}
+	return expired, nil
+}
+
+// expireRequestLogDetailWhere atomically removes the child rows and clears the
+// detail-only columns for the selected live-detail logs. Totals stay on the
+// request_logs row so usage and cost aggregates remain exact.
+func expireRequestLogDetailWhere(ctx context.Context, tx *sql.Tx, where string, args ...any) (int64, error) {
 	for _, table := range requestLogChildTables {
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM `+table+` WHERE request_id IN (
-  SELECT id FROM request_logs WHERE detail_expired = 0 AND created_at < ?
-)`, cutoff); err != nil {
+  SELECT id FROM request_logs WHERE detail_expired = 0 AND `+where+`
+)`, args...); err != nil {
 			return 0, fmt.Errorf("expire %s detail: %w", table, err)
 		}
 	}
@@ -709,14 +723,11 @@ UPDATE request_logs SET
   resolved_reasoning = '',
   routing = '',
   finished_at = NULL
-WHERE detail_expired = 0 AND created_at < ?`, cutoff)
+WHERE detail_expired = 0 AND `+where, args...)
 	if err != nil {
 		return 0, fmt.Errorf("blank request log detail: %w", err)
 	}
 	expired, _ := result.RowsAffected()
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit request log detail expiry: %w", err)
-	}
 	return expired, nil
 }
 
@@ -752,6 +763,10 @@ WHERE detail_expired = 0
 	return reconciled, nil
 }
 
+// PurgeRequestLogs deletes rows outside the totals-retention window and reduces
+// the oldest excess detail rows to totals. The returned count is the number of
+// request rows changed by either operation; age-based deletion still keeps the
+// totals table bounded by time, while the row cap only bounds expensive detail.
 func (s *Store) PurgeRequestLogs(ctx context.Context, olderThan time.Duration, maxRows int) (int64, error) {
 	if olderThan <= 0 {
 		olderThan = 7 * 24 * time.Hour
@@ -778,13 +793,13 @@ func (s *Store) PurgeRequestLogs(ctx context.Context, olderThan time.Duration, m
 	}
 	if total > maxRows {
 		overflow := total - maxRows
-		extra, err := purgeRequestLogsWhere(ctx, tx, `id IN (
+		expired, err := expireRequestLogDetailWhere(ctx, tx, `id IN (
   SELECT id FROM request_logs WHERE detail_expired = 0 ORDER BY created_at ASC, id ASC LIMIT ?
 )`, overflow)
 		if err != nil {
-			return deleted, fmt.Errorf("purge excess request logs: %w", err)
+			return deleted, fmt.Errorf("expire excess request log detail: %w", err)
 		}
-		deleted += extra
+		deleted += expired
 	}
 	if err := tx.Commit(); err != nil {
 		return deleted, fmt.Errorf("commit request log purge: %w", err)

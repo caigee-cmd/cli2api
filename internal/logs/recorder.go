@@ -90,6 +90,9 @@ type RequestPersister interface {
 	InsertRequestAttempt(ctx context.Context, attempt accounts.RequestAttempt) error
 	InsertRequestStreamDiagnostic(ctx context.Context, diagnostic accounts.RequestStreamDiagnostic) error
 	InsertRequestUsageDetail(ctx context.Context, detail accounts.RequestUsageDetail) error
+	// PurgeRequestLogs deletes rows outside the totals-retention window and
+	// reduces excess live-detail rows to totals. It returns the number of rows
+	// deleted or expired.
 	PurgeRequestLogs(ctx context.Context, olderThan time.Duration, maxRows int) (int64, error)
 	// ExpireRequestLogDetail clears the child rows and the detail-only columns
 	// of logs older than the detail window, keeping every column the usage
@@ -597,10 +600,11 @@ func (r *RequestRecorder) purgeOnce() {
 	// caps. A row whose detail is already gone counts against the totals
 	// cap, not the detail cap, so the caps do not fight each other.
 	keep := time.Duration(TotalsRetentionDays()) * 24 * time.Hour
-	if deleted, err := r.store.PurgeRequestLogs(ctx, keep, MaxLogRows()); err != nil {
+	if affected, err := r.store.PurgeRequestLogs(ctx, keep, MaxLogRows()); err != nil {
 		logf("purge request logs: %v", err)
-	} else if deleted > 0 {
+	} else if affected > 0 {
 		changed = true
+		logf("purged or expired %d request log rows", affected)
 	}
 	if !changed {
 		return
