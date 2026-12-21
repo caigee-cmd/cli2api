@@ -1,5 +1,6 @@
 import { FilterToggle } from '@/components/ui/FilterToggle'
-import { TimeRangePicker, defaultRangeValue, type DateRangeValue } from '@/components/ui/TimeRangePicker'
+import { TimeRangePicker } from '@/components/ui/TimeRangePicker'
+import { defaultRangeValue, type DateRangeValue } from '@/components/ui/timeRange'
 import { STATS_WINDOW_LABEL, type StatsWindow } from '@/lib/statsWindow'
 
 /**

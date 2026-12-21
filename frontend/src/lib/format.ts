@@ -6,6 +6,13 @@ export function formatCompact(value: number) {
   return String(Math.round(value))
 }
 
+export function formatTokens(value?: number) {
+  if (!value) return '—'
+  if (value >= 1_000_000) return `${(value / 1_000_000).toString().replace(/\.0$/, '')}M`
+  if (value >= 1000) return `${Math.round(value / 1000)}k`
+  return String(value)
+}
+
 export function formatLatency(ms: number | null | undefined) {
   if (ms == null || !Number.isFinite(ms)) return '—'
   if (ms >= 1000) return `${trimFixed(ms / 1000)}s`

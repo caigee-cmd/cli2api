@@ -3,10 +3,10 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { AppLayout } from '@/components/layout/AppLayout'
 import { RequireAuth } from '@/components/RequireAuth'
 import { RouteFallback } from '@/components/ui/RouteFallback'
-import { ApiKeyProvider } from '@/hooks/useApiKey'
-import { I18nProvider } from '@/hooks/useI18n'
-import { OverviewProvider } from '@/hooks/useOverview'
-import { ThemeProvider } from '@/hooks/useTheme'
+import { ApiKeyProvider } from '@/hooks/ApiKeyProvider'
+import { I18nProvider } from '@/hooks/I18nProvider'
+import { OverviewProvider } from '@/hooks/OverviewProvider'
+import { ThemeProvider } from '@/hooks/ThemeProvider'
 
 
 const LoginPage = lazy(() => import('@/pages/LoginPage').then((module) => ({ default: module.LoginPage })))

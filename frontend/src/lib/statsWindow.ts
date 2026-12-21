@@ -1,4 +1,4 @@
-import { dateValueToISO, type DateRangeValue } from '@/components/ui/TimeRangePicker'
+import { dateValueToISO, type DateRangeValue } from '@/components/ui/timeRange'
 
 export type StatsWindow = 'today' | '1' | '24' | '168' | '720' | 'custom'
 

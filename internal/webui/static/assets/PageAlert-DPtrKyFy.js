@@ -1,0 +1,1 @@
+import{Ar as e,b as t}from"./heroui-core-CUrsnVhH.js";var n=e();function r({status:e=`danger`,title:r,description:i}){return(0,n.jsxs)(t,{status:e,children:[(0,n.jsx)(t.Indicator,{}),(0,n.jsxs)(t.Content,{children:[(0,n.jsx)(t.Title,{children:r}),i?(0,n.jsx)(t.Description,{children:i}):null]})]})}export{r as t};

@@ -4,7 +4,7 @@ import { AppHeader } from './AppHeader'
 import { AppSidebar } from './AppSidebar'
 import { RouteFallback } from '@/components/ui/RouteFallback'
 import { useI18n } from '@/hooks/useI18n'
-import { SystemUpdateProvider } from '@/hooks/useSystemUpdate'
+import { SystemUpdateProvider } from '@/hooks/SystemUpdateProvider'
 import { Toaster } from '@/components/motion/Toaster'
 
 const routeKey: Record<string, string> = {

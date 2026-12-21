@@ -2,7 +2,7 @@ import { Chip, Modal } from '@heroui/react'
 import { X } from '@phosphor-icons/react'
 import type { ReactNode } from 'react'
 import type { ModelInfo } from '@/api/types'
-import { modelIsFree } from '@/lib/format'
+import { formatTokens, modelIsFree } from '@/lib/format'
 import { accountProviderLabel, tieredTraeCaps } from '@/lib/provider'
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
@@ -11,13 +11,6 @@ type Props = {
   model: ModelInfo | null
   t: Translate
   onClose: () => void
-}
-
-function formatTokens(value?: number) {
-  if (!value) return '—'
-  if (value >= 1_000_000) return `${(value / 1_000_000).toString().replace(/\.0$/, '')}M`
-  if (value >= 1000) return `${Math.round(value / 1000)}k`
-  return String(value)
 }
 
 function DetailRow({ label, value }: { label: string; value: ReactNode }) {
@@ -108,5 +101,3 @@ export function ModelDetailsModal({ model, t, onClose }: Props) {
     </Modal.Root>
   )
 }
-
-export { formatTokens }

@@ -11,13 +11,10 @@ import { FilterToggle } from '@/components/ui/FilterToggle'
 import { FormRow } from '@/components/ui/FormRow'
 import { OptionTiles } from '@/components/ui/OptionTiles'
 import { ProviderTileWall, ProviderTileWallSkeleton } from '@/components/account/ProviderTileWall'
-import { UsageQueryFields, emptyUsageQuery, usageQueryPayload } from '@/components/account/UsageQueryFields'
-import {
-  AvailabilityScheduleFields,
-  emptyAvailabilitySchedule,
-  schedulePayload,
-  type AvailabilityScheduleDraft,
-} from '@/components/account/AvailabilityScheduleFields'
+import { UsageQueryFields } from '@/components/account/UsageQueryFields'
+import { emptyUsageQuery, usageQueryPayload } from '@/components/account/usageQuery'
+import { AvailabilityScheduleFields } from '@/components/account/AvailabilityScheduleFields'
+import { emptyAvailabilitySchedule, schedulePayload, type AvailabilityScheduleDraft } from '@/components/account/availabilitySchedule'
 import { useI18n } from '@/hooks/useI18n'
 import {
   createAccount,

@@ -21,7 +21,7 @@ import { TrafficChartEmpty } from '@/components/overview/TrafficChartEmpty'
 const TrafficChart = lazy(() => import('@/components/overview/TrafficChart').then((mod) => ({ default: mod.TrafficChart })))
 import { StatsWindowControls } from '@/components/overview/StatsWindowControls'
 import { STATS_WINDOW_LABEL, statsQuery, type StatsWindow } from '@/lib/statsWindow'
-import type { DateRangeValue } from '@/components/ui/TimeRangePicker'
+import type { DateRangeValue } from '@/components/ui/timeRange'
 import { PageAlert } from '@/components/ui/PageAlert'
 import { OverviewPageSkeleton, RankListSkeleton, SkeletonBlock, TrafficChartSkeleton } from '@/components/ui/PageSkeletons'
 import { useI18n } from '@/hooks/useI18n'

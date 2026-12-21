@@ -3,14 +3,10 @@ import { Alert, Button, Chip, Form, Input, Modal, NumberField } from '@heroui/re
 import { X } from '@phosphor-icons/react'
 import { fetchUsageQuery, saveUsageQuery } from '@/api/overview'
 import { ProviderMark } from '@/components/ProviderMark'
-import { UsageQueryFields, emptyUsageQuery, usageQueryPayload } from '@/components/account/UsageQueryFields'
-import {
-  AvailabilityScheduleFields,
-  draftFromAccount,
-  schedulePayload,
-  validateSchedule,
-  type AvailabilityScheduleDraft,
-} from '@/components/account/AvailabilityScheduleFields'
+import { UsageQueryFields } from '@/components/account/UsageQueryFields'
+import { emptyUsageQuery, usageQueryPayload } from '@/components/account/usageQuery'
+import { AvailabilityScheduleFields } from '@/components/account/AvailabilityScheduleFields'
+import { draftFromAccount, schedulePayload, validateSchedule, type AvailabilityScheduleDraft } from '@/components/account/availabilitySchedule'
 import { FormRow } from '@/components/ui/FormRow'
 import { CompactSwitch } from '@/components/ui/CompactSwitch'
 import type { AccountRow } from '@/lib/account'
