@@ -1679,10 +1679,14 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 		// name must not invent an account-wide park. Decide/coolScopeFor already
 		// treat that as CoolScopeNone; MarkClassified must match so only auth,
 		// quota, and not_ready can take the whole account offline.
-		skipCooldownClock := !accountWide && model == ""
+		//
+		// A rejected request body is the caller's fault, so it writes no clock
+		// of either scope even when a caller attaches a cooldown hint: the
+		// account and the model both stay healthy for the next request.
+		skipCooldownClock := (!accountWide && model == "") || c.Kind == KindInvalidRequest
 		// Invalid client requests must not demote seats in adaptive routing;
 		// ObserveStreamFailure already skips them — keep MarkClassified aligned.
-		if c.Kind != KindInvalidRequest && !skipCooldownClock {
+		if !skipCooldownClock {
 			p.recordAdaptiveFailureLocked(id, model)
 		}
 		var prevKind string
