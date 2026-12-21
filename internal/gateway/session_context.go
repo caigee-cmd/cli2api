@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 type conversationContextKey struct{}
@@ -119,13 +121,8 @@ func bodyMayCarrySessionID(body []byte) bool {
 // alias are parsed, so Codex and other header-driven clients skip a full-body
 // map decode of a multi-hundred-kilobyte request.
 func conversationIDFromRequest(r *http.Request, body []byte) string {
-	if r != nil {
-		if id := cleanID(r.Header.Get("X-CLI2API-Session")); id != "" {
-			return id
-		}
-		if id := cleanID(r.Header.Get("X-Claude-Code-Session-Id")); id != "" {
-			return id
-		}
+	if id := explicitConversationHeaderID(r); id != "" {
+		return id
 	}
 	oversized := len(body) > 64<<20
 	var top map[string]json.RawMessage
@@ -135,17 +132,8 @@ func conversationIDFromRequest(r *http.Request, body []byte) string {
 	if id := claudeCodeMetadataSessionID(top); id != "" {
 		return id
 	}
-	if r != nil {
-		for _, name := range sessionHeaderNames {
-			if id := cleanID(r.Header.Get(name)); id != "" {
-				return id
-			}
-		}
-		for _, name := range conversationHeaders {
-			if id := cleanID(r.Header.Get(name)); id != "" {
-				return id
-			}
-		}
+	if id := genericConversationHeaderID(r); id != "" {
+		return id
 	}
 	if top == nil {
 		if oversized || !bodyMayCarrySessionID(body) {
@@ -153,21 +141,84 @@ func conversationIDFromRequest(r *http.Request, body []byte) string {
 		}
 		_ = json.Unmarshal(body, &top)
 	}
+	return conversationIDFromMap(top)
+}
+
+// conversationIDFromMessages uses the aliases decoded by ParseMessagesEnvelope,
+// so the Anthropic path does not decode the whole body a second time merely to
+// recover session affinity.
+func conversationIDFromMessages(r *http.Request, hints *translate.MessagesSessionHints) string {
+	if id := explicitConversationHeaderID(r); id != "" {
+		return id
+	}
+	if hints != nil {
+		if id := claudeCodeMetadataRawSessionID(hints.Metadata); id != "" {
+			return id
+		}
+	}
+	if id := genericConversationHeaderID(r); id != "" {
+		return id
+	}
+	if hints == nil {
+		return ""
+	}
+	if id := conversationRawID(hints.Conversation); id != "" {
+		return id
+	}
+	for _, candidate := range []string{
+		hints.SessionID, hints.SessionIDCamel, hints.SessionIDDash,
+		hints.PromptCacheKey, hints.PromptCacheCamel,
+		hints.ConversationID, hints.ConversationCamel, hints.ConversationDash,
+		hints.ThreadID, hints.ThreadIDCamel,
+		hints.TaskID, hints.TaskIDCamel,
+		hints.ChatID, hints.ChatIDCamel,
+		hints.Session,
+	} {
+		if id := cleanID(candidate); id != "" {
+			return id
+		}
+	}
+	for _, raw := range []json.RawMessage{hints.Metadata, hints.Meta, hints.Context} {
+		if id := nestedSessionAliasesID(raw); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func explicitConversationHeaderID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if id := cleanID(r.Header.Get("X-CLI2API-Session")); id != "" {
+		return id
+	}
+	return cleanID(r.Header.Get("X-Claude-Code-Session-Id"))
+}
+
+func genericConversationHeaderID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	for _, name := range sessionHeaderNames {
+		if id := cleanID(r.Header.Get(name)); id != "" {
+			return id
+		}
+	}
+	for _, name := range conversationHeaders {
+		if id := cleanID(r.Header.Get(name)); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func conversationIDFromMap(top map[string]json.RawMessage) string {
 	if top == nil {
 		return ""
 	}
-	if raw, ok := top["conversation"]; ok {
-		if id, ok := stringField(raw); ok {
-			return id
-		}
-		var conversation struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(raw, &conversation) == nil {
-			if id := cleanID(conversation.ID); id != "" {
-				return id
-			}
-		}
+	if id := conversationRawID(top["conversation"]); id != "" {
+		return id
 	}
 	for _, key := range conversationBodyKeys {
 		if id, ok := stringField(top[key]); ok {
@@ -175,14 +226,34 @@ func conversationIDFromRequest(r *http.Request, body []byte) string {
 		}
 	}
 	for _, metaKey := range []string{"metadata", "meta", "context"} {
-		var meta map[string]json.RawMessage
-		if json.Unmarshal(top[metaKey], &meta) != nil {
-			continue
+		if id := nestedSessionAliasesID(top[metaKey]); id != "" {
+			return id
 		}
-		for _, key := range conversationBodyKeys {
-			if id, ok := stringField(meta[key]); ok {
-				return id
-			}
+	}
+	return ""
+}
+
+func conversationRawID(raw json.RawMessage) string {
+	if id, ok := stringField(raw); ok {
+		return id
+	}
+	var conversation struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &conversation) == nil {
+		return cleanID(conversation.ID)
+	}
+	return ""
+}
+
+func nestedSessionAliasesID(raw json.RawMessage) string {
+	var values map[string]json.RawMessage
+	if json.Unmarshal(raw, &values) != nil {
+		return ""
+	}
+	for _, key := range conversationBodyKeys {
+		if id, ok := stringField(values[key]); ok {
+			return id
 		}
 	}
 	return ""
@@ -197,8 +268,11 @@ func claudeCodeMetadataSessionID(top map[string]json.RawMessage) string {
 	if top == nil {
 		return ""
 	}
-	rawMeta, ok := top["metadata"]
-	if !ok || len(rawMeta) == 0 {
+	return claudeCodeMetadataRawSessionID(top["metadata"])
+}
+
+func claudeCodeMetadataRawSessionID(rawMeta json.RawMessage) string {
+	if len(rawMeta) == 0 {
 		return ""
 	}
 	var meta map[string]json.RawMessage

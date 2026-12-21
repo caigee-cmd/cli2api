@@ -21,7 +21,6 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicError(w, http.StatusMethodNotAllowed, "invalid_request_error", "POST only")
 		return
 	}
-	var source translate.AnthropicMessagesRequest
 	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()
 	if body.err != nil {
@@ -37,9 +36,16 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", readErr.Error())
 		return
 	}
+	envelope, err := translate.ParseMessagesEnvelope(rawBody)
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	source := envelope.Request
+	sessionHints := envelope.Session
 	rectified := rawBody
 	var rectify translate.RectifyResult
-	if thinkingRectifierOn() && shouldRectifyAnthropicRequest(rawBody) {
+	if thinkingRectifierOn() && shouldRectifyAnthropicModel(source.Model) {
 		var rectifyErr error
 		rectified, rectify, rectifyErr = translate.RectifyAnthropicRequest(rawBody)
 		if rectifyErr != nil {
@@ -48,15 +54,15 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		}
 		if rectify.Applied {
 			w.Header().Set("X-CLI2API-Rectified", rectifySummary(rectify))
+			envelope, err = translate.ParseMessagesEnvelope(rectified)
+			if err != nil {
+				writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+				return
+			}
+			source = envelope.Request
 		}
 	}
-	var err error
-	source, err = translate.ParseMessages(rectified)
-	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return
-	}
-	if id := conversationIDFromRequest(r, rawBody); id != "" {
+	if id := conversationIDFromMessages(r, &sessionHints); id != "" {
 		r = r.WithContext(WithConversationID(r.Context(), id))
 	}
 	request, err := translate.TranslateAnthropicMessages(source)
@@ -255,14 +261,8 @@ func anthropicErrorType(kind string) string {
 // OpenAI-compatible upstreams. Providers with signed/encrypted reasoning
 // envelopes (Codex, Kiro, Muse/Meta) need those blocks preserved for replay,
 // so the gateway must not strip them before the adapter sees the request.
-func shouldRectifyAnthropicRequest(raw []byte) bool {
-	var body struct {
-		Model string `json:"model"`
-	}
-	if json.Unmarshal(raw, &body) != nil {
-		return true
-	}
-	switch executor.ProviderPrefix(body.Model) {
+func shouldRectifyAnthropicModel(model string) bool {
+	switch executor.ProviderPrefix(model) {
 	case "codex", "kiro", "meta", "muse":
 		return false
 	default:

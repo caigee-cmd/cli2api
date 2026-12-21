@@ -117,16 +117,14 @@ func TestNativeChatUsageReadsProviderCacheAliases(t *testing.T) {
 	}
 }
 
-func TestShouldRectifyAnthropicRequest(t *testing.T) {
+func TestShouldRectifyAnthropicModel(t *testing.T) {
 	for _, model := range []string{"codex/gpt-5", "kiro/claude", "meta/llama", "muse/llama"} {
-		raw := []byte(`{"model":"` + model + `"}`)
-		if shouldRectifyAnthropicRequest(raw) {
+		if shouldRectifyAnthropicModel(model) {
 			t.Fatalf("%s must preserve encrypted reasoning envelopes", model)
 		}
 	}
 	for _, model := range []string{"glm-5.2", "qoder/glm-5.2", ""} {
-		raw := []byte(`{"model":"` + model + `"}`)
-		if !shouldRectifyAnthropicRequest(raw) {
+		if !shouldRectifyAnthropicModel(model) {
 			t.Fatalf("%s should use the legacy rectifier", model)
 		}
 	}

@@ -3,6 +3,8 @@ package gateway
 import (
 	"net/http/httptest"
 	"testing"
+
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 func TestConversationIDFromHeaderAliases(t *testing.T) {
@@ -123,5 +125,42 @@ func TestConversationIDHarnessPrecedence(t *testing.T) {
 	// prompt_cache_key (Codex body) beats legacy conversation ids.
 	if got := conversationIDFromRequest(httptest.NewRequest("POST", "/v1/responses", nil), []byte(`{"prompt_cache_key":"pck-wins","conversation_id":"legacy"}`)); got != "pck-wins" {
 		t.Fatalf("prompt_cache_key precedence = %q", got)
+	}
+}
+
+func TestConversationIDFromMessagesMatchesLegacyParser(t *testing.T) {
+	bodies := []string{
+		`{"model":"m","messages":[],"session_id":"session-top"}`,
+		`{"model":"m","messages":[],"prompt_cache_key":"pck-wins","conversation_id":"legacy"}`,
+		`{"model":"m","messages":[],"conversation":{"id":"conversation-object"}}`,
+		`{"model":"m","messages":[],"metadata":{"session_id":"metadata-session"}}`,
+		`{"model":"m","messages":[],"meta":{"conversationId":"meta-session"}}`,
+		`{"model":"m","messages":[],"context":{"sessionId":"context-session"}}`,
+		`{"model":"m","messages":[],"metadata":{"user_id":"{\"session_id\":\"claude-json\"}"}}`,
+		`{"model":"m","messages":[]}`,
+	}
+	headers := []map[string]string{
+		nil,
+		{"Session-Id": "codex-header"},
+		{"X-Claude-Code-Session-Id": "claude-header"},
+		{"X-Claude-Code-Session-Id": "claude-header", "Session-Id": "codex-header"},
+		{"X-CLI2API-Session": "explicit-header", "X-Claude-Code-Session-Id": "claude-header"},
+	}
+	for _, body := range bodies {
+		envelope, err := translate.ParseMessagesEnvelope([]byte(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, headerSet := range headers {
+			req := httptest.NewRequest("POST", "/v1/messages", nil)
+			for name, value := range headerSet {
+				req.Header.Set(name, value)
+			}
+			want := conversationIDFromRequest(req, []byte(body))
+			got := conversationIDFromMessages(req, &envelope.Session)
+			if got != want {
+				t.Fatalf("body=%s headers=%v: envelope id=%q legacy id=%q", body, headerSet, got, want)
+			}
+		}
 	}
 }

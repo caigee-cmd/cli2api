@@ -154,34 +154,35 @@ last-updated: 2026-12-21
 
 验证：`TestStoreSeparatesWriterAndQueryOnlyReaders` 验证 1 写 / 4 只读连接且读池拒绝 schema 写入；`TestReadPoolServesRequestLogViewsDuringWriterTransaction` 在写事务持锁期间并发完成日志列表与成本聚合；`go test -race ./internal/store` 通过。
 
+### 2.17 Messages 会话与 rectifier 重复消费请求（性能，已修复）
+
+Anthropic Messages 入口为判断 rectifier 单独解码 `model`，随后又整包解码 wire request；没有会话头的客户端还会为 body alias 再解码一份顶层 map。
+
+修复：`translate.ParseMessagesEnvelope` 一次同时返回 wire 请求和会话 hints；gateway 直接使用已解析 model 判断 rectifier，只有 rectifier 实际改写 body 时才重新解析；`conversationIDFromMessages` 使用 hints 恢复与旧逻辑完全一致的头/body 优先级，不再解码整包 map。Messages 解析约 52–77 µs / 99 allocs → 26 µs / 63 allocs；额外 2 次分配来自会话 hints，但消除了独立 model decode 和 body alias map。
+
+验证：`TestParseMessagesEnvelopeCarriesWireAndSession` 与 `TestConversationIDFromMessagesMatchesLegacyParser` 覆盖 wire 字段、会话别名、metadata 和 header 优先级。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
-### 3.1 协议入口尚未共享 `ParsedRequest`（低，结构）
 
-审计最初确认的顶层整包重复解码已由 §2.15 修复：Responses 的校验、IR 和 compat 不再各自解码一份；Messages 的 wire/IR 双重解码也已删除。剩余的重复只在会话语义和 rectifier 两类分支：body 无会话头且携带别名时 `conversationIDFromRequest` 会解码顶层 map，Anthropic rectifier 仍单独读取 `model`；嵌套 input/tools 也要在校验后再次解析来构造 ChatRequest。把所有结果放进一个 `translate.ParsedRequest` 仍能减少这些遍历，但不再属于高收益热路径，保留在 `docs/refactoring-plan.md` R11。
-
-### 3.2 Messages 的会话与 rectifier 仍可复用主解析结果（低）
-
-`readConversationBody` 不再解析或复制 body，`ParseMessages` 的重复 IR decode 也已删除（§2.15）。当前只在 rectifier 需要读取 `model`、以及无会话头时必须读取 body 别名时发生额外扫描；客户端发送会话头或模型无需 rectification 时不会触发。收益已经很小，等 R11 的共享 ingress 对象一并处理。
-
-### 3.3 网关自身耗时没有分段（中）
+### 3.1 网关自身耗时没有分段（中）
 
 `request_logs` 有 `ttfb_ms` / `latency_ms`，但没有「入站解析完成」「上游开始发送」两个时刻，因此无法在控制台证明网关自身开销占比。补这一项需要新的 migration（追加列，不可改已发布 SQL）并同步 INSERT/UPDATE 与扫描路径，列入 `docs/refactoring-plan.md` R15。
 
-### 3.4 `checkin_records` 没有保留期（低）
+### 3.2 `checkin_records` 没有保留期（低）
 
 唯一不会被清理的日志表。审计快照中 422 行、每天约 19 行，一年约 7k 行，量级可忽略。补清理会删除操作历史，收益不足。
 
-### 3.5 `request_logs` 行数上限只统计“仍带明细”的行（低）
+### 3.3 `request_logs` 行数上限只统计“仍带明细”的行（低）
 
 `store.PurgeRequestLogs` 的 20,000 行上限基于 `detail_expired = 0`。流量高于上限时，最老的明细行会被整体删除（连同汇总列），实际明细窗口会短于 7 天。当前生产约 1,880 行/天，未触及上限。
 
 
-### 3.6 认证在“无密钥”时 fail-open（低，仅测试可触发）
+### 3.4 认证在“无密钥”时 fail-open（低，仅测试可触发）
 
 `auth.Verifier.Authenticate` 在 `consoleKey == "" && keys == nil` 时返回 `KindNone`，而 `Identity.Console()` 把 `KindNone` 视为 console。生产路径不可达（`control.EnsureProxyAPIKey` 总会生成并持久化密钥），因此本轮只记录不修改：直接改语义会与 `verifier_test.go` 的既有契约冲突，收益低于风险。
 
-### 3.7 生产把 3010 直接发布在 0.0.0.0（部署事实，非代码缺陷）
+### 3.5 生产把 3010 直接发布在 0.0.0.0（部署事实，非代码缺陷）
 
 容器把 `3010` 映射到 `0.0.0.0`，控制台由单个静态密钥保护，无速率限制。个人网关下可接受，但这与 `AGENTS.md` 的“不要把管理端口暴露到公网”不一致。部署脚本建议改为 `127.0.0.1:3010:3010` 加反代；本轮未改，因为会中断现有客户端的连接方式，属于需要操作者决策的变更。
 

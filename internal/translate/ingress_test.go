@@ -78,6 +78,26 @@ func TestParseMessagesOverlaysIR(t *testing.T) {
 	}
 }
 
+func TestParseMessagesEnvelopeCarriesWireAndSession(t *testing.T) {
+	body := []byte(`{"model":"claude","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"session_id":"top-session","prompt_cache_key":"pck","conversation":{"id":"conv"},"metadata":{"session_id":"nested"}}`)
+	envelope, err := translate.ParseMessagesEnvelope(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if envelope.Request.Model != "claude" || len(envelope.Request.Messages) != 1 || string(envelope.Request.MaxTokens) != "32" {
+		t.Fatalf("request = %+v", envelope.Request)
+	}
+	if envelope.Session.SessionID != "top-session" || envelope.Session.PromptCacheKey != "pck" {
+		t.Fatalf("session aliases = %+v", envelope.Session)
+	}
+	if string(envelope.Session.Conversation) != `{"id":"conv"}` {
+		t.Fatalf("conversation = %s", envelope.Session.Conversation)
+	}
+	if string(envelope.Session.Metadata) != `{"session_id":"nested"}` {
+		t.Fatalf("metadata = %s", envelope.Session.Metadata)
+	}
+}
+
 func TestParseResponsesOverlaysIRKeepsUnknown(t *testing.T) {
 	body := []byte(`{
 		"model":"m",

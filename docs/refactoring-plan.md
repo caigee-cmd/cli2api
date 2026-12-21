@@ -28,7 +28,7 @@ last-updated: 2026-12-21
 | R8 | 保留期清理与请求日志共用丢队列 | 运维可靠性 | 已完成 |
 | R9 | stderr 未脱敏 | 安全 | 已完成 |
 | R10 | 账号级配额冷却后快照永久过期 | 可靠性 | 已完成 |
-| R11 | 协议层“一次解析、多次消费” | 结构 + 性能 | 部分完成 |
+| R11 | 协议层“一次解析、多次消费” | 结构 + 性能 | 已完成 |
 | R12 | 安全策略单一入口 | 结构 | 未开始 |
 | R13 | 管理面版本化 | 结构 | 未开始 |
 | R14 | 配额窗口重置预测 | 调度 | 未开始（依赖上游信号） |
@@ -113,24 +113,17 @@ last-updated: 2026-12-21
 
 ---
 
-## R11 协议层“一次解析、多次消费”（部分完成）
+## R11 协议层“一次解析、多次消费”（已完成）
 
-- **当前问题**：顶层整包的重复解码已经消除；剩余成本来自会话标识、rectify、嵌套 input/tools 与 IR 各层仍各自消费原始成员，还没有一个跨层传递的“解析结果对象”。位置见审计 §3.1/§3.2。
-- **已完成**：
-  - `ResponseToolNames(NativeRequest.Body())` 这条「整包复制 + 再解析」已改为复用校验阶段解出的 `tools` 成员（审计 §2.12）；120 轮 Codex 形态请求体 215 µs → 13.9 µs、48 KB → 6.8 KB。
-  - `/v1/responses` 的 IR 覆盖与 `Compat()` 直接复用 `ParseNativeResponses` 已解出的顶层成员；input 数组改为结构化对象检查，不再为每个 turn 分配 `RawMessage`。20 turn 基准 190 µs / 133 allocs → 59 µs / 55 allocs。
-  - `/v1/messages` 不再为与 wire struct 完全相同的 IR overlay 重复解码整包；共享请求读取器也不再在协议解析前复制并解码 body。Messages 解析约 52–77 µs / 99 allocs → 26 µs / 61 allocs；300 KB body 读取约 290 µs → 18 µs。
-- **剩余根因**：会话标识、rectify、IR、compat 仍没有共享同一个 ingress 对象；目前只是把整包重复解码降到了必要层之外为零。
-- **方案**：
-  1. 定义 `translate.ParsedRequest{ IR, SessionID, ToolNames, Rectified, NativeRaw }`；
-  2. `ParseChat/ParseMessages/ParseResponses` 返回它，并一次性算好会话标识与 tool 名称；
-  3. `gateway` 不再单独调用 `conversationIDFromRequest` / `shouldRectifyAnthropicRequest`；
-  4. `NativeRequest.Body()` 保持逐字节原样（provider identity prepare 依赖）。
-- **涉及模块**：`translate`、`core/codec`、`gateway`、`executor`（`NativeRequest` 接口）。
-- **收益**：Responses 路径已省掉 2 次整包解码和逐 turn 校验分配；Messages 路径已省掉 1 次整包解码、1 次 body 复制。剩余中央对象主要避免会话/rectify 的重复遍历。
-- **风险**：`NativeRequest` 的“原样透传”语义是最容易破坏的点；`translate` 与 `codec` 的职责边界要重画。
-- **验证**：`docs/NATIVE_PROTOCOL_REQUESTS.md` 的能力矩阵测试、`internal/conformance` 的 identity 契约测试、新增解码次数/分配基准。
-- **完成标准**：能力矩阵与 identity 契约全绿，且 `/v1/responses` 基准分配数下降 ≥50%。
+- **原问题**：会话标识、rectify、IR、compat 与工具名各自消费原始 body，长历史请求对同一顶层对象反复解码。
+- **最终实现**：
+  - `ResponseToolNames(NativeRequest.Body())` 改为复用校验阶段解出的 `tools` 成员（审计 §2.12）；120 轮 Codex 形态请求体 215 µs → 13.9 µs、48 KB → 6.8 KB。
+  - `/v1/responses` 的 IR 覆盖与 `Compat()` 直接复用 `ParseNativeResponses` 的顶层成员；input 数组改为结构化对象检查，不再为每个 turn 分配 `RawMessage`。20 turn 基准 190 µs / 133 allocs → 59 µs / 55 allocs。
+  - `/v1/messages` 删除与 wire struct 完全相同的 IR overlay；`ParseMessagesEnvelope` 一次同时得到 wire 请求和会话别名，rectifier 直接复用已解析 model，只有真正改写 body 时才重新解析。共享请求读取器也不再复制并校验所有合法 body。
+  - `NativeRequest.Body()` 继续逐字节保留客户端原文，provider identity prepare 的透传语义不变。
+- **实测**：Messages 解析约 52–77 µs / 99 allocs → 26 µs / 63 allocs；新增的 2 次分配来自会话 hints，但消除了独立的 model decode 和可能的整包 session map decode。300 KB body 读取约 290 µs → 18 µs。
+- **验证**：Responses/Messages 协议矩阵、identity 契约、`TestParseMessagesEnvelopeCarriesWireAndSession`、`TestConversationIDFromMessagesMatchesLegacyParser` 与相关 benchmark 全绿。
+- **完成标准**：热路径不再为会话、rectifier、IR overlay 或工具名重复整包解析；`/v1/responses` 分配数下降 ≥50%。
 
 ## R12 安全策略单一入口（未开始）
 

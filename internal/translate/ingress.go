@@ -116,11 +116,11 @@ func ChatRequestFromIR(req ir.Request) ChatRequest {
 // models every ClientParams member the IR overlay would copy, so a second
 // top-level decode cannot change the result.
 func ParseMessages(body []byte) (AnthropicMessagesRequest, error) {
-	var req AnthropicMessagesRequest
-	if err := decodeWireJSON(body, &req); err != nil {
-		return req, err
+	envelope, err := ParseMessagesEnvelope(body)
+	if err != nil {
+		return AnthropicMessagesRequest{}, err
 	}
-	return req, nil
+	return envelope.Request, nil
 }
 
 // ApplyIRMessagesParams overlays IR ClientParams onto an Anthropic messages request.
