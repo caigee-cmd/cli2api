@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"strings"
@@ -53,6 +54,19 @@ func BenchmarkConversationIDFromRequestBodyAlias(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if id := conversationIDFromRequest(req, body); id != "body-1" {
 			b.Fatalf("id = %q", id)
+		}
+	}
+}
+
+func BenchmarkReadConversationBodyLargeChat(b *testing.B) {
+	body := largeChatBody(400)
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		got, err := readConversationBody(bytes.NewReader(body), maxChatRequestBytes)
+		if err != nil || len(got) != len(body) {
+			b.Fatalf("read = %d bytes, err=%v", len(got), err)
 		}
 	}
 }

@@ -8,11 +8,26 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/core/ir"
 )
 
+// decodeWireJSON keeps valid bodies on the allocation-light json.Unmarshal path.
+// Malformed bodies are rare, so decode them once more with json.Decoder to
+// preserve the error text the gateway exposed before the request reader stopped
+// validating every body. Trailing JSON values still surface from json.Unmarshal.
+func decodeWireJSON(body []byte, dst any) error {
+	if err := json.Unmarshal(body, dst); err != nil {
+		var raw json.RawMessage
+		if decoderErr := json.NewDecoder(bytes.NewReader(body)).Decode(&raw); decoderErr != nil {
+			return decoderErr
+		}
+		return err
+	}
+	return nil
+}
+
 // ParseChat decodes an OpenAI chat body: wire unmarshal for fields IR does not
 // model yet (enable_thinking, …), then presence-overlays IR ClientParams.
 func ParseChat(body []byte) (ChatRequest, error) {
 	var req ChatRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeWireJSON(body, &req); err != nil {
 		return req, err
 	}
 	irReq, err := codec.DecodeChat(body)
@@ -97,20 +112,14 @@ func ChatRequestFromIR(req ir.Request) ChatRequest {
 	return out
 }
 
-// ParseMessages decodes an Anthropic Messages body with IR ClientParams overlay.
+// ParseMessages decodes an Anthropic Messages body. The wire struct already
+// models every ClientParams member the IR overlay would copy, so a second
+// top-level decode cannot change the result.
 func ParseMessages(body []byte) (AnthropicMessagesRequest, error) {
 	var req AnthropicMessagesRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	if err := decodeWireJSON(body, &req); err != nil {
 		return req, err
 	}
-	irReq, err := codec.DecodeMessages(body)
-	if err != nil {
-		return req, err
-	}
-	// Messages came from the same bytes in the wire unmarshal above; the IR copy
-	// is byte-identical, so skip re-decoding it inside ApplyIRMessagesParams.
-	irReq.Params.Messages = nil
-	ApplyIRMessagesParams(&req, irReq)
 	return req, nil
 }
 
@@ -164,10 +173,7 @@ func ParseResponses(body []byte) (*NativeResponsesRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	irReq, err := codec.DecodeResponses(body)
-	if err != nil {
-		return nil, err
-	}
+	irReq := codec.DecodeResponsesFields(native.fields)
 	overlay := irResponsesOverlay(irReq)
 	changed := false
 	for key, value := range overlay {

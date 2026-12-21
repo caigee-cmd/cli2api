@@ -138,15 +138,23 @@ last-updated: 2026-12-21
 
 概览页头部把服务端的 `overview.time` 原样渲染成 `2026-12-21T11:01:15+08:00`。改为按本机时钟格式化，与「资源占用」卡片里 `sampled_at` 的处理方式一致。
 
+### 2.15 Responses/Messages 顶层请求被重复解码（性能，已修复）
+
+`/v1/responses` 在校验、IR overlay 和 `Compat()` 中重复解码同一个顶层对象；`/v1/messages` 也先 unmarshal 到 wire struct，再通过 codec 解码一份字段完全相同的数据。此外，共享请求读取器在协议解析前还会把整个 body 解码成 `json.RawMessage` 后立即丢弃，长历史请求因此多付一次整包复制。
+
+修复：Responses 的 IR overlay 与兼容转换直接复用 `ParseNativeResponses` 已持有的顶层成员，并通过结构化扫描校验 input item，避免为每个 turn 分配 `RawMessage`；Messages 删除重复的 IR overlay；共享读取器只负责限额读取，JSON 校验和错误文本由协议入口负责，畸形 body 的旧错误文本通过冷路径保留。畸形输入才执行第二次 decoder，正常请求不再复制整包。
+
+实测：20 turn Responses 解析 190 µs / 133 allocs → **59 µs / 55 allocs**；Messages 解析约 52–77 µs / 99 allocs → **26 µs / 61 allocs**；300 KB 请求体读取约 290 µs → **18 µs**。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
-### 3.1 `/v1/responses` 仍会整包解码 4 次（中，影响 Codex 客户端）
+### 3.1 协议入口尚未共享 `ParsedRequest`（低，结构）
 
-`gateway/responses.go` 一次请求依次经过：`conversationIDFromRequest`（body 解码，已由 2.4 按需化）、`translate.ParseResponses`（`ParseNativeResponses` 复制 + 字段解码）、`codec.DecodeResponses`（第二次解码）、`native.Compat()`（第三次解码）。原先还有一次 `ResponseToolNames(NativeRequest.Body())`（整包复制 + 再解析），本轮已改为复用校验阶段解出的 `tools` 成员（2.12）。剩余三次要被合并，需要把 IR 与 compat 解码统一，属跨包重构，列入 `docs/refactoring-plan.md` R11。
+审计最初确认的顶层整包重复解码已由 §2.15 修复：Responses 的校验、IR 和 compat 不再各自解码一份；Messages 的 wire/IR 双重解码也已删除。剩余的重复只在会话语义和 rectifier 两类分支：body 无会话头且携带别名时 `conversationIDFromRequest` 会解码顶层 map，Anthropic rectifier 仍单独读取 `model`；嵌套 input/tools 也要在校验后再次解析来构造 ChatRequest。把所有结果放进一个 `translate.ParsedRequest` 仍能减少这些遍历，但不再属于高收益热路径，保留在 `docs/refactoring-plan.md` R11。
 
-### 3.2 `/v1/messages` 的请求体仍被解析多遍（中）
+### 3.2 Messages 的会话与 rectifier 仍可复用主解析结果（低）
 
-`readConversationBody`、`shouldRectifyAnthropicRequest`、`ParseMessages`、`conversationIDFromRequest` 各自解析。2.4 与 2.5 已去掉其中两遍且能省掉整包 map，剩余两遍属于 codec 设计，同上。
+`readConversationBody` 不再解析或复制 body，`ParseMessages` 的重复 IR decode 也已删除（§2.15）。当前只在 rectifier 需要读取 `model`、以及无会话头时必须读取 body 别名时发生额外扫描；客户端发送会话头或模型无需 rectification 时不会触发。收益已经很小，等 R11 的共享 ingress 对象一并处理。
 
 ### 3.3 网关自身耗时没有分段（中）
 

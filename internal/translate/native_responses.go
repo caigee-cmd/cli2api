@@ -99,17 +99,8 @@ func validateNativeResponsesFields(fields map[string]json.RawMessage) (string, b
 			return "", false, errors.New("input required")
 		}
 	case '[':
-		var items []json.RawMessage
-		if err := json.Unmarshal(fields["input"], &items); err != nil {
-			return "", false, fmt.Errorf("input: %w", err)
-		}
-		if len(items) == 0 {
-			return "", false, errors.New("input required")
-		}
-		for index, item := range items {
-			if jsonKind(item) != '{' {
-				return "", false, fmt.Errorf("input[%d] must be an object", index)
-			}
+		if err := validateResponsesInputArray(fields["input"]); err != nil {
+			return "", false, err
 		}
 	case 0:
 		return "", false, errors.New("input required")
@@ -132,6 +123,83 @@ func validateNativeResponsesFields(fields map[string]json.RawMessage) (string, b
 		}
 	}
 	return model, stream, nil
+}
+
+// validateResponsesInputArray checks that a non-empty top-level array contains
+// only objects. The body was already decoded as valid JSON, so a structural
+// scan avoids allocating a []json.RawMessage and a slice element for every turn
+// in a long Codex conversation.
+func validateResponsesInputArray(raw json.RawMessage) error {
+	body := bytes.TrimSpace(raw)
+	if len(body) < 2 || body[0] != '[' {
+		return errors.New("input required")
+	}
+	index := 1
+	skipSpace := func() {
+		for index < len(body) && (body[index] == ' ' || body[index] == '\t' || body[index] == '\r' || body[index] == '\n') {
+			index++
+		}
+	}
+	skipSpace()
+	if index < len(body) && body[index] == ']' {
+		return errors.New("input required")
+	}
+	for itemIndex := 0; ; itemIndex++ {
+		skipSpace()
+		if index >= len(body) || body[index] != '{' {
+			return fmt.Errorf("input[%d] must be an object", itemIndex)
+		}
+		depth := 0
+		inString := false
+		escaped := false
+		closed := false
+		for index < len(body) {
+			ch := body[index]
+			index++
+			if inString {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					continue
+				}
+				if ch == '"' {
+					inString = false
+				}
+				continue
+			}
+			switch ch {
+			case '"':
+				inString = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					closed = true
+				}
+			}
+			if closed {
+				break
+			}
+		}
+		if !closed {
+			return fmt.Errorf("input[%d] must be an object", itemIndex)
+		}
+		skipSpace()
+		if index >= len(body) {
+			return fmt.Errorf("input[%d] must be an object", itemIndex)
+		}
+		if body[index] == ']' {
+			return nil
+		}
+		if body[index] != ',' {
+			return fmt.Errorf("input[%d] must be an object", itemIndex)
+		}
+		index++
+	}
 }
 
 // ToolNames derives the declared tool identities from the already-parsed
@@ -227,11 +295,42 @@ func RebuildNativeResponses(fields map[string]json.RawMessage) (*NativeResponses
 // support. It may fail for input the chat form cannot carry; that failure is a
 // statement about the compatibility path only, never about the request.
 func (r *NativeResponsesRequest) Compat() (ResponsesTranslation, error) {
-	var source ResponsesRequest
-	if err := json.Unmarshal(r.raw, &source); err != nil {
+	source, err := r.compatRequest()
+	if err != nil {
 		return ResponsesTranslation{}, err
 	}
 	return TranslateResponsesRequest(source)
+}
+
+// compatRequest maps the top-level members already decoded and validated by
+// ParseNativeResponses. Only the two typed fields need a small decode; every
+// other Responses field stays a RawMessage so nested values survive verbatim.
+func (r *NativeResponsesRequest) compatRequest() (ResponsesRequest, error) {
+	source := ResponsesRequest{
+		Model:           r.model,
+		Input:           r.fields["input"],
+		Instructions:    r.fields["instructions"],
+		MaxOutputTokens: r.fields["max_output_tokens"],
+		Stream:          r.stream,
+		Tools:           r.fields["tools"],
+		ToolChoice:      r.fields["tool_choice"],
+		Reasoning:       r.fields["reasoning"],
+		Temperature:     r.fields["temperature"],
+		TopP:            r.fields["top_p"],
+		Text:            r.fields["text"],
+		Conversation:    r.fields["conversation"],
+	}
+	if raw, ok := r.fields["previous_response_id"]; ok && !isJSONNull(raw) {
+		if err := json.Unmarshal(raw, &source.PreviousID); err != nil {
+			return ResponsesRequest{}, err
+		}
+	}
+	if raw, ok := r.fields["parallel_tool_calls"]; ok {
+		if err := json.Unmarshal(raw, &source.ParallelToolCalls); err != nil {
+			return ResponsesRequest{}, err
+		}
+	}
+	return source, nil
 }
 
 // RequestedReasoningEffort is the client's reasoning.effort, empty when absent.

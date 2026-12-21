@@ -164,6 +164,13 @@ func TestNativeResponsesCompatMatchesLegacyTranslation(t *testing.T) {
 	}
 }
 
+func TestParseNativeResponsesAcceptsNestedInputObjects(t *testing.T) {
+	body := []byte(`{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":"closing brace } and comma , inside a string"}]},{"type":"function_call_output","call_id":"call_1","output":"{\"nested\":\"}\"}"}]}`)
+	if _, err := ParseNativeResponses(body); err != nil {
+		t.Fatalf("nested object input rejected: %v", err)
+	}
+}
+
 // Parse accepts what the chat form cannot carry; only Compat reports it.
 func TestNativeResponsesAcceptsInputTheCompatPathRejects(t *testing.T) {
 	request, err := ParseNativeResponses([]byte(`{"model":"m","input":[{"type":"input_file","file_data":"data:image/png;base64,AAAA"},{"role":"user","content":"hi"}]}`))

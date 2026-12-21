@@ -251,14 +251,13 @@ func cleanID(value string) string {
 }
 
 // readConversationBody consumes a bounded request body and returns the bytes
-// so handlers can both decode JSON and derive the conversation id. It is only
-// used for the request body, never the upstream response stream.
+// so handlers can parse JSON and derive the conversation id. It is only used
+// for the request body, never the upstream response stream.
 //
-// The body is read up to limit+1 bytes first so an oversized body is still
-// reported as too large (413) rather than being disguised as a truncated JSON
-// "unexpected EOF" by a silent LimitReader cut. Decoding then goes through
-// json.Decoder on the buffered bytes to keep the historical error text for
-// malformed bodies such as "{".
+// Read limit+1 bytes so an oversized body is still reported as too large (413)
+// rather than being disguised as a truncated JSON error. JSON parsing belongs
+// to the protocol ingress: decoding here only to discard the RawMessage copied
+// the entire body again and changed which layer reported malformed input.
 func readConversationBody(reader io.Reader, limit int64) ([]byte, error) {
 	if limit <= 0 {
 		limit = maxChatRequestBytes
@@ -269,11 +268,6 @@ func readConversationBody(reader io.Reader, limit int64) ([]byte, error) {
 	}
 	if int64(len(data)) > limit {
 		return nil, ErrInflatedBodyTooLarge
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	var raw json.RawMessage
-	if err := dec.Decode(&raw); err != nil {
-		return nil, err
 	}
 	return data, nil
 }

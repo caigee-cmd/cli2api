@@ -18,9 +18,18 @@ func DecodeResponses(body []byte) (ir.Request, error) {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return ir.Request{}, err
 	}
+	req := DecodeResponsesFields(raw)
+	req.RawBody = append(json.RawMessage(nil), body...)
+	return req, nil
+}
+
+// DecodeResponsesFields builds the Responses IR from top-level members that the
+// caller already decoded. It does not set RawBody: this entry point exists for
+// ingress paths that retain validated members and must not decode the whole
+// request a second time.
+func DecodeResponsesFields(raw map[string]json.RawMessage) ir.Request {
 	req := ir.Request{
 		Protocol: "responses",
-		RawBody:  append(json.RawMessage(nil), body...),
 		Extras:   ir.VendorExtras{},
 	}
 	if m, ok := raw["model"]; ok {
@@ -40,5 +49,5 @@ func DecodeResponses(body []byte) (ir.Request, error) {
 			req.Extras[k] = v
 		}
 	}
-	return req, nil
+	return req
 }
