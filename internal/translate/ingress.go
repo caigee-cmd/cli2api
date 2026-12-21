@@ -223,13 +223,3 @@ func irResponsesOverlay(req ir.Request) map[string]json.RawMessage {
 	}
 	return out
 }
-
-// ApplyIRResponsesFields overlays IR ClientParams onto a Responses fields map.
-func ApplyIRResponsesFields(dst map[string]json.RawMessage, req ir.Request) {
-	if dst == nil {
-		return
-	}
-	for key, value := range irResponsesOverlay(req) {
-		dst[key] = append(json.RawMessage(nil), value...)
-	}
-}
