@@ -137,6 +137,9 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - Requests rejected at the API-key concurrency cap are recorded as errors instead of leaving permanent `started` rows; `/ready` no longer returns raw dependency error text; the boot log prints only a key prefix.
 - Qoder request signing hashes the body in place instead of copying the whole payload twice per attempt.
 - Console tabs use the documented accent-soft selection instead of a white indicator pill, and the account list ignores stale reload responses.
+- Qoder chat no longer re-parses the pinned COSY public key on every attempt; the certificate is decoded once per process.
+- The usage page mounts one row layout instead of both: at the server's 500-row cap the desktop table and the mobile card list were alive together, so a single hover on the share bar re-rendered a thousand rows.
+- The providers page keeps its warm table during refreshes instead of replacing it with a full-page skeleton, and its empty state no longer prints the same sentence twice.
 
 ### 中文
 
@@ -270,6 +273,9 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - 在 API Key 并发上限处被拒绝的请求会记录为错误，不再留下永久的 `started` 行；`/ready` 不再返回原始依赖错误文本；启动日志只打印密钥前缀。
 - Qoder 请求签名改为原地哈希请求体，不再每次尝试复制两遍整个负载。
 - 控制台标签页改用设计规范要求的 accent-soft 选中样式，不再是白色浮层指示块；账号列表会忽略过期的刷新响应。
+- Qoder 聊天不再每次尝试都重新解析钉选的 COSY 公钥，证书每个进程只解析一次。
+- 用量页只挂载一套行布局：在服务端 500 行上限下，桌面表格与移动卡片原本同时存在，分享条上移动一次鼠标就会重渲染上千行。
+- 供应商页刷新时保留已有表格，不再整页换成骨架屏；空状态也不再重复同一句话。
 
 ## 0.8.18 - 2026-12-16
 
