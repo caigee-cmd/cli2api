@@ -936,6 +936,10 @@ func outcomeFromAggregate(aggregate chatAggregate) (providers.ChatOutcome, error
 func classifiedError(status int, body []byte) error {
 	classified := Classify(status, string(body))
 	out := &providers.Error{Kind: classified.Kind, Status: classified.Status, Message: classified.Message}
+	var env envelope
+	if json.Unmarshal(body, &env) == nil && env.Code != 0 {
+		out.Code = strconv.Itoa(env.Code)
+	}
 	if classified.Kind == accounts.KindRateLimit {
 		if reset := parseQuotaReset(string(body), time.Now()); reset > 0 {
 			out.RetryAfter = reset
@@ -1001,18 +1005,19 @@ type ClassifiedError = providers.Error
 func Classify(status int, body string) providers.ClassifiedError {
 	body = providers.RedactUpstreamBody(body, 500)
 	text := strings.ToLower(body)
-	var modelEnv envelope
-	modelCodeMatches := json.Unmarshal([]byte(body), &modelEnv) == nil && modelEnv.Code == modelUnavailableCode
+	var env envelope
+	hasEnvelope := json.Unmarshal([]byte(body), &env) == nil && env.Code != 0
+	if hasEnvelope {
+		if classified, ok := classifyEnvelopeError(status, env, body); ok {
+			return classified
+		}
+	}
 	modelTextMatches := strings.Contains(text, "service info not found") ||
 		strings.Contains(text, "model unavailable. please switch models") ||
 		strings.Contains(text, "当前模型不可用，请切换模型")
-	if modelCodeMatches || modelTextMatches {
-		message := body
-		if strings.TrimSpace(modelEnv.Msg) != "" {
-			message = providers.RedactUpstreamBody(modelEnv.Msg, 500)
-		}
+	if modelTextMatches {
 		return providers.ClassifiedError{
-			Kind: accounts.KindModelNotAvailable, Status: firstNonEmptyStatus(status, 400), Message: message,
+			Kind: accounts.KindModelNotAvailable, Status: firstNonEmptyStatus(status, 400), Message: body,
 		}
 	}
 	if accounts.IsPromptLimitText(body) {
@@ -1042,8 +1047,7 @@ func Classify(status int, body string) providers.ClassifiedError {
 	case status >= 500:
 		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: status, Message: body}
 	}
-	var env envelope
-	if json.Unmarshal([]byte(body), &env) == nil && env.Code != 0 {
+	if hasEnvelope {
 		if env.Code == sessionDeadCode || strings.Contains(strings.ToLower(env.Msg), sessionDeadText) {
 			return providers.ClassifiedError{Kind: accounts.KindAuth, Status: 401, Message: "session dead; re-login required"}
 		}
@@ -1054,6 +1058,33 @@ func Classify(status int, body string) providers.ClassifiedError {
 		return providers.ClassifiedError{Kind: accounts.KindUnavailable, Status: 502, Message: safeMsg}
 	}
 	return providers.ClassifiedError{}
+}
+
+func classifyEnvelopeError(status int, env envelope, body string) (providers.ClassifiedError, bool) {
+	message := providers.RedactUpstreamBody(env.Msg, 500)
+	if strings.TrimSpace(message) == "" {
+		message = body
+	}
+	switch env.Code {
+	case modelUnavailableCode:
+		return providers.ClassifiedError{
+			Kind: accounts.KindModelNotAvailable, Status: firstNonEmptyStatus(status, 400), Message: message,
+		}, true
+	case sessionDeadCode:
+		return providers.ClassifiedError{
+			Kind: accounts.KindAuth, Status: http.StatusUnauthorized, Message: message,
+		}, true
+	case rateLimitCode:
+		return providers.ClassifiedError{
+			Kind: accounts.KindRateLimit, Status: http.StatusTooManyRequests, Message: message,
+		}, true
+	case genericBadRequestCode, missingSystemPromptCode, toolCallSequenceCode, sensitiveContentCodeCN, sensitiveContentCodeEN:
+		return providers.ClassifiedError{
+			Kind: accounts.KindInvalidRequest, Status: firstNonEmptyStatus(status, http.StatusBadRequest), Message: message,
+		}, true
+	default:
+		return providers.ClassifiedError{}, false
+	}
 }
 
 func firstNonEmptyStatus(status, fallback int) int {

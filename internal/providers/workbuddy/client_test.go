@@ -1126,6 +1126,33 @@ func TestErrorMapping(t *testing.T) {
 	}
 }
 
+func TestSemanticErrorCodesWinBeforeHTTP400Fallback(t *testing.T) {
+	cases := []struct {
+		code     int
+		wantKind string
+		wantCode string
+	}{
+		{modelUnavailableCode, accounts.KindModelNotAvailable, "11102"},
+		{sessionDeadCode, accounts.KindAuth, "12153"},
+		{rateLimitCode, accounts.KindRateLimit, "6004"},
+		{missingSystemPromptCode, accounts.KindInvalidRequest, "11128"},
+		{toolCallSequenceCode, accounts.KindInvalidRequest, "11148"},
+		{sensitiveContentCodeCN, accounts.KindInvalidRequest, "12001"},
+		{sensitiveContentCodeEN, accounts.KindInvalidRequest, "12002"},
+	}
+	for _, tc := range cases {
+		body := fmt.Sprintf(`{"code":%d,"msg":"semantic error"}`, tc.code)
+		got := Classify(http.StatusBadRequest, body)
+		if got.Kind != tc.wantKind {
+			t.Fatalf("code %d => %+v, want kind=%s code=%s", tc.code, got, tc.wantKind, tc.wantCode)
+		}
+		out, ok := classifiedError(http.StatusBadRequest, []byte(body)).(*providers.Error)
+		if !ok || out.Code != tc.wantCode || out.Kind != tc.wantKind {
+			t.Fatalf("code %d provider error=%+v ok=%v", tc.code, out, ok)
+		}
+	}
+}
+
 func TestCopySanitizedSSEDropsEmptyThinkingDeltas(t *testing.T) {
 	input := strings.Join([]string{
 		`data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":"think","function_call":null,"refusal":"","tool_calls":[],"extra_fields":null},"logprobs":null,"finish_reason":""}]}`,

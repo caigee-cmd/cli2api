@@ -91,6 +91,7 @@ const (
 
 	sessionDeadCode         = 12153
 	sessionDeadText         = "Offline user session not found"
+	genericBadRequestCode   = 11101
 	missingSystemPromptCode = 11128
 	missingSystemPromptText = "first message is not system prompt"
 	toolCallSequenceCode    = 11148
@@ -98,7 +99,9 @@ const (
 	// modelUnavailableCode means this account's product configuration does not
 	// contain the requested model. It is model-scoped availability, not a bad
 	// client request, so another member of an aggregation may still serve it.
-	modelUnavailableCode = 11102
+	modelUnavailableCode   = 11102
+	sensitiveContentCodeCN = 12001
+	sensitiveContentCodeEN = 12002
 
 	// rateLimitCode marks a usage limit whose response carries the absolute
 	// reset timestamp. Cooling down for the generic rate-limit fallback would
