@@ -286,8 +286,17 @@ func classifyErrorRaw(err error) Classified {
 	case accounts.KindRateLimit:
 		switch {
 		case providerErr.Code == "4011" && providerErr.RetryAfter <= 0:
+			// Trae 4011 is a provider-declared hard rate limit; do not burn
+			// a second request on the same account/model merely to cross a
+			// soft-open threshold.
+			classified.Hard = true
 			classified.Cooldown = 5 * time.Minute
 		case providerErr.RetryAfter > 0:
+			// An explicit reset time (for example WorkBuddy 6004) is
+			// authoritative. The first failure must park this model for
+			// the full hint instead of testing it again inside the
+			// circuit window.
+			classified.Hard = true
 			classified.Cooldown = clampRetryAfter(providerErr.RetryAfter)
 			if classified.Cooldown < 30*time.Second {
 				classified.Cooldown = 30 * time.Second

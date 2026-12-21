@@ -87,8 +87,9 @@ func circuitKey(accountID, model string, scope CoolScope) string {
 }
 
 // circuitShouldOpen increments the soft fuse and reports whether a cooldown
-// clock must be written. Callers hold Pool.mu.
-func (p *Pool) circuitShouldOpen(accountID, model string, scope CoolScope, kind string) bool {
+// clock must be written. hard bypasses the soft-open allowance so an explicit
+// upstream reset is honored on the first failure. Callers hold Pool.mu.
+func (p *Pool) circuitShouldOpen(accountID, model string, scope CoolScope, kind string, hard bool) bool {
 	if p == nil {
 		return true
 	}
@@ -97,6 +98,9 @@ func (p *Pool) circuitShouldOpen(accountID, model string, scope CoolScope, kind 
 		policy = DefaultCircuitPolicy()
 	}
 	allowed := policy.allowedFails(kind)
+	if hard {
+		allowed = 0
+	}
 	key := circuitKey(accountID, model, scope)
 	now := time.Now()
 	if p.circuitCounts == nil {

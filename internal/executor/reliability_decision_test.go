@@ -68,6 +68,25 @@ func TestCircuitSoftOpenRateLimit(t *testing.T) {
 	}
 }
 
+func TestCircuitHardRateLimitOpensImmediately(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", Provider: "qoder", Ready: boolPtr(true)})
+	p.SetCircuitPolicy(PersonalCircuitPolicy())
+
+	p.MarkClassified("a", Classified{
+		Kind: KindRateLimit, Model: "glm", Cooldown: time.Hour,
+		Failover: true, Hard: true, Message: "explicit reset",
+	})
+	item, _ := p.ByID("a")
+	until, ok := item.ModelDownUntil["glm"]
+	if !ok || !time.Now().Before(until) {
+		t.Fatalf("hard rate_limit must open model circuit on first failure, got %v", item.ModelDownUntil)
+	}
+	if !item.DownUntil.IsZero() {
+		t.Fatalf("hard model rate_limit must not park the whole account: down=%v", item.DownUntil)
+	}
+}
+
 func TestCircuitAuthOpensImmediately(t *testing.T) {
 	p := NewPool(nil, nil)
 	p.Upsert(Item{ID: "a", Provider: "qoder", Ready: boolPtr(true)})

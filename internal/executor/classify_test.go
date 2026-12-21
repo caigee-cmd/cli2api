@@ -169,12 +169,29 @@ func TestClassifyErrorClampsProviderRateLimitCooldown(t *testing.T) {
 	}
 }
 
+func TestClassifyErrorMarksExplicitRateLimitAsHard(t *testing.T) {
+	got := ClassifyError(&providers.Error{
+		Kind: KindRateLimit, Status: 429, Message: "reset at 2026-12-22 12:09:56 UTC+8",
+		RetryAfter: 7 * time.Minute,
+	})
+	if got.Kind != KindRateLimit || !got.Hard || got.Cooldown != 7*time.Minute {
+		t.Fatalf("explicit rate reset = %+v", got)
+	}
+	queued := ClassifyError(&providers.Error{
+		Kind: KindRateLimit, Status: 429, Code: providers.CodeUpstreamQueued,
+		Message: "queued", RetryAfter: time.Minute,
+	})
+	if queued.Hard {
+		t.Fatalf("queued response is not a hard model failure: %+v", queued)
+	}
+}
+
 func TestClassifyErrorUsesTraeHardRateCode(t *testing.T) {
 	got := ClassifyError(&providers.Error{
 		Kind: KindRateLimit, Status: 429, Message: "hard rate limit", Code: "4011",
 	})
-	if got.Kind != KindRateLimit || !got.Failover || got.Cooldown != 5*time.Minute {
-		t.Fatalf("4011 cooldown must be executor-owned, got %+v", got)
+	if got.Kind != KindRateLimit || !got.Failover || !got.Hard || got.Cooldown != 5*time.Minute {
+		t.Fatalf("4011 hard cooldown must be executor-owned, got %+v", got)
 	}
 }
 

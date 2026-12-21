@@ -38,6 +38,10 @@ type Classified struct {
 	// Source is accounts.CooldownSourceUpstream or CooldownSourceGateway.
 	// Empty means upstream (provider-originated).
 	Source string
+	// Hard marks an upstream-provided reset/rate-limit decision that is
+	// authoritative, rather than soft-open capacity noise. The pool writes
+	// the model cooldown on the first failure instead of probing it twice.
+	Hard bool
 }
 
 // backoffFloor and backoffCeiling bound the exponential backoff applied to

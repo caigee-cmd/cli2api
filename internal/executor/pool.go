@@ -1723,7 +1723,7 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 			// Soft-open fuse: capacity noise (rate_limit / short 5xx) must not
 			// park the account/model on the first blip. Auth/quota still open
 			// immediately (allowed fails = 0).
-			if !p.circuitShouldOpen(id, model, scope, c.Kind) {
+			if !p.circuitShouldOpen(id, model, scope, c.Kind, c.Hard) {
 				p.stateCounter++
 				p.items[i].StateVersion = p.stateCounter
 				snapshot := p.items[i].cloneObserver()
