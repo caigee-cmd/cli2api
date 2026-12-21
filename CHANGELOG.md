@@ -23,11 +23,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Show gateway parse and pre-upstream timing in request stats and log details, including p50 and p95.
+- Consolidate outbound host validation and console HTTP defaults into one shared security policy, including SSRF checks, request-body limits, CORS, and CSP.
 
 ### 中文
 
-- 在请求统计和日志详情中显示网关解析与上游开始的分段耗时，包括 p50 和 p95。
+- 将出站地址校验与控制台 HTTP 默认安全策略收敛到同一入口，覆盖 SSRF 检查、请求体上限、CORS 和 CSP。
 
 ## 0.8.18 - 2026-12-16
 
