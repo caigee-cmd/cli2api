@@ -23,15 +23,13 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Preserve custom-relay catalog error envelopes and classify a temporarily closed account group as retryable provider unavailability, so cross-provider aggregates can fail over instead of stopping on a misleading JSON decode error.
-- Log provider catalog failures with the upstream code and message instead of reporting them as decode failures.
-- Coalesce concurrent catalog refreshes for the same account so startup triggers cannot count one upstream failure multiple times or immediately exhaust the retry budget.
+- Updated the CI action runtimes and aligned the worker check with the Node.js 22 runtime used by production.
+- Split React context/hooks and shared UI helpers into focused modules, eliminating Fast Refresh lint warnings while keeping the embedded console assets reproducible.
 
 ### 中文
 
-- 保留自定义中转目录错误信封，并将账号分组暂未开放归类为可重试的供应商不可用，跨供应商聚合会继续切换到其他成员，不再被误导性的 JSON 解码错误中断。
-- 目录刷新失败时记录上游错误码和原始信息，不再错误标记为解码失败。
-- 合并同一账号的并发目录刷新，启动阶段的多个触发源不会把一次上游失败重复计数或立即耗尽重试预算。
+- 更新 CI Action 运行时，并让 worker 检查与生产使用的 Node.js 22 运行时保持一致。
+- 将 React Context/Hook 与共享 UI 工具拆分到独立模块，消除 Fast Refresh lint 警告，同时保持内嵌控制台资源可复现。
 
 ## 0.8.18 - 2026-12-16
 
