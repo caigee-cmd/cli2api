@@ -33,6 +33,20 @@ func TestContractDocExists(t *testing.T) {
 	}
 }
 
+func TestConsoleAPIVersionDocumented(t *testing.T) {
+	root := moduleRoot(t)
+	doc := read(t, filepath.Join(root, "docs", "CONTRACT.md"))
+	for _, needle := range []string{"/api/v1/*", "X-CLI2API-API-Version: 1", "legacy `/api/*`"} {
+		if !strings.Contains(doc, needle) {
+			t.Fatalf("CONTRACT.md missing %s", needle)
+		}
+	}
+	versioning := read(t, filepath.Join(root, "internal", "server", "api_version.go"))
+	if !strings.Contains(versioning, "endpoint.ConsoleAPIVersionPrefix") || !strings.Contains(versioning, "endpoint.ConsoleAPIVersionHeader") {
+		t.Fatal("server version negotiation is not wired to the frozen endpoint constants")
+	}
+}
+
 func TestEngineEnvDocumented(t *testing.T) {
 	root := moduleRoot(t)
 	doc := read(t, filepath.Join(root, "docs", "CONTRACT.md"))

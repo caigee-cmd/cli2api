@@ -178,6 +178,14 @@ provider override host 的地址分类、custom LAN/usage guard、CodeArts image
 
 验证：`internal/core/policy` 新增 public-IP 和 host-policy 表测试；全部 provider、custom、CodeArts、server 既有测试通过；全量 `go test ./...`、`go vet ./...` 和格式检查通过。
 
+### 2.20 控制台 API 没有版本边界（结构，已修复）
+
+`/api/*` 的路径、参数和响应形状直接暴露给控制台前端；任何破坏性改动都要求前后端同一时刻上线，回滚窗口不存在。
+
+修复：server 接受 `/api/v1/*` 并将其内部重写到既有 `/api/*` 路由，同时保留旧 `/api/*` 兼容窗口；所有 console 响应返回 `X-CLI2API-API-Version: 1`。前端 `apiFetch` 统一发送版本头，`versionedApiPath` 统一给旧调用加 v1 前缀，事件流和 `/api/chat` 流式请求走同一入口。未知版本返回 400 `unsupported_api_version`。
+
+验证：`TestResolveConsoleAPIRequest` 覆盖重写、查询保留、旧前缀和未知版本；`TestVersionedConsoleRouteAndResponseHeader` 覆盖真实 mux 和响应头；前端 `apiVersion.test.ts` 覆盖路径转换，build/lint/test 通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

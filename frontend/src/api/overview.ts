@@ -1,5 +1,4 @@
-import { api, ApiError } from './client'
-import { readStoredApiKey } from '@/hooks/useApiKey'
+import { api, apiFetch, ApiError } from './client'
 import type { CheckinRecord, ModelCoverageReport, Overview } from './types'
 
 export function fetchOverviewSummary(keyOverride?: string) {
@@ -386,12 +385,10 @@ export async function streamChat(
 ): Promise<string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (accountId) headers['X-Qoder-Account'] = accountId
-  const key = readStoredApiKey().trim()
-  if (key) headers.Authorization = `Bearer ${key}`
 
   const messages = normalizeStreamMessages(content)
 
-  const res = await fetch('/api/chat', {
+  const res = await apiFetch('/api/chat', {
     method: 'POST',
     headers,
     body: JSON.stringify({

@@ -30,7 +30,7 @@ last-updated: 2026-12-21
 | R10 | 账号级配额冷却后快照永久过期 | 可靠性 | 已完成 |
 | R11 | 协议层“一次解析、多次消费” | 结构 + 性能 | 已完成 |
 | R12 | 安全策略单一入口 | 结构 | 已完成 |
-| R13 | 管理面版本化 | 结构 | 未开始 |
+| R13 | 管理面版本化 | 结构 | 已完成 |
 | R14 | 配额窗口重置预测 | 调度 | 未开始（依赖上游信号） |
 | R15 | 网关自身耗时分段 | 可观测 | 已完成 |
 | R16 | 转换流不再缓存整段回复 | 内存 | 已完成 |
@@ -134,11 +134,13 @@ last-updated: 2026-12-21
 - **验证**：`TestPublicIPPolicyTable`、`TestHostPolicyTable`、`TestHostPolicyErrorsNameSubject`、`TestSharedHTTPPolicyValues`，以及全部 provider/custom/codearts/cloud/server 既有测试通过。
 - **完成标准**：新增 provider 只需要调用共享 host guard，不再复制地址分类；网关和 UI 的安全默认值只有一个来源。
 
-## R13 管理面版本化（未开始）
+## R13 管理面版本化（已完成）
 
-- **方案**：引入显式版本（前缀或 `X-CLI2API-API-Version`），旧格式保留一个窗口。
-- **风险**：前端与 `console` 同步改动，需一次到位。
-- **完成标准**：`/api/*` 的破坏性变更不再需要“前后端同时上线”。
+- **方案**：新增 `/api/v1/*` 显式前缀和 `X-CLI2API-API-Version: 1`；server 将版本前缀内部重写到既有 `/api/*` 路由，旧前缀继续接受一个兼容窗口。
+- **前端**：`apiFetch` 统一加版本头，`versionedApiPath` 统一给旧 `/api/*` 调用加 `/api/v1` 前缀；事件流和 `/api/chat` 流式请求也走同一入口。
+- **错误契约**：未知路径版本或请求头版本返回 400 `unsupported_api_version`；响应始终告诉客户端当前支持版本。
+- **验证**：`TestResolveConsoleAPIRequest`、`TestVersionedConsoleRouteAndResponseHeader`，以及前端 `apiVersion.test.ts` 和 build/lint。
+- **完成标准**：前端可以在不改旧服务端路由的前提下迁移到 v1；后续 v2 可以通过同一版本入口保留 v1 窗口。
 
 ## R14 配额窗口重置预测（未开始，依赖上游信号）
 

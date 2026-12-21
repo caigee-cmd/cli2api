@@ -48,7 +48,7 @@ cmd/server
 
 ## 请求路径
 
-1. `server` 将公有 `/v1/*` 请求交给 `gateway`，将控制台 `/api/*` 请求交给 `console`。
+1. `server` 将公有 `/v1/*` 请求交给 `gateway`；控制台请求使用 `/api/v1/*`（旧 `/api/*` 继续兼容一个窗口），再交给 `console`。
 2. `gateway` 校验并解析 OpenAI、Anthropic 或 Responses 输入，转换为公共请求模型。
 3. `executor` 根据显式账号 pin、会话粘性和账号池选择 runtime，并执行请求准备。
 4. provider adapter 或 Qoder worker 负责上游协议、认证、HTTP/SSE 或 Connect-RPC。

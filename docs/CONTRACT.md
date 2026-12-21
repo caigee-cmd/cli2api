@@ -6,7 +6,7 @@ status: canonical
 read-when: changing public HTTP surfaces, model ID syntax, credentials, or env names
 summary: Frozen external contract for the v2 dual-stack rewrite. Paths and shapes must not break without a migration note.
 related: [docs/ARCHITECTURE_SUMMARY.md, docs/MIGRATION.md, AGENTS.md]
-last-updated: 2026-12-19
+last-updated: 2026-12-21
 ---
 
 # Public Contract Freeze
@@ -26,7 +26,7 @@ Frozen: path strings, top-level error JSON shape (`error.message` / `type` / `co
 
 ## Console (representative; full list in `internal/server/router.go`)
 
-Frozen path prefixes: `/api/overview`, `/api/live`, `/api/system/*`, `/api/keys`, `/api/aggregations`, `/api/models`, `/api/providers`, `/api/provider-settings`, `/api/accounts`, `/api/logs`, `/api/usage`, `/api/chat`, `/api/events`. Method/parameter/response shapes stay compatible; additive fields are allowed.
+Versioned path prefixes: `/api/v1/*` are the preferred console contract. The legacy `/api/*` prefixes below remain accepted for one compatibility window: `/api/overview`, `/api/live`, `/api/system/*`, `/api/keys`, `/api/aggregations`, `/api/models`, `/api/providers`, `/api/provider-settings`, `/api/accounts`, `/api/logs`, `/api/usage`, `/api/chat`, `/api/events`. Console responses advertise `X-CLI2API-API-Version: 1`; requests may send the same header. Method/parameter/response shapes stay compatible within a version; additive fields are allowed.
 
 ## Model ID syntax
 

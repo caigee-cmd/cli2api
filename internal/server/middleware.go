@@ -16,11 +16,19 @@ import (
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, trace := tracectx.WithRequest(r.Context(), r.Header.Get("traceparent"))
-		if isGatewayTimingPath(r.URL.Path) {
-			ctx = reqtiming.With(ctx, reqtiming.New(time.Now().UTC()))
-		}
 		r = r.WithContext(ctx)
 		w.Header().Set("X-Trace-Id", trace.TraceID)
+		r, consoleAPI, apiErr := resolveConsoleAPIRequest(r)
+		if consoleAPI {
+			w.Header().Set(endpoint.ConsoleAPIVersionHeader, endpoint.ConsoleAPIVersion)
+		}
+		if apiErr != nil {
+			writeErr(w, http.StatusBadRequest, "unsupported_api_version", apiErr.Error())
+			return
+		}
+		if isGatewayTimingPath(r.URL.Path) {
+			r = r.WithContext(reqtiming.With(r.Context(), reqtiming.New(time.Now().UTC())))
+		}
 		if isOpenAIEndpoint(r.URL.Path) {
 			setOpenAICORSHeaders(w, r)
 			if r.Method == http.MethodOptions {
