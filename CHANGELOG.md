@@ -23,11 +23,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Consolidate outbound host validation and console HTTP defaults into one shared security policy, including SSRF checks, request-body limits, CORS, and CSP.
+- Console clients now use the explicit `/api/v1/*` contract and receive an `X-CLI2API-API-Version: 1` response header; legacy `/api/*` routes remain available during the compatibility window.
 
 ### 中文
 
-- 将出站地址校验与控制台 HTTP 默认安全策略收敛到同一入口，覆盖 SSRF 检查、请求体上限、CORS 和 CSP。
+- 控制台客户端改用显式 `/api/v1/*` 契约，并收到 `X-CLI2API-API-Version: 1` 响应头；兼容窗口内旧 `/api/*` 路由继续可用。
 
 ## 0.8.18 - 2026-12-16
 
