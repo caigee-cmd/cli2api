@@ -60,11 +60,13 @@ func TestCatalogUnknownAccountErrors(t *testing.T) {
 
 func TestCatalogRefreshCallsL0(t *testing.T) {
 	var refreshed []string
+	forced := false
 	pool := []AccountModelAllow{{AccountID: "a", Provider: "qoder", Region: "cn", Models: []string{"m1"}}}
 	catalog := NewCatalog(
 		func() []AccountModelAllow { return pool },
-		func(_ context.Context, ids []string) error {
+		func(_ context.Context, ids []string, force bool) error {
 			refreshed = append(refreshed, ids...)
+			forced = force
 			return nil
 		},
 		func() uint64 { return 1 },
@@ -74,6 +76,39 @@ func TestCatalogRefreshCallsL0(t *testing.T) {
 	}
 	if len(refreshed) != 1 || refreshed[0] != "a" {
 		t.Fatalf("refreshed=%v", refreshed)
+	}
+	if !forced {
+		t.Fatal("manual refresh must force the account past automatic backoff")
+	}
+}
+
+func TestCatalogBackgroundRefresherWaitsForInterval(t *testing.T) {
+	called := make(chan bool, 1)
+	catalog := NewCatalog(
+		func() []AccountModelAllow { return nil },
+		func(_ context.Context, _ []string, force bool) error {
+			called <- force
+			return nil
+		},
+		func() uint64 { return 1 },
+	)
+	catalog.Interval = time.Hour
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		catalog.RunRefresher(stop)
+		close(done)
+	}()
+	select {
+	case force := <-called:
+		t.Fatalf("background refresher fired immediately (force=%v); startup owns the first fill", force)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("background refresher did not stop")
 	}
 }
 
@@ -86,7 +121,7 @@ func TestCatalogLazyPoolGetDoesNotBlockOnMissingL0(t *testing.T) {
 	}
 	catalog := NewCatalog(
 		func() []AccountModelAllow { return pool },
-		func(_ context.Context, ids []string) error {
+		func(_ context.Context, ids []string, _ bool) error {
 			started <- append([]string(nil), ids...)
 			<-release
 			return nil
@@ -131,7 +166,7 @@ func TestCatalogLazyFillRefreshesOnlyMissingAccounts(t *testing.T) {
 	}
 	catalog := NewCatalog(
 		func() []AccountModelAllow { return pool },
-		func(_ context.Context, ids []string) error {
+		func(_ context.Context, ids []string, _ bool) error {
 			got = append([]string(nil), ids...)
 			return nil
 		},
@@ -152,7 +187,7 @@ func TestCatalogForceRefreshAllPassesEmptyIDs(t *testing.T) {
 		func() []AccountModelAllow {
 			return []AccountModelAllow{{AccountID: "a", Provider: "qoder", Region: "global", Models: []string{"m"}}}
 		},
-		func(_ context.Context, ids []string) error {
+		func(_ context.Context, ids []string, _ bool) error {
 			called = true
 			got = ids
 			return nil
@@ -174,7 +209,7 @@ func TestCatalogBackgroundFillDeduplicatesAndReportsRefreshing(t *testing.T) {
 	pool := []AccountModelAllow{{AccountID: "slow", Provider: "custom", Region: "global"}}
 	catalog := NewCatalog(
 		func() []AccountModelAllow { return pool },
-		func(_ context.Context, ids []string) error {
+		func(_ context.Context, ids []string, _ bool) error {
 			calls.Add(1)
 			started <- append([]string(nil), ids...)
 			<-release
@@ -223,7 +258,7 @@ func TestCatalogBackgroundFillBacksOffThenManualRefreshClears(t *testing.T) {
 	pool := []AccountModelAllow{{AccountID: "bad", Provider: "custom", Region: "global"}}
 	catalog := NewCatalog(
 		func() []AccountModelAllow { return pool },
-		func(_ context.Context, _ []string) error {
+		func(_ context.Context, _ []string, _ bool) error {
 			calls.Add(1)
 			done <- struct{}{}
 			if fail.Load() {

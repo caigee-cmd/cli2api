@@ -123,6 +123,56 @@ func TestEnsureModelCatalogsBacksOffFailedAutomaticRefresh(t *testing.T) {
 	}
 }
 
+func TestRefreshAccountCatalogsBulkHonorsFailureBackoff(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	manager := newCatalogTestManager(&now)
+	fake := &countingModelsProvider{}
+	fake.fail.Store(true)
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "custom", Models: fake})
+	manager.providers = registry
+	manager.pool.Upsert(executor.Item{ID: "acc-custom", Provider: "custom", Runtime: string(providers.RuntimeInProcess)})
+	ctx := context.Background()
+
+	if err := manager.RefreshAccountCatalogsForced(ctx, nil, false); err != nil {
+		t.Fatalf("automatic bulk refresh: %v", err)
+	}
+	if got := fake.calls.Load(); got != 1 {
+		t.Fatalf("initial bulk refresh calls=%d, want 1", got)
+	}
+	// A periodic L1 refresh is automatic. It must not bypass the account's
+	// failure backoff and increment the escalation level again.
+	if err := manager.RefreshAccountCatalogsForced(ctx, nil, false); err != nil {
+		t.Fatalf("backed-off bulk refresh: %v", err)
+	}
+	if got := fake.calls.Load(); got != 1 {
+		t.Fatalf("bulk refresh during backoff calls=%d, want 1", got)
+	}
+	if err := manager.RefreshAccountCatalogsForced(ctx, []string{"acc-custom"}, false); err != nil {
+		t.Fatalf("automatic named refresh: %v", err)
+	}
+	if got := fake.calls.Load(); got != 1 {
+		t.Fatalf("automatic named refresh during backoff calls=%d, want 1", got)
+	}
+
+	// An explicit account refresh is operator/request driven and may retry now.
+	if err := manager.RefreshAccountCatalogs(ctx, []string{"acc-custom"}); err == nil {
+		t.Fatal("explicit failing refresh returned nil")
+	}
+	if got := fake.calls.Load(); got != 2 {
+		t.Fatalf("explicit refresh calls=%d, want 2", got)
+	}
+
+	fake.fail.Store(false)
+	now = now.Add(catalogFailureSecondBackoff + time.Second)
+	if err := manager.RefreshAccountCatalogsForced(ctx, nil, false); err != nil {
+		t.Fatalf("refresh after backoff: %v", err)
+	}
+	if got := fake.calls.Load(); got != 3 {
+		t.Fatalf("refresh after backoff calls=%d, want 3", got)
+	}
+}
+
 func TestConcurrentCatalogRefreshesCoalescePerAccount(t *testing.T) {
 	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
 	manager := newCatalogTestManager(&now)

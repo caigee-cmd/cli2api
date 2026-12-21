@@ -117,7 +117,14 @@ func mentionsAuth(text string) bool {
 
 func newProviderError(status int, body string) *providers.Error {
 	classified := Classify(status, body)
-	code, _ := errorFields(body)
+	code, message := errorFields(body)
+	if message != "" {
+		// Keep the typed error actionable and bounded. The raw envelope is
+		// already preserved by Classify for callers that need it; logs and
+		// client-facing error text should carry the human-readable message
+		// rather than a second JSON nesting layer.
+		classified.Message = redactSecrets(message)
+	}
 	return &providers.Error{
 		Kind:    classified.Kind,
 		Status:  classified.Status,

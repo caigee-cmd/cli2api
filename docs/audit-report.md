@@ -246,6 +246,17 @@ FEFO 只按 credit package 的最近到期日分组，provider 已经上报的 `
 
 修复：未配置任何控制台密钥或命名密钥存储时直接拒绝认证，保持 `/api` fail-closed；同时更新 verifier 回归测试。
 
+### 2.29 周期目录刷新绕过账号退避并重复累计失败（正确性/可观测性，已修复）
+
+R25 的并发合并只解决同一时刻的重复请求，但启动后的 `Catalog.RunRefresher` 仍会立即再跑一轮全量刷新；后续周期任务通过全量 L0 回调时也没有检查 `catalogRetryAt`。生产日志因此出现 `GROUP_CLOSED` 在 10 分钟、20 分钟后继续重试，并在第三次失败时误报 `consecutive=3`，看起来像账号/网关又坏了，实际只是上游分组持续关闭。
+
+修复分三层：
+1. 启动刷新只有一个所有者（`EnsureModelCatalogs(force=true)`），周期 refresher 等待首个 interval，不再立即重复探测。
+2. L0 回调携带 `force` 语义：自动全量刷新跳过仍在退避的账号，人工/指定账号刷新仍可立即重试；退避状态不会被周期任务清零。
+3. custom provider 的错误消息只保留解析后的可读 message，日志不再重复嵌入整段 JSON。
+
+验证：`TestCatalogBackgroundRefresherWaitsForInterval`、`TestRefreshAccountCatalogsBulkHonorsFailureBackoff`、`TestParseCatalogJSONSurfacesProviderErrorEnvelope`，以及 control/runtime/custom 定向测试和全量 Go 测试通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

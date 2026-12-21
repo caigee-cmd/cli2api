@@ -24,12 +24,14 @@ func (a *App) accountCatalogSnapshot() []control.AccountModelAllow {
 	return control.AccountModelAllowsFromPool(a.Pool)
 }
 
-// refreshCatalogL0 forces runtime to rewrite Pool L0. Empty accountIDs refreshes all.
-func (a *App) refreshCatalogL0(ctx context.Context, accountIDs []string) error {
+// refreshCatalogL0 wires control's refresh callback to runtime. Empty
+// accountIDs means the whole pool; force distinguishes an operator refresh from
+// automatic refreshes that must honor per-account failure backoff.
+func (a *App) refreshCatalogL0(ctx context.Context, accountIDs []string, force bool) error {
 	if a == nil || a.Manager == nil {
 		return nil
 	}
-	return a.Manager.RefreshAccountCatalogs(ctx, accountIDs)
+	return a.Manager.RefreshAccountCatalogsForced(ctx, accountIDs, force)
 }
 
 // FetchDisplayModelsFor is the test/compat alias for the merged L1 projection.

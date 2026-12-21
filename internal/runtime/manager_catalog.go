@@ -270,11 +270,19 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	})
 }
 
-// RefreshAccountCatalogs refreshes the named accounts synchronously. Empty
-// accountIDs refreshes every pool member. It is the executor's lazy path after
-// a model miss and Catalog.Get(refresh=true). Returns the first account error
-// when specific IDs were requested; bulk refresh aggregates into health only.
+// RefreshAccountCatalogs refreshes the named accounts synchronously. It keeps
+// the historical explicit/manual behavior and bypasses catalog backoff.
 func (m *Manager) RefreshAccountCatalogs(ctx context.Context, accountIDs []string) error {
+	return m.RefreshAccountCatalogsForced(ctx, accountIDs, true)
+}
+
+// RefreshAccountCatalogsForced refreshes the named accounts synchronously.
+// Empty accountIDs means the whole pool. Automatic bulk refreshes must pass
+// force=false so an account with a recorded failure backoff is skipped; named
+// refreshes keep force=true because the caller is explicitly asking for that
+// account. Returns the first account error when specific IDs were requested;
+// bulk refresh aggregates into health only.
+func (m *Manager) RefreshAccountCatalogsForced(ctx context.Context, accountIDs []string, force bool) error {
 	if m == nil || m.pool == nil {
 		return nil
 	}
@@ -282,12 +290,18 @@ func (m *Manager) RefreshAccountCatalogs(ctx context.Context, accountIDs []strin
 	if len(accountIDs) == 0 {
 		items = make([]Item, 0, m.pool.Counts().Items)
 		m.pool.ForEach(func(item Item) bool {
+			if !force && m.catalogRefreshBlocked(item.ID) {
+				return true
+			}
 			items = append(items, catalogRefreshTarget(item))
 			return true
 		})
 	} else {
 		items = make([]Item, 0, len(accountIDs))
 		for _, id := range accountIDs {
+			if !force && m.catalogRefreshBlocked(id) {
+				continue
+			}
 			if item, ok := m.pool.ByID(id); ok {
 				items = append(items, catalogRefreshTarget(item))
 			}

@@ -151,8 +151,8 @@ func TestParseCatalogJSONSurfacesProviderErrorEnvelope(t *testing.T) {
 	if providerErr.Kind != accounts.KindUnavailable || providerErr.Status != http.StatusServiceUnavailable {
 		t.Fatalf("classified provider error = %+v", providerErr)
 	}
-	if providerErr.Code != "GROUP_CLOSED" || !strings.Contains(providerErr.Message, "分组未到开启时间") {
-		t.Fatalf("provider error lost upstream details: %+v", providerErr)
+	if providerErr.Code != "GROUP_CLOSED" || providerErr.Message != "API Key 所属分组未到开启时间" {
+		t.Fatalf("provider error should expose the nested message without the JSON envelope: %+v", providerErr)
 	}
 }
 

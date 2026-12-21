@@ -22,7 +22,7 @@ type CatalogSnapshotFunc func() []AccountModelAllow
 // CatalogRefreshFunc forces runtime to rewrite L0 for the named accounts
 // (empty = every account). It is the only path that hits provider Models APIs.
 // A non-nil error means at least one named account refresh failed.
-type CatalogRefreshFunc func(ctx context.Context, accountIDs []string) error
+type CatalogRefreshFunc func(ctx context.Context, accountIDs []string, force bool) error
 
 // CatalogGenerationFunc returns the Pool L0 generation for projection memo.
 type CatalogGenerationFunc func() uint64
@@ -305,13 +305,7 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 	if needRefresh && c.RefreshL0 != nil {
 		ids := refreshAccountIDs(snap, accountID, refresh)
 		if refresh || len(ids) > 0 {
-			c.mu.Lock()
-			c.refreshing++
-			c.mu.Unlock()
-			refreshErr = c.RefreshL0(c.backgroundContext(), ids)
-			c.mu.Lock()
-			c.refreshing--
-			c.mu.Unlock()
+			refreshErr = c.refreshL0(ids, refresh || accountID != "")
 			if refreshErr == nil {
 				c.clearL0Retry(ids)
 			}
@@ -396,7 +390,7 @@ func (c *Catalog) scheduleL0Fill(missing []string) {
 	c.lifecycleMu.Unlock()
 	go func() {
 		defer c.bgWG.Done()
-		err := refresh(ctx, ids)
+		err := refresh(ctx, ids, false)
 		stillMissing := map[string]bool{}
 		if err != nil && snapshot != nil {
 			for _, item := range snapshot() {
@@ -516,7 +510,6 @@ func (c *Catalog) RunRefresher(stop <-chan struct{}) {
 	if c == nil || c.RefreshL0 == nil || c.Interval <= 0 {
 		return
 	}
-	c.backgroundRefresh()
 	ticker := time.NewTicker(c.Interval)
 	defer ticker.Stop()
 	for {
@@ -530,12 +523,35 @@ func (c *Catalog) RunRefresher(stop <-chan struct{}) {
 }
 
 func (c *Catalog) backgroundRefresh() {
-	if c == nil {
+	if c == nil || c.RefreshL0 == nil {
 		return
 	}
-	if _, err := c.Get(true, "", CatalogModeMerge); err != nil {
+	if err := c.refreshL0(nil, false); err != nil {
 		logFailure("catalog", err)
 	}
+}
+
+// refreshL0 is the one place that brackets a callback invocation with the
+// observable refreshing state. Automatic bulk refreshes pass force=false so
+// the runtime can honor per-account failure backoff; explicit/manual refreshes
+// pass force=true.
+func (c *Catalog) refreshL0(accountIDs []string, force bool) error {
+	if c == nil || c.RefreshL0 == nil {
+		return nil
+	}
+	c.mu.Lock()
+	c.refreshing++
+	c.mu.Unlock()
+	err := c.RefreshL0(c.backgroundContext(), accountIDs, force)
+	c.mu.Lock()
+	c.refreshing--
+	if err != nil {
+		c.lastErr = err.Error()
+	} else {
+		c.lastErr = ""
+	}
+	c.mu.Unlock()
+	return err
 }
 
 // Restore is a no-op: L0 lives on the Pool and is filled by EnsureModelCatalogs.
