@@ -23,13 +23,15 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Updated the CI action runtimes and aligned the worker check with the Node.js 22 runtime used by production.
-- Split React context/hooks and shared UI helpers into focused modules, eliminating Fast Refresh lint warnings while keeping the embedded console assets reproducible.
+- Fail console authentication closed when neither a console key nor a named-key store is configured, preventing a broken bootstrap from exposing `/api` routes.
+- Automatic catalog refreshes now honor each account's failure backoff, so a temporarily closed upstream group is no longer retried by every periodic poll or inflated into repeated consecutive failures.
+- Startup no longer launches two independent catalog refresh passes, and provider error messages are surfaced without a duplicated JSON envelope.
 
 ### 中文
 
-- 更新 CI Action 运行时，并让 worker 检查与生产使用的 Node.js 22 运行时保持一致。
-- 将 React Context/Hook 与共享 UI 工具拆分到独立模块，消除 Fast Refresh lint 警告，同时保持内嵌控制台资源可复现。
+- 当控制台密钥和命名密钥存储都未配置时，控制台认证默认拒绝请求，避免初始化异常导致 `/api` 路由失去保护。
+- 自动目录刷新现在遵守每个账号的失败退避，不再被周期刷新绕过，也不会把一次上游分组关闭累计成多次连续失败。
+- 启动阶段不再重复触发两轮目录刷新；供应商错误会直接展示可读消息，不再重复嵌套 JSON 信封。
 
 ## 0.8.18 - 2026-12-16
 
