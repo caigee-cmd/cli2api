@@ -1,0 +1,182 @@
+---
+id: cli2api-refactoring-plan
+title: Refactoring plan (audit follow-up)
+scope: [backend, protocol, routing, storage, security, frontend]
+status: current
+read-when: 继续处理本轮审计遗留项、或决定下一批改动顺序时
+summary: 按证据与性价比排序的改造清单；每项给出根因、方案、涉及模块、收益、风险、验证与完成标准。
+related: [docs/audit-report.md, docs/ARCHITECTURE_TARGET.md, docs/REFACTORING.md]
+last-updated: 2026-12-21
+---
+
+# 改造计划（审计后续）
+
+排序原则：先修“会返回错误结果”的，再修“每请求都要付”的，最后才是结构性的。
+每项都标注状态。`AGENTS.md` 的 `docs/REFACTORING.md` 记录的是已完成的历史包拆分（S00–S15），本文不复述，也不建议重跑。
+
+## 状态总览
+
+| # | 项目 | 类型 | 状态 |
+|---|---|---|---|
+| R1 | usage 帧清空 finish_reason | 正确性 | 已完成 |
+| R2 | 流式转发每分片两次 JSON 解析 | 性能 | 已完成 |
+| R3 | 会话标识强制整包解码 | 性能 | 已完成 |
+| R4 | 工具名无条件重新编码 | 性能 | 已完成 |
+| R5 | thinking 清理器无条件整包走查 | 性能 | 已完成 |
+| R6 | 每请求两条 reasoning 日志 | 成本/噪声 | 已完成 |
+| R7 | `/v1` 方法语义与 404 形状 | HTTP 正确性 | 已完成 |
+| R8 | 保留期清理与请求日志共用丢队列 | 运维可靠性 | 已完成 |
+| R9 | stderr 未脱敏 | 安全 | 已完成 |
+| R10 | 账号级配额冷却后快照永久过期 | 可靠性 | 已完成（探测部分） |
+| R11 | 协议层“一次解析、多次消费” | 结构 + 性能 | 未开始 |
+| R12 | 安全策略单一入口 | 结构 | 未开始 |
+| R13 | 管理面版本化 | 结构 | 未开始 |
+| R14 | 配额窗口重置预测 | 调度 | 未开始（依赖上游信号） |
+| R15 | 网关自身耗时分段 | 可观测 | 未开始 |
+| R16 | 转换流不再缓存整段回复 | 内存 | 未开始（低优先） |
+| R17 | 前端逐页视觉验收 | 前端 | 部分完成 |
+
+---
+
+## R1 usage 帧清空 finish_reason（已完成）
+
+- **问题**：`gateway/openai_stream.go` 合并 usage 后无条件写 `stats.FinishReason = usage.FinishReason`；`ParseUsagePayloadWithSource` 从不填该字段。
+- **根因**：`RelayStats.MergeUsage` 已有“空值不覆盖”的保护，但合并之后又直接赋值绕过了它。
+- **方案**：仅在 `usage.FinishReason != ""` 时覆盖。
+- **验证**：`TestRelayOpenAIStreamKeepsFinishReasonWhenUsageSharesTheChunk`（断言不出 502、出现 `[DONE]`、usage 仍合并）。
+- **完成标准**：该测试通过，且既有 salvage 测试不变。
+
+## R2 流式转发每分片两次 JSON 解析（已完成）
+
+- **问题**：`for _, line := range lines` 循环对每一行跑 `SSEDeltaFinishReason` + `parseStreamUsageLineWithSource`，内容分片两者都不需要。
+- **方案**：`stream.StringMayCarryFinishReason` / `StringMayCarryUsage` 零分配字节扫描门控。
+- **收益**：`BenchmarkRelayOpenAIStream` 0.77 ms / 4484 allocs → 0.26 ms / 1059 allocs。
+- **风险**：字节门控可能漏判 → 只在“带引号的成员名”上匹配，JSON 中转义后不会误判为缺失；假阳性只多解析一次。
+- **验证**：既有全部流式测试 + 新增基准。
+
+## R3 会话标识强制整包解码（已完成）
+
+- **问题**：`conversationIDFromRequest` 对每个请求 `json.Unmarshal(body, &map[string]json.RawMessage)`。
+- **方案**：无 `"metadata"` 且无会话别名字节时不解析；会话头优先。
+- **收益**：128 KB body + 会话头 311 µs → 12 µs，分配 29 → 2。
+- **风险**：别名集合必须覆盖 `conversationBodyKeys` 全部键；已用“带前导引号的前缀”匹配（`"session` / `"conversation` / `"prompt_cache_key` / `"promptCacheKey` / `"thread` / `"task` / `"chat`）。
+- **验证**：`session_context_test.go` 全绿；新增两个基准。
+
+## R4 工具名无条件重新编码（已完成）
+
+- **问题**：`SanitizeChatToolNames` 无论是否改写都逐项解码 + 整体 `json.Marshal`。
+- **方案**：`rewriteToolObjectTracked` 返回是否改动；数组仅在改动时重新编码。比较用 `mustJSONString(safe)` 与原 raw 字节，保留“名称带空白会被规范化”的旧行为。
+- **收益**：40 个合规工具从“解码 + 编码”降到“仅解码”（360 µs / 1822 allocs）。
+- **风险**：命名冲突（两个原名称映射到同一安全名）仍必须触发改写 —— 由 `uniqueToolName` 的 `used` 表保证，`safe != raw` 时才算改动。
+- **验证**：`tools_test.go` 全绿；新增 `BenchmarkSanitizeChatToolNames*`。
+
+## R5 thinking 清理器无条件整包走查（已完成）
+
+- **问题**：默认开启，对每条消息/每个 block 逐个 `Unmarshal`。
+- **方案**：入口字节门控（`thinking"` / `"signature"`）。
+- **语义变化**：无效 JSON 现在由后续 `ParseMessages` 报 400，而不是由清理器报错。已确认没有测试依赖旧错误文本。
+- **验证**：`thinking_rectifier_test.go` 全绿。
+
+## R6 每请求两条 reasoning 日志（已完成）
+
+- **方案**：`executor.reasoningDebugOn()`（`CLI2API_REASONING_DEBUG`）门控 `Prepare` 与 `logResolvedReasoning`。
+- **风险**：排障时看不到这两行 → 文档需说明开关；两个值仍写入 `request_logs.requested_reasoning/resolved_reasoning`。
+- **验证**：`executor` 测试全绿（无测试依赖这两行输出）。
+
+## R7 `/v1` 方法语义与 404 形状（已完成）
+
+- **方案**：`/v1/models` 仅 GET/HEAD；三个 POST 入口 405 加 `Allow`；`/v1/` 兜底返回 JSON 错误结构；`X-CLI2API-Rectified` 加入 `Access-Control-Expose-Headers`。
+- **风险**：客户端若用非 GET 探测 `/v1/models` 会开始收到 405（这正是目的）。
+- **验证**：`server` / `gateway` 测试全绿。
+
+## R8 保留期清理与请求日志共用丢队列（已完成）
+
+- **问题**：`purgeOnce` 投递到容量 256 的丢队列，忙时静默停止清理。
+- **方案**：在自己的 goroutine 上直接执行。
+- **风险**：清理期间会占用唯一的 SQLite 连接约几十毫秒到数秒 → 请求日志写入可能排队；比“永不清理”更好。
+- **验证**：`logs` 测试全绿；生产观察 `docker logs` 中的 `expired detail of ...` 定期出现。
+
+## R9 stderr 未脱敏（已完成）
+
+- **方案**：`logs.RedactingWriter` 包在 `MultiWriter(os.Stderr, ring)` 外层；`log` 与子进程 `MaxLogWriters` 两条链路都覆盖。
+- **风险**：正则替换作用于每行，`sk-live-...` 之类会被替换成 `sk-[redacted]`；调试时看到的是脱敏后的值（这是目的）。
+- **验证**：`logs` / `app` / `api` 测试全绿。
+
+## R10 账号级配额冷却后快照永久过期（探测部分已完成）
+
+- **方案**：`quotaNeedsRevalidation` 对所有 provider 的账号级 quota 冷却返回 true。
+- **未做**：自动解除冷却仍只对 Devin 生效 —— 其它 provider 的 `QuotaInfo` 无法证明“已恢复”，贸然解除会退化成 429 循环。
+- **后续**：当某个 provider 能提供“仍有配额”的可信信号时，再把它加入 `clearRecovered*` 白名单。
+- **验证**：`TestQuotaNeedsRevalidationCoversAccountQuotaCooldown`（已按新语义重写，含 `UpstreamKind` 优先的用例）。
+
+---
+
+## R11 协议层“一次解析、多次消费”（未开始，最高优先）
+
+- **当前问题**：`/v1/responses` 一次请求解析 5–6 次；`/v1/messages` 解析 4 次。位置见审计 §3.2/§3.3。
+- **根因**：会话标识、rectify、IR、compat、tool 名称五处各自独立解码，没有一个“解析结果对象”被传递。
+- **方案**：
+  1. 定义 `translate.ParsedRequest{ IR, SessionID, ToolNames, Rectified, NativeRaw }`；
+  2. `ParseChat/ParseMessages/ParseResponses` 返回它，并一次性算好会话标识与 tool 名称；
+  3. `gateway` 不再单独调用 `conversationIDFromRequest` / `shouldRectifyAnthropicRequest` / `ResponseToolNames`；
+  4. `NativeRequest.Body()` 保持逐字节原样（provider identity prepare 依赖）。
+- **涉及模块**：`translate`、`core/codec`、`gateway`、`executor`（`NativeRequest` 接口）。
+- **收益**：`/v1/responses` 每请求省 3 次整包解码；对 Codex 类长历史请求是毫秒级。
+- **风险**：`NativeRequest` 的“原样透传”语义是最容易破坏的点；`translate` 与 `codec` 的职责边界要重画。
+- **验证**：`docs/NATIVE_PROTOCOL_REQUESTS.md` 的能力矩阵测试、`internal/conformance` 的 identity 契约测试、新增解码次数/分配基准。
+- **完成标准**：能力矩阵与 identity 契约全绿，且 `/v1/responses` 基准分配数下降 ≥50%。
+
+## R12 安全策略单一入口（未开始）
+
+- **当前问题**：SSRF / CORS / CSP / body 上限 / 代理策略分散在 `providers/custom/*`、`server/middleware.go`、`gateway/request_body.go`。
+- **方案**：抽出 `internal/policy` 的显式策略结构，各层只读取。
+- **风险**：`custom` 的 SSRF 规则已有测试，抽取不得弱化（元数据域名、link-local 字面量必须继续拒绝）。
+- **验证**：`providers/custom` 全部测试不变通过 + 新增策略表测试。
+- **完成标准**：新增 provider 不需要单独实现 URL 防护即可获得同等保护。
+
+## R13 管理面版本化（未开始）
+
+- **方案**：引入显式版本（前缀或 `X-CLI2API-API-Version`），旧格式保留一个窗口。
+- **风险**：前端与 `console` 同步改动，需一次到位。
+- **完成标准**：`/api/*` 的破坏性变更不再需要“前后端同时上线”。
+
+## R14 配额窗口重置预测（未开始，依赖上游信号）
+
+- **约束**：只在 provider 真实上报重置时间时参与排序；缺失就不发明（与 `AGENTS.md` 禁止发明能力/档位一致）。
+- **完成标准**：FEFO 在“剩余量相同”时能按重置时间打破平局，且无信号时不改变行为。
+
+## R15 网关自身耗时分段（未开始）
+
+- **方案**：新增 migration 追加“解析完成时刻”“上游开始发送时刻”列，把网关开销与上游耗时分开。
+- **约束**：`store/migrations.go` 只能追加新编号，已发布 SQL 字节不可改。
+- **完成标准**：控制台能显示网关自身耗时分布，且 `request_logs` 写入仍异步。
+
+## R16 转换流不再缓存整段回复（未开始，低优先）
+
+- **问题**：`streamedChatOutput` 累积全部 content/reasoning，Anthropic 转换器并不读取。
+- **方案**：只保留“是否已出现首 token”的布尔 + 必要的尾部窗口。
+- **风险**：首 token 判定与 tool call 参数累积共用这套结构，改动要谨慎。
+- **完成标准**：长回复（≥100 KB）转换路径分配显著下降，且首 token 时间不变。
+
+## R17 前端逐页视觉验收（部分完成）
+
+- **已完成**：`npm run build` 通过；bundle 组成已核对（`index` 430 KB / gzip 130 KB，`AreaChart` 306 KB / 92 KB，`useI18n` 193 KB / 66 KB，`AccountsPage` 154 KB）；`npm run lint`、`npm test` 在 CI 通过。
+- **未完成**：没有在真实浏览器里逐页截图对照深浅色、响应式与空状态。
+- **下一步**：用临时数据目录起本地实例（无账号），对 `Overview` / `Accounts` / `Logs` / `Usage` / `System` 做深浅色 + 1280/768 宽截图，记录控制台错误。
+- **完成标准**：主要页面截图留档、无控制台报错、无布局错乱；发现的视觉问题修复后再截图。
+
+---
+
+## 执行顺序建议
+
+1. R11（结构 + 直接性能收益）→ 需要一次跨包改动窗口。
+2. R12（安全入口）→ 可以在 R11 之后独立做。
+3. R15（可观测分段）→ 依赖 schema 追加，独立小 PR。
+4. R14 → 需要先确认某个 provider 真实上报重置时间。
+5. R13 → 前端同步，放在最后。
+6. R16 / R17 → 随时可做，不阻塞其它项。
+
+## 不在本计划内
+
+- 重跑 `docs/REFACTORING.md` 的 S00–S15 包拆分（已完成，重跑只会产生噪音）。
+- 引入 Redis / PostgreSQL / 多租户 / 计费（见 `docs/ARCHITECTURE_TARGET.md` §3）。
