@@ -430,9 +430,10 @@ func capacityError(err error) bool {
 
 // stickyPinnedProviderExhausted reports a sticky first pick that cannot serve
 // under the bound provider/region pin: concurrency saturation, cooling with
-// no ready sibling, or zero matching accounts. Quota exhaustion stays
-// terminal (Failover=false) and is not treated as escape fuel.
-func stickyPinnedProviderExhausted(err error) (ok bool, escapeReason string) {
+// no ready sibling, zero matching accounts, or (for a failover-enabled
+// aggregate) an exhausted quota. Plain provider-pinned routes keep quota
+// terminal so an explicit provider choice is never silently changed.
+func stickyPinnedProviderExhausted(err error, allowQuotaEscape bool) (ok bool, escapeReason string) {
 	if capacityError(err) {
 		return true, "concurrency_saturated"
 	}
@@ -444,6 +445,11 @@ func stickyPinnedProviderExhausted(err error) (ok bool, escapeReason string) {
 	switch {
 	case c.Code == "no_accounts":
 		return true, "provider_exhausted"
+	case allowQuotaEscape && (c.Kind == accounts.KindQuota || c.Code == "insufficient_quota"):
+		// An exhausted provider account must not pin a cross-provider
+		// aggregate forever. The caller verifies that another member has a
+		// ready account before dropping the sticky pin.
+		return true, "provider_quota_exhausted"
 	case c.Code == "rate_limit" && (c.Message == "all accounts are cooling down" ||
 		strings.Contains(c.Message, "cooling down on all available accounts")):
 		return true, "account_cooldown"
@@ -455,24 +461,23 @@ func stickyPinnedProviderExhausted(err error) (ok bool, escapeReason string) {
 // providerHasCapacity reports whether any provider other than the pinned one
 // can take this model right now. The caller's own provider filter is a
 // constraint, so saturation inside it is not a reason to leave.
-func (e ChatExecutor) providerHasCapacity(pinnedProvider, pinnedRegion, publicModel string, allowed []string, eligible func(Item) bool) bool {
+func (e ChatExecutor) providerHasCapacity(pinnedProvider, pinnedRegion, publicModel string, allowed []string, eligible func(Item) bool, plan *AggregatePlan) bool {
 	if e.Pool == nil || pinnedProvider == "" {
 		return false
 	}
+	// Pass the aggregate plan into the query so a virtual model resolves to
+	// each member's concrete upstream model. Without it, a cross-provider
+	// sticky route sees zero capacity for the public logical id and cannot
+	// escape an exhausted provider.
 	query := e.routeQuery("", "", "", publicModel, allowed, nil, func(item Item) bool {
 		if itemProvider(item) == pinnedProvider && (pinnedRegion == "" || accounts.NormalizeRegion(item.Region) == pinnedRegion) {
 			return false
 		}
-		// A cooling account is not a free slot. HasCapacity also rejects one,
-		// but only after routeMatches, and a model-scoped cooldown would
-		// otherwise look like capacity and make a full provider leave for an
-		// account the next pick cannot dispatch.
-		now := time.Now()
-		if itemDown(item, now) || itemModelDown(item, RouteQuery{PublicModel: publicModel}, now) {
-			return false
-		}
+		// HasCapacity applies the model-scoped cooldown check with this query;
+		// duplicating it here with a public-only query misses concrete-member
+		// cooldown keys.
 		return eligible == nil || eligible(item)
-	})
+	}, plan)
 	return e.Pool.HasCapacity(query)
 }
 
@@ -1022,11 +1027,27 @@ func probeStreamBodyInline(ctx context.Context, body io.ReadCloser) (io.ReadClos
 // "event: error" the worker emits when the upstream dies before streaming any
 // token. Content frames (the ones carrying choices) are not failures.
 func probeFrameFailure(eventName, data string) (Classified, bool) {
+	data = strings.TrimSpace(data)
 	if data == "" {
+		if strings.EqualFold(eventName, "error") {
+			return Classify(0, "upstream stream error", "", "", ""), true
+		}
 		return Classified{}, false
 	}
 	var payload map[string]any
 	if json.Unmarshal([]byte(data), &payload) != nil {
+		// Some workers and adapters encode the error as a JSON string rather
+		// than an object. An explicit event: error still has to fail the
+		// probe, otherwise a quota/dead-account response becomes a successful
+		// 200 stream and the next provider is never tried.
+		if strings.EqualFold(eventName, "error") {
+			body := data
+			var text string
+			if json.Unmarshal([]byte(data), &text) == nil {
+				body = text
+			}
+			return Classify(0, body, "", "", ""), true
+		}
 		return Classified{}, false
 	}
 	if _, ok := payload["choices"]; ok {
@@ -1448,10 +1469,18 @@ func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, err
 		// When that pin has no ready seat (concurrency full, cooling, or zero
 		// matching accounts) but another provider can serve the model, drop the
 		// pin so cross-provider pools can escape the same way saturation already
-		// did. Explicit provider pins (l.pinned) and quota-blocked pools stay put.
-		if l.routing.Source == routingSticky && l.index == 0 && l.pinned == "" {
-			if exhausted, escapeReason := stickyPinnedProviderExhausted(err); exhausted &&
-				e.providerHasCapacity(l.providerFilter, l.regionFilter, publicModel, l.allowed, l.eligible) {
+		// did. Explicit provider pins (l.pinned) still keep quota terminal.
+		if l.routing.Source == routingSticky && l.index == 0 && l.pinned == "" && (l.plan == nil || l.plan.AllowFallbacks) {
+			pinnedProvider, pinnedRegion := l.providerFilter, l.regionFilter
+			if pinnedProvider == "" && l.plan != nil && l.routing.BoundAccount != "" && e.Pool != nil {
+				if pinned, ok := e.Pool.ByID(l.routing.BoundAccount); ok {
+					pinnedProvider = itemProvider(pinned)
+					pinnedRegion = accounts.NormalizeRegion(pinned.Region)
+				}
+			}
+			allowQuotaEscape := l.plan != nil && l.plan.AllowFallbacks
+			if exhausted, escapeReason := stickyPinnedProviderExhausted(err, allowQuotaEscape); exhausted &&
+				e.providerHasCapacity(pinnedProvider, pinnedRegion, publicModel, l.allowed, l.eligible, l.plan) {
 				if e.SessionAffinity != nil {
 					e.SessionAffinity.RecordEscape(escapeReason)
 				}

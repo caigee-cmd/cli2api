@@ -446,7 +446,17 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string, enric
 				ended = true
 				var se streamError
 				_ = json.Unmarshal(ev.Data, &se)
-				payload, _ := json.Marshal(se.Error())
+				// Keep the error typed on the wire. Encoding Error() as a JSON
+				// string loses the upstream code (for example Solo 4008), so
+				// downstream classification sees a generic 200-stream failure
+				// and keeps assigning the exhausted account to new requests.
+				payload, _ := json.Marshal(map[string]any{
+					"error": map[string]any{
+						"code":    se.Code,
+						"message": se.Message,
+						"type":    "api_error",
+					},
+				})
 				_, _ = fmt.Fprintf(pw, "event: error\ndata: %s\n\n", payload)
 				_, _ = io.WriteString(pw, "data: [DONE]\n\n")
 				streamErr.Store(classifiedFromSolo(se))

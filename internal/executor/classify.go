@@ -467,6 +467,7 @@ func quotaLike(lower, code, typ string) bool {
 	}
 	return strings.Contains(lower, "insufficient_quota") ||
 		strings.Contains(lower, "exceeded your current quota") ||
+		strings.Contains(lower, "exceeded the quota") ||
 		strings.Contains(lower, "额度已用尽") ||
 		strings.Contains(lower, "额度用尽") ||
 		strings.Contains(lower, "购买加量包")

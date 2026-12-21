@@ -837,6 +837,9 @@ func TestChatStreamQuotaErrorAfterContentIsReadable(t *testing.T) {
 	if !strings.Contains(string(body), "partial") {
 		t.Fatalf("buffered content must still reach the client: %s", body)
 	}
+	if !strings.Contains(string(body), `"code":4008`) {
+		t.Fatalf("terminal error frame lost the upstream code: %s", body)
+	}
 	var classified *providers.Error
 	if !errors.As(readErr, &classified) {
 		t.Fatalf("readErr=%v", readErr)
