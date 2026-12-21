@@ -23,11 +23,13 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Console clients now use the explicit `/api/v1/*` contract and receive an `X-CLI2API-API-Version: 1` response header; legacy `/api/*` routes remain available during the compatibility window.
+- The accounts page now refreshes missing quota data as a background best-effort task, avoiding 502 console noise while loading; manual status updates still force quota refresh.
+- System settings use a shorter dedicated proxy placeholder so it no longer clips in narrow inputs.
 
 ### 中文
 
-- 控制台客户端改用显式 `/api/v1/*` 契约，并收到 `X-CLI2API-API-Version: 1` 响应头；兼容窗口内旧 `/api/*` 路由继续可用。
+- 账号页对缺失额度数据改为后台尽力刷新，加载时不再产生 502 控制台噪声；手动更新状态仍会强制刷新额度。
+- 系统设置使用独立的短代理占位文案，不再在窄输入框中截断。
 
 ## 0.8.18 - 2026-12-16
 
