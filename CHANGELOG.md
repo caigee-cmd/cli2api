@@ -23,11 +23,31 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- FEFO now uses provider-reported quota window reset times to break ties when balances are known and equal; missing reset data preserves the previous scheduling behavior.
+- Named API keys with cross-provider model aggregation now list every enabled configured dispatch group even when the live provider catalog is cold or incomplete, and model-list responses no longer reuse another key's cached identity-specific view.
+- API keys restricted only to logical aggregation models can now route the members of every enabled dispatch group without gaining direct access to the underlying real provider models.
+- Cross-provider aggregated models now fail over to the next provider when an upstream stream reports quota exhaustion, including Trae Solo code 4008.
+- Sticky aggregate routing can escape a quota-exhausted provider when another member has a ready account.
+- FEFO keeps the v0.8.19 behavior that uses provider-reported quota window reset times to break ties when balances are known and equal.
+- Explicit upstream rate-limit resets now park the affected account/model on the first failure instead of spending a second request inside the soft-open circuit window.
+- Generic transient 429/5xx responses keep the existing soft-open behavior, so a single capacity blip does not take a healthy account offline.
+- Request-log row limits now expire the oldest excess detail into aggregate-only history instead of deleting whole request records, preserving usage and cost totals while keeping detailed payload storage bounded.
+- Cross-provider aggregation now treats WorkBuddy code 11102 as account-local model unavailability, evicts that model from the affected account, and fails over to the next provider instead of returning a terminal invalid-request error.
+- Per-attempt request details now retain the classified upstream error code and concrete route model, making failover chains such as `11102 → success` visible in the console.
+- An unavailable model is held off on that account for 15 minutes so a stale upstream catalog cannot immediately re-enable the same dead deployment.
 
 ### 中文
 
-- 当余额已知且相等时，FEFO 现在使用 Provider 真实上报的配额窗口重置时间打破平局；缺少重置数据时保持原有调度行为。
+- 开启跨供应商模型聚合的命名 API 密钥现在始终列出所有已启用调度组，不再受供应商目录冷启动或暂时缺失影响；模型列表响应也不会再复用其他密钥的缓存视图。
+- 仅允许逻辑聚合模型的 API 密钥现在可以正常路由所有已启用调度组的真实成员，同时仍不能直接调用底层真实供应商模型。
+- 跨供应商聚合模型在上游流式响应报告额度耗尽时会继续切换到下一个供应商，包括 Trae Solo 4008。
+- 当其他成员仍有可用账号时，粘性聚合路由不会再被额度耗尽的供应商锁住。
+- FEFO 保留 v0.8.19 的行为：余额已知且相等时，使用 Provider 上报的配额窗口重置时间打破平局。
+- 上游明确返回限流重置时间时，首次失败就会对对应账号/模型写入冷却，不再在软熔断窗口内浪费第二次请求。
+- 普通瞬时 429/5xx 仍保留软熔断行为，避免一次容量抖动就让健康账号离线。
+- 请求日志行数上限现在只把最老的超额明细转为汇总记录，不再整行删除请求历史，从而在限制明细存储体积的同时保留 usage 和成本汇总。
+- 跨供应商聚合现在会把 WorkBuddy 的 11102 识别为账号侧模型不可用，从该账号剔除此模型并切换到下一供应商，不再错误返回不可重试的请求错误。
+- 请求 attempt 明细现在会保存分类后的上游错误码和实际路由模型，控制台可以直接看到 `11102 → 成功` 这类故障转移链路。
+- 某账号上的不可用模型会进入 15 分钟模型级负缓存，避免上游陈旧目录刷新后立即重新启用同一个失效部署。
 
 ## 0.8.18 - 2026-12-16
 
