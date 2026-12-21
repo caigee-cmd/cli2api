@@ -293,16 +293,19 @@ export function AccountsPage() {
     })
     return () => { active = false }
   }, [])
-  // One initial load per mount (list + coverage), then re-pull the real
-  // upstream quota and last check-in status so cards show the freshest state.
-  // Both used to run as separate effects, doubling the list and coverage calls.
+  // One initial load per mount (list + coverage). Quota refresh only covers
+  // accounts that have never reported one: forcing every account used to fire
+  // one upstream quota call per account on each visit (serial waves of two), and
+  // live SSE quota events plus the per-card refresh already keep the rest fresh.
   useEffect(() => {
     let active = true
     aliveRef.current = true
     void reloadAccounts(false)
       .then((next) => {
         if (!active) return
-        return refreshAccountsInBatches((next || []).map((account) => account.id))
+        const missingQuota = (next || []).filter((account) => !account.quota).map((account) => account.id)
+        if (missingQuota.length === 0) return
+        return refreshAccountsInBatches(missingQuota)
       })
       .catch((error) => {
         if (active) setCheckinError(error instanceof Error ? error.message : String(error))

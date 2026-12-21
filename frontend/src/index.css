@@ -43,9 +43,9 @@
 .default,
 [data-theme="light"],
 [data-theme="default"] {
-  --radius: 0.625rem;
-  --field-radius: 0.5rem;
-
+  /* Radius comes from HeroUI (`--radius: 0.5rem`, `--field-radius: 12px`).
+     DESIGN.md forbids overriding either; local overrides made cards 30px and
+     fields 8px, drifting from the documented scale. */
   --background: oklch(0.985 0 0);
   --foreground: oklch(0.145 0 0);
   --surface: oklch(1 0 0);
