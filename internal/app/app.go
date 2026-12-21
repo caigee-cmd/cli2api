@@ -117,7 +117,12 @@ func New(cfg config.Config) *App {
 		runtimeDir = filepath.Join("/tmp", "cli2api-runtime")
 	}
 	ring := applogs.NewRing(2000)
-	log.SetOutput(io.MultiWriter(os.Stderr, ring))
+	// One redaction pass in front of both sinks. The ring already redacted what
+	// the console shows, but the stderr copy (the container log) was written
+	// verbatim, so a credential that reached a log statement stayed readable
+	// there.
+	sinks := io.MultiWriter(os.Stderr, ring)
+	log.SetOutput(applogs.RedactingWriter(sinks))
 	// Single-process SQLite deployment: any request row still open at startup
 	// belongs to a previous process that was replaced or crashed. Reconcile it
 	// before serving so stale started/streaming rows do not linger forever.
@@ -133,7 +138,7 @@ func New(cfg config.Config) *App {
 		DataDir: runtimeDir, BasePort: cfg.WorkerBasePort, NodeBinary: cfg.NodeBinary,
 		DaemonPath: cfg.WorkerDaemonPath, QoderCLIPath: cfg.QoderCLIPath, QoderCNCLIPath: cfg.QoderCNCLIPath,
 		TemplatePath: cfg.PlainTemplatePath, ProxyAPIKey: proxyAPIKey, ProxyURL: proxyURL,
-		MaxLogWriters: io.MultiWriter(os.Stderr, ring),
+		MaxLogWriters: applogs.RedactingWriter(io.MultiWriter(os.Stderr, ring)),
 	}, store, nil)
 	// Existing provider-region groups migrate to provider policies before the
 	// runtime starts, so workers see the same unified values on first boot.

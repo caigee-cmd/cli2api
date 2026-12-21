@@ -833,16 +833,21 @@ func quotaSnapshotStale(q *QuotaSnapshot, now time.Time, delay time.Duration) bo
 }
 
 // quotaNeedsRevalidation reports whether an account's quota should be
-// re-probed: its snapshot says Exceeded, or (Devin) a chat-path daily/weekly
-// quota 429 put the whole account in cooldown while the cached snapshot still
-// looks healthy. Without the second case the early release in
-// clearRecoveredDevinQuota could only happen after a manual refresh
-// (CLIProxyAPI b946d54e / #6690).
+// re-probed: its snapshot says Exceeded, or a chat-path daily/weekly quota 429
+// put the whole account in cooldown while the cached snapshot still looks
+// healthy. Without the second case a quota-cooled account could only be
+// re-probed after a manual refresh, so its card kept a stale snapshot for the
+// whole cool-down window (up to 24h) and nothing self-healed.
+//
+// This used to apply to Devin only. Any provider that parks an account on a
+// quota classification needs the same refresh: the probe is read-only, it is
+// rate-limited by the per-account probe ladder, and an operator who wants the
+// account back needs current numbers to decide.
 func quotaNeedsRevalidation(item Item, now time.Time) bool {
 	if item.Quota != nil && item.Quota.Exceeded {
 		return true
 	}
-	return item.Provider == "devin" && item.AccountUpstreamQuotaCooling(now)
+	return item.AccountUpstreamQuotaCooling(now)
 }
 
 // quotaNeedsRevalidationFor adds the FEFO-only case: a trustworthy package set

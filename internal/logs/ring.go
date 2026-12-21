@@ -1,6 +1,7 @@
 package logs
 
 import (
+	"io"
 	"regexp"
 	"strings"
 	"sync"
@@ -196,4 +197,36 @@ func redactSecrets(line string) string {
 	line = userKeyRe.ReplaceAllString(line, "user_[redacted]")
 	line = jwtRe.ReplaceAllString(line, "[redacted-jwt]")
 	return line
+}
+
+// RedactSecrets strips credential shapes from a log line.
+func RedactSecrets(line string) string { return redactSecrets(line) }
+
+// RedactingWriter wraps w so every chunk written through it is redacted first.
+//
+// The console ring already redacts when it stores an entry, but the stderr copy
+// of the same line was emitted verbatim, so a credential that reached a log
+// statement survived in the container log. Both sinks now share one redaction
+// pass, and applying it twice is harmless.
+type redactingWriter struct {
+	w io.Writer
+}
+
+// RedactingWriter returns a writer that redacts credential shapes before
+// forwarding to w.
+func RedactingWriter(w io.Writer) io.Writer {
+	if w == nil {
+		return io.Discard
+	}
+	return redactingWriter{w: w}
+}
+
+func (w redactingWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if _, err := io.WriteString(w.w, redactSecrets(string(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }

@@ -159,20 +159,33 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 			lines = append(lines, line)
 		}
 		for _, line := range lines {
-			if fr := SSEDeltaFinishReason(line); fr != "" {
-				stats.FinishReason = fr
+			// Cheap byte gates before the JSON decoders: a plain content delta
+			// carries neither member, and decoding it twice per token was the
+			// largest avoidable cost on the OpenAI relay path.
+			if stream.StringMayCarryFinishReason(line) {
+				if fr := SSEDeltaFinishReason(line); fr != "" {
+					stats.FinishReason = fr
+				}
 			}
-			if usage, ok := parseStreamUsageLineWithSource(line, defaultUsageSource); ok {
-				usage.FirstTokenAt = stats.FirstTokenAt
-				usage.SSEEventCount = stats.SSEEventCount
-				usage.BytesRead = stats.BytesRead
-				usage.LastEvent = stats.LastEvent
-				stats.MergeUsage(usage)
-				stats.FirstTokenAt = usage.FirstTokenAt
-				stats.SSEEventCount = usage.SSEEventCount
-				stats.BytesRead = usage.BytesRead
-				stats.LastEvent = usage.LastEvent
-				stats.FinishReason = usage.FinishReason
+			if stream.StringMayCarryUsage(line) {
+				if usage, ok := parseStreamUsageLineWithSource(line, defaultUsageSource); ok {
+					usage.FirstTokenAt = stats.FirstTokenAt
+					usage.SSEEventCount = stats.SSEEventCount
+					usage.BytesRead = stats.BytesRead
+					usage.LastEvent = stats.LastEvent
+					stats.MergeUsage(usage)
+					stats.FirstTokenAt = usage.FirstTokenAt
+					stats.SSEEventCount = usage.SSEEventCount
+					stats.BytesRead = usage.BytesRead
+					stats.LastEvent = usage.LastEvent
+					// MergeUsage already keeps the earlier finish reason when
+					// this frame has none; assigning it unconditionally used to
+					// wipe a finish_reason that arrived in the same chunk as
+					// usage and turned a complete turn into a 502.
+					if usage.FinishReason != "" {
+						stats.FinishReason = usage.FinishReason
+					}
+				}
 			}
 		}
 		if _, err := io.WriteString(writer, strings.Join(lines, "\n")+"\n\n"); err != nil {

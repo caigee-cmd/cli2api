@@ -52,6 +52,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc(endpoint.ChatCompletionsPath, s.withAPIKey(s.gatewayHandler().HandleChatCompletions))
 	s.mux.HandleFunc(endpoint.MessagesPath, s.withAPIKey(s.gatewayHandler().HandleAnthropicMessages))
 	s.mux.HandleFunc(endpoint.ResponsesPath, s.withAPIKey(s.gatewayHandler().HandleResponses))
+	// Any other /v1 path is a client bug, not a console navigation. Answer with
+	// the same JSON error envelope the SDKs parse instead of the SPA 404 text,
+	// which left callers with "404 page not found" and no error code.
+	s.mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, http.StatusNotFound, "unknown_endpoint", "Unsupported endpoint: "+r.URL.Path)
+	})
 
 	ui := withUISecurityHeaders(webui.Handler())
 	s.mux.Handle("/assets/", ui)
