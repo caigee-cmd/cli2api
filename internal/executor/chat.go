@@ -2956,9 +2956,10 @@ func truncateErr(msg string) string {
 
 // logResolvedReasoning emits one line per successful chat attempt showing the
 // reasoning level actually sent upstream. Empty levels are omitted to keep
-// noise down for providers that do not accept a reasoning knob.
+// noise down for providers that do not accept a reasoning knob, and the line is
+// opt-in because the resolved level is already recorded in the request log.
 func logResolvedReasoning(ctx context.Context, source string, item Item, model, level string) {
-	if level == "" {
+	if level == "" || !reasoningDebugOn() {
 		return
 	}
 	log.Printf("chat reasoning resolved request_id=%q source=%q account=%q provider=%q model=%q level=%q",

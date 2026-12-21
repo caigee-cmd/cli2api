@@ -236,7 +236,7 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	if modelRegion != "" {
 		ctx = WithRegionFilter(ctx, modelRegion)
 	}
-	if requestedReasoning != "" {
+	if requestedReasoning != "" && reasoningDebugOn() {
 		log.Printf("request reasoning request_id=%q model=%q level=%q", requestID, request.Model, requestedReasoning)
 	}
 	if aggregatePlan != nil {
@@ -554,6 +554,19 @@ func RequestedReasoningLevel(req translate.ChatRequest) string {
 // diagnostics are opt-in so normal request paths stay quiet.
 func sessionAffinityDebugOn() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("CLI2API_AFFINITY_DEBUG"))) {
+	case "1", "true", "on", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+// reasoningDebugOn gates the per-request reasoning trace lines. Both the
+// requested and the resolved level are already persisted in the request log and
+// shown in the console, so the two stderr lines were duplicate accounting on
+// every single request: opt in only while diagnosing level resolution.
+func reasoningDebugOn() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CLI2API_REASONING_DEBUG"))) {
 	case "1", "true", "on", "yes":
 		return true
 	default:

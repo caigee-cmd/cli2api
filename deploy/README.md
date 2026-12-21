@@ -36,10 +36,12 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
 Add `--build` to build from the checked-out source. Only `127.0.0.1:3010` is
 published.
 
-Save the administrator key printed once in the first-start logs:
+The console key is written to `/data/admin-key.txt` (mode 0600) in the data
+volume on first start and refreshed after a rotation. It is never written to the
+container log. Read it with:
 
 ```bash
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml logs qoder-api-proxy
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec qoder-api-proxy cat /data/admin-key.txt
 ```
 
 Open `http://127.0.0.1:3010`, sign in with that key, and add an account.

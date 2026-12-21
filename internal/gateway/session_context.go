@@ -74,6 +74,36 @@ var conversationBodyKeys = []string{
 // shape "user_<hash>_account_<uuid>_session_<uuid>".
 var claudeCodeSessionSuffix = regexp.MustCompile(`_session_([A-Za-z0-9-]+)$`)
 
+// metadataNeedle marks a body that can carry the Claude Code metadata.user_id
+// session. It is a quoted key form, so a description string that happens to
+// contain the word cannot match.
+var metadataNeedle = []byte(`"metadata"`)
+
+// sessionBodyNeedles mark every other payload alias for session identity. A
+// body without any of them cannot answer conversationIDFromRequest, so agent
+// traffic driven by headers never pays for a full-body map decode.
+var sessionBodyNeedles = [][]byte{
+	[]byte(`"session`),
+	[]byte(`"conversation`),
+	[]byte(`"prompt_cache_key`),
+	[]byte(`"promptCacheKey`),
+	[]byte(`"thread`),
+	[]byte(`"task`),
+	[]byte(`"chat`),
+}
+
+func bodyMayCarrySessionID(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	for _, needle := range sessionBodyNeedles {
+		if bytes.Contains(body, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // conversationIDFromRequest reads the conversation id without consuming the
 // body. Callers pass the already-decoded bytes when available.
 //
@@ -84,6 +114,10 @@ var claudeCodeSessionSuffix = regexp.MustCompile(`_session_([A-Za-z0-9-]+)$`)
 //  4. Session-Id / Session_id (Codex CLI)
 //  5. generic harness headers (OpenCode, Pi, Antigravity, ...)
 //  6. payload aliases (session_id, prompt_cache_key, conversation, ...)
+//
+// The body map is decoded lazily: only bodies that can actually carry a session
+// alias are parsed, so Codex and other header-driven clients skip a full-body
+// map decode of a multi-hundred-kilobyte request.
 func conversationIDFromRequest(r *http.Request, body []byte) string {
 	if r != nil {
 		if id := cleanID(r.Header.Get("X-CLI2API-Session")); id != "" {
@@ -93,8 +127,9 @@ func conversationIDFromRequest(r *http.Request, body []byte) string {
 			return id
 		}
 	}
+	oversized := len(body) > 64<<20
 	var top map[string]json.RawMessage
-	if len(body) > 0 && len(body) <= 64<<20 {
+	if !oversized && len(body) > 0 && bytes.Contains(body, metadataNeedle) {
 		_ = json.Unmarshal(body, &top)
 	}
 	if id := claudeCodeMetadataSessionID(top); id != "" {
@@ -111,6 +146,12 @@ func conversationIDFromRequest(r *http.Request, body []byte) string {
 				return id
 			}
 		}
+	}
+	if top == nil {
+		if oversized || !bodyMayCarrySessionID(body) {
+			return ""
+		}
+		_ = json.Unmarshal(body, &top)
 	}
 	if top == nil {
 		return ""

@@ -90,11 +90,35 @@ func ParseUsageLine(line string) (RelayStats, bool) {
 // "usage" object. Content deltas skip the full decode when it is absent.
 var UsageKeyNeedle = []byte(`"usage"`)
 
+// FinishReasonNeedle marks raw SSE payload bytes that may carry a
+// "finish_reason" member. Content deltas skip the full decode when it is
+// absent, so the common token chunk costs one byte scan instead of a JSON
+// unmarshal.
+var FinishReasonNeedle = []byte(`"finish_reason"`)
+
 // PayloadMayCarryUsage reports whether an SSE data payload can contain token
 // accounting. It is a cheap byte scan, not a JSON parse: false negatives are
 // impossible for a top-level, unescaped "usage" key.
 func PayloadMayCarryUsage(payload []byte) bool {
 	return bytes.Contains(payload, UsageKeyNeedle)
+}
+
+// PayloadMayCarryFinishReason reports whether an SSE data payload can contain
+// a finish_reason member. A false positive only costs one extra parse.
+func PayloadMayCarryFinishReason(payload []byte) bool {
+	return bytes.Contains(payload, FinishReasonNeedle)
+}
+
+// StringMayCarryUsage is PayloadMayCarryUsage for an SSE line that is still a
+// string, so relay loops do not allocate a []byte copy per frame.
+func StringMayCarryUsage(line string) bool {
+	return strings.Contains(line, `"usage"`)
+}
+
+// StringMayCarryFinishReason is PayloadMayCarryFinishReason for an SSE line
+// that is still a string.
+func StringMayCarryFinishReason(line string) bool {
+	return strings.Contains(line, `"finish_reason"`)
 }
 
 // ParseUsageLineWithSource is ParseUsageLine plus a default source for usage

@@ -46,7 +46,7 @@ func setOpenAICORSHeaders(w http.ResponseWriter, r *http.Request) {
 	header.Set("Access-Control-Allow-Origin", "*")
 	header.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	header.Set("Access-Control-Allow-Headers", sanitizeCORSAllowHeaders(r.Header.Get("Access-Control-Request-Headers")))
-	header.Set("Access-Control-Expose-Headers", "X-Request-Id, X-Trace-Id, X-Qoder-Account, X-CLI2API-Account, X-CLI2API-Provider, X-Qoder-Error-Kind, X-CLI2API-Error-Source")
+	header.Set("Access-Control-Expose-Headers", "X-Request-Id, X-Trace-Id, X-Qoder-Account, X-CLI2API-Account, X-CLI2API-Provider, X-Qoder-Error-Kind, X-CLI2API-Error-Source, X-CLI2API-Rectified")
 	header.Set("Access-Control-Max-Age", "600")
 }
 

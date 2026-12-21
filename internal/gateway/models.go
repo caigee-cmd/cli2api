@@ -8,6 +8,13 @@ import (
 )
 
 func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
+	// OpenAI clients only ever GET this endpoint. Answering other verbs with a
+	// 200 model list hid client mistakes (and made DELETE look successful).
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
+		return
+	}
 	var models []map[string]any
 	if h != nil && h.Models != nil {
 		fetched, err := h.Models(false, "")

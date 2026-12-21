@@ -48,14 +48,23 @@ func SanitizeChatToolNames(req *ChatRequest) map[string]string {
 			return nil
 		}
 		out := make([]json.RawMessage, 0, len(items))
+		changed := false
 		for _, item := range items {
-			out = append(out, rewriteToolObject(item, rewrite))
+			rewritten, itemChanged := rewriteToolObjectTracked(item, rewrite)
+			changed = changed || itemChanged
+			out = append(out, rewritten)
 		}
-		encoded, err := json.Marshal(out)
-		if err != nil {
-			return nil
+		// Most clients already send portable names. Re-encoding the whole tools
+		// array in that case was a full decode+encode of the schema per request
+		// for byte-identical output, which is the largest avoidable cost for
+		// agent clients that declare 30+ tools.
+		if changed {
+			encoded, err := json.Marshal(out)
+			if err != nil {
+				return nil
+			}
+			req.Tools = encoded
 		}
-		req.Tools = encoded
 	}
 	if !emptyJSON(req.ToolChoice) {
 		if rewritten := rewriteToolChoiceValue(req.ToolChoice, rewrite); string(rewritten) != string(req.ToolChoice) {
@@ -180,44 +189,69 @@ func rewriteToolChoiceValue(raw json.RawMessage, rewrite func(string) string) js
 }
 
 func rewriteToolObject(raw json.RawMessage, rewrite func(string) string) json.RawMessage {
+	out, _ := rewriteToolObjectTracked(raw, rewrite)
+	return out
+}
+
+// rewriteToolObjectTracked reports whether the object actually changed so the
+// caller can skip re-marshaling an array of already-portable tool names.
+func rewriteToolObjectTracked(raw json.RawMessage, rewrite func(string) string) (json.RawMessage, bool) {
 	var object map[string]json.RawMessage
 	if json.Unmarshal(raw, &object) != nil {
-		return raw
+		return raw, false
 	}
+	changed := false
 	typ := strings.ToLower(strings.TrimSpace(rawMapString(object, "type")))
 	if fnRaw, ok := object["function"]; ok {
 		var function map[string]json.RawMessage
 		if json.Unmarshal(fnRaw, &function) == nil {
 			if name := rawMapString(function, "name"); name != "" {
-				function["name"] = mustJSONString(rewrite(name))
-				if encoded, err := json.Marshal(function); err == nil {
-					object["function"] = encoded
+				encoded := mustJSONString(rewrite(name))
+				if string(encoded) != string(function["name"]) {
+					function["name"] = encoded
+					if reencoded, err := json.Marshal(function); err == nil {
+						object["function"] = reencoded
+						changed = true
+					}
 				}
 			}
 		}
 	}
 	if typ == "function" || typ == "custom" || (typ == "" && rawMapString(object, "name") != "") {
 		if name := rawMapString(object, "name"); name != "" {
-			object["name"] = mustJSONString(rewrite(name))
+			encoded := mustJSONString(rewrite(name))
+			if string(encoded) != string(object["name"]) {
+				object["name"] = encoded
+				changed = true
+			}
 		}
 	}
 	if nested, ok := object["tools"]; ok {
 		var children []json.RawMessage
 		if json.Unmarshal(nested, &children) == nil {
 			out := make([]json.RawMessage, 0, len(children))
+			nestedChanged := false
 			for _, child := range children {
-				out = append(out, rewriteToolObject(child, rewrite))
+				rewritten, childChanged := rewriteToolObjectTracked(child, rewrite)
+				nestedChanged = nestedChanged || childChanged
+				out = append(out, rewritten)
 			}
-			if encoded, err := json.Marshal(out); err == nil {
-				object["tools"] = encoded
+			if nestedChanged {
+				if encoded, err := json.Marshal(out); err == nil {
+					object["tools"] = encoded
+					changed = true
+				}
 			}
 		}
 	}
+	if !changed {
+		return raw, false
+	}
 	encoded, err := json.Marshal(object)
 	if err != nil {
-		return raw
+		return raw, false
 	}
-	return encoded
+	return encoded, true
 }
 
 func uniqueToolName(original string, used map[string]string) string {

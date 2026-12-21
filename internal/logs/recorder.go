@@ -560,43 +560,48 @@ func (r *RequestRecorder) PurgeLoop(stop <-chan struct{}, every time.Duration) {
 	}
 }
 
+// purgeOnce runs retention on the caller's goroutine.
+//
+// It must not go through the request-log write queue: that queue drops work
+// when it is full, so a busy gateway could silently stop pruning and grow the
+// database forever. PurgeLoop owns a dedicated goroutine, and the store is
+// bounded by a small connection pool, so running the statements here only
+// queues behind other SQLite work rather than being thrown away.
 func (r *RequestRecorder) purgeOnce() {
-	r.enqueue(func() {
-		ctx := context.Background()
-		changed := false
-		// Stage one: drop the detail, keep the totals. Doing this before the
-		// delete means a crash between the two stages leaves totals behind
-		// rather than losing them.
-		if expired, err := r.store.ExpireRequestLogDetail(ctx, time.Duration(RetentionDays())*24*time.Hour); err != nil {
-			logf("expire request log detail: %v", err)
-		} else if expired > 0 {
-			changed = true
-			logf("expired detail of %d request logs (totals kept)", expired)
-		}
-		// Stage two: delete rows past the totals window, and enforce the row
-		// caps. A row whose detail is already gone counts against the totals
-		// cap, not the detail cap, so the caps do not fight each other.
-		keep := time.Duration(TotalsRetentionDays()) * 24 * time.Hour
-		if deleted, err := r.store.PurgeRequestLogs(ctx, keep, MaxLogRows()); err != nil {
-			logf("purge request logs: %v", err)
-		} else if deleted > 0 {
-			changed = true
-		}
-		if !changed {
-			return
-		}
-		reclaimer, ok := r.store.(interface {
-			ReclaimSQLiteFreelist(context.Context) (bool, int, error)
-		})
-		if !ok {
-			return
-		}
-		if reclaimed, freelist, err := reclaimer.ReclaimSQLiteFreelist(ctx); err != nil {
-			logf("reclaim sqlite freelist: %v", err)
-		} else if reclaimed {
-			logf("reclaimed sqlite freelist pages=%d", freelist)
-		}
+	ctx := context.Background()
+	changed := false
+	// Stage one: drop the detail, keep the totals. Doing this before the
+	// delete means a crash between the two stages leaves totals behind
+	// rather than losing them.
+	if expired, err := r.store.ExpireRequestLogDetail(ctx, time.Duration(RetentionDays())*24*time.Hour); err != nil {
+		logf("expire request log detail: %v", err)
+	} else if expired > 0 {
+		changed = true
+		logf("expired detail of %d request logs (totals kept)", expired)
+	}
+	// Stage two: delete rows past the totals window, and enforce the row
+	// caps. A row whose detail is already gone counts against the totals
+	// cap, not the detail cap, so the caps do not fight each other.
+	keep := time.Duration(TotalsRetentionDays()) * 24 * time.Hour
+	if deleted, err := r.store.PurgeRequestLogs(ctx, keep, MaxLogRows()); err != nil {
+		logf("purge request logs: %v", err)
+	} else if deleted > 0 {
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	reclaimer, ok := r.store.(interface {
+		ReclaimSQLiteFreelist(context.Context) (bool, int, error)
 	})
+	if !ok {
+		return
+	}
+	if reclaimed, freelist, err := reclaimer.ReclaimSQLiteFreelist(ctx); err != nil {
+		logf("reclaim sqlite freelist: %v", err)
+	} else if reclaimed {
+		logf("reclaimed sqlite freelist pages=%d", freelist)
+	}
 }
 
 func (r *RequestRecorder) Store() RequestStore {

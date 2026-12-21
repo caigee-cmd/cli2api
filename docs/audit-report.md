@@ -1,0 +1,164 @@
+---
+id: cli2api-audit-report
+title: Project audit report
+scope: [backend, frontend, storage, security, build]
+status: canonical
+read-when: 需要了解本轮审计范围、证据来源、已修复与未修复缺陷时
+summary: 基于生产快照、基准测试和代码走查的项目审计结论；缺陷按证据分级，修复项标注提交。
+related: [docs/architecture.md, docs/refactoring-plan.md, docs/competitor-research.md, docs/PERF.md]
+last-updated: 2026-12-21
+---
+
+# CLI2API 审计报告
+
+## 1. 审计范围与方法
+
+| 维度 | 方法 | 证据 |
+|---|---|---|
+| 代码 | 逐包走查 `gateway` / `core` / `translate` / `executor` / `runtime` / `store` / `logs` / `console` / `server` / `app` | 仓库当前工作树 |
+| 生产行为 | 只读快照 + 容器指标 + 日志聚类 | `47.117.147.85` 上 `/data/backups` 中 2026-12-21T10:02 的 SQLite 快照（48,961 条请求记录），`docker stats`，`docker logs` |
+| 性能 | 仓库既有 benchmark + 新增 benchmark，`-benchmem` | `go test -bench ... -benchmem`，见 §4 |
+| 正确性 | 全量 `go test ./...`、`go vet ./...`、`go test -race`（CI） | 本地与 CI 结果 |
+| 协议 | 对照实现与测试阅读 `NATIVE_PROTOCOL_REQUESTS.md` 与 `gateway/*_test.go` | 仓库文档 + 测试 |
+
+生产快照的可用事实（本次判断的依据）：
+
+- 请求总量 48,961，时间跨度 2026-11-25 → 2026-12-21。
+- provider 分布：workbuddy 31,716 / codearts 9,853 / trae 5,161 / custom 2,186 / 空 45。
+- 状态分布：ok 47,344；incomplete 1,440；error 142；canceled 34。
+- 延迟（ok 样本，n=47,344）：`latency_ms` p50 5,038 / p95 23,255 / p99 45,572；`ttfb_ms` p50 2,502 / p95 10,172 / p99 20,512。
+- 缓存命中：47,344 条 ok 请求中 42,707 条 `cache_read_tokens > 0`，平均 `prompt_tokens` 293,220，平均 `cache_read_tokens` 265,684。
+- 重试：`attempt_count=1` 48,233；2 次 589；3 次 78；≥4 次 17。
+- 容器资源：稳态 80 MiB RSS、CPU 7.7%（2 vCPU / 1.6 GiB 主机）。
+
+结论先行：这是一个**已经高度优化过**的个人网关。本轮的价值不在“推倒重来”，而在于消除语义缺陷、削掉每请求的重复解析、并修好会长期积累的运维性问题。
+
+## 2. 已确认并修复的缺陷
+
+### 2.1 流结束原因被 usage 帧清空（正确性，已修复）
+
+`internal/core/stream/openai.go` 的 `ParseUsagePayloadWithSource` 从不填充 `RelayStats.FinishReason`，而 `internal/gateway/openai_stream.go` 在合并 usage 后无条件执行 `stats.FinishReason = usage.FinishReason`。当上游把 `finish_reason` 与 `usage` 放在同一个分片（OpenAI 兼容实现常见）且没有尾部 `[DONE]` 时：
+
+1. 第一遍扫描记录 `finish_reason="stop"`；
+2. usage 合并把它清成 `""`；
+3. `!sawDone` 的救援分支因为 `stats.FinishReason == ""` 无法触发；
+4. 客户端收到 `upstream_stream_incomplete`（HTTP 502）。
+
+修复：仅在 `usage.FinishReason != ""` 时覆盖（`MergeUsage` 本来就有同样的保护）。回归测试 `TestRelayOpenAIStreamKeepsFinishReasonWhenUsageSharesTheChunk`。
+
+### 2.2 流式转发每分片解析两次（性能，已修复）
+
+同一文件的两步循环对每个 `data:` 行各做一次完整 `json.Unmarshal`：`SSEDeltaFinishReason` 与 `parseStreamUsageLineWithSource`。内容分片既不携带 `finish_reason` 也不携带 `usage`，两次解析全部是浪费。
+
+修复：先用 `stream.StringMayCarryFinishReason` / `StringMayCarryUsage` 做零分配字节扫描；命中才解析。无法出现漏判：两者都是带引号的 JSON 成员名。
+
+实测：`BenchmarkRelayOpenAIStream`（201 事件）0.77 ms / 4484 次分配 → 0.26 ms / 1059 次分配。
+
+### 2.3 会话标识强制整包解码（性能，已修复）
+
+`conversationIDFromRequest` 对每个请求把整个 body 解码成 `map[string]json.RawMessage`（Agent 请求体常达数百 KB，平均 prompt 29 万 token）。由请求头驱动的客户端（Codex 的 `Session-Id` / `Thread-Id`）根本不需要这次解码。
+
+修复：按需解码。body 里没有 `"metadata"` 且没有会话别名时不解析；命中会话头就直接返回。
+
+实测：128 KB body + 会话头 311 µs / 58 KB / 29 allocs → 12 µs / 32 B / 2 allocs。
+
+### 2.4 工具名每次请求都重新编码（性能，已修复）
+
+`translate.SanitizeChatToolNames` 无论是否需要改写，都把 `tools` 数组逐项解码并重新 `json.Marshal`。绝大多数客户端声明的名称本来就合规。
+
+修复：`rewriteToolObjectTracked` 返回是否真的改变；数组只在有改动时才重新编码。
+
+### 2.5 Anthropic thinking 清理器无条件整包走查（性能，已修复）
+
+`RectifyAnthropicRequest` 默认开启，对每条消息、每个 content block 逐个 `json.Unmarshal`，即使 body 里根本没有 thinking 块或签名字段。
+
+修复：入口按字节门控（`thinking"` / `"signature"`）。语义变化：无效 JSON 现在由后续的 `ParseMessages` 报错（仍是 400），而不是由清理器报错。
+
+### 2.6 每请求两条 reasoning 日志（噪声 + 成本，已修复）
+
+`executor.Prepare` 与 `executor.logResolvedReasoning` 各写一条 stderr 日志，每条请求两次。生产日志中这是绝对主体（`request reasoning` / `chat reasoning resolved` 各占一半）。
+
+两个值本来就持久化在 `request_logs.requested_reasoning` / `resolved_reasoning` 并显示在控制台。修复：改由 `CLI2API_REASONING_DEBUG` 显式开启。
+
+### 2.7 `/v1/models` 接受任意方法（HTTP 语义，已修复）
+
+`HandleModels` 没有方法检查，`DELETE /v1/models` 返回 200 模型列表。
+
+修复：仅 GET/HEAD，其余 405 + `Allow`。同时给三个 POST 入口的 405 补上 `Allow`，并让未知 `/v1/...` 路径返回 JSON 错误结构（此前落到 SPA 的纯文本 `404 page not found`，SDK 无法解析）。
+
+### 2.8 保留期清理与请求日志共用丢队列（运维，已修复）
+
+`logs.RequestRecorder.purgeOnce` 把清理任务投进 `queue`（容量 256，满即丢弃）。网关繁忙时清理可能被静默丢弃，`request_logs` 会无界增长。
+
+修复：清理跑在自己的 goroutine 上（`PurgeLoop` 本来就独占一个），不再经过丢弃队列。
+
+### 2.9 stderr 日志未脱敏（安全，已修复）
+
+`logs.Ring` 写入前脱敏，但 `app.New` 用 `io.MultiWriter(os.Stderr, ring)` 直连标准错误，容器日志里的凭据明文保留。
+
+修复：`logs.RedactingWriter` 在 fan-out 之前统一脱敏，`log` 与子进程输出两条链路都覆盖。
+
+### 2.10 配额冷却后快照永久过期（可靠性，已修复）
+
+`runtime.quotaNeedsRevalidation` 只对 Devin 的账号级配额冷却做重新探测。其它 provider 被 429 判为 `quota` 后，账号级冷却最长 24 小时，期间缓存的配额快照不再刷新：控制台看到的是过期数据，也没有任何自动恢复路径。
+
+修复：对所有 provider 的账号级 quota 冷却都触发一次探测（探测受既有 per-account 探测阶梯限流，只读）。**未**改变“自动解除冷却”的范围：自动解除仍只对 Devin 生效，因为其它 provider 的 `QuotaInfo` 无法证明“已恢复”，贸然解除会退化成 429 循环。
+
+## 3. 已确认但本轮未修复（按风险排序）
+
+### 3.1 账号级配额冷却最长 24h 无法自愈（中）
+
+接 2.10：其它 provider 的快照会刷新，但冷却本身仍要等到期或由操作者手动清除。要真正自愈需要每个 provider 提供“当前是否仍有配额”的可信信号；当前 `providers.QuotaInfo` 对多数 provider 无法表达这一点。留待 provider 层补齐信号后再做，避免用猜测替代证据。
+
+### 3.2 `/v1/responses` 单请求 5–6 次整包解析（中，影响 Codex 客户端）
+
+`gateway/responses.go` 依次调用 `conversationIDFromRequest`（body 解码）、`translate.ParseResponses`（`ParseNativeResponses` 复制 + 字段解码）、`codec.DecodeResponses`（再次解码）、`native.Compat()`（第三次解码）、`ResponseToolNames`（再复制并解析）。会话标识那次已由 2.3 削掉；剩余四次需要把 IR 与 compat 解码合并，属于跨包重构，风险高于本轮收益，列入 `docs/refactoring-plan.md`。
+
+### 3.3 `/v1/messages` 的请求体仍被解析多遍（中）
+
+`readConversationBody`、`shouldRectifyAnthropicRequest`、`ParseMessages`、`conversationIDFromRequest` 各自解析。2.3 与 2.5 已去掉其中两遍且能省掉整包 map，剩余两遍属于 codec 设计，同上。
+
+### 3.4 转换流把整段回复缓存进 `strings.Builder`（低）
+
+`gateway.compat_stream.go` 的 `streamedChatOutput` 累积全部 content/reasoning，而 Anthropic 转换器并不读它们（只读 finishReason / tool calls / 首 token 探测）。产线 `/v1/messages` 占比低，未造成实际内存压力；修法是改成只保留“首 token 是否出现”的布尔与尾部窗口。风险在于打乱首 token 判定，暂缓。
+
+### 3.5 `checkin_records` 没有保留期（低）
+
+唯一不会被清理的日志表。快照中 422 行、每天约 19 行，一年约 7k 行，量级可忽略。补清理会删除操作历史，收益不足。
+
+### 3.6 `request_logs` 行数上限只统计“仍带明细”的行（低）
+
+`store.PurgeRequestLogs` 的 20,000 行上限基于 `detail_expired = 0`。流量高于上限时，最老的明细行会被整体删除（连同汇总列），实际明细窗口会短于 7 天。当前生产约 1,880 行/天，未触及上限。
+
+### 3.7 控制台聚合查询与请求日志写共享单连接（低）
+
+`store` 固定 `SetMaxOpenConns(1)`。`SummarizeModelCosts` 在快照上全量扫描 49k 行耗时 92 ms；`/api/usage/cost` 缺省窗口等于汇总保留期（730 天），届时行数约 70 万、量级约 1.3 s。请求日志写入队列 256，理论上可被这类查询拖到丢行。未修：控制台 UI 实际都在传显式时间范围，且拆分读写连接会改变 SQLite 并发语义。
+
+### 3.8 认证在“无密钥”时 fail-open（低，仅测试可触发）
+
+`auth.Verifier.Authenticate` 在 `consoleKey == "" && keys == nil` 时返回 `KindNone`，而 `Identity.Console()` 把 `KindNone` 视为 console。生产路径不可达（`control.EnsureProxyAPIKey` 总会生成并持久化密钥），因此本轮只记录不修改：直接改语义会与 `verifier_test.go` 的既有契约冲突，收益低于风险。
+
+### 3.9 生产把 3010 直接发布在 0.0.0.0（部署事实，非代码缺陷）
+
+容器把 `3010` 映射到 `0.0.0.0`，控制台由单个静态密钥保护，无速率限制。个人网关下可接受，但这与 `AGENTS.md` 的“不要把管理端口暴露到公网”不一致。部署脚本建议改为 `127.0.0.1:3010:3010` 加反代；本轮未改，因为会中断现有客户端的连接方式。
+
+## 4. 性能基准（本轮）
+
+环境：Windows 11 / amd64，i5-12500，`go test -bench ... -benchmem -count=1`。
+
+| Benchmark | 修改前 | 修改后 |
+|---|---|---|
+| `BenchmarkRelayOpenAIStream`（201 事件） | 0.77 ms / 290 KB / 4484 allocs | 0.26 ms / 103.6 MB/s / 1059 allocs |
+| `BenchmarkConversationIDFromRequestHeaderBigBody`（128 KB，带会话头） | 311 µs / 58,401 B / 29 allocs | 12.3 µs / 32 B / 2 allocs |
+| `BenchmarkConversationIDFromRequestBodyAlias`（128 KB，body 别名） | 311 µs（同上路径） | 311 µs（未变，仍需整包解析） |
+| `BenchmarkSanitizeChatToolNamesPortable40` | 含 40 个工具数组的重新编码 | 360 µs / 129 KB / 1822 allocs（仅解码） |
+
+说明：`BenchmarkRelayOpenAIStream` 是唯一在修改前后都存在的基准，因此只有它有同口径的前后对比；会话标识与工具名两项是新增基准，修改前的数值由“同函数走整包解析分支”的对照基准给出（`...BodyAlias` 即为该分支）。
+
+## 5. 未覆盖或无法在本环境验证的部分
+
+- 真实上游协议回归：本机没有可用账号凭据，无法对所有 provider 做在线回放。生产容器日志显示 workbuddy / trae / codearts 三条链路在运行，但本轮未对其做协议级断言。
+- `go test -race ./...` 仅在 CI（Linux + cgo）执行；本机为 Windows，未本地运行 race。
+- 前端视觉验收：已构建并检查 bundle 组成，未在本轮做逐页浏览器截图对照（见 `docs/refactoring-plan.md` 的剩余项）。
+- 未验证“生产环境是否真的出现过由 2.1 导致的 502”：快照中 1,440 条 `incomplete` 里有 1,435 条 `upstream_terminal` / `downstream_terminal` / `flush_state` 全为空，无法据此判断是旧版本写入的行还是本轮修复可覆盖的真实缺陷。2.1 的结论来自代码路径与新增回归测试，不来自生产错误码统计。
+- 生产 `incomplete` 的分布（workbuddy 1,393、codearts 34、custom 13）按天集中在 12-16（464）、12-11（152）、12-15（140），与 12-17 之后的版本无关；这提示它更可能是某个历史版本的上游中断模式，但本轮没有上游抓包证据，故不作为结论。

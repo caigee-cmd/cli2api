@@ -73,15 +73,13 @@ func New(cfg config.Config) *App {
 	if err != nil {
 		panic(err)
 	}
-	if initialized {
-		// Never log the secret itself: it is both the console key and an
-		// unrestricted /v1 key, and container logs outlive the container.
-		prefix := proxyAPIKey
-		if len(prefix) > 8 {
-			prefix = prefix[:8]
-		}
-		log.Printf("[security] initialized API key and stored it in SQLite: %s***", prefix)
-	}
+	// Publish the console key where the operator can retrieve it without the
+	// secret ever reaching the log. Printing the key in full is unsafe (logs
+	// outlive the container); printing only a prefix is unusable, because the
+	// environment cannot seed the key and the console's rotate endpoint itself
+	// requires the key. The file sits beside the SQLite database that already
+	// holds the same value, so it does not widen the trust boundary.
+	publishConsoleKey(cfg.DataDir, proxyAPIKey, initialized)
 	proxyURL, err := EnsureProxyURL(context.Background(), store, cfg.ProxyURL)
 	if err != nil {
 		panic(err)
@@ -117,7 +115,12 @@ func New(cfg config.Config) *App {
 		runtimeDir = filepath.Join("/tmp", "cli2api-runtime")
 	}
 	ring := applogs.NewRing(2000)
-	log.SetOutput(io.MultiWriter(os.Stderr, ring))
+	// One redaction pass in front of both sinks. The ring already redacted what
+	// the console shows, but the stderr copy (the container log) was written
+	// verbatim, so a credential that reached a log statement stayed readable
+	// there.
+	sinks := io.MultiWriter(os.Stderr, ring)
+	log.SetOutput(applogs.RedactingWriter(sinks))
 	// Single-process SQLite deployment: any request row still open at startup
 	// belongs to a previous process that was replaced or crashed. Reconcile it
 	// before serving so stale started/streaming rows do not linger forever.
@@ -133,7 +136,7 @@ func New(cfg config.Config) *App {
 		DataDir: runtimeDir, BasePort: cfg.WorkerBasePort, NodeBinary: cfg.NodeBinary,
 		DaemonPath: cfg.WorkerDaemonPath, QoderCLIPath: cfg.QoderCLIPath, QoderCNCLIPath: cfg.QoderCNCLIPath,
 		TemplatePath: cfg.PlainTemplatePath, ProxyAPIKey: proxyAPIKey, ProxyURL: proxyURL,
-		MaxLogWriters: io.MultiWriter(os.Stderr, ring),
+		MaxLogWriters: applogs.RedactingWriter(io.MultiWriter(os.Stderr, ring)),
 	}, store, nil)
 	// Existing provider-region groups migrate to provider policies before the
 	// runtime starts, so workers see the same unified values on first boot.
