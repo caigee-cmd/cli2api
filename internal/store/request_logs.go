@@ -119,7 +119,7 @@ func (s *Store) ListRequestLogs(ctx context.Context, filter accounts.RequestLogF
 	where, args := buildRequestLogWhere(filter)
 	countQuery := "SELECT COUNT(*) FROM request_logs" + where
 	var total int
-	if err := s.db.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
+	if err := s.readHandle().QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
 		return accounts.RequestLogList{}, fmt.Errorf("count request logs: %w", err)
 	}
 
@@ -132,7 +132,7 @@ func (s *Store) ListRequestLogs(ctx context.Context, filter accounts.RequestLogF
 			FROM request_logs
 			LEFT JOIN request_usage_details AS rud ON rud.request_id = request_logs.id` + requestLogsAccountJoin + where + ` ORDER BY request_logs.created_at DESC, request_logs.id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readHandle().QueryContext(ctx, query, args...)
 	if err != nil {
 		return accounts.RequestLogList{}, fmt.Errorf("list request logs: %w", err)
 	}
@@ -244,7 +244,7 @@ func (s *Store) SummarizeRequestUsage(ctx context.Context, from, to time.Time, a
 	}
 
 	// Totals: tokens, cache, requests/errors, latency and credit samples.
-	totalRow := s.db.QueryRowContext(ctx, `
+	totalRow := s.readHandle().QueryRowContext(ctx, `
 SELECT
 	  COUNT(*),
 	  COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0),
@@ -314,7 +314,7 @@ func (s *Store) summarizeUsageRows(ctx context.Context, where string, args []any
 	if withRealm {
 		realmSel = requestRealmExprJoined
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readHandle().QueryContext(ctx, `
 SELECT `+keyExpr+` AS k,
 	  `+realmSel+` AS realm,
 	  COUNT(*),
@@ -362,7 +362,7 @@ func (s *Store) summarizeCreditRows(ctx context.Context, where string, args []an
 	if withRealm {
 		realmSel = requestRealmExprJoined
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readHandle().QueryContext(ctx, `
 SELECT `+keyExpr+` AS k,
 	  `+realmSel+` AS realm,
 	  COUNT(*),
@@ -443,7 +443,7 @@ func percentileNearestRank(sorted []int, percentile int) int {
 }
 
 func (s *Store) GetRequestLog(ctx context.Context, id string) (accounts.RequestLog, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.readHandle().QueryRowContext(ctx, `
 			SELECT request_logs.id, request_logs.created_at, finished_at, stream, status, requested_model, mapped_model, requested_reasoning, resolved_reasoning, account_id, api_key_id,
 			       COALESCE(NULLIF(request_logs.provider, ''), rac.rac_provider, ''), routing,
 			       prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_source,
@@ -503,7 +503,7 @@ func (s *Store) getRequestUsageDetail(ctx context.Context, requestID string) (*a
 	var detail accounts.RequestUsageDetail
 	var created string
 	var credit sql.NullFloat64
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readHandle().QueryRowContext(ctx, `
 SELECT request_id, created_at, provider, credit, unit
 FROM request_usage_details WHERE request_id = ?`, requestID).Scan(
 		&detail.RequestID, &created, &detail.Provider, &credit, &detail.Unit,
@@ -562,7 +562,7 @@ func (s *Store) getRequestStreamDiagnostic(ctx context.Context, requestID string
 	var created, finished, upstreamRequestID, contextErr, cancellationSource, relayError string
 	var upstreamStatus sql.NullInt64
 	var sawDone int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.readHandle().QueryRowContext(ctx, `
 SELECT request_id, created_at, finished_at, upstream_status, upstream_request_id, context_err,
        cancellation_source, relay_error, sse_event_count, bytes_read, content_length,
        last_event, saw_done
@@ -592,7 +592,7 @@ FROM request_stream_diagnostics WHERE request_id = ?`, requestID).Scan(
 }
 
 func (s *Store) listRequestAttempts(ctx context.Context, requestID string) ([]accounts.RequestAttempt, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readHandle().QueryContext(ctx, `
 SELECT id, request_id, attempt_index, account_id, started_at, finished_at, status, http_status,
        error_kind, error_message, latency_ms, prompt_tokens, completion_tokens, usage_source
 FROM request_attempts WHERE request_id = ? ORDER BY attempt_index ASC, started_at ASC`, requestID)
@@ -1026,7 +1026,7 @@ func (s *Store) SummarizeModelCosts(ctx context.Context, from, to time.Time, api
 	filter := accounts.RequestLogFilter{From: &from, To: &to, APIKeyID: apiKeyID}
 	where, args := buildRequestLogWhere(filter)
 	where = whereAnd(where, "COALESCE(NULLIF(TRIM(mapped_model), ''), NULLIF(TRIM(requested_model), ''), '') <> ''")
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readHandle().QueryContext(ctx, `
 SELECT
   COALESCE(NULLIF(TRIM(mapped_model), ''), NULLIF(TRIM(requested_model), ''), '') AS model_id,
   `+providerKeyExprJoined+` AS provider,

@@ -146,6 +146,14 @@ last-updated: 2026-12-21
 
 实测：20 turn Responses 解析 190 µs / 133 allocs → **59 µs / 55 allocs**；Messages 解析约 52–77 µs / 99 allocs → **26 µs / 61 allocs**；300 KB 请求体读取约 290 µs → **18 µs**。
 
+### 2.16 SQLite 聚合查询阻塞请求日志写入（可靠性，已修复）
+
+共享单连接下，`SummarizeModelCosts` / usage 聚合等控制台查询会占住唯一连接；审计快照上 49k 行成本查询已需 92 ms，按 730 天窗口增长到约 70 万行时，足以让容量 256 的异步请求日志队列丢行。SQLite 本身已启用 WAL，读写并不需要互斥。
+
+修复：保留单写池（维持既有事务串行语义），新增 4 个 `query_only=1` 的读连接；请求日志列表、usage/cost 汇总和请求详情统一走读池。读连接仍带 `busy_timeout` 与 page cache，`Close`/`ReplaceDB` 会同时收拢两个池。
+
+验证：`TestStoreSeparatesWriterAndQueryOnlyReaders` 验证 1 写 / 4 只读连接且读池拒绝 schema 写入；`TestReadPoolServesRequestLogViewsDuringWriterTransaction` 在写事务持锁期间并发完成日志列表与成本聚合；`go test -race ./internal/store` 通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 ### 3.1 协议入口尚未共享 `ParsedRequest`（低，结构）
@@ -168,15 +176,12 @@ last-updated: 2026-12-21
 
 `store.PurgeRequestLogs` 的 20,000 行上限基于 `detail_expired = 0`。流量高于上限时，最老的明细行会被整体删除（连同汇总列），实际明细窗口会短于 7 天。当前生产约 1,880 行/天，未触及上限。
 
-### 3.6 控制台聚合查询与请求日志写共享单连接（低）
 
-`store` 固定 `SetMaxOpenConns(1)`。`SummarizeModelCosts` 在审计快照上全量扫描 49k 行耗时 92 ms；`/api/usage/cost` 缺省窗口等于汇总保留期（730 天），届时行数约 70 万、量级约 1.3 s。请求日志写入队列 256，理论上可被这类查询拖到丢行。未动的原因：控制台 UI 实际都在传显式时间范围；真正的修法是把连接池改成“1 写 + N 读”（WAL 下读写不互斥），这会改变 SQLite 并发语义，需要独立的压测，列入 `docs/refactoring-plan.md` R19。
-
-### 3.7 认证在“无密钥”时 fail-open（低，仅测试可触发）
+### 3.6 认证在“无密钥”时 fail-open（低，仅测试可触发）
 
 `auth.Verifier.Authenticate` 在 `consoleKey == "" && keys == nil` 时返回 `KindNone`，而 `Identity.Console()` 把 `KindNone` 视为 console。生产路径不可达（`control.EnsureProxyAPIKey` 总会生成并持久化密钥），因此本轮只记录不修改：直接改语义会与 `verifier_test.go` 的既有契约冲突，收益低于风险。
 
-### 3.8 生产把 3010 直接发布在 0.0.0.0（部署事实，非代码缺陷）
+### 3.7 生产把 3010 直接发布在 0.0.0.0（部署事实，非代码缺陷）
 
 容器把 `3010` 映射到 `0.0.0.0`，控制台由单个静态密钥保护，无速率限制。个人网关下可接受，但这与 `AGENTS.md` 的“不要把管理端口暴露到公网”不一致。部署脚本建议改为 `127.0.0.1:3010:3010` 加反代；本轮未改，因为会中断现有客户端的连接方式，属于需要操作者决策的变更。
 

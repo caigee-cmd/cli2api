@@ -1555,6 +1555,9 @@ func TestCloseDuringPersistentDBFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Closing the writer directly intentionally simulates a stuck database;
+	// Store.Close still has to release the independent query-only pool.
+	defer store.Close()
 	account, err := store.Create(ctx, accounts.CreateAccount{Name: "StuckClose", Enabled: false})
 	if err != nil {
 		t.Fatal(err)

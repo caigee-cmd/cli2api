@@ -36,7 +36,7 @@ last-updated: 2026-12-21
 | R16 | 转换流不再缓存整段回复 | 内存 | 已完成 |
 | R17 | 前端逐页视觉验收 | 前端 | 进行中 |
 | R18 | 全新安装拿不到控制台密钥 | 可用性 | 已完成 |
-| R19 | SQLite 读写连接分离 | 可靠性 | 未开始 |
+| R19 | SQLite 读写连接分离 | 可靠性 | 已完成 |
 
 ---
 
@@ -164,12 +164,13 @@ last-updated: 2026-12-21
 - **实测**（400×512 B，约 205 KB 文本）：4.37–4.51 ms / 3.59 MB → 3.58–3.93 ms / 2.68 MB。
 - **验证**：`BenchmarkAnthropicStreamConversionLongText`；gateway 全部流式测试不变通过。
 
-## R19 SQLite 读写连接分离（未开始）
+## R19 SQLite 读写连接分离（已完成）
 
 - **问题**：`store.SetMaxOpenConns(1)`，控制台聚合查询与请求日志异步写共用一条连接。审计快照上 `SummarizeModelCosts` 全量扫描 49k 行 92 ms，730 天窗口约 70 万行时约 1.3 s，足以把 256 容量的写队列拖到丢行。
-- **方案**：WAL 下读写不互斥，改为「1 个写连接 + N 个读连接」（`MaxOpenConns(N)` + 只读连接标志），并保持 `busy_timeout`；先加并发压测证明没有 `SQLITE_BUSY` 回归。
-- **风险**：写并发语义变化；必须在 CI 里跑 -race 与并发读写测试。
-- **完成标准**：成本查询与日志写入并发时，日志丢失为 0，查询延迟不高于单连接基线。
+- **方案**：WAL 下保持 1 个写连接，另开 4 个 `query_only=1` 连接；请求日志列表、usage/cost 聚合和请求详情查询全部走读池，写入与事务仍走单写池。
+- **实现**：`Store.readDB` 使用独立 DSN，每连接保留 `busy_timeout`、page cache 和 `query_only`；`Close`/`ReplaceDB` 正确收拢两个池。没有把写连接改成多写池，因此原有事务串行语义不变。
+- **验证**：`TestStoreSeparatesWriterAndQueryOnlyReaders` 验证 1 写 / 4 只读连接及拒绝 schema 写入；`TestReadPoolServesRequestLogViewsDuringWriterTransaction` 在写事务持锁期间并发完成日志列表与成本聚合；`go test -race ./internal/store` 通过。
+- **完成标准**：请求日志聚合不再占用异步写连接，读池能跨写事务返回一致快照，异常/关闭路径无泄漏。
 
 ## R17 前端逐页视觉验收（进行中）
 

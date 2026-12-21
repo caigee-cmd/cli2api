@@ -21,7 +21,14 @@ import (
 )
 
 type Store struct {
+	// db is the single writer pool. Keeping it at one connection serializes
+	// write transactions at database/sql instead of relying on SQLITE_BUSY.
 	db *sql.DB
+	// readDB is a separate query-only pool. Request-log statistics and cost
+	// aggregation can scan for hundreds of milliseconds; sharing the writer
+	// connection made the asynchronous log queue back up and eventually drop
+	// rows. WAL readers can run concurrently with the writer's snapshot.
+	readDB *sql.DB
 	// providerPolicyCache avoids reading the JSON secret on every account
 	// Get/List. Provider clients call Get per upstream request to resolve proxy
 	// settings, so this is a hot read path. Save/delete secret invalidates it.
@@ -56,6 +63,24 @@ func sqliteDSN(path string) string {
 	return path + "?_foreign_keys=on&_busy_timeout=5000&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)"
 }
 
+// sqliteReadConns bounds concurrent console/detail reads. Four connections let
+// slow aggregations overlap request-log writes without creating an unbounded
+// pool on a small personal deployment. Keep-alive reuse also avoids reopening
+// the SQLite file for every detail request.
+const sqliteReadConns = 4
+
+// sqliteReadDSN keeps every read-pool connection query-only while retaining
+// the per-connection busy timeout and page cache. journal_mode/synchronous are
+// owned by the writer DSN and intentionally omitted here so opening a reader
+// cannot try to mutate the database.
+func sqliteReadDSN(path string) string {
+	pragmas := "_foreign_keys=on&_busy_timeout=5000&_pragma=query_only(1)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)"
+	if strings.Contains(path, "?") {
+		return path + "&" + pragmas
+	}
+	return path + "?" + pragmas
+}
+
 func OpenStore(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("sqlite path required")
@@ -68,6 +93,7 @@ func OpenStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	// foreign_keys and busy_timeout are applied per connection from sqliteDSN
 	// at open time; do not rely on a one-shot Exec here, which would only cover
 	// whichever pooled connection it happened to run on.
@@ -76,15 +102,39 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	readDB, err := sql.Open("sqlite", sqliteReadDSN(path))
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open sqlite readers: %w", err)
+	}
+	readDB.SetMaxOpenConns(sqliteReadConns)
+	readDB.SetMaxIdleConns(sqliteReadConns)
+	if err := readDB.PingContext(context.Background()); err != nil {
+		readDB.Close()
+		db.Close()
+		return nil, fmt.Errorf("initialize sqlite readers: %w", err)
+	}
+	store.readDB = readDB
 	_ = os.Chmod(path, 0o600)
 	return store, nil
 }
 
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	var errs []error
+	if s.readDB != nil && s.readDB != s.db {
+		if err := s.readDB.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close sqlite readers: %w", err))
+		}
+	}
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close sqlite writer: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // sqliteFreelistReclaimPages is the freelist threshold before VACUUM. Below
@@ -92,9 +142,9 @@ func (s *Store) Close() error {
 const sqliteFreelistReclaimPages = 512
 
 // ReclaimSQLiteFreelist runs VACUUM when freelist_count is high enough to be
-// worth the exclusive lock. MaxOpenConns=1 means VACUUM stalls other store
-// work for the duration; callers should invoke it from the hourly purge path
-// only after rows were actually deleted or detail-expired.
+// worth the exclusive lock. The write pool has one connection, but query-only
+// readers may still hold a snapshot; busy_timeout bounds that wait. Callers
+// invoke it from the hourly purge path only after rows were actually removed.
 func (s *Store) ReclaimSQLiteFreelist(ctx context.Context) (reclaimed bool, freelist int, err error) {
 	if s == nil || s.db == nil {
 		return false, 0, fmt.Errorf("sqlite store unavailable")
@@ -120,12 +170,29 @@ func (s *Store) DB() *sql.DB {
 	return s.db
 }
 
+// readHandle returns the query-only pool, falling back to the writer for tests
+// or replacement handles that were opened before read/write separation existed.
+func (s *Store) readHandle() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
 // ReplaceDB swaps the SQLite handle. Persist-failure tests close the original
-// connection and reopen the same file while Manager is still running.
+// connection and reopen the same file while Manager is still running. The
+// replacement has no separate reader pool, so readHandle falls back to it.
 func (s *Store) ReplaceDB(db *sql.DB) {
 	if s == nil {
 		return
 	}
+	if s.readDB != nil && s.readDB != s.db {
+		_ = s.readDB.Close()
+	}
+	s.readDB = nil
 	s.db = db
 	s.invalidateProviderPolicyCache()
 }
