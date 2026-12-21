@@ -23,11 +23,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Request-log stats aggregation now uses the dedicated query-only SQLite reader pool as well, so dashboard statistics cannot occupy the connection used by asynchronous log writes.
+- Show gateway parse and pre-upstream timing in request stats and log details, including p50 and p95.
 
 ### 中文
 
-- 请求日志统计聚合现在同样使用只读 SQLite 连接池，控制台统计查询不会再占用异步日志写入所需的连接。
+- 在请求统计和日志详情中显示网关解析与上游开始的分段耗时，包括 p50 和 p95。
 
 ## 0.8.18 - 2026-12-16
 
