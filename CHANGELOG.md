@@ -23,11 +23,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Provider-granted API keys now apply the same grant filter to document-only aggregation definitions, so `/v1/models` does not expose a logical model whose reachable members are outside the key's provider scope.
+- Console authentication now rate-limits repeated invalid key attempts per direct peer, returning `429` with `Retry-After` while leaving successful console traffic untouched.
 
 ### 中文
 
-- 使用供应商授权的 API 密钥现在会对仅以 document 保存的聚合定义应用同样的授权过滤，避免 `/v1/models` 暴露超出密钥供应商范围的逻辑模型。
+- 控制台认证现在会按直连客户端对连续无效密钥尝试进行限流，返回带 `Retry-After` 的 `429`，同时不影响正常成功请求。
 
 ## 0.8.18 - 2026-12-16
 
