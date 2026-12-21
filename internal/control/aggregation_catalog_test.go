@@ -43,6 +43,65 @@ func TestMergeAggregationModelsKeepsAggregationWithOneVisibleMember(t *testing.T
 	}
 }
 
+func TestAggregationKeyModelsUsesConfiguredSetWithoutFullCatalog(t *testing.T) {
+	models := []map[string]any{{
+		"id": "member-a", "provider": "qoder", "object": "model",
+		"catalog_context_length": 200000, "max_output_tokens": 64000,
+	}}
+	list := aggregationCatalogLister{
+		{
+			ID: "logical-a", Name: "Logical A", Enabled: true,
+			Members: []accounts.AggregationMember{{Provider: "qoder", Model: "member-a"}},
+		},
+		{
+			ID: "logical-b", Name: "Logical B", Enabled: true,
+			Members: []accounts.AggregationMember{{Provider: "trae", Model: "member-b"}},
+		},
+		{
+			ID: "logical-off", Name: "Logical Off", Enabled: false,
+			Members: []accounts.AggregationMember{{Provider: "qoder", Model: "member-a"}},
+		},
+	}
+
+	got := AggregationKeyModels(context.Background(), list, models, nil)
+	a := aggregationTestEntry(got, "logical-a")
+	b := aggregationTestEntry(got, "logical-b")
+	if len(got) != 2 || a == nil || b == nil {
+		t.Fatalf("configured aggregation set = %#v, want logical-a and logical-b", got)
+	}
+	if aggregationTestEntry(got, "logical-off") != nil {
+		t.Fatalf("disabled aggregation leaked: %#v", got)
+	}
+	if a["catalog_context_length"] != 200000 || a["max_output_tokens"] != 64000 {
+		t.Fatalf("visible member capabilities were not applied: %#v", a)
+	}
+	if b["supports_images"] != false || b["can_disable_thinking"] != nil {
+		t.Fatalf("missing catalog must not invent member capabilities: %#v", b)
+	}
+}
+
+func TestAggregationKeyModelsAppliesProviderGrantsWithoutCatalog(t *testing.T) {
+	list := aggregationCatalogLister{
+		{
+			ID: "logical-qoder", Name: "Logical Qoder", Enabled: true,
+			Members: []accounts.AggregationMember{{Provider: "qoder", Region: "global", Model: "member-a"}},
+		},
+		{
+			ID: "logical-trae", Name: "Logical Trae", Enabled: true,
+			Members: []accounts.AggregationMember{{Provider: "trae", Region: "cn", Model: "member-b"}},
+		},
+	}
+
+	restricted := AggregationKeyModels(context.Background(), list, nil, []string{"qoder:global"})
+	if len(restricted) != 1 || restricted[0]["id"] != "logical-qoder" {
+		t.Fatalf("provider grant view = %#v, want only logical-qoder", restricted)
+	}
+	aggregationOnly := AggregationKeyModels(context.Background(), list, nil, []string{accounts.AggregationProvider})
+	if len(aggregationOnly) != 2 {
+		t.Fatalf("aggregation-only view = %#v, want both logical models", aggregationOnly)
+	}
+}
+
 func aggregationTestEntry(models []map[string]any, id string) map[string]any {
 	for _, model := range models {
 		if model["id"] == id {

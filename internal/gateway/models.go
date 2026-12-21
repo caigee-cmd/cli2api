@@ -15,6 +15,11 @@ func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
 		return
 	}
+	// The model list is identity-specific: it changes when a named key toggles
+	// aggregation or edits provider grants. Never let a browser or shared proxy
+	// reuse one key's list for another identity after such a change.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Vary", "Authorization, X-Api-Key")
 	var models []map[string]any
 	if h != nil && h.Models != nil {
 		fetched, err := h.Models(false, "")

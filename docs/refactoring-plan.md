@@ -37,6 +37,8 @@ last-updated: 2026-12-21
 | R17 | 前端逐页视觉验收 | 前端 | 已完成 |
 | R18 | 全新安装拿不到控制台密钥 | 可用性 | 已完成 |
 | R19 | SQLite 读写连接分离 | 可靠性 | 已完成 |
+| R20 | 请求日志明细上限保留汇总 | 可靠性 | 已完成 |
+| R21 | 聚合密钥模型列表以调度组为准 | 正确性 | 已完成 |
 
 ---
 
@@ -173,6 +175,20 @@ last-updated: 2026-12-21
 - **实现**：`Store.readDB` 使用独立 DSN，每连接保留 `busy_timeout`、page cache 和 `query_only`；`Close`/`ReplaceDB` 正确收拢两个池。没有把写连接改成多写池，因此原有事务串行语义不变。
 - **验证**：`TestStoreSeparatesWriterAndQueryOnlyReaders` 验证 1 写 / 4 只读连接及拒绝 schema 写入；`TestReadPoolServesRequestLogViewsDuringWriterTransaction` 在写事务持锁期间并发完成日志列表与成本聚合；`go test -race ./internal/store` 通过。
 - **完成标准**：请求日志聚合不再占用异步写连接，读池能跨写事务返回一致快照，异常/关闭路径无泄漏。
+
+## R20 请求日志明细上限保留汇总（已完成）
+
+- **问题**：`PurgeRequestLogs` 超过明细行上限时整行删除最老记录，连同 usage、token、cost 等长期汇总列一起丢失。
+- **方案**：抽出事务内共用的 `expireRequestLogDetailWhere`；时间窗口和行数上限都只清子表与详情列，保留 `request_logs` 汇总和 `detail_expired=1`。只有超过 totals 保留期的行才整行删除。
+- **验证**：`TestRequestLogsCapExpiresOldestDetailAndKeepsTotals` 验证五行全部保留、最老两行转汇总、三张子表明细清空；`go test ./internal/store ./internal/logs` 通过。
+- **完成标准**：行数上限限制明细体积而不缩短长期统计窗口，汇总查询结果不因 cap 变化。
+
+## R21 聚合密钥模型列表以调度组为准（已完成）
+
+- **问题**：聚合密钥的 `/v1/models` 先依赖实时供应商目录，目录为空、冷启动或成员缺失时会少返回已配置调度组；响应也没有禁止身份相关缓存。
+- **方案**：`control.AggregationKeyModels` 直接枚举已启用调度组，目录只补充能力字段；真实 provider grant 仍过滤不可路由成员。gateway 增加 `Cache-Control: no-store` 与 `Vary: Authorization, X-Api-Key`。
+- **验证**：control 覆盖空/部分目录、provider grant、aggregation-only sentinel；app 覆盖真实接线；gateway 覆盖缓存隔离头。
+- **完成标准**：密钥返回集合与已启用调度组一致，供应商目录变化不会改变集合，切换聚合开关后客户端不会复用旧列表。
 
 ## R17 前端逐页视觉验收（已完成）
 

@@ -32,6 +32,12 @@ func TestHandleModelsUsesAggregationKeyList(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	if got := rec.Header().Get("Vary"); got != "Authorization, X-Api-Key" {
+		t.Fatalf("Vary = %q, want identity headers", got)
+	}
 	var body struct {
 		Data []map[string]any `json:"data"`
 	}

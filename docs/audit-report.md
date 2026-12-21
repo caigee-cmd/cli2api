@@ -200,6 +200,22 @@ FEFO 只按 credit package 的最近到期日分组，provider 已经上报的 `
 
 验证：core route 的 equal/missing/different remaining 三组测试与 executor projection/reset 测试；全量 `go test ./...`、`go vet ./...`、`go test -race ./internal/core/route ./internal/executor` 通过。
 
+### 2.23 request_logs 明细上限会丢失汇总历史（可靠性，已修复）
+
+`store.PurgeRequestLogs` 的 20,000 行明细上限原先通过整行删除实现；流量超过上限时，最老明细行的 usage、token、cost 汇总列也会一起消失，使长期统计被提前截断。
+
+修复：上限只裁剪昂贵的明细。最老的超额行现在删除 attempt / usage / stream 子记录并清空详情文本，但保留 `request_logs` 的汇总列和 `detail_expired=1` 标记；超过总保留期的行仍按时间删除。明细查询上限、长期汇总窗口和数据库体积边界因此各自独立生效。
+
+验证：`TestRequestLogsCapExpiresOldestDetailAndKeepsTotals` 覆盖只过期最老两行、保留全部五行、删除三张子表的明细且保持新鲜行完整；`TestPurgeRequestLogsCapIgnoresTotalsOnlyRows` 与全量 store/logs 测试通过。
+
+### 2.24 聚合密钥的模型列表依赖供应商目录与 HTTP 缓存（正确性，已修复）
+
+开启“跨供应商模型聚合”的密钥本应以已启用调度组为唯一列表来源，但实现先合并实时供应商目录：目录为空、尚未刷新或暂时缺少某个成员时，配置中的逻辑模型会少返回；同时 `/v1/models` 未发送 `Cache-Control: no-store` / `Vary`，浏览器或共享代理可能继续复用开关变更前、甚至属于另一把密钥的列表。
+
+修复：新增 `control.AggregationKeyModels`，直接枚举已启用调度组并生成逻辑条目，实时目录只用于补充能力字段，不再决定模型是否存在；真实供应商授权仍按成员过滤。`/v1/models` 现在始终返回 `Cache-Control: no-store`，并按 `Authorization` / `X-Api-Key` 变化。
+
+验证：`TestAggregationKeyModelsUsesConfiguredSetWithoutFullCatalog` 覆盖目录只包含一个成员但返回全部两组；`TestAggregationKeyModelsAppliesProviderGrantsWithoutCatalog` 覆盖 provider grant 与 aggregation-only sentinel；`TestAggregationKeyModelsComesFromConfiguredGroups` 覆盖 app 接线；gateway 测试覆盖缓存头。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
@@ -207,16 +223,11 @@ FEFO 只按 credit package 的最近到期日分组，provider 已经上报的 `
 
 唯一不会被清理的日志表。审计快照中 422 行、每天约 19 行，一年约 7k 行，量级可忽略。补清理会删除操作历史，收益不足。
 
-### 3.2 `request_logs` 行数上限只统计“仍带明细”的行（低）
-
-`store.PurgeRequestLogs` 的 20,000 行上限基于 `detail_expired = 0`。流量高于上限时，最老的明细行会被整体删除（连同汇总列），实际明细窗口会短于 7 天。当前生产约 1,880 行/天，未触及上限。
-
-
-### 3.3 认证在“无密钥”时 fail-open（低，仅测试可触发）
+### 3.2 认证在“无密钥”时 fail-open（低，仅测试可触发）
 
 `auth.Verifier.Authenticate` 在 `consoleKey == "" && keys == nil` 时返回 `KindNone`，而 `Identity.Console()` 把 `KindNone` 视为 console。生产路径不可达（`control.EnsureProxyAPIKey` 总会生成并持久化密钥），因此本轮只记录不修改：直接改语义会与 `verifier_test.go` 的既有契约冲突，收益低于风险。
 
-### 3.4 生产把 3010 直接发布在 0.0.0.0（部署事实，非代码缺陷）
+### 3.3 生产把 3010 直接发布在 0.0.0.0（部署事实，非代码缺陷）
 
 容器把 `3010` 映射到 `0.0.0.0`，控制台由单个静态密钥保护，无速率限制。个人网关下可接受，但这与 `AGENTS.md` 的“不要把管理端口暴露到公网”不一致。部署脚本建议改为 `127.0.0.1:3010:3010` 加反代；本轮未改，因为会中断现有客户端的连接方式，属于需要操作者决策的变更。
 

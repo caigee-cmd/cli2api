@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"net/http"
-	"sort"
 
 	"github.com/caigee-cmd/cli2api/internal/control"
 )
@@ -14,7 +13,7 @@ import (
 // each logical ID through its aggregation plan and the account pool.
 func (a *App) aggregationKeyModels(ctx context.Context, r *http.Request, models []map[string]any) []map[string]any {
 	if a == nil {
-		return models
+		return []map[string]any{}
 	}
 	identity := a.requestIdentity(r)
 	if !identity.ModelAggregation {
@@ -24,24 +23,5 @@ func (a *App) aggregationKeyModels(ctx context.Context, r *http.Request, models 
 	if a.Control != nil {
 		lister = a.Control.Aggregations
 	}
-	merged := control.MergeAggregationModels(ctx, lister, models)
-	out := make([]map[string]any, 0, len(merged))
-	seen := make(map[string]bool, len(merged))
-	for _, model := range merged {
-		if provider, _ := model["provider"].(string); provider != "aggregation" {
-			continue
-		}
-		id, _ := model["id"].(string)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, model)
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		left, _ := out[i]["id"].(string)
-		right, _ := out[j]["id"].(string)
-		return left < right
-	})
-	return out
+	return control.AggregationKeyModels(ctx, lister, models, identity.AllowedProviders)
 }

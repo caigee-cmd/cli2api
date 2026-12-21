@@ -112,6 +112,64 @@ func MergeAggregationModels(ctx context.Context, lister AggregationLister, model
 	return out
 }
 
+// AggregationKeyModels builds the authoritative /v1/models list for a key
+// whose cross-provider aggregation switch is on. The configured enabled
+// aggregations decide which IDs appear; the live provider catalog is used only
+// to enrich capabilities when a member is currently visible. A cold, partial,
+// stale, or temporarily failed provider catalog must not change the set of
+// configured logical models exposed by the key.
+//
+// allowedGrants applies the same provider/region restriction as chat routing.
+// An empty grant list and the aggregation-only sentinel both expose every
+// enabled logical model; real provider grants expose a logical model only when
+// at least one of its members is allowed.
+func AggregationKeyModels(ctx context.Context, lister AggregationLister, models []map[string]any, allowedGrants []string) []map[string]any {
+	if lister == nil {
+		return []map[string]any{}
+	}
+	aggs, err := lister.List(ctx)
+	if err != nil || len(aggs) == 0 {
+		return []map[string]any{}
+	}
+	index := aggregationCatalogIndex(models)
+	ignoreGrants := len(allowedGrants) == 0 || accounts.IsAggregationOnly(allowedGrants)
+	out := make([]map[string]any, 0, len(aggs))
+	seen := make(map[string]bool, len(aggs))
+	for _, agg := range aggs {
+		if !agg.Enabled || (len(agg.Members) == 0 && strings.TrimSpace(agg.Document) == "") {
+			continue
+		}
+		if !ignoreGrants && !aggregationHasGrantedMember(agg, allowedGrants) {
+			continue
+		}
+		if strings.TrimSpace(agg.ID) == "" || seen[agg.ID] {
+			continue
+		}
+		seen[agg.ID] = true
+		members := resolveAggregationCatalogMembers(agg, index)
+		out = append(out, buildAggregationEntry(agg, members))
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		left, _ := out[i]["id"].(string)
+		right, _ := out[j]["id"].(string)
+		return left < right
+	})
+	return out
+}
+
+func aggregationHasGrantedMember(agg accounts.Aggregation, allowedGrants []string) bool {
+	for _, member := range agg.Members {
+		provider := accounts.NormalizeProviderFamily(member.Provider)
+		if raw := strings.ToLower(strings.TrimSpace(member.Provider)); raw == "" {
+			provider = ""
+		}
+		if provider != "" && accounts.GrantsAllowed(provider, member.Region, allowedGrants) {
+			return true
+		}
+	}
+	return false
+}
+
 // aggregationCatalogIndex groups catalog rows by (provider family, canonical
 // model name). The shared catalog keeps one row per provider, so an index keyed
 // by id alone would let whichever provider was appended last win.
@@ -288,11 +346,15 @@ func reasoningAccepted(options []string, level string) bool {
 // overrides win; otherwise every capability is the conservative intersection
 // computed from the resolved members.
 func buildAggregationEntry(agg accounts.Aggregation, members []aggregationCatalogMember) map[string]any {
-	entry := CloneModelEntry(members[0].entry)
-	for _, field := range inheritedAggregationFields {
-		delete(entry, field)
+	entry := map[string]any{"object": "model"}
+	caps := aggregationCapabilities{}
+	if len(members) > 0 {
+		entry = CloneModelEntry(members[0].entry)
+		for _, field := range inheritedAggregationFields {
+			delete(entry, field)
+		}
+		caps = summarizeAggregationCapabilities(members)
 	}
-	caps := summarizeAggregationCapabilities(members)
 
 	entry["id"] = agg.ID
 	entry["display_name"] = agg.Name
