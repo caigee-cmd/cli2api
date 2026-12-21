@@ -230,6 +230,12 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 	if kind == KindRateLimit && quotaLike(lower, code, typ) {
 		kind = KindQuota
 	}
+	if kind == KindInvalidRequest && modelNotAvailableLike(lower, code) {
+		// Some adapters initially label every HTTP 400 as invalid_request. A
+		// model-scoped "not available" answer is retryable on another member of
+		// a cross-provider aggregation, so it must escape that generic bucket.
+		kind = KindModelNotAvailable
+	}
 
 	out := Classified{
 		Kind: kind, Message: strings.TrimSpace(msg), Code: firstNonEmpty(code, kind), Type: firstNonEmpty(typ, "api_error"),
@@ -371,6 +377,8 @@ func extractError(body string) (msg, code, typ, kind string) {
 			}
 		}
 		if m, ok := parsed["message"].(string); ok {
+			msg = m
+		} else if m, ok := parsed["msg"].(string); ok {
 			msg = m
 		}
 		code = stringifyJSONCode(parsed["code"])
@@ -532,11 +540,14 @@ func notReadyLike(lower string) bool {
 }
 
 func modelNotAvailableLike(lower, code string) bool {
-	if code == "model_not_available" || code == "model_catalog_unavailable" {
+	if code == "model_not_available" || code == "model_catalog_unavailable" || code == "11102" {
 		return true
 	}
 	return strings.Contains(lower, "model_not_available") ||
 		strings.Contains(lower, "is not available for this qoder account") ||
 		strings.Contains(lower, "model_catalog_unavailable") ||
-		strings.Contains(lower, "no accounts serve model")
+		strings.Contains(lower, "no accounts serve model") ||
+		strings.Contains(lower, "service info not found") ||
+		strings.Contains(lower, "model unavailable. please switch models") ||
+		strings.Contains(lower, "当前模型不可用，请切换模型")
 }

@@ -252,6 +252,17 @@ func TestClassifyModelNotAvailableDoesNotCooldown(t *testing.T) {
 	}
 }
 
+func TestClassifyWorkBuddyModelUnavailableOverridesInvalidRequestHint(t *testing.T) {
+	body := `{"code":11102,"msg":"model [DeepSeek-V4.1-Flash] service info not found","displayMsg":{"en":"Model unavailable. Please switch models"}}`
+	got := Classify(400, body, "", KindInvalidRequest, "")
+	if got.Kind != KindModelNotAvailable || !got.Failover || got.Cooldown != 0 || got.Status != 400 {
+		t.Fatalf("got %#v", got)
+	}
+	if got.Code != "11102" || !strings.Contains(got.Message, "service info not found") {
+		t.Fatalf("upstream identity lost: %#v", got)
+	}
+}
+
 func TestClassifyModelCatalogUnavailablePreservesDistinctCode(t *testing.T) {
 	got := Classify(400, `{"error":{"message":"model_catalog_unavailable: dynamic model catalog is unavailable","code":"model_not_available"}}`, "", "", "")
 	if got.Kind != KindModelNotAvailable || !got.Failover || got.Cooldown != 0 {

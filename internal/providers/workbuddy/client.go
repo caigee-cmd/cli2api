@@ -1001,6 +1001,20 @@ type ClassifiedError = providers.Error
 func Classify(status int, body string) providers.ClassifiedError {
 	body = providers.RedactUpstreamBody(body, 500)
 	text := strings.ToLower(body)
+	var modelEnv envelope
+	modelCodeMatches := json.Unmarshal([]byte(body), &modelEnv) == nil && modelEnv.Code == modelUnavailableCode
+	modelTextMatches := strings.Contains(text, "service info not found") ||
+		strings.Contains(text, "model unavailable. please switch models") ||
+		strings.Contains(text, "当前模型不可用，请切换模型")
+	if modelCodeMatches || modelTextMatches {
+		message := body
+		if strings.TrimSpace(modelEnv.Msg) != "" {
+			message = providers.RedactUpstreamBody(modelEnv.Msg, 500)
+		}
+		return providers.ClassifiedError{
+			Kind: accounts.KindModelNotAvailable, Status: firstNonEmptyStatus(status, 400), Message: message,
+		}
+	}
 	if accounts.IsPromptLimitText(body) {
 		return providers.ClassifiedError{Kind: accounts.KindInvalidRequest, Status: 400, Message: body}
 	}

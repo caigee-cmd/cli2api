@@ -95,6 +95,10 @@ const (
 	missingSystemPromptText = "first message is not system prompt"
 	toolCallSequenceCode    = 11148
 	toolCallSequenceText    = "tool calls and tool results do not match"
+	// modelUnavailableCode means this account's product configuration does not
+	// contain the requested model. It is model-scoped availability, not a bad
+	// client request, so another member of an aggregation may still serve it.
+	modelUnavailableCode = 11102
 
 	// rateLimitCode marks a usage limit whose response carries the absolute
 	// reset timestamp. Cooling down for the generic rate-limit fallback would

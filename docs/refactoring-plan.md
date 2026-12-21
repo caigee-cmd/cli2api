@@ -40,6 +40,7 @@ last-updated: 2026-12-21
 | R20 | 请求日志明细上限保留汇总 | 可靠性 | 已完成 |
 | R21 | 聚合密钥模型列表以调度组为准 | 正确性 | 已完成 |
 | R22 | aggregation-only grant 逻辑路由一致 | 正确性 | 已完成 |
+| R23 | WorkBuddy 11102 跨供应商 failover | 正确性 | 已完成 |
 
 ---
 
@@ -197,6 +198,13 @@ last-updated: 2026-12-21
 - **方案**：Resolve 对 aggregation-only grant 放行逻辑组成员，真实 provider 直连仍由 ProviderAllowed 保持拒绝；混合 grant 继续按真实 provider/region 过滤。
 - **验证**：control 新增 aggregation-only Resolve 测试，accounts 既有真实 provider 拒绝测试继续通过。
 - **完成标准**：模型列表可见性与逻辑请求的可解析性一致，且不扩大真实模型直连权限。
+
+## R23 WorkBuddy 11102 跨供应商 failover（已完成）
+
+- **问题**：WorkBuddy 对账号未接入模型返回 HTTP 400 + code 11102，provider 分类器按通用 400 标记 invalid_request，聚合请求不切换下一供应商。
+- **方案**：provider 识别 11102 和模型缺失文案为 model_not_available；executor 提取顶层 `msg`，并对被错误 hint 标成 invalid_request 的模型缺失做二次提升。失败仅剔除该账号的模型，不冷却整个账号。
+- **验证**：provider/executor 分类测试与 WorkBuddy→custom 聚合流式 failover 回归测试。
+- **完成标准**：11102 在当前请求内越过失效成员并落到下一供应商，坏模型从对应账号目录移除。
 
 ## R17 前端逐页视觉验收（已完成）
 

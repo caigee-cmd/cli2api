@@ -1108,6 +1108,7 @@ func TestErrorMapping(t *testing.T) {
 		{404, "", "unavailable"},
 		{500, "boom", "unavailable"},
 		{400, `{"code":11101,"msg":"bad request"}`, "invalid_request"},
+		{400, `{"code":11102,"msg":"model [DeepSeek-V4.1-Flash] service info not found","displayMsg":{"en":"Model unavailable. Please switch models"}}`, "model_not_available"},
 		{200, `{"code":11128,"msg":"first message is not system prompt"}`, "invalid_request"},
 		{200, `{"code":11148,"msg":"tool calls and tool results do not match, please start a new conversation and retry","extError":{"code":"tool_call_sequence_broken"}}`, "invalid_request"},
 		{200, `{"code":12001,"msg":"内容包含敏感信息"}`, "invalid_request"},
