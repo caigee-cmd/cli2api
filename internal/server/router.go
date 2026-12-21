@@ -81,6 +81,10 @@ func (s *Server) routes() {
 			return
 		}
 		setUISecurityHeaders(w)
+		// The SPA shell names the current hashed bundle, so it must be
+		// revalidated on every navigation; the bundles it points at are
+		// immutable.
+		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(data)
 	})
