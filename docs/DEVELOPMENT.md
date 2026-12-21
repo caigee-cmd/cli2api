@@ -67,8 +67,8 @@ go test ./internal/gateway -bench='Benchmark(RelayOpenAIStream|AnthropicStreamCo
 #   BenchmarkSessionKeyForHeader        ~223 ns/op  176 B      3 allocs (header-only fast path)
 #   BenchmarkSessionKeyForContentSeed   ~2.2 µs/op  ~1.2 KB    12 allocs (content-derived key)
 #   BenchmarkShardKeyFor                ~1.6 µs/op  ~841 B     11 allocs
-#   BenchmarkRelayOpenAIStream          ~1.15 ms/op ~564 KB    9943 allocs (201 SSE events + usage + [DONE]; pooled scan buf)
-#   BenchmarkAnthropicStreamConversion  ~1.89 ms/op ~1.01 MB   16412 allocs
+#   BenchmarkRelayOpenAIStream          ~0.77 ms/op ~290 KB     4484 allocs (201 SSE events + usage + [DONE]; one decode + pooled buffer)
+#   BenchmarkAnthropicStreamConversion  ~0.70 ms/op ~341 KB     3540 allocs
 
 # Local pprof archive (gitignored): docs/PERF.md → artifacts/perf/
 # CLI2API_ENGINE is a no-op ModeV2 env: docs/MIGRATION.md
