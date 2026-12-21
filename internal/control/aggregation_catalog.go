@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/route"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -132,6 +133,10 @@ func AggregationKeyModels(ctx context.Context, lister AggregationLister, models 
 		return []map[string]any{}
 	}
 	index := aggregationCatalogIndex(models)
+	aggCatalog := make(map[string]accounts.Aggregation, len(aggs))
+	for _, agg := range aggs {
+		aggCatalog[agg.ID] = agg
+	}
 	ignoreGrants := len(allowedGrants) == 0 || accounts.IsAggregationOnly(allowedGrants)
 	out := make([]map[string]any, 0, len(aggs))
 	seen := make(map[string]bool, len(aggs))
@@ -139,7 +144,7 @@ func AggregationKeyModels(ctx context.Context, lister AggregationLister, models 
 		if !agg.Enabled || (len(agg.Members) == 0 && strings.TrimSpace(agg.Document) == "") {
 			continue
 		}
-		if !ignoreGrants && !aggregationHasGrantedMember(agg, allowedGrants) {
+		if !ignoreGrants && !aggregationHasGrantedMember(agg, allowedGrants, aggCatalog) {
 			continue
 		}
 		if strings.TrimSpace(agg.ID) == "" || seen[agg.ID] {
@@ -157,8 +162,18 @@ func AggregationKeyModels(ctx context.Context, lister AggregationLister, models 
 	return out
 }
 
-func aggregationHasGrantedMember(agg accounts.Aggregation, allowedGrants []string) bool {
-	for _, member := range agg.Members {
+func aggregationHasGrantedMember(agg accounts.Aggregation, allowedGrants []string, catalog map[string]accounts.Aggregation) bool {
+	members := agg.Members
+	// Persisted member rows are normally present, but document-only rows are
+	// valid and must still be filtered by provider grants. CollectPipeline is
+	// the same parser used by the live request path, so the catalog view and
+	// routing view cannot disagree about reachable members.
+	if len(members) == 0 && strings.TrimSpace(agg.Document) != "" {
+		if _, parsed, err := route.CollectPipeline(agg.ID, agg.Document, catalog); err == nil {
+			members = parsed
+		}
+	}
+	for _, member := range members {
 		provider := accounts.NormalizeProviderFamily(member.Provider)
 		if raw := strings.ToLower(strings.TrimSpace(member.Provider)); raw == "" {
 			provider = ""

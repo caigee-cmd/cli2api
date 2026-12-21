@@ -80,6 +80,21 @@ func TestAggregationKeyModelsUsesConfiguredSetWithoutFullCatalog(t *testing.T) {
 	}
 }
 
+func TestAggregationKeyModelsFiltersDocumentMembersByProviderGrant(t *testing.T) {
+	list := aggregationCatalogLister{{
+		ID: "logical-document", Name: "Logical document", Enabled: true,
+		Document: `{"version":1,"steps":[{"id":"m","kind":"member","provider":"qoder","region":"global","model":"member-a"}]}`,
+	}}
+	allowed := AggregationKeyModels(context.Background(), list, nil, []string{"qoder:global"})
+	if len(allowed) != 1 || allowed[0]["id"] != "logical-document" {
+		t.Fatalf("document member grant view = %#v, want logical-document", allowed)
+	}
+	denied := AggregationKeyModels(context.Background(), list, nil, []string{"trae:cn"})
+	if len(denied) != 0 {
+		t.Fatalf("out-of-scope document member leaked: %#v", denied)
+	}
+}
+
 func TestAggregationKeyModelsAppliesProviderGrantsWithoutCatalog(t *testing.T) {
 	list := aggregationCatalogLister{
 		{
