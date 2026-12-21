@@ -31,7 +31,7 @@ last-updated: 2026-12-21
 | R11 | 协议层“一次解析、多次消费” | 结构 + 性能 | 已完成 |
 | R12 | 安全策略单一入口 | 结构 | 已完成 |
 | R13 | 管理面版本化 | 结构 | 已完成 |
-| R14 | 配额窗口重置预测 | 调度 | 未开始（依赖上游信号） |
+| R14 | 配额窗口重置预测 | 调度 | 已完成 |
 | R15 | 网关自身耗时分段 | 可观测 | 已完成 |
 | R16 | 转换流不再缓存整段回复 | 内存 | 已完成 |
 | R17 | 前端逐页视觉验收 | 前端 | 已完成 |
@@ -142,9 +142,12 @@ last-updated: 2026-12-21
 - **验证**：`TestResolveConsoleAPIRequest`、`TestVersionedConsoleRouteAndResponseHeader`，以及前端 `apiVersion.test.ts` 和 build/lint。
 - **完成标准**：前端可以在不改旧服务端路由的前提下迁移到 v1；后续 v2 可以通过同一版本入口保留 v1 窗口。
 
-## R14 配额窗口重置预测（未开始，依赖上游信号）
+## R14 配额窗口重置预测（已完成）
 
-- **约束**：只在 provider 真实上报重置时间时参与排序；缺失就不发明（与 `AGENTS.md` 禁止发明能力/档位一致）。
+- **约束**：只在 provider 真实上报 `QuotaWindow.ResetAt` 时参与排序；缺失、过期或无法解析的值不参与。
+- **实现**：FEFO 候选增加 quota remaining/reset 字段；在同一 provider family 内，只有所有候选的剩余量都已知且相等、并且每个候选都有未来 reset 时间时，才进一步保留最早 reset 的候选。否则完全沿用原有 expiry-day + round-robin。
+- **生产核对**：当前 25 个生产账号没有 `reset_at` 信号（Devin 窗口字段存在但当前无 Devin 账号），因此实时选择行为不变；合成测试覆盖有信号、缺信号和剩余量不同三种路径。
+- **验证**：`TestSelectFEFOEqualRemainingUsesSoonestReset`、`TestSelectFEFOMissingResetPreservesRoundRobin`、`TestSelectFEFODifferentRemainingIgnoresReset`、`TestFEFOResetCandidateIdxUsesSoonestResetOnlyForEqualKnownRemaining`、`TestCandidateCarriesFEFORemainingAndReset`。
 - **完成标准**：FEFO 在“剩余量相同”时能按重置时间打破平局，且无信号时不改变行为。
 
 ## R15 网关自身耗时分段（已完成）
@@ -197,7 +200,7 @@ last-updated: 2026-12-21
 1. R11（结构 + 直接性能收益）→ 需要一次跨包改动窗口。
 2. R12（安全入口）→ 可以在 R11 之后独立做。
 3. R15（可观测分段）→ 依赖 schema 追加，独立小 PR。
-4. R14 → 需要先确认某个 provider 真实上报重置时间。
+4. R14（真实 quota reset 平局打破）→ 已完成；无 reset 信号时保持原行为。
 5. R13 → 前端同步，放在最后。
 6. R16 / R17 → 随时可做，不阻塞其它项。
 

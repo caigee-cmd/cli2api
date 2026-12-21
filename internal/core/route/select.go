@@ -2,6 +2,7 @@ package route
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 )
@@ -25,6 +26,12 @@ type Candidate struct {
 	// FEFOExpiry is the nearest live credit-package EndsAt unix second.
 	// Zero means unknown / untracked (not eligible for earliest-day narrow).
 	FEFOExpiry int64
+	// FEFORemaining and FEFOResetAt are the quota-window tie-break inputs.
+	// They only narrow candidates when every peer has a known, equal remaining
+	// value and every peer reports a future reset time.
+	FEFORemaining      float64
+	FEFORemainingKnown bool
+	FEFOResetAt        int64
 	// AggPriority is canvas / member priority for aggregation tiers (lower
 	// wins). Zero with StrategyAggPriority still participates; callers set
 	// explicit values from PriorityResolver.
@@ -446,9 +453,14 @@ func fefoCreditDay(expiry int64) int64 {
 	return (expiry + fefoBillingUTCOffsetSeconds) / (24 * 60 * 60)
 }
 
-// narrowFEFO keeps each provider family's earliest billing-day accounts.
-// Mirrors executor.fefoCandidateIdx over Candidate snapshots.
+// narrowFEFO keeps each provider family's earliest billing-day accounts and
+// then uses a real quota-window reset time only as a conservative tie-break
+// when every surviving peer has the same known remaining amount.
 func narrowFEFO(cands []Candidate) []Candidate {
+	return narrowFEFOByReset(narrowFEFOByDay(cands))
+}
+
+func narrowFEFOByDay(cands []Candidate) []Candidate {
 	if len(cands) < 2 {
 		return cands
 	}
@@ -483,6 +495,83 @@ func narrowFEFO(cands []Candidate) []Candidate {
 		return cands
 	}
 	return out
+}
+
+type fefoResetGroup struct {
+	remaining      float64
+	remainingKnown bool
+	equalRemaining bool
+	resetKnown     bool
+	minReset       int64
+	changed        bool
+}
+
+// narrowFEFOByReset applies the quota-window reset dimension only when it is
+// fully observed: every candidate in the family must have a known remaining
+// value, all values must be equal, and every candidate must report a future
+// reset. A missing field leaves the existing FEFO/round-robin behavior alone.
+func narrowFEFOByReset(cands []Candidate) []Candidate {
+	if len(cands) < 2 {
+		return cands
+	}
+	groups := make(map[string]*fefoResetGroup, 4)
+	for _, it := range cands {
+		family := providerFamily(it)
+		g := groups[family]
+		if g == nil {
+			g = &fefoResetGroup{
+				remaining:      it.FEFORemaining,
+				remainingKnown: it.FEFORemainingKnown,
+				equalRemaining: true,
+				resetKnown:     it.FEFOResetAt > 0,
+				minReset:       it.FEFOResetAt,
+			}
+			groups[family] = g
+			continue
+		}
+		if !it.FEFORemainingKnown || !g.remainingKnown || !sameFEFORemaining(g.remaining, it.FEFORemaining) {
+			g.equalRemaining = false
+		}
+		if it.FEFOResetAt <= 0 {
+			g.resetKnown = false
+		} else if g.minReset == 0 {
+			g.minReset = it.FEFOResetAt
+		} else if it.FEFOResetAt < g.minReset {
+			g.minReset = it.FEFOResetAt
+			g.changed = true
+		} else if it.FEFOResetAt > g.minReset {
+			g.changed = true
+		}
+	}
+	eligible := map[string]bool{}
+	for family, g := range groups {
+		if g.remainingKnown && g.equalRemaining && g.resetKnown && g.changed && g.minReset > 0 {
+			eligible[family] = true
+		}
+	}
+	if len(eligible) == 0 {
+		return cands
+	}
+	out := make([]Candidate, 0, len(cands))
+	for _, it := range cands {
+		family := providerFamily(it)
+		if eligible[family] && it.FEFOResetAt != groups[family].minReset {
+			continue
+		}
+		out = append(out, it)
+	}
+	if len(out) == 0 {
+		return cands
+	}
+	return out
+}
+
+func sameFEFORemaining(a, b float64) bool {
+	if math.IsNaN(a) || math.IsNaN(b) || math.IsInf(a, 0) || math.IsInf(b, 0) {
+		return false
+	}
+	scale := math.Max(1, math.Max(math.Abs(a), math.Abs(b)))
+	return math.Abs(a-b) <= 1e-9*scale
 }
 
 func betterCandidate(strategy Strategy, cand, best Candidate) bool {

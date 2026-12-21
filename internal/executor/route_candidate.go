@@ -57,6 +57,8 @@ func candidateFromRoutableItem(item Item, q RouteQuery, now time.Time, needFEFO 
 		model := effectiveModel(item, q)
 		c.FEFOExpiry, _ = fefoExpiry(item, model, now)
 		c.ProviderFamily = accounts.NormalizeProviderFamily(item.Provider)
+		c.FEFORemaining, c.FEFORemainingKnown = fefoQuotaRemaining(item)
+		c.FEFOResetAt = fefoQuotaResetAt(item, now)
 	}
 	return c
 }
@@ -73,22 +75,30 @@ func candidateFromItemFields(item Item, q RouteQuery, now time.Time, full bool) 
 	model := effectiveModel(item, q)
 	var expiry int64
 	var providerFamily string
+	var remaining float64
+	var remainingKnown bool
+	var resetAt int64
 	if full {
 		expiry, _ = fefoExpiry(item, model, now)
 		providerFamily = accounts.NormalizeProviderFamily(item.Provider)
+		remaining, remainingKnown = fefoQuotaRemaining(item)
+		resetAt = fefoQuotaResetAt(item, now)
 	}
 	return route.Candidate{
-		ID:             item.ID,
-		Provider:       item.Provider,
-		Region:         item.Region,
-		Ready:          ready,
-		InFlight:       item.InFlight,
-		MaxInFlight:    item.MaxInFlight,
-		DownUntilOK:    !itemDown(item, now) && !itemModelDown(item, q, now),
-		ScheduleClosed: !itemScheduleOpen(item, now),
-		HasModel:       itemHasModel(item, model),
-		Priority:       routeItemWeight(item, q),
-		ProviderFamily: providerFamily,
-		FEFOExpiry:     expiry,
+		ID:                 item.ID,
+		Provider:           item.Provider,
+		Region:             item.Region,
+		Ready:              ready,
+		InFlight:           item.InFlight,
+		MaxInFlight:        item.MaxInFlight,
+		DownUntilOK:        !itemDown(item, now) && !itemModelDown(item, q, now),
+		ScheduleClosed:     !itemScheduleOpen(item, now),
+		HasModel:           itemHasModel(item, model),
+		Priority:           routeItemWeight(item, q),
+		ProviderFamily:     providerFamily,
+		FEFOExpiry:         expiry,
+		FEFORemaining:      remaining,
+		FEFORemainingKnown: remainingKnown,
+		FEFOResetAt:        resetAt,
 	}
 }

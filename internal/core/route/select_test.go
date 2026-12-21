@@ -118,6 +118,39 @@ func TestSelectFEFOKeepsEarliestDay(t *testing.T) {
 	}
 }
 
+func TestSelectFEFOEqualRemainingUsesSoonestReset(t *testing.T) {
+	items := []route.Candidate{
+		{ID: "b", Provider: "devin", ProviderFamily: "devin", Ready: true, DownUntilOK: true, HasModel: true, Priority: 1, FEFORemaining: 10, FEFORemainingKnown: true, FEFOResetAt: 200},
+		{ID: "a", Provider: "devin", ProviderFamily: "devin", Ready: true, DownUntilOK: true, HasModel: true, Priority: 1, FEFORemaining: 10, FEFORemainingKnown: true, FEFOResetAt: 100},
+	}
+	got, err := route.SelectStateful(route.Query{Provider: "devin", Model: "m", Strategy: route.StrategyFEFO}, items, &route.State{LastID: "a"})
+	if err != nil || got.ID != "a" {
+		t.Fatalf("got=%+v err=%v, want earliest reset", got, err)
+	}
+}
+
+func TestSelectFEFOMissingResetPreservesRoundRobin(t *testing.T) {
+	items := []route.Candidate{
+		{ID: "a", Provider: "devin", ProviderFamily: "devin", Ready: true, DownUntilOK: true, HasModel: true, Priority: 1, FEFORemaining: 10, FEFORemainingKnown: true, FEFOResetAt: 100},
+		{ID: "b", Provider: "devin", ProviderFamily: "devin", Ready: true, DownUntilOK: true, HasModel: true, Priority: 1, FEFORemaining: 10, FEFORemainingKnown: true, FEFOResetAt: 0},
+	}
+	got, err := route.SelectStateful(route.Query{Provider: "devin", Model: "m", Strategy: route.StrategyFEFO}, items, &route.State{LastID: "a"})
+	if err != nil || got.ID != "b" {
+		t.Fatalf("got=%+v err=%v, want unchanged round-robin", got, err)
+	}
+}
+
+func TestSelectFEFODifferentRemainingIgnoresReset(t *testing.T) {
+	items := []route.Candidate{
+		{ID: "a", Provider: "devin", ProviderFamily: "devin", Ready: true, DownUntilOK: true, HasModel: true, Priority: 1, FEFORemaining: 5, FEFORemainingKnown: true, FEFOResetAt: 100},
+		{ID: "b", Provider: "devin", ProviderFamily: "devin", Ready: true, DownUntilOK: true, HasModel: true, Priority: 1, FEFORemaining: 10, FEFORemainingKnown: true, FEFOResetAt: 200},
+	}
+	got, err := route.SelectStateful(route.Query{Provider: "devin", Model: "m", Strategy: route.StrategyFEFO}, items, &route.State{LastID: "a"})
+	if err != nil || got.ID != "b" {
+		t.Fatalf("got=%+v err=%v, want unchanged round-robin", got, err)
+	}
+}
+
 func TestSelectSmoothWRR(t *testing.T) {
 	items := []route.Candidate{
 		{ID: "heavy", Provider: "qoder", Ready: true, DownUntilOK: true, HasModel: true, Priority: 3},

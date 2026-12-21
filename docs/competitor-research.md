@@ -52,7 +52,7 @@ CLI2API 与这些项目的关系不是“追赶功能”，而是“个人单用
 - 能力：流式与非流式、WebSocket；function calling；多模态输入；多账号轮询（Gemini / OpenAI / Claude / Grok）；多套 CLI 登录流程；可嵌入的 Go SDK；Management API（`/v0/management` 计划 2027-01-01 退役，改用 `/v8/management`）。
 - **值得借鉴**：明确的 Management API 版本化与退役时间表。CLI2API 的 `/api/*` 没有版本前缀，任何破坏性改动都缺少迁移窗口。
 - **值得借鉴**：自 v6.10 起把“内置用量统计”从核心剥离，交给独立服务（CPA Usage Keeper / CPA-Manager-Plus / Oh-My-CPA）。这与 CLI2API 的“把可观测放到控制台、把数据面留给网关”的判断一致；也说明单进程内做重型统计不是必选项。
-- **值得借鉴**：生态工具普遍展示**按账号的配额窗口**（5h / 7d / 重置时间）与“按最接近重置的账号优先调度”（`cliproxy-rs` 的 `soonest-reset`）。CLI2API 已有 per-account quota 快照与 FEFO，但没有“窗口重置预测”这一维度。
+- **值得借鉴**：生态工具普遍展示**按账号的配额窗口**（5h / 7d / 重置时间）与“按最接近重置的账号优先调度”（`cliproxy-rs` 的 `soonest-reset`）。CLI2API 已有 per-account quota 快照与 FEFO；R14 已把 provider 真实上报的窗口 reset 时间接入保守 tie-break，无信号时保持原行为。
 - **不适用**：Go SDK 对外发布、CLI 登录矩阵继续扩张。
 
 ### 1.4 Bifrost — `https://github.com/maximhq/bifrost`

@@ -192,6 +192,14 @@ provider override host 的地址分类、custom LAN/usage guard、CodeArts image
 
 修复：账号页初始缺失 quota 刷新改为非强制后台刷新，手动“更新状态”仍保留强制语义；系统设置使用独立的短占位文案。相关页面在真实生产数据下重新验收。
 
+### 2.22 FEFO 缺少配额窗口重置维度（调度，已修复）
+
+FEFO 只按 credit package 的最近到期日分组，provider 已经上报的 `QuotaWindow.ResetAt` 没有参与平局决策；当剩余量相同时，只能继续 round-robin。
+
+修复：在 core route 和 executor legacy parity projection 中携带 `remaining/reset_at`；只有同一 provider family 内所有候选都存在已知且相等的剩余量、并且都有未来 reset 时间时，才按最早 reset 打破 FEFO 平局。缺字段、解析失败或剩余量不同都保留原行为。当前生产没有 reset_at 信号，因此实时调度未改变；Devin adapter 已提供该字段，后续账号接入会自动生效。
+
+验证：core route 的 equal/missing/different remaining 三组测试与 executor projection/reset 测试；全量 `go test ./...`、`go vet ./...`、`go test -race ./internal/core/route ./internal/executor` 通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"math"
+	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -136,13 +138,13 @@ func fefoCreditDay(expiry int64) int64 {
 }
 
 // fefoCandidateIdx narrows already healthy/model/region/concurrency-filtered
-// candidate indices to each provider's earliest billing day. Providers are
-// grouped by family so a Qoder or Kimi account never has to compete with a
-// WorkBuddy expiry, and the existing ID-cursor round-robin still distributes
-// that day's requests. A provider with no usable dates keeps all of its
-// accounts; inside a provider that has dated accounts, unknown-date accounts
-// are fallback candidates that rejoin as soon as no dated account is available.
+// candidate indices to each provider's earliest billing day, then applies a
+// fully-observed quota-window reset tie-break.
 func fefoCandidateIdx(items []Item, cand []int, publicModel string, now time.Time, resolver func(Item) string) []int {
+	return fefoResetCandidateIdx(items, fefoDayCandidateIdx(items, cand, publicModel, now, resolver), now)
+}
+
+func fefoDayCandidateIdx(items []Item, cand []int, publicModel string, now time.Time, resolver func(Item) string) []int {
 	if len(cand) < 2 {
 		return cand
 	}
@@ -181,7 +183,106 @@ func fefoCandidateIdx(items []Item, cand []int, publicModel string, now time.Tim
 		expiry, _ := fefoExpiry(item, resolved(item), now)
 		return expiry > 0 && fefoCreditDay(expiry) == minDay[family]
 	}
-	// Count first so a zero-keep pass leaves cand untouched.
+	return filterFEFOIndices(cand, keep)
+}
+
+func fefoQuotaRemaining(item Item) (float64, bool) {
+	quota := item.Quota
+	if quota == nil || strings.TrimSpace(quota.FetchedAt) == "" {
+		return 0, false
+	}
+	value := quota.Remaining
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, false
+	}
+	return value, true
+}
+
+func fefoQuotaResetAt(item Item, now time.Time) int64 {
+	quota := item.Quota
+	if quota == nil {
+		return 0
+	}
+	var earliest int64
+	for _, window := range quota.Windows {
+		raw := strings.TrimSpace(window.ResetAt)
+		if raw == "" {
+			continue
+		}
+		reset, err := time.Parse(time.RFC3339, raw)
+		if err != nil || !reset.After(now) {
+			continue
+		}
+		unix := reset.Unix()
+		if earliest == 0 || unix < earliest {
+			earliest = unix
+		}
+	}
+	return earliest
+}
+
+type fefoResetIndexGroup struct {
+	remaining      float64
+	remainingKnown bool
+	equalRemaining bool
+	resetKnown     bool
+	minReset       int64
+	changed        bool
+}
+
+func fefoResetCandidateIdx(items []Item, cand []int, now time.Time) []int {
+	if len(cand) < 2 {
+		return cand
+	}
+	groups := make(map[string]*fefoResetIndexGroup, 4)
+	for _, idx := range cand {
+		item := items[idx]
+		family := accounts.NormalizeProviderFamily(item.Provider)
+		remaining, remainingKnown := fefoQuotaRemaining(item)
+		resetAt := fefoQuotaResetAt(item, now)
+		g := groups[family]
+		if g == nil {
+			g = &fefoResetIndexGroup{
+				remaining:      remaining,
+				remainingKnown: remainingKnown,
+				equalRemaining: true,
+				resetKnown:     resetAt > 0,
+				minReset:       resetAt,
+			}
+			groups[family] = g
+			continue
+		}
+		if !remainingKnown || !g.remainingKnown || !sameFEFOQuota(g.remaining, remaining) {
+			g.equalRemaining = false
+		}
+		if resetAt <= 0 {
+			g.resetKnown = false
+		} else if g.minReset == 0 {
+			g.minReset = resetAt
+		} else if resetAt < g.minReset {
+			g.minReset = resetAt
+			g.changed = true
+		} else if resetAt > g.minReset {
+			g.changed = true
+		}
+	}
+	eligible := make(map[string]bool, len(groups))
+	for family, g := range groups {
+		if g.remainingKnown && g.equalRemaining && g.resetKnown && g.changed && g.minReset > 0 {
+			eligible[family] = true
+		}
+	}
+	if len(eligible) == 0 {
+		return cand
+	}
+	return filterFEFOIndices(cand, func(idx int) bool {
+		item := items[idx]
+		family := accounts.NormalizeProviderFamily(item.Provider)
+		return !eligible[family] || fefoQuotaResetAt(item, now) == groups[family].minReset
+	})
+}
+
+func filterFEFOIndices(cand []int, keep func(int) bool) []int {
 	n := 0
 	for _, idx := range cand {
 		if keep(idx) {
@@ -199,6 +300,14 @@ func fefoCandidateIdx(items []Item, cand []int, publicModel string, now time.Tim
 		}
 	}
 	return cand[:w]
+}
+
+func sameFEFOQuota(a, b float64) bool {
+	if math.IsNaN(a) || math.IsNaN(b) || math.IsInf(a, 0) || math.IsInf(b, 0) {
+		return false
+	}
+	scale := math.Max(1, math.Max(math.Abs(a), math.Abs(b)))
+	return math.Abs(a-b) <= 1e-9*scale
 }
 
 // HasFEFOQuota reports whether a completed request could have consumed a
