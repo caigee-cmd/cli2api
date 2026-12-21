@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/core/policy"
 	"github.com/caigee-cmd/cli2api/internal/core/tracectx"
 	"github.com/caigee-cmd/cli2api/internal/core/transport"
 )
@@ -284,10 +285,7 @@ func checkCustomBaseIP(ip net.IP) error {
 	if ip == nil {
 		return fmt.Errorf("custom base dial address is not an IP address")
 	}
-	if ip.IsLoopback() {
-		return nil
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+	if policy.IsLANBlockedIP(ip) {
 		return fmt.Errorf("custom base dial to %s is blocked", ip.String())
 	}
 	return nil

@@ -7,11 +7,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/core/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -25,7 +25,7 @@ import (
 // CLI2API_IMAGE_FETCH_ALLOW_PRIVATE=1. Admin-configured upstreams and proxies
 // are not affected by this guard.
 const (
-	imageFetchAllowPrivateEnv = "CLI2API_IMAGE_FETCH_ALLOW_PRIVATE"
+	imageFetchAllowPrivateEnv = policy.ImageFetchAllowPrivateEnv
 
 	imageMaxRedirects   = 3
 	imageDialTimeout    = 15 * time.Second
@@ -38,11 +38,7 @@ var imageLookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, er
 }
 
 func imageFetchAllowsPrivateHosts() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(imageFetchAllowPrivateEnv))) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
+	return policy.EnvEnabled(imageFetchAllowPrivateEnv)
 }
 
 // validateImageFetchURL accepts only absolute http(s) URLs with a host and no
@@ -68,47 +64,7 @@ func validateImageFetchURL(raw string) (*url.URL, error) {
 // metadata), documentation/benchmark ranges, multicast and reserved space are
 // all rejected.
 func isPublicImageIP(ip net.IP) bool {
-	if ip == nil {
-		return false
-	}
-	if v4 := ip.To4(); v4 != nil {
-		switch {
-		case v4[0] == 0: // 0.0.0.0/8 "this network"
-			return false
-		case v4[0] == 10: // RFC1918
-			return false
-		case v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127: // 100.64.0.0/10 CGNAT
-			return false
-		case v4[0] == 127: // loopback
-			return false
-		case v4[0] == 169 && v4[1] == 254: // link-local + cloud metadata
-			return false
-		case v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31: // RFC1918
-			return false
-		case v4[0] == 192 && v4[1] == 168: // RFC1918
-			return false
-		case v4[0] == 192 && v4[1] == 0 && (v4[2] == 0 || v4[2] == 2): // 192.0.0.0/24, TEST-NET-1
-			return false
-		case v4[0] == 198 && (v4[1] == 18 || v4[1] == 19): // benchmarking
-			return false
-		case v4[0] == 198 && v4[1] == 51 && v4[2] == 100: // TEST-NET-2
-			return false
-		case v4[0] == 203 && v4[1] == 0 && v4[2] == 113: // TEST-NET-3
-			return false
-		case v4[0] >= 224: // multicast, reserved, broadcast
-			return false
-		}
-		return true
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return false
-	}
-	// Documentation range 2001:db8::/32.
-	if len(ip) == net.IPv6len && ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
-		return false
-	}
-	return true
+	return policy.IsPublicIP(ip)
 }
 
 // checkImageHost verifies the hostname (or IP literal) before any request is

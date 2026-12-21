@@ -7,11 +7,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/core/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -20,62 +20,19 @@ import (
 // cloud metadata or a LAN admin port. Loopback stays allowed (local billing
 // endpoints); other non-public targets require CLI2API_USAGE_FETCH_ALLOW_PRIVATE=1.
 const (
-	usageFetchAllowPrivateEnv = "CLI2API_USAGE_FETCH_ALLOW_PRIVATE"
+	usageFetchAllowPrivateEnv = policy.UsageFetchAllowPrivateEnv
 	usageMaxRedirects         = 3
 	usageDialTimeout          = 15 * time.Second
 	usageDNSLookupLimit       = 5 * time.Second
 )
 
 func usageFetchAllowsPrivateHosts() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(usageFetchAllowPrivateEnv))) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
+	return policy.EnvEnabled(usageFetchAllowPrivateEnv)
 }
 
 // isPublicUsageIP mirrors CodeArts image-fetch public-IP policy.
 func isPublicUsageIP(ip net.IP) bool {
-	if ip == nil {
-		return false
-	}
-	if v4 := ip.To4(); v4 != nil {
-		switch {
-		case v4[0] == 0:
-			return false
-		case v4[0] == 10:
-			return false
-		case v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127:
-			return false
-		case v4[0] == 127:
-			return false
-		case v4[0] == 169 && v4[1] == 254:
-			return false
-		case v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31:
-			return false
-		case v4[0] == 192 && v4[1] == 168:
-			return false
-		case v4[0] == 192 && v4[1] == 0 && (v4[2] == 0 || v4[2] == 2):
-			return false
-		case v4[0] == 198 && (v4[1] == 18 || v4[1] == 19):
-			return false
-		case v4[0] == 198 && v4[1] == 51 && v4[2] == 100:
-			return false
-		case v4[0] == 203 && v4[1] == 0 && v4[2] == 113:
-			return false
-		case v4[0] >= 224:
-			return false
-		}
-		return true
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return false
-	}
-	if len(ip) == net.IPv6len && ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
-		return false
-	}
-	return true
+	return policy.IsPublicIP(ip)
 }
 
 func checkUsageHost(ctx context.Context, host string, allowPrivate bool) error {
@@ -84,7 +41,7 @@ func checkUsageHost(ctx context.Context, host string, allowPrivate bool) error {
 		return fmt.Errorf("custom usage request url host is required")
 	}
 	// Loopback always allowed: matches cleartext localhost billing templates.
-	if isLoopbackHost(host) {
+	if policy.IsLoopbackHost(host) {
 		return nil
 	}
 	if allowPrivate {
@@ -155,7 +112,7 @@ func pickUsageDialIP(ctx context.Context, host string, allowPrivate bool) (net.I
 	if host == "" {
 		return nil, fmt.Errorf("custom usage request url host is required")
 	}
-	if isLoopbackHost(host) {
+	if policy.IsLoopbackHost(host) {
 		if ip := net.ParseIP(host); ip != nil {
 			return ip, nil
 		}

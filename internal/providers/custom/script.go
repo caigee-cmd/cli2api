@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/core/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/dop251/goja"
 )
@@ -371,7 +372,7 @@ func validateUsageURL(raw string) error {
 	case "http":
 		// A saved key travels in the request headers, so cleartext is only
 		// acceptable when the request never leaves the host.
-		if !isLoopbackHost(parsed.Hostname()) {
+		if !policy.IsLoopbackHost(parsed.Hostname()) {
 			return fmt.Errorf("custom usage request url must use https unless it targets localhost")
 		}
 	default:
@@ -390,15 +391,6 @@ func validateUsageURL(raw string) error {
 		}
 	}
 	return nil
-}
-
-func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 type usageHTTPResult struct {

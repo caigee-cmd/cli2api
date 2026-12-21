@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/policy"
 	"github.com/caigee-cmd/cli2api/internal/core/reqtiming"
 	"github.com/caigee-cmd/cli2api/internal/core/tracectx"
 	"github.com/caigee-cmd/cli2api/internal/endpoint"
@@ -53,15 +54,15 @@ func isOpenAIEndpoint(path string) bool {
 	}
 }
 
-const defaultCORSAllowHeaders = "Authorization, Content-Type, X-API-Key, X-Requested-With"
+const defaultCORSAllowHeaders = policy.GatewayCORSAllowHeaders
 
 func setOpenAICORSHeaders(w http.ResponseWriter, r *http.Request) {
 	header := w.Header()
-	header.Set("Access-Control-Allow-Origin", "*")
-	header.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	header.Set("Access-Control-Allow-Origin", policy.GatewayCORSAllowOrigin)
+	header.Set("Access-Control-Allow-Methods", policy.GatewayCORSAllowMethods)
 	header.Set("Access-Control-Allow-Headers", sanitizeCORSAllowHeaders(r.Header.Get("Access-Control-Request-Headers")))
-	header.Set("Access-Control-Expose-Headers", "X-Request-Id, X-Trace-Id, X-Qoder-Account, X-CLI2API-Account, X-CLI2API-Provider, X-Qoder-Error-Kind, X-CLI2API-Error-Source, X-CLI2API-Rectified")
-	header.Set("Access-Control-Max-Age", "600")
+	header.Set("Access-Control-Expose-Headers", policy.GatewayCORSExposeHeaders)
+	header.Set("Access-Control-Max-Age", policy.GatewayCORSMaxAge)
 }
 
 // sanitizeCORSAllowHeaders echoes only valid HTTP header field-name tokens from
@@ -109,9 +110,10 @@ func isHTTPHeaderToken(value string) bool {
 // the protocol body and the public surface is the API itself.
 func setUISecurityHeaders(w http.ResponseWriter) {
 	h := w.Header()
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("X-Frame-Options", "DENY")
-	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Content-Type-Options", policy.UINosniffOptions)
+	h.Set("X-Frame-Options", policy.UIFrameOptions)
+	h.Set("Referrer-Policy", policy.UIReferrerPolicy)
+	h.Set("Content-Security-Policy", policy.UIContentSecurityPolicy)
 }
 
 // withUISecurityHeaders wraps a console UI handler so every HTML/asset response

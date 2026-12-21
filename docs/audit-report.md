@@ -170,6 +170,14 @@ Anthropic Messages 入口为判断 rectifier 单独解码 `model`，随后又整
 
 验证：`TestChatRequestLogsGatewayTiming` 覆盖真实网关到 recorder 的端到端链路；`TestRecorderPublishesFirstUpstreamStart` 覆盖首个 attempt 边界与 failover 不变性；`TestRequestLogGatewayTimingRoundTripAndStats` 覆盖 migration、读写与统计；`TestSampleTracksFirstMilestones` / `TestSampleRejectsBackwardsMilestones` 覆盖计时样本边界。
 
+### 2.19 SSRF 与 HTTP 安全默认值重复实现（安全结构，已修复）
+
+provider override host 的地址分类、custom LAN/usage guard、CodeArts image fetch 和 cloud dial guard 各自维护一份 private/link-local/CGNAT/public 判断；body 上限、CORS 和 UI 安全头也散落在不同层。任何一份漂移都会让新增 provider 或新入口获得不同保护。
+
+修复：新增 `internal/core/policy/security.go` 作为共享策略入口，集中 `IsPublicIP` / `IsLANBlockedIP` / `ValidatePublicHost` / `ValidateLANHost`、gateway body cap、CORS 默认值和 UI security headers（含 `Content-Security-Policy`）。8 个 provider 的 override host、custom、CodeArts 和 cloud dial guard 改为读取同一地址表；custom LAN 仍允许 loopback/RFC1918，cloud/usage 仍只允许 public（loopback 例外按原契约保留）。
+
+验证：`internal/core/policy` 新增 public-IP 和 host-policy 表测试；全部 provider、custom、CodeArts、server 既有测试通过；全量 `go test ./...`、`go vet ./...` 和格式检查通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

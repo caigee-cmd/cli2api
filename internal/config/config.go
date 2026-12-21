@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	corepolicy "github.com/caigee-cmd/cli2api/internal/core/policy"
 )
 
 // DefaultCatalogRefreshInterval is the documented default for the background
@@ -18,7 +20,7 @@ const DefaultCatalogRefreshInterval = 10 * time.Minute
 // historical gateway constant; the 5 minute shutdown drain covers long SSE
 // generations that the former 10 second timeout cut off.
 const (
-	DefaultMaxRequestBodyBytes int64 = 64 << 20
+	DefaultMaxRequestBodyBytes int64 = corepolicy.GatewayMaxBodyBytes
 	DefaultShutdownTimeout           = 5 * time.Minute
 	// DefaultReadyDrainDelay sits above the Compose healthcheck interval so
 	// probes observe /ready=503 before the listener stops accepting.

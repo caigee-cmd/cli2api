@@ -29,7 +29,7 @@ last-updated: 2026-12-21
 | R9 | stderr 未脱敏 | 安全 | 已完成 |
 | R10 | 账号级配额冷却后快照永久过期 | 可靠性 | 已完成 |
 | R11 | 协议层“一次解析、多次消费” | 结构 + 性能 | 已完成 |
-| R12 | 安全策略单一入口 | 结构 | 未开始 |
+| R12 | 安全策略单一入口 | 结构 | 已完成 |
 | R13 | 管理面版本化 | 结构 | 未开始 |
 | R14 | 配额窗口重置预测 | 调度 | 未开始（依赖上游信号） |
 | R15 | 网关自身耗时分段 | 可观测 | 已完成 |
@@ -125,13 +125,14 @@ last-updated: 2026-12-21
 - **验证**：Responses/Messages 协议矩阵、identity 契约、`TestParseMessagesEnvelopeCarriesWireAndSession`、`TestConversationIDFromMessagesMatchesLegacyParser` 与相关 benchmark 全绿。
 - **完成标准**：热路径不再为会话、rectifier、IR overlay 或工具名重复整包解析；`/v1/responses` 分配数下降 ≥50%。
 
-## R12 安全策略单一入口（未开始）
+## R12 安全策略单一入口（已完成）
 
-- **当前问题**：SSRF / CORS / CSP / body 上限 / 代理策略分散在 `providers/custom/*`、`server/middleware.go`、`gateway/request_body.go`。
-- **方案**：抽出 `internal/policy` 的显式策略结构，各层只读取。
-- **风险**：`custom` 的 SSRF 规则已有测试，抽取不得弱化（元数据域名、link-local 字面量必须继续拒绝）。
-- **验证**：`providers/custom` 全部测试不变通过 + 新增策略表测试。
-- **完成标准**：新增 provider 不需要单独实现 URL 防护即可获得同等保护。
+- **问题**：SSRF 地址分类在 8 个 provider override host、custom usage/base、CodeArts image fetch、cloud dial guard 重复实现；body 上限、CORS 和 UI 安全头也散落在 config/gateway/server。
+- **方案**：在 `internal/core/policy` 建立共享策略：`IsPublicIP` / `IsLANBlockedIP` / `ValidatePublicHost` / `ValidateLANHost`，以及 gateway body cap、CORS、UI security headers（含 CSP）和 usage/image private-host 环境变量名。
+- **SSRF**：所有 provider override host 改为 `ValidatePublicHost`；custom base 改为 `ValidateLANHost`；custom usage、CodeArts image fetch、cloud dial 共用同一 public-IP 表。RFC1918、loopback、CGNAT、link-local、metadata、documentation/benchmark、multicast 和 unspecified 的既有边界保持不变。
+- **HTTP**：`config.DefaultMaxRequestBodyBytes`、gateway 的 64 MiB 默认上限、CORS origin/methods/headers/max-age 和 UI `X-Content-Type-Options` / `X-Frame-Options` / `Referrer-Policy` / CSP 均从同一策略读取。
+- **验证**：`TestPublicIPPolicyTable`、`TestHostPolicyTable`、`TestHostPolicyErrorsNameSubject`、`TestSharedHTTPPolicyValues`，以及全部 provider/custom/codearts/cloud/server 既有测试通过。
+- **完成标准**：新增 provider 只需要调用共享 host guard，不再复制地址分类；网关和 UI 的安全默认值只有一个来源。
 
 ## R13 管理面版本化（未开始）
 

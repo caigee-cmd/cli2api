@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/core/policy"
 	"github.com/caigee-cmd/cli2api/internal/core/tracectx"
 	"github.com/caigee-cmd/cli2api/internal/core/transport"
 )
@@ -314,14 +315,8 @@ func pinCloudRequest(ctx context.Context, req *http.Request, tr *http.Transport)
 
 func pickCloudDialIP(ctx context.Context, host string) (net.IP, error) {
 	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if host == "" {
-		return nil, fmt.Errorf("cloud endpoint host is required")
-	}
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
-		return nil, fmt.Errorf("cloud dial to localhost is blocked")
-	}
-	if host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
-		return nil, fmt.Errorf("cloud dial to metadata host is blocked")
+	if err := policy.ValidatePublicHost(host, "cloud endpoint"); err != nil {
+		return nil, fmt.Errorf("cloud dial blocked: %w", err)
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		if err := checkCloudDialIP(ip); err != nil {
@@ -388,40 +383,5 @@ func checkCloudDialAddress(address string) error {
 // isPublicCloudDialIP mirrors the cloud rejectOverrideHost policy at dial time,
 // including CGNAT and common documentation / benchmarking ranges.
 func isPublicCloudDialIP(ip net.IP) bool {
-	if ip == nil {
-		return false
-	}
-	if ip4 := ip.To4(); ip4 != nil {
-		switch {
-		case ip4.IsLoopback(), ip4.IsPrivate(), ip4.IsLinkLocalUnicast(), ip4.IsLinkLocalMulticast(),
-			ip4.IsMulticast(), ip4.IsUnspecified():
-			return false
-		case ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127: // RFC 6598 CGNAT
-			return false
-		case ip4[0] == 0:
-			return false
-		case ip4[0] == 192 && ip4[1] == 0 && ip4[2] == 0: // RFC 6890
-			return false
-		case ip4[0] == 192 && ip4[1] == 0 && ip4[2] == 2: // TEST-NET-1
-			return false
-		case ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19): // benchmarking
-			return false
-		case ip4[0] == 198 && ip4[1] == 51 && ip4[2] == 100: // TEST-NET-2
-			return false
-		case ip4[0] == 203 && ip4[1] == 0 && ip4[2] == 113: // TEST-NET-3
-			return false
-		case ip4[0] >= 224:
-			return false
-		}
-		return true
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return false
-	}
-	// IPv6 documentation prefix 2001:db8::/32
-	if len(ip) == net.IPv6len && ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8 {
-		return false
-	}
-	return true
+	return policy.IsPublicIP(ip)
 }

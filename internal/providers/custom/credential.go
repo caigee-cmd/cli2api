@@ -3,9 +3,10 @@ package custom
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/url"
 	"strings"
+
+	corepolicy "github.com/caigee-cmd/cli2api/internal/core/policy"
 )
 
 // Credential is the canonical storage payload for provider=custom.
@@ -156,27 +157,8 @@ func NormalizeModels(raw []string) []string {
 	return out
 }
 
-// rejectCustomBaseHost rejects link-local (including 169.254.169.254 cloud
-// metadata), multicast, and unspecified addresses. RFC1918 / loopback stay
-// allowed: custom base_url is admin-configured for personal LAN models
-// (Ollama, LM Studio, a LAN relay). Scheme, credentials, query, and fragment
-// checks live in BaseURLValue.
 func rejectCustomBaseHost(host string) error {
-	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if host == "" {
-		return fmt.Errorf("custom base_url host is required")
-	}
-	if host == "metadata.google.internal" || strings.HasSuffix(host, ".metadata.google.internal") {
-		return fmt.Errorf("custom base_url must not target cloud metadata")
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return nil
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return fmt.Errorf("custom base_url must not target link-local, multicast, or unspecified addresses")
-	}
-	return nil
+	return corepolicy.ValidateLANHost(host, "custom base_url")
 }
 
 // BaseURL validates and returns the endpoint root. It is a base address, not

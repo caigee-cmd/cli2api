@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	corepolicy "github.com/caigee-cmd/cli2api/internal/core/policy"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -19,7 +20,7 @@ import (
 // body. Chat requests carry the full message history, so this stays generous
 // (64 MiB, same as translate.MaxNativeRequestBytes) — it exists to stop a
 // pathological body from pinning unbounded memory, not to constrain prompts.
-const maxChatRequestBytes = 64 << 20
+const maxChatRequestBytes = corepolicy.GatewayMaxBodyBytes
 
 func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
