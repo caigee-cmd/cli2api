@@ -22,6 +22,10 @@ use `read-when` to decide whether to open it.
 | `changelog/unreleased/README.md` | user-facing PR notes / release notes | Per-PR bilingual fragments. `CHANGELOG.md` is the published archive |
 | `docs/REFACTORING.md` | accepted package split | Tracked package-boundary baseline; A–D cleanup is recorded as completed. Do not re-run S00–S15. |
 | `docs/HARNESS_BYPASS.md` | vendor CLI/IDE persona vs direct upstream | Live/static matrix: omit product harness prompts while hitting the same cloud ports |
+| `docs/audit-report.md` | 需要知道本轮审计确认了哪些缺陷、证据来自哪里 | 审计范围、已修复项、确认但未修复项、基准数据、未覆盖部分 |
+| `docs/competitor-research.md` | 需要判断“自研还是复用”成熟方案 | 已核验项目的实际能力、可借鉴点、明确不适用的设计、每个结论的核查深度 |
+| `docs/ARCHITECTURE_TARGET.md` | 要做协议解析合并、安全入口、调度扩展等结构性改动 | 现状分层核对 + 目标边界；不替代 `ARCHITECTURE_SUMMARY.md` |
+| `docs/refactoring-plan.md` | 决定下一批改动顺序 | 按证据排序的改造清单（根因、方案、风险、验证、完成标准）与状态 |
 | `docs/capture-notes.md` (ignored) | protocol facts | Local redacted protocol facts |
 | `docs/PRIVATE_DEPLOYMENT.md` (ignored) | host ops | Host ops runbook |
 
@@ -33,6 +37,7 @@ Public AI-facing docs are:
 - `docs/DEVELOPMENT.md` for validation and release workflow.
 - `docs/REFACTORING.md` for the accepted package-boundary record.
 - `docs/HARNESS_BYPASS.md` when checking whether outbound bodies re-inject product CLI/IDE personas.
+- `docs/audit-report.md`, `docs/competitor-research.md`, `docs/ARCHITECTURE_TARGET.md`, and `docs/refactoring-plan.md` for the current audit conclusion, the verified competitor facts, the target boundaries, and the ordered follow-up list.
 
 `docs/ARCHITECTURE.md`, `docs/REQUEST.md`, `docs/PLAN.md`, `docs/PROVIDERS*.md`, `docs/capture-notes.md`, and `docs/PRIVATE_DEPLOYMENT.md` are local-only details. They may not exist in a clean checkout and must not be assumed to be available. Do not add new `TODO.md`, `NOTES.md`, or extra plan files.
 `docs/PROVIDERS_TRAE.md` is superseded; do not implement from it. User-facing
