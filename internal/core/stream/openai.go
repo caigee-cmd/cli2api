@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -85,6 +86,17 @@ func ParseUsageLine(line string) (RelayStats, bool) {
 	return ParseUsageLineWithSource(line, "")
 }
 
+// UsageKeyNeedle marks raw SSE payload bytes that may carry a top-level
+// "usage" object. Content deltas skip the full decode when it is absent.
+var UsageKeyNeedle = []byte(`"usage"`)
+
+// PayloadMayCarryUsage reports whether an SSE data payload can contain token
+// accounting. It is a cheap byte scan, not a JSON parse: false negatives are
+// impossible for a top-level, unescaped "usage" key.
+func PayloadMayCarryUsage(payload []byte) bool {
+	return bytes.Contains(payload, UsageKeyNeedle)
+}
+
 // ParseUsageLineWithSource is ParseUsageLine plus a default source for usage
 // frames that carry token accounting but omit source. An explicit source always
 // wins; empty usage objects stay sourceless so estimation paths keep their
@@ -92,6 +104,16 @@ func ParseUsageLine(line string) (RelayStats, bool) {
 func ParseUsageLineWithSource(line, defaultSource string) (RelayStats, bool) {
 	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 	if payload == "" || payload == "[DONE]" {
+		return RelayStats{}, false
+	}
+	return ParseUsagePayloadWithSource([]byte(payload), defaultSource)
+}
+
+// ParseUsagePayloadWithSource decodes an SSE data payload that has already had
+// its "data:" prefix removed and been trimmed, so hot relay paths do not build
+// a throwaway line string per frame.
+func ParseUsagePayloadWithSource(payload []byte, defaultSource string) (RelayStats, bool) {
+	if len(payload) == 0 || string(payload) == "[DONE]" {
 		return RelayStats{}, false
 	}
 	var parsed struct {
@@ -121,7 +143,7 @@ func ParseUsageLineWithSource(line, defaultSource string) (RelayStats, bool) {
 			} `json:"output_tokens_details"`
 		} `json:"usage"`
 	}
-	if err := json.Unmarshal([]byte(payload), &parsed); err != nil || parsed.Usage == nil {
+	if err := json.Unmarshal(payload, &parsed); err != nil || parsed.Usage == nil {
 		return RelayStats{}, false
 	}
 	credits := parsed.Usage.Credits
