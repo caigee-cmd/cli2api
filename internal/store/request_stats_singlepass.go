@@ -134,7 +134,7 @@ func (s *Store) summarizeRequestLogsSinglePass(ctx context.Context, opts account
 	var latencyCount, ttfbCount int
 	var creditSum kahanSum
 
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readHandle().QueryContext(ctx, `
 SELECT request_logs.created_at,
        status,
        error_kind,

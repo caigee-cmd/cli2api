@@ -150,9 +150,9 @@ last-updated: 2026-12-21
 
 共享单连接下，`SummarizeModelCosts` / usage 聚合等控制台查询会占住唯一连接；审计快照上 49k 行成本查询已需 92 ms，按 730 天窗口增长到约 70 万行时，足以让容量 256 的异步请求日志队列丢行。SQLite 本身已启用 WAL，读写并不需要互斥。
 
-修复：保留单写池（维持既有事务串行语义），新增 4 个 `query_only=1` 的读连接；请求日志列表、usage/cost 汇总和请求详情统一走读池。读连接仍带 `busy_timeout` 与 page cache，`Close`/`ReplaceDB` 会同时收拢两个池。
+修复：保留单写池（维持既有事务串行语义），新增 4 个 `query_only=1` 的读连接；请求日志列表、stats/usage/cost 汇总和请求详情统一走读池。读连接仍带 `busy_timeout` 与 page cache，`Close`/`ReplaceDB` 会同时收拢两个池。
 
-验证：`TestStoreSeparatesWriterAndQueryOnlyReaders` 验证 1 写 / 4 只读连接且读池拒绝 schema 写入；`TestReadPoolServesRequestLogViewsDuringWriterTransaction` 在写事务持锁期间并发完成日志列表与成本聚合；`go test -race ./internal/store` 通过。
+验证：`TestStoreSeparatesWriterAndQueryOnlyReaders` 验证 1 写 / 4 只读连接且读池拒绝 schema 写入；`TestReadPoolServesRequestLogViewsDuringWriterTransaction` 在写事务持锁期间并发完成日志列表、stats 与成本聚合；`go test -race ./internal/store` 通过。
 
 ### 2.17 Messages 会话与 rectifier 重复消费请求（性能，已修复）
 

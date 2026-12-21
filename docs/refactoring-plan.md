@@ -160,7 +160,7 @@ last-updated: 2026-12-21
 ## R19 SQLite 读写连接分离（已完成）
 
 - **问题**：`store.SetMaxOpenConns(1)`，控制台聚合查询与请求日志异步写共用一条连接。审计快照上 `SummarizeModelCosts` 全量扫描 49k 行 92 ms，730 天窗口约 70 万行时约 1.3 s，足以把 256 容量的写队列拖到丢行。
-- **方案**：WAL 下保持 1 个写连接，另开 4 个 `query_only=1` 连接；请求日志列表、usage/cost 聚合和请求详情查询全部走读池，写入与事务仍走单写池。
+- **方案**：WAL 下保持 1 个写连接，另开 4 个 `query_only=1` 连接；请求日志列表、stats/usage/cost 聚合和请求详情查询全部走池，写入与事务仍走单写池。
 - **实现**：`Store.readDB` 使用独立 DSN，每连接保留 `busy_timeout`、page cache 和 `query_only`；`Close`/`ReplaceDB` 正确收拢两个池。没有把写连接改成多写池，因此原有事务串行语义不变。
 - **验证**：`TestStoreSeparatesWriterAndQueryOnlyReaders` 验证 1 写 / 4 只读连接及拒绝 schema 写入；`TestReadPoolServesRequestLogViewsDuringWriterTransaction` 在写事务持锁期间并发完成日志列表与成本聚合；`go test -race ./internal/store` 通过。
 - **完成标准**：请求日志聚合不再占用异步写连接，读池能跨写事务返回一致快照，异常/关闭路径无泄漏。

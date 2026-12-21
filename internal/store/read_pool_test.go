@@ -68,6 +68,7 @@ func TestReadPoolServesRequestLogViewsDuringWriterTransaction(t *testing.T) {
 
 	type readResult struct {
 		list  accounts.RequestLogList
+		stats accounts.RequestStats
 		costs []accounts.CostUsageRow
 		err   error
 	}
@@ -75,6 +76,11 @@ func TestReadPoolServesRequestLogViewsDuringWriterTransaction(t *testing.T) {
 	go func() {
 		var result readResult
 		result.list, result.err = store.ListRequestLogs(ctx, accounts.RequestLogFilter{Limit: 10})
+		if result.err != nil {
+			done <- result
+			return
+		}
+		result.stats, result.err = store.SummarizeRequestLogs(ctx, created.Add(-time.Hour), created.Add(time.Hour))
 		if result.err != nil {
 			done <- result
 			return
@@ -90,6 +96,9 @@ func TestReadPoolServesRequestLogViewsDuringWriterTransaction(t *testing.T) {
 		}
 		if result.list.Total != 1 || len(result.list.Items) != 1 {
 			t.Fatalf("list result = %+v", result.list)
+		}
+		if result.stats.Totals.Requests != 1 {
+			t.Fatalf("stats result = %+v", result.stats)
 		}
 		if len(result.costs) != 1 || result.costs[0].Model != "read-pool-test" {
 			t.Fatalf("cost result = %+v", result.costs)
