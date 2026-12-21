@@ -232,6 +232,14 @@ FEFO 只按 credit package 的最近到期日分组，provider 已经上报的 `
 
 验证：WorkBuddy `TestErrorMapping` 覆盖 11102；executor 分类测试覆盖错误 hint 覆盖；`TestAggregateStreamFailsOverWorkBuddyModelUnavailable` 覆盖 WorkBuddy 首成员失败、模型剔除、跨供应商第二成员成功和 attempt 状态。`TestClassifyProductionErrorTaxonomyMatrix` 同时锁定 11102、Trae 4008/4011、敏感内容、工具序列和 session-dead，防止错误种类互相串线。
 
+### 2.27 GROUP_CLOSED 被误报为目录解码错误（正确性，已修复）
+
+生产日志中的 `vanyo 福利` 自定义账号返回 HTTP 200 错误信封 `code=GROUP_CLOSED`，但目录解析器只尝试解析 `data[]`，最终把上游真实状态伪装成 `json: cannot unmarshal object`。同时该状态若以通用 400 返回，会被 custom classifier 归为 `invalid_request`，导致跨供应商聚合不再尝试后续成员。
+
+修复：custom 目录解析器识别顶层/嵌套错误信封并转成带 code 的 `providers.Error`；`GROUP_CLOSED` / 分组未到开启时间统一归类为可 failover 的 `unavailable`，运行时日志记录 `stage=provider`、上游 code 和 message，不再误标 `stage=decode`。
+
+验证：`TestParseCatalogJSONSurfacesProviderErrorEnvelope`、`TestClassify` 的 GROUP_CLOSED 分支、`TestCatalogErrorLogPreservesProviderEnvelope`，以及 custom/runtime/executor 全量测试和 race 测试通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

@@ -1,6 +1,9 @@
 package custom
 
 import (
+	"encoding/json"
+	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -11,14 +14,27 @@ func redactSecrets(text string) string {
 	return providers.RedactUpstreamBody(text, 0)
 }
 
-// Classify maps endpoint HTTP errors onto the executor taxonomy. The status
-// code decides first: 401 is auth, 402 quota, 404 model, 429 rate limit, and
-// 400/422 are the request, not the account. Body keywords only refine an
-// ambiguous status, so a 400 that happens to mention "authentication" or
-// "insufficient" never cools the account.
+// Classify maps endpoint HTTP errors onto the executor taxonomy. Known relay
+// state envelopes such as GROUP_CLOSED are handled first because they can
+// arrive with a generic 4xx despite being provider availability failures. For
+// ordinary responses the status code decides first: 401 is auth, 402 quota,
+// 404 model, 429 rate limit, and 400/422 are the request, not the account.
+// Body keywords only refine an ambiguous status, so a 400 that happens to
+// mention "authentication" or "insufficient" never cools the account.
 func Classify(status int, body string) providers.ClassifiedError {
 	safe := redactSecrets(strings.TrimSpace(body))
 	text := strings.ToLower(safe)
+	if groupUnavailable(text) {
+		// A relay can report a temporarily closed account group either as a
+		// 2xx catalog envelope or as a generic 4xx. It is a provider
+		// availability state, not a malformed client request: another member
+		// of a cross-provider aggregate must still get a chance to serve.
+		return providers.ClassifiedError{
+			Kind:    accounts.KindUnavailable,
+			Status:  http.StatusServiceUnavailable,
+			Message: firstNonEmpty(safe, "custom endpoint group is not open"),
+		}
+	}
 	switch {
 	case status == 401:
 		return authError(status, safe)
@@ -101,10 +117,80 @@ func mentionsAuth(text string) bool {
 
 func newProviderError(status int, body string) *providers.Error {
 	classified := Classify(status, body)
+	code, _ := errorFields(body)
 	return &providers.Error{
 		Kind:    classified.Kind,
 		Status:  classified.Status,
 		Message: classified.Message,
+		Code:    code,
+	}
+}
+
+// groupUnavailable recognizes relay-specific "group is closed" responses.
+// These responses are commonly returned with HTTP 200 or a generic 400 while
+// the account itself is healthy; surfacing them as invalid_request would stop
+// cross-provider failover.
+func groupUnavailable(lower string) bool {
+	return strings.Contains(lower, "group_closed") ||
+		strings.Contains(lower, "group_not_open") ||
+		strings.Contains(lower, "api key 所属分组未到开启时间") ||
+		strings.Contains(lower, "分组未到开启时间") ||
+		strings.Contains(lower, "分组尚未开启")
+}
+
+// errorFields extracts the upstream error code and message from the common
+// top-level and nested error envelopes without letting a catalog decode error
+// hide the useful provider message.
+func errorFields(body string) (code, message string) {
+	text := strings.TrimSpace(body)
+	if text == "" {
+		return "", ""
+	}
+	var payload map[string]any
+	if json.Unmarshal([]byte(text), &payload) != nil {
+		return "", ""
+	}
+	code, message = errorFieldsFromMap(payload)
+	if code != "" && message != "" {
+		return code, message
+	}
+	if nested, ok := payload["error"].(map[string]any); ok {
+		nestedCode, nestedMessage := errorFieldsFromMap(nested)
+		code = firstNonEmpty(code, nestedCode)
+		message = firstNonEmpty(message, nestedMessage)
+	}
+	if nested, ok := payload["data"].(map[string]any); ok {
+		nestedCode, nestedMessage := errorFieldsFromMap(nested)
+		code = firstNonEmpty(code, nestedCode)
+		message = firstNonEmpty(message, nestedMessage)
+	}
+	if message == "" {
+		if text, ok := payload["error"].(string); ok {
+			message = strings.TrimSpace(text)
+		}
+	}
+	return code, message
+}
+
+func errorFieldsFromMap(payload map[string]any) (code, message string) {
+	code = scalarString(payload["code"])
+	message = scalarString(payload["message"])
+	if message == "" {
+		message = scalarString(payload["msg"])
+	}
+	return code, message
+}
+
+func scalarString(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return strings.TrimSpace(typed)
+	case json.Number:
+		return typed.String()
+	case float64:
+		return strconv.FormatFloat(typed, 'f', -1, 64)
+	default:
+		return ""
 	}
 }
 

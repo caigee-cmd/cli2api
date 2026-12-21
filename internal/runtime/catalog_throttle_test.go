@@ -150,3 +150,29 @@ func TestCatalogFailureLogThrottlesIdenticalErrorsAndKeepsHealth(t *testing.T) {
 		t.Fatalf("failure after success must log immediately, lines=%d: %q", lines, output.String())
 	}
 }
+
+func TestCatalogErrorLogPreservesProviderEnvelope(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	manager := newCatalogTestManager(&now)
+	item := executor.Item{ID: "acc-custom", Provider: "custom"}
+	groupClosed := &providers.Error{
+		Kind:    "unavailable",
+		Status:  503,
+		Code:    "GROUP_CLOSED",
+		Message: "API Key 所属分组未到开启时间",
+	}
+
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	manager.logCatalogErr(item, groupClosed)
+	got := output.String()
+	if strings.Contains(got, "stage=decode") || !strings.Contains(got, "stage=provider") {
+		t.Fatalf("provider error was logged as a decode failure: %q", got)
+	}
+	if !strings.Contains(got, "GROUP_CLOSED") || !strings.Contains(got, "API Key") {
+		t.Fatalf("provider error details were lost: %q", got)
+	}
+}

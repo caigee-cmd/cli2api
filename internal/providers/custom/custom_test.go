@@ -141,6 +141,21 @@ func TestParseCatalogJSON(t *testing.T) {
 	}
 }
 
+func TestParseCatalogJSONSurfacesProviderErrorEnvelope(t *testing.T) {
+	const body = `{"code":"GROUP_CLOSED","message":"API Key 所属分组未到开启时间"}`
+	_, err := ParseCatalogJSON([]byte(body))
+	providerErr, ok := err.(*providers.Error)
+	if !ok {
+		t.Fatalf("error type=%T, want *providers.Error: %v", err, err)
+	}
+	if providerErr.Kind != accounts.KindUnavailable || providerErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("classified provider error = %+v", providerErr)
+	}
+	if providerErr.Code != "GROUP_CLOSED" || !strings.Contains(providerErr.Message, "分组未到开启时间") {
+		t.Fatalf("provider error lost upstream details: %+v", providerErr)
+	}
+}
+
 func chatRequest(model string) translate.ChatRequest {
 	return translate.ChatRequest{
 		Model:    model,
@@ -342,6 +357,9 @@ func TestClassify(t *testing.T) {
 	}
 	if got := Classify(403, "quota exceeded"); got.Kind != accounts.KindQuota {
 		t.Fatalf("403 with a quota body: %+v", got)
+	}
+	if got := Classify(http.StatusBadRequest, `{"code":"GROUP_CLOSED","message":"API key group is not open yet"}`); got.Kind != accounts.KindUnavailable || got.Status != http.StatusServiceUnavailable {
+		t.Fatalf("GROUP_CLOSED must be retryable provider unavailability: %+v", got)
 	}
 	if got := Classify(502, "账户余额不足"); got.Kind != accounts.KindQuota {
 		t.Fatalf("a 5xx relayed as an empty balance: %+v", got)

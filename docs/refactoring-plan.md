@@ -234,6 +234,13 @@ last-updated: 2026-12-21
 
 ---
 
+## R25 自定义中转 GROUP_CLOSED 目录错误（已完成）
+
+- **问题**：`/v1/models` 返回 `GROUP_CLOSED` 错误信封时被当成 JSON 解码失败；通用 4xx 还会被归为 invalid_request，阻断跨供应商 failover。
+- **方案**：保留错误 code/message，将分组未开放归类为可重试 unavailable，并在运行时日志中记录 provider 阶段而非 decode。
+- **验证**：custom/runtime/executor 定向测试、全量 Go 测试、`go vet` 和 race 测试。
+- **完成标准**：目录错误可被准确观测，逻辑模型请求会继续尝试其他供应商，而不是在错误解码上终止。
+
 ## 执行顺序建议
 
 1. R11（结构 + 直接性能收益）→ 需要一次跨包改动窗口。

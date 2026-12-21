@@ -406,11 +406,14 @@ func (m *Manager) recordCatalogFailure(item Item, err error) {
 func (m *Manager) logCatalogErr(item Item, err error) {
 	var transport providers.TransportError
 	var statusErr providers.HTTPStatusError
+	var providerErr *providers.Error
 	switch {
 	case errors.As(err, &statusErr):
 		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, providers.RedactUpstreamBody(statusErr.Body, 256)))
 	case errors.As(err, &transport):
 		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=http: %v", item.ID, item.Provider, err))
+	case errors.As(err, &providerErr) && providerErr != nil:
+		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=provider status=%d code=%q message=%q", item.ID, item.Provider, providerErr.Status, providerErr.Code, providers.RedactUpstreamBody(providerErr.Message, 256)))
 	default:
 		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=decode: %v", item.ID, item.Provider, err))
 	}
@@ -419,11 +422,14 @@ func (m *Manager) logCatalogErr(item Item, err error) {
 func (m *Manager) logCatalogRefresh(item Item, status int, rawBody string, err error) {
 	var transport providers.TransportError
 	var statusErr providers.HTTPStatusError
+	var providerErr *providers.Error
 	switch {
 	case errors.As(err, &statusErr):
 		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, providers.RedactUpstreamBody(statusErr.Body, 256)))
 	case errors.As(err, &transport):
 		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=http: %v", item.ID, item.Provider, err))
+	case errors.As(err, &providerErr) && providerErr != nil:
+		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=provider status=%d code=%q message=%q", item.ID, item.Provider, providerErr.Status, providerErr.Code, providers.RedactUpstreamBody(providerErr.Message, 256)))
 	case err != nil && status == 0:
 		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=request: %v", item.ID, item.Provider, err))
 	case err != nil:

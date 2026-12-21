@@ -37,6 +37,13 @@ func ParseCatalogJSON(raw []byte) ([]providers.ModelInfo, error) {
 	} else {
 		var bare []CatalogEntry
 		if err := json.Unmarshal(raw, &bare); err != nil {
+			// Many OpenAI-compatible relays return a structured error object
+			// instead of a catalog. Preserve its code/message as a typed
+			// provider error so the runtime reports the real outage and the
+			// executor can fail over instead of treating it as malformed JSON.
+			if code, message := errorFields(string(raw)); code != "" || message != "" {
+				return nil, newProviderError(http.StatusServiceUnavailable, string(raw))
+			}
 			return nil, fmt.Errorf("custom catalog: %w", err)
 		}
 		entries = bare
