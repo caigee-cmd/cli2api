@@ -242,6 +242,13 @@ last-updated: 2026-12-21
 - **验证**：custom/runtime/executor 定向测试、全量 Go 测试、`go vet` 和 race 测试。
 - **完成标准**：目录错误可被准确观测，逻辑模型请求会继续尝试其他供应商，而不是在错误解码上终止。
 
+## R26 无凭证认证 fail-closed（已完成）
+
+- **问题**：控制台密钥和命名密钥存储都为空的错误装配会返回 console 身份，使 `/api` 可能无认证开放。
+- **方案**：认证器在没有任何 credential source 时直接拒绝请求。
+- **验证**：`TestVerifierRejectsInvalidKeyAndFailsClosedWithoutConfiguration` 与 server/auth race 测试。
+- **完成标准**：密钥初始化异常不会扩大管理面权限。
+
 ## 执行顺序建议
 
 1. R11（结构 + 直接性能收益）→ 需要一次跨包改动窗口。

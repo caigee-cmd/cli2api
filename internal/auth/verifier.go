@@ -58,7 +58,10 @@ func bearerSecret(r *http.Request) string {
 func (v Verifier) Authenticate(ctx context.Context, r *http.Request) (Identity, bool) {
 	consoleKey := v.ConsoleKey()
 	if consoleKey == "" && v.keys == nil {
-		return Identity{Kind: KindNone}, true
+		// A verifier without any configured credential is a broken bootstrap,
+		// not an implicit console session. Fail closed so a missing key file or
+		// failed rotation can never turn every /api route into an open endpoint.
+		return Identity{}, false
 	}
 	secret := bearerSecret(r)
 	if secret == "" {

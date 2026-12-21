@@ -240,6 +240,12 @@ FEFO 只按 credit package 的最近到期日分组，provider 已经上报的 `
 
 验证：`TestParseCatalogJSONSurfacesProviderErrorEnvelope`、`TestClassify` 的 GROUP_CLOSED 分支、`TestCatalogErrorLogPreservesProviderEnvelope`、`TestConcurrentCatalogRefreshesCoalescePerAccount`，以及 custom/runtime/executor 全量测试和 race 测试通过。
 
+### 2.28 无凭证时认证 fail-open（安全，已修复）
+
+`auth.Verifier.Authenticate` 在 `consoleKey == "" && keys == nil` 时返回 `KindNone`，而 `Identity.Console()` 把 `KindNone` 视为 console。虽然正常生产启动会生成控制台密钥，但密钥文件缺失、初始化异常或测试装配错误都可能把 `/api` 暴露为无认证入口。
+
+修复：未配置任何控制台密钥或命名密钥存储时直接拒绝认证，保持 `/api` fail-closed；同时更新 verifier 回归测试。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
@@ -247,11 +253,7 @@ FEFO 只按 credit package 的最近到期日分组，provider 已经上报的 `
 
 唯一不会被清理的日志表。审计快照中 422 行、每天约 19 行，一年约 7k 行，量级可忽略。补清理会删除操作历史，收益不足。
 
-### 3.2 认证在“无密钥”时 fail-open（低，仅测试可触发）
-
-`auth.Verifier.Authenticate` 在 `consoleKey == "" && keys == nil` 时返回 `KindNone`，而 `Identity.Console()` 把 `KindNone` 视为 console。生产路径不可达（`control.EnsureProxyAPIKey` 总会生成并持久化密钥），因此本轮只记录不修改：直接改语义会与 `verifier_test.go` 的既有契约冲突，收益低于风险。
-
-### 3.3 生产把 3010 直接发布在 0.0.0.0（部署事实，认证爆破已缓解）
+### 3.2 生产把 3010 直接发布在 0.0.0.0（部署事实，认证爆破已缓解）
 
 容器把 `3010` 映射到 `0.0.0.0`，控制台和网关共用入口。应用层现已对控制台无效密钥尝试按直连客户端限流：60 秒内 10 次失败后阻断 60 秒，返回 `429` 和 `Retry-After`；成功认证清除计数。仍建议操作者后续改为 `127.0.0.1:3010:3010` 加可信反向代理，以彻底分离管理面和公网网关入口。
 
