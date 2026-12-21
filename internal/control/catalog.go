@@ -528,7 +528,11 @@ func (c *Catalog) backgroundRefresh() {
 	}
 	if err := c.refreshL0(nil, false); err != nil {
 		logFailure("catalog", err)
+		return
 	}
+	// A successful full pass clears the short L0 retry gates as well as the
+	// runtime's per-account failure ladder.
+	c.clearL0Retry(nil)
 }
 
 // refreshL0 is the one place that brackets a callback invocation with the

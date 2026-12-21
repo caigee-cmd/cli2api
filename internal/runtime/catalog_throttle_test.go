@@ -148,8 +148,8 @@ func TestRefreshAccountCatalogsBulkHonorsFailureBackoff(t *testing.T) {
 	if got := fake.calls.Load(); got != 1 {
 		t.Fatalf("bulk refresh during backoff calls=%d, want 1", got)
 	}
-	if err := manager.RefreshAccountCatalogsForced(ctx, []string{"acc-custom"}, false); err != nil {
-		t.Fatalf("automatic named refresh: %v", err)
+	if err := manager.RefreshAccountCatalogsForced(ctx, []string{"acc-custom"}, false); !errors.Is(err, errCatalogRefreshBackoff) {
+		t.Fatalf("automatic named refresh error=%v, want backoff sentinel", err)
 	}
 	if got := fake.calls.Load(); got != 1 {
 		t.Fatalf("automatic named refresh during backoff calls=%d, want 1", got)

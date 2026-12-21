@@ -54,6 +54,11 @@ type catalogAttempt struct {
 	err  error
 }
 
+// errCatalogRefreshBackoff lets the control-plane L0 scheduler put a missing
+// account back on its short retry gate without treating the skipped probe as a
+// new upstream failure.
+var errCatalogRefreshBackoff = errors.New("catalog refresh is in backoff")
+
 func (m *Manager) catalogNow() time.Time {
 	if m != nil && m.catalogClock != nil {
 		return m.catalogClock()
@@ -298,13 +303,18 @@ func (m *Manager) RefreshAccountCatalogsForced(ctx context.Context, accountIDs [
 		})
 	} else {
 		items = make([]Item, 0, len(accountIDs))
+		skippedBackoff := false
 		for _, id := range accountIDs {
 			if !force && m.catalogRefreshBlocked(id) {
+				skippedBackoff = true
 				continue
 			}
 			if item, ok := m.pool.ByID(id); ok {
 				items = append(items, catalogRefreshTarget(item))
 			}
+		}
+		if len(items) == 0 && !force && skippedBackoff {
+			return errCatalogRefreshBackoff
 		}
 	}
 	if len(items) == 0 {
