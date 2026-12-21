@@ -49,6 +49,11 @@ type catalogLogState struct {
 	loggedAt  time.Time
 }
 
+type catalogAttempt struct {
+	done chan struct{}
+	err  error
+}
+
 func (m *Manager) catalogNow() time.Time {
 	if m != nil && m.catalogClock != nil {
 		return m.catalogClock()
@@ -65,6 +70,43 @@ func (m *Manager) catalogRefreshBlocked(id string) bool {
 	defer m.catalogMu.Unlock()
 	until, ok := m.catalogRetryAt[id]
 	return ok && now.Before(until)
+}
+
+// refreshAccountModels coalesces every concurrent catalog request for one
+// account onto a single upstream call. Startup has several independent
+// refresh triggers (full refresh, forced L0 fill, and the periodic refresher);
+// without this gate one closed group is counted three times and immediately
+// escalates to the one-hour failure backoff. Waiters receive the leader's
+// result and remain bounded by their own context.
+func (m *Manager) refreshAccountModels(ctx context.Context, item Item) (err error) {
+	if m == nil || m.pool == nil || item.ID == "" {
+		return nil
+	}
+	m.catalogMu.Lock()
+	if m.catalogInflight == nil {
+		m.catalogInflight = map[string]*catalogAttempt{}
+	}
+	if existing := m.catalogInflight[item.ID]; existing != nil {
+		m.catalogMu.Unlock()
+		select {
+		case <-existing.done:
+			return existing.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	attempt := &catalogAttempt{done: make(chan struct{})}
+	m.catalogInflight[item.ID] = attempt
+	m.catalogMu.Unlock()
+
+	defer func() {
+		m.catalogMu.Lock()
+		attempt.err = err
+		delete(m.catalogInflight, item.ID)
+		close(attempt.done)
+		m.catalogMu.Unlock()
+	}()
+	return m.fetchAccountModels(ctx, item)
 }
 
 // noteCatalogFailure records a failed refresh and returns the backoff it just
@@ -219,7 +261,7 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
 					// Catalog failures are recorded on the account by fetchAccountModels.
-					_ = m.fetchAccountModels(runCtx, it)
+					_ = m.refreshAccountModels(runCtx, it)
 				case <-runCtx.Done():
 				}
 			}(item)
@@ -272,7 +314,7 @@ func (m *Manager) RefreshAccountCatalogs(ctx context.Context, accountIDs []strin
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-				if err := m.fetchAccountModels(ctx, it); err != nil {
+				if err := m.refreshAccountModels(ctx, it); err != nil {
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = err

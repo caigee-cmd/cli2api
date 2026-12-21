@@ -216,7 +216,7 @@ func (m *Manager) refreshOne(ctx context.Context, item Item, forceQuota bool) er
 		quotaDone := make(chan error, 1)
 		go func() { quotaDone <- m.fetchQuota(ctx, item.ID, item.URL, forceQuota) }()
 		// Catalog failures are recorded on the account; only quota is propagated.
-		_ = m.fetchAccountModels(ctx, item)
+		_ = m.refreshAccountModels(ctx, item)
 		quotaErr := <-quotaDone
 		if quotaErr != nil {
 			return quotaErr
@@ -231,7 +231,7 @@ func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bo
 		// No prober registered: leave pool state alone and never hit ""+/health.
 		// If the adapter provides a catalog, refresh models so pool routing knows them.
 		if ok && adapter.Models != nil {
-			_ = m.fetchAccountModels(ctx, item)
+			_ = m.refreshAccountModels(ctx, item)
 		}
 		return nil
 	}
@@ -278,7 +278,7 @@ func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bo
 		return nil
 	}
 	// Catalog failures are recorded on the account; probe readiness is unchanged.
-	_ = m.fetchAccountModels(ctx, item)
+	_ = m.refreshAccountModels(ctx, item)
 	// Quota is fetched after readiness so an upstream quota outage never flips
 	// Ready. A manual "refresh credits" (forceQuota) must hit upstream and
 	// complete before returning, so the console row it replaces carries the

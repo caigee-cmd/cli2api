@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +19,20 @@ type countingModelsProvider struct {
 	calls  atomic.Int32
 	fail   atomic.Bool
 	models []providers.ModelInfo
+}
+
+type blockingModelsProvider struct {
+	calls   atomic.Int32
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (p *blockingModelsProvider) Models(context.Context, string) ([]providers.ModelInfo, error) {
+	p.calls.Add(1)
+	p.once.Do(func() { close(p.started) })
+	<-p.release
+	return []providers.ModelInfo{{PublicModel: "m", NativeModel: "m"}}, nil
 }
 
 func (p *countingModelsProvider) Models(context.Context, string) ([]providers.ModelInfo, error) {
@@ -105,6 +120,49 @@ func TestEnsureModelCatalogsBacksOffFailedAutomaticRefresh(t *testing.T) {
 	manager.bgWG.Wait()
 	if got := fake.calls.Load(); got != 4 {
 		t.Fatalf("refresh after success calls = %d, want 4", got)
+	}
+}
+
+func TestConcurrentCatalogRefreshesCoalescePerAccount(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	manager := newCatalogTestManager(&now)
+	provider := &blockingModelsProvider{started: make(chan struct{}), release: make(chan struct{})}
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "custom", Models: provider})
+	manager.providers = registry
+	item := executor.Item{ID: "acc-custom", Provider: "custom", Runtime: string(providers.RuntimeInProcess)}
+	manager.pool.Upsert(item)
+
+	const workers = 16
+	start := make(chan struct{})
+	var ready sync.WaitGroup
+	ready.Add(workers)
+	var done sync.WaitGroup
+	done.Add(workers)
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer done.Done()
+			ready.Done()
+			<-start
+			errs <- manager.refreshAccountModels(context.Background(), item)
+		}()
+	}
+	ready.Wait()
+	close(start)
+	<-provider.started
+	// Let the remaining callers observe the in-flight leader before it returns.
+	time.Sleep(50 * time.Millisecond)
+	close(provider.release)
+	done.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("coalesced refresh: %v", err)
+		}
+	}
+	if calls := provider.calls.Load(); calls != 1 {
+		t.Fatalf("provider calls=%d, want 1 coalesced refresh", calls)
 	}
 }
 

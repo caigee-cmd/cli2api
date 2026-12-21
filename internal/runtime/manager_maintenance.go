@@ -455,7 +455,7 @@ func (manager *Manager) refreshCheckinCatalog(ctx context.Context, accountID str
 	}
 	// Catalog failures are recorded on the account; the check-in path only
 	// needs the best-effort refresh.
-	_ = manager.fetchAccountModels(ctx, item)
+	_ = manager.refreshAccountModels(ctx, item)
 }
 
 // forcedQuotaSnapshotter is the ungated force-refresh surface used after

@@ -238,6 +238,7 @@ last-updated: 2026-12-21
 
 - **问题**：`/v1/models` 返回 `GROUP_CLOSED` 错误信封时被当成 JSON 解码失败；通用 4xx 还会被归为 invalid_request，阻断跨供应商 failover。
 - **方案**：保留错误 code/message，将分组未开放归类为可重试 unavailable，并在运行时日志中记录 provider 阶段而非 decode。
+- **并发治理**：同一账号的目录刷新按 inflight attempt 合并，启动阶段多个触发源共享一次上游调用。
 - **验证**：custom/runtime/executor 定向测试、全量 Go 测试、`go vet` 和 race 测试。
 - **完成标准**：目录错误可被准确观测，逻辑模型请求会继续尝试其他供应商，而不是在错误解码上终止。
 

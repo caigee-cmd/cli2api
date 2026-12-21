@@ -197,6 +197,7 @@ type Manager struct {
 	catalogRetryAt  map[string]time.Time
 	catalogLogs     map[string]catalogLogState
 	catalogFailures map[string]int
+	catalogInflight map[string]*catalogAttempt
 	catalogClock    func() time.Time
 }
 
@@ -245,6 +246,7 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 		catalogRetryAt:    map[string]time.Time{},
 		catalogLogs:       map[string]catalogLogState{},
 		catalogFailures:   map[string]int{},
+		catalogInflight:   map[string]*catalogAttempt{},
 		catalogClock:      time.Now,
 		events:            events.NewBus(),
 	}
