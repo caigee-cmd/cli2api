@@ -233,9 +233,10 @@ func New(cfg config.Config) *App {
 	})
 	a.goBackground(func() { recorder.PurgeLoop(stopLogs, time.Hour) })
 	a.goBackground(func() { manager.RunMaintenanceLoop(stopLogs) })
-	// Fill L0 from upstream using the current catalog client identity. There is
-	// no SQLite display snapshot: restart serves models after the first refresh.
-	a.goBackground(func() { a.Manager.EnsureModelCatalogs(bgCtx, true) })
+	// Fill L0 from upstream using the current catalog client identity. This is
+	// an automatic startup fill: it coalesces with RefreshAll and respects the
+	// per-account failure backoff. Manual/versionfeed refreshes still force.
+	a.goBackground(func() { a.Manager.EnsureModelCatalogs(bgCtx, false) })
 	a.goBackground(func() { a.Control.Catalog.RunRefresher(stopLogs) })
 	if a.Control.Settings != nil {
 		a.Control.Settings.BindCatalog(a.Control.Catalog)

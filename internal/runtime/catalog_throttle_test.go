@@ -154,6 +154,16 @@ func TestRefreshAccountCatalogsBulkHonorsFailureBackoff(t *testing.T) {
 	if got := fake.calls.Load(); got != 1 {
 		t.Fatalf("automatic named refresh during backoff calls=%d, want 1", got)
 	}
+	item, ok := manager.pool.ByID("acc-custom")
+	if !ok {
+		t.Fatal("account disappeared")
+	}
+	if err := manager.refreshAccountModels(ctx, item); !errors.Is(err, errCatalogRefreshBackoff) {
+		t.Fatalf("direct automatic refresh error=%v, want backoff sentinel", err)
+	}
+	if got := fake.calls.Load(); got != 1 {
+		t.Fatalf("direct automatic refresh during backoff calls=%d, want 1", got)
+	}
 
 	// An explicit account refresh is operator/request driven and may retry now.
 	if err := manager.RefreshAccountCatalogs(ctx, []string{"acc-custom"}); err == nil {

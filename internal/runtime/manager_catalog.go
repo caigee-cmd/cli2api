@@ -77,15 +77,23 @@ func (m *Manager) catalogRefreshBlocked(id string) bool {
 	return ok && now.Before(until)
 }
 
-// refreshAccountModels coalesces every concurrent catalog request for one
-// account onto a single upstream call. Startup has several independent
-// refresh triggers (full refresh, forced L0 fill, and the periodic refresher);
-// without this gate one closed group is counted three times and immediately
-// escalates to the one-hour failure backoff. Waiters receive the leader's
-// result and remain bounded by their own context.
-func (m *Manager) refreshAccountModels(ctx context.Context, item Item) (err error) {
+// refreshAccountModels is the automatic entry point. It coalesces concurrent
+// work and honors the account's failure backoff before probing upstream.
+func (m *Manager) refreshAccountModels(ctx context.Context, item Item) error {
+	return m.refreshAccountModelsForced(ctx, item, false)
+}
+
+// refreshAccountModelsForced coalesces concurrent catalog requests for one
+// account onto a single upstream call. Forced refreshes are reserved for
+// operator/versionfeed actions; automatic refresh paths must not bypass a
+// recorded failure backoff. Waiters receive the leader's result and remain
+// bounded by their own context.
+func (m *Manager) refreshAccountModelsForced(ctx context.Context, item Item, force bool) (err error) {
 	if m == nil || m.pool == nil || item.ID == "" {
 		return nil
+	}
+	if !force && m.catalogRefreshBlocked(item.ID) {
+		return errCatalogRefreshBackoff
 	}
 	m.catalogMu.Lock()
 	if m.catalogInflight == nil {
@@ -234,8 +242,8 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 		return
 	}
 	if force {
-		// A forced refresh (startup or an operator action) restarts the
-		// escalation ladder for the accounts it covers, so a single forced
+		// A forced refresh (versionfeed promotion or an operator action) restarts
+		// the escalation ladder for the accounts it covers, so a single forced
 		// attempt cannot push the automatic cadence out by an hour.
 		for _, item := range stale {
 			m.resetCatalogFailureLevel(item.ID)
@@ -266,7 +274,11 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
 					// Catalog failures are recorded on the account by fetchAccountModels.
-					_ = m.refreshAccountModels(runCtx, it)
+					if force {
+						_ = m.refreshAccountModelsForced(runCtx, it, true)
+					} else {
+						_ = m.refreshAccountModels(runCtx, it)
+					}
 				case <-runCtx.Done():
 				}
 			}(item)
@@ -338,7 +350,13 @@ func (m *Manager) RefreshAccountCatalogsForced(ctx context.Context, accountIDs [
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
-				if err := m.refreshAccountModels(ctx, it); err != nil {
+				var err error
+				if force {
+					err = m.refreshAccountModelsForced(ctx, it, true)
+				} else {
+					err = m.refreshAccountModels(ctx, it)
+				}
+				if err != nil {
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = err

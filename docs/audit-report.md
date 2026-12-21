@@ -251,8 +251,8 @@ FEFO 只按 credit package 的最近到期日分组，provider 已经上报的 `
 R25 的并发合并只解决同一时刻的重复请求，但启动后的 `Catalog.RunRefresher` 仍会立即再跑一轮全量刷新；后续周期任务通过全量 L0 回调时也没有检查 `catalogRetryAt`。生产日志因此出现 `GROUP_CLOSED` 在 10 分钟、20 分钟后继续重试，并在第三次失败时误报 `consecutive=3`，看起来像账号/网关又坏了，实际只是上游分组持续关闭。
 
 修复分三层：
-1. 启动刷新只有一个所有者（`EnsureModelCatalogs(force=true)`），周期 refresher 等待首个 interval，不再立即重复探测。
-2. L0 回调携带 `force` 语义：自动全量刷新跳过仍在退避的账号，人工/指定账号刷新仍可立即重试；退避状态不会被周期任务清零。
+1. 启动阶段的所有目录触发（`RefreshAll`、L0 填充和首次请求的 lazy fill）统一走自动语义：同一失败 streak 内只允许一个实际探测，周期 refresher 等待首个 interval，不再立即重复探测。
+2. L0 回调和直接 `refreshAccountModels` 都携带 `force` 语义：自动刷新在 `catalogRetryAt` 窗口内跳过，人工/指定账号刷新仍可立即重试；退避状态不会被周期任务或 `RefreshAll` 清零。
 3. custom provider 的错误消息只保留解析后的可读 message，日志不再重复嵌入整段 JSON。
 
 验证：`TestCatalogBackgroundRefresherWaitsForInterval`、`TestRefreshAccountCatalogsBulkHonorsFailureBackoff`、`TestParseCatalogJSONSurfacesProviderErrorEnvelope`，以及 control/runtime/custom 定向测试和全量 Go 测试通过。
