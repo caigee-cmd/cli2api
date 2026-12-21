@@ -166,12 +166,15 @@ func (s *Server) withConsoleKey(next http.HandlerFunc) http.HandlerFunc {
 			writeErr(w, http.StatusUnauthorized, "invalid_api_key", "Missing/invalid API key")
 			return
 		}
-		if s.consoleAuthLimiter != nil {
-			s.consoleAuthLimiter.success(client)
-		}
 		if !identity.Console() {
+			// A valid non-console key must not clear another client's failed
+			// console-auth window; only a successful console authentication
+			// resets the limiter.
 			writeErr(w, http.StatusForbidden, "console_key_required", "This endpoint requires the console API key")
 			return
+		}
+		if s.consoleAuthLimiter != nil {
+			s.consoleAuthLimiter.success(client)
 		}
 		next(w, r.WithContext(auth.WithIdentity(r.Context(), identity)))
 	}

@@ -1,11 +1,13 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
 	appconsole "github.com/caigee-cmd/cli2api/internal/console"
 )
@@ -74,6 +76,57 @@ func TestWithConsoleKeyRateLimitsInvalidSecrets(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
 		t.Fatalf("blocked status=%d retry-after=%q", rec.Code, rec.Header().Get("Retry-After"))
+	}
+}
+
+type namedKeyLookup struct{}
+
+func (namedKeyLookup) LookupAPIKey(_ context.Context, secret string) (accounts.APIKey, bool, error) {
+	if secret != "named-secret" {
+		return accounts.APIKey{}, false, nil
+	}
+	return accounts.APIKey{ID: "key_named", Enabled: true}, true, nil
+}
+
+func TestNamedAPIKeyCannotResetConsoleFailures(t *testing.T) {
+	limiter := newConsoleAuthLimiter()
+	server := New(Server{
+		Auth:               auth.NewVerifier("console-secret", namedKeyLookup{}),
+		Console:            &appconsole.Handler{},
+		consoleAuthLimiter: limiter,
+	})
+	handler := server.Handler()
+	for i := 0; i < consoleAuthFailureLimit-1; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/logs", nil)
+		req.RemoteAddr = "198.51.100.8:54321"
+		req.Header.Set("Authorization", "Bearer wrong")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("invalid secret %d status=%d", i+1, rec.Code)
+		}
+	}
+	named := httptest.NewRequest(http.MethodGet, "/api/logs", nil)
+	named.RemoteAddr = "198.51.100.8:54321"
+	named.Header.Set("Authorization", "Bearer named-secret")
+	namedRec := httptest.NewRecorder()
+	handler.ServeHTTP(namedRec, named)
+	if namedRec.Code != http.StatusForbidden {
+		t.Fatalf("named key status=%d, want 403", namedRec.Code)
+	}
+	for i := 0; i < 2; i++ {
+		blocked := httptest.NewRequest(http.MethodGet, "/api/logs", nil)
+		blocked.RemoteAddr = "198.51.100.8:54321"
+		blocked.Header.Set("Authorization", "Bearer wrong")
+		blockedRec := httptest.NewRecorder()
+		handler.ServeHTTP(blockedRec, blocked)
+		want := http.StatusUnauthorized
+		if i == 1 {
+			want = http.StatusTooManyRequests
+		}
+		if blockedRec.Code != want {
+			t.Fatalf("named key reset auth limiter: attempt=%d status=%d want=%d", i+1, blockedRec.Code, want)
+		}
 	}
 }
 
