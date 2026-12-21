@@ -294,9 +294,10 @@ export function AccountsPage() {
     return () => { active = false }
   }, [])
   // One initial load per mount (list + coverage). Quota refresh only covers
-  // accounts that have never reported one: forcing every account used to fire
-  // one upstream quota call per account on each visit (serial waves of two), and
-  // live SSE quota events plus the per-card refresh already keep the rest fresh.
+  // accounts that have never reported one. Keep this pass best-effort: an
+  // upstream quota endpoint can legitimately return an empty response, and a
+  // forced quota call would make a background page load surface a 502 even
+  // though the account list is fine. Manual per-card updates still force quota.
   useEffect(() => {
     let active = true
     aliveRef.current = true
@@ -305,7 +306,7 @@ export function AccountsPage() {
         if (!active) return
         const missingQuota = (next || []).filter((account) => !account.quota).map((account) => account.id)
         if (missingQuota.length === 0) return
-        return refreshAccountsInBatches(missingQuota)
+        return refreshAccountsInBatches(missingQuota, false)
       })
       .catch((error) => {
         if (active) setCheckinError(error instanceof Error ? error.message : String(error))

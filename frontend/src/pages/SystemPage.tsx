@@ -268,7 +268,7 @@ export function SystemPage() {
                 value={proxyDraft}
                 onChange={(event) => setProxyDraft(event.target.value)}
                 onBlur={(event) => void updateProxyURL(event.target.value.trim())}
-                placeholder={t('proxyUrlPlaceholder')}
+                placeholder={t('systemProxyUrlPlaceholder')}
                 disabled={settingsBusy || !settings}
               />
               <Description className="text-caption leading-5 text-muted">{t('proxyUrlHint')}</Description>
