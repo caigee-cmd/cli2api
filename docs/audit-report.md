@@ -104,7 +104,11 @@ last-updated: 2026-12-21
 
 `runtime.quotaNeedsRevalidation` 只对 Devin 的账号级配额冷却做重新探测。其它 provider 被 429 判为 `quota` 后，账号级冷却最长 24 小时，期间缓存的配额快照不再刷新：控制台看到的是过期数据，也没有任何自动恢复路径。
 
-修复：对所有 provider 的账号级 quota 冷却都触发一次探测（探测受既有 per-account 探测阶梯限流，只读）。**未**改变“自动解除冷却”的范围：自动解除仍只对 Devin 生效，因为其它 provider 的 `QuotaInfo` 无法证明“已恢复”，贸然解除会退化成 429 循环。
+修复：对所有 provider 的账号级 quota 冷却都触发一次探测（探测受既有 per-account 探测阶梯限流，只读），并在探测结果**证明仍有容量**时解除账号级冷却。
+
+解除的判据是证据而非猜测（`runtime.quotaInfoShowsCapacity`）：有 windows/packages 时要求**每个**桶都还有余量，只有数字时要求 `Remaining > 0`；仅凭 `Percentage` 不解锁（它的方向不在契约里），provider 完全不报配额时也永不解锁。这样既不会让「不报配额」的 provider 靠沉默清掉冷却，也不会在某个窗口已耗尽时把账号放回去。
+
+这套逻辑原来只对 Devin 生效（`clearRecoveredDevinQuota`），现在改名为 `clearRecoveredQuotaCooldown` 覆盖全部 provider；Devin 原有的「所有窗口都必须有余量」要求由同一判据保留。
 
 ### 2.11 全新安装拿不到控制台密钥（可用性 / 严重，已修复）
 
@@ -114,47 +118,59 @@ last-updated: 2026-12-21
 
 修复：`app.publishConsoleKey` 把当前密钥写入 `<dataDir>/admin-key.txt`（0600），轮换后下次启动刷新，日志只打印路径。该文件与 SQLite 同目录，SQLite 里本来就存着同一个值，因此没有扩大信任边界。`deploy/README.md` 改为从该文件读取。
 
-### 2.12 概览页直接显示 RFC3339 原文（界面，已修复）
+### 2.12 `/v1/responses` 为读工具名复制并重新解析整包（性能，已修复）
+
+`gateway/responses.go` 在 `translated.ToolNames` 为空时调用 `translate.ResponseToolNames(execution.NativeRequest.Body())`：`Body()` 先复制整个请求体，`ResponseToolNames` 再把这份副本解析一遍。
+
+修复：新增 `NativeResponsesRequest.ToolNames()`，直接复用校验阶段已解出的 `tools` 成员。
+
+实测（120 轮 Codex 形态请求体）：215 µs / 48 KB → **13.9 µs / 6.8 KB**。
+
+### 2.13 转换流保留整段回复（性能/内存，已修复）
+
+`gateway/compat_stream.go` 的 `streamedChatOutput` 无条件把全部 content/reasoning 写进 `strings.Builder`。Responses 转换器确实需要全文（要生成 `response.output_text.done`），但 Anthropic 转换器逐条下发增量、从不读这两段文本，等于为一个 200 KB 的回复多留了一份完整副本。
+
+修复：`consumeOpenAIStream` 增加 `collectText` 参数，Anthropic 路径传 false；首 Token 判定改用始终累加的 `textBytes`，因此判定语义不变。
+
+实测（400×512 B，约 205 KB 文本）：4.37–4.51 ms / 3.59 MB → **3.58–3.93 ms / 2.68 MB**（少约 0.9 MB，快约 17%）。
+
+### 2.14 概览页直接显示 RFC3339 原文（界面，已修复）
 
 概览页头部把服务端的 `overview.time` 原样渲染成 `2026-12-21T11:01:15+08:00`。改为按本机时钟格式化，与「资源占用」卡片里 `sampled_at` 的处理方式一致。
 
 ## 3. 已确认但本轮未修复（按风险排序）
 
-### 3.1 账号级配额冷却最长 24h 无法自愈（中）
+### 3.1 `/v1/responses` 仍会整包解码 4 次（中，影响 Codex 客户端）
 
-接 2.10：其它 provider 的快照会刷新，但冷却本身仍要等到期或由操作者手动清除。要真正自愈需要每个 provider 提供“当前是否仍有配额”的可信信号；当前 `providers.QuotaInfo` 对多数 provider 无法表达这一点。留待 provider 层补齐信号后再做，避免用猜测替代证据。
+`gateway/responses.go` 一次请求依次经过：`conversationIDFromRequest`（body 解码，已由 2.4 按需化）、`translate.ParseResponses`（`ParseNativeResponses` 复制 + 字段解码）、`codec.DecodeResponses`（第二次解码）、`native.Compat()`（第三次解码）。原先还有一次 `ResponseToolNames(NativeRequest.Body())`（整包复制 + 再解析），本轮已改为复用校验阶段解出的 `tools` 成员（2.12）。剩余三次要被合并，需要把 IR 与 compat 解码统一，属跨包重构，列入 `docs/refactoring-plan.md` R11。
 
-### 3.2 `/v1/responses` 单请求 5–6 次整包解析（中，影响 Codex 客户端）
+### 3.2 `/v1/messages` 的请求体仍被解析多遍（中）
 
-`gateway/responses.go` 依次调用 `conversationIDFromRequest`（body 解码）、`translate.ParseResponses`（`ParseNativeResponses` 复制 + 字段解码）、`codec.DecodeResponses`（再次解码）、`native.Compat()`（第三次解码）、`ResponseToolNames`（再复制并解析）。会话标识那次已由 2.3 削掉；剩余四次需要把 IR 与 compat 解码合并，属于跨包重构，风险高于本轮收益，列入 `docs/refactoring-plan.md`。
+`readConversationBody`、`shouldRectifyAnthropicRequest`、`ParseMessages`、`conversationIDFromRequest` 各自解析。2.4 与 2.5 已去掉其中两遍且能省掉整包 map，剩余两遍属于 codec 设计，同上。
 
-### 3.3 `/v1/messages` 的请求体仍被解析多遍（中）
+### 3.3 网关自身耗时没有分段（中）
 
-`readConversationBody`、`shouldRectifyAnthropicRequest`、`ParseMessages`、`conversationIDFromRequest` 各自解析。2.3 与 2.5 已去掉其中两遍且能省掉整包 map，剩余两遍属于 codec 设计，同上。
+`request_logs` 有 `ttfb_ms` / `latency_ms`，但没有「入站解析完成」「上游开始发送」两个时刻，因此无法在控制台证明网关自身开销占比。补这一项需要新的 migration（追加列，不可改已发布 SQL）并同步 INSERT/UPDATE 与扫描路径，列入 `docs/refactoring-plan.md` R15。
 
-### 3.4 转换流把整段回复缓存进 `strings.Builder`（低）
+### 3.4 `checkin_records` 没有保留期（低）
 
-`gateway.compat_stream.go` 的 `streamedChatOutput` 累积全部 content/reasoning，而 Anthropic 转换器并不读它们（只读 finishReason / tool calls / 首 token 探测）。产线 `/v1/messages` 占比低，未造成实际内存压力；修法是改成只保留“首 token 是否出现”的布尔与尾部窗口。风险在于打乱首 token 判定，暂缓。
+唯一不会被清理的日志表。审计快照中 422 行、每天约 19 行，一年约 7k 行，量级可忽略。补清理会删除操作历史，收益不足。
 
-### 3.5 `checkin_records` 没有保留期（低）
-
-唯一不会被清理的日志表。快照中 422 行、每天约 19 行，一年约 7k 行，量级可忽略。补清理会删除操作历史，收益不足。
-
-### 3.6 `request_logs` 行数上限只统计“仍带明细”的行（低）
+### 3.5 `request_logs` 行数上限只统计“仍带明细”的行（低）
 
 `store.PurgeRequestLogs` 的 20,000 行上限基于 `detail_expired = 0`。流量高于上限时，最老的明细行会被整体删除（连同汇总列），实际明细窗口会短于 7 天。当前生产约 1,880 行/天，未触及上限。
 
-### 3.7 控制台聚合查询与请求日志写共享单连接（低）
+### 3.6 控制台聚合查询与请求日志写共享单连接（低）
 
-`store` 固定 `SetMaxOpenConns(1)`。`SummarizeModelCosts` 在快照上全量扫描 49k 行耗时 92 ms；`/api/usage/cost` 缺省窗口等于汇总保留期（730 天），届时行数约 70 万、量级约 1.3 s。请求日志写入队列 256，理论上可被这类查询拖到丢行。未修：控制台 UI 实际都在传显式时间范围，且拆分读写连接会改变 SQLite 并发语义。
+`store` 固定 `SetMaxOpenConns(1)`。`SummarizeModelCosts` 在审计快照上全量扫描 49k 行耗时 92 ms；`/api/usage/cost` 缺省窗口等于汇总保留期（730 天），届时行数约 70 万、量级约 1.3 s。请求日志写入队列 256，理论上可被这类查询拖到丢行。未动的原因：控制台 UI 实际都在传显式时间范围；真正的修法是把连接池改成“1 写 + N 读”（WAL 下读写不互斥），这会改变 SQLite 并发语义，需要独立的压测，列入 `docs/refactoring-plan.md` R19。
 
-### 3.8 认证在“无密钥”时 fail-open（低，仅测试可触发）
+### 3.7 认证在“无密钥”时 fail-open（低，仅测试可触发）
 
 `auth.Verifier.Authenticate` 在 `consoleKey == "" && keys == nil` 时返回 `KindNone`，而 `Identity.Console()` 把 `KindNone` 视为 console。生产路径不可达（`control.EnsureProxyAPIKey` 总会生成并持久化密钥），因此本轮只记录不修改：直接改语义会与 `verifier_test.go` 的既有契约冲突，收益低于风险。
 
-### 3.9 生产把 3010 直接发布在 0.0.0.0（部署事实，非代码缺陷）
+### 3.8 生产把 3010 直接发布在 0.0.0.0（部署事实，非代码缺陷）
 
-容器把 `3010` 映射到 `0.0.0.0`，控制台由单个静态密钥保护，无速率限制。个人网关下可接受，但这与 `AGENTS.md` 的“不要把管理端口暴露到公网”不一致。部署脚本建议改为 `127.0.0.1:3010:3010` 加反代；本轮未改，因为会中断现有客户端的连接方式。
+容器把 `3010` 映射到 `0.0.0.0`，控制台由单个静态密钥保护，无速率限制。个人网关下可接受，但这与 `AGENTS.md` 的“不要把管理端口暴露到公网”不一致。部署脚本建议改为 `127.0.0.1:3010:3010` 加反代；本轮未改，因为会中断现有客户端的连接方式，属于需要操作者决策的变更。
 
 ## 4. 性能基准（本轮）
 
@@ -166,6 +182,8 @@ last-updated: 2026-12-21
 | `BenchmarkConversationIDFromRequestHeaderBigBody`（128 KB，带会话头） | 311 µs / 58,401 B / 29 allocs | 12.3 µs / 32 B / 2 allocs |
 | `BenchmarkConversationIDFromRequestBodyAlias`（128 KB，body 别名） | 311 µs（同上路径） | 311 µs（未变，仍需整包解析） |
 | `BenchmarkSanitizeChatToolNamesPortable40` | 含 40 个工具数组的重新编码 | 360 µs / 129 KB / 1822 allocs（仅解码） |
+| `BenchmarkResponseToolNamesFromBody` → `BenchmarkNativeResponsesToolNames`（120 轮 Codex 形态请求体） | 215 µs / 48 KB / 132 allocs | 13.9 µs / 6.8 KB / 122 allocs |
+| `BenchmarkAnthropicStreamConversionLongText`（约 205 KB 文本） | 4.37 ms / 3.59 MB / 6992 allocs | 3.58 ms / 2.68 MB / 6962 allocs |
 
 说明：`BenchmarkRelayOpenAIStream` 是唯一在修改前后都存在的基准，因此只有它有同口径的前后对比；会话标识与工具名两项是新增基准，修改前的数值由“同函数走整包解析分支”的对照基准给出（`...BodyAlias` 即为该分支）。
 
@@ -191,6 +209,6 @@ last-updated: 2026-12-21
 | `/logs` @420px | 深色 | 侧栏收起为汉堡菜单，筛选区自动折行，无水平溢出 |
 | `/system` | 深色 | 标签页（常规/路由调度/安全与数据/版本更新）与开关、输入框风格统一 |
 
-发现并修复的问题：概览页头部显示 RFC3339 原文（§2.12）。未修复但记录：系统设置「统一代理出口」输入框的 placeholder `http://127.0.0.1:7890, direct` 在窄输入框内被截断；它是 i18n 字符串且同一 key 也被供应商级字段复用，缩短会丢失 `direct` 提示，故保留。
+发现并修复的问题：概览页头部显示 RFC3339 原文（§2.14）。未修复但记录：系统设置「统一代理出口」输入框的 placeholder `http://127.0.0.1:7890, direct` 在窄输入框内被截断；它是 i18n 字符串且同一 key 也被供应商级字段复用，缩短会丢失 `direct` 提示，故保留。
 
 需要明确记录的既有设计：登录页上半部分渲染一组**随机生成的模拟「实时进行中」卡片**（模型名、耗时、槽位比例每次渲染都不同）。它有独立实现（`frontend/src/lib/mockInflight.ts`，注释为 `Phase-1 fake snapshot`），属于既有视觉方案，不是本轮引入，也不代表真实流量。是否保留应由产品决定；本轮不改动。

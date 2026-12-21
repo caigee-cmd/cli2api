@@ -1258,7 +1258,7 @@ func TestForceRefreshReusesPeerRotatedSecurityToken(t *testing.T) {
 	rotated := Credential{
 		Format: CredentialFormat, AccessKeyID: "AK2", SecretAccessKey: "SK2",
 		SecurityToken: "STS2", RefreshToken: "refresh-2",
-		ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339Nano),
+		ExpiresAt:    time.Now().Add(time.Hour).Format(time.RFC3339Nano),
 		CodeVerifier: "verifier", ClientID: "client",
 	}
 	payload, err := rotated.Encode()

@@ -75,7 +75,9 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	defer releaseKey()
 	execution.ResponseToolNames = translated.ToolNames
 	if len(execution.ResponseToolNames) == 0 && execution.NativeRequest != nil {
-		execution.ResponseToolNames = translate.ResponseToolNames(execution.NativeRequest.Body())
+		// Derive from the parsed members instead of asking for a copy of the
+		// body and parsing that copy again.
+		execution.ResponseToolNames = execution.NativeRequest.ToolNames()
 	}
 	// PreferNativeResponses is only a non-stream optimization hint for translatable
 	// requests; native capability never narrows routing candidates there.

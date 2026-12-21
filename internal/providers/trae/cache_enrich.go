@@ -151,7 +151,7 @@ type persistedSessionUsageEntry struct {
 }
 
 type persistedSessionUsageCache struct {
-	Version int                         `json:"v"`
+	Version int                          `json:"v"`
 	Entries []persistedSessionUsageEntry `json:"e"`
 }
 

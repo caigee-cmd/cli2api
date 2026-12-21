@@ -29,6 +29,14 @@ jobs:
         run: go test ./internal/contract ./internal/core/... ./internal/providerspec ./internal/conformance -count=1
       - run: go test ./...
       - run: go vet ./...
+      - name: Formatting
+        run: |
+          unformatted="$(gofmt -l cmd internal)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt would rewrite these files:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
       - name: Go race tests
         run: go test -race ./...
       - name: Validate bilingual changelog

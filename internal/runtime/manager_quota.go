@@ -42,7 +42,7 @@ func (m *Manager) fetchProviderQuota(ctx context.Context, accountID string, prob
 		m.preserveStoredOverage(ctx, accountID, quota)
 	}
 	m.persistQuota(ctx, accountID, quota)
-	m.clearRecoveredDevinQuota(ctx, accountID, info)
+	m.clearRecoveredQuotaCooldown(ctx, accountID, info)
 }
 
 // fetchProviderQuotaErr is fetchProviderQuota but surfaces a quota-probe
@@ -80,7 +80,7 @@ func (m *Manager) fetchProviderQuotaSnapshot(ctx context.Context, accountID stri
 	}
 	if publish {
 		m.persistQuota(ctx, accountID, quota)
-		m.clearRecoveredDevinQuota(ctx, accountID, info)
+		m.clearRecoveredQuotaCooldown(ctx, accountID, info)
 	}
 	return quota, nil
 }
@@ -156,20 +156,64 @@ func quotaSnapshotFromInfo(info *providers.QuotaInfo) *QuotaSnapshot {
 	return quota
 }
 
-// clearRecoveredDevinQuota drops an account-wide quota cooldown once
-// GetUserStatus shows remaining daily/weekly usage. Model-scoped capacity
-// 429s stay put; only the credential-wide window is recovered here.
-func (m *Manager) clearRecoveredDevinQuota(ctx context.Context, accountID string, info *providers.QuotaInfo) {
-	if m == nil || info == nil || info.ProviderID != "devin" || info.Exceeded || !quotaWindowsHaveRemaining(info.Windows) {
+// clearRecoveredQuotaCooldown drops an account-wide quota cooldown once a fresh
+// quota snapshot proves the account can serve again.
+//
+// It used to run for Devin only. Every provider parks the whole account on a
+// quota classification, so every provider needed the same release path;
+// otherwise the account stayed parked for the full cool-down window (up to 24h)
+// even after the provider reported capacity. The release is evidence-based: it
+// needs an explicit capacity number from the provider, so a provider that does
+// not report quota can never clear a cooldown by staying silent.
+func (m *Manager) clearRecoveredQuotaCooldown(ctx context.Context, accountID string, info *providers.QuotaInfo) {
+	if m == nil || info == nil || info.Exceeded {
 		return
 	}
 	item, ok := m.pool.ByID(accountID)
 	if !ok || !item.AccountUpstreamQuotaCooling(time.Now()) {
 		return
 	}
+	if !quotaInfoShowsCapacity(info) {
+		return
+	}
 	m.pool.ClearAccountQuotaCooldown(accountID)
 	m.Flush()
 	_ = ctx
+}
+
+// quotaInfoShowsCapacity reports whether the snapshot is positive evidence that
+// the account has capacity right now.
+//
+// Windows and packages are per-bucket, so every bucket must still have room;
+// clearing on one healthy bucket while another is exhausted would just re-park
+// the account on the next request. A provider that reports only numbers must
+// report remaining capacity (a percentage is not enough: its direction is not
+// part of the contract).
+func quotaInfoShowsCapacity(info *providers.QuotaInfo) bool {
+	if info == nil || info.Exceeded {
+		return false
+	}
+	if len(info.Windows) > 0 {
+		return quotaWindowsHaveRemaining(info.Windows)
+	}
+	if len(info.Packages) > 0 {
+		for _, pkg := range info.Packages {
+			if pkg.Remain > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if info.Remaining > 0 {
+		return true
+	}
+	if info.AddOnAvailable != nil && *info.AddOnAvailable && info.AddOnRemaining > 0 {
+		return true
+	}
+	if info.ResourcePackageAvailable != nil && *info.ResourcePackageAvailable && info.ResourcePackageRemaining > 0 {
+		return true
+	}
+	return false
 }
 
 func quotaWindowsHaveRemaining(windows []providers.QuotaWindow) bool {

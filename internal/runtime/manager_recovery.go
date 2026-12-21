@@ -180,6 +180,7 @@ func (m *Manager) resetRestartBackoff(id string) {
 	delete(m.restartBackoff, id)
 	m.mu.Unlock()
 }
+
 const defaultWorkerStartupTimeout = 2 * time.Minute
 
 func (m *Manager) watchAccount(id string, process ManagedProcess) {

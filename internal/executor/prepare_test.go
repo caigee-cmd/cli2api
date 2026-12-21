@@ -601,7 +601,7 @@ func TestPrepareAggregationDropsOutOfRegionMembers(t *testing.T) {
 		},
 	}}
 	got, err := ex.Prepare(PrepareInput{
-		Request: translate.ChatRequest{Model: "pool", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
+		Request:  translate.ChatRequest{Model: "pool", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
 		Identity: identity, ModelAggregation: true, Aggregations: resolver, CrossProviderPool: true,
 	})
 	if err != nil {

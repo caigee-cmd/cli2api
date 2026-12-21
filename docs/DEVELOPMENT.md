@@ -27,6 +27,7 @@ go test ./internal/app -run 'TestImportConstraints|TestDutyBoundaries' -count=1
 go test ./...
 go test -race ./...   # needs gcc on PATH (Windows: winget WinLibs; bin often under %LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.*/mingw64/bin)
 go vet ./...
+gofmt -l cmd internal  # expect empty; CI fails on any listed file
 staticcheck ./...     # expect clean
 # deadcode from cmd/server roots lists adapters/api facade hooks by design — docs/deadcode-allowlist.md
 
@@ -39,7 +40,7 @@ go test ./internal/adapters/kimi -bench=BenchmarkPrepareBodyKimi -benchmem -coun
 go test ./internal/translate -bench='BenchmarkParse|BenchmarkContentSessionSeed|BenchmarkPrefixSessionSeed' -benchmem -count=1
 go test ./internal/executor -bench='BenchmarkSessionKeyFor|BenchmarkShardKeyFor' -benchmem -count=1
 go test ./internal/gateway -bench='Benchmark(RelayOpenAIStream|AnthropicStreamConversion|ConversationID)' -benchmem -count=1
-go test ./internal/translate -bench='BenchmarkSanitizeChatToolNames' -benchmem -count=1
+go test ./internal/translate -bench='BenchmarkSanitizeChatToolNames|BenchmarkNativeResponsesToolNames' -benchmem -count=1
 
 # Reference numbers (windows/amd64, i5-12500, 2026-12-19 local run; re-measure after hot-path edits):
 #   BenchmarkPickRouteRoundRobin        ~25 µs/op   ~80 B      3 allocs
@@ -73,6 +74,8 @@ go test ./internal/translate -bench='BenchmarkSanitizeChatToolNames' -benchmem -
 #   BenchmarkConversationIDFromRequestHeaderBigBody ~12 us/op  32 B     2 allocs (128 KB body + session header; body not decoded)
 #   BenchmarkConversationIDFromRequestBodyAlias     ~311 us/op 58 KB    29 allocs (same body, alias inside the payload)
 #   BenchmarkSanitizeChatToolNamesPortable40        ~360 us/op 129 KB 1822 allocs (decode only; portable names are not re-encoded)
+#   BenchmarkNativeResponsesToolNames               ~14 us/op  6.8 KB  122 allocs (120-turn body; reuses the parsed tools members)
+#   BenchmarkAnthropicStreamConversionLongText      ~3.6 ms/op ~2.68 MB 6962 allocs (200 KB completion; text not retained)
 
 # Local pprof archive (gitignored): docs/PERF.md → artifacts/perf/
 # CLI2API_ENGINE is a no-op ModeV2 env: docs/MIGRATION.md

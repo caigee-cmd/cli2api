@@ -1073,4 +1073,3 @@ GROUP BY model_id, `+providerKeyExprJoined+`, hour_key`, args...)
 	}
 	return out, rows.Err()
 }
-

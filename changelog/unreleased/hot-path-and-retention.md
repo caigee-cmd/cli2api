@@ -11,6 +11,9 @@
 - Every log line is redacted before it reaches stderr as well as before it reaches the console log ring, so a credential that appeared in a log statement no longer survives in the container log.
 - A quota cool-down now triggers a quota re-probe for every provider, not only Devin, so an account parked on a 429 no longer keeps a stale snapshot for the whole cool-down window.
 - The console key is now published to `admin-key.txt` in the data directory (mode 0600) instead of being printed to the log. The old line printed only an eight-character prefix and the environment cannot seed the key, so a fresh installation could not be signed into at all; the file is refreshed whenever the key is rotated.
+- `/v1/responses` no longer copies and re-parses the whole body to read the declared tool names: the members decoded during validation are reused, which takes that step from about 215 us and 48 KB of allocation to about 14 us and 6.8 KB on a 120-turn Codex body.
+- A converted stream no longer keeps the whole completion in memory when the target protocol emits each delta as it arrives: a 200 KB completion costs about 0.9 MB less and converts about 17% faster.
+- An account parked by a quota cool-down now recovers as soon as a fresh quota snapshot proves capacity, for every provider and not only Devin.
 
 ### 中文
 
@@ -25,3 +28,6 @@
 - 所有日志行在写入 stderr 之前也会先脱敏，与写入控制台日志环一致，因此出现在日志语句里的凭据不会再残留在容器日志中。
 - 配额冷却现在会触发所有 provider 的配额重新探测，而不再只有 Devin；被 429 停用的账号不会在整个冷却窗口内一直保留过期快照。
 - 控制台密钥改为写入数据目录下的 `admin-key.txt`（权限 0600），不再打印到日志。原来的日志只输出 8 位前缀，而环境变量又无法注入密钥，导致全新安装根本无法登录；密钥轮换后该文件会在下次启动时刷新。
+- `/v1/responses` 不再为了读取工具声明而复制并重新解析整个请求体：校验阶段已经解码的成员被直接复用，120 轮 Codex 请求体上这一步从约 215 微秒 / 48 KB 分配降到约 14 微秒 / 6.8 KB。
+- 转换流在目标协议逐条下发增量时不再保留整段回复：200 KB 的回复少占用约 0.9 MB，转换速度提升约 17%。
+- 因配额冷却被停用的账号，只要新的配额快照证明仍有容量就会立即恢复；这条路径现在覆盖所有 provider，而不只有 Devin。

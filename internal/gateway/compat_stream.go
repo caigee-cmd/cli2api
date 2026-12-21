@@ -475,6 +475,14 @@ type streamedChatOutput struct {
 	reasoning    strings.Builder
 	toolCalls    map[int]*proxyToolCall
 	finishReason string
+	// textBytes counts content bytes for first-token detection even when the
+	// converter does not need the text itself.
+	textBytes int
+	// collectText keeps the accumulated content/reasoning. Only the Responses
+	// converter needs the full text (it becomes output_text.done); the
+	// Anthropic converter emits every delta as it arrives, so retaining a
+	// megabyte-long completion there was pure waste.
+	collectText bool
 	// resolved maps a chunk's tool_call position to the call index it belongs
 	// to, so converters can reuse the same grouping the accumulator chose.
 	resolved []int
@@ -491,9 +499,12 @@ func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) {
 			o.finishReason = choice.FinishReason
 		}
 		if choice.Delta.Content != "" {
-			o.content.WriteString(choice.Delta.Content)
+			o.textBytes += len(choice.Delta.Content)
+			if o.collectText {
+				o.content.WriteString(choice.Delta.Content)
+			}
 		}
-		if choice.Delta.ReasoningContent != "" {
+		if choice.Delta.ReasoningContent != "" && o.collectText {
 			o.reasoning.WriteString(choice.Delta.ReasoningContent)
 		}
 		for callPosition, delta := range choice.Delta.ToolCalls {
@@ -655,9 +666,9 @@ func (o *streamedChatOutput) hasIncompleteTools() bool {
 	return unfinished
 }
 
-func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streamedChatOutput) error, defaultUsageSource string) (StreamRelayStats, streamedChatOutput, error) {
+func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streamedChatOutput) error, collectText bool, defaultUsageSource string) (StreamRelayStats, streamedChatOutput, error) {
 	var stats StreamRelayStats
-	var output streamedChatOutput
+	output := streamedChatOutput{collectText: collectText}
 	scanBuf := stream.AcquireScanBuf()
 	defer stream.ReleaseScanBuf(scanBuf)
 	scanner := bufio.NewScanner(body)
@@ -690,13 +701,13 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 				stats.SawDone = usage.SawDone
 			}
 		}
-		beforeContent := output.content.Len()
+		beforeContent := output.textBytes
 		var chunk openAIDeltaFrame
 		decoded := json.Unmarshal(payload, &chunk) == nil
 		if decoded {
 			output.apply(&chunk)
 		}
-		if stats.FirstTokenAt == nil && output.content.Len() > beforeContent {
+		if stats.FirstTokenAt == nil && output.textBytes > beforeContent {
 			now := time.Now()
 			stats.FirstTokenAt = &now
 		}
@@ -852,7 +863,7 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 			}
 		}
 		return nil
-	}, defaultUsageSource)
+	}, false, defaultUsageSource)
 	if err != nil {
 		return stats, err
 	}
@@ -1017,7 +1028,7 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 			}
 		}
 		return nil
-	}, defaultUsageSource)
+	}, true, defaultUsageSource)
 	if err != nil {
 		return stats, err
 	}

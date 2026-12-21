@@ -134,6 +134,25 @@ func validateNativeResponsesFields(fields map[string]json.RawMessage) (string, b
 	return model, stream, nil
 }
 
+// ToolNames derives the declared tool identities from the already-parsed
+// top-level members.
+//
+// The gateway needs these names to restore a namespaced tool on the reply. It
+// used to ask for a copy of the whole body and parse that copy again, which
+// meant one full-body copy plus one extra top-level decode for every
+// /v1/responses request; the members were decoded once in
+// ParseNativeResponses, so the parse is repeated here on the tool array alone.
+func (r *NativeResponsesRequest) ToolNames() map[string]ResponseToolName {
+	if r == nil {
+		return nil
+	}
+	names, err := responseToolNames(r.fields["tools"])
+	if err != nil {
+		return nil
+	}
+	return names
+}
+
 // Body returns the original request bytes. Callers must not retain and mutate
 // the slice; Fields is the mutable per-attempt copy.
 func (r *NativeResponsesRequest) Body() []byte {

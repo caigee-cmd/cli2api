@@ -216,8 +216,8 @@ func classifyErrorRaw(err error) Classified {
 		// cool or rotate for it, and attribute the cancellation locally.
 		return Classified{
 			Kind: accounts.KindCanceled, Status: 499, Failover: false,
-			Code: firstNonEmpty(providerErr.Code, "request_canceled"),
-			Type: firstNonEmpty(providerErr.Type, "api_error"),
+			Code:    firstNonEmpty(providerErr.Code, "request_canceled"),
+			Type:    firstNonEmpty(providerErr.Type, "api_error"),
 			Message: message, Source: CooldownSourceGateway,
 		}
 	}

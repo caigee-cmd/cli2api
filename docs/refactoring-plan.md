@@ -27,15 +27,16 @@ last-updated: 2026-12-21
 | R7 | `/v1` 方法语义与 404 形状 | HTTP 正确性 | 已完成 |
 | R8 | 保留期清理与请求日志共用丢队列 | 运维可靠性 | 已完成 |
 | R9 | stderr 未脱敏 | 安全 | 已完成 |
-| R10 | 账号级配额冷却后快照永久过期 | 可靠性 | 已完成（探测部分） |
-| R11 | 协议层“一次解析、多次消费” | 结构 + 性能 | 未开始 |
+| R10 | 账号级配额冷却后快照永久过期 | 可靠性 | 已完成 |
+| R11 | 协议层“一次解析、多次消费” | 结构 + 性能 | 部分完成 |
 | R12 | 安全策略单一入口 | 结构 | 未开始 |
 | R13 | 管理面版本化 | 结构 | 未开始 |
 | R14 | 配额窗口重置预测 | 调度 | 未开始（依赖上游信号） |
 | R15 | 网关自身耗时分段 | 可观测 | 未开始 |
-| R16 | 转换流不再缓存整段回复 | 内存 | 未开始（低优先） |
+| R16 | 转换流不再缓存整段回复 | 内存 | 已完成 |
 | R17 | 前端逐页视觉验收 | 前端 | 进行中 |
 | R18 | 全新安装拿不到控制台密钥 | 可用性 | 已完成 |
+| R19 | SQLite 读写连接分离 | 可靠性 | 未开始 |
 
 ---
 
@@ -103,23 +104,24 @@ last-updated: 2026-12-21
 - **风险**：正则替换作用于每行，`sk-live-...` 之类会被替换成 `sk-[redacted]`；调试时看到的是脱敏后的值（这是目的）。
 - **验证**：`logs` / `app` / `api` 测试全绿。
 
-## R10 账号级配额冷却后快照永久过期（探测部分已完成）
+## R10 账号级配额冷却后快照永久过期（已完成）
 
-- **方案**：`quotaNeedsRevalidation` 对所有 provider 的账号级 quota 冷却返回 true。
-- **未做**：自动解除冷却仍只对 Devin 生效 —— 其它 provider 的 `QuotaInfo` 无法证明“已恢复”，贸然解除会退化成 429 循环。
-- **后续**：当某个 provider 能提供“仍有配额”的可信信号时，再把它加入 `clearRecovered*` 白名单。
-- **验证**：`TestQuotaNeedsRevalidationCoversAccountQuotaCooldown`（已按新语义重写，含 `UpstreamKind` 优先的用例）。
+- **方案**：`quotaNeedsRevalidation` 对所有 provider 的账号级 quota 冷却返回 true（只读探测，受既有 per-account 探测阶梯限流）。
+- **解除**：`clearRecoveredQuotaCooldown` 在探测结果**证明仍有容量**时解除账号级冷却。判据 `quotaInfoShowsCapacity`：有 windows/packages 时要求每个桶都还有余量；只有数字时要求 `Remaining > 0`；仅凭 `Percentage` 不解锁；provider 完全不报配额时永不解锁。
+- **风险**：解除过早会退化成 429 循环 —— 由「每个桶都要有余量」和「必须报数字」两条约束挡住。
+- **验证**：`TestQuotaNeedsRevalidationCoversAccountQuotaCooldown`、`TestQuotaInfoShowsCapacity`（13 个分支，含 windows 全空/部分耗尽、packages 为空、仅 percentage、Available 标志无余量）。
 
 ---
 
-## R11 协议层“一次解析、多次消费”（未开始，最高优先）
+## R11 协议层“一次解析、多次消费”（部分完成）
 
-- **当前问题**：`/v1/responses` 一次请求解析 5–6 次；`/v1/messages` 解析 4 次。位置见审计 §3.2/§3.3。
-- **根因**：会话标识、rectify、IR、compat、tool 名称五处各自独立解码，没有一个“解析结果对象”被传递。
+- **当前问题**：`/v1/responses` 一次请求仍整包解码 4 次；`/v1/messages` 解析 4 次。位置见审计 §3.1/§3.2。
+- **已完成**：`ResponseToolNames(NativeRequest.Body())` 这条「整包复制 + 再解析」已改为复用校验阶段解出的 `tools` 成员（审计 §2.12）；120 轮 Codex 形态请求体 215 µs → 13.9 µs、48 KB → 6.8 KB。
+- **剩余根因**：会话标识、rectify、IR、compat 四处各自独立解码，没有一个“解析结果对象”被传递。
 - **方案**：
   1. 定义 `translate.ParsedRequest{ IR, SessionID, ToolNames, Rectified, NativeRaw }`；
   2. `ParseChat/ParseMessages/ParseResponses` 返回它，并一次性算好会话标识与 tool 名称；
-  3. `gateway` 不再单独调用 `conversationIDFromRequest` / `shouldRectifyAnthropicRequest` / `ResponseToolNames`；
+  3. `gateway` 不再单独调用 `conversationIDFromRequest` / `shouldRectifyAnthropicRequest`；
   4. `NativeRequest.Body()` 保持逐字节原样（provider identity prepare 依赖）。
 - **涉及模块**：`translate`、`core/codec`、`gateway`、`executor`（`NativeRequest` 接口）。
 - **收益**：`/v1/responses` 每请求省 3 次整包解码；对 Codex 类长历史请求是毫秒级。
@@ -152,12 +154,19 @@ last-updated: 2026-12-21
 - **约束**：`store/migrations.go` 只能追加新编号，已发布 SQL 字节不可改。
 - **完成标准**：控制台能显示网关自身耗时分布，且 `request_logs` 写入仍异步。
 
-## R16 转换流不再缓存整段回复（未开始，低优先）
+## R16 转换流不再缓存整段回复（已完成）
 
-- **问题**：`streamedChatOutput` 累积全部 content/reasoning，Anthropic 转换器并不读取。
-- **方案**：只保留“是否已出现首 token”的布尔 + 必要的尾部窗口。
-- **风险**：首 token 判定与 tool call 参数累积共用这套结构，改动要谨慎。
-- **完成标准**：长回复（≥100 KB）转换路径分配显著下降，且首 token 时间不变。
+- **问题**：`streamedChatOutput` 无条件累积全部 content/reasoning，而 Anthropic 转换器逐条下发增量、从不读它们。
+- **方案**：`consumeOpenAIStream` 增加 `collectText` 参数（Anthropic 传 false，Responses 传 true）；首 Token 判定改用始终累加的 `textBytes`，判定语义不变。
+- **实测**（400×512 B，约 205 KB 文本）：4.37–4.51 ms / 3.59 MB → 3.58–3.93 ms / 2.68 MB。
+- **验证**：`BenchmarkAnthropicStreamConversionLongText`；gateway 全部流式测试不变通过。
+
+## R19 SQLite 读写连接分离（未开始）
+
+- **问题**：`store.SetMaxOpenConns(1)`，控制台聚合查询与请求日志异步写共用一条连接。审计快照上 `SummarizeModelCosts` 全量扫描 49k 行 92 ms，730 天窗口约 70 万行时约 1.3 s，足以把 256 容量的写队列拖到丢行。
+- **方案**：WAL 下读写不互斥，改为「1 个写连接 + N 个读连接」（`MaxOpenConns(N)` + 只读连接标志），并保持 `busy_timeout`；先加并发压测证明没有 `SQLITE_BUSY` 回归。
+- **风险**：写并发语义变化；必须在 CI 里跑 -race 与并发读写测试。
+- **完成标准**：成本查询与日志写入并发时，日志丢失为 0，查询延迟不高于单连接基线。
 
 ## R17 前端逐页视觉验收（进行中）
 
