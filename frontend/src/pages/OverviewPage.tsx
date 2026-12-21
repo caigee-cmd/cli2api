@@ -96,8 +96,18 @@ const STATUS_LABEL: Record<(typeof STATUS_ORDER)[number], string> = {
   canceled: 'logsFilterCanceled',
 }
 
-function ratio(part: number, whole: number) {
-  return whole > 0 ? part / whole : null
+/**
+ * The overview payload carries an RFC3339 "as of" stamp. Show the local clock
+ * the same way the resources card does, and fall back to the raw value only
+ * when it cannot be parsed.
+ */
+function formatAsOf(value: string | undefined): string {
+  if (!value) return '—'
+  const parsed = new Date(value)
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleTimeString()
+}
+
+function ratio(part: number, whole: number) {  return whole > 0 ? part / whole : null
 }
 
 /** Remaining time until an RFC 3339 instant, as "1h 37m" / "4m 12s" / "12s". */
@@ -365,7 +375,7 @@ export function OverviewPage() {
             <Tooltip.Content>{paused ? t('statsRefreshPaused') : t('statsRefreshAuto')}</Tooltip.Content>
           </Tooltip>
           <div className="text-left sm:text-right">
-            <div className="mono text-caption text-muted">{overview?.time || '—'}</div>
+            <div className="mono text-caption text-muted">{formatAsOf(overview?.time)}</div>
             <div className="mt-1 inline-flex items-center gap-2 text-body font-medium">
               <span className="status-dot" data-state={proxyOk && workerOk ? 'ok' : 'danger'} />
               {proxyOk && workerOk ? t('running') : t('degraded')}
