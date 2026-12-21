@@ -23,11 +23,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- SQLite now uses one dedicated writer plus four query-only WAL readers. Long request-log, usage, and cost aggregations no longer occupy the connection used by asynchronous request-log writes, so a slow console query cannot back up and drop the log queue.
+- Anthropic Messages requests now decode the wire body and session aliases together. The thinking rectifier reuses that parsed model and only reparses when it actually rewrites the body, so long requests no longer pay a separate model decode and session-map decode.
 
 ### 中文
 
-- SQLite 现在使用 1 个专用写连接和 4 个只读 WAL 连接。耗时的请求日志、用量与成本聚合不再占用异步日志写入所需的连接，控制台查询变慢时不会拖满并丢弃日志写队列。
+- Anthropic Messages 请求现在一次解析同时得到 wire 请求体和会话别名。thinking rectifier 直接复用已解析的 model，只有真正改写请求体时才重新解析；长请求不再额外支付一次 model 解码和会话 map 解码。
 
 ## 0.8.18 - 2026-12-16
 
