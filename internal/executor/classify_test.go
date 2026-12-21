@@ -117,8 +117,12 @@ func TestClassifyCodeBuddyQuotaExhausted(t *testing.T) {
 
 func TestClassifyRateLimitHonorsRetryAfter(t *testing.T) {
 	got := Classify(429, "too many requests", "90", "", "")
-	if got.Kind != KindRateLimit || !got.Failover || got.Cooldown != 90*time.Second {
+	if got.Kind != KindRateLimit || !got.Failover || !got.Hard || got.Cooldown != 90*time.Second {
 		t.Fatalf("got %+v", got)
+	}
+	plain := Classify(429, "too many requests", "", "", "")
+	if plain.Hard {
+		t.Fatalf("unhinted 429 must keep soft-open behavior: %+v", plain)
 	}
 }
 

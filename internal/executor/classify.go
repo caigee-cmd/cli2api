@@ -285,7 +285,16 @@ func Classify(status int, body, retryAfter, kindHint, failoverHint string) Class
 			break
 		}
 		out.Failover = true
-		out.Cooldown = ParseRetryAfterHint(body, retryAfter, 60*time.Second)
+		explicitHint := parseRetryAfterHintValue(body, retryAfter, 0, retryAfterNow())
+		if explicitHint > 0 {
+			// A provider-supplied Retry-After/reset is authoritative. Mark it
+			// hard so the pool does not spend a second request crossing the
+			// soft-open allowance before writing the cooldown.
+			out.Hard = true
+			out.Cooldown = clampRetryAfter(explicitHint)
+		} else {
+			out.Cooldown = 60 * time.Second
+		}
 		if out.Cooldown > 0 && out.Cooldown < minRateLimitCooldown {
 			out.Cooldown = minRateLimitCooldown
 		}
