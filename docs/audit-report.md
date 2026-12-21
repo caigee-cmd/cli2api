@@ -230,7 +230,7 @@ FEFO 只按 credit package 的最近到期日分组，provider 已经上报的 `
 
 修复：WorkBuddy 将 11102 / `service info not found` / `Model unavailable` 归为 `model_not_available`；executor 读取顶层 `msg`，并把仍被 hint 标成 invalid_request 的模型缺失错误提升为可 failover 的 model_not_available。该错误会从当前账号剔除具体模型并继续同请求的下一聚合成员，不冷却整个账号。
 
-验证：WorkBuddy `TestErrorMapping` 覆盖 11102；executor 分类测试覆盖错误 hint 覆盖；`TestAggregateStreamFailsOverWorkBuddyModelUnavailable` 覆盖 WorkBuddy 首成员失败、模型剔除、跨供应商第二成员成功和 attempt 状态。
+验证：WorkBuddy `TestErrorMapping` 覆盖 11102；executor 分类测试覆盖错误 hint 覆盖；`TestAggregateStreamFailsOverWorkBuddyModelUnavailable` 覆盖 WorkBuddy 首成员失败、模型剔除、跨供应商第二成员成功和 attempt 状态。`TestClassifyProductionErrorTaxonomyMatrix` 同时锁定 11102、Trae 4008/4011、敏感内容、工具序列和 session-dead，防止错误种类互相串线。
 
 ## 3. 已确认但本轮未修复（按风险排序）
 

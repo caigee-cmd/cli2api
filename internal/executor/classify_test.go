@@ -263,6 +263,57 @@ func TestClassifyWorkBuddyModelUnavailableOverridesInvalidRequestHint(t *testing
 	}
 }
 
+func TestClassifyProductionErrorTaxonomyMatrix(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		kindHint   string
+		wantKind   string
+		wantFail   bool
+		wantStatus int
+	}{
+		{
+			name: "workbuddy model missing", status: 400, kindHint: KindInvalidRequest,
+			body:     `{"code":11102,"msg":"model [DeepSeek-V4.1-Flash] service info not found"}`,
+			wantKind: KindModelNotAvailable, wantFail: true, wantStatus: 400,
+		},
+		{
+			name: "trae solo quota string", status: 400,
+			body:     `solo error code=4008 msg=Your requests have exceeded the quota.`,
+			wantKind: KindQuota, wantFail: true, wantStatus: 429,
+		},
+		{
+			name: "trae rate limit", status: 429,
+			body:     `{"code":4011,"message":"requests have exceeded the rate limit"}`,
+			wantKind: KindRateLimit, wantFail: true, wantStatus: 429,
+		},
+		{
+			name: "workbuddy sensitive content remains request-level", status: 400, kindHint: KindInvalidRequest,
+			body:     `{"code":12001,"msg":"content contains sensitive information"}`,
+			wantKind: KindInvalidRequest, wantFail: false, wantStatus: 400,
+		},
+		{
+			name: "workbuddy broken tool sequence remains request-level", status: 200, kindHint: KindInvalidRequest,
+			body:     `{"code":11148,"msg":"tool calls and tool results do not match"}`,
+			wantKind: KindInvalidRequest, wantFail: false, wantStatus: 400,
+		},
+		{
+			name: "workbuddy session dead remains auth", status: 401, kindHint: KindAuth,
+			body:     `{"code":12153,"msg":"Offline user session not found"}`,
+			wantKind: KindAuth, wantFail: true, wantStatus: 401,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Classify(tc.status, tc.body, "", tc.kindHint, "")
+			if got.Kind != tc.wantKind || got.Failover != tc.wantFail || got.Status != tc.wantStatus {
+				t.Fatalf("got %+v, want kind=%s failover=%v status=%d", got, tc.wantKind, tc.wantFail, tc.wantStatus)
+			}
+		})
+	}
+}
+
 func TestClassifyModelCatalogUnavailablePreservesDistinctCode(t *testing.T) {
 	got := Classify(400, `{"error":{"message":"model_catalog_unavailable: dynamic model catalog is unavailable","code":"model_not_available"}}`, "", "", "")
 	if got.Kind != KindModelNotAvailable || !got.Failover || got.Cooldown != 0 {
