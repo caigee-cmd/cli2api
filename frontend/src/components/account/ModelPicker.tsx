@@ -82,7 +82,7 @@ export function ModelPicker({ catalog, selected, onChange, isDisabled, t }: Prop
           <p className="px-2.5 py-2 text-caption text-muted">{t('refreshing')}</p>
         ) : null}
         {offline.map((id) => (
-          <div key={`offline-${id}`} className="flex items-center gap-2.5 rounded-md px-2.5 py-1.5">
+          <div key={`offline-${id}`} className="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5">
             <span className="mono min-w-0 flex-1 truncate text-body text-muted line-through">{id}</span>
             <span className="shrink-0 text-caption text-warning">{t('modelPickerOffline')}</span>
             <Button isIconOnly size="sm" variant="ghost" isDisabled={isDisabled} aria-label={t('modelPickerRemove', { model: id })} onPress={() => toggle(id, false)}>
@@ -96,7 +96,7 @@ export function ModelPicker({ catalog, selected, onChange, isDisabled, t }: Prop
             isSelected={selectedSet.has(id)}
             isDisabled={isDisabled}
             onChange={(on) => toggle(id, on)}
-            className="flex w-full cursor-pointer rounded-md px-2.5 py-1.5 transition-colors hover:bg-default"
+            className="flex w-full cursor-pointer rounded-lg px-2.5 py-1.5 transition-colors hover:bg-default"
           >
             <Checkbox.Content className="flex min-w-0 flex-1 items-center gap-2.5">
               <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
