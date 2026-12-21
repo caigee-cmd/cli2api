@@ -105,7 +105,9 @@ type RequestAttempt struct {
 	Status           string     `json:"status"`
 	HTTPStatus       *int       `json:"http_status,omitempty"`
 	ErrorKind        string     `json:"error_kind,omitempty"`
+	ErrorCode        string     `json:"error_code,omitempty"`
 	ErrorMessage     string     `json:"error_message,omitempty"`
+	RouteModel       string     `json:"route_model,omitempty"`
 	LatencyMs        *int       `json:"latency_ms,omitempty"`
 	PromptTokens     *int       `json:"prompt_tokens,omitempty"`
 	CompletionTokens *int       `json:"completion_tokens,omitempty"`

@@ -87,7 +87,9 @@ func TestAggregateStreamFailsOverWorkBuddyModelUnavailable(t *testing.T) {
 	if !ok || ItemCouldServeModel(item, "real-workbuddy") {
 		t.Fatalf("unavailable model was not evicted from the WorkBuddy account: %+v", item)
 	}
-	if len(attempts) != 2 || attempts[0].Status != accounts.AttemptStatusFailover || attempts[0].ErrorKind != accounts.KindModelNotAvailable || attempts[1].Status != accounts.AttemptStatusOK {
+	if len(attempts) != 2 || attempts[0].Status != accounts.AttemptStatusFailover ||
+		attempts[0].ErrorKind != accounts.KindModelNotAvailable || attempts[0].ErrorCode != "11102" ||
+		attempts[1].Status != accounts.AttemptStatusOK {
 		t.Fatalf("attempts=%+v", attempts)
 	}
 }

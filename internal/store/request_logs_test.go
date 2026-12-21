@@ -363,6 +363,56 @@ func TestRequestLogsPaginationAndTimeFilter(t *testing.T) {
 	}
 }
 
+func TestRequestAttemptDetailColumnsMigrateAndRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// The migration helper must tolerate pre-release databases that already
+	// contain one or both columns without a recorded 045 migration.
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureRequestAttemptDetailColumns(ctx, tx); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := ensureRequestAttemptDetailColumns(ctx, tx); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	requestID := accounts.NewRequestID()
+	if err := store.InsertRequestLog(ctx, accounts.RequestLog{
+		ID: requestID, CreatedAt: now, Status: accounts.RequestStatusError, RequestedModel: "logical",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertRequestAttempt(ctx, accounts.RequestAttempt{
+		ID: accounts.NewAttemptID(), RequestID: requestID, AttemptIndex: 0,
+		AccountID: "account", StartedAt: now, Status: accounts.AttemptStatusFailover,
+		ErrorKind: accounts.KindModelNotAvailable, ErrorCode: "11102",
+		RouteModel: "real-model", ErrorMessage: "service info not found",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := store.GetRequestLog(ctx, requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Attempts) != 1 || detail.Attempts[0].ErrorCode != "11102" || detail.Attempts[0].RouteModel != "real-model" {
+		t.Fatalf("attempt detail round trip = %+v", detail.Attempts)
+	}
+}
+
 func TestRequestLogsCapExpiresOldestDetailAndKeepsTotals(t *testing.T) {
 	ctx := context.Background()
 	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))

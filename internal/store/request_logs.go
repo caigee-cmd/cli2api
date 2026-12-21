@@ -99,11 +99,11 @@ func (s *Store) InsertRequestAttempt(ctx context.Context, attempt accounts.Reque
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO request_attempts (
   id, request_id, attempt_index, account_id, started_at, finished_at, status, http_status,
-  error_kind, error_message, latency_ms, prompt_tokens, completion_tokens, usage_source
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  error_kind, error_code, error_message, route_model, latency_ms, prompt_tokens, completion_tokens, usage_source
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		attempt.ID, attempt.RequestID, attempt.AttemptIndex, attempt.AccountID,
 		formatTime(attempt.StartedAt), finished, attempt.Status, nullableInt(attempt.HTTPStatus),
-		attempt.ErrorKind, attempt.ErrorMessage, nullableInt(attempt.LatencyMs),
+		attempt.ErrorKind, attempt.ErrorCode, attempt.ErrorMessage, attempt.RouteModel, nullableInt(attempt.LatencyMs),
 		nullableInt(attempt.PromptTokens), nullableInt(attempt.CompletionTokens), attempt.UsageSource,
 	); err != nil {
 		return fmt.Errorf("insert request attempt: %w", err)
@@ -609,7 +609,7 @@ FROM request_stream_diagnostics WHERE request_id = ?`, requestID).Scan(
 func (s *Store) listRequestAttempts(ctx context.Context, requestID string) ([]accounts.RequestAttempt, error) {
 	rows, err := s.readHandle().QueryContext(ctx, `
 SELECT id, request_id, attempt_index, account_id, started_at, finished_at, status, http_status,
-       error_kind, error_message, latency_ms, prompt_tokens, completion_tokens, usage_source
+       error_kind, error_code, error_message, route_model, latency_ms, prompt_tokens, completion_tokens, usage_source
 FROM request_attempts WHERE request_id = ? ORDER BY attempt_index ASC, started_at ASC`, requestID)
 	if err != nil {
 		return nil, fmt.Errorf("list request attempts: %w", err)
@@ -979,7 +979,8 @@ func scanRequestAttempt(row rowScanner) (accounts.RequestAttempt, error) {
 	)
 	err := row.Scan(
 		&attempt.ID, &attempt.RequestID, &attempt.AttemptIndex, &attempt.AccountID, &started, &finished,
-		&attempt.Status, &httpStatus, &attempt.ErrorKind, &attempt.ErrorMessage, &latency, &prompt, &completion, &attempt.UsageSource,
+		&attempt.Status, &httpStatus, &attempt.ErrorKind, &attempt.ErrorCode, &attempt.ErrorMessage,
+		&attempt.RouteModel, &latency, &prompt, &completion, &attempt.UsageSource,
 	)
 	if err != nil {
 		return accounts.RequestAttempt{}, err

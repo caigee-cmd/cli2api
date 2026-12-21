@@ -13,6 +13,9 @@ type sqliteMigration struct {
 	filename        string
 	sql             string
 	legacyChecksums []string
+	// apply overrides sql execution for migrations that must tolerate schema
+	// drift from pre-release builds. sql remains the canonical checksum input.
+	apply func(context.Context, *sql.Tx) error
 }
 
 var sqliteMigrations = []sqliteMigration{
@@ -336,6 +339,10 @@ DROP INDEX IF EXISTS request_logs_routing;`},
 	{filename: "044_request_log_gateway_timing.sql", sql: `
 ALTER TABLE request_logs ADD COLUMN parse_ms INTEGER;
 ALTER TABLE request_logs ADD COLUMN upstream_start_ms INTEGER;`},
+	{filename: "045_request_attempt_details.sql", sql: `
+ALTER TABLE request_attempts ADD COLUMN error_code TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_attempts ADD COLUMN route_model TEXT NOT NULL DEFAULT '';`,
+		apply: ensureRequestAttemptDetailColumns},
 }
 
 const schemaMigrationsDDL = `
@@ -377,7 +384,11 @@ func (s *Store) applyMigration(ctx context.Context, migration sqliteMigration) e
 		return fmt.Errorf("read migration %s: %w", migration.filename, err)
 	}
 
-	if _, err := tx.ExecContext(ctx, migration.sql); err != nil {
+	if migration.apply != nil {
+		if err := migration.apply(ctx, tx); err != nil {
+			return fmt.Errorf("apply migration %s: %w", migration.filename, err)
+		}
+	} else if _, err := tx.ExecContext(ctx, migration.sql); err != nil {
 		return fmt.Errorf("apply migration %s: %w", migration.filename, err)
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (filename, checksum, applied_at) VALUES (?, ?, ?)", migration.filename, checksum, formatTime(time.Now().UTC())); err != nil {
@@ -385,6 +396,55 @@ func (s *Store) applyMigration(ctx context.Context, migration sqliteMigration) e
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migration %s: %w", migration.filename, err)
+	}
+	return nil
+}
+
+// ensureRequestAttemptDetailColumns tolerates databases produced by pre-release
+// builds that already contain these columns without a recorded migration. Each
+// column is checked independently so a partially drifted schema converges.
+func ensureRequestAttemptDetailColumns(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(request_attempts)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			typ        string
+			notNull    int
+			defaultV   any
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultV, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	columns := []struct {
+		name       string
+		definition string
+	}{
+		{name: "error_code", definition: "error_code TEXT NOT NULL DEFAULT ''"},
+		{name: "route_model", definition: "route_model TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, column := range columns {
+		if existing[column.name] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE request_attempts ADD COLUMN `+column.definition); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -228,7 +228,7 @@ FEFO 只按 credit package 的最近到期日分组，provider 已经上报的 `
 
 生产日志中 WorkBuddy 返回 `400`、`code=11102`、`msg=model [...] service info not found`。provider 分类器先按通用 400 归为 `invalid_request`，executor 因 `Failover=false` 只尝试一次就终止；同时顶层 `msg` 没有被通用错误提取器读取，模型身份与上游原因在分类时丢失。
 
-修复：WorkBuddy 现在先解析 envelope，并按已知语义 code 处理，再回退到通用 HTTP 状态：11102 / `service info not found` / `Model unavailable` 归为 `model_not_available`，12153、6004、11128、11148、12001/12002 也各自保持在 auth、rate-limit、invalid-request 的正确分类。provider error 同时保留上游 code。executor 读取顶层 `msg`，并把仍被 hint 标成 invalid_request 的模型缺失错误提升为可 failover 的 model_not_available。该错误会从当前账号剔除具体模型并继续同请求的下一聚合成员，不冷却整个账号。
+修复：WorkBuddy 现在先解析 envelope，并按已知语义 code 处理，再回退到通用 HTTP 状态：11102 / `service info not found` / `Model unavailable` 归为 `model_not_available`，12153、6004、11128、11148、12001/12002 也各自保持在 auth、rate-limit、invalid-request 的正确分类。provider error 同时保留上游 code。executor 读取顶层 `msg`，并把仍被 hint 标成 invalid_request 的模型缺失错误提升为可 failover 的 model_not_available。该错误会从当前账号剔除具体模型并继续同请求的下一聚合成员，不冷却整个账号。attempt 明细同时记录分类错误码与逻辑模型解析后的真实 route model；新增 045 兼容迁移，可收敛已存在这些列但未记录迁移的预发布数据库。
 
 验证：WorkBuddy `TestErrorMapping` 覆盖 11102；executor 分类测试覆盖错误 hint 覆盖；`TestAggregateStreamFailsOverWorkBuddyModelUnavailable` 覆盖 WorkBuddy 首成员失败、模型剔除、跨供应商第二成员成功和 attempt 状态。`TestClassifyProductionErrorTaxonomyMatrix` 同时锁定 11102、Trae 4008/4011、敏感内容、工具序列和 session-dead，防止错误种类互相串线。
 
