@@ -269,6 +269,34 @@ func TestCatalogFailureLogThrottlesIdenticalErrorsAndKeepsHealth(t *testing.T) {
 	}
 }
 
+func TestCatalogEscalationLogOnlyForAuth(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	manager := newCatalogTestManager(&now)
+	item := executor.Item{ID: "acc-custom", Provider: "custom"}
+
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	temporary := &providers.Error{Kind: "unavailable", Status: 503, Code: "GROUP_CLOSED", Message: "group closed"}
+	for i := 0; i < catalogFailureEscalateLevel; i++ {
+		manager.recordCatalogFailure(item, temporary)
+	}
+	if strings.Contains(output.String(), "keeps failing") {
+		t.Fatalf("temporary provider outage must not emit the auth escalation alarm: %q", output.String())
+	}
+
+	manager.noteCatalogSuccess(item.ID)
+	auth := &providers.Error{Kind: "auth", Status: 401, Message: "refresh token expired"}
+	for i := 0; i < catalogFailureEscalateLevel; i++ {
+		manager.recordCatalogFailure(item, auth)
+	}
+	if !strings.Contains(output.String(), "keeps failing") {
+		t.Fatalf("auth failure must keep the actionable escalation alarm: %q", output.String())
+	}
+}
+
 func TestCatalogErrorLogPreservesProviderEnvelope(t *testing.T) {
 	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
 	manager := newCatalogTestManager(&now)

@@ -29,11 +29,14 @@ const modelCatalogTTL = 5 * time.Minute
 // catalogFailureBackoff and catalogFailureLogInterval keep a persistently
 // failing catalog refresh (e.g. custom GROUP_CLOSED while the group is outside
 // its open hours) from being retried on every request or spamming the log.
+// The log interval is deliberately longer than the first retry window: health
+// state remains live, but an unchanged provider outage is reported only once
+// per hour rather than once per probe.
 // Manual/forced refreshes bypass the backoff; the last error stays visible in
 // CatalogHealth and the account row.
 const (
 	catalogFailureBackoff     = modelCatalogTTL
-	catalogFailureLogInterval = modelCatalogTTL
+	catalogFailureLogInterval = time.Hour
 	// A refresh that keeps failing is retried less and less often. A broken
 	// credential (an expired refresh token, for example) otherwise costs one
 	// upstream call and one log line every five minutes for as long as the
@@ -478,10 +481,11 @@ func (m *Manager) recordCatalogFailure(item Item, err error) {
 	if health := m.catalogHealth(); health != nil {
 		health.Failure(item.Provider, err)
 	}
-	if level == catalogFailureEscalateLevel {
-		// Announce the change of cadence once: the operator needs to know the
-		// account is not going to recover by itself (typically an expired
-		// credential that needs a re-login).
+	if level == catalogFailureEscalateLevel && providers.IsAuthFailure(err) {
+		// Escalation is actionable for a broken credential (typically an
+		// expired refresh token). A temporary GROUP_CLOSED/transport outage
+		// stays visible in CatalogHealth without turning every retry into an
+		// operator-facing "keeps failing" alarm.
 		log.Printf("catalog refresh keeps failing account=%s provider=%s consecutive=%d next_attempt_in=%s",
 			item.ID, item.Provider, level, backoff)
 	}

@@ -253,7 +253,7 @@ last-updated: 2026-12-21
 
 - **问题**：并发合并无法覆盖串行启动触发与周期全量刷新；失败账号仍被每轮全量回调重试，退避等级被虚增。
 - **方案**：目录回调和 `refreshAccountModels` 增加自动/强制语义；所有启动触发共享 inflight/退避，自动刷新跳过 `catalogRetryAt` 内的账号；周期 refresher 等待首个 tick；人工/版本切换仍可强制刷新；provider 错误日志使用解析后的 message。
-- **验证**：`TestCatalogBackgroundRefresherWaitsForInterval`、`TestRefreshAccountCatalogsBulkHonorsFailureBackoff`、provider envelope 测试和全量 Go 测试。
+- **验证**：`TestCatalogBackgroundRefresherWaitsForInterval`、`TestRefreshAccountCatalogsBulkHonorsFailureBackoff`、`TestCatalogEscalationLogOnlyForAuth`、provider envelope 测试和全量 Go 测试。
 - **完成标准**：同一账号在退避窗口内不会被周期刷新再次探测，日志计数与实际失败次数一致，人工刷新仍能立即恢复。
 
 ## 执行顺序建议
