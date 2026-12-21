@@ -52,7 +52,9 @@ last-updated: 2026-12-21
 
 修复：先用 `stream.StringMayCarryFinishReason` / `StringMayCarryUsage` 做零分配字节扫描；命中才解析。无法出现漏判：两者都是带引号的 JSON 成员名。
 
-实测：`BenchmarkRelayOpenAIStream`（201 事件）0.77 ms / 4484 次分配 → 0.26 ms / 1059 次分配。
+同一路径上还有两处每帧开销：`lines := make([]string, 0, len(frame))` 每帧新建切片，以及 `strings.Join(lines,"\n")+"\n\n"` 每帧拼接一个出站字符串。改为帧切片原地压缩、整条流复用一个 `out []byte`。
+
+实测：`BenchmarkRelayOpenAIStream`（201 事件）0.77 ms / 4484 次分配 → 0.26 ms / 1059 次（字节门控）→ **0.20 ms / 453 次**（原地压缩 + 复用缓冲）。
 
 ### 2.3 会话标识强制整包解码（性能，已修复）
 
@@ -160,7 +162,7 @@ last-updated: 2026-12-21
 
 | Benchmark | 修改前 | 修改后 |
 |---|---|---|
-| `BenchmarkRelayOpenAIStream`（201 事件） | 0.77 ms / 290 KB / 4484 allocs | 0.26 ms / 103.6 MB/s / 1059 allocs |
+| `BenchmarkRelayOpenAIStream`（201 事件） | 0.77 ms / 290 KB / 4484 allocs | 0.20 ms / 57.5 KB / 453 allocs |
 | `BenchmarkConversationIDFromRequestHeaderBigBody`（128 KB，带会话头） | 311 µs / 58,401 B / 29 allocs | 12.3 µs / 32 B / 2 allocs |
 | `BenchmarkConversationIDFromRequestBodyAlias`（128 KB，body 别名） | 311 µs（同上路径） | 311 µs（未变，仍需整包解析） |
 | `BenchmarkSanitizeChatToolNamesPortable40` | 含 40 个工具数组的重新编码 | 360 µs / 129 KB / 1822 allocs（仅解码） |

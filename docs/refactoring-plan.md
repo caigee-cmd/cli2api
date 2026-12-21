@@ -51,7 +51,7 @@ last-updated: 2026-12-21
 
 - **问题**：`for _, line := range lines` 循环对每一行跑 `SSEDeltaFinishReason` + `parseStreamUsageLineWithSource`，内容分片两者都不需要。
 - **方案**：`stream.StringMayCarryFinishReason` / `StringMayCarryUsage` 零分配字节扫描门控。
-- **收益**：`BenchmarkRelayOpenAIStream` 0.77 ms / 4484 allocs → 0.26 ms / 1059 allocs。
+- **收益**：`BenchmarkRelayOpenAIStream` 0.77 ms / 4484 allocs → 0.20 ms / 453 allocs（先字节门控到 0.26 ms / 1059，再对帧切片原地压缩并复用输出缓冲）。
 - **风险**：字节门控可能漏判 → 只在“带引号的成员名”上匹配，JSON 中转义后不会误判为缺失；假阳性只多解析一次。
 - **验证**：既有全部流式测试 + 新增基准。
 

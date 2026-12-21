@@ -44,6 +44,7 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 	scanner.Buffer(*scanBuf, maxSSELineSize)
 	sawDone := false
 	var frame []string
+	var out []byte
 	var streamErr error
 	normalizer := newOpenAIToolNormalizer()
 	argsFlushed := false
@@ -95,69 +96,70 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 		// put one JSON payload per line, and a frame may bundle content, usage and
 		// [DONE] together. Tool-call fragments are absorbed and withheld here so
 		// a damaged buffer never reaches the client as fragments.
-		lines := make([]string, 0, len(frame))
+		// Compact in place: the frame slice belongs to this relay, so dropping
+		// blank lines and trimming the CR does not need a second slice per
+		// frame. One frame is one upstream event, so this runs per token.
+		kept := 0
+	nextLine:
 		for _, rawLine := range frame {
 			line := strings.TrimSuffix(rawLine, "\r")
 			if strings.TrimSpace(line) == "" {
 				continue
 			}
-			if !strings.HasPrefix(line, "data:") {
-				lines = append(lines, line)
-				continue
-			}
-			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if payload == "[DONE]" {
-				if err := flushToolArguments(); err != nil {
-					return err
-				}
-				sawDone = true
-				stats.SawDone = true
-				lines = append(lines, line)
-				continue
-			}
-			if payload != "" {
-				// Decode/remarsal only when the frame may need tool-args
-				// normalization, finish-triggered flush, or tool-name restore.
-				// Content/reasoning deltas stay byte-for-byte (same idea as the
-				// Anthropic SSE tool-name gate).
-				needsToolArgs := frameMentionsOpenAIToolArgs(payload)
-				needsNameRestore := len(toolNames) > 0 && frameMentionsChatToolName(payload, toolNames)
-				if needsToolArgs || needsNameRestore {
-					var decoded map[string]any
-					if json.Unmarshal([]byte(payload), &decoded) == nil {
-						if _, ok := decoded["choices"]; ok {
-							if needsNameRestore {
-								restoreOpenAIStreamToolNames(decoded, toolNames)
-							}
-							if relayed := normalizer.absorb(decoded); relayed == nil {
-								if stats.FirstTokenAt == nil && SSEDeltaHasToken(line) {
-									now := time.Now()
-									stats.FirstTokenAt = &now
+			if strings.HasPrefix(line, "data:") {
+				payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				if payload == "[DONE]" {
+					if err := flushToolArguments(); err != nil {
+						return err
+					}
+					sawDone = true
+					stats.SawDone = true
+				} else if payload != "" {
+					// Decode/remarsal only when the frame may need tool-args
+					// normalization, finish-triggered flush, or tool-name restore.
+					// Content/reasoning deltas stay byte-for-byte (same idea as the
+					// Anthropic SSE tool-name gate).
+					needsToolArgs := frameMentionsOpenAIToolArgs(payload)
+					needsNameRestore := len(toolNames) > 0 && frameMentionsChatToolName(payload, toolNames)
+					if needsToolArgs || needsNameRestore {
+						var decoded map[string]any
+						if json.Unmarshal([]byte(payload), &decoded) == nil {
+							if _, ok := decoded["choices"]; ok {
+								if needsNameRestore {
+									restoreOpenAIStreamToolNames(decoded, toolNames)
+								}
+								if relayed := normalizer.absorb(decoded); relayed == nil {
+									if stats.FirstTokenAt == nil && SSEDeltaHasToken(line) {
+										now := time.Now()
+										stats.FirstTokenAt = &now
+									}
+									if normalizer.finish != "" {
+										if err := flushToolArguments(); err != nil {
+											return err
+										}
+									}
+									continue nextLine
+								} else if encoded, err := json.Marshal(relayed); err == nil {
+									line = "data: " + string(encoded)
 								}
 								if normalizer.finish != "" {
 									if err := flushToolArguments(); err != nil {
 										return err
 									}
 								}
-								continue
-							} else if encoded, err := json.Marshal(relayed); err == nil {
-								line = "data: " + string(encoded)
-							}
-							if normalizer.finish != "" {
-								if err := flushToolArguments(); err != nil {
-									return err
-								}
 							}
 						}
 					}
-				}
-				if stats.FirstTokenAt == nil && SSEDeltaHasToken(line) {
-					now := time.Now()
-					stats.FirstTokenAt = &now
+					if stats.FirstTokenAt == nil && SSEDeltaHasToken(line) {
+						now := time.Now()
+						stats.FirstTokenAt = &now
+					}
 				}
 			}
-			lines = append(lines, line)
+			frame[kept] = line
+			kept++
 		}
+		lines := frame[:kept]
 		for _, line := range lines {
 			// Cheap byte gates before the JSON decoders: a plain content delta
 			// carries neither member, and decoding it twice per token was the
@@ -188,10 +190,18 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 				}
 			}
 		}
-		if _, err := io.WriteString(writer, strings.Join(lines, "\n")+"\n\n"); err != nil {
+		// Reuse one outbound buffer for the whole stream instead of building a
+		// joined string plus a second "\n\n" copy on every frame.
+		out = out[:0]
+		for _, line := range lines {
+			out = append(out, line...)
+			out = append(out, '\n')
+		}
+		out = append(out, '\n')
+		if _, err := writer.Write(out); err != nil {
 			return newStreamWriteError(err)
 		}
-		frame = nil
+		frame = frame[:0]
 		return nil
 	}
 

@@ -1,6 +1,7 @@
 ### English
 
-- The OpenAI streaming relay no longer decodes every content chunk twice. A frame is now JSON-parsed only when it can actually carry `finish_reason` or a `usage` object, which cuts relay cost from about 0.77 ms / 4484 allocations to about 0.26 ms / 1059 allocations for a 201-event stream.
+- The OpenAI streaming relay no longer decodes every content chunk twice: a frame is JSON-parsed only when it can actually carry `finish_reason` or a `usage` object.
+- Relay frames are compacted in place and one outbound buffer is reused for the whole stream, so a 201-event stream now costs about 0.20 ms and 453 allocations instead of 0.77 ms and 4484.
 - A final chunk that carries `finish_reason` together with `usage` no longer clears the finish reason. A complete turn without a trailing `[DONE]` was reported to clients as `upstream_stream_incomplete` (HTTP 502) instead of a clean completion.
 - Session identity is derived lazily: bodies without any session alias are not decoded into a map, so header-driven agents (Codex and similar) skip a full-body parse of every request. A 128 KB body with a session header costs about 12 µs instead of about 311 µs.
 - Tool names that are already portable are no longer decoded and re-encoded on every request, and the Anthropic thinking rectifier returns early for bodies that contain no thinking block or signature.
@@ -13,7 +14,8 @@
 
 ### 中文
 
-- OpenAI 流式转发不再对每个内容分片解码两次：只有确实可能带 `finish_reason` 或 `usage` 对象的帧才会走 JSON 解析，201 个事件的流转发开销从约 0.77 ms / 4484 次分配降到约 0.26 ms / 1059 次分配。
+- OpenAI 流式转发不再对每个内容分片解码两次：只有确实可能带 `finish_reason` 或 `usage` 对象的帧才会走 JSON 解析。
+- 帧改为原地压缩，整条流复用一个输出缓冲区；201 个事件的流转发开销从 0.77 ms / 4484 次分配降到约 0.20 ms / 453 次分配。
 - 最后一个分片同时带 `finish_reason` 与 `usage` 时不再清空结束原因。此前缺少尾部 `[DONE]` 的完整回合会被当作 `upstream_stream_incomplete`（HTTP 502）返回给客户端，而不是正常结束。
 - 会话标识改为按需解析：不含任何会话别名的请求体不再被解码成 map，由请求头驱动的 Agent（Codex 等）因此省掉每次请求的整包解析。128 KB 请求体带会话头时耗时约 12 微秒，而不是约 311 微秒。
 - 已经合规的工具名不再每次请求都解码再编码；Anthropic thinking 清理器在请求体不含 thinking 块或签名字段时直接返回。

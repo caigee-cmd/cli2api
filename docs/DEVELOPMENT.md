@@ -68,7 +68,7 @@ go test ./internal/translate -bench='BenchmarkSanitizeChatToolNames' -benchmem -
 #   BenchmarkSessionKeyForHeader        ~223 ns/op  176 B      3 allocs (header-only fast path)
 #   BenchmarkSessionKeyForContentSeed   ~2.2 µs/op  ~1.2 KB    12 allocs (content-derived key)
 #   BenchmarkShardKeyFor                ~1.6 µs/op  ~841 B     11 allocs
-#   BenchmarkRelayOpenAIStream          ~0.26 ms/op ~104 MB/s   1059 allocs (201 SSE events + usage + [DONE]; byte-gated finish/usage decode, pooled buffer)
+#   BenchmarkRelayOpenAIStream          ~0.20 ms/op ~134 MB/s   453 allocs (201 SSE events + usage + [DONE]; byte-gated decode, in-place frame compaction, reused out buffer)
 #   BenchmarkAnthropicStreamConversion  ~0.70-0.83 ms/op ~341 KB 3540 allocs
 #   BenchmarkConversationIDFromRequestHeaderBigBody ~12 us/op  32 B     2 allocs (128 KB body + session header; body not decoded)
 #   BenchmarkConversationIDFromRequestBodyAlias     ~311 us/op 58 KB    29 allocs (same body, alias inside the payload)
