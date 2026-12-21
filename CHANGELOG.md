@@ -23,13 +23,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- The accounts page now refreshes missing quota data as a background best-effort task, avoiding 502 console noise while loading; manual status updates still force quota refresh.
-- System settings use a shorter dedicated proxy placeholder so it no longer clips in narrow inputs.
+- FEFO now uses provider-reported quota window reset times to break ties when balances are known and equal; missing reset data preserves the previous scheduling behavior.
 
 ### 中文
 
-- 账号页对缺失额度数据改为后台尽力刷新，加载时不再产生 502 控制台噪声；手动更新状态仍会强制刷新额度。
-- 系统设置使用独立的短代理占位文案，不再在窄输入框中截断。
+- 当余额已知且相等时，FEFO 现在使用 Provider 真实上报的配额窗口重置时间打破平局；缺少重置数据时保持原有调度行为。
 
 ## 0.8.18 - 2026-12-16
 
