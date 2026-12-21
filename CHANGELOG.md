@@ -23,11 +23,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Console authentication now rate-limits repeated invalid key attempts per direct peer, returning `429` with `Retry-After` while leaving successful console traffic untouched.
+- A valid named API key can no longer reset the per-peer console authentication failure window; only a successful console authentication clears it.
 
 ### 中文
 
-- 控制台认证现在会按直连客户端对连续无效密钥尝试进行限流，返回带 `Retry-After` 的 `429`，同时不影响正常成功请求。
+- 有效的命名 API 密钥不再能重置按客户端统计的控制台认证失败窗口，只有控制台密钥认证成功才会清除计数。
 
 ## 0.8.18 - 2026-12-16
 
