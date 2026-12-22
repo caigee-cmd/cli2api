@@ -140,8 +140,8 @@ func TestDevecoDescriptorRegistered(t *testing.T) {
 		!descriptor.Capabilities.Login || !descriptor.Capabilities.BrowserLogin || !descriptor.Capabilities.ImportExport {
 		t.Fatal("deveco must advertise chat/stream/tools/images/reasoning/catalog/login/import")
 	}
-	if descriptor.Capabilities.Usage || descriptor.Capabilities.PATLogin {
-		t.Fatal("deveco must not advertise usage or PAT login")
+	if !descriptor.Capabilities.Usage || descriptor.Capabilities.PATLogin {
+		t.Fatal("deveco must advertise quota usage and must not advertise PAT login")
 	}
 	if descriptor.SupportsCheckin() {
 		t.Fatal("deveco must not advertise check-in")

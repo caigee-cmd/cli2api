@@ -511,7 +511,8 @@ var FreeMilk = ProviderDescriptor{
 
 // Deveco is the experimental Huawei DevEco Code adapter. Chat is the
 // cn.devecostudio.huawei.com gateway; login is a Huawei browser OAuth round.
-// CN-only in-process adapter: no child process, no quota endpoint.
+// CN-only in-process adapter: no child process; quota is read from the
+// account-level shared token endpoint.
 var Deveco = ProviderDescriptor{
 	ID:                "deveco",
 	Label:             "DevEco Code",
@@ -520,7 +521,7 @@ var Deveco = ProviderDescriptor{
 	CredentialFormats: []string{"deveco-oauth-v1"},
 	Capabilities: ProviderCapabilities{
 		Chat: true, Stream: true, Tools: true, Images: true, Reasoning: true,
-		ModelCatalog: true, Usage: false, Login: true, BrowserLogin: true,
+		ModelCatalog: true, Usage: true, Login: true, BrowserLogin: true,
 		PATLogin: false, ImportExport: true,
 	},
 	Regions: []RegionDescriptor{

@@ -14,7 +14,7 @@ capabilities:
   images: true
   reasoning: true
   model_catalog: true
-  usage: false
+  usage: true
   login: true
   browser_login: true
   pat_login: false
