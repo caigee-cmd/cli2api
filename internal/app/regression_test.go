@@ -83,24 +83,42 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 	// never the console key that rotation just changed.
 	var calls atomic.Int32
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		if strings.Contains(r.Header.Get("Authorization"), currentKey) {
-			t.Error("upstream received the console key")
-			w.WriteHeader(401)
-			return
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "ready": true, "hot": true, "uid": "u-rotation",
+			})
+		case "/admin/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": "glm-5.2", "native_model": "glm-5.2"}},
+			})
+		case "/admin/quota":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"quota": map[string]any{
+					"isQuotaExceeded": false,
+					"fetchedAt":       "now",
+					"userQuota":       map[string]any{"total": 100.0, "used": 10.0, "remaining": 90.0, "unit": "credits"},
+				},
+			})
+		default:
+			calls.Add(1)
+			if strings.Contains(r.Header.Get("Authorization"), currentKey) {
+				t.Error("upstream received the console key")
+				w.WriteHeader(401)
+				return
+			}
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer COSY.") {
+				t.Errorf("authorization = %q", r.Header.Get("Authorization"))
+				w.WriteHeader(401)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"body\":{\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}}\n\n")
 		}
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer COSY.") {
-			t.Errorf("authorization = %q", r.Header.Get("Authorization"))
-			w.WriteHeader(401)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: {\"body\":{\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}}\n\n")
 	}))
 	defer worker.Close()
-	// Keep Enabled true: a disabled row can be stripped from routing by recovery
-	// after the placeholder child_process URL fails health, which flakes CI as
-	// no_accounts after the first chat.
+	// Point the pool at the fake worker so background recovery probes keep the
+	// enabled account routable throughout all protocol subtests.
 	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{
 		Name: "fake-worker", Provider: "qoder", Enabled: true,
 	})
@@ -116,7 +134,7 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 	original := qoder.ChatEndpointHook
 	qoder.ChatEndpointHook = func(string) string { return worker.URL + "/algo/api/v2/service/pro/sse/agent_chat_generation?Encode=1" }
 	t.Cleanup(func() { qoder.ChatEndpointHook = original })
-	a.Pool.Upsert(executor.Item{ID: account.ID, Provider: "qoder", Runtime: "child_process", URL: "http://127.0.0.1:1", Models: []string{"glm-5.2"}})
+	a.Pool.Upsert(executor.Item{ID: account.ID, Provider: "qoder", Runtime: "child_process", URL: worker.URL, Models: []string{"glm-5.2"}})
 	a.Pool.MergeHealth(account.ID, true, true, 0, 0, "")
 	// Catalog probing is tested separately; keep the fake worker deterministic.
 	a.Gateway.Catalogs = nil
