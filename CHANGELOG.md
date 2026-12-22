@@ -23,15 +23,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Fail closed when an aggregation key cannot load its logical-model callback, so `/v1/models` never falls back to raw provider rows.
-- Keep successful failover attempts visible as warnings instead of terminal errors in request logs and timelines.
-- Label temporary `GROUP_CLOSED` catalog probes as deferred while retaining the existing retry backoff and health state.
+- Avoid seeding an unsupported check-in clock into a provider policy; WorkBuddy global startup no longer emits a false configuration error.
 
 ### 中文
 
-- 聚合密钥无法加载逻辑模型回调时改为失败关闭，`/v1/models` 不再回退到原始供应商目录。
-- 成功请求中的故障转移尝试在日志和时间线里显示为警告，不再误显示为终止错误。
-- 临时 `GROUP_CLOSED` 目录探测标记为延后，同时保留原有退避和健康状态。
+- provider 策略不再写入不支持的签到时间；WorkBuddy global 启动时不再产生误导性的配置错误。
 
 ## 0.8.18 - 2026-12-16
 
