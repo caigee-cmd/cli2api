@@ -320,6 +320,13 @@ last-updated: 2026-12-22
 - **验证**：配置解析、候选排序、空闲门槛、每日预算、在途跳过、单次探测不改冷却等单测；`go test ./...` 与关键包 `-race` 通过。
 - **完成标准**：空闲期能低成本覆盖真实请求链路，同时不会明显消耗积分或干扰调度。
 
+## R36 固定版本生产刷新与 updater 可回滚验收（部署完成）
+
+- **问题**：生产升级时镜像 digest 刷新和大资产下载会超过 15 分钟 prepare 窗口；旧 `docker inspect` 只确认镜像 ID，难以确认同标签刷新是否成功。
+- **方案**：每次升级前生成带 SHA-256 与 `PRAGMA integrity_check` 的 SQLite 备份；按 Release checksum manifest 校验宿主 updater；镜像拉取后执行 updater Apply，并保留健康检查失败自动回滚、`same_version_refresh` 和 `allow_downgrade`。
+- **验证**：生产容器 running/healthy，`/health`、`/ready` 返回 200；版本 `v0.8.20`、提交 `b3502d35e14112bd3d4b68d309ad9a646a5284ab`、镜像 ID `sha256:0fa1bab10dd55bcacb15bd0b0176657a7a5f60e0f4e566f32ba8eba079aff2ae`；updater job `de7cb16c13043779` succeeded；V0.8.20 release 7 个资产、tag 指向提交，Compose 与容器环境变量均启用空闲自检。
+- **完成标准**：升级可在长时间网络操作下安全重试，数据库可回滚，容器只保留最新镜像，实际版本与发布资产一致。
+
 ## 执行顺序建议
 
 1. R11（结构 + 直接性能收益）→ 需要一次跨包改动窗口。

@@ -368,6 +368,14 @@ WorkBuddy 签到此前只要 claim 接口返回 code 0 就记录成功；同时�
 
 验证：`TestCatalogAccountGetSchedulesAgedL0WithoutBlocking`、`TestCatalogAccountGetSurfacesFirstL0Failure`、`TestCatalogPoolGetRefreshesStaleL0WithoutBlocking`、`TestIdleSelfTestWaitsForIdleAndRespectsDailyBudget`、`TestIdleSelfTestSkipsWhileRequestInFlight`、`TestIdleProbeCandidatesPreferConfirmedFreeModelsThroughQuotaCooldown`、`TestProbeIdleCandidateUsesMinimalRequestAndDoesNotCoolAccount`、`TestInferenceHandlersInvokeOnRequestHook`；`go test ./...`、关键包 `-race`、前端测试/lint/build/sync 通过。
 
+### 2.44 生产 v0.8.20 固定版本刷新与回滚能力上线验证
+
+问题：GHCR 首次拉取新 digest 与 GitHub updater 资产下载可能持续数分钟，15 分钟准备窗口在网络恢复后仍可能提前失败；仅看镜像 ID 不足以识别同标签刷新后的真实 digest。
+
+处理：升级前执行 `sqlite3.backup` 生成一致性快照，校验 `PRAGMA integrity_check=ok` 与 SHA-256；按 Release checksum manifest 校验并替换宿主机 updater；镜像拉取完成后使用已校验本地镜像执行 updater `Apply`，保留健康检查失败自动回滚与 `allow_downgrade` 能力。生产 Compose 增加空闲自检配置，v0.8.20 容器启动后确认配置生效。
+
+验证：生产容器 running/healthy，`/health` 与 `/ready` 返回 200，实际版本 `v0.8.20`、提交 `b3502d35e14112bd3d4b68d309ad9a646a5284ab`、镜像 ID `sha256:0fa1bab10dd55bcacb15bd0b0176657a7a5f60e0f4e566f32ba8eba079aff2ae`；updater job `de7cb16c13043779` 状态 `succeeded`，保留 `same_version_refresh`、`allow_downgrade` 和 source 切换能力。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
