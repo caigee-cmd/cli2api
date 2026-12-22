@@ -23,15 +23,27 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Bare pooled models no longer stop at an exhausted sticky provider when another provider can serve the same model; explicit provider-prefixed routes stay pinned.
-- Successful daily check-ins and student-credit claims refresh the real account quota even if the console request is canceled or disconnected.
-- DevEco now reads its real shared 24-hour/weekly/monthly token quota from the upstream usage endpoint; genuinely unsupported providers show an explicit unavailable state and never fabricate a zero balance.
+- DevEco quota windows now show exact grouped token counts, such as `500,000,000`, instead of awkward compact values such as `500000k`.
+- Preserve provider/region/model identity in aggregation members, allow failover across multiple members on the same account, and charge priority failures to the member actually attempted.
+- Keep confirmed free models routable after paid quota exhaustion while still blocking paid models, and parse zero-price metadata conservatively for Qoder, QwenWork, and Trae.
+- Verify CodeArts and WorkBuddy check-ins against upstream state, refresh real quota and billing caches after claims, and clear only auth cooldowns after a successful check-in.
+- Coalesce catalog refresh fan-out to avoid per-request goroutine churn, and make fixed-version release refreshes carry build markers with safe rollback capability negotiation.
+- Ship the gateway and updater with Go 1.26.12 and the current patched HTTP dependencies, removing all vulnerabilities reachable from the production paths.
+- Upgrade the worker and console dependency trees to their patched releases, with dependency audits enforced in CI.
+- Verify WorkBuddy check-ins against the upstream day flag before reporting success and invalidate the pre-claim balance cache so the card shows the post-check-in credits.
+- Reject account-pinned aggregation members whose model is excluded by that account's own model allowlist, preventing logical models from mapping to unusable accounts.
 
 ### 中文
 
-- 裸模型在粘性供应商额度耗尽时，会继续尝试其他可服务同一模型的供应商；显式带供应商前缀的请求仍保持锁定。
-- 每日签到或学生积分领取成功后，即使控制台请求被取消或断开，也会继续刷新账号的真实额度。
-- DevEco 现在会读取上游真实的 24 小时/周/月共享 Token 额度；确实没有额度接口的供应商会明确显示不可用，绝不伪造零余额。
+- DevEco 额度窗口现在显示完整的千分位 Token 数量，例如 `500,000,000`，不再显示 `500000k` 这类不自然的压缩格式。
+- 聚合成员保留供应商/区域/模型真实身份，支持同一账号内多成员故障切换，并把优先级失败记到实际尝试的成员。
+- 付费额度耗尽后仍可路由已确认的免费模型，同时继续拦截付费模型，并对 Qoder、QwenWork、Trae 的零价元数据做保守解析。
+- CodeArts 与 WorkBuddy 签到按上游状态核实，领取后刷新真实额度与计费缓存，签到成功只清除认证冷却。
+- 合并模型目录刷新扇出，避免每个请求制造额外 goroutine，并让固定版本发布刷新携带构建标记与安全的回滚能力协商。
+- 网关与更新器升级到 Go 1.26.12 和当前已修复的 HTTP 依赖，清除生产路径上所有可达漏洞。
+- Worker 与控制台依赖升级到已修复版本，并在 CI 中强制依赖审计。
+- WorkBuddy 签到成功后按上游当日状态再次核实，并使签到前的余额缓存失效，账号卡直接显示签到后的真实积分。
+- 拒绝账号白名单未启用的账号级聚合成员，避免逻辑模型映射到实际不可用的账号。
 
 ## 0.8.18 - 2026-12-16
 
