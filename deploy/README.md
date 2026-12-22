@@ -204,6 +204,7 @@ console; environment variables cannot replace it.
 | `UPDATE_AGENT_URL` | empty | Docker Desktop host updater URL, written by the installer |
 | `UPDATE_AGENT_TOKEN` | empty | Docker Desktop updater token, written by the installer |
 | `CLI2API_UPDATER_SOCKET_DIR` | platform-specific | Host directory mounted read-only for the Linux updater socket |
+| `CLI2API_HOST_BIND` | `127.0.0.1` | Host interface for the published port; keep loopback unless a firewall/reverse proxy requires otherwise |
 | `CLI2API_UPDATE_SOURCE` | `upstream` | Initial managed update source: `upstream` or `fork`; the console selector persists later changes in the host updater |
 | `CLI2API_IMAGE_REPOSITORY` | unset | Optional downstream image mirror override for the host updater |
 | `CLI2API_GITHUB_REPOSITORY` | unset | Optional downstream release mirror override for the host updater |

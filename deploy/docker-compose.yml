@@ -49,7 +49,7 @@ services:
     tmpfs:
       - /run/cli2api:mode=0700
     ports:
-      - "127.0.0.1:3010:3010"
+      - "${CLI2API_HOST_BIND:-127.0.0.1}:3010:3010"
     healthcheck:
       # /ready checks SQLite and flips to 503 during graceful drain; /health
       # remains liveness-only and stays 200 while draining.
