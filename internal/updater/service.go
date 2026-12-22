@@ -43,6 +43,10 @@ type Config struct {
 	Source        string
 }
 
+// prepareTimeout bounds the full image + host-binary preparation job. It is a
+// variable so tests can exercise timeout state transitions without waiting.
+var prepareTimeout = 15 * time.Minute
+
 type Service struct {
 	config  Config
 	applier applier
@@ -317,7 +321,7 @@ func (s *Service) handlePrepare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), prepareTimeout)
 	s.cancel = cancel
 	s.status = control.AgentStatus{ProtocolVersion: control.AgentProtocolVersion, Available: true, StagedUpdate: true, State: "queued", JobID: jobID, CurrentVersion: request.CurrentVersion, TargetVersion: request.TargetVersion, Source: request.Source, StartedAt: now}
 	s.persistStatusLocked()
@@ -424,6 +428,14 @@ func (s *Service) runPrepare(ctx context.Context, worker preparer, jobID string,
 	}
 	if err := worker.Prepare(ctx, jobID, request, func(state string) { s.updateState(jobID, state, "", false) }); err != nil {
 		if ctx.Err() != nil {
+			// A user cancellation resets the status to idle and takes the job-id
+			// guard below. Only an internal deadline may surface as a failure.
+			s.mu.Lock()
+			stillCurrent := s.status.JobID == jobID && s.status.State != "idle"
+			s.mu.Unlock()
+			if stillCurrent {
+				s.updateState(jobID, "failed", "update preparation timed out", true)
+			}
 			return
 		}
 		s.updateState(jobID, "failed", err.Error(), true)

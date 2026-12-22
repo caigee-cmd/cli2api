@@ -180,7 +180,7 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
               t={t}
               resetAt={isCodeArts ? undefined : window.reset_at}
               extra={index === 0 ? extra : undefined}
-	              amountLine={provider === 'kiro' || provider === 'qwenwork' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
+	              amountLine={provider === 'kiro' || provider === 'qwenwork' || provider === 'deveco' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
             />
           </div>
         ))}

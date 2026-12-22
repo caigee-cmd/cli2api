@@ -17,6 +17,11 @@ import (
 
 const maxHostBinaryBytes = 64 << 20
 
+// A stalled release-asset download must not consume the whole update
+// preparation window. The running image contains the same updater binary, so
+// after this bound Apply can safely fall back to copying it from the container.
+var hostBinaryDownloadTimeout = 2 * time.Minute
+
 func (e *Executor) stageHostBinary(ctx context.Context, version string, progress func(string)) error {
 	return e.stageHostBinaryFromRepo(ctx, e.config.GitHubRepo, version, progress)
 }
@@ -30,14 +35,16 @@ func (e *Executor) stageHostBinaryFromRepo(ctx context.Context, githubRepository
 		progress("host_binary")
 	}
 	asset := hostUpdaterAssetName()
-	body, err := e.downloadReleaseFileFromRepo(ctx, githubRepository, version, asset)
+	downloadCtx, cancel := context.WithTimeout(ctx, hostBinaryDownloadTimeout)
+	defer cancel()
+	body, err := e.downloadReleaseFileFromRepo(downloadCtx, githubRepository, version, asset)
 	if err != nil {
 		return fmt.Errorf("download host updater: %w", err)
 	}
 	if len(body) == 0 || len(body) > maxHostBinaryBytes {
 		return fmt.Errorf("host updater is empty or too large")
 	}
-	checksums, err := e.downloadReleaseFileFromRepo(ctx, githubRepository, version, "cli2api-updater_checksums.txt")
+	checksums, err := e.downloadReleaseFileFromRepo(downloadCtx, githubRepository, version, "cli2api-updater_checksums.txt")
 	if err != nil {
 		return fmt.Errorf("download host updater checksums: %w", err)
 	}
