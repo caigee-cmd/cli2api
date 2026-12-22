@@ -32,6 +32,9 @@ type Candidate struct {
 	FEFORemaining      float64
 	FEFORemainingKnown bool
 	FEFOResetAt        int64
+	// QuotaBoost is an additive weight used by adaptive selection for accounts
+	// whose live credits expire soon. Zero preserves the historical score.
+	QuotaBoost float64
 	// AggPriority is canvas / member priority for aggregation tiers (lower
 	// wins). Zero with StrategyAggPriority still participates; callers set
 	// explicit values from PriorityResolver.

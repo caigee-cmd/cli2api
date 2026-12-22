@@ -257,6 +257,14 @@ R25 的并发合并只解决同一时刻的重复请求，但启动后的 `Catal
 
 验证：`TestCatalogBackgroundRefresherWaitsForInterval`、`TestRefreshAccountCatalogsBulkHonorsFailureBackoff`、`TestParseCatalogJSONSurfacesProviderErrorEnvelope`，以及 control/runtime/custom 定向测试和全量 Go 测试通过。
 
+### 2.30 自适应调度没有利用临期积分信息（调度，已增强）
+
+生产 WorkBuddy 账号中，多个低权重账号仍有大量积分，但部分积分在数日内到期；自适应调度只按错误、延迟和进行中负载打分，低权重账号在低并发时可能长期拿不到流量，积分会被浪费。
+
+修复：自适应候选增加有限的临期积分紧迫度加成。只有 provider 明确上报、在 24 小时内刷新、余额为正且到期日在 14 天内的积分才会获得加成；加成随到期日临近线性上升，未知、过期或陈旧配额不改变权重。基础账号优先级仍然保留，紧急加成不会让无健康数据的账号无限抢占流量，失败仍由现有 failover/cooldown 处理。
+
+验证：`TestAdaptiveQuotaBoostUsesFreshExpiringCredits`、`TestAdaptiveQuotaBoostIgnoresUnknownOrFreeCredits`、`TestAdaptiveScoreWithQuotaBoostIsAdditive`，以及 core route/executor 定向测试。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

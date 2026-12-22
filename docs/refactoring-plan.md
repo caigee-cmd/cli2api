@@ -256,6 +256,13 @@ last-updated: 2026-12-21
 - **验证**：`TestCatalogBackgroundRefresherWaitsForInterval`、`TestRefreshAccountCatalogsBulkHonorsFailureBackoff`、`TestCatalogEscalationLogOnlyForAuth`、provider envelope 测试和全量 Go 测试。
 - **完成标准**：同一账号在退避窗口内不会被周期刷新再次探测，日志计数与实际失败次数一致，人工刷新仍能立即恢复。
 
+## R28 自适应调度利用临期积分（已完成）
+
+- **问题**：低权重 WorkBuddy 账号仍有临期余额，但在低并发下可能长期得不到流量。
+- **方案**：自适应评分增加有界的临期积分紧迫度；仅接受新鲜、正余额、可解析的包到期日，14 天窗口内线性加成，未知/陈旧数据不生效。
+- **验证**：`TestAdaptiveQuotaBoostUsesFreshExpiringCredits`、`TestAdaptiveQuotaBoostIgnoresUnknownOrFreeCredits`、`TestAdaptiveScoreWithQuotaBoostIsAdditive` 与 core route/executor 测试。
+- **完成标准**：临期积分账号在健康可用时获得合理流量，基础权重、故障 failover、配额过滤和无关账号权重保持原有语义。
+
 ## 执行顺序建议
 
 1. R11（结构 + 直接性能收益）→ 需要一次跨包改动窗口。

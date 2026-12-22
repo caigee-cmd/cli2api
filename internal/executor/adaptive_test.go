@@ -27,6 +27,48 @@ func TestNormalizeRoutingStrategyAdaptive(t *testing.T) {
 	}
 }
 
+func TestAdaptiveQuotaBoostUsesFreshExpiringCredits(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	item := Item{
+		ID: "expiring", Provider: "workbuddy", Models: []string{"paid"},
+		Quota: &accounts.QuotaSnapshot{
+			Remaining: 100, Total: 100, FetchedAt: now.Format(time.RFC3339),
+			Packages: []accounts.QuotaPackage{{Remain: 100, Scope: accounts.QuotaPackageScopeAccountFEFO, EndsAt: now.Add(24 * time.Hour).Unix()}},
+		},
+	}
+	q := RouteQuery{PublicModel: "paid"}
+	if got := adaptiveQuotaBoost(item, q, now); got <= 0 {
+		t.Fatalf("near-expiry positive credits must boost adaptive weight, got %v", got)
+	}
+	item.Quota.FetchedAt = now.Add(-2 * adaptiveQuotaFreshness).Format(time.RFC3339)
+	if got := adaptiveQuotaBoost(item, q, now); got != 0 {
+		t.Fatalf("stale quota must not boost adaptive weight, got %v", got)
+	}
+	item.Quota.FetchedAt = now.Format(time.RFC3339)
+	item.Quota.Packages[0].EndsAt = now.Add(adaptiveQuotaHorizon + time.Hour).Unix()
+	if got := adaptiveQuotaBoost(item, q, now); got != 0 {
+		t.Fatalf("credits outside the urgency horizon must not boost, got %v", got)
+	}
+}
+
+func TestAdaptiveQuotaBoostIgnoresUnknownOrFreeCredits(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	q := RouteQuery{PublicModel: "paid"}
+	if got := adaptiveQuotaBoost(Item{ID: "unknown", Provider: "workbuddy"}, q, now); got != 0 {
+		t.Fatalf("unknown quota must not boost, got %v", got)
+	}
+	item := Item{
+		ID: "free", Provider: "workbuddy", FreeModels: []string{"paid"},
+		Quota: &accounts.QuotaSnapshot{
+			Remaining: 100, Total: 100, FetchedAt: now.Format(time.RFC3339),
+			Packages: []accounts.QuotaPackage{{Remain: 100, Scope: accounts.QuotaPackageScopeAccountFEFO, EndsAt: now.Add(time.Hour).Unix()}},
+		},
+	}
+	if got := adaptiveQuotaBoost(item, q, now); got != 0 {
+		t.Fatalf("free models must not create credit urgency, got %v", got)
+	}
+}
+
 func TestPickAdaptivePrefersHealthyOverFlaky(t *testing.T) {
 	ready := boolPtr(true)
 	p := NewPool(nil, nil)

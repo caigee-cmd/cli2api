@@ -27,6 +27,14 @@ import (
 const (
 	adaptiveEMAAlpha  = 0.35
 	adaptiveSampleTTL = 15 * time.Minute
+
+	// Expiring credits are a use-it-or-lose-it resource. Add a bounded weight
+	// only when the provider reports a live package expiry and a fresh positive
+	// balance; unknown or stale quota data never changes account priority.
+	adaptiveQuotaHorizon      = 14 * 24 * time.Hour
+	adaptiveQuotaFreshness    = 24 * time.Hour
+	adaptiveQuotaMaxBoost     = 100.0
+	adaptiveQuotaMinRemaining = 1.0
 )
 
 // adaptiveRandFloat64 is a deterministic test seam for weighted picks/seats.
@@ -256,6 +264,43 @@ func peerLatencyMedianIdx(items []Item, cand []int, samples map[string]*adaptive
 	return vals[len(vals)/2]
 }
 
+// adaptiveQuotaBoost turns near-expiry positive credits into an additive
+// scheduling weight. The boost reaches at most adaptiveQuotaMaxBoost at the
+// package deadline and decays linearly to zero at the horizon. It is
+// deliberately additive: a low-priority account with expiring credits can
+// compete for traffic without erasing the operator's base priority.
+func adaptiveQuotaBoost(item Item, q RouteQuery, now time.Time) float64 {
+	if item.Quota == nil {
+		return 0
+	}
+	model := adaptiveRouteModel(item, q)
+	if model == "" || itemServesFreeModel(item, model) {
+		return 0
+	}
+	expiry, depleted := fefoExpiry(item, model, now)
+	if depleted || expiry <= 0 {
+		return 0
+	}
+	remaining, known := fefoQuotaRemaining(item)
+	if !known || remaining < adaptiveQuotaMinRemaining {
+		return 0
+	}
+	// A stale quota snapshot must not keep a dead account boosted indefinitely.
+	fetched, err := time.Parse(time.RFC3339, strings.TrimSpace(item.Quota.FetchedAt))
+	if err != nil || now.Sub(fetched) > adaptiveQuotaFreshness {
+		return 0
+	}
+	ttl := time.Unix(expiry, 0).Sub(now)
+	if ttl <= 0 || ttl > adaptiveQuotaHorizon {
+		return 0
+	}
+	urgency := 1 - float64(ttl)/float64(adaptiveQuotaHorizon)
+	if urgency <= 0 {
+		return 0
+	}
+	return adaptiveQuotaMaxBoost * urgency
+}
+
 func adaptiveScoreWeight(item Item, sample *adaptiveSample, peerMedian float64, q RouteQuery) float64 {
 	var snap *route.AdaptiveSample
 	if sample != nil && sample.samples > 0 {
@@ -265,7 +310,7 @@ func adaptiveScoreWeight(item Item, sample *adaptiveSample, peerMedian float64, 
 			Samples: sample.samples, Fresh: fresh,
 		}
 	}
-	return route.AdaptiveScore(routeItemWeight(item, q), item.InFlight, item.MaxInFlight, snap, peerMedian)
+	return route.AdaptiveScoreWithQuota(routeItemWeight(item, q), item.InFlight, item.MaxInFlight, snap, peerMedian, adaptiveQuotaBoost(item, q, time.Now()))
 }
 
 // pickAdaptiveIdx chooses among ready candidate indices using live scores.
@@ -295,6 +340,7 @@ func (p *Pool) pickAdaptiveIdx(items []Item, cand []int, q RouteQuery, lastID st
 
 func candidateFromItemAdaptive(p *Pool, item Item, q RouteQuery, now time.Time) route.Candidate {
 	c := candidateFromItem(item, q, now)
+	c.QuotaBoost = adaptiveQuotaBoost(item, q, now)
 	attachAdaptiveSample(&c, p, item, q, now)
 	return c
 }

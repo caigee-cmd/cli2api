@@ -65,3 +65,14 @@ func TestAdaptiveScoreIgnoresColdLatencySample(t *testing.T) {
 		t.Fatalf("warm slow sample should demote: warm=%v base=%v", warm, base)
 	}
 }
+
+func TestAdaptiveScoreWithQuotaBoostIsAdditive(t *testing.T) {
+	base := route.AdaptiveScore(5, 0, 0, nil, 0)
+	boosted := route.AdaptiveScoreWithQuota(5, 0, 0, nil, 0, 20)
+	if !(boosted > base) {
+		t.Fatalf("quota boost must increase adaptive weight: base=%v boosted=%v", base, boosted)
+	}
+	if got := route.AdaptiveScoreWithQuota(5, 0, 0, nil, 0, 0); got != base {
+		t.Fatalf("zero quota boost must preserve score: got=%v base=%v", got, base)
+	}
+}

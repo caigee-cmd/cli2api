@@ -1,5 +1,7 @@
 package route
 
+import "math"
+
 // Adaptive scoring + weighted pick (Bifrost-inspired). Exploration floor and
 // score weights must stay in lockstep with executor.Pool.pickAdaptiveIdx.
 const (
@@ -26,7 +28,17 @@ type AdaptiveSample struct {
 // AdaptiveScore returns the live scheduling weight for one candidate.
 // priority is the account weight (floor 1). peerMedian 0 skips latency demotion.
 func AdaptiveScore(priority, inFlight, maxInFlight int, sample *AdaptiveSample, peerMedian float64) float64 {
+	return AdaptiveScoreWithQuota(priority, inFlight, maxInFlight, sample, peerMedian, 0)
+}
+
+// AdaptiveScoreWithQuota is AdaptiveScore plus an additive expiry-urgency
+// weight. quotaBoost is zero for callers that do not have trustworthy
+// package-expiry data, so the historical score remains byte-for-byte stable.
+func AdaptiveScoreWithQuota(priority, inFlight, maxInFlight int, sample *AdaptiveSample, peerMedian, quotaBoost float64) float64 {
 	base := float64(priority)
+	if quotaBoost > 0 && !math.IsNaN(quotaBoost) && !math.IsInf(quotaBoost, 0) {
+		base += quotaBoost
+	}
 	if base < 1 {
 		base = 1
 	}
@@ -77,7 +89,7 @@ func AdaptivePickWeighted(cands []Candidate, lastID string, roll float64) Candid
 	}
 	total := 0.0
 	for i, it := range cands {
-		w := AdaptiveScore(it.Priority, it.InFlight, it.MaxInFlight, it.Adaptive, median)
+		w := AdaptiveScoreWithQuota(it.Priority, it.InFlight, it.MaxInFlight, it.Adaptive, median, it.QuotaBoost)
 		weights[i] = w
 		total += w
 	}

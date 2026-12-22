@@ -54,7 +54,8 @@ func (e ChatExecutor) orderedSeats(plan *AggregatePlan, publicModel string, allo
 		case accounts.AggregationFEFOStrategy:
 			m.ExpiryUnix, m.ExpiryOK = seatExpiry(seat, ready, now)
 		case accounts.AggregationAdaptive:
-			m.AdaptiveWeight = seatAdaptiveWeight(seat, ready, e.adaptiveSamples())
+			q := RouteQuery{PublicModel: publicModel, ModelResolver: plan.resolver()}
+			m.AdaptiveWeight = seatAdaptiveWeight(seat, ready, e.adaptiveSamples(), q)
 		}
 		metrics[i] = m
 	}
@@ -94,7 +95,7 @@ func seatInFlight(seat accounts.RouteSeat, ready []Item) int {
 	return total
 }
 
-func seatAdaptiveWeight(seat accounts.RouteSeat, ready []Item, samples map[string]*adaptiveSample) float64 {
+func seatAdaptiveWeight(seat accounts.RouteSeat, ready []Item, samples map[string]*adaptiveSample, q RouteQuery) float64 {
 	base := float64(seat.Weight)
 	if base < 1 {
 		base = 1
@@ -111,7 +112,6 @@ func seatAdaptiveWeight(seat accounts.RouteSeat, ready []Item, samples map[strin
 		// peers recover; pick will miss and walk the next seat.
 		return 0.01 * base
 	}
-	q := RouteQuery{}
 	median := peerLatencyMedian(matched, samples, q)
 	best := 0.0
 	for _, item := range matched {
