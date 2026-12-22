@@ -23,11 +23,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Avoid seeding an unsupported check-in clock into a provider policy; WorkBuddy global startup no longer emits a false configuration error.
+- Label per-account model eviction during cross-provider failover as an unavailable routing decision, not a terminal failure.
 
 ### 中文
 
-- provider 策略不再写入不支持的签到时间；WorkBuddy global 启动时不再产生误导性的配置错误。
+- 跨供应商故障转移中的账号模型剔除日志明确标记为路由不可用决策，不再显示成终止失败。
 
 ## 0.8.18 - 2026-12-16
 
