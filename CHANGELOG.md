@@ -23,11 +23,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Images now always carry a real build timestamp even when CI omits the optional build-time argument, keeping fixed-version refresh detection reliable.
+- A transient GitHub failure while downloading the host updater asset no longer blocks an already prepared application image; Apply falls back to the verified updater binary inside the new container.
 
 ### 中文
 
-- 即使 CI 未传入可选的构建时间参数，镜像也会写入真实构建时间，保证固定版本刷新判断可靠。
+- 下载宿主机更新器资产时遇到临时 GitHub 故障，不再阻断已经准备好的应用镜像；应用阶段会回退到新容器内经过校验的更新器二进制。
 
 ## 0.8.18 - 2026-12-16
 
