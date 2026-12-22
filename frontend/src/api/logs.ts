@@ -10,7 +10,9 @@ export type RequestAttempt = {
   status: string
   http_status?: number | null
   error_kind?: string
+  error_code?: string
   error_message?: string
+  route_model?: string
   latency_ms?: number | null
   prompt_tokens?: number | null
   completion_tokens?: number | null

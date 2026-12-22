@@ -81,7 +81,7 @@ function spanOf(attempt: RequestAttempt, base: number, nameOf: (accountId?: stri
   const end = Number.isFinite(finished)
     ? Math.max(start, finished - base)
     : start + (latency != null && latency > 0 ? latency : 0)
-  const detail = [attempt.error_kind, attempt.http_status ? String(attempt.http_status) : '']
+  const detail = [attempt.route_model, attempt.error_kind, attempt.http_status ? String(attempt.http_status) : '']
     .filter(Boolean)
     .join(' · ')
   return {

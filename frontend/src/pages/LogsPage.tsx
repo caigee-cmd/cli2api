@@ -1181,9 +1181,12 @@ export function LogsPage() {
                                 <div className="truncate text-body font-medium">
                                   {attempt.account_id ? (accountNameById.get(attempt.account_id) || attempt.account_id) : '—'}
                                 </div>
+                                {attempt.route_model ? (
+                                  <div className="mono mt-0.5 break-all text-caption text-muted">{attempt.route_model}</div>
+                                ) : null}
                                 {attempt.error_message ? (
                                   <div className="mt-0.5 break-all text-caption text-muted">
-                                    {attempt.error_kind ? <span className="mono mr-1.5">{attempt.error_kind}</span> : null}
+                                    {attempt.error_kind ? <span className="mono mr-1.5">{attempt.error_kind}{attempt.error_code ? `/${attempt.error_code}` : ''}</span> : null}
                                     {attempt.error_message}
                                   </div>
                                 ) : null}

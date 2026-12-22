@@ -19,7 +19,7 @@ export function UpdateControls({ update }: { update: SystemUpdateController }) {
           </div>
           <div className="border-t border-separator p-4 sm:border-t-0">
             <div className="text-caption font-medium text-muted">{t('latestVersion')}</div>
-            <div className="mono mt-2 text-section font-semibold">{info?.next_version || '—'}</div>
+            <div className="mono mt-2 text-section font-semibold">{info?.next_version || info?.current_version || '—'}</div>
           </div>
         </div>
 
