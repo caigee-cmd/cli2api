@@ -259,6 +259,45 @@ func TestProviderSettingsSeedMissingMigratesExistingGroup(t *testing.T) {
 	}
 }
 
+func TestProviderSettingsSeedMissingSkipsUnsupportedCheckinTime(t *testing.T) {
+	st, err := store.OpenStore(filepath.Join(t.TempDir(), "provider-seed-checkin.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	global, err := st.Create(ctx, accounts.CreateAccount{Name: "global", Provider: "workbuddy", Region: "global"})
+	if err != nil {
+		t.Fatalf("create global account: %v", err)
+	}
+	cn, err := st.Create(ctx, accounts.CreateAccount{
+		Name: "cn", Provider: "workbuddy", Region: "cn", WorkBuddyCheckinTime: "10:15",
+	})
+	if err != nil {
+		t.Fatalf("create cn account: %v", err)
+	}
+	settings := NewProviderSettings(&providerTestRuntime{store: st})
+	if err := settings.SeedMissing(ctx); err != nil {
+		t.Fatalf("seed provider policies: %v", err)
+	}
+
+	globalPolicy, found, err := st.GetProviderPolicy(ctx, "workbuddy", "global")
+	if err != nil || !found {
+		t.Fatalf("global policy: found=%v err=%v", found, err)
+	}
+	if globalPolicy.CheckinTime != "" {
+		t.Fatalf("global policy copied unsupported check-in time: %#v", globalPolicy)
+	}
+	cnPolicy, found, err := st.GetProviderPolicy(ctx, "workbuddy", "cn")
+	if err != nil || !found {
+		t.Fatalf("cn policy: found=%v err=%v", found, err)
+	}
+	if cnPolicy.CheckinTime != "10:15" || cn.ID == "" || global.ID == "" {
+		t.Fatalf("supported check-in time was lost: global=%#v cn=%#v", globalPolicy, cnPolicy)
+	}
+}
+
 func TestReconcileAccountProxyOverridesRunsOnce(t *testing.T) {
 	st, err := store.OpenStore(filepath.Join(t.TempDir(), "proxy-reconcile.db"))
 	if err != nil {

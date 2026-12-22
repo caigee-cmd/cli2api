@@ -202,9 +202,15 @@ func providerPolicySeed(provider, region string, group []accounts.Account) accou
 	policy.ProxyURL = providerBaseProxy(accounts.ProviderPolicy{}, false, ordered, provider, region)
 	policy.EnabledModels = mergeProviderModels(group)
 	policy.ModelsRestricted = len(policy.EnabledModels) > 0
-	policy.CheckinTime = first.CheckinTime
-	if policy.CheckinTime == "" && first.Provider == "workbuddy" {
-		policy.CheckinTime = first.WorkBuddyCheckinTime
+	// Check-in is provider/region scoped. WorkBuddy global, for example, has
+	// no check-in endpoint; copying its legacy/default WorkBuddyCheckinTime
+	// into the provider policy would make SeedMissing fail on an otherwise
+	// valid account. Seed the clock only for a region that supports it.
+	if _, supported := providers.CheckinFor(provider, region); supported {
+		policy.CheckinTime = first.CheckinTime
+		if policy.CheckinTime == "" && first.Provider == "workbuddy" {
+			policy.CheckinTime = first.WorkBuddyCheckinTime
+		}
 	}
 	return policy
 }

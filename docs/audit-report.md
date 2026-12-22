@@ -273,6 +273,14 @@ R25 的并发合并只解决同一时刻的重复请求，但启动后的 `Catal
 
 验证：`TestHandleModelsAggregationKeyWithoutCallbackFailsClosed`、`TestCatalogErrorLogPreservesProviderEnvelope`、前端 build/lint/test，以及全量 `go test ./...`、`go vet ./...` 和 executor/gateway/runtime race 测试。
 
+### 2.32 WorkBuddy global 的默认签到时间污染 provider policy（启动正确性，已修复）
+
+WorkBuddy global 不支持签到，但账号会保存默认 `WorkBuddyCheckinTime`；启动迁移把它复制进 provider policy 后再做规范化，导致 `SeedMissing` 返回 `check-in is not available`，每次启动都打印一条误导性错误并跳过该组策略。
+
+修复：只有 provider/region 支持签到时才把账号签到时间迁移到 provider policy；支持的 CN 策略仍保留原时间，不支持的 global 策略不再携带该字段。
+
+验证：`TestProviderSettingsSeedMissingSkipsUnsupportedCheckinTime` 覆盖 global 跳过与 CN 保留，control 定向测试通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
