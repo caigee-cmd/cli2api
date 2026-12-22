@@ -149,6 +149,11 @@ export function formatQuotaAmount(value: number | undefined) {
   return String(Math.round(value * 100) / 100)
 }
 
+export function formatQuotaAmountExact(value: number | undefined) {
+  if (value == null || !Number.isFinite(value)) return '—'
+  return value.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
+}
+
 export function quotaUsedRatio(quota: AccountQuota) {
   const percentage = quota.percentage ?? 0
   if (!Number.isFinite(percentage)) return 0
