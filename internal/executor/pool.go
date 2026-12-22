@@ -2,7 +2,9 @@ package executor
 
 import (
 	"log"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -135,6 +137,20 @@ type Item struct {
 	// snapshot that arrives after a newer one for the same account. Not
 	// persisted: it only orders in-memory snapshots.
 	StateVersion uint64
+}
+
+// IdleProbeCandidate is one cheap, currently routable account/model pair for
+// the idle self-test loop. The item is an opaque probe snapshot; callers only
+// inspect the metadata and pass the candidate back to ProbeIdleCandidate.
+type IdleProbeCandidate struct {
+	Key       string
+	Model     string
+	Provider  string
+	Region    string
+	AccountID string
+	Free      bool
+	Credits   string
+	item      Item
 }
 
 // RouteQuery selects candidates for one public model request. Empty fields are
@@ -3236,6 +3252,162 @@ func (p *Pool) RoutableItems(q RouteQuery) []Item {
 		items = append(items, item.cloneProbe())
 	}
 	return items
+}
+
+// IdleProbeCandidates returns deterministic, currently routable account/model
+// pairs for low-cost background self-tests. Confirmed zero-priced models are
+// always listed first; paid models are included only when allowPaid is true
+// and are ordered by the catalog's numeric credit hint (unknown costs last).
+// The pool lock is held only while building probe snapshots; no scheduling
+// cursor or cooldown state is mutated.
+func (p *Pool) IdleProbeCandidates(allowPaid bool) []IdleProbeCandidate {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	base := RouteQuery{}
+	normalizeRouteFilters(&base)
+	base.creditFloorDefault = p.defaultCreditFloor
+	base.percentFloorDefault = p.defaultPercentFloor
+	if p.routingStrategy == RoutingStrategyFEFO {
+		base.fefoNow = now
+	}
+	out := make([]IdleProbeCandidate, 0, len(p.items))
+	for _, item := range p.items {
+		if !itemReady(item) || !itemScheduleOpen(item, now) || itemSaturated(item) {
+			continue
+		}
+		seen := make(map[string]struct{}, len(item.FreeModels)+len(item.Models))
+		add := func(model string, free bool) {
+			model = strings.TrimSpace(model)
+			if model == "" {
+				return
+			}
+			canonical := CanonicalModelID(model)
+			if canonical == "" {
+				return
+			}
+			if _, ok := seen[canonical]; ok {
+				return
+			}
+			q := base
+			q.PublicModel = model
+			if !routeMatches(item, q) || !routeAccountAvailable(item, q, now) || itemModelDown(item, q, now) {
+				return
+			}
+			seen[canonical] = struct{}{}
+			out = append(out, IdleProbeCandidate{
+				Key:       itemProvider(item) + "|" + itemRegion(item) + "|" + item.ID + "|" + canonical,
+				Model:     model,
+				Provider:  itemProvider(item),
+				Region:    itemRegion(item),
+				AccountID: item.ID,
+				Free:      free,
+				Credits:   modelCreditsFor(item, model),
+				item:      item.cloneProbe(),
+			})
+		}
+		for _, model := range item.FreeModels {
+			add(model, true)
+		}
+		if !allowPaid {
+			continue
+		}
+		if len(item.Models) > 0 {
+			for _, model := range item.Models {
+				if itemServesFreeModel(item, model) {
+					continue
+				}
+				add(model, false)
+			}
+			continue
+		}
+		for _, model := range item.Catalog {
+			if itemServesFreeModel(item, model.PublicModel) {
+				continue
+			}
+			add(model.PublicModel, false)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Free != out[j].Free {
+			return out[i].Free
+		}
+		ci, cj := probeCreditCost(out[i].Credits), probeCreditCost(out[j].Credits)
+		if ci != cj {
+			return ci < cj
+		}
+		if out[i].Provider != out[j].Provider {
+			return out[i].Provider < out[j].Provider
+		}
+		if out[i].Region != out[j].Region {
+			return out[i].Region < out[j].Region
+		}
+		if out[i].AccountID != out[j].AccountID {
+			return out[i].AccountID < out[j].AccountID
+		}
+		return out[i].Key < out[j].Key
+	})
+	return out
+}
+
+// AnyInFlight reports whether any account currently has an acquired request
+// slot. The idle self-test uses it to avoid competing with live traffic.
+func (p *Pool) AnyInFlight() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.items {
+		if p.items[i].InFlight > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func modelCreditsFor(item Item, model string) string {
+	want := CanonicalModelID(model)
+	for _, info := range item.Catalog {
+		if CanonicalModelID(info.PublicModel) == want {
+			return strings.TrimSpace(info.Credits)
+		}
+	}
+	return ""
+}
+
+func probeCreditCost(raw string) float64 {
+	raw = strings.TrimSpace(raw)
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c < '0' || c > '9') && c != '.' {
+			continue
+		}
+		j := i
+		dot := false
+		for j < len(raw) {
+			c = raw[j]
+			if c == '.' {
+				if dot {
+					break
+				}
+				dot = true
+				j++
+				continue
+			}
+			if c < '0' || c > '9' {
+				break
+			}
+			j++
+		}
+		if value, err := strconv.ParseFloat(raw[i:j], 64); err == nil {
+			return value
+		}
+	}
+	return math.MaxFloat64
 }
 
 func (p *Pool) SetObserver(observer PoolObserver) {

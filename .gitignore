@@ -30,3 +30,6 @@ deploy/docker-compose.override.yml
 artifacts/perf/
 # Live harness-bypass probe outputs (tokens/snippets; see docs/HARNESS_BYPASS.md)
 artifacts/probe/
+
+# Local deployment scratch files
+.tmp-*

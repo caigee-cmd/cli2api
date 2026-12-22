@@ -21,6 +21,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicError(w, http.StatusMethodNotAllowed, "invalid_request_error", "POST only")
 		return
 	}
+	h.noteRequest()
 	timing, r := ensureRequestTiming(r)
 	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()

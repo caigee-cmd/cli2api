@@ -158,26 +158,105 @@ func TestCatalogLazyPoolGetDoesNotBlockOnMissingL0(t *testing.T) {
 	close(release)
 }
 
-func TestCatalogLazyFillRefreshesOnlyMissingAccounts(t *testing.T) {
-	var got []string
+func TestCatalogAccountGetSchedulesAgedL0WithoutBlocking(t *testing.T) {
+	started := make(chan []string, 1)
+	release := make(chan struct{})
 	pool := []AccountModelAllow{
-		{AccountID: "ready", Provider: "qoder", Region: "global", Models: []string{"a"}},
-		{AccountID: "empty", Provider: "custom", Region: "global"},
+		{AccountID: "aged", Provider: "qoder", Region: "global", Models: []string{"old"}, ModelsAt: time.Now().Add(-10 * time.Minute)},
 	}
 	catalog := NewCatalog(
 		func() []AccountModelAllow { return pool },
 		func(_ context.Context, ids []string, _ bool) error {
-			got = append([]string(nil), ids...)
+			started <- append([]string(nil), ids...)
+			<-release
 			return nil
 		},
 		func() uint64 { return 1 },
 	)
-	if _, err := catalog.Get(false, "empty", CatalogModeMerge); err != nil {
-		t.Fatal(err)
+	done := make(chan []map[string]any, 1)
+	go func() {
+		models, err := catalog.Get(false, "aged", CatalogModeMerge)
+		if err != nil {
+			t.Errorf("Get: %v", err)
+		}
+		done <- models
+	}()
+	select {
+	case ids := <-started:
+		if len(ids) != 1 || ids[0] != "aged" {
+			t.Fatalf("background refresh ids=%v, want only aged", ids)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background refresh of the aged account")
 	}
-	if len(got) != 1 || got[0] != "empty" {
-		t.Fatalf("account Get refreshed %v, want only empty", got)
+	select {
+	case models := <-done:
+		if len(models) != 1 {
+			t.Fatalf("account Get must return cached projection immediately, got %d models", len(models))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("account Get blocked on a slow catalog refresh")
 	}
+	if status := catalog.Status(); !status.Refreshing {
+		t.Fatal("status must report refreshing while account background fill is in flight")
+	}
+	close(release)
+}
+
+func TestCatalogAccountGetSurfacesFirstL0Failure(t *testing.T) {
+	catalog := NewCatalog(
+		func() []AccountModelAllow {
+			return []AccountModelAllow{{AccountID: "empty", Provider: "custom", Region: "global"}}
+		},
+		func(context.Context, []string, bool) error { return errors.New("upstream models unavailable") },
+		func() uint64 { return 1 },
+	)
+	if _, err := catalog.Get(false, "empty", CatalogModeMerge); err == nil || err.Error() != "upstream models unavailable" {
+		t.Fatalf("first account read must surface the refresh error, got %v", err)
+	}
+}
+
+func TestCatalogPoolGetRefreshesStaleL0WithoutBlocking(t *testing.T) {
+	started := make(chan []string, 1)
+	release := make(chan struct{})
+	pool := []AccountModelAllow{
+		{AccountID: "fresh", Provider: "qoder", Region: "global", Models: []string{"fresh"}, ModelsAt: time.Now()},
+		{AccountID: "stale", Provider: "qoder", Region: "global", Models: []string{"old"}, ModelsAt: time.Now().Add(-10 * time.Minute)},
+	}
+	catalog := NewCatalog(
+		func() []AccountModelAllow { return pool },
+		func(_ context.Context, ids []string, _ bool) error {
+			started <- append([]string(nil), ids...)
+			<-release
+			return nil
+		},
+		func() uint64 { return 1 },
+	)
+	done := make(chan []map[string]any, 1)
+	go func() {
+		models, err := catalog.Get(false, "", CatalogModeMerge)
+		if err != nil {
+			t.Errorf("Get: %v", err)
+		}
+		done <- models
+	}()
+	select {
+	case ids := <-started:
+		if len(ids) != 1 || ids[0] != "stale" {
+			t.Fatalf("background refresh ids=%v, want only stale", ids)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background refresh of the stale account")
+	}
+	select {
+	case models := <-done:
+		if len(models) != 2 {
+			t.Fatalf("pool Get must return current projection immediately, got %d models", len(models))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pool Get blocked on a stale catalog refresh")
+	}
+	close(release)
 }
 
 func TestCatalogForceRefreshAllPassesEmptyIDs(t *testing.T) {

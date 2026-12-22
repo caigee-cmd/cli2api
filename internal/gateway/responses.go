@@ -23,6 +23,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
+	h.noteRequest()
 	timing, r := ensureRequestTiming(r)
 	maxBody := h.maxInflatedBodyBytes()
 	bodyReader := decodeRequestBody(w, r, h.maxRequestBodyBytes(), maxBody)

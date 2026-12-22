@@ -43,6 +43,14 @@ services:
       # per-request detail by default: the aggregates are ~200 bytes a row and
       # cannot be reconstructed once deleted.
       CLI2API_LOG_TOTALS_RETENTION_DAYS: "${CLI2API_LOG_TOTALS_RETENTION_DAYS:-730}"
+      # Idle self-test: after a long quiet period, exercise one cheap
+      # one-token request against a confirmed free model. Paid fallback stays
+      # opt-in so this feature cannot silently spend credits.
+      CLI2API_IDLE_SELF_TEST: "${CLI2API_IDLE_SELF_TEST:-1}"
+      CLI2API_IDLE_SELF_TEST_IDLE_AFTER: "${CLI2API_IDLE_SELF_TEST_IDLE_AFTER:-30m}"
+      CLI2API_IDLE_SELF_TEST_INTERVAL: "${CLI2API_IDLE_SELF_TEST_INTERVAL:-1h}"
+      CLI2API_IDLE_SELF_TEST_DAILY_MAX: "${CLI2API_IDLE_SELF_TEST_DAILY_MAX:-24}"
+      CLI2API_IDLE_SELF_TEST_ALLOW_PAID: "${CLI2API_IDLE_SELF_TEST_ALLOW_PAID:-0}"
     volumes:
       - qoder-data:/data
       - "${CLI2API_UPDATER_SOCKET_DIR:-/tmp/cli2api-updater}:/run/cli2api-updater:ro"

@@ -27,7 +27,13 @@ type CatalogRefreshFunc func(ctx context.Context, accountIDs []string, force boo
 // CatalogGenerationFunc returns the Pool L0 generation for projection memo.
 type CatalogGenerationFunc func() uint64
 
-const catalogL0RetryCooldown = 30 * time.Second
+const (
+	catalogL0RetryCooldown = 30 * time.Second
+	// defaultCatalogL0TTL mirrors runtime's automatic catalog freshness cadence.
+	// Control cannot import runtime, so this keeps console-only reads from
+	// serving an aged L0 snapshot indefinitely when there is no gateway traffic.
+	defaultCatalogL0TTL = 5 * time.Minute
+)
 
 type catalogWindows struct {
 	dev, max int
@@ -44,7 +50,11 @@ type catalogMemo struct {
 // Catalog projects L1 display lists from Pool L0. It does not own a second
 // upstream fetch or a wall-clock TTL cache.
 type Catalog struct {
-	Interval   time.Duration
+	Interval time.Duration
+	// L0TTL overrides the age after which a populated account catalog is
+	// considered stale for a non-blocking console refresh. Zero uses
+	// defaultCatalogL0TTL.
+	L0TTL      time.Duration
 	Snapshot   CatalogSnapshotFunc
 	RefreshL0  CatalogRefreshFunc
 	Generation CatalogGenerationFunc
@@ -102,6 +112,13 @@ func (c *Catalog) backgroundContext() context.Context {
 		return context.Background()
 	}
 	return c.bgCtx
+}
+
+func (c *Catalog) l0TTL() time.Duration {
+	if c != nil && c.L0TTL > 0 {
+		return c.L0TTL
+	}
+	return defaultCatalogL0TTL
 }
 
 func CatalogCacheKey(accountID string, mode CatalogMode) string {
@@ -265,8 +282,10 @@ func (c *Catalog) Peek(accountID string, mode CatalogMode) []map[string]any {
 }
 
 // Get returns the L1 projection. refresh=true forces runtime to rewrite L0
-// first. Failures leave the previous memo (if generation still matches) and
-// surface through Status.
+// first. Non-forced reads never wait on an upstream catalog call: missing or
+// stale accounts are coalesced into a background fill while the caller gets
+// the current L0 projection immediately. Failures leave the previous memo (if
+// generation still matches) and surface through Status.
 func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[string]any, error) {
 	if c == nil || c.Snapshot == nil {
 		return nil, nil
@@ -294,24 +313,48 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 		}
 	}
 	var refreshErr error
-	missing := accountsNeedingL0(snap, accountID)
-	// Pool-wide console reads (scheduler editor, providers) must not sit behind
-	// one slow custom /models. Kick a background fill for gaps and project
-	// whatever L0 already exists. Account-scoped and refresh=1 stay synchronous.
-	if !refresh && accountID == "" && len(missing) > 0 && c.RefreshL0 != nil {
-		c.scheduleL0Fill(missing)
-	}
-	needRefresh := refresh || (accountID != "" && len(missing) > 0)
-	if needRefresh && c.RefreshL0 != nil {
-		ids := refreshAccountIDs(snap, accountID, refresh)
-		if refresh || len(ids) > 0 {
-			refreshErr = c.refreshL0(ids, refresh || accountID != "")
-			if refreshErr == nil {
-				c.clearL0Retry(ids)
+	now := time.Now()
+	ttl := c.l0TTL()
+	needed := accountsNeedingL0(snap, accountID, now, ttl)
+	stale := accountsWithAgedL0(snap, accountID, now, ttl)
+	missingOnly := missingL0Accounts(needed, stale)
+
+	// Console reads must never sit behind one slow custom /models when there
+	// is already a snapshot to show. Pool-wide reads always schedule a
+	// coalesced background fill. Account-scoped reads do the same for an aged
+	// snapshot, but a first open with no L0 at all still refreshes
+	// synchronously so the modal can surface an actionable error instead of
+	// showing an empty list. Explicit refresh=1 remains synchronous and forced.
+	if !refresh && c.RefreshL0 != nil {
+		if accountID == "" {
+			if len(needed) > 0 {
+				c.scheduleL0Fill(needed)
 			}
-			gen = c.gen()
-			snap = c.Snapshot()
+		} else {
+			if len(stale) > 0 {
+				c.scheduleL0Fill(stale)
+			}
+			if len(missingOnly) > 0 {
+				refreshErr = c.refreshL0([]string{accountID}, true)
+				if refreshErr == nil {
+					c.clearL0Retry([]string{accountID})
+				}
+				gen = c.gen()
+				snap = c.Snapshot()
+			}
 		}
+	}
+	if refresh && c.RefreshL0 != nil {
+		ids := []string(nil)
+		if accountID != "" {
+			ids = []string{accountID}
+		}
+		refreshErr = c.refreshL0(ids, true)
+		if refreshErr == nil {
+			c.clearL0Retry(ids)
+		}
+		gen = c.gen()
+		snap = c.Snapshot()
 	}
 	models := ProjectModels(snap, accountID, mode)
 	if accountID != "" && len(models) == 0 && refreshErr != nil {
@@ -342,10 +385,11 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 	return models, nil
 }
 
-// scheduleL0Fill refreshes missing accounts in the background. One in-flight
-// fill per account keeps concurrent or polled page reads from stacking
-// duplicate upstream probes, and an account that failed backs off for
-// catalogL0RetryCooldown before the next automatic attempt.
+// scheduleL0Fill refreshes missing or stale accounts in the background. One
+// in-flight fill per account keeps concurrent or polled page reads from
+// stacking duplicate upstream probes, and an account that still needs data
+// after a failure backs off for catalogL0RetryCooldown before the next
+// automatic attempt.
 func (c *Catalog) scheduleL0Fill(missing []string) {
 	if c == nil || c.RefreshL0 == nil {
 		return
@@ -375,6 +419,7 @@ func (c *Catalog) scheduleL0Fill(missing []string) {
 	}
 	refresh := c.RefreshL0
 	snapshot := c.Snapshot
+	ttl := c.l0TTL()
 	ctx := c.backgroundContext()
 	c.lifecycleMu.Lock()
 	if c.closed {
@@ -391,18 +436,16 @@ func (c *Catalog) scheduleL0Fill(missing []string) {
 	go func() {
 		defer c.bgWG.Done()
 		err := refresh(ctx, ids, false)
-		stillMissing := map[string]bool{}
+		stillStale := map[string]bool{}
 		if err != nil && snapshot != nil {
-			for _, item := range snapshot() {
-				if item.Catalog == nil && item.Models == nil {
-					stillMissing[item.AccountID] = true
-				}
+			for _, id := range accountsNeedingL0(snapshot(), "", time.Now(), ttl) {
+				stillStale[id] = true
 			}
 		}
 		c.mu.Lock()
 		for _, id := range ids {
 			delete(c.pendingL0, id)
-			if err != nil && stillMissing[id] {
+			if err != nil && stillStale[id] {
 				if c.l0RetryAt == nil {
 					c.l0RetryAt = map[string]time.Time{}
 				}
@@ -433,8 +476,10 @@ func (c *Catalog) clearL0Retry(ids []string) {
 	}
 }
 
-// accountsNeedingL0 lists pool members that still have no L0 snapshot.
-func accountsNeedingL0(snap []AccountModelAllow, accountID string) []string {
+// accountsNeedingL0 lists pool members with no L0 snapshot or a snapshot older
+// than ttl. A populated catalog with a zero ModelsAt is treated as legacy and
+// left alone here; runtime's request path still refreshes it automatically.
+func accountsNeedingL0(snap []AccountModelAllow, accountID string, now time.Time, ttl time.Duration) []string {
 	ids := make([]string, 0, len(snap))
 	for _, item := range snap {
 		if accountID != "" && item.AccountID != accountID {
@@ -442,23 +487,55 @@ func accountsNeedingL0(snap []AccountModelAllow, accountID string) []string {
 		}
 		if item.Catalog == nil && item.Models == nil {
 			ids = append(ids, item.AccountID)
+			continue
+		}
+		if !item.ModelsAt.IsZero() && ttl > 0 && now.Sub(item.ModelsAt) >= ttl {
+			ids = append(ids, item.AccountID)
 		}
 	}
 	return ids
 }
 
-// refreshAccountIDs chooses which accounts RefreshL0 should rewrite.
-// Force refresh of the whole pool keeps the empty-ID "all accounts" contract.
-// Lazy fills pass the explicit missing set so a single slow provider cannot
-// re-probe every ready catalog.
-func refreshAccountIDs(snap []AccountModelAllow, accountID string, force bool) []string {
-	if force {
-		if accountID != "" {
-			return []string{accountID}
-		}
+// accountsWithAgedL0 lists accounts whose populated snapshot is older than ttl.
+func accountsWithAgedL0(snap []AccountModelAllow, accountID string, now time.Time, ttl time.Duration) []string {
+	if ttl <= 0 {
 		return nil
 	}
-	return accountsNeedingL0(snap, accountID)
+	ids := make([]string, 0, len(snap))
+	for _, item := range snap {
+		if accountID != "" && item.AccountID != accountID {
+			continue
+		}
+		if item.Catalog == nil && item.Models == nil {
+			continue
+		}
+		if !item.ModelsAt.IsZero() && now.Sub(item.ModelsAt) >= ttl {
+			ids = append(ids, item.AccountID)
+		}
+	}
+	return ids
+}
+
+// missingL0Accounts subtracts the stale set from all accounts needing a
+// refresh, leaving accounts with no L0 snapshot at all.
+func missingL0Accounts(needed, stale []string) []string {
+	if len(needed) == 0 {
+		return nil
+	}
+	if len(stale) == 0 {
+		return needed
+	}
+	staleSet := make(map[string]struct{}, len(stale))
+	for _, id := range stale {
+		staleSet[id] = struct{}{}
+	}
+	out := make([]string, 0, len(needed))
+	for _, id := range needed {
+		if _, ok := staleSet[id]; !ok {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // Status reports projection sync state plus per-provider L0 health.

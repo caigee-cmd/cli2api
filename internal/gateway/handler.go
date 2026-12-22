@@ -37,6 +37,10 @@ type Handler struct {
 	// AfterAccountUse is an optional non-blocking quota invalidation hook. It
 	// runs after the response/stream finishes, never on receipt of SSE headers.
 	AfterAccountUse func(accountID, publicModel string)
+	// OnRequest is an optional non-blocking activity hook invoked at the start
+	// of a valid inference request. Health checks and model-list reads do not
+	// call it; the idle self-test uses it to detect real traffic.
+	OnRequest func()
 	// KeyLimits caps concurrent chat requests per named API key. Nil means
 	// unlimited, which tests and the console chat path rely on.
 	KeyLimits *KeyInFlight
@@ -46,6 +50,12 @@ type Handler struct {
 	// MaxInflatedBodyBytes bounds the decompressed size of gzip bodies. Zero
 	// falls back to MaxRequestBodyBytes.
 	MaxInflatedBodyBytes int64
+}
+
+func (h *Handler) noteRequest() {
+	if h != nil && h.OnRequest != nil {
+		h.OnRequest()
+	}
 }
 
 func (h *Handler) maxRequestBodyBytes() int64 {

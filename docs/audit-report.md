@@ -360,6 +360,14 @@ WorkBuddy 签到此前只要 claim 接口返回 code 0 就记录成功；同时�
 修复：Release 写入 SHA/构建时间标记，更新检查拒绝用更旧构建覆盖新构建；发布前校验 updater SHA256 manifest；归档解析剥离私有构建注释；回滚要求宿主机更新器显式声明 `allow_downgrade`，控制台据此禁用不支持的回滚并提示升级更新器。
 
 验证：`TestSelectLatestReleaseDoesNotDowngradeNewerFixedBuild`、`python scripts/release-notes.py self-test`、updater/update 测试、前端测试与 build/sync。
+### 2.43 控制台目录老化与空闲自检（目录新鲜度/低耗验证，已修复）
+
+问题：池级目录读取只对“缺失”快照触发后台补齐，已存在但超过 5 分钟 TTL 的目录在没有网关流量时不会刷新；单账号读取遇到缺失目录时同步等待上游 `/models`，慢供应商会卡住弹窗。另无空闲期低成本自测，长时间无请求时协议/路由问题只能等真实用户触发。
+
+修复：控制台池级与单账号读取都会把缺失或老化 L0 合并为后台补齐并立即返回已有投影；单账号首次无快照仍同步刷新并返回可操作错误。新增默认开启的空闲自检：30 分钟无推理流量后，每小时最多一次、每天最多 24 次，只发单 token、关闭推理的非流式探测；优先已确认免费模型，付费回退显式 opt-in；有真实请求在途时跳过，且不写冷却、不写请求日志、不移动轮询游标。
+
+验证：`TestCatalogAccountGetSchedulesAgedL0WithoutBlocking`、`TestCatalogAccountGetSurfacesFirstL0Failure`、`TestCatalogPoolGetRefreshesStaleL0WithoutBlocking`、`TestIdleSelfTestWaitsForIdleAndRespectsDailyBudget`、`TestIdleSelfTestSkipsWhileRequestInFlight`、`TestIdleProbeCandidatesPreferConfirmedFreeModelsThroughQuotaCooldown`、`TestProbeIdleCandidateUsesMinimalRequestAndDoesNotCoolAccount`、`TestInferenceHandlersInvokeOnRequestHook`；`go test ./...`、关键包 `-race`、前端测试/lint/build/sync 通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

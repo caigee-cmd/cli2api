@@ -175,6 +175,11 @@ console; environment variables cannot replace it.
 | `CLI2API_HTTP_MAX_CONNS_PER_HOST` | `128` | Active+idle dials per upstream host (`0` = unlimited) |
 | `CLI2API_HTTP_IDLE_CONN_TIMEOUT` | `90s` | Idle keep-alive connection expiry |
 | `CLI2API_CATALOG_REFRESH_INTERVAL` | `10m` | Background model-catalog refresh interval (Go duration or plain minutes); `0` disables the loop; malformed values fall back to the default |
+| `CLI2API_IDLE_SELF_TEST` | `1` | Low-cost synthetic self-test after a long quiet period; each probe is one non-streaming token with reasoning disabled and never changes cooldowns or request logs |
+| `CLI2API_IDLE_SELF_TEST_IDLE_AFTER` | `30m` | Quiet period with no inference request before an idle self-test may run |
+| `CLI2API_IDLE_SELF_TEST_INTERVAL` | `1h` | Minimum spacing between idle probes |
+| `CLI2API_IDLE_SELF_TEST_DAILY_MAX` | `24` | Maximum idle probes per UTC day; `0` disables them |
+| `CLI2API_IDLE_SELF_TEST_ALLOW_PAID` | `0` | Also probe paid models after confirmed free models are exhausted; keep off unless the tiny spend is acceptable |
 | `CLI2API_LOG_RETENTION_DAYS` | `7` | Days a request log keeps detail rows (attempts and usage details); older rows keep aggregate totals only |
 | `CLI2API_LOG_MAX_ROWS` | `20000` | Maximum request-log rows that still carry detail, independent of age |
 | `CLI2API_LOG_TOTALS_RETENTION_DAYS` | `730` | Days aggregate-only request-log rows survive after detail is cleared; never shorter than `CLI2API_LOG_RETENTION_DAYS` |

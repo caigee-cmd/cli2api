@@ -16,6 +16,16 @@ import (
 // minutes); 0 disables the loop and leaves only manual/console refreshes.
 const DefaultCatalogRefreshInterval = 10 * time.Minute
 
+// Idle self-test defaults are intentionally conservative: only after 30
+// minutes without inference traffic, at most once per hour, and at most 24
+// tiny probes per UTC day. Confirmed free models are used unless the operator
+// explicitly opts into paid fallback.
+const (
+	DefaultIdleSelfTestIdleAfter = 30 * time.Minute
+	DefaultIdleSelfTestInterval  = time.Hour
+	DefaultIdleSelfTestDailyMax  = 24
+)
+
 // Default request-body and shutdown limits. The 64 MiB body cap matches the
 // historical gateway constant; the 5 minute shutdown drain covers long SSE
 // generations that the former 10 second timeout cut off.
@@ -47,9 +57,16 @@ type Config struct {
 	UpdateAgentToken       string
 	UpdateGitHubToken      string
 	CatalogRefreshInterval time.Duration
-	MaxRequestBodyBytes    int64
-	MaxInflatedBodyBytes   int64
-	ShutdownTimeout        time.Duration
+	// IdleSelfTest* controls the low-cost synthetic probe loop used to exercise
+	// routing/protocol paths when the gateway has no real inference traffic.
+	IdleSelfTestEnabled   bool
+	IdleSelfTestIdleAfter time.Duration
+	IdleSelfTestInterval  time.Duration
+	IdleSelfTestDailyMax  int
+	IdleSelfTestAllowPaid bool
+	MaxRequestBodyBytes   int64
+	MaxInflatedBodyBytes  int64
+	ShutdownTimeout       time.Duration
 	// ReadyDrainDelay is how long to wait after flipping /ready to 503 before
 	// http.Server.Shutdown. Zero disables the wait (tests / emergency stop).
 	ReadyDrainDelay time.Duration
@@ -68,6 +85,26 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	percentFloor, err := parseFloorEnv("CLI2API_PERCENT_FLOOR", os.Getenv("CLI2API_PERCENT_FLOOR"))
+	if err != nil {
+		return Config{}, err
+	}
+	idleSelfTestEnabled, err := parseBoolEnv("CLI2API_IDLE_SELF_TEST", os.Getenv("CLI2API_IDLE_SELF_TEST"), true)
+	if err != nil {
+		return Config{}, err
+	}
+	idleSelfTestIdleAfter, err := parseDurationEnv("CLI2API_IDLE_SELF_TEST_IDLE_AFTER", os.Getenv("CLI2API_IDLE_SELF_TEST_IDLE_AFTER"), DefaultIdleSelfTestIdleAfter)
+	if err != nil {
+		return Config{}, err
+	}
+	idleSelfTestInterval, err := parseDurationEnv("CLI2API_IDLE_SELF_TEST_INTERVAL", os.Getenv("CLI2API_IDLE_SELF_TEST_INTERVAL"), DefaultIdleSelfTestInterval)
+	if err != nil {
+		return Config{}, err
+	}
+	idleSelfTestDailyMax, err := parseNonNegativeIntEnv("CLI2API_IDLE_SELF_TEST_DAILY_MAX", os.Getenv("CLI2API_IDLE_SELF_TEST_DAILY_MAX"), DefaultIdleSelfTestDailyMax)
+	if err != nil {
+		return Config{}, err
+	}
+	idleSelfTestAllowPaid, err := parseBoolEnv("CLI2API_IDLE_SELF_TEST_ALLOW_PAID", os.Getenv("CLI2API_IDLE_SELF_TEST_ALLOW_PAID"), false)
 	if err != nil {
 		return Config{}, err
 	}
@@ -150,6 +187,11 @@ func Load() (Config, error) {
 		UpdateAgentToken:       strings.TrimSpace(os.Getenv("UPDATE_AGENT_TOKEN")),
 		UpdateGitHubToken:      strings.TrimSpace(os.Getenv("UPDATE_GITHUB_TOKEN")),
 		CatalogRefreshInterval: catalogRefreshInterval(os.Getenv("CLI2API_CATALOG_REFRESH_INTERVAL")),
+		IdleSelfTestEnabled:    idleSelfTestEnabled,
+		IdleSelfTestIdleAfter:  idleSelfTestIdleAfter,
+		IdleSelfTestInterval:   idleSelfTestInterval,
+		IdleSelfTestDailyMax:   idleSelfTestDailyMax,
+		IdleSelfTestAllowPaid:  idleSelfTestAllowPaid,
 		MaxRequestBodyBytes:    maxBody,
 		MaxInflatedBodyBytes:   maxInflated,
 		ShutdownTimeout:        shutdownTimeout,
@@ -217,6 +259,33 @@ func parseOptionalDurationEnv(name, raw string, fallback time.Duration) (time.Du
 		return time.Duration(seconds) * time.Second, nil
 	}
 	return 0, fmt.Errorf("%s must be a duration such as 12s or a number of seconds, got %q", name, value)
+}
+
+func parseBoolEnv(name, raw string, fallback bool) (bool, error) {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	if value == "" {
+		return fallback, nil
+	}
+	switch value {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s must be a boolean such as true or false, got %q", name, raw)
+	}
+}
+
+func parseNonNegativeIntEnv(name, raw string, fallback int) (int, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer, got %q", name, raw)
+	}
+	return n, nil
 }
 
 // parseFloorEnv parses a unit-specific floor environment variable. Unset means

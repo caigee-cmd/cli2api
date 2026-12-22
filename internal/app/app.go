@@ -55,6 +55,7 @@ type App struct {
 	Gateway                *apigateway.Handler
 	Console                *appconsole.Handler
 	Update                 *appupdate.Coordinator
+	idleSelfTest           *idleSelfTest
 	HTTP                   *httpserver.Server
 
 	store *sqlstore.Store
@@ -221,6 +222,7 @@ func New(cfg config.Config) *App {
 	a.Control.Catalog.Interval = cfg.CatalogRefreshInterval
 	a.Control.Catalog.Health = appsvc.NewCatalogHealth()
 	a.Manager.SetCatalogHealth(a.Control.Catalog.Health)
+	a.idleSelfTest = newIdleSelfTest(cfg, pool, chatExecutor)
 	versionfeed.SetPromoteHook(func(channel, _ string) {
 		a.Manager.ExpireCatalogsForChannels(channel)
 	})
@@ -245,6 +247,9 @@ func New(cfg config.Config) *App {
 		a.Manager.EnsureModelCatalogs(bgCtx, false)
 	})
 	a.goBackground(func() { a.Control.Catalog.RunRefresher(stopLogs) })
+	if a.idleSelfTest != nil && a.idleSelfTest.enabled {
+		a.goBackground(func() { a.idleSelfTest.Run(bgCtx, stopLogs) })
+	}
 	if a.Control.Settings != nil {
 		a.Control.Settings.BindCatalog(a.Control.Catalog)
 	}

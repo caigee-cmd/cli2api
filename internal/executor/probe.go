@@ -72,16 +72,7 @@ func (e ChatExecutor) ProbeModel(ctx context.Context, publicModel string) ProbeM
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 
-	oneToken := json.RawMessage("1")
-	request := translate.ChatRequest{
-		Model:               publicModel,
-		Messages:            []translate.ChatMessage{{Role: "user", Content: "hi"}},
-		Stream:              false,
-		MaxTokens:           oneToken,
-		MaxCompletionTokens: append(json.RawMessage(nil), oneToken...),
-		ReasoningEffort:     json.RawMessage(`"none"`),
-		Thinking:            providers.DisabledThinkingFieldJSON(),
-	}
+	request := probeChatRequest(publicModel)
 	// Console model ids are provider-prefixed when the shared pool is off and
 	// bare when it is on. Resolve prefixes while allowing both; explicit
 	// region prefixes still pin the route.
@@ -188,6 +179,79 @@ probeAccountsLoop:
 		result.Kind = failed.Kind
 		result.Message = fmt.Sprintf("all %d account checks failed; first error: %s", len(result.Accounts), failed.Message)
 	}
+	return result
+}
+
+func probeChatRequest(publicModel string) translate.ChatRequest {
+	oneToken := json.RawMessage("1")
+	return translate.ChatRequest{
+		Model:               publicModel,
+		Messages:            []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Stream:              false,
+		MaxTokens:           oneToken,
+		MaxCompletionTokens: append(json.RawMessage(nil), oneToken...),
+		ReasoningEffort:     json.RawMessage(`"none"`),
+		Thinking:            providers.DisabledThinkingFieldJSON(),
+	}
+}
+
+// ProbeIdleCandidate sends the same one-token diagnostic request used by
+// ProbeModel to one candidate selected by the idle self-test scheduler. It
+// never changes account/model cooldowns, rotation cursors, or request logs.
+func (e ChatExecutor) ProbeIdleCandidate(ctx context.Context, candidate IdleProbeCandidate) ProbeAccountResult {
+	result := ProbeAccountResult{
+		AccountID: candidate.AccountID,
+		Provider:  candidate.Provider,
+		Region:    candidate.Region,
+	}
+	if candidate.item.ID == "" || strings.TrimSpace(candidate.Model) == "" {
+		result.Code = "invalid_probe"
+		result.Kind = accounts.KindInvalidRequest
+		result.Message = "idle probe candidate is incomplete"
+		return result
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !e.acquireInFlight("", candidate.item.ID) {
+		result.Code = "account_busy"
+		result.Kind = accounts.KindRateLimit
+		result.Message = "account is at capacity"
+		return result
+	}
+	defer e.releaseInFlight("", candidate.item.ID)
+	select {
+	case probeAttemptSem <- struct{}{}:
+		defer func() { <-probeAttemptSem }()
+	case <-ctx.Done():
+		result.Code = "probe_canceled"
+		result.Kind = accounts.KindCanceled
+		result.Message = "idle probe canceled"
+		return result
+	}
+	started := time.Now()
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err := e.probeModelAttempt(probeCtx, candidate.item, probeChatRequest(candidate.Model))
+	timedOut := errors.Is(probeCtx.Err(), context.DeadlineExceeded)
+	result.LatencyMS = int(time.Since(started).Milliseconds())
+	if err == nil {
+		result.OK = true
+		result.Status = http.StatusOK
+		return result
+	}
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && timedOut {
+		result.Status = http.StatusBadGateway
+		result.Code = "probe_timeout"
+		result.Kind = accounts.KindUnavailable
+		result.Message = "upstream probe timed out"
+		return result
+	}
+	classified := classifyProbeError(err)
+	result.Status = classified.Status
+	result.Code = classified.Code
+	result.Kind = classified.Kind
+	result.Message = classified.Message
 	return result
 }
 

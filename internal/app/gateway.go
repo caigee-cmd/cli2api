@@ -20,6 +20,7 @@ func (a *App) newGateway() *apigateway.Handler {
 		MaxRequestBodyBytes:  a.Cfg.MaxRequestBodyBytes,
 		MaxInflatedBodyBytes: a.Cfg.MaxInflatedBodyBytes,
 		RequestedAccount:     a.RequestedAccount,
+		OnRequest:            a.noteGatewayRequest,
 		FilterModels:         a.filterModelsForIdentity,
 		DecorateModels: func(r *http.Request, models []map[string]any) []map[string]any {
 			ctx := context.Background()
