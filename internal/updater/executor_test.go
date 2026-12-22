@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	control "github.com/caigee-cmd/cli2api/internal/update"
 )
 
 type runnerStep struct {
@@ -271,6 +273,35 @@ func TestExecutorRollbackUsesFreshContextAndOldImage(t *testing.T) {
 		t.Fatalf("env = %q, want pinned current image %q", data, currentImage)
 	}
 	runner.assertDone()
+}
+
+func TestExecutorPrepareToleratesHostBinaryDownloadFailure(t *testing.T) {
+	directory := t.TempDir()
+	envPath := filepath.Join(directory, ".env")
+	composePath := filepath.Join(directory, "docker-compose.yml")
+	if err := os.WriteFile(envPath, []byte("CLI2API_IMAGE=old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(composePath, []byte("services: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	executor := NewExecutor(ExecutorConfig{
+		ComposeFile: composePath, EnvFile: envPath,
+		ImageRepository: "ghcr.io/guyu233/cli2api",
+		HostBinaryPath:  filepath.Join(directory, "cli2api-updater"),
+	})
+	executor.runner = &scriptedRunner{t: t, steps: []runnerStep{{
+		name: "docker", args: []string{"pull", "ghcr.io/guyu233/cli2api:v0.8.19"},
+	}}}
+	executor.fetch = func(context.Context, string, string) ([]byte, error) {
+		return nil, errors.New("TLS handshake timeout")
+	}
+	err := executor.Prepare(context.Background(), "prepare", control.PrepareRequest{
+		CurrentVersion: "v0.8.19", TargetVersion: "v0.8.19", Source: "fork",
+	}, func(string) {})
+	if err != nil {
+		t.Fatalf("host asset failure blocked prepared image: %v", err)
+	}
 }
 
 func TestPreserveCurrentImageUsesStableUniqueTagForFixedVersionRefresh(t *testing.T) {

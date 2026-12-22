@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -183,7 +184,10 @@ func (e *Executor) Prepare(ctx context.Context, _ string, request control.Prepar
 	if _, err := e.runner.Run(ctx, "docker", "pull", targetImage); err != nil {
 		return fmt.Errorf("pull target image: %w", err)
 	}
-	return e.stageHostBinaryFromRepo(ctx, githubRepository, request.TargetVersion, progress)
+	if err := e.stageHostBinaryFromRepo(ctx, githubRepository, request.TargetVersion, progress); err != nil {
+		log.Printf("host updater asset unavailable during prepare; will use the verified image copy: %v", err)
+	}
+	return nil
 }
 
 func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, progress func(string)) (bool, error) {
@@ -222,17 +226,18 @@ func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, pr
 		if _, err := e.runner.Run(ctx, "docker", "image", "inspect", targetImage); err != nil {
 			return false, fmt.Errorf("prepared image is unavailable: %w", err)
 		}
-		if err := e.stageHostBinaryFromRepo(ctx, githubRepository, request.TargetVersion, progress); err != nil {
-			return false, err
-		}
 	} else {
 		progress("pulling")
 		if _, err := e.runner.Run(ctx, "docker", "pull", targetImage); err != nil {
 			return false, err
 		}
-		if err := e.stageHostBinaryFromRepo(ctx, githubRepository, request.TargetVersion, progress); err != nil {
-			return false, err
-		}
+	}
+	// The release-host asset is an optimization for updating the host daemon
+	// before the container is recreated. A transient GitHub download failure
+	// must not invalidate an otherwise prepared and verified image; Apply can
+	// copy the same updater binary from the recreated container instead.
+	if err := e.stageHostBinaryFromRepo(ctx, githubRepository, request.TargetVersion, progress); err != nil {
+		log.Printf("host updater asset unavailable during prepare; will use the verified image copy: %v", err)
 	}
 	targetImageID, err := e.inspectImageID(ctx, targetImage)
 	if err != nil {
