@@ -35,28 +35,22 @@ func TestRouteWallClockBudgetBounds(t *testing.T) {
 	}
 }
 
-func TestDefaultRetryPolicyCapsTimeoutHops(t *testing.T) {
+func TestDefaultRetryPolicyExhaustsEveryFailoverableKind(t *testing.T) {
 	policy := DefaultRetryPolicy()
-	if policy.Timeout != 4 {
-		t.Fatalf("Timeout budget = %d, want 4", policy.Timeout)
-	}
-	if policy.Unavailable != 8 {
-		t.Fatalf("Unavailable budget = %d, want 8", policy.Unavailable)
-	}
-	budget := NewKindBudget(policy)
-	for i := 0; i < 4; i++ {
-		if !budget.Consume("first_byte_timeout") {
-			t.Fatalf("timeout hop %d should consume", i)
+	for name, got := range map[string]int{
+		"rate_limit": policy.RateLimit, "timeout": policy.Timeout,
+		"unavailable": policy.Unavailable, "auth": policy.Auth,
+		"quota": policy.Quota, "default": policy.Default,
+	} {
+		if got != maxExhaustiveAttempts {
+			t.Fatalf("%s budget = %d, want %d", name, got, maxExhaustiveAttempts)
 		}
-	}
-	if budget.Consume("first_byte_timeout") {
-		t.Fatal("5th timeout hop must be refused")
 	}
 }
 
 func TestCanFailoverUsesTimeoutCodeBudgetNotUnavailable(t *testing.T) {
 	loop := routeLoop{
-		attempts:   10,
+		attempts:   300,
 		index:      1,
 		kindBudget: NewKindBudget(DefaultRetryPolicy()),
 	}
@@ -64,24 +58,24 @@ func TestCanFailoverUsesTimeoutCodeBudgetNotUnavailable(t *testing.T) {
 	if classified.Kind != KindUnavailable || classified.Code != "first_byte_timeout" {
 		t.Fatalf("ClassifyError first-byte = %+v, want kind=unavailable code=first_byte_timeout", classified)
 	}
-	for i := 0; i < 4; i++ {
+	for i := 0; i < maxExhaustiveAttempts; i++ {
 		if !loop.canFailover(classified) {
 			t.Fatalf("timeout hop %d should still failover", i)
 		}
 	}
 	if loop.canFailover(classified) {
-		t.Fatal("5th first-byte timeout hop must be refused by Timeout=4")
+		t.Fatal("timeout budget must stop only after the exhaustive ceiling")
 	}
-	// Ordinary unavailable (no timeout code) still uses Unavailable=8.
+	// Ordinary unavailable shares the same exhaustive policy but keeps its own budget lane.
 	plain := Classified{Kind: KindUnavailable, Failover: true}
 	loop.kindBudget = NewKindBudget(DefaultRetryPolicy())
-	for i := 0; i < 8; i++ {
+	for i := 0; i < maxExhaustiveAttempts; i++ {
 		if !loop.canFailover(plain) {
 			t.Fatalf("unavailable hop %d should still failover", i)
 		}
 	}
 	if loop.canFailover(plain) {
-		t.Fatal("9th plain unavailable hop must be refused")
+		t.Fatal("unavailable budget must stop only after the exhaustive ceiling")
 	}
 }
 

@@ -230,6 +230,20 @@ function Install-ReleasedUpdater {
     }
 }
 
+function Test-UpdaterSupportsFixedVersionRefresh {
+    param([string]$Token)
+    & docker container inspect $ContainerName *> $null
+    if ($LASTEXITCODE -ne 0) {
+        return $false
+    }
+    $Status = & docker exec $ContainerName curl --silent --fail `
+        -H "Authorization: Bearer $Token" `
+        "http://host.docker.internal:3011/v1/status" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return $false
+    }
+    return (($Status -join "`n") -match '"same_version_refresh"\s*:\s*true')
+}
 $DockerCommand = Require-Command "docker"
 [void](Require-Command "Register-ScheduledTask")
 [void](Require-Command "New-ScheduledTaskAction")
@@ -252,8 +266,11 @@ if (Test-Path $EnvFile) {
             -H "Authorization: Bearer $ExistingToken" `
             "http://host.docker.internal:3011/health" *> $null
         if ($LASTEXITCODE -eq 0) {
-            Write-Host "Managed updater is already installed and reachable."
-            return
+            if (Test-UpdaterSupportsFixedVersionRefresh $ExistingToken) {
+                Write-Host "Managed updater is already installed and supports fixed-version refresh."
+                return
+            }
+            Write-Host "Managed updater binary lacks fixed-version refresh support; refreshing it."
         }
     }
 }

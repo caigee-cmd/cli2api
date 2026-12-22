@@ -20,6 +20,37 @@ func TestSelectNextReleaseTargetsLatestStableVersion(t *testing.T) {
 	}
 }
 
+func TestSelectLatestReleaseRefreshesFixedVersionOnlyWhenCommitChanges(t *testing.T) {
+	releases := []Release{{
+		TagName:         "v0.8.19",
+		TargetCommitish: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		PublishedAt:     "2026-12-22T04:30:00Z",
+	}}
+	next, ok, same := SelectLatestRelease("v0.8.19", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "2026-12-22T04:00:00Z", releases)
+	if !ok || !same || next.TagName != "v0.8.19" {
+		t.Fatalf("different commit = %+v ok=%v same=%v", next, ok, same)
+	}
+	if _, ok, same := SelectLatestRelease("v0.8.19", "aaaaaaaa", "2026-12-22T04:00:00Z", releases); ok || same {
+		t.Fatal("matching commit must not be offered as an update")
+	}
+	releases[0].TargetCommitish = "cccccccccccccccccccccccccccccccccccccccc"
+	releases[0].PublishedAt = "2026-12-22T03:30:00Z"
+	if _, ok, same := SelectLatestRelease("v0.8.19", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "2026-12-22T04:00:00Z", releases); ok || same {
+		t.Fatal("older fixed-version release must not be offered as an update")
+	}
+}
+
+func TestSelectLatestReleaseStillPrefersNewerSemver(t *testing.T) {
+	releases := []Release{
+		{TagName: "v0.8.19", TargetCommitish: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{TagName: "v0.8.20", TargetCommitish: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+	}
+	next, ok, same := SelectLatestRelease("v0.8.19", "aaaaaaaa", "2026-12-22T04:00:00Z", releases)
+	if !ok || same || next.TagName != "v0.8.20" {
+		t.Fatalf("newer semver = %+v ok=%v same=%v", next, ok, same)
+	}
+}
+
 func TestSelectNextReleaseSkipsOlderVersions(t *testing.T) {
 	releases := []Release{{TagName: "v0.1.9"}, {TagName: "v0.2.1"}, {TagName: "v0.2.2"}}
 

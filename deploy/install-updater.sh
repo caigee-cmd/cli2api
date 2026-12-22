@@ -82,6 +82,36 @@ agent_healthcheck() {
   fi
 }
 
+updater_matches_container() {
+  local destination="$1" temp_dir embedded installed
+  [[ -x "${destination}" ]] || return 1
+  temp_dir="$(mktemp -d)"
+  if ! docker cp "${CONTAINER_NAME}:/app/cli2api-updater" "${temp_dir}/cli2api-updater" >/dev/null 2>&1; then
+    rm -rf "${temp_dir}"
+    return 1
+  fi
+  embedded="$(sha256_file "${temp_dir}/cli2api-updater" 2>/dev/null || true)"
+  installed="$(sha256_file "${destination}" 2>/dev/null || true)"
+  rm -rf "${temp_dir}"
+  [[ -n "${embedded}" && "${embedded}" == "${installed}" ]]
+}
+
+agent_supports_fixed_version_refresh() {
+  local agent_url token response
+  agent_url="$(read_env_value UPDATE_AGENT_URL)"
+  if [[ -n "${agent_url}" ]]; then
+    token="$(read_env_value UPDATE_AGENT_TOKEN)"
+    response="$(docker exec "${CONTAINER_NAME}" curl --silent --fail \
+      --header "Authorization: Bearer ${token}" \
+      "${agent_url%/}/v1/status" 2>/dev/null || true)"
+  else
+    response="$(docker exec "${CONTAINER_NAME}" curl --silent --fail \
+      --unix-socket /run/cli2api-updater/updater.sock \
+      http://localhost/v1/status 2>/dev/null || true)"
+  fi
+  [[ "${response}" == *'"same_version_refresh":true'* ]]
+}
+
 reconcile_application() {
   local attempt
   if ! agent_healthcheck; then
@@ -232,18 +262,20 @@ install_linux() {
   require_commands docker systemctl install mktemp awk curl stat chown
   ensure_env_file
   apply_repository_source
-  if systemctl is-active --quiet cli2api-updater.service && agent_healthcheck; then
-    echo "Managed updater is already installed and reachable."
-    return
-  fi
-  set_env_value CLI2API_UPDATER_SOCKET_DIR /run/cli2api-updater
-  set_env_value UPDATE_AGENT_URL ""
-  set_env_value UPDATE_AGENT_TOKEN ""
-
   if ! docker container inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
     echo "Start ${CONTAINER_NAME} before installing the managed updater." >&2
     exit 1
   fi
+  if systemctl is-active --quiet cli2api-updater.service && agent_healthcheck; then
+    if updater_matches_container /usr/local/bin/cli2api-updater; then
+      echo "Managed updater is already installed and matches the running application."
+      return
+    fi
+    echo "Managed updater binary is older than the running application; refreshing it."
+  fi
+  set_env_value CLI2API_UPDATER_SOCKET_DIR /run/cli2api-updater
+  set_env_value UPDATE_AGENT_URL ""
+  set_env_value UPDATE_AGENT_TOKEN ""
 
 	local temp_dir status
 	temp_dir="$(mktemp -d)"
@@ -319,9 +351,16 @@ install_macos() {
   fi
   ensure_env_file
   apply_repository_source
+  if ! docker container inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
+    echo "Start ${CONTAINER_NAME} before installing the managed updater." >&2
+    exit 1
+  fi
   if launchctl print "gui/${UID}/com.caigee.cli2api-updater" >/dev/null 2>&1 && agent_healthcheck; then
-    echo "Managed updater is already installed and reachable."
-    return
+    if agent_supports_fixed_version_refresh; then
+      echo "Managed updater is already installed and supports fixed-version refresh."
+      return
+    fi
+    echo "Managed updater binary lacks fixed-version refresh support; refreshing it."
   fi
 
   local token

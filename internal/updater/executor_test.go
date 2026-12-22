@@ -94,9 +94,11 @@ func TestExecutorApplySuccess(t *testing.T) {
 		{name: "docker", args: []string{"image", "tag", "sha256:old", currentImage}},
 		{name: "docker", args: []string{"run", "--rm", "-v", "qoder-data:/data", "-e", "BACKUP_PATH=" + backupPath, "--entrypoint", "/bin/sh", currentImage, "-c", `test -f "$BACKUP_PATH"`}},
 		{name: "docker", args: []string{"pull", targetImage}},
+		{name: "docker", args: []string{"image", "inspect", "--format", "{{.Id}}", targetImage}, output: []byte("sha256:new\n")},
 		{name: "docker", args: composeArgs(envPath, composePath, "up", "-d", "--no-deps", "--force-recreate", "qoder-api-proxy")},
 		{name: "docker", args: []string{"inspect", "qoder-api-proxy"}, output: inspectAfter},
 		{name: "docker", args: []string{"network", "connect", "--alias", "qoder-api-proxy", "sub2api-deploy_sub2api-network", "qoder-api-proxy"}},
+		{name: "docker", args: []string{"image", "rm", currentImage}},
 	}}
 	executor := NewExecutor(ExecutorConfig{
 		ComposeFile: composePath, EnvFile: envPath, ImageRepository: repository,
@@ -126,6 +128,65 @@ func TestExecutorApplySuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(data), "CLI2API_IMAGE="+targetImage) {
+		t.Fatalf("env = %q", data)
+	}
+	runner.assertDone()
+}
+
+func TestExecutorApplyFixedVersionRefresh(t *testing.T) {
+	directory := t.TempDir()
+	envPath := filepath.Join(directory, ".env")
+	composePath := filepath.Join(directory, "docker-compose.yml")
+	if err := os.WriteFile(envPath, []byte("CLI2API_IMAGE=old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(composePath, []byte("services: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		version    = "v0.8.19"
+		backupPath = "/data/backups/qoder-20260824T010203.000000000Z.db"
+		repository = "ghcr.io/guyu233/cli2api"
+	)
+	image := repository + ":" + version
+	rollback := repository + ":rollback-0123456789ab"
+	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q}`, version)
+	}))
+	defer health.Close()
+	runner := &scriptedRunner{t: t, steps: []runnerStep{
+		{name: "docker", args: []string{"inspect", "qoder-api-proxy"}, output: inspectOutputWithNetworks("sha256:0123456789abcdef", "qoder-data", map[string][]string{
+			"deploy_default": {"qoder-api-proxy"},
+		})},
+		{name: "docker", args: []string{"image", "tag", "sha256:0123456789abcdef", rollback}},
+		{name: "docker", args: []string{"run", "--rm", "-v", "qoder-data:/data", "-e", "BACKUP_PATH=" + backupPath, "--entrypoint", "/bin/sh", rollback, "-c", `test -f "$BACKUP_PATH"`}},
+		{name: "docker", args: []string{"pull", image}},
+		{name: "docker", args: []string{"image", "inspect", "--format", "{{.Id}}", image}, output: []byte("sha256:new\n")},
+		{name: "docker", args: composeArgs(envPath, composePath, "up", "-d", "--no-deps", "--force-recreate", "qoder-api-proxy")},
+		{name: "docker", args: []string{"inspect", "qoder-api-proxy"}, output: inspectOutputWithNetworks("sha256:new", "qoder-data", map[string][]string{
+			"deploy_default": {"qoder-api-proxy"},
+		})},
+		{name: "docker", args: []string{"image", "rm", rollback}},
+	}}
+	executor := NewExecutor(ExecutorConfig{
+		ComposeFile: composePath, EnvFile: envPath, ImageRepository: repository,
+		HealthURL: health.URL, HealthTimeout: time.Second,
+	})
+	executor.runner = runner
+	rolledBack, err := executor.Apply(context.Background(), "job-fixed-refresh", ApplyRequest{
+		CurrentVersion: version, TargetVersion: version, BackupPath: backupPath, Source: "fork",
+	}, func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rolledBack {
+		t.Fatal("fixed-version refresh reported rollback")
+	}
+	data, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "CLI2API_IMAGE="+image) {
 		t.Fatalf("env = %q", data)
 	}
 	runner.assertDone()
@@ -168,6 +229,7 @@ func TestExecutorRollbackUsesFreshContextAndOldImage(t *testing.T) {
 		{name: "docker", args: []string{"image", "tag", "sha256:old", currentImage}},
 		{name: "docker", args: []string{"run", "--rm", "-v", "qoder-data:/data", "-e", "BACKUP_PATH=" + backupPath, "--entrypoint", "/bin/sh", currentImage, "-c", `test -f "$BACKUP_PATH"`}},
 		{name: "docker", args: []string{"pull", targetImage}},
+		{name: "docker", args: []string{"image", "inspect", "--format", "{{.Id}}", targetImage}, output: []byte("sha256:new\n")},
 		{name: "docker", args: composeArgs(envPath, composePath, "up", "-d", "--no-deps", "--force-recreate", "qoder-api-proxy"), err: errors.New("recreate failed"), beforeReturn: cancelApply},
 		{name: "docker", args: composeArgs(envPath, composePath, "stop", "qoder-api-proxy"), requireActive: true},
 		{name: "docker", args: []string{"run", "--rm", "-v", "qoder-data:/data", "-e", "BACKUP_PATH=" + backupPath, "--entrypoint", "/bin/sh", currentImage, "-c", restoreSQLiteScript()}, requireActive: true},
@@ -176,6 +238,7 @@ func TestExecutorRollbackUsesFreshContextAndOldImage(t *testing.T) {
 			"deploy_default": {"qoder-api-proxy"},
 		}), requireActive: true},
 		{name: "docker", args: []string{"network", "connect", "--alias", "qoder-api-proxy", "sub2api-deploy_sub2api-network", "qoder-api-proxy"}, requireActive: true},
+		{name: "docker", args: []string{"image", "rm", targetImage}, requireActive: true},
 	}}
 	executor := NewExecutor(ExecutorConfig{
 		ComposeFile: composePath, EnvFile: envPath, ImageRepository: repository,
@@ -206,6 +269,63 @@ func TestExecutorRollbackUsesFreshContextAndOldImage(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "CLI2API_IMAGE="+currentImage) {
 		t.Fatalf("env = %q, want pinned current image %q", data, currentImage)
+	}
+	runner.assertDone()
+}
+
+func TestPreserveCurrentImageUsesStableUniqueTagForFixedVersionRefresh(t *testing.T) {
+	const repository = "ghcr.io/caigee-cmd/cli2api"
+	image := repository + ":v0.8.19"
+	rollback := repository + ":rollback-0123456789ab"
+	runner := &scriptedRunner{t: t, steps: []runnerStep{{
+		name: "docker", args: []string{"image", "tag", "sha256:0123456789abcdef", rollback},
+	}}}
+	executor := NewExecutor(ExecutorConfig{ImageRepository: repository})
+	executor.runner = runner
+	got, err := executor.preserveCurrentImage(context.Background(), repository, "sha256:0123456789abcdef", image, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != rollback {
+		t.Fatalf("rollback image = %q, want %q", got, rollback)
+	}
+	runner.assertDone()
+}
+
+func TestExecutorRejectsFixedVersionRefreshWithSameImage(t *testing.T) {
+	directory := t.TempDir()
+	envPath := filepath.Join(directory, ".env")
+	composePath := filepath.Join(directory, "docker-compose.yml")
+	if err := os.WriteFile(envPath, []byte("CLI2API_IMAGE=old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(composePath, []byte("services: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		version    = "v0.8.19"
+		backupPath = "/data/backups/qoder-20260824T010203.000000000Z.db"
+		repository = "ghcr.io/guyu233/cli2api"
+	)
+	image := repository + ":" + version
+	rollback := repository + ":rollback-0123456789ab"
+	runner := &scriptedRunner{t: t, steps: []runnerStep{
+		{name: "docker", args: []string{"inspect", "qoder-api-proxy"}, output: inspectOutputWithNetworks("sha256:0123456789abcdef", "qoder-data", nil)},
+		{name: "docker", args: []string{"image", "tag", "sha256:0123456789abcdef", rollback}},
+		{name: "docker", args: []string{"run", "--rm", "-v", "qoder-data:/data", "-e", "BACKUP_PATH=" + backupPath, "--entrypoint", "/bin/sh", rollback, "-c", `test -f "$BACKUP_PATH"`}},
+		{name: "docker", args: []string{"pull", image}},
+		{name: "docker", args: []string{"image", "inspect", "--format", "{{.Id}}", image}, output: []byte("sha256:0123456789abcdef\n")},
+	}}
+	executor := NewExecutor(ExecutorConfig{ComposeFile: composePath, EnvFile: envPath, ImageRepository: repository})
+	executor.runner = runner
+	rolledBack, err := executor.Apply(context.Background(), "job-noop", ApplyRequest{
+		CurrentVersion: version, TargetVersion: version, BackupPath: backupPath, Source: "fork",
+	}, func(string) {})
+	if err == nil || !strings.Contains(err.Error(), "does not contain a newer image") {
+		t.Fatalf("error = %v", err)
+	}
+	if rolledBack {
+		t.Fatal("no-op refresh must fail before container replacement")
 	}
 	runner.assertDone()
 }
@@ -258,9 +378,14 @@ func TestValidateApplyRequestRejectsUnsafeInput(t *testing.T) {
 	if err := validateApplyRequest(valid); err != nil {
 		t.Fatal(err)
 	}
+	same := valid
+	same.TargetVersion = same.CurrentVersion
+	if err := validateApplyRequest(same); err != nil {
+		t.Fatalf("same-version refresh rejected: %v", err)
+	}
 	for _, request := range []ApplyRequest{
 		{CurrentVersion: "v0.2.1", TargetVersion: "latest", BackupPath: valid.BackupPath},
-		{CurrentVersion: "v0.2.1", TargetVersion: "v0.2.1", BackupPath: valid.BackupPath},
+		{CurrentVersion: "v0.2.2", TargetVersion: "v0.2.1", BackupPath: valid.BackupPath},
 		{CurrentVersion: "v0.2.1", TargetVersion: "v0.2.2", BackupPath: "/etc/passwd"},
 		{CurrentVersion: "v0.2.1", TargetVersion: "v0.2.2", BackupPath: "/data/backups/../qoder.db"},
 	} {

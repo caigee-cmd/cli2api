@@ -210,10 +210,11 @@ func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, pr
 	currentImage := imageRepository + ":" + request.CurrentVersion
 	targetImage := imageRepository + ":" + request.TargetVersion
 	progress("preparing")
-	if _, err := e.runner.Run(ctx, "docker", "image", "tag", before.Image, currentImage); err != nil {
-		return false, fmt.Errorf("preserve current image: %w", err)
+	rollbackImage, err := e.preserveCurrentImage(ctx, imageRepository, before.Image, currentImage, targetImage)
+	if err != nil {
+		return false, err
 	}
-	if err := e.verifyBackupExists(ctx, mount, currentImage, request.BackupPath); err != nil {
+	if err := e.verifyBackupExists(ctx, mount, rollbackImage, request.BackupPath); err != nil {
 		return false, err
 	}
 	if request.SkipPull {
@@ -233,44 +234,85 @@ func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, pr
 			return false, err
 		}
 	}
+	targetImageID, err := e.inspectImageID(ctx, targetImage)
+	if err != nil {
+		return false, err
+	}
+	if currentImage == targetImage && targetImageID == before.Image {
+		return false, fmt.Errorf("fixed-version release does not contain a newer image")
+	}
 	if err := setEnvValueAtomic(e.config.EnvFile, envMode, "CLI2API_IMAGE", targetImage); err != nil {
 		return false, err
 	}
 
 	progress("recreating")
 	if err := e.compose(ctx, "up", "-d", "--no-deps", "--force-recreate", e.config.ServiceName); err != nil {
-		return e.rollback(request, before, mount, currentImage, envMode, err, progress)
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
 	}
 	after, err := e.inspectContainer(ctx)
 	if err != nil {
-		return e.rollback(request, before, mount, currentImage, envMode, err, progress)
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
+	}
+	if after.Image != targetImageID {
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode,
+			fmt.Errorf("recreated container uses image %s, want %s", after.Image, targetImageID), progress)
 	}
 	if err := e.restoreNetworks(ctx, before, after); err != nil {
-		return e.rollback(request, before, mount, currentImage, envMode, err, progress)
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
 	}
 	progress("checking")
 	if err := e.waitForVersion(ctx, request.TargetVersion); err != nil {
-		return e.rollback(request, before, mount, currentImage, envMode, err, progress)
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
 	}
 	afterMount, err := findDataMount(after)
 	if err != nil || mountIdentity(afterMount) != mountIdentity(mount) {
 		if err == nil {
 			err = fmt.Errorf("/data mount changed during update")
 		}
-		return e.rollback(request, before, mount, currentImage, envMode, err, progress)
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
 	}
 	if err := e.refreshStagedHostBinaryFromContainer(ctx); err != nil && strings.TrimSpace(e.config.HostBinaryPath) != "" {
 		if _, statErr := os.Stat(e.config.HostBinaryPath + ".new"); statErr != nil {
-			return e.rollback(request, before, mount, currentImage, envMode, fmt.Errorf("copy host updater from container: %w", err), progress)
+			return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, fmt.Errorf("copy host updater from container: %w", err), progress)
 		}
 	}
 	if err := e.CommitHostBinary(); err != nil {
-		return e.rollback(request, before, mount, currentImage, envMode, err, progress)
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
+	}
+	if rollbackImage != targetImage {
+		_, _ = e.runner.Run(ctx, "docker", "image", "rm", rollbackImage)
 	}
 	return false, nil
 }
 
-func (e *Executor) rollback(request ApplyRequest, before containerInspect, mount dataMount, currentImage string, envMode os.FileMode, cause error, progress func(string)) (bool, error) {
+func (e *Executor) preserveCurrentImage(ctx context.Context, imageRepository, imageID, currentImage, targetImage string) (string, error) {
+	rollbackImage := currentImage
+	if currentImage == targetImage {
+		digest := strings.TrimPrefix(strings.TrimSpace(imageID), "sha256:")
+		if len(digest) > 12 {
+			digest = digest[:12]
+		}
+		rollbackImage = imageRepository + ":rollback-" + digest
+	}
+	if _, err := e.runner.Run(ctx, "docker", "image", "tag", imageID, rollbackImage); err != nil {
+		return "", fmt.Errorf("preserve current image: %w", err)
+	}
+	return rollbackImage, nil
+}
+
+func (e *Executor) inspectImageID(ctx context.Context, image string) (string, error) {
+	output, err := e.runner.Run(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", image)
+	if err != nil {
+		return "", fmt.Errorf("inspect target image: %w", err)
+	}
+	id := strings.TrimSpace(string(output))
+	if id == "" {
+		return "", fmt.Errorf("inspect target image: empty image id")
+	}
+	return id, nil
+}
+
+func (e *Executor) rollback(request ApplyRequest, before containerInspect, mount dataMount, rollbackImage, canonicalCurrentImage, targetImage, targetImageID string, envMode os.FileMode, cause error, progress func(string)) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
@@ -279,10 +321,10 @@ func (e *Executor) rollback(request ApplyRequest, before containerInspect, mount
 	if err := e.compose(ctx, "stop", e.config.ServiceName); err != nil {
 		return false, rollbackFailed(cause, err)
 	}
-	if err := setEnvValueAtomic(e.config.EnvFile, envMode, "CLI2API_IMAGE", currentImage); err != nil {
+	if err := setEnvValueAtomic(e.config.EnvFile, envMode, "CLI2API_IMAGE", rollbackImage); err != nil {
 		return false, rollbackFailed(cause, err)
 	}
-	if err := e.restoreSQLite(ctx, mount, currentImage, request.BackupPath); err != nil {
+	if err := e.restoreSQLite(ctx, mount, rollbackImage, request.BackupPath); err != nil {
 		return false, rollbackFailed(cause, err)
 	}
 	if err := e.compose(ctx, "up", "-d", "--no-deps", "--force-recreate", e.config.ServiceName); err != nil {
@@ -292,11 +334,30 @@ func (e *Executor) rollback(request ApplyRequest, before containerInspect, mount
 	if err != nil {
 		return false, rollbackFailed(cause, err)
 	}
+	if after.Image != before.Image {
+		return false, rollbackFailed(cause, fmt.Errorf("rolled-back container uses image %s, want %s", after.Image, before.Image))
+	}
 	if err := e.restoreNetworks(ctx, before, after); err != nil {
 		return false, rollbackFailed(cause, err)
 	}
 	if err := e.waitForVersion(ctx, request.CurrentVersion); err != nil {
 		return false, rollbackFailed(cause, err)
+	}
+	if rollbackImage != canonicalCurrentImage {
+		if _, err := e.runner.Run(ctx, "docker", "image", "tag", before.Image, canonicalCurrentImage); err != nil {
+			return false, rollbackFailed(cause, fmt.Errorf("restore current image tag: %w", err))
+		}
+		if err := setEnvValueAtomic(e.config.EnvFile, envMode, "CLI2API_IMAGE", canonicalCurrentImage); err != nil {
+			return false, rollbackFailed(cause, err)
+		}
+		_, _ = e.runner.Run(ctx, "docker", "image", "rm", rollbackImage)
+	}
+	if strings.TrimSpace(targetImageID) != "" && targetImageID != before.Image {
+		if targetImage != canonicalCurrentImage {
+			_, _ = e.runner.Run(ctx, "docker", "image", "rm", targetImage)
+		} else {
+			_, _ = e.runner.Run(ctx, "docker", "image", "rm", targetImageID)
+		}
 	}
 	return true, fmt.Errorf("update failed and was rolled back: %w", cause)
 }

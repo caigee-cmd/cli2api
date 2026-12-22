@@ -52,6 +52,9 @@ type AgentStatus struct {
 	GitHubRepository   string `json:"github_repository,omitempty"`
 	ImageRepository    string `json:"image_repository,omitempty"`
 	SourceConfigurable bool   `json:"source_configurable,omitempty"`
+	// SameVersionRefresh means this updater can safely replace a fixed-version
+	// tag with a different build. Older daemons reject equal versions.
+	SameVersionRefresh bool `json:"same_version_refresh,omitempty"`
 }
 
 type Agent interface {

@@ -42,7 +42,7 @@ cd cli2api
 首次部署会自动配置托管更新器；Linux 需要一次 sudo 权限，macOS / Windows
 会注册当前用户的后台服务。完成后，后续更新不需要再登录服务器敲命令。
 默认更新源是 `caigee-cmd/cli2api`；个人分支可在 `deploy/.env` 设置
-`CLI2API_UPDATE_SOURCE=fork`，或显式覆盖镜像/仓库地址；部署后也可在 **System → Updates** 可视化切换，选择会保存在宿主机更新器上。
+`CLI2API_UPDATE_SOURCE=fork`，或显式覆盖镜像/仓库地址；部署后也可在 **System → Updates** 可视化切换，选择会保存在宿主机更新器上。 固定对外版本号重新发布时，更新器会按发布提交识别新的构建，不再把同版本误判为已是最新。
 
 1. 保存首次启动日志里的**管理员密钥**。
 2. 打开 `http://127.0.0.1:3010`，用它登录，在 **Accounts** 添加账号。

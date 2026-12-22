@@ -181,7 +181,7 @@ func New(cfg config.Config) *App {
 	recorder := applogs.NewRequestRecorder(store)
 	stopLogs := make(chan struct{})
 	bgCtx, bgCancel := context.WithCancel(context.Background())
-	checker := appupdate.NewChecker(buildinfo.Version, appupdate.NewGitHubReleaseSource("caigee-cmd/cli2api", cfg.UpdateGitHubToken))
+	checker := appupdate.NewChecker(buildinfo.Version, appupdate.NewGitHubReleaseSource("caigee-cmd/cli2api", cfg.UpdateGitHubToken), buildinfo.Commit, buildinfo.BuildTime)
 	var agent appupdate.Agent = appupdate.NewUnixAgentClient(cfg.UpdateSocketPath)
 	if strings.TrimSpace(cfg.UpdateAgentURL) != "" {
 		agent = appupdate.NewHTTPAgentClient(cfg.UpdateAgentURL, cfg.UpdateAgentToken)

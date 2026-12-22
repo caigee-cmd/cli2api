@@ -96,7 +96,7 @@ export function SystemUpdateProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer)
   }, [reloadIn])
 
-  const canPrepare = Boolean(info?.managed && info?.has_update && info?.next_version && info?.agent?.available && !readyToApply && !busy && !submitting && !sourceBusy && reloadIn == null)
+  const canPrepare = Boolean(info?.managed && info?.has_update && info?.next_version && info?.agent?.available && (!info.same_version || info.agent.same_version_refresh) && !readyToApply && !busy && !submitting && !sourceBusy && reloadIn == null)
   const canApply = Boolean(readyToApply && info?.agent?.available && !applying && !submitting && !sourceBusy && reloadIn == null)
   const canCancel = Boolean(info?.agent?.available && (preparing || readyToApply) && !applying && !submitting && reloadIn == null)
   const canRollback = Boolean(info?.managed && info?.agent?.available && (info.rollback_versions?.length ?? 0) > 0 && !readyToApply && !busy && !submitting && !sourceBusy && reloadIn == null)

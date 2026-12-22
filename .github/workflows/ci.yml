@@ -133,6 +133,10 @@ jobs:
           file: deploy/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: false
+          build-args: |
+            APP_VERSION=ci
+            APP_COMMIT=${{ github.sha }}
+            APP_BUILD_TIME=${{ github.run_started_at }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

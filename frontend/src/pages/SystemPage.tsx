@@ -527,7 +527,7 @@ export function SystemPage() {
               <p className="mt-0.5 text-caption text-muted">{t('latestVersionHint')}</p>
             </div>
             <Chip size="sm" variant="soft" color={info?.has_update ? 'warning' : 'success'}>
-              {info?.has_update ? t('updateAvailable') : t('upToDate')}
+              {info?.has_update ? (info.same_version ? t('fixedVersionBuildAvailable') : t('updateAvailable')) : t('upToDate')}
             </Chip>
           </div>
 

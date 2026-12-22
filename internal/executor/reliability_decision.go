@@ -63,16 +63,17 @@ type RetryPolicy struct {
 	Default     int `json:"default"`
 }
 
-// DefaultRetryPolicy is tuned for personal multi-account pools:
-// rate_limit may still walk the eligible set; hung first-byte / idle hops are
-// capped so one slow seat cannot stack many ~90s waits; auth/quota stay short.
+// DefaultRetryPolicy lets one request walk every eligible account before it
+// gives up. The route wall-clock remains the hard safety bound, so a slow
+// upstream cannot hold a request forever while a healthy later account is
+// still available.
 func DefaultRetryPolicy() RetryPolicy {
 	return RetryPolicy{
 		RateLimit:   maxExhaustiveAttempts,
-		Timeout:     4,
-		Unavailable: 8,
-		Auth:        2,
-		Quota:       2,
+		Timeout:     maxExhaustiveAttempts,
+		Unavailable: maxExhaustiveAttempts,
+		Auth:        maxExhaustiveAttempts,
+		Quota:       maxExhaustiveAttempts,
 		Default:     maxExhaustiveAttempts,
 	}
 }

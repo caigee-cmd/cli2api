@@ -47,6 +47,12 @@ func NormalizeReliabilitySettings(raw ReliabilitySettings) (ReliabilitySettings,
 		out.Retry.Auth > maxExhaustiveAttempts || out.Retry.Quota > maxExhaustiveAttempts {
 		return ReliabilitySettings{}, fmt.Errorf("retry budgets must be ≤ %d", maxExhaustiveAttempts)
 	}
+	// Upgrade the old auto-seeded retry envelope. It capped timeouts/unavailable
+	// errors before every eligible account had been considered, which could
+	// terminate a request while a healthy later account still existed.
+	if legacyDefaultRetryPolicy(out.Retry) {
+		out.Retry = DefaultRetryPolicy()
+	}
 	// Zero retry budgets mean "use defaults" so partial PATCH JSON is safe.
 	defaults := DefaultRetryPolicy()
 	if out.Retry.RateLimit == 0 && out.Retry.Timeout == 0 && out.Retry.Unavailable == 0 &&
@@ -76,6 +82,17 @@ func NormalizeReliabilitySettings(raw ReliabilitySettings) (ReliabilitySettings,
 		return ReliabilitySettings{}, fmt.Errorf("wall_clock_seconds must be 0–3600")
 	}
 	return out, nil
+}
+
+func legacyDefaultRetryPolicy(p RetryPolicy) bool {
+	return p == (RetryPolicy{
+		RateLimit:   maxExhaustiveAttempts,
+		Timeout:     4,
+		Unavailable: 8,
+		Auth:        2,
+		Quota:       2,
+		Default:     maxExhaustiveAttempts,
+	})
 }
 
 func EncodeReliabilitySettings(s ReliabilitySettings) (string, error) {

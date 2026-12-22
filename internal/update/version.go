@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Version struct {
@@ -52,13 +53,97 @@ func (v Version) Compare(other Version) int {
 }
 
 type Release struct {
-	TagName     string `json:"tag_name"`
-	Name        string `json:"name"`
-	Body        string `json:"body"`
-	PublishedAt string `json:"published_at"`
-	HTMLURL     string `json:"html_url"`
-	Draft       bool   `json:"draft"`
-	Prerelease  bool   `json:"prerelease"`
+	TagName         string `json:"tag_name"`
+	Name            string `json:"name"`
+	Body            string `json:"body"`
+	TargetCommitish string `json:"target_commitish"`
+	PublishedAt     string `json:"published_at"`
+	HTMLURL         string `json:"html_url"`
+	Draft           bool   `json:"draft"`
+	Prerelease      bool   `json:"prerelease"`
+}
+
+// SelectLatestRelease returns the highest stable release that is either newer
+// than current or the same version built from a different commit. Same-version
+// selection is required by fixed-version downstream releases: the tag may be
+// force-updated after new fixes while the user-visible version stays stable.
+func SelectLatestRelease(current, currentCommit, currentBuildTime string, releases []Release) (Release, bool, bool) {
+	currentVersion, err := ParseVersion(current)
+	if err != nil {
+		return Release{}, false, false
+	}
+	var latest Release
+	var latestVersion Version
+	found := false
+	for _, release := range releases {
+		if release.Draft || release.Prerelease {
+			continue
+		}
+		version, err := ParseVersion(release.TagName)
+		if err != nil || version.Compare(currentVersion) < 0 {
+			continue
+		}
+		if !found || version.Compare(latestVersion) > 0 {
+			release.TagName = version.String()
+			latest = release
+			latestVersion = version
+			found = true
+		}
+	}
+	if !found {
+		return Release{}, false, false
+	}
+	if latestVersion.Compare(currentVersion) > 0 {
+		return latest, true, false
+	}
+	if sameReleaseCommit(currentCommit, latest.TargetCommitish) {
+		return Release{}, false, false
+	}
+	if validReleaseCommit(latest.TargetCommitish) && releaseIsNewerThanBuild(latest.PublishedAt, currentBuildTime) {
+		return latest, true, true
+	}
+	return Release{}, false, false
+}
+
+func releaseIsNewerThanBuild(publishedAt, buildTime string) bool {
+	published, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(publishedAt))
+	if err != nil {
+		return false
+	}
+	build, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(buildTime))
+	if err != nil {
+		return false
+	}
+	return published.After(build)
+}
+
+func validReleaseCommit(value string) bool {
+	value = strings.TrimSpace(value)
+	if len(value) < 7 || len(value) > 64 {
+		return false
+	}
+	for _, char := range value {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') && (char < 'A' || char > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func sameReleaseCommit(current, target string) bool {
+	current = strings.ToLower(strings.TrimSpace(current))
+	target = strings.ToLower(strings.TrimSpace(target))
+	if !validReleaseCommit(current) || !validReleaseCommit(target) {
+		return false
+	}
+	shorter := len(current)
+	if len(target) < shorter {
+		shorter = len(target)
+	}
+	if shorter < 7 {
+		return false
+	}
+	return current[:shorter] == target[:shorter]
 }
 
 func SelectNextRelease(current string, releases []Release) (Release, bool) {

@@ -468,6 +468,10 @@ func (c *Coordinator) prepareImage(jobID string) {
 		fail("No next release is available")
 		return
 	}
+	if info.SameVersion && !status.SameVersionRefresh {
+		fail("The host updater is too old to refresh a fixed-version release; update the host updater first")
+		return
+	}
 	c.Mutate(jobID, func(job *Job) {
 		job.CurrentVersion = info.CurrentVersion
 		job.TargetVersion = info.NextVersion
@@ -553,6 +557,10 @@ func (c *Coordinator) prepareOneShot(jobID string) {
 	}
 	if !info.HasUpdate || strings.TrimSpace(info.NextVersion) == "" {
 		fail("No next release is available")
+		return
+	}
+	if info.SameVersion && !status.SameVersionRefresh {
+		fail("The host updater is too old to refresh a fixed-version release; update the host updater first")
 		return
 	}
 	c.Mutate(jobID, func(job *Job) {

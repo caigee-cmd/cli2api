@@ -45,7 +45,7 @@ After setup, releases no longer require shell commands on the host.
 The default update source is `caigee-cmd/cli2api`; set
 `CLI2API_UPDATE_SOURCE=fork` in `deploy/.env` for the personal fork, or override
 the image/repository explicitly. After deployment, the same choice can be
-switched from **System → Updates**; the host updater persists it.
+switched from **System → Updates**; the host updater persists it. Rebuilt releases that keep the public version fixed are detected by their release commit.
 
 1. Save the **administrator key** printed on first start.
 2. Open `http://127.0.0.1:3010`, sign in, and add an account under **Accounts**.

@@ -30,6 +30,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"time":                      time.Now().UTC().Format(time.RFC3339),
 		"version":                   buildinfo.Version,
 		"commit":                    buildinfo.Commit,
+		"build_time":                buildinfo.BuildTime,
 		"maintenance":               s.updater().Maintenance.Load(),
 	})
 }
@@ -39,9 +40,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // reports false once graceful shutdown starts draining.
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	base := map[string]any{
-		"service": "cli2api",
-		"version": buildinfo.Version,
-		"time":    time.Now().UTC().Format(time.RFC3339),
+		"service":    "cli2api",
+		"version":    buildinfo.Version,
+		"commit":     buildinfo.Commit,
+		"build_time": buildinfo.BuildTime,
+		"time":       time.Now().UTC().Format(time.RFC3339),
 	}
 	if s.Draining() {
 		base["ready"] = false

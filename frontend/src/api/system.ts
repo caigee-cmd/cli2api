@@ -16,6 +16,7 @@ export type UpdateAgentStatus = {
   github_repository?: string
   image_repository?: string
   source_configurable?: boolean
+  same_version_refresh?: boolean
 }
 
 export type UpdatePreparationStatus = {
@@ -41,11 +42,13 @@ export type UpdateSourceOption = {
 export type SystemUpdateInfo = {
   current_version: string
   next_version?: string
+  same_version?: boolean
   skipped_versions?: string[]
   rollback_versions?: Array<{
     tag_name: string
     name?: string
     body?: string
+    target_commitish?: string
     published_at?: string
     html_url?: string
   }>
@@ -53,6 +56,7 @@ export type SystemUpdateInfo = {
     tag_name: string
     name?: string
     body?: string
+    target_commitish?: string
     published_at?: string
     html_url?: string
   }>
@@ -69,6 +73,7 @@ export type SystemUpdateInfo = {
     tag_name: string
     name?: string
     body?: string
+    target_commitish?: string
     published_at?: string
     html_url?: string
   }

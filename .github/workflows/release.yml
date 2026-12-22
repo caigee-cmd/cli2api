@@ -183,6 +183,7 @@ jobs:
         env:
           APP_VERSION: ${{ needs.prepare.outputs.tag }}
           APP_COMMIT: ${{ needs.prepare.outputs.sha }}
+          APP_BUILD_TIME: ${{ github.run_started_at }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: ./scripts/build-updater-assets.sh release-assets
       - uses: actions/upload-artifact@v7
@@ -277,6 +278,7 @@ jobs:
           build-args: |
             APP_VERSION=${{ needs.prepare.outputs.tag }}
             APP_COMMIT=${{ needs.prepare.outputs.sha }}
+            APP_BUILD_TIME=${{ github.run_started_at }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

@@ -286,8 +286,9 @@ Managed updates are provisioned by the supported deployment launchers; the
 host updater is required, not an optional feature. `scripts/start.sh` and
 `scripts/start.ps1` start the application, install the platform updater when
 needed, recreate the application once to load its updater connection, and
-verify that the running container can reach it. Re-running a launcher does not
-reinstall or restart an already healthy updater.
+verify that the running container can reach it. Re-running a launcher leaves a
+matching healthy updater alone, but refreshes a reachable daemon whose installed
+binary no longer matches the running application image.
 
 Managed updates default to the canonical `caigee-cmd/cli2api` release and
 GHCR image. Set `CLI2API_UPDATE_SOURCE=fork` in `deploy/.env` to use the
@@ -329,6 +330,12 @@ In **System**, download the latest stable update, then confirm installation.
 Confirmation pauses new API traffic, creates a SQLite snapshot, and replaces
 the container. Active connections may be interrupted; clients should retry.
 Development builds without a semantic version cannot use managed updates.
+
+Fixed-version releases are supported. The updater compares the running build
+commit with the release's commit, so a rebuilt `v0.8.19` can be offered even
+though the displayed version stays unchanged. Apply verifies that the recreated
+container uses the prepared target image, and keeps the old image under a
+separate rollback tag until the health check succeeds.
 
 Updates jump directly to the latest stable release. The console shows skipped
 versions and offers rollback to one of the three previous stable releases.

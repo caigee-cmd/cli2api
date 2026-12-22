@@ -14,6 +14,7 @@ type ReleaseSource interface {
 type Info struct {
 	CurrentVersion     string    `json:"current_version"`
 	NextVersion        string    `json:"next_version,omitempty"`
+	SameVersion        bool      `json:"same_version,omitempty"`
 	SkippedVersions    []string  `json:"skipped_versions,omitempty"`
 	RollbackVersions   []Release `json:"rollback_versions,omitempty"`
 	RecentReleases     []Release `json:"recent_releases,omitempty"`
@@ -29,17 +30,26 @@ type Info struct {
 }
 
 type Checker struct {
-	currentVersion string
-	source         ReleaseSource
-	cacheTTL       time.Duration
-	sourceMu       sync.Mutex
-	mu             sync.Mutex
-	cached         *Info
-	expiresAt      time.Time
+	currentVersion   string
+	currentCommit    string
+	currentBuildTime string
+	source           ReleaseSource
+	cacheTTL         time.Duration
+	sourceMu         sync.Mutex
+	mu               sync.Mutex
+	cached           *Info
+	expiresAt        time.Time
 }
 
-func NewChecker(currentVersion string, source ReleaseSource) *Checker {
-	return &Checker{currentVersion: currentVersion, source: source, cacheTTL: 10 * time.Minute}
+func NewChecker(currentVersion string, source ReleaseSource, metadata ...string) *Checker {
+	commit, buildTime := "", ""
+	if len(metadata) > 0 {
+		commit = strings.TrimSpace(metadata[0])
+	}
+	if len(metadata) > 1 {
+		buildTime = strings.TrimSpace(metadata[1])
+	}
+	return &Checker{currentVersion: currentVersion, currentCommit: commit, currentBuildTime: buildTime, source: source, cacheTTL: 10 * time.Minute}
 }
 
 // SetRepository switches the release source without leaking a cached result
@@ -99,9 +109,10 @@ func (c *Checker) Check(ctx context.Context, force bool) (Info, error) {
 		return Info{}, err
 	}
 	info := Info{CurrentVersion: currentVersion, Managed: true}
-	if next, ok := SelectNextRelease(currentVersion, releases); ok {
+	if next, ok, sameVersion := SelectLatestRelease(currentVersion, c.currentCommit, c.currentBuildTime, releases); ok {
 		info.HasUpdate = true
 		info.NextVersion = next.TagName
+		info.SameVersion = sameVersion
 		info.SkippedVersions = UpgradePath(currentVersion, next.TagName, releases)
 		info.Release = &next
 	}

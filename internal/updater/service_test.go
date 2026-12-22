@@ -115,6 +115,21 @@ func TestServicePreparesImageBeforeApply(t *testing.T) {
 	}
 }
 
+func TestServiceAdvertisesAndAcceptsFixedVersionRefresh(t *testing.T) {
+	service := NewService(Config{}, &stagedApplier{prepareCalled: make(chan struct{}, 1), applyCalled: make(chan struct{}, 1)})
+	status := httptest.NewRecorder()
+	service.Handler().ServeHTTP(status, httptest.NewRequest(http.MethodGet, "/v1/status", nil))
+	if !strings.Contains(status.Body.String(), `"same_version_refresh":true`) {
+		t.Fatalf("status = %s", status.Body.String())
+	}
+	prepareBody := []byte(`{"current_version":"v0.8.19","target_version":"v0.8.19"}`)
+	prepare := httptest.NewRecorder()
+	service.Handler().ServeHTTP(prepare, httptest.NewRequest(http.MethodPost, "/v1/prepare", bytes.NewReader(prepareBody)))
+	if prepare.Code != http.StatusAccepted {
+		t.Fatalf("same-version prepare status = %d body=%s", prepare.Code, prepare.Body.String())
+	}
+}
+
 func TestServiceCancelsPreparedImage(t *testing.T) {
 	service := NewService(Config{}, &stagedApplier{prepareCalled: make(chan struct{}), applyCalled: make(chan struct{})})
 	service.status = control.AgentStatus{ProtocolVersion: control.AgentProtocolVersion, Available: true, StagedUpdate: true, State: "ready_to_apply", JobID: "job-1", CurrentVersion: "v0.2.1", TargetVersion: "v0.2.2"}

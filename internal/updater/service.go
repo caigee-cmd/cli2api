@@ -173,6 +173,7 @@ func withSourceInfo(status control.AgentStatus, source string) control.AgentStat
 	status.GitHubRepository = info.GitHubRepository
 	status.ImageRepository = info.ImageRepository
 	status.SourceConfigurable = true
+	status.SameVersionRefresh = true
 	return status
 }
 
@@ -486,8 +487,8 @@ func validateApplyRequest(request ApplyRequest) error {
 		return fmt.Errorf("invalid current version")
 	}
 	target, err := control.ParseVersion(request.TargetVersion)
-	if err != nil || target.Compare(current) == 0 {
-		return fmt.Errorf("target version must be a different stable release")
+	if err != nil || target.Compare(current) < 0 {
+		return fmt.Errorf("target version must be current or newer")
 	}
 	clean := path.Clean(request.BackupPath)
 	if clean != request.BackupPath || path.Dir(clean) != "/data/backups" || !backupNamePattern.MatchString(path.Base(clean)) {
@@ -502,8 +503,8 @@ func validatePrepareRequest(request control.PrepareRequest) error {
 		return fmt.Errorf("invalid current version")
 	}
 	target, err := control.ParseVersion(request.TargetVersion)
-	if err != nil || target.Compare(current) <= 0 {
-		return fmt.Errorf("target version must be a newer stable release")
+	if err != nil || target.Compare(current) < 0 {
+		return fmt.Errorf("target version must be current or newer")
 	}
 	return nil
 }
