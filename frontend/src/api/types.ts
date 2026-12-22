@@ -224,6 +224,7 @@ export type Overview = {
     last_checkin_synced_at?: string
     checkin_auto_time?: string
     quota?: AccountQuota
+    quota_supported?: boolean
     overage_writable?: boolean
     created_at?: string
     updated_at?: string

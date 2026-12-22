@@ -45,9 +45,10 @@ func (m *Manager) fetchProviderQuota(ctx context.Context, accountID string, prob
 	m.clearRecoveredQuotaCooldown(ctx, accountID, info)
 }
 
-// fetchProviderQuotaErr is fetchProviderQuota but surfaces a quota-probe
-// failure (and an empty/unknown snapshot) so a manual "refresh credits" can
-// report that the number could not be refreshed. A quota outage still never
+// fetchProviderQuotaErr is fetchProviderQuota but surfaces a genuine
+// quota-probe failure so a manual "refresh credits" can report that the number
+// could not be refreshed. An empty/unknown snapshot is a clean no-op because
+// some providers have no quota endpoint at all. A quota outage still never
 // flips readiness in persistQuota.
 func (m *Manager) fetchProviderQuotaErr(ctx context.Context, accountID string, prober providers.AccountProber) error {
 	_, err := m.fetchProviderQuotaSnapshot(ctx, accountID, prober, true)
@@ -72,7 +73,10 @@ func (m *Manager) fetchProviderQuotaSnapshot(ctx context.Context, accountID stri
 		return nil, &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: %w", accountID, err)}
 	}
 	if info == nil || !quotaInfoHasWindows(info) {
-		return nil, &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: empty response", accountID)}
+		// Several providers deliberately have no quota endpoint, while others
+		// return an unknown shape for a region without a usage route. That is
+		// "nothing to display", not an account failure or a fake zero balance.
+		return nil, nil
 	}
 	quota := quotaSnapshotFromInfo(info)
 	if publish && info.ProviderID == "kiro" {

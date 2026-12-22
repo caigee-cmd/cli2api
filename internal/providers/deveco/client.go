@@ -298,6 +298,8 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 	return nil, nil
 }
 
+func (c *Client) QuotaSupported() bool { return false }
+
 // readLimited reads at most n bytes from r.
 func readLimited(r io.Reader, n int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(r, n))

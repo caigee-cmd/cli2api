@@ -253,6 +253,7 @@ func (m *Manager) AccountView(ctx context.Context, id string) (AccountView, erro
 	}
 	view := AccountView{Account: account, Quota: account.Quota}
 	fillAccountProxyView(&view, account)
+	m.markQuotaSupported(&view)
 	now := time.Now()
 	if item, ok := m.pool.ByID(account.ID); ok {
 		view.Ready = (item.Ready == nil || *item.Ready) && accountScheduleOpen(account, now)
@@ -297,6 +298,7 @@ func (m *Manager) Accounts(ctx context.Context) ([]AccountView, error) {
 	for _, account := range stored {
 		view := AccountView{Account: account, Quota: account.Quota}
 		fillAccountProxyView(&view, account)
+		m.markQuotaSupported(&view)
 		if slot, ok := poolIndex[account.ID]; ok {
 			view.Ready = (slot.Ready == nil || *slot.Ready) && accountScheduleOpen(account, now)
 			view.Hot = slot.Hot != nil && *slot.Hot
@@ -349,6 +351,21 @@ func (m *Manager) ClearCooldown(_ context.Context, id, model string) error {
 		return fmt.Errorf("account %s is not running", id)
 	}
 	return nil
+}
+
+// markQuotaSupported publishes a provider's native quota capability. A nil
+// value means unknown; false is reserved for adapters that explicitly have no
+// quota endpoint, so the console can show an honest unavailable state.
+func (m *Manager) markQuotaSupported(view *AccountView) {
+	if view == nil || m == nil || m.providers == nil {
+		return
+	}
+	adapter, ok := m.providers.Get(view.Provider)
+	if !ok || adapter.Prober == nil {
+		return
+	}
+	supported := providers.QuotaSupported(adapter.Prober)
+	view.QuotaSupported = &supported
 }
 
 // markOverageWritableLite sets OverageWritable from AuthType alone. Safe for

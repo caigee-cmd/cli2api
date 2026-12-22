@@ -393,6 +393,24 @@ type AccountProber interface {
 	Quota(ctx context.Context, accountID string) (*QuotaInfo, error)
 }
 
+// AccountQuotaCapability is implemented by adapters that can prove whether a
+// provider has a real quota/balance surface. Adapters that omit it are treated
+// as quota-capable; a nil Quota response still means "unknown", never a fake
+// zero balance.
+type AccountQuotaCapability interface {
+	QuotaSupported() bool
+}
+
+func QuotaSupported(prober AccountProber) bool {
+	if prober == nil {
+		return false
+	}
+	if capability, ok := prober.(AccountQuotaCapability); ok {
+		return capability.QuotaSupported()
+	}
+	return true
+}
+
 // Error is the in-process adapter error the executor classifies for
 // cooldown and failover. Kind must be an accounts taxonomy value.
 type Error struct {

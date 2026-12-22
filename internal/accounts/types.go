@@ -222,6 +222,10 @@ type AccountView struct {
 	// ModelCooldownSources maps an active model id onto upstream|gateway.
 	ModelCooldownSources map[string]string `json:"model_cooldown_sources,omitempty"`
 	Quota                *QuotaSnapshot    `json:"quota,omitempty"`
+	// QuotaSupported is false only when the provider adapter proves that no
+	// quota endpoint exists. Nil means the capability is unknown, so the UI
+	// must not turn missing data into a fake zero balance.
+	QuotaSupported *bool `json:"quota_supported,omitempty"`
 	// OverageWritable is set for Kiro. False means this login cannot name a
 	// profile, so the console keeps the switch disabled. Nil means the
 	// provider has no overage switch.

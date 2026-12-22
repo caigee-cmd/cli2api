@@ -44,4 +44,7 @@ func TestQuotaIsNil(t *testing.T) {
 	if quota != nil || err != nil {
 		t.Fatalf("quota = %v, %v", quota, err)
 	}
+	if client.QuotaSupported() {
+		t.Fatal("DevEco must advertise that it has no quota endpoint")
+	}
 }

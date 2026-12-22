@@ -109,7 +109,10 @@ type Props = {
   overageWritable?: boolean
 }
 
-function quotaPlaceholder(state: ReturnType<typeof accountState>, provider: string, region: string, t: Translate) {
+function quotaPlaceholder(state: ReturnType<typeof accountState>, provider: string, region: string, quotaSupported: boolean | undefined, t: Translate) {
+  // Never keep a ready provider on a perpetual "loading" state when its
+  // adapter explicitly has no quota endpoint. The backend owns this capability.
+  if (quotaSupported === false) return t('quotaUnsupported')
   // Zen has no public usage endpoint. A ready card must not sit on "loading".
   if (provider === 'opencode' && region === 'zen') return t('quotaUnavailable')
   if (state === 'hot' || state === 'ready' || state === 'loading' || state === 'starting') return t('quotaLoading')
@@ -474,7 +477,7 @@ export function AccountCard({
             exceededLabel={t('quotaExceeded')}
             provider={account.provider}
           />
-        ) : <span className="text-caption text-foreground/65">{quotaPlaceholder(state, account.provider || '', region, t)}</span>}
+        ) : <span className="text-caption text-foreground/65">{quotaPlaceholder(state, account.provider || '', region, account.quota_supported, t)}</span>}
 
         {account.provider === 'kiro' && onPullOverage && onToggleOverage ? (
           <KiroOverageRow

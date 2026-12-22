@@ -110,13 +110,14 @@ func (m *Manager) refreshDetached(ctx context.Context, account Account, forceQuo
 	// Quota is fetched after readiness so an upstream quota outage never flips
 	// routing state. A manual "refresh credits" (forceQuota) must complete
 	// before returning so the console row carries the fresh number.
-	if forceQuota {
+	quotaSupported := providers.QuotaSupported(adapter.Prober)
+	if forceQuota && quotaSupported {
 		quotaCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		if qerr := m.fetchProviderQuotaErr(quotaCtx, account.ID, adapter.Prober); qerr != nil {
 			return qerr
 		}
-	} else {
+	} else if !forceQuota && quotaSupported {
 		m.goBackground(func() {
 			quotaCtx, cancel := context.WithTimeout(m.runCtx, 5*time.Second)
 			defer cancel()
@@ -284,13 +285,14 @@ func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bo
 	// complete before returning, so the console row it replaces carries the
 	// fresh number; the background/manual-list path stays async to keep latency
 	// off the list endpoint.
-	if forceQuota {
+	quotaSupported := providers.QuotaSupported(adapter.Prober)
+	if forceQuota && quotaSupported {
 		quotaCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		if qerr := m.fetchProviderQuotaErr(quotaCtx, item.ID, adapter.Prober); qerr != nil {
 			return qerr
 		}
-	} else {
+	} else if !forceQuota && quotaSupported {
 		m.goBackground(func() {
 			quotaCtx, cancel := context.WithTimeout(m.runCtx, 5*time.Second)
 			defer cancel()

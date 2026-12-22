@@ -162,6 +162,8 @@ func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaI
 	return nil, nil
 }
 
+func (c *Client) QuotaSupported() bool { return false }
+
 // Models returns the static CPA GetMetaModels table.
 func (c *Client) Models(ctx context.Context, accountID string) ([]providers.ModelInfo, error) {
 	_ = accountID
