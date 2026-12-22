@@ -281,6 +281,14 @@ WorkBuddy global 不支持签到，但账号会保存默认 `WorkBuddyCheckinTim
 
 验证：`TestProviderSettingsSeedMissingSkipsUnsupportedCheckinTime` 覆盖 global 跳过与 CN 保留，control 定向测试通过。
 
+### 2.33 模型剔除日志被误读为终止错误（可观测性，已修复）
+
+WorkBuddy global 会先广告 `DeepSeek-V4.1-Flash`，实际聊天接口返回 `11102 service info not found`；执行器正确地把该模型从账号剔除并继续下一个成员，但日志文案仍以 `model route account failure` 开头，容易被当成整次请求失败。
+
+修复：改为 `model route account unavailable`，明确这是单账号/单模型的失败转移决策；模型负缓存、请求级 failover 和最终错误分类保持不变。
+
+验证：既有 `TestAggregateStreamFailsOverWorkBuddyModelUnavailable` 覆盖 11102 剔除、跨成员成功和 attempt 状态；本次修改后的全量 Go 测试与 CI 通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

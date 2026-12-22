@@ -1081,7 +1081,10 @@ func (e ChatExecutor) handleModelAvailabilityFailure(requestID, source, accountI
 		e.Pool.HoldModel(accountID, model, modelUnavailableHoldoff)
 		action = "evict_model"
 	}
-	log.Printf("model route account failure request_id=%q source=%q account=%q provider=%q region=%q model=%q kind=%q code=%q status=%d action=%q message=%q account_state=%s",
+	// This is a routing decision, not a terminal request error: the request
+	// continues on the next account/member. Keep the line actionable without
+	// making a successful failover look like a gateway failure in the console.
+	log.Printf("model route account unavailable request_id=%q source=%q account=%q provider=%q region=%q model=%q kind=%q code=%q status=%d action=%q message=%q account_state=%s",
 		requestID, source, accountID, item.Provider, item.Region, model, classified.Kind, classified.Code,
 		classified.Status, action, truncateLogValue(classified.Message, 300), modelRouteAccountSummary(item, model, nil))
 }
