@@ -23,13 +23,15 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Request log attempts now show the actual upstream route model and error code, so aggregation members and failovers are directly inspectable.
-- The System update panel shows the running version as the latest version when the selected source has no newer release.
+- Managed updates now recognise a rebuilt fixed-version release by its release commit, install it safely with image-identity verification, and keep rollback images distinct even when the version string is unchanged.
+- Launchers refresh an outdated host updater from the running application image instead of treating a reachable but stale daemon as fully installed.
+- Default retry budgets now exhaust the eligible account set; the route wall-clock remains the hard safety bound.
 
 ### 中文
 
-- 请求日志的每次尝试现在会显示真实上游路由模型和错误码，便于直接核对聚合成员与故障切换。
-- 所选更新源没有更新版本时，System 更新面板会把当前运行版本显示为最新版本。
+- 托管更新现在会按发布提交识别固定版本的重构发布；即使版本号不变，也会校验镜像身份后安全安装，并为回滚保留独立镜像。
+- 启动脚本会从当前应用镜像刷新过旧的宿主机更新器，不再把“能连通但已过期”的守护进程误判为安装完成。
+- 默认故障重试会走完所有可用账号，仍由整条路由的墙钟上限负责保护请求时长。
 
 ## 0.8.18 - 2026-12-16
 
