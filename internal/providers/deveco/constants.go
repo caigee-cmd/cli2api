@@ -17,6 +17,9 @@ const (
 	exitQueuePath = "/sse/codeGenie/exitSessionQueue"
 	// modelConfigPath reads the dynamic model catalog.
 	modelConfigPath = "/codeGenie/modelConfig"
+	// usageQuotaPath reads the account-level shared token pool. DevEco exposes
+	// hourly, weekly and monthly windows through the same endpoint.
+	usageQuotaPath = "/sse/codeGenie/queryUsageQuota"
 
 	// Login endpoints (same host).
 	authApplyPath     = "/console/DevEcoIDE/apply"

@@ -279,9 +279,8 @@ func (c *Client) saveCredential(ctx context.Context, accountID string, credentia
 	return c.store.SaveCredentialPayload(ctx, accountID, CredentialFormat, encoded)
 }
 
-// Probe reports whether the stored credential is usable. There is no quota
-// endpoint for DevEco, so Probe only looks at credential readiness: a missing
-// pair is reported through LastError, a usable pair is Ready+Hot.
+// Probe reports whether the stored credential is usable. Quota is a separate
+// read-only upstream call; a quota outage never changes credential readiness.
 func (c *Client) Probe(ctx context.Context, accountID string) (providers.AccountHealth, error) {
 	credential, err := c.credential(ctx, accountID)
 	if err != nil {
@@ -292,13 +291,6 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 	}
 	return providers.AccountHealth{Ready: true, Hot: true, UID: credential.UserID}, nil
 }
-
-// Quota is not available for DevEco: there is no balance endpoint.
-func (c *Client) Quota(ctx context.Context, accountID string) (*providers.QuotaInfo, error) {
-	return nil, nil
-}
-
-func (c *Client) QuotaSupported() bool { return false }
 
 // readLimited reads at most n bytes from r.
 func readLimited(r io.Reader, n int64) ([]byte, error) {
