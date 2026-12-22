@@ -20,7 +20,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=frontend /web/dist/ ./internal/webui/static/
-RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags "-s -w -X github.com/caigee-cmd/cli2api/internal/buildinfo.Version=${APP_VERSION} -X github.com/caigee-cmd/cli2api/internal/buildinfo.Commit=${APP_COMMIT} -X github.com/caigee-cmd/cli2api/internal/buildinfo.BuildTime=${APP_BUILD_TIME}" -o /out/qoder-api-proxy ./cmd/server \
+RUN case "${APP_BUILD_TIME}" in ""|unknown) APP_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" ;; esac; \
+  CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags "-s -w -X github.com/caigee-cmd/cli2api/internal/buildinfo.Version=${APP_VERSION} -X github.com/caigee-cmd/cli2api/internal/buildinfo.Commit=${APP_COMMIT} -X github.com/caigee-cmd/cli2api/internal/buildinfo.BuildTime=${APP_BUILD_TIME}" -o /out/qoder-api-proxy ./cmd/server \
   && CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags "-s -w -X github.com/caigee-cmd/cli2api/internal/buildinfo.Version=${APP_VERSION} -X github.com/caigee-cmd/cli2api/internal/buildinfo.Commit=${APP_COMMIT} -X github.com/caigee-cmd/cli2api/internal/buildinfo.BuildTime=${APP_BUILD_TIME}" -o /out/cli2api-updater ./cmd/updater
 
 # ---- extract only the pinned CLI JS bundles (drop npm package trees from runtime) ----

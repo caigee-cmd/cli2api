@@ -6,6 +6,7 @@ OUTPUT_DIR="${1:-${ROOT_DIR}/dist/updater}"
 APP_VERSION="${APP_VERSION:-${RELEASE_TAG:-dev}}"
 APP_COMMIT="${APP_COMMIT:-unknown}"
 APP_BUILD_TIME="${APP_BUILD_TIME:-unknown}"
+case "${APP_BUILD_TIME}" in ""|unknown) APP_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" ;; esac
 LDFLAGS="-s -w -X github.com/caigee-cmd/cli2api/internal/buildinfo.Version=${APP_VERSION} -X github.com/caigee-cmd/cli2api/internal/buildinfo.Commit=${APP_COMMIT} -X github.com/caigee-cmd/cli2api/internal/buildinfo.BuildTime=${APP_BUILD_TIME}"
 
 mkdir -p "${OUTPUT_DIR}"
