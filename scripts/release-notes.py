@@ -15,6 +15,7 @@ H3_RE = re.compile(r"^###\s+(.+?)\s*$")
 BULLET_RE = re.compile(r"^[-*]\s+\S")
 VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+)(?:\s+-\s+\d{4}-\d{2}-\d{2})?$", re.IGNORECASE)
 FRAGMENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\.md$")
+BUILD_MARKER_RE = re.compile(r"^[ \t]*<!--\s*cli2api-build-(?:sha|time):.*?-->[ \t]*\r?\n?", re.MULTILINE)
 
 LANG_ALIASES = {
     "english": "English",
@@ -160,6 +161,10 @@ def render_notes(notes: dict[str, str]) -> str:
 
 
 def parse_rendered_notes(text: str) -> dict[str, str]:
+    # Release workflow appends private build metadata after the bilingual
+    # notes. It is part of the GitHub Release body so the updater can detect a
+    # fixed-version rebuild, but it must never leak into CHANGELOG.md.
+    text = BUILD_MARKER_RE.sub("", text)
     blocks = {
         LANG_ALIASES.get(title.strip().lower(), title): "\n".join(body).strip()
         for title, body in parse_h2(text)
@@ -487,6 +492,14 @@ Published user-facing notes.
         assert consume(changelog, unreleased, "0.1.1", "2026-08-24", notes, ["host-updater.md"]) is False
 
     with _temp_tree() as (root, changelog, unreleased):
+        changelog.write_text(sample_archive, encoding="utf-8")
+        marked = notes + "\n<!-- cli2api-build-sha: " + "a" * 40 + " -->\n<!-- cli2api-build-time: 2026-08-24T01:02:03Z -->\n"
+        assert consume(changelog, unreleased, "0.1.1", "2026-08-24", marked, []) is True
+        archived = changelog.read_text(encoding="utf-8")
+        assert "cli2api-build-" not in archived
+        assert "- Add host updater" in archived
+
+    with _temp_tree() as (root, changelog, unreleased):
         # A rerun/re-tag publishes a different body for a version whose section
         # an earlier archive run already wrote. The archive job must update the
         # section from the published release body, not fail after the tag.
@@ -527,6 +540,14 @@ Published user-facing notes.
         assert not (unreleased / "host-updater.md").exists()
         # A second identical run is a no-op.
         assert consume(changelog, unreleased, "0.1.1", "2026-08-24", notes, ["host-updater.md"]) is False
+
+    with _temp_tree() as (root, changelog, unreleased):
+        changelog.write_text(sample_archive, encoding="utf-8")
+        marked = notes + "\n<!-- cli2api-build-sha: " + "a" * 40 + " -->\n<!-- cli2api-build-time: 2026-08-24T01:02:03Z -->\n"
+        assert consume(changelog, unreleased, "0.1.1", "2026-08-24", marked, []) is True
+        archived = changelog.read_text(encoding="utf-8")
+        assert "cli2api-build-" not in archived
+        assert "- Add host updater" in archived
 
     with _temp_tree() as (root, changelog, unreleased):
         changelog.write_text(sample_archive, encoding="utf-8")

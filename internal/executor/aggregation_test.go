@@ -1,10 +1,12 @@
 package executor
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 func aggTestPool() *Pool {
@@ -112,6 +114,36 @@ func TestAggregateCooldownIsScopedToResolvedModel(t *testing.T) {
 	}
 }
 
+func TestAggregateResolverSkipsCoolingMemberOnSameAccount(t *testing.T) {
+	plan := aggPlan(
+		accounts.AggregationMember{Provider: "qoder", Model: "model-a", Priority: 0},
+		accounts.AggregationMember{Provider: "qoder", Model: "model-b", Priority: 1},
+	)
+	item := Item{
+		ID: "qoder", Provider: "qoder", Models: []string{"model-a", "model-b"},
+		ModelDownUntil: map[string]time.Time{"model-a": time.Now().Add(time.Hour)},
+	}
+	if got := plan.resolver()(item); got != "model-b" {
+		t.Fatalf("resolver picked cooling member %q, want model-b", got)
+	}
+}
+
+func TestAggregateFailoverKeepsAccountWithAnotherLiveMember(t *testing.T) {
+	p := NewPool([]string{"http://qoder:3020"}, []string{"qoder"})
+	p.items[0].Provider = "qoder"
+	p.MergeModels("qoder", []string{"model-a", "model-b"})
+	plan := aggPlan(
+		accounts.AggregationMember{Provider: "qoder", Model: "model-a", Priority: 0},
+		accounts.AggregationMember{Provider: "qoder", Model: "model-b", Priority: 1},
+	)
+	p.MarkClassified("qoder", Classified{Kind: KindModelNotAvailable, Model: "model-a", Cooldown: time.Hour})
+	loop := routeLoop{plan: plan, resolver: plan.resolver(), excluded: map[string]struct{}{}}
+	loop.failover(ChatExecutor{Pool: p}, Item{ID: "qoder", Provider: "qoder"})
+	if _, excluded := loop.excluded["qoder"]; excluded {
+		t.Fatal("account was excluded although another member is still live")
+	}
+}
+
 func TestAggregateResolverDoesNotMutateItem(t *testing.T) {
 	p := aggTestPool()
 	plan := aggPlan(accounts.AggregationMember{Provider: "qoder", Model: "model-a", Priority: 0})
@@ -139,5 +171,99 @@ func TestAggregateResolverIsBoundedForManyProviders(t *testing.T) {
 	// stays allocation-free and O(1) through the byProvider index.
 	if len(plan.byProvider["qoder"]) != 200 {
 		t.Fatalf("index size = %d", len(plan.byProvider["qoder"]))
+	}
+}
+
+func TestAggregateSameAccountTriesSecondMemberWithinBudget(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "qoder", Provider: "qoder", Region: "global", Models: []string{"model-a", "model-b"}})
+	p.SetAggregationStrategyOverride(true)
+	plan := NewAggregatePlan(accounts.Aggregation{
+		ID: "my-model", Strategy: accounts.AggregationPriority, AllowFallbacks: true,
+		Members: []accounts.AggregationMember{
+			{Provider: "qoder", Model: "model-a", Priority: 0},
+			{Provider: "qoder", Model: "model-b", Priority: 1},
+		},
+	})
+	e := ChatExecutor{Pool: p}
+	loop := e.newRouteLoop(WithAggregatePlan(context.Background(), plan), "", "", translate.ChatRequest{Model: "my-model"})
+	if loop.attempts != 2 {
+		t.Fatalf("attempts = %d, want 2 member attempts on one account", loop.attempts)
+	}
+	req := translate.ChatRequest{Model: "my-model"}
+	first, _, err := loop.pickNext(e, "my-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loop.attemptModel(first, req); got != "model-a" {
+		t.Fatalf("first model = %q, want model-a", got)
+	}
+	// Simulate a failover-classified error without writing a cooldown; the
+	// per-request attempted set alone must prevent retrying model-a.
+	loop.failover(e, first)
+	if _, excluded := loop.excluded["qoder"]; excluded {
+		t.Fatal("account was excluded although model-b is still available")
+	}
+	second, _, err := loop.pickNext(e, "my-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loop.attemptModel(second, req); got != "model-b" {
+		t.Fatalf("second model = %q, want model-b", got)
+	}
+}
+
+func TestAggregatePriorityFailureUsesAttemptedMemberTier(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "qoder", Provider: "qoder", Region: "global", Models: []string{"model-a", "model-b"}})
+	p.SetAggregationStrategyOverride(true)
+	plan := NewAggregatePlan(accounts.Aggregation{
+		ID: "my-model", Strategy: accounts.AggregationPriority, AllowFallbacks: true, MaxAttempts: 1,
+		Members: []accounts.AggregationMember{
+			{Provider: "qoder", Model: "model-a", Priority: 0},
+			{Provider: "qoder", Model: "model-b", Priority: 1},
+		},
+	})
+	e := ChatExecutor{Pool: p}
+	loop := e.newRouteLoop(WithAggregatePlan(context.Background(), plan), "", "", translate.ChatRequest{Model: "my-model"})
+	first, _, err := loop.pickNext(e, "my-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.MarkClassified("qoder", Classified{Kind: KindRateLimit, Model: "model-a", Cooldown: time.Hour, Source: CooldownSourceUpstream})
+	loop.failover(e, first)
+	if loop.tierAttempts[0] != 1 || loop.tierAttempts[1] != 0 {
+		t.Fatalf("tier attempts = %v, want failure charged to tier 0", loop.tierAttempts)
+	}
+	if _, excluded := loop.excluded["qoder"]; excluded {
+		t.Fatal("failed tier excluded the account before its lower-tier member could run")
+	}
+	second, _, err := loop.pickNext(e, "my-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loop.attemptModel(second, translate.ChatRequest{Model: "my-model"}); got != "model-b" {
+		t.Fatalf("second model = %q, want model-b", got)
+	}
+}
+
+func TestAggregateResolverAtUsesFixedTimeSnapshot(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	plan := NewAggregatePlan(accounts.Aggregation{
+		ID: "my-model", Strategy: accounts.AggregationPriority, AllowFallbacks: true,
+		Members: []accounts.AggregationMember{
+			{Provider: "qoder", Model: "model-a", Priority: 0},
+			{Provider: "qoder", Model: "model-b", Priority: 1},
+		},
+	})
+	item := Item{
+		ID: "qoder", Provider: "qoder", Region: "global", Models: []string{"model-a", "model-b"},
+		ModelDownUntil: map[string]time.Time{"model-a": now.Add(time.Minute)},
+	}
+	if got := plan.resolverAt(now, nil)(item); got != "model-b" {
+		t.Fatalf("resolver at fixed cooling time = %q, want model-b", got)
+	}
+	if got := plan.resolverAt(now.Add(2*time.Minute), nil)(item); got != "model-a" {
+		t.Fatalf("resolver after cooldown = %q, want model-a", got)
 	}
 }

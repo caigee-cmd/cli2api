@@ -174,3 +174,33 @@ func TestRunPrepareSurfacesInternalTimeout(t *testing.T) {
 		t.Fatalf("status after prepare timeout = %+v", status)
 	}
 }
+
+type nilAfterTimeoutPreparer struct{}
+
+func (nilAfterTimeoutPreparer) Prepare(ctx context.Context, _ string, _ control.PrepareRequest, _ func(string)) error {
+	<-ctx.Done()
+	return nil
+}
+
+func (nilAfterTimeoutPreparer) Apply(context.Context, string, ApplyRequest, func(string)) (bool, error) {
+	return false, nil
+}
+
+func TestRunPrepareCannotBecomeReadyAfterDeadline(t *testing.T) {
+	service := NewService(Config{}, nilAfterTimeoutPreparer{})
+	service.status = control.AgentStatus{
+		Available: true, StagedUpdate: true, JobID: "job-nil-timeout", State: "preparing",
+		CurrentVersion: "v0.8.19", TargetVersion: "v0.8.19",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	service.runPrepare(ctx, nilAfterTimeoutPreparer{}, "job-nil-timeout", control.PrepareRequest{
+		CurrentVersion: "v0.8.19", TargetVersion: "v0.8.19",
+	})
+	service.mu.Lock()
+	status := service.status
+	service.mu.Unlock()
+	if status.State != "failed" || !strings.Contains(strings.ToLower(status.Error), "timed out") {
+		t.Fatalf("status after nil prepare timeout = %+v", status)
+	}
+}

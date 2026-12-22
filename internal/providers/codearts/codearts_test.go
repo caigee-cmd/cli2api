@@ -745,7 +745,9 @@ func TestProbeAndCheckin(t *testing.T) {
 			_, _ = io.WriteString(w, `{"user_id":"probe-user","user_name":"probe","domain_id":"probe-domain"}`)
 		case creditDeliveryPath:
 			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[{"campaignId":1,"title":"Daily","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","benefitAmount":100,"pendingTotalAmount":100,"extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}]}}`)
-		case creditClaimPath, creditConfirmPath:
+		case creditClaimPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":"benefit-1","benefitAmount":100}}`)
+		case creditConfirmPath:
 			_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
 		default:
 			http.NotFound(w, r)
@@ -871,7 +873,7 @@ func TestCheckinClaimsOnlyAutomaticCampaigns(t *testing.T) {
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			claimBodies = append(claimBodies, body)
-			_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":"benefit-daily","benefitAmount":100}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1047,6 +1049,133 @@ func TestCheckinConfirmsBenefitWhenClaimReturnsID(t *testing.T) {
 	}
 }
 
+func TestCheckinNewUserOnlyIsNotDailySuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case creditDeliveryPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[
+				{"campaignId":4,"type":"NEW_USER_REGISTER","title":"New user","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","benefitAmount":100,"extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}
+			]}}`)
+		case creditClaimPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":"new-user-benefit","benefitAmount":100}}`)
+		case creditConfirmPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+	result, err := client.Checkin(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "skipped" || result.RewardCredits != 100 {
+		t.Fatalf("new-user reward must not be reported as daily success: %+v", result)
+	}
+}
+
+func TestCheckinStatusClaimableNewUserDoesNotMakeDailyPending(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != creditDeliveryPath {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"code":0,"data":{"items":[
+			{"campaignId":1,"type":"USER_LOGIN","title":"Daily","status":"CONFIRMED","claimable":false,"benefitUnit":"CREDIT","extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}},
+			{"campaignId":4,"type":"NEW_USER_REGISTER","title":"New user","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}
+		]}}`)
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+	result, err := client.CheckinStatus(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "already" {
+		t.Fatalf("claimable new-user reward changed daily status: %+v", result)
+	}
+}
+
+func TestCheckinConfirmFailureIsNotSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case creditDeliveryPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[
+				{"campaignId":1,"type":"USER_LOGIN","title":"Daily","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","benefitAmount":100,"extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}
+			]}}`)
+		case creditClaimPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":42,"benefitAmount":100}}`)
+		case creditConfirmPath:
+			http.Error(w, "confirm unavailable", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+	result, err := client.Checkin(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "error" || result.RewardCredits != 0 || !strings.Contains(result.Message, "confirmation failed") {
+		t.Fatalf("confirm failure was reported as success: %+v", result)
+	}
+}
+
+func TestCheckinConfirmBenefitNotFoundIsNotSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case creditDeliveryPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[
+				{"campaignId":1,"type":"USER_LOGIN","title":"Daily","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","benefitAmount":100,"extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}
+			]}}`)
+		case creditClaimPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":42,"benefitAmount":100}}`)
+		case creditConfirmPath:
+			http.Error(w, "benefit not found", http.StatusNotFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+	result, err := client.Checkin(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "error" || result.RewardCredits != 0 || !strings.Contains(result.Message, "confirmation failed") {
+		t.Fatalf("missing benefit was reported as success: %+v", result)
+	}
+}
+func TestCheckinClaimedEmptyResponseDoesNotInventReward(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case creditDeliveryPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[
+				{"campaignId":1,"type":"USER_LOGIN","title":"Daily","status":"CLAIMED","claimable":false,"benefitUnit":"CREDIT","benefitAmount":100,"extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}
+			]}}`)
+		case creditClaimPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+	result, err := client.Checkin(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "already" || result.RewardCredits != 0 {
+		t.Fatalf("claimed row invented a new reward: %+v", result)
+	}
+}
 func TestImporterAndClassifier(t *testing.T) {
 	credential, _ := testCredential().Encode()
 	imported, err := PrepareImport(credential)

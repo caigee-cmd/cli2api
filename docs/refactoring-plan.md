@@ -6,7 +6,7 @@ status: current
 read-when: 继续处理本轮审计遗留项、或决定下一批改动顺序时
 summary: 按证据与性价比排序的改造清单；每项给出根因、方案、涉及模块、收益、风险、验证与完成标准。
 related: [docs/audit-report.md, docs/ARCHITECTURE_TARGET.md, docs/REFACTORING.md]
-last-updated: 2026-12-21
+last-updated: 2026-12-22
 ---
 
 # 改造计划（审计后续）
@@ -42,6 +42,15 @@ last-updated: 2026-12-21
 | R22 | aggregation-only grant 逻辑路由一致 | 正确性 | 已完成 |
 | R23 | WorkBuddy 11102 跨供应商 failover | 正确性 | 已完成 |
 | R24 | 控制台密钥暴力尝试限流 | 安全 | 已完成 |
+| R25 | 自定义中转 GROUP_CLOSED 目录错误 | 可观测/路由 | 已完成 |
+| R26 | 无凭证认证 fail-closed | 安全 | 已完成 |
+| R27 | 目录刷新退避与启动去重 | 可靠性 | 已完成 |
+| R28 | 自适应调度利用临期积分 | 调度 | 已完成 |
+| R29 | 聚合成员身份与同账号多成员故障切换 | 路由正确性 | 本地完成 |
+| R30 | 免费模型额度豁免与保守零价解析 | 路由正确性 | 本地完成 |
+| R31 | 签到真实状态与积分缓存刷新 | 签到正确性 | 本地完成 |
+| R32 | 目录刷新合并与固定版本更新安全 | 可靠性与更新 | 本地完成 |
+| R33 | 固定版本发布标记与回滚能力协商 | 发布/更新 | 本地完成 |
 
 ---
 
@@ -263,6 +272,40 @@ last-updated: 2026-12-21
 - **验证**：`TestAdaptiveQuotaBoostUsesFreshExpiringCredits`、`TestAdaptiveQuotaBoostIgnoresUnknownOrFreeCredits`、`TestAdaptiveScoreWithQuotaBoostIsAdditive` 与 core route/executor 测试。
 - **完成标准**：临期积分账号在健康可用时获得合理流量，基础权重、故障 failover、配额过滤和无关账号权重保持原有语义。
 
+## R29 聚合成员身份与同账号多成员故障切换（本地完成）
+
+- **问题**：聚合成员归一化会误改组织级模型名，空 provider 会被默认成 Qoder；同一账号暴露多个成员时，旧重试预算按账号计数且失败后重解析成员，可能把失败记到另一个优先级并阻止剩余成员。
+- **方案**：先保留原始 provider/region 解析模型前缀，再规范化 family/region；拒绝空 provider；按具体 `(account, member)` 对计算尝试预算，记录请求内已尝试成员，并在派发前快照实际成员、优先级和模型。
+- **验证**：`internal/accounts` 身份归一化测试、`TestAggregateSameAccountTriesSecondMemberWithinBudget`、`TestAggregatePriorityFailureUsesAttemptedMemberTier`、`TestAggregateChatFailsOverAcrossMembersOnOneAccount`。
+- **完成标准**：跨供应商/跨区域/同账号多成员均可按策略故障切换，失败优先级不漂移，空 provider 不再静默落到 Qoder。
+
+## R30 免费模型额度豁免与保守零价解析（本地完成）
+
+- **问题**：账号配额耗尽或处于账号级 quota 冷却时，已确认零价模型也会被一并过滤；反过来，负价格或显式正价字段可能被误判为免费。
+- **方案**：以目录确认的 `FreeModels` 作为唯一免费豁免依据，仅 quota 冷却允许免费模型绕过，认证/网关/模型级冷却仍阻断；Qoder、QwenWork、Trae 只把权威零价字段解析为免费，缺失或未知不猜测。
+- **验证**：`free_model_quota_test.go`、Qoder/QwenWork/Trae 目录测试，以及全量 executor 测试。
+- **完成标准**：付费模型不泄漏到额度冷却账号，确认免费模型仍可请求，未知定价保持保守。
+
+## R31 签到真实状态与积分缓存刷新（本地完成）
+
+- **问题**：CodeArts 确认失败/404 可能被报成成功；WorkBuddy 缺少 `today_checked_in` 会被当成未签到；签到成功后旧余额缓存和无关冷却可能被错误清除。
+- **方案**：CodeArts 保留旧版缺少 confirm 接口的兼容，但明确 benefit/campaign/credit not found 必须报错；WorkBuddy 缺失今日标志时状态返回 unknown，仍允许幂等 claim 但必须由上游明确 true 验证成功；成功签到只清认证冷却，并用 generation fence 防止签到前计费读取回写缓存。
+- **验证**：CodeArts 404/500 确认测试、WorkBuddy 缺标志/缓存 fence/令牌轮换测试、runtime 冷却隔离测试。
+- **完成标准**：没有上游确认不落假成功，真实额度/缓存刷新，模型级和额度冷却不被误清。
+
+## R32 目录刷新合并与固定版本更新安全（本地完成）
+
+- **问题**：目录刷新期间每个进入 Prepare 的请求都会启动等待同一 leader 的 goroutine；固定版本刷新缺少构建时间保护和回滚能力协商，旧更新器可能展示必失败的回滚入口。
+- **方案**：在 Manager 层合并自动目录刷新扇出；固定版本发布写入 SHA/构建时间标记并拒绝用更旧构建覆盖新构建；回滚必须由宿主机更新器显式声明 `allow_downgrade`，控制台隐藏不支持的回滚操作。
+- **验证**：`TestEnsureModelCatalogsCoalescesConcurrentAutomaticPasses`、update/updater 测试、前端测试与 build/sync。
+- **完成标准**：目录刷新无请求级 goroutine 膨胀，固定版本更新可识别新构建且不会降级，回滚能力与 UI 一致。
+
+## R33 固定版本发布元数据与归档隔离（本地完成）
+
+- **问题**：发布构建标记 HTML 注释会被 changelog 归档解析带进 `CHANGELOG.md`；固定版本刷新资产在发布前缺少本地校验和复核。
+- **方案**：`release-notes.py` 在归档解析时剥离 `cli2api-build-*` 标记；发布任务在上传/切换前校验 updater 资产 SHA256 manifest。
+- **验证**：`python scripts/release-notes.py self-test`、`validate`、发布工作流静态检查。
+- **完成标准**：归档正文不出现私有构建注释，发布资产在切换前完成完整性校验。
 ## 执行顺序建议
 
 1. R11（结构 + 直接性能收益）→ 需要一次跨包改动窗口。

@@ -431,6 +431,24 @@ func TestModelInfosPrefersExplicitCreditsText(t *testing.T) {
 	}
 }
 
+func TestModelInfosDerivesFreeOnlyFromAuthoritativeZeroPrice(t *testing.T) {
+	models := ModelInfos([]map[string]any{
+		{"id": "zero-credits", "credits": "0"},
+		{"id": "zero-x-credits", "credits": "x0.0 credits"},
+		{"id": "paid-zero-factor", "credits": "2x credits", "price_factor": 0.0},
+		{"id": "negative-factor", "price_factor": -1},
+	})
+	byID := map[string]providers.ModelInfo{}
+	for _, model := range models {
+		byID[model.PublicModel] = model
+	}
+	if !byID["zero-credits"].Free || !byID["zero-x-credits"].Free {
+		t.Fatalf("zero explicit credits must be free: %+v", byID)
+	}
+	if byID["paid-zero-factor"].Free || byID["negative-factor"].Free {
+		t.Fatalf("positive/negative explicit pricing was promoted to free: %+v", byID)
+	}
+}
 func TestApplyModelPricingMapsWorkerFields(t *testing.T) {
 	entry := map[string]any{"id": "kimi-k3", "price_factor": 1.4}
 	ApplyModelPricing(entry)

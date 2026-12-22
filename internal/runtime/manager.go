@@ -193,12 +193,13 @@ type Manager struct {
 	// log throttling. A failed L0 refresh (for example a custom account whose
 	// upstream group is closed) must not be retried on every incoming request
 	// or log the same line continuously. catalogClock is a test seam.
-	catalogMu       sync.Mutex
-	catalogRetryAt  map[string]time.Time
-	catalogLogs     map[string]catalogLogState
-	catalogFailures map[string]int
-	catalogInflight map[string]*catalogAttempt
-	catalogClock    func() time.Time
+	catalogMu            sync.Mutex
+	catalogRetryAt       map[string]time.Time
+	catalogLogs          map[string]catalogLogState
+	catalogFailures      map[string]int
+	catalogInflight      map[string]*catalogAttempt
+	catalogEnsureRunning bool
+	catalogClock         func() time.Time
 }
 
 func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter) *Manager {

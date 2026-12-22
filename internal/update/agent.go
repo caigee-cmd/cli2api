@@ -29,6 +29,10 @@ type ApplyRequest struct {
 	BackupPath     string `json:"backup_path"`
 	Source         string `json:"source,omitempty"`
 	SkipPull       bool   `json:"skip_pull,omitempty"`
+	// AllowDowngrade is set only by the console rollback flow after it has
+	// verified the target against the exposed rollback list. Normal updates and
+	// prepared refreshes must never silently install an older build.
+	AllowDowngrade bool `json:"allow_downgrade,omitempty"`
 }
 
 type ApplyResponse struct {
@@ -55,6 +59,10 @@ type AgentStatus struct {
 	// SameVersionRefresh means this updater can safely replace a fixed-version
 	// tag with a different build. Older daemons reject equal versions.
 	SameVersionRefresh bool `json:"same_version_refresh,omitempty"`
+	// AllowDowngrade means the host updater accepts an explicit rollback
+	// request after the console has checked its allowlist. Older daemons reject
+	// the field entirely, so callers must gate on this capability.
+	AllowDowngrade bool `json:"allow_downgrade,omitempty"`
 }
 
 type Agent interface {

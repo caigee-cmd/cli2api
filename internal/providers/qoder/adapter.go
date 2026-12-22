@@ -420,7 +420,7 @@ func qoderEntryCredits(entry map[string]any) string {
 	if !ok {
 		return ""
 	}
-	if factor <= 0 {
+	if factor == 0 {
 		return "0"
 	}
 	return "x" + strconv.FormatFloat(factor, 'f', -1, 64)
@@ -443,11 +443,27 @@ func qoderEntryLimitedTimeFree(entry map[string]any) bool {
 // is free, and a positive factor is not (Qwen3.8-Max reports is_free=true with
 // a 0.5 factor and the Qoder client still shows "0.50x Credit").
 func qoderEntryFree(entry map[string]any) bool {
+	// Explicit credits are authoritative for both the displayed text and the
+	// routing price. This prevents a zero factor from promoting a positively
+	// priced model, and a negative factor from being treated as free.
+	if explicit := strings.TrimSpace(stringField(entry, "credits")); explicit != "" {
+		return qoderCreditsZero(explicit)
+	}
 	if qoderEntryLimitedTimeFree(entry) {
 		return true
 	}
 	factor, ok := floatField(entry, "price_factor")
-	return ok && factor <= 0
+	return ok && factor == 0
+}
+
+func qoderCreditsZero(value string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	value = strings.TrimPrefix(value, "x")
+	if fields := strings.Fields(value); len(fields) > 0 {
+		value = strings.TrimSuffix(fields[0], "x")
+	}
+	factor, err := strconv.ParseFloat(value, 64)
+	return err == nil && factor == 0
 }
 
 func stringSliceField(entry map[string]any, key string) []string {

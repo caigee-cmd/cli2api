@@ -301,17 +301,17 @@ WorkBuddy global 会先广告 `DeepSeek-V4.1-Flash`，实际聊天接口返回 `
 
 WorkBuddy 签到此前只要 claim 接口返回 code 0 就记录成功；同时额度读取有 15 秒缓存，签到后紧接着的刷新可能继续显示签到前余额，造成“签到成功/积分未变”的假象。
 
-修复：签到成功后重新读取 today_checked_in，上游明确仍为 false 时返回可重试错误，不落假成功；只在状态读取不可用时保留 claim 成功并交给后续同步确认。成功 claim 主动失效该账号的 billing cache，确保后续额度刷新读取签到后的真实余额。
+修复：签到成功后重新读取 today_checked_in，上游明确仍为 false 时返回可重试错误；状态读取不可用时返回 unknown，不落假成功，并交给后续同步复核。成功 claim 主动失效该账号的 billing cache，确保后续额度刷新读取签到后的真实余额。
 
 验证：TestCheckinQueriesActivityStatusBeforeClaimAndVerifiesAfter、TestCheckinRejectedWhenUpstreamStillReportsUnchecked、TestCheckinSuccessInvalidatesPreClaimBillingCache 及 WorkBuddy/executor/runtime/control race 测试通过。
 
-### 2.36 账号级模型白名单未约束账号级聚合成员（聚合正确性，已修复）
+### 2.36 账号级聚合成员曾用过期账号白名单校验（聚合正确性，已修正）
 
-聚合成员指定 account_id 时，校验只检查 provider policy，没有检查该账号自己的 ModelsRestricted/EnabledModels；当账号沿用旧版账号级白名单时，逻辑模型可能被配置到一个明确禁用了该模型的账号，预览与真实路由不一致。
+运行时 `store.List` 会把 provider policy 覆盖到账号的有效模型集合，但聚合校验此前读取原始账号行，导致旧版遗留白名单可能拒绝 provider policy 已允许的模型，预览与真实路由不一致。
 
-修复：账号级成员同时校验账号白名单，使用统一 canonical model 比较；provider-wide 成员仍由 provider policy 和实时账号 catalog 判断。
+修复：账号级聚合成员统一校验有效的 provider policy；原始账号行只用于身份、区域和账号存在性检查，不再把已失效的遗留模型集合带入路由校验。
 
-验证：TestValidateAggregationPinnedMemberHonorsAccountModelRestriction 覆盖大小写/分隔符规范化和禁用模型拒绝，control 定向测试通过。
+验证：`TestValidateAggregationPinnedMemberUsesEffectiveProviderPolicy` 覆盖遗留账号白名单与有效 provider policy 冲突时的行为。
 
 ### 2.37 工程校验与 CI 漂移（工程质量，已修复）
 
@@ -321,6 +321,45 @@ WorkBuddy 签到此前只要 claim 接口返回 code 0 就记录成功；同时�
 
 验证：本地 staticcheck ./...、go vet ./...、go test ./...、gofmt -l cmd internal、双语 changelog 校验及全量 race 测试通过。
 
+### 2.38 聚合路由成员身份、预算与失败记账（路由正确性，已修复）
+
+问题：聚合成员归一化可能误改组织级模型名、空 provider 会落到 Qoder；同一账号有多个成员时，重试预算按账号计数且失败后重新解析成员，导致优先级漂移、第二成员不可达或重复尝试失败模型。
+
+修复：按原始 provider/region 解析前缀后再规范化 family/region，拒绝空 provider；按具体 `(account, member)` 计算尝试预算；请求内记录已尝试成员并在派发前快照实际模型、优先级；同账号仍有其他可用成员时保留账号，否则排除账号。
+
+验证：`TestAggregateSameAccountTriesSecondMemberWithinBudget`、`TestAggregatePriorityFailureUsesAttemptedMemberTier`、`TestAggregateChatFailsOverAcrossMembersOnOneAccount`、`TestNormalizeAggregationMembersPreservesNativeModelNamespaces`、`TestNormalizeAggregationMembersRejectsMissingProvider`。
+
+### 2.39 免费模型额度豁免与保守定价解析（路由正确性，已修复）
+
+问题：配额耗尽或账号级 quota 冷却会错误阻断已确认零价模型；负价格或显式正价字段可能被误判为免费。
+
+修复：只对目录确认的 `FreeModels` 在 quota 冷却下放行，付费模型仍被拦截；Qoder、QwenWork、Trae 只把权威零价字段解析为免费，未知/缺失定价保持保守。
+
+验证：`free_model_quota_test.go`、`TestModelInfosDerivesFreeOnlyFromAuthoritativeZeroPrice`、`TestCatalogFreeModels` 及 executor 全量测试。
+
+### 2.40 签到确认、真实积分与冷却隔离（签到正确性，已修复）
+
+问题：CodeArts 确认接口的 404/失败可能被报告为成功；WorkBuddy 缺少 `today_checked_in` 会被当成未签到；签到成功后可能误清额度或模型冷却，旧计费读取还可能回写签到前缓存。
+
+修复：CodeArts 区分缺少 confirm 接口与 `benefit/campaign/credit not found`；WorkBuddy 缺少今日标志时状态返回 unknown，claim 后必须由上游明确 true 验证；成功签到只清认证冷却并刷新真实额度，计费缓存使用 generation fence 防止旧请求回写。
+
+验证：`TestCheckinConfirmBenefitNotFoundIsNotSuccess`、`TestCheckinStatusMissingTodayFlagIsUnknown`、`TestCheckinMissingTodayFlagClaimsAndRequiresExplicitVerification`、`TestBillingCacheInvalidationFencesInflightWrite`、runtime 冷却隔离测试。
+
+### 2.41 目录刷新扇出合并（性能/可靠性，已修复）
+
+问题：目录刷新期间每个请求都可能启动等待同一 leader 的 goroutine，增加热路径调度和等待开销。
+
+修复：在 Manager 层合并自动目录刷新扇出，首个刷新结束前后续自动触发直接复用当前结果；人工/强制刷新仍保持独立语义。
+
+验证：`TestEnsureModelCatalogsCoalescesConcurrentAutomaticPasses` 及 runtime 目录退避测试。
+
+### 2.42 固定版本发布、更新与回滚能力协商（更新可靠性，已修复）
+
+问题：固定版本刷新缺少构建时间保护，发布构建标记可能污染 changelog 归档，旧宿主机更新器可能展示不可执行的回滚入口。
+
+修复：Release 写入 SHA/构建时间标记，更新检查拒绝用更旧构建覆盖新构建；发布前校验 updater SHA256 manifest；归档解析剥离私有构建注释；回滚要求宿主机更新器显式声明 `allow_downgrade`，控制台据此禁用不支持的回滚并提示升级更新器。
+
+验证：`TestSelectLatestReleaseDoesNotDowngradeNewerFixedBuild`、`python scripts/release-notes.py self-test`、updater/update 测试、前端测试与 build/sync。
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

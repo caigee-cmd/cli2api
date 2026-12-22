@@ -49,6 +49,7 @@ type App struct {
 	stopLogsOnce           sync.Once
 	bgCancel               context.CancelFunc
 	bgWG                   sync.WaitGroup
+	initialRefreshWG       sync.WaitGroup
 	SettingsMu             sync.Mutex
 	CrossProviderModelPool atomic.Bool
 	Gateway                *apigateway.Handler
@@ -226,7 +227,9 @@ func New(cfg config.Config) *App {
 	// Background loops share one lifecycle: Close closes stopLogs, cancels
 	// bgCtx and waits for them before Manager/store teardown so no goroutine
 	// still touches SQLite while the store closes.
+	a.initialRefreshWG.Add(1)
 	a.goBackground(func() {
+		defer a.initialRefreshWG.Done()
 		// Startup refresh is best-effort; per-account failures are recorded
 		// inside RefreshAll and surfaced through account health.
 		_ = manager.RefreshAll(bgCtx, false)
@@ -236,7 +239,11 @@ func New(cfg config.Config) *App {
 	// Fill L0 from upstream using the current catalog client identity. This is
 	// an automatic startup fill: it coalesces with RefreshAll and respects the
 	// per-account failure backoff. Manual/versionfeed refreshes still force.
-	a.goBackground(func() { a.Manager.EnsureModelCatalogs(bgCtx, false) })
+	a.initialRefreshWG.Add(1)
+	a.goBackground(func() {
+		defer a.initialRefreshWG.Done()
+		a.Manager.EnsureModelCatalogs(bgCtx, false)
+	})
 	a.goBackground(func() { a.Control.Catalog.RunRefresher(stopLogs) })
 	if a.Control.Settings != nil {
 		a.Control.Settings.BindCatalog(a.Control.Catalog)

@@ -124,6 +124,9 @@ func (a *Aggregations) Update(ctx context.Context, id string, input accounts.Upd
 		}
 		return accounts.Aggregation{}, err
 	}
+	if input.Document == nil && input.Members != nil && strings.TrimSpace(current.Document) != "" {
+		return accounts.Aggregation{}, operationError("invalid_request", "members cannot be patched on a document-backed aggregation; submit the document instead")
+	}
 	merged, err := accounts.ApplyAggregationUpdate(current, input)
 	if err != nil {
 		return accounts.Aggregation{}, operationError("invalid_request", err.Error())

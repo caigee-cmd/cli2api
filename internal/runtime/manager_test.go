@@ -1891,7 +1891,7 @@ func TestSuccessfulWorkBuddyCheckinClearsAccountCooldown(t *testing.T) {
 	registerCheckinMaintainer(manager, ops)
 	manager.Pool().Upsert(executor.Item{ID: account.ID, Provider: "workbuddy", Runtime: "in_process"})
 	manager.Pool().MarkClassified(account.ID, executor.Classified{
-		Kind: accounts.KindQuota, Message: "额度已用尽", Cooldown: time.Hour,
+		Kind: accounts.KindAuth, Message: "session expired", Cooldown: time.Hour,
 	})
 	manager.Pool().MarkClassified(account.ID, executor.Classified{
 		Kind: accounts.KindRateLimit, Model: "glm-5", Message: "model rate limited", Cooldown: time.Hour,
@@ -1903,22 +1903,25 @@ func TestSuccessfulWorkBuddyCheckinClearsAccountCooldown(t *testing.T) {
 	manager.Flush()
 
 	item, ok := manager.Pool().ByID(account.ID)
-	if !ok || !item.DownUntil.IsZero() || len(item.ModelDownUntil) != 0 || item.LastError != "" || item.LastKind != "" {
-		t.Fatalf("successful WorkBuddy check-in must clear pool cooldown: %+v ok=%v", item, ok)
+	if !ok || !item.DownUntil.IsZero() || len(item.ModelDownUntil) == 0 || item.LastError != "" || item.LastKind != "" {
+		t.Fatalf("successful WorkBuddy check-in must clear only auth cooldown: %+v ok=%v", item, ok)
+	}
+	if until, ok := item.ModelDownUntil["glm-5"]; !ok || until.IsZero() {
+		t.Fatalf("model cooldown must survive check-in: %+v", item.ModelDownUntil)
 	}
 	rows, err := store.LoadCooldowns(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 0 {
-		t.Fatalf("successful WorkBuddy check-in must clear persisted cooldowns: %+v", rows)
+	if len(rows) != 1 || rows[0].Model != "glm-5" || rows[0].Kind != accounts.KindRateLimit {
+		t.Fatalf("check-in must preserve model cooldown rows: %+v", rows)
 	}
 	stored, err := store.Get(ctx, account.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stored.Status != "ready" || stored.CooldownUntil != nil || stored.LastError != "" || stored.LastErrorKind != "" {
-		t.Fatalf("successful WorkBuddy check-in must clear persisted account status: %+v", stored)
+		t.Fatalf("successful WorkBuddy check-in must clear persisted auth status: %+v", stored)
 	}
 }
 
@@ -1937,13 +1940,13 @@ func TestAlreadyCheckedInWorkBuddyClearsCooldownWithoutPoolItem(t *testing.T) {
 	}
 	until := time.Now().Add(time.Hour)
 	if err := store.RecordPoolState(ctx, accounts.PoolState{
-		ID: account.ID, DownUntil: until, LastError: "quota exhausted", LastErrorKind: accounts.KindQuota,
+		ID: account.ID, DownUntil: until, LastError: "session expired", LastErrorKind: accounts.KindAuth,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.SaveCooldowns(ctx, account.ID, []accounts.CooldownRow{
-		{AccountID: account.ID, DownUntil: until, Kind: accounts.KindQuota},
-		{AccountID: account.ID, Model: "glm-5", DownUntil: until, Kind: accounts.KindRateLimit},
+		{AccountID: account.ID, DownUntil: until, Kind: accounts.KindAuth, Source: accounts.CooldownSourceUpstream},
+		{AccountID: account.ID, Model: "glm-5", DownUntil: until, Kind: accounts.KindRateLimit, Source: accounts.CooldownSourceUpstream},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1964,8 +1967,8 @@ func TestAlreadyCheckedInWorkBuddyClearsCooldownWithoutPoolItem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 0 || stored.Status != "ready" || stored.CooldownUntil != nil || stored.LastError != "" || stored.LastErrorKind != "" {
-		t.Fatalf("already-checked-in account cooldown must be cleared in storage: rows=%+v account=%+v", rows, stored)
+	if len(rows) != 1 || rows[0].Model != "glm-5" || rows[0].Kind != accounts.KindRateLimit || stored.Status != "ready" || stored.CooldownUntil != nil || stored.LastError != "" || stored.LastErrorKind != "" {
+		t.Fatalf("already-checked-in account must clear auth cooldown and preserve model cooldown: rows=%+v account=%+v", rows, stored)
 	}
 }
 
@@ -1991,7 +1994,7 @@ func TestSameDaySuccessfulWorkBuddyCheckinStillClearsCooldown(t *testing.T) {
 	registerCheckinMaintainer(manager, ops)
 	manager.Pool().Upsert(executor.Item{ID: account.ID, Provider: "workbuddy", Runtime: "in_process"})
 	manager.Pool().MarkClassified(account.ID, executor.Classified{
-		Kind: accounts.KindQuota, Message: "额度已用尽", Cooldown: time.Hour,
+		Kind: accounts.KindAuth, Message: "session expired", Cooldown: time.Hour,
 	})
 
 	if _, err := manager.CheckinAccount(ctx, account.ID); err != nil {

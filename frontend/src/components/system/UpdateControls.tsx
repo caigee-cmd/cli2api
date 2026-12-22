@@ -38,6 +38,7 @@ export function UpdateControls({ update }: { update: SystemUpdateController }) {
         {!info?.agent?.available && !busy ? <p className="mt-3 text-right text-caption text-muted">{t('updateUnavailableHint')}</p> : null}
         {info?.agent?.available && info.same_version && !info.agent.same_version_refresh && !busy ? <p className="mt-3 text-right text-caption text-danger">{t('updateSameVersionUpdaterRequired')}</p> : null}
         {info?.agent?.available && !info.agent.staged_update && !busy ? <p className="mt-3 text-right text-caption text-muted">{t('updateLegacyOneShotHint')}</p> : null}
+        {info?.agent?.available && (info.rollback_versions?.length ?? 0) > 0 && !info.agent.allow_downgrade && !busy ? <p className="mt-3 text-right text-caption text-muted">{t('updateRollbackUpdaterRequired')}</p> : null}
         {readyToApply || busy || reloadIn != null || justUpdated ? (
           <div className={`mt-4 rounded-lg border px-3 py-3 ${readyToApply || justUpdated ? 'border-separator bg-surface-secondary' : 'border-separator bg-surface-secondary'}`} role="status" aria-live="polite">
             {updateStateText ? <p className="text-caption font-medium text-foreground">{updateStateText}{targetVersion ? ` · ${targetVersion}` : ''}{elapsed ? ` · ${t('updateElapsed', { seconds: elapsed })}` : ''}</p> : null}

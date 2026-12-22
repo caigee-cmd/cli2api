@@ -233,6 +233,7 @@ func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
 	status.ProtocolVersion = control.AgentProtocolVersion
 	status.Available = true
 	status.StagedUpdate = true
+	status.AllowDowngrade = true
 	status.Version = buildinfo.Version
 	status = withSourceInfo(status, source)
 	writeJSON(w, http.StatusOK, status)
@@ -421,23 +422,29 @@ func (s *Service) runPrepare(ctx context.Context, worker preparer, jobID string,
 		}
 		s.mu.Unlock()
 	}()
+	failTimeout := func() {
+		// A user cancellation resets the status to idle and must not be
+		// converted into a timeout. Any still-current job is an internal
+		// preparation deadline and must never remain queued or become ready.
+		s.mu.Lock()
+		stillCurrent := s.status.JobID == jobID && s.status.State != "idle"
+		s.mu.Unlock()
+		if stillCurrent {
+			s.updateState(jobID, "failed", "update preparation timed out", true)
+		}
+	}
 	select {
 	case <-ctx.Done():
+		failTimeout()
 		return
 	case <-time.After(250 * time.Millisecond):
 	}
-	if err := worker.Prepare(ctx, jobID, request, func(state string) { s.updateState(jobID, state, "", false) }); err != nil {
-		if ctx.Err() != nil {
-			// A user cancellation resets the status to idle and takes the job-id
-			// guard below. Only an internal deadline may surface as a failure.
-			s.mu.Lock()
-			stillCurrent := s.status.JobID == jobID && s.status.State != "idle"
-			s.mu.Unlock()
-			if stillCurrent {
-				s.updateState(jobID, "failed", "update preparation timed out", true)
-			}
-			return
-		}
+	err := worker.Prepare(ctx, jobID, request, func(state string) { s.updateState(jobID, state, "", false) })
+	if ctx.Err() != nil {
+		failTimeout()
+		return
+	}
+	if err != nil {
 		s.updateState(jobID, "failed", err.Error(), true)
 		return
 	}
@@ -479,10 +486,23 @@ func (s *Service) run(ctx context.Context, jobID string, request ApplyRequest) {
 	s.updateState(jobID, state, err.Error(), true)
 }
 
+func terminalUpdateState(state string) bool {
+	switch state {
+	case "succeeded", "failed", "rolled_back":
+		return true
+	default:
+		return false
+	}
+}
 func (s *Service) updateState(jobID, state, message string, finished bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.status.JobID != jobID {
+		return
+	}
+	// A late worker callback after timeout/cancel must not resurrect a job
+	// from a terminal state or move it back to an in-progress phase.
+	if terminalUpdateState(s.status.State) {
 		return
 	}
 	s.status.State = state
@@ -499,8 +519,8 @@ func validateApplyRequest(request ApplyRequest) error {
 		return fmt.Errorf("invalid current version")
 	}
 	target, err := control.ParseVersion(request.TargetVersion)
-	if err != nil || target.Compare(current) < 0 {
-		return fmt.Errorf("target version must be current or newer")
+	if err != nil || (target.Compare(current) < 0 && !request.AllowDowngrade) {
+		return fmt.Errorf("target version must be current or newer unless rollback is explicitly allowed")
 	}
 	clean := path.Clean(request.BackupPath)
 	if clean != request.BackupPath || path.Dir(clean) != "/data/backups" || !backupNamePattern.MatchString(path.Base(clean)) {

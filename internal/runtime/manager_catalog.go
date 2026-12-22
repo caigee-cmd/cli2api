@@ -272,10 +272,29 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	if ctx.Err() != nil {
 		return
 	}
+	// Coalesce the automatic fan-out itself. Per-account refreshes already
+	// singleflight upstream calls, but without this gate every request during a
+	// slow refresh would still spawn a goroutine that waits on the same leader.
+	if !force {
+		m.catalogMu.Lock()
+		if m.catalogEnsureRunning {
+			m.catalogMu.Unlock()
+			return
+		}
+		m.catalogEnsureRunning = true
+		m.catalogMu.Unlock()
+	}
 	// Keep the caller non-blocking (request prepare calls this on the hot path)
 	// but run the fan-out under the Manager lifecycle so Close waits for the
 	// fetch goroutines before the store closes.
 	m.goBackground(func() {
+		if !force {
+			defer func() {
+				m.catalogMu.Lock()
+				m.catalogEnsureRunning = false
+				m.catalogMu.Unlock()
+			}()
+		}
 		runCtx := m.runCtx
 		if runCtx == nil {
 			runCtx = ctx

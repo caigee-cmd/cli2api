@@ -479,13 +479,13 @@ func (c *Coordinator) prepareImage(jobID string) {
 	})
 	if !status.StagedUpdate {
 		c.Maintenance.Store(true)
-		c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source)
+		c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source, false)
 		return
 	}
 	agent, ok := c.Agent.(preparedUpdateAgent)
 	if !ok {
 		c.Maintenance.Store(true)
-		c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source)
+		c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source, false)
 		return
 	}
 
@@ -569,7 +569,7 @@ func (c *Coordinator) prepareOneShot(jobID string) {
 		job.Source = source
 	})
 
-	c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source)
+	c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source, false)
 }
 
 func (c *Coordinator) rollback(jobID, targetVersion string) {
@@ -614,6 +614,10 @@ func (c *Coordinator) rollback(jobID, targetVersion string) {
 		fail("Development builds cannot update from the console")
 		return
 	}
+	if !status.AllowDowngrade {
+		fail("The host updater is too old to roll back safely; update the host updater first")
+		return
+	}
 	allowed := false
 	for _, release := range info.RollbackVersions {
 		if release.TagName == targetVersion {
@@ -630,10 +634,10 @@ func (c *Coordinator) rollback(jobID, targetVersion string) {
 		job.TargetVersion = targetVersion
 		job.Source = source
 	})
-	c.submitOneShot(jobID, info.CurrentVersion, targetVersion, source)
+	c.submitOneShot(jobID, info.CurrentVersion, targetVersion, source, true)
 }
 
-func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion, source string) {
+func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion, source string, allowDowngrade bool) {
 	ctx := c.backgroundContext()
 	fail := func(message string) {
 		c.Finish(jobID, "failed", message, true)
@@ -659,6 +663,7 @@ func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion, source
 		TargetVersion:  targetVersion,
 		BackupPath:     filepath.Join("/data/backups", backup.Name),
 		Source:         source,
+		AllowDowngrade: allowDowngrade,
 	}
 	applyCtx, applyCancel := context.WithTimeout(ctx, 8*time.Second)
 	response, err := c.Agent.Apply(applyCtx, request)

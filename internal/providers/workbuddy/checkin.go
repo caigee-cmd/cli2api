@@ -47,21 +47,29 @@ func (client *Client) checkinActivity(ctx context.Context, accountID string, cre
 	// A response that only carries today_checked_in still describes a live
 	// campaign; treat a missing active flag as active.
 	if envelope.Data.Active == nil {
-		envelope.Data.Active = new(bool)
-		*envelope.Data.Active = true
-	}
-	if envelope.Data.TodayCheckedIn == nil {
-		envelope.Data.TodayCheckedIn = new(bool)
+		active := true
+		envelope.Data.Active = &active
 	}
 	return envelope, true
 }
 
-func (client *Client) checkinStatus(ctx context.Context, accountID string, credential Credential) (active, checked, known bool) {
-	activity, known := client.checkinActivity(ctx, accountID, credential)
-	if !known {
-		return false, false, false
+func (client *Client) checkinStatus(ctx context.Context, accountID string, credential Credential) (checkinActivityStatus, bool) {
+	return client.checkinActivity(ctx, accountID, credential)
+}
+
+func checkinResultFromActivity(status, message string, activity checkinActivityStatus) providers.CheckinResult {
+	result := providers.CheckinResult{
+		Status:          status,
+		Message:         message,
+		EarliestCheckin: providers.CheckinClockFromText(activity.Data.StartTime),
 	}
-	return *activity.Data.Active, *activity.Data.TodayCheckedIn, true
+	if activity.Data.CurrentStreak != nil {
+		result.Streak = *activity.Data.CurrentStreak
+	}
+	if activity.Data.Points != nil {
+		result.RewardCredits = *activity.Data.Points
+	}
+	return result
 }
 
 // CheckinStatus reads the campaign switch and today's flag without claiming.
@@ -77,33 +85,16 @@ func (client *Client) CheckinStatus(ctx context.Context, accountID string) (prov
 	if !known {
 		return providers.CheckinResult{Status: "unknown", Message: "上游签到状态不可用"}, nil
 	}
-	earliest := providers.CheckinClockFromText(activity.Data.StartTime)
-	result := providers.CheckinResult{EarliestCheckin: earliest}
-	if activity.Data.CurrentStreak != nil {
-		result.Streak = *activity.Data.CurrentStreak
-	}
-	if activity.Data.Points != nil {
-		result.RewardCredits = *activity.Data.Points
-	}
 	if !*activity.Data.Active {
-		result.Status = "skipped"
-		result.Message = "签到活动未开放"
-		return result, nil
+		return checkinResultFromActivity("skipped", "签到活动未开放", activity), nil
+	}
+	if activity.Data.TodayCheckedIn == nil {
+		return checkinResultFromActivity("unknown", "上游签到状态缺少今日签到标志", activity), nil
 	}
 	if *activity.Data.TodayCheckedIn {
-		// today_checked_in is computed by the provider for its own day, so it is
-		// trusted directly. Re-issuing the claim merely to prove the date would
-		// turn a valid answer into a false "unknown" every morning.
-		result.Status = "already"
-		result.Message = "今日已签到"
-		if result.Streak > 0 {
-			result.Message = "今日已签到"
-		}
-		return result, nil
+		return checkinResultFromActivity("already", "今日已签到", activity), nil
 	}
-	result.Status = "pending"
-	result.Message = "上游显示今日未签到"
-	return result, nil
+	return checkinResultFromActivity("pending", "上游显示今日未签到", activity), nil
 }
 
 func (client *Client) Checkin(ctx context.Context, accountID string) (providers.CheckinResult, error) {
@@ -116,21 +107,23 @@ func (client *Client) Checkin(ctx context.Context, accountID string) (providers.
 	if credential.IsGlobal() {
 		return providers.CheckinResult{Status: "skipped", Message: "WorkBuddy Global has no daily check-in"}, nil
 	}
-	active, checked, known := client.checkinStatus(ctx, accountID, credential)
+	activity, known := client.checkinStatus(ctx, accountID, credential)
 	if known {
-		if !active {
-			return providers.CheckinResult{Status: "skipped", Message: "check-in activity is not active"}, nil
+		if !*activity.Data.Active {
+			return checkinResultFromActivity("skipped", "check-in activity is not active", activity), nil
 		}
-		// today_checked_in is the provider's own day flag; trust it and skip the
-		// extra claim. A claim endpoint "already" answer at 01:00 is still
-		// guarded separately because the campaign can replay yesterday's reward.
-		if checked {
-			return providers.CheckinResult{Status: "already", Message: "今日已签到"}, nil
+		// today_checked_in is the provider's own day flag; trust an explicit true
+		// and skip the extra claim. A missing flag is unknown: still allow the
+		// idempotent daily claim below, then require verification before success.
+		if activity.Data.TodayCheckedIn != nil && *activity.Data.TodayCheckedIn {
+			client.invalidateUserResource(accountID, credential.AccessToken)
+			return checkinResultFromActivity("already", "今日已签到", activity), nil
 		}
 	}
 	message, err := client.DailyCheckin(ctx, accountID)
 	var already AlreadyCheckedInError
 	if errors.As(err, &already) {
+		client.invalidateUserResource(accountID, credential.AccessToken)
 		if providers.CheckinClaimProvisional(time.Now()) {
 			return providers.CheckinResult{Status: "unknown", Message: "上游日界尚未确认，稍后复核"}, nil
 		}
@@ -143,39 +136,43 @@ func (client *Client) Checkin(ctx context.Context, accountID string) (providers.
 	// A successful HTTP envelope is not enough to prove the daily grant landed.
 	// Re-read today_checked_in once; a known false answer stays retryable instead
 	// of being stamped as a false success. A status outage is not counter-evidence
-	// to the successful claim, so keep the claim and let the periodic status sync
-	// reconcile it later.
-	client.invalidateUserResource(accountID, credential.AccessToken)
-	activity, known := client.verifyCheckinClaim(ctx, accountID, credential)
-	if known && !*activity.Data.TodayCheckedIn {
+	// to the successful claim, but it is not proof either: record "unknown" so the
+	// runtime's later reconciliation can retry instead of skipping the day.
+	freshCredential := credential
+	if refreshed, refreshErr := client.resolvedCredential(ctx, accountID); refreshErr == nil {
+		freshCredential = refreshed
+		if freshCredential.AccessToken != credential.AccessToken {
+			client.invalidateUserResource(accountID, credential.AccessToken)
+		}
+	}
+	client.invalidateUserResource(accountID, freshCredential.AccessToken)
+	verified, checkedKnown, checked := client.verifyCheckinClaim(ctx, accountID, freshCredential)
+	if checkedKnown && !checked {
 		return providers.CheckinResult{}, fmt.Errorf("workbuddy check-in was accepted but today_checked_in is still false")
 	}
-	result := providers.CheckinResult{Status: "success", Message: message}
-	if known {
-		result.EarliestCheckin = providers.CheckinClockFromText(activity.Data.StartTime)
-		if activity.Data.CurrentStreak != nil {
-			result.Streak = *activity.Data.CurrentStreak
-		}
-		if activity.Data.Points != nil {
-			result.RewardCredits = *activity.Data.Points
-		}
+	if !checkedKnown {
+		return providers.CheckinResult{Status: "unknown", Message: "签到请求已提交，但上游状态暂不可确认"}, nil
 	}
-	return result, nil
+	return checkinResultFromActivity("success", message, verified), nil
 }
 
 var checkinVerificationRetryDelay = 500 * time.Millisecond
 
-func (client *Client) verifyCheckinClaim(ctx context.Context, accountID string, credential Credential) (checkinActivityStatus, bool) {
+func (client *Client) verifyCheckinClaim(ctx context.Context, accountID string, credential Credential) (checkinActivityStatus, bool, bool) {
 	activity, known := client.checkinActivity(ctx, accountID, credential)
-	if known && *activity.Data.TodayCheckedIn {
-		return activity, true
+	if known && activity.Data.TodayCheckedIn != nil {
+		return activity, true, *activity.Data.TodayCheckedIn
 	}
 	timer := time.NewTimer(checkinVerificationRetryDelay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return checkinActivityStatus{}, false
+		return checkinActivityStatus{}, false, false
 	case <-timer.C:
 	}
-	return client.checkinActivity(ctx, accountID, credential)
+	activity, known = client.checkinActivity(ctx, accountID, credential)
+	if known && activity.Data.TodayCheckedIn != nil {
+		return activity, true, *activity.Data.TodayCheckedIn
+	}
+	return activity, false, false
 }

@@ -17,6 +17,7 @@ export type UpdateAgentStatus = {
   image_repository?: string
   source_configurable?: boolean
   same_version_refresh?: boolean
+  allow_downgrade?: boolean
 }
 
 export type UpdatePreparationStatus = {

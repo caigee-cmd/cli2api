@@ -84,6 +84,10 @@ type Client struct {
 	// it in one refresh. The key includes the access token so a re-login
 	// cannot reuse a revoked response.
 	resourceCache map[string]userResourceHit
+	// resourceGeneration fences an in-flight read started before a successful
+	// check-in invalidated the cache. Without it that older response can finish
+	// last and resurrect the pre-check-in balance for another TTL.
+	resourceGeneration map[string]uint64
 	// streamIdleTimeout bounds silence while ChatNonStream collects the
 	// forced SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
 	streamIdleTimeout time.Duration
@@ -1411,6 +1415,7 @@ func (c *Client) fetchUserResource(ctx context.Context, accountID string, creden
 	if body, status, ok := c.cachedUserResource(accountID, credential.AccessToken); ok {
 		return body, status, nil
 	}
+	generation := c.userResourceGeneration(accountID, credential.AccessToken)
 	now := time.Now().In(cycleEndTimeZone)
 	payload, err := json.Marshal(map[string]any{
 		"PageNumber":               1,
@@ -1431,7 +1436,7 @@ func (c *Client) fetchUserResource(ctx context.Context, accountID string, creden
 	// Keep error responses out of the cache so a short upstream blip does not
 	// stick to the next quota read.
 	if status < http.StatusMultipleChoices {
-		c.rememberUserResource(accountID, credential.AccessToken, body, status)
+		c.rememberUserResourceAtGeneration(accountID, credential.AccessToken, body, status, generation)
 	}
 	return body, status, nil
 }
@@ -1463,16 +1468,38 @@ func (c *Client) invalidateUserResource(accountID, accessToken string) {
 		return
 	}
 	c.mu.Lock()
-	delete(c.resourceCache, userResourceCacheKey(accountID, accessToken))
+	key := userResourceCacheKey(accountID, accessToken)
+	delete(c.resourceCache, key)
+	if c.resourceGeneration == nil {
+		c.resourceGeneration = map[string]uint64{}
+	}
+	c.resourceGeneration[key]++
 	c.mu.Unlock()
 }
 
 func (c *Client) rememberUserResource(accountID, accessToken string, body []byte, status int) {
+	c.rememberUserResourceAtGeneration(accountID, accessToken, body, status, c.userResourceGeneration(accountID, accessToken))
+}
+
+func (c *Client) userResourceGeneration(accountID, accessToken string) uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.resourceGeneration[userResourceCacheKey(accountID, accessToken)]
+}
+
+func (c *Client) rememberUserResourceAtGeneration(accountID, accessToken string, body []byte, status int, generation uint64) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	key := userResourceCacheKey(accountID, accessToken)
+	if c.resourceGeneration[key] != generation {
+		return
+	}
 	if c.resourceCache == nil {
 		c.resourceCache = map[string]userResourceHit{}
 	}
@@ -1484,7 +1511,7 @@ func (c *Client) rememberUserResource(accountID, accessToken string, body []byte
 			delete(c.resourceCache, key)
 		}
 	}
-	c.resourceCache[userResourceCacheKey(accountID, accessToken)] = userResourceHit{
+	c.resourceCache[key] = userResourceHit{
 		body:   append([]byte(nil), body...),
 		status: status,
 		at:     now,
@@ -1636,6 +1663,7 @@ func (c *Client) Adapter() providers.Adapter {
 		Classifier:      classifier{},
 		Prober:          c,
 		Checkin:         c,
+		CheckinStatus:   c,
 		UpstreamDialect: providers.DialectOpenAIChat,
 		NativeEntries:   []providers.NativeEntry{providers.NativeEntryChat},
 		NativeChat:      c,

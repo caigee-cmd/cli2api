@@ -8,6 +8,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -175,5 +176,42 @@ func TestAggregatePrepareToRoute(t *testing.T) {
 	}
 	if counts["trae"] != 0 || counts["qoder"]+counts["workbuddy"] != 10 {
 		t.Fatalf("unexpected aggregate routing: %v", counts)
+	}
+}
+
+func TestAggregateChatFailsOverAcrossMembersOnOneAccount(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{
+		ID: "qoder", Provider: "qoder", Region: "global", Runtime: "in_process",
+		Models: []string{"model-a", "model-b"},
+	})
+	pool.SetAggregationStrategyOverride(true)
+	var models []string
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "qoder", Chat: fakeInProcessChatFunc(func(_ context.Context, _ string, req translate.ChatRequest) (providers.ChatOutcome, error) {
+		models = append(models, req.Model)
+		if req.Model == "model-a" {
+			return providers.ChatOutcome{}, &providers.Error{Kind: KindRateLimit, Status: 429, Message: "limited"}
+		}
+		return providers.ChatOutcome{Content: "ok"}, nil
+	})})
+	plan := NewAggregatePlan(accounts.Aggregation{
+		ID: "my-model", Strategy: accounts.AggregationPriority, AllowFallbacks: true,
+		Members: []accounts.AggregationMember{
+			{Provider: "qoder", Model: "model-a", Priority: 0},
+			{Provider: "qoder", Model: "model-b", Priority: 1},
+		},
+	})
+	ex := NewChatExecutor(pool, "")
+	ex.Providers = registry
+	ctx := WithAggregatePlan(context.Background(), plan)
+	result, err := ex.ChatNonStream(ctx, translate.ChatRequest{
+		Model: "my-model", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Content != "ok" || result.AttemptCount != 2 || len(models) != 2 || models[0] != "model-a" || models[1] != "model-b" {
+		t.Fatalf("result=%+v models=%v", result, models)
 	}
 }

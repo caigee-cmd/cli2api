@@ -204,11 +204,6 @@ func normalizeAggregationModel(provider, region, model string) string {
 		if candidate == name || (region != "" && candidate == name+"-"+region) {
 			return strings.TrimSpace(rest)
 		}
-		for _, suffix := range []string{"-cn", "-gl", "-global", "-auto"} {
-			if candidate == name+suffix {
-				return strings.TrimSpace(rest)
-			}
-		}
 	}
 	return model
 }
@@ -229,9 +224,17 @@ func normalizeAggregationMembers(members []AggregationMember) ([]AggregationMemb
 	out := make([]AggregationMember, 0, len(members))
 	seen := map[string]struct{}{}
 	for _, member := range members {
-		provider := strings.ToLower(strings.TrimSpace(member.Provider))
-		region := strings.ToLower(strings.TrimSpace(member.Region))
-		model := strings.TrimSpace(member.Model)
+		rawProvider := strings.TrimSpace(member.Provider)
+		if rawProvider == "" {
+			return nil, fmt.Errorf("aggregation member requires provider and model")
+		}
+		provider := NormalizeProviderFamily(rawProvider)
+		rawRegion := strings.TrimSpace(member.Region)
+		model := BareAggregationModel(rawProvider, rawRegion, member.Model)
+		region := strings.ToLower(rawRegion)
+		if region != "" {
+			region = NormalizeRegion(region)
+		}
 		accountID := strings.TrimSpace(member.AccountID)
 		if provider == "" || model == "" {
 			return nil, fmt.Errorf("aggregation member requires provider and model")

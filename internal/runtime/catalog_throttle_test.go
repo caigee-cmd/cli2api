@@ -325,3 +325,36 @@ func TestCatalogErrorLogPreservesProviderEnvelope(t *testing.T) {
 		t.Fatalf("provider error details were lost: %q", got)
 	}
 }
+
+func TestEnsureModelCatalogsCoalescesConcurrentAutomaticPasses(t *testing.T) {
+	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
+	manager := newCatalogTestManager(&now)
+	provider := &blockingModelsProvider{started: make(chan struct{}), release: make(chan struct{})}
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "custom", Models: provider})
+	manager.providers = registry
+	manager.pool.Upsert(executor.Item{ID: "acc-custom", Provider: "custom", Runtime: string(providers.RuntimeInProcess)})
+
+	var callers sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		callers.Add(1)
+		go func() {
+			defer callers.Done()
+			manager.EnsureModelCatalogs(context.Background(), false)
+		}()
+	}
+	callers.Wait()
+	select {
+	case <-provider.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("catalog refresh did not start")
+	}
+	if calls := provider.calls.Load(); calls != 1 {
+		t.Fatalf("provider calls while first pass is blocked = %d, want 1", calls)
+	}
+	close(provider.release)
+	manager.bgWG.Wait()
+	if calls := provider.calls.Load(); calls != 1 {
+		t.Fatalf("provider calls after coalesced pass = %d, want 1", calls)
+	}
+}

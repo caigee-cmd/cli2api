@@ -37,6 +37,7 @@ func serveRegression(h http.Handler, method, path, key, body string) *httptest.R
 
 func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T) {
 	a := regressionApp(t)
+	a.WaitForInitialRefreshForTest()
 	// Capture the production handler once, exactly as http.Server does.
 	h := a.Handler()
 	named, err := a.Control.Keys.Create(context.Background(), accounts.CreateAPIKey{Name: "rotation-test", Providers: []string{"qoder"}, Enabled: true})

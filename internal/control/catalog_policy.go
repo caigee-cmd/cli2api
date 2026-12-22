@@ -645,10 +645,37 @@ func accountCanServeID(account AccountModelAllow, id string) bool {
 // empty/unparseable id bypasses the allowlist.
 func modelAllowKey(id string) string {
 	id = strings.TrimSpace(id)
-	if slash := strings.LastIndex(id, "/"); slash >= 0 {
-		id = id[slash+1:]
+	if first, rest, ok := strings.Cut(id, "/"); ok && routeProviderSegment(first) {
+		id = rest
 	}
-	return accounts.CanonicalModelID(id)
+	return accounts.NormalizeModelName(id)
+}
+
+func routeProviderSegment(segment string) bool {
+	segment = strings.ToLower(strings.TrimSpace(segment))
+	if segment == "" {
+		return false
+	}
+	for _, descriptor := range providers.List() {
+		names := []string{strings.ToLower(descriptor.ID)}
+		if descriptor.ID == "meta" {
+			names = append(names, "muse")
+		}
+		for _, name := range names {
+			if segment == name {
+				return true
+			}
+			for _, region := range descriptor.Regions {
+				if segment == name+"-"+strings.ToLower(region.ID) {
+					return true
+				}
+				if strings.EqualFold(region.ID, "global") && segment == name+"-gl" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // FilterModelsForIdentity applies grants after loading the shared catalog.

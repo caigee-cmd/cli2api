@@ -97,6 +97,41 @@ func TestClearAccountQuotaCooldownRefusesNonQuotaUpstream(t *testing.T) {
 	}
 }
 
+func TestClearAccountAuthCooldownPreservesQuotaAndModelClocks(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a1", Provider: "qoder", Region: "global"})
+	p.MarkClassified("a1", Classified{
+		Kind: KindAuth, Cooldown: time.Hour, Message: "unauthorized",
+		Source: CooldownSourceUpstream,
+	})
+	p.MarkClassified("a1", Classified{
+		Kind: KindRateLimit, Model: "glm-5", Cooldown: time.Hour, Message: "rate limited",
+		Source: CooldownSourceUpstream,
+	})
+	p.ClearAccountAuthCooldown("a1")
+	item, _ := p.ByID("a1")
+	if !item.UpstreamDownUntil.IsZero() || item.UpstreamKind != "" {
+		t.Fatalf("auth clock not cleared: %+v", item)
+	}
+	if until, ok := item.ModelDownUntil["glm-5"]; !ok || until.IsZero() {
+		t.Fatalf("model cooldown must survive auth recovery: %+v", item.ModelDownUntil)
+	}
+}
+
+func TestClearAccountAuthCooldownRefusesQuota(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a1", Provider: "qoder", Region: "global"})
+	p.MarkClassified("a1", Classified{
+		Kind: KindQuota, Cooldown: time.Hour, Message: "quota",
+		Source: CooldownSourceUpstream,
+	})
+	p.ClearAccountAuthCooldown("a1")
+	item, _ := p.ByID("a1")
+	if item.UpstreamDownUntil.IsZero() || item.UpstreamKind != KindQuota {
+		t.Fatalf("quota clock must survive auth recovery: %+v", item)
+	}
+}
+
 func TestMarkOKClearsSplitKindsAndUpsertCarriesClocks(t *testing.T) {
 	p := NewPool(nil, nil)
 	p.Upsert(Item{ID: "a1", Provider: "qoder", Region: "global"})

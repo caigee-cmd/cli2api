@@ -1,6 +1,9 @@
 package executor
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // An account whose paid quota is exhausted can still serve a model the provider
 // prices at zero: a free model spends no credits, so the upstream does not
@@ -29,6 +32,42 @@ func TestPickRouteKeepsExhaustedAccountForFreeModel(t *testing.T) {
 	paid := RouteQuery{PublicModel: "ultimate"}
 	if _, ok := pool.PickRoute(paid); ok {
 		t.Fatal("paid model: PickRoute returned the exhausted account, want none")
+	}
+}
+
+// A quota failure from a paid request must not make a known-free model
+// unroutable for the rest of the cooldown window.
+func TestPickRouteFreeModelSurvivesAccountQuotaCooldown(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{
+		ID:         "acc",
+		Provider:   "qoder",
+		Region:     "global",
+		Models:     []string{"free-one", "paid-one"},
+		FreeModels: []string{"free-one"},
+	})
+	pool.MarkClassified("acc", Classified{
+		Kind: KindQuota, Cooldown: time.Hour, Message: "quota exhausted",
+		Source: CooldownSourceUpstream,
+	})
+	if _, ok := pool.PickRoute(RouteQuery{PublicModel: "free-one"}); !ok {
+		t.Fatal("free model was blocked by an account quota cooldown")
+	}
+	paid, ok := pool.PickRoute(RouteQuery{PublicModel: "paid-one"})
+	if ok && pool.RetryAfter(paid, "paid-one") <= 0 {
+		t.Fatalf("paid model leaked through an account quota cooldown: %+v", paid)
+	}
+	if pool.HasCapacity(RouteQuery{PublicModel: "paid-one"}) {
+		t.Fatal("HasCapacity accepted a paid model during account quota cooldown")
+	}
+	if got := pool.ReadyItems(RouteQuery{PublicModel: "paid-one"}); len(got) != 0 {
+		t.Fatalf("ReadyItems paid route = %+v, want none", got)
+	}
+	if !pool.HasCapacity(RouteQuery{PublicModel: "free-one"}) {
+		t.Fatal("HasCapacity rejected the free model during quota cooldown")
+	}
+	if got := pool.ReadyItems(RouteQuery{PublicModel: "free-one"}); len(got) != 1 {
+		t.Fatalf("ReadyItems free route = %+v, want one account", got)
 	}
 }
 

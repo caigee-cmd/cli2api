@@ -96,6 +96,23 @@ func SelectLatestRelease(current, currentCommit, currentBuildTime string, releas
 	if latestVersion.Compare(currentVersion) > 0 {
 		return latest, true, false
 	}
+	// Fixed-version rebuilds keep the same tag and published_at, so the release
+	// body carries an explicit build marker. It is written only after the new
+	// image and updater assets are ready. Legacy releases without a marker fall
+	// back to target_commitish/published_at.
+	if markedCommit := releaseMarker(latest.Body, releaseBuildSHAComment); validReleaseCommit(markedCommit) {
+		if sameReleaseCommit(currentCommit, markedCommit) {
+			return Release{}, false, false
+		}
+		// A fixed-version refresh can keep the same tag and published_at.
+		// When both sides carry an explicit build time, never offer an older
+		// rebuild as an "update" (which would downgrade a newer local build).
+		markedTime := releaseMarker(latest.Body, releaseBuildTimeComment)
+		if validReleaseCommit(markedCommit) && releaseMarkerTimeValid(markedTime) && releaseMarkerTimeValid(currentBuildTime) && !releaseIsNewerThanBuild(markedTime, currentBuildTime) {
+			return Release{}, false, false
+		}
+		return latest, true, true
+	}
 	if sameReleaseCommit(currentCommit, latest.TargetCommitish) {
 		return Release{}, false, false
 	}
@@ -103,6 +120,28 @@ func SelectLatestRelease(current, currentCommit, currentBuildTime string, releas
 		return latest, true, true
 	}
 	return Release{}, false, false
+}
+
+const (
+	releaseBuildSHAComment  = "<!-- cli2api-build-sha:"
+	releaseBuildTimeComment = "<!-- cli2api-build-time:"
+)
+
+func releaseMarkerTimeValid(value string) bool {
+	_, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
+	return err == nil
+}
+
+func releaseMarker(body, prefix string) string {
+	start := strings.Index(body, prefix)
+	if start < 0 {
+		return ""
+	}
+	value := body[start+len(prefix):]
+	if end := strings.Index(value, "-->"); end >= 0 {
+		value = value[:end]
+	}
+	return strings.TrimSpace(value)
 }
 
 func releaseIsNewerThanBuild(publishedAt, buildTime string) bool {

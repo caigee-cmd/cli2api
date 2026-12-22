@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -98,6 +99,7 @@ func (e modelListEntry) modelInfo() providers.ModelInfo {
 		PublicModel: e.Key,
 		DisplayName: display,
 		Credits:     e.Credits,
+		Free:        qwenCreditsZero(e.Credits),
 		Capabilities: providers.ModelCapabilities{
 			ContextWindow: e.MaxInputTokens,
 			MaxOutput:     e.MaxOutputTokens,
@@ -109,6 +111,15 @@ func (e modelListEntry) modelInfo() providers.ModelInfo {
 	}
 }
 
+func qwenCreditsZero(value string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	value = strings.TrimPrefix(value, "x")
+	if fields := strings.Fields(value); len(fields) > 0 {
+		value = strings.TrimSuffix(fields[0], "x")
+	}
+	factor, err := strconv.ParseFloat(value, 64)
+	return err == nil && factor == 0
+}
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,

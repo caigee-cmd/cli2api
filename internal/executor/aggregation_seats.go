@@ -10,12 +10,16 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/core/route"
 )
 
-func (e ChatExecutor) pickSeats(requestID, prefer, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, plan *AggregatePlan) (Item, error) {
-	order := e.orderedSeats(plan, publicModel, allowed, excluded, eligible, len(excluded) == 0)
+func (e ChatExecutor) pickSeats(requestID, prefer, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, plan *AggregatePlan, skips ...aggregateMemberSkip) (Item, error) {
+	var skip aggregateMemberSkip
+	if len(skips) > 0 {
+		skip = skips[0]
+	}
+	order := e.orderedSeats(plan, publicModel, allowed, excluded, eligible, len(excluded) == 0, skip)
 	var picked Item
 	err := route.WalkSeats(order, plan == nil || plan.AllowFallbacks, func(seat accounts.RouteSeat) error {
 		child := planForSeat(plan, seat)
-		item, pickErr := e.pick(requestID, prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, child)
+		item, pickErr := e.pick(requestID, prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, child, skip)
 		if pickErr != nil {
 			return pickErr
 		}
@@ -28,7 +32,11 @@ func (e ChatExecutor) pickSeats(requestID, prefer, providerFilter, regionFilter,
 	return picked, nil
 }
 
-func (e ChatExecutor) orderedSeats(plan *AggregatePlan, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, advance bool) []accounts.RouteSeat {
+func (e ChatExecutor) orderedSeats(plan *AggregatePlan, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, advance bool, skips ...aggregateMemberSkip) []accounts.RouteSeat {
+	var skip aggregateMemberSkip
+	if len(skips) > 0 {
+		skip = skips[0]
+	}
 	seats := append([]accounts.RouteSeat(nil), plan.Seats...)
 	strategy := e.effectivePlanStrategy(plan)
 	readyNeeded := strategy == accounts.AggregationLeastBusy ||
@@ -36,7 +44,7 @@ func (e ChatExecutor) orderedSeats(plan *AggregatePlan, publicModel string, allo
 		strategy == accounts.AggregationAdaptive
 	var ready []Item
 	if readyNeeded {
-		ready = e.readyFor(plan, publicModel, allowed, excluded, eligible)
+		ready = e.readyFor(plan, publicModel, allowed, excluded, eligible, skip)
 	}
 	now := time.Now()
 	metrics := make([]route.SeatMetric, len(seats))
@@ -54,7 +62,7 @@ func (e ChatExecutor) orderedSeats(plan *AggregatePlan, publicModel string, allo
 		case accounts.AggregationFEFOStrategy:
 			m.ExpiryUnix, m.ExpiryOK = seatExpiry(seat, ready, now)
 		case accounts.AggregationAdaptive:
-			q := RouteQuery{PublicModel: publicModel, ModelResolver: plan.resolver()}
+			q := RouteQuery{PublicModel: publicModel, ModelResolver: plan.resolverAt(time.Now(), skip)}
 			m.AdaptiveWeight = seatAdaptiveWeight(seat, ready, e.adaptiveSamples(), q)
 		}
 		metrics[i] = m
@@ -135,13 +143,17 @@ func seatAdaptiveWeight(seat accounts.RouteSeat, ready []Item, samples map[strin
 	return base * best
 }
 
-func (e ChatExecutor) readyFor(plan *AggregatePlan, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool) []Item {
+func (e ChatExecutor) readyFor(plan *AggregatePlan, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, skips ...aggregateMemberSkip) []Item {
 	if e.Pool == nil {
 		return nil
 	}
+	var skip aggregateMemberSkip
+	if len(skips) > 0 {
+		skip = skips[0]
+	}
 	flat := *plan
 	flat.Seats = nil
-	return e.Pool.ReadyItems(e.routeQuery("", "", "", publicModel, allowed, excluded, eligible, &flat))
+	return e.Pool.ReadyItems(e.routeQueryWithSkip("", "", "", publicModel, allowed, excluded, eligible, &flat, skip))
 }
 
 func planForSeat(parent *AggregatePlan, seat accounts.RouteSeat) *AggregatePlan {

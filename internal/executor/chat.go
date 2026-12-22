@@ -505,18 +505,36 @@ func (e ChatExecutor) routeQuery(prefer, providerFilter, regionFilter, publicMod
 	}
 	if len(plan) > 0 && plan[0] != nil {
 		p := plan[0]
-		q.ModelResolver = p.resolver()
+		now := time.Now()
+		q.ModelResolver = p.resolverAt(now, nil)
 		// Member weights always travel with the plan so a global fill-first /
 		// weighted strategy can still rank deployments. StrategyOverride is
 		// only set when the operator opted into per-model strategies.
-		q.WeightResolver = p.weightResolver()
+		q.WeightResolver = p.weightResolverAt(now, nil)
 		strategy := e.effectivePlanStrategy(p)
 		if e.Pool != nil && e.Pool.AggregationStrategyOverride() {
 			q.StrategyOverride = string(strategy)
 		}
 		if strategy == accounts.AggregationPriority {
-			q.PriorityResolver = p.priorityResolver()
+			q.PriorityResolver = p.priorityResolverAt(now, nil)
 		}
+	}
+	return q
+}
+
+// routeQueryWithSkip builds an aggregate query whose resolver ignores members
+// already attempted by this request on the same account. This is what lets a
+// single account fail over from model A to model B without retrying A.
+func (e ChatExecutor) routeQueryWithSkip(prefer, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, plan *AggregatePlan, skip aggregateMemberSkip) RouteQuery {
+	q := e.routeQuery(prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan)
+	if plan == nil || skip == nil {
+		return q
+	}
+	now := time.Now()
+	q.ModelResolver = plan.resolverAt(now, skip)
+	q.WeightResolver = plan.weightResolverAt(now, skip)
+	if q.PriorityResolver != nil {
+		q.PriorityResolver = plan.priorityResolverAt(now, skip)
 	}
 	return q
 }
@@ -526,13 +544,18 @@ func (e ChatExecutor) routeQuery(prefer, providerFilter, regionFilter, publicMod
 // belonging to a later seat resolve to no model and are filtered out by
 // routeMatches, without mutating the pool. The lock is a per-request query
 // constraint only; the pool keeps its full candidate set for other requests.
-func applyFirstSeatLock(q RouteQuery, plan *AggregatePlan) RouteQuery {
+func applyFirstSeatLock(q RouteQuery, plan *AggregatePlan, skips ...aggregateMemberSkip) RouteQuery {
 	if plan == nil || plan.lockSeatGroup == 0 {
 		return q
 	}
 	group := plan.lockSeatGroup
+	var skip aggregateMemberSkip
+	if len(skips) > 0 {
+		skip = skips[0]
+	}
+	now := time.Now()
 	q.ModelResolver = func(item Item) string {
-		member, ok := plan.matchMember(item)
+		member, ok := plan.matchMemberAt(item, now, skip)
 		if !ok || member.SeatGroup != group {
 			return ""
 		}
@@ -557,13 +580,17 @@ func (e ChatExecutor) effectivePlanStrategy(plan *AggregatePlan) accounts.Aggreg
 	return accounts.NormalizeAggregationStrategy(e.Pool.RoutingStrategy())
 }
 
-func (e ChatExecutor) pick(requestID, prefer, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, plan *AggregatePlan) (Item, error) {
-	if plan != nil && len(plan.Seats) > 0 {
-		return e.pickSeats(requestID, prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan)
+func (e ChatExecutor) pick(requestID, prefer, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, plan *AggregatePlan, skips ...aggregateMemberSkip) (Item, error) {
+	var skip aggregateMemberSkip
+	if len(skips) > 0 {
+		skip = skips[0]
 	}
-	query := e.routeQuery(prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan)
+	if plan != nil && len(plan.Seats) > 0 {
+		return e.pickSeats(requestID, prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan, skip)
+	}
+	query := e.routeQueryWithSkip(prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan, skip)
 	if plan != nil && plan.lockSeatGroup > 0 {
-		query = applyFirstSeatLock(query, plan)
+		query = applyFirstSeatLock(query, plan, skip)
 	}
 	if e.Pool != nil {
 		if item, ok := e.Pool.PickRoute(query); ok {
@@ -1264,6 +1291,18 @@ type routeLoop struct {
 	// plan is the immutable per-request aggregate plan; nil for normal routes.
 	// It carries the per-model strategy/weights used by Pool.PickRoute.
 	plan *AggregatePlan
+	// attempted remembers concrete (account, model) pairs already tried by
+	// this request. A failed member stays skipped even when a soft circuit did
+	// not write a cooldown, while another member on the same account can still
+	// be selected.
+	attempted map[string]map[string]struct{}
+	// currentItemID/currentModel/currentTier snapshot the member actually
+	// picked for the current attempt. Failure accounting must use this snapshot
+	// instead of re-resolving after the failed model enters cooldown.
+	currentItemID string
+	currentModel  string
+	currentTier   int
+	currentTierOK bool
 	// tierAttempts and tierBudget apply only to priority aggregation. Each
 	// priority tier gets its own budget, so sibling accounts of the first
 	// provider cannot consume every retry before a lower-priority provider is
@@ -1281,6 +1320,53 @@ type routeLoop struct {
 	// deadline is the wall-clock budget for the whole failover walk. Zero means
 	// no wall-clock cap (tests / zero-value loops).
 	deadline time.Time
+}
+
+// aggregateAttemptBudget counts concrete member attempts, not just accounts.
+// One account can expose several members of a logical model, and each member
+// failure consumes a distinct attempt before the loop gives up.
+func (e ChatExecutor) aggregateAttemptBudget(plan *AggregatePlan, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool) (int, int) {
+	if plan == nil {
+		return 0, 0
+	}
+	if !plan.AllowFallbacks {
+		return 1, 0
+	}
+	pairs := 0
+	if e.Pool != nil {
+		query := e.routeQuery("", providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan)
+		pairs = e.Pool.AggregateCandidateCount(query, plan)
+	}
+	maxAttempts := plan.MaxAttempts
+	strategy := e.effectivePlanStrategy(plan)
+	if maxAttempts <= 0 {
+		attempts := pairs
+		if attempts < 1 {
+			attempts = 1
+		}
+		if strategy == accounts.AggregationPriority {
+			return attempts, attempts
+		}
+		return attempts, 0
+	}
+	attempts := maxAttempts
+	tierBudget := 0
+	if strategy == accounts.AggregationPriority {
+		// LiteLLM-style ordered fallback: each order tier gets its own retry
+		// budget before escalating to the next tier.
+		tierBudget = maxAttempts
+		attempts = maxAttempts * plan.PriorityTierCount()
+	}
+	if pairs > 0 && pairs < attempts {
+		attempts = pairs
+	}
+	if attempts < 1 {
+		attempts = 1
+	}
+	if tierBudget > attempts {
+		tierBudget = attempts
+	}
+	return attempts, tierBudget
 }
 
 func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter string, req translate.ChatRequest) routeLoop {
@@ -1338,58 +1424,15 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 		}
 	}
 	// Per-model failover settings win over the executor global attempt budget.
-	// AllowFallbacks=false means the single best account only; MaxAttempts caps
-	// how many distinct accounts/members may be tried for one logical model.
-	//
-	// Keep aggregated routes at the same single candidate scan as normal routes:
-	// attemptsFor already does that scan, so a plan must not call attemptsFor and
-	// then LenRoute again. Only count candidates here when failover is possible.
+	// Aggregated routes count concrete (account, member) pairs because one
+	// account may expose multiple models behind one logical ID.
 	var attempts int
 	var tierBudget int
 	if aggPlan != nil {
-		attempts = aggPlan.MaxAttempts
-		if !aggPlan.AllowFallbacks {
-			attempts = 1
-		} else if attempts <= 0 {
-			// Zero is the exhaustive policy: try every account that can serve
-			// this logical route. It is the default for new dispatch groups.
-			attempts = 1
-			if e.Pool != nil {
-				query := e.routeQuery("", providerFilter, regionFilter, req.Model, allowed, nil, nil, aggPlan)
-				if n := e.Pool.LenRoute(query); n > 0 {
-					attempts = n
-				}
-			}
-			if e.effectivePlanStrategy(aggPlan) == accounts.AggregationPriority {
-				// Do not exclude sibling accounts inside a tier before the
-				// overall exhaustive budget is spent; the route may still be
-				// refused by every member and only then should it fail.
-				tierBudget = attempts
-			}
-		} else if e.effectivePlanStrategy(aggPlan) == accounts.AggregationPriority {
-			// LiteLLM-style ordered fallback: each order tier gets its own
-			// retry budget before escalating to the next tier. A global budget
-			// would otherwise be spent entirely on sibling accounts of the
-			// first provider when MaxAttempts is smaller than that provider's
-			// account count.
-			tierBudget = attempts
-			attempts *= aggPlan.PriorityTierCount()
-			if e.Pool != nil {
-				query := e.routeQuery("", providerFilter, regionFilter, req.Model, allowed, nil, nil, aggPlan)
-				if n := e.Pool.LenRoute(query); n > 0 && n < attempts {
-					attempts = n
-				}
-			}
-		} else if e.Pool != nil {
-			query := e.routeQuery("", providerFilter, regionFilter, req.Model, allowed, nil, nil, aggPlan)
-			if n := e.Pool.LenRoute(query); n > 0 && n < attempts {
-				attempts = n
-			}
-		}
+		attempts, tierBudget = e.aggregateAttemptBudget(aggPlan, providerFilter, regionFilter, req.Model, allowed, nil, nil)
 	} else {
 		attempts = e.attemptsFor(providerFilter, regionFilter, req.Model, allowed, nil)
-	}
-	// Applies to aggregated routes as well: exhaustive (MaxAttempts=0) and
+	} // Applies to aggregated routes as well: exhaustive (MaxAttempts=0) and
 	// priority-tier multiplication both walk candidates, so they share the
 	// same per-request cap as plain routes.
 	if attempts > maxExhaustiveAttempts {
@@ -1408,6 +1451,7 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 		allowed:        allowed,
 		resolver:       resolver,
 		plan:           aggPlan,
+		attempted:      map[string]map[string]struct{}{},
 		attempts:       attempts,
 		ctx:            ctx,
 		kindBudget:     NewKindBudget(e.effectiveRetryPolicy()),
@@ -1478,13 +1522,13 @@ func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, err
 			Failover: false,
 		}, nil)
 	}
-	item, err := e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan)
+	item, err := e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan, l.skipAttempted)
 	// A model that appeared upstream after the last catalog snapshot looks
 	// exactly like a permanently missing model. Refresh the candidate accounts
 	// once, then re-pick against the new snapshots. The gate keeps a stream of
 	// typo'd requests from probing every account on every attempt.
 	if err != nil && l.tryLazyCatalogRefresh(e, publicModel, err) {
-		item, err = e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan)
+		item, err = e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan, l.skipAttempted)
 	}
 	if err != nil {
 		// Sticky routing pins the bound provider and region before this pick.
@@ -1511,14 +1555,19 @@ func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, err
 				l.providerFilter = ""
 				l.regionFilter = ""
 				l.regionPinned = false
-				l.attempts = e.attemptsFor(l.providerFilter, l.regionFilter, publicModel, l.allowed, l.eligible, l.resolver)
-				item, err = e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan)
+				if l.plan != nil {
+					l.attempts, _ = e.aggregateAttemptBudget(l.plan, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible)
+				} else {
+					l.attempts = e.attemptsFor(l.providerFilter, l.regionFilter, publicModel, l.allowed, l.eligible, l.resolver)
+				}
+				item, err = e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan, l.skipAttempted)
 			}
 		}
 		if err != nil {
 			return Item{}, l.index, err
 		}
 	}
+	l.rememberPickedAttempt(item, publicModel)
 	attemptIndex := l.index
 	e.observeRouting(&l.routing, item.ID)
 	l.prefer = ""
@@ -1536,11 +1585,57 @@ func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, err
 	return item, attemptIndex, nil
 }
 
-// attemptModel returns the concrete model used for this item. It is the
-// resolved real model for aggregated requests, otherwise the public model.
-// Cooldowns must be recorded against this value so different providers/models
-// behind one virtual ID do not share a cooldown.
+func (l *routeLoop) skipAttempted(item Item, model string) bool {
+	if l == nil || len(l.attempted) == 0 || strings.TrimSpace(model) == "" {
+		return false
+	}
+	_, ok := l.attempted[item.ID][CanonicalModelID(model)]
+	return ok
+}
+
+func (l *routeLoop) rememberPickedAttempt(item Item, fallbackModel string) {
+	if l == nil || l.plan == nil {
+		return
+	}
+	model := fallbackModel
+	if resolved := l.plan.resolverAt(time.Now(), l.skipAttempted)(item); resolved != "" {
+		model = resolved
+	}
+	l.currentItemID = item.ID
+	l.currentModel = model
+	l.currentTier, l.currentTierOK = l.plan.PriorityForModel(item, model)
+}
+
+func (l *routeLoop) rememberFailedAttempt(item Item) {
+	if l == nil || l.plan == nil {
+		return
+	}
+	model := ""
+	if l.currentItemID == item.ID {
+		model = l.currentModel
+	}
+	if model == "" && l.resolver != nil {
+		model = l.resolver(item)
+	}
+	if model == "" {
+		return
+	}
+	if l.attempted == nil {
+		l.attempted = map[string]map[string]struct{}{}
+	}
+	if l.attempted[item.ID] == nil {
+		l.attempted[item.ID] = map[string]struct{}{}
+	}
+	l.attempted[item.ID][CanonicalModelID(model)] = struct{}{}
+}
+
+// attemptModel returns the concrete model used for this item. It snapshots
+// the member chosen before dispatch so a post-failure resolver cannot report
+// a different live member as the one that failed.
 func (l routeLoop) attemptModel(item Item, req translate.ChatRequest) string {
+	if l.currentModel != "" && (l.currentItemID == "" || l.currentItemID == item.ID) {
+		return l.currentModel
+	}
 	if l.resolver != nil {
 		if model := l.resolver(item); model != "" {
 			return model
@@ -1711,14 +1806,29 @@ func (l *routeLoop) exclude(item Item) {
 // mirrors mature gateways' session affinity: sticky on the cache-hit path,
 // failover invalidates the binding.
 func (l *routeLoop) failover(e ChatExecutor, item Item) {
-	l.exclude(item)
+	l.rememberFailedAttempt(item)
 	l.noteTierFailure(e, item)
+	// For an aggregate route, the failed unit is a concrete member, not the
+	// whole account. If another member on the same account is still live,
+	// leave the account eligible so the next pick can resolve that member.
+	if _, alreadyExcluded := l.excluded[item.ID]; !alreadyExcluded && l.canServeAnotherMember(e, item) {
+		return
+	}
+	l.exclude(item)
 	// Any non-pin route that already carries a session key can have a stale
 	// binding (including a sticky-escape that started on another account).
 	// Invalidate it so the next turn does not retry the failed account first.
 	if l.routing.Source != routingPin && l.routing.SessionKey != "" && e.SessionAffinity != nil {
 		e.SessionAffinity.Forget(l.routing.SessionKey)
 	}
+}
+
+func (l *routeLoop) canServeAnotherMember(e ChatExecutor, item Item) bool {
+	if l == nil || l.plan == nil || e.Pool == nil {
+		return false
+	}
+	current, ok := e.Pool.ByID(item.ID)
+	return ok && l.plan.CanServeAccountAt(current, time.Now(), l.skipAttempted)
 }
 
 // noteTierFailure gives each priority tier its own retry budget. Once the
@@ -1729,7 +1839,13 @@ func (l *routeLoop) noteTierFailure(e ChatExecutor, item Item) {
 	if l.plan == nil || e.effectivePlanStrategy(l.plan) != accounts.AggregationPriority || l.tierAttempts == nil || e.Pool == nil {
 		return
 	}
-	tier, ok := l.plan.Priority(item)
+	tier, ok := 0, false
+	if l.currentTierOK && (l.currentItemID == "" || l.currentItemID == item.ID) {
+		tier, ok = l.currentTier, true
+	}
+	if !ok {
+		tier, ok = l.plan.Priority(item)
+	}
 	if !ok {
 		return
 	}

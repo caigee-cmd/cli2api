@@ -918,7 +918,7 @@ func (p *Pool) ReadyItems(q RouteQuery) []Item {
 	q.percentFloorDefault = p.defaultPercentFloor
 	out := make([]Item, 0, len(p.items))
 	for _, item := range p.items {
-		if routeMatches(item, q) && !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) && itemScheduleOpen(item, now) {
+		if routeMatches(item, q) && routeAccountAvailable(item, q, now) && !itemModelDown(item, q, now) && !itemSaturated(item) && itemScheduleOpen(item, now) {
 			out = append(out, item.cloneReady())
 		}
 	}
@@ -957,6 +957,59 @@ func (p *Pool) RotateIDs(key string, ids []string, advance bool) []string {
 	return out
 }
 
+// AggregateCandidateCount counts concrete (account, member) pairs that can
+// serve one aggregate route. LenRoute intentionally counts accounts, but a
+// request may need several attempts on the same account when it exposes more
+// than one member model. The retry budget must cover those member attempts or
+// a healthy second member can never be reached.
+func (p *Pool) AggregateCandidateCount(q RouteQuery, plan *AggregatePlan) int {
+	if p == nil || plan == nil {
+		return 0
+	}
+	members := plan.routingMembers()
+	if len(members) == 0 {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	normalizeRouteFilters(&q)
+	now := time.Now()
+	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
+		q.fefoNow = now
+	}
+	q.creditFloorDefault = p.defaultCreditFloor
+	q.percentFloorDefault = p.defaultPercentFloor
+	count := 0
+	for i := range p.items {
+		item := p.items[i]
+		if !itemScheduleOpen(item, now) {
+			continue
+		}
+		for _, member := range members {
+			if member.AccountID != "" && member.AccountID != item.ID {
+				continue
+			}
+			if member.Region != "" && NormalizeRegion(member.Region) != itemRegion(item) {
+				continue
+			}
+			if aggregateMemberProvider(member.Provider) != aggregateMemberProvider(itemProvider(item)) {
+				continue
+			}
+			if !itemHasModel(item, member.Model) {
+				continue
+			}
+			memberQuery := q
+			memberQuery.PublicModel = member.Model
+			memberQuery.ModelResolver = nil
+			memberQuery.PriorityResolver = nil
+			memberQuery.WeightResolver = nil
+			if routeMatches(item, memberQuery) {
+				count++
+			}
+		}
+	}
+	return count
+}
 func (p *Pool) LenRoute(q RouteQuery) int {
 	if p == nil {
 		return 0
@@ -996,7 +1049,7 @@ func (p *Pool) HasCapacity(q RouteQuery) bool {
 	q.creditFloorDefault = p.defaultCreditFloor
 	q.percentFloorDefault = p.defaultPercentFloor
 	for _, item := range p.items {
-		if routeMatches(item, q) && !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) && itemScheduleOpen(item, now) {
+		if routeMatches(item, q) && routeAccountAvailable(item, q, now) && !itemModelDown(item, q, now) && !itemSaturated(item) && itemScheduleOpen(item, now) {
 			return true
 		}
 	}
@@ -1121,7 +1174,7 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 		if !routeMatches(item, q) {
 			continue
 		}
-		if !itemDown(item, now) && !itemModelDown(item, q, now) && !itemSaturated(item) && itemScheduleOpen(item, now) {
+		if routeAccountAvailable(item, q, now) && !itemModelDown(item, q, now) && !itemSaturated(item) && itemScheduleOpen(item, now) {
 			cand = append(cand, i)
 		}
 	}
@@ -1143,7 +1196,7 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 			if !routeHintMatches(item, q) {
 				continue
 			}
-			if !itemDown(item, now) && !itemModelDown(item, q, now) && itemScheduleOpen(item, now) {
+			if routeAccountAvailable(item, q, now) && !itemModelDown(item, q, now) && itemScheduleOpen(item, now) {
 				// Saturated only — skip; not a candidate for the retry hint.
 				continue
 			}
@@ -1331,7 +1384,7 @@ func (p *Pool) preferAccountLocked(q RouteQuery, now time.Time) (Item, bool, boo
 	if routeModel(q.PublicModel) != "" && !itemCouldServeModel(*pinned, effectiveModel(*pinned, q)) {
 		return Item{}, true, false
 	}
-	if routeMatches(*pinned, q) && !itemDown(*pinned, now) &&
+	if routeMatches(*pinned, q) && routeAccountAvailable(*pinned, q, now) &&
 		!itemModelDown(*pinned, q, now) && !itemSaturated(*pinned) && itemScheduleOpen(*pinned, now) {
 		return *pinned, true, true
 	}
@@ -1559,6 +1612,30 @@ func itemSaturated(item Item) bool {
 
 // itemModelDown applies the per-model cooldown: one model hitting a limit
 // must not take the whole account offline for other models.
+// routeAccountAvailable treats a known-free model as usable through an
+// account-wide quota cooldown. The quota clock proves the paid balance is
+// exhausted, not that a zero-priced model is unavailable. Gateway, auth, and
+// every other account-wide failure still block the free route.
+func routeAccountAvailable(item Item, q RouteQuery, now time.Time) bool {
+	if !itemDown(item, now) {
+		return true
+	}
+	if !itemServesFreeModel(item, effectiveModel(item, q)) {
+		return false
+	}
+	if !item.GatewayDownUntil.IsZero() && now.Before(item.GatewayDownUntil) {
+		return false
+	}
+	if !item.UpstreamDownUntil.IsZero() && now.Before(item.UpstreamDownUntil) {
+		kind := item.UpstreamKind
+		if kind == "" {
+			kind = item.LastKind
+		}
+		return kind == KindQuota
+	}
+	// Legacy snapshots predate the split clocks.
+	return item.UpstreamDownUntil.IsZero() && item.GatewayDownUntil.IsZero() && item.LastKind == KindQuota
+}
 func itemModelDown(item Item, q RouteQuery, now time.Time) bool {
 	// Empty cooldown map is the common case; checking it before resolving the
 	// model skips the normalization/allocations PickRoute would pay per candidate.
@@ -1848,6 +1925,58 @@ func (p *Pool) ClearAccountQuotaCooldown(id string) {
 		if gatewayActive {
 			// The active gateway clock owns the account error state now.
 			if it.LastKind == KindQuota || it.LastKind == "" {
+				it.LastKind = it.GatewayKind
+			}
+		} else {
+			it.LastError = ""
+			it.LastKind = ""
+			it.BackoffLevel = 0
+		}
+		p.stateCounter++
+		it.StateVersion = p.stateCounter
+		snapshot := it.cloneObserver()
+		changed = &snapshot
+		break
+	}
+	observer := p.observer
+	p.mu.Unlock()
+	if changed != nil && observer != nil {
+		observer(*changed)
+	}
+}
+
+// ClearAccountAuthCooldown drops only an account-wide upstream auth cooldown.
+// A successful authenticated check-in proves the credential works; it does not
+// prove that a quota, rate-limit, or model-specific failure has recovered.
+func (p *Pool) ClearAccountAuthCooldown(id string) {
+	if p == nil || id == "" {
+		return
+	}
+	var changed *Item
+	p.mu.Lock()
+	for i := range p.items {
+		it := &p.items[i]
+		if it.ID != id {
+			continue
+		}
+		if it.UpstreamDownUntil.IsZero() && !it.DownUntil.IsZero() {
+			it.UpstreamDownUntil = it.DownUntil
+			it.UpstreamKind = it.LastKind
+		}
+		kind := it.UpstreamKind
+		if kind == "" {
+			kind = it.LastKind
+		}
+		if it.UpstreamDownUntil.IsZero() || kind != KindAuth {
+			p.mu.Unlock()
+			return
+		}
+		it.UpstreamDownUntil = time.Time{}
+		it.UpstreamKind = ""
+		syncAccountDownUntil(it)
+		gatewayActive := !it.GatewayDownUntil.IsZero() && time.Now().Before(it.GatewayDownUntil)
+		if gatewayActive {
+			if it.LastKind == KindAuth || it.LastKind == "" {
 				it.LastKind = it.GatewayKind
 			}
 		} else {
@@ -3101,7 +3230,7 @@ func (p *Pool) RoutableItems(q RouteQuery) []Item {
 		if !routeMatches(item, q) {
 			continue
 		}
-		if itemDown(item, now) || itemModelDown(item, q, now) || itemSaturated(item) || !itemScheduleOpen(item, now) {
+		if !routeAccountAvailable(item, q, now) || itemModelDown(item, q, now) || itemSaturated(item) || !itemScheduleOpen(item, now) {
 			continue
 		}
 		items = append(items, item.cloneProbe())

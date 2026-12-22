@@ -144,6 +144,21 @@ func TestValidateApplyRequestRejectsUnknownBackupName(t *testing.T) {
 	}
 }
 
+func TestValidateApplyRequestRequiresExplicitDowngradeOptIn(t *testing.T) {
+	request := ApplyRequest{
+		CurrentVersion: "v0.2.2",
+		TargetVersion:  "v0.2.1",
+		BackupPath:     "/data/backups/qoder-20260824T010203.000000000Z.db",
+	}
+	if err := validateApplyRequest(request); err == nil {
+		t.Fatal("implicit downgrade accepted")
+	}
+	request.AllowDowngrade = true
+	if err := validateApplyRequest(request); err != nil {
+		t.Fatalf("explicit rollback rejected: %v", err)
+	}
+}
+
 func TestStageHostBinaryRejectsMismatchedChecksum(t *testing.T) {
 	dir := t.TempDir()
 	hostPath := filepath.Join(dir, "cli2api-updater")

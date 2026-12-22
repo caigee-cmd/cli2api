@@ -20,6 +20,41 @@ func TestSelectNextReleaseTargetsLatestStableVersion(t *testing.T) {
 	}
 }
 
+func TestSelectLatestReleaseUsesFixedBuildMarkerAcrossRepeatedRefreshes(t *testing.T) {
+	const currentCommit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const nextCommit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	release := Release{
+		TagName:         "v0.8.19",
+		TargetCommitish: currentCommit,
+		PublishedAt:     "2026-12-22T10:00:00Z",
+		Body:            "notes\n<!-- cli2api-build-sha: " + nextCommit + " -->\n",
+	}
+	next, ok, same := SelectLatestRelease("v0.8.19", currentCommit, "2026-12-23T10:00:00Z", []Release{release})
+	if !ok || !same || next.TagName != "v0.8.19" {
+		t.Fatalf("marked rebuild not selected: ok=%v same=%v release=%+v", ok, same, next)
+	}
+	if _, ok, same := SelectLatestRelease("v0.8.19", nextCommit, "2026-12-24T10:00:00Z", []Release{release}); ok || same {
+		t.Fatal("already-running marked build must not be offered again")
+	}
+}
+func TestSelectLatestReleaseDoesNotDowngradeNewerFixedBuild(t *testing.T) {
+	const oldCommit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const newCommit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	release := Release{
+		TagName:     "v0.8.19",
+		PublishedAt: "2026-12-22T10:00:00Z",
+		Body: "notes\n<!-- cli2api-build-sha: " + oldCommit + " -->\n" +
+			"<!-- cli2api-build-time: 2026-12-22T10:00:00Z -->\n",
+	}
+	if _, ok, same := SelectLatestRelease("v0.8.19", newCommit, "2026-12-23T10:00:00Z", []Release{release}); ok || same {
+		t.Fatal("older fixed-version rebuild must not downgrade a newer local build")
+	}
+	release.Body = "notes\n<!-- cli2api-build-sha: " + oldCommit + " -->\n" +
+		"<!-- cli2api-build-time: 2026-12-24T10:00:00Z -->\n"
+	if _, ok, same := SelectLatestRelease("v0.8.19", newCommit, "2026-12-23T10:00:00Z", []Release{release}); !ok || !same {
+		t.Fatal("newer fixed-version rebuild must still be offered")
+	}
+}
 func TestSelectLatestReleaseRefreshesFixedVersionOnlyWhenCommitChanges(t *testing.T) {
 	releases := []Release{{
 		TagName:         "v0.8.19",

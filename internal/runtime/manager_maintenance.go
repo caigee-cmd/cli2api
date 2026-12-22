@@ -416,7 +416,7 @@ func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) 
 func (manager *Manager) clearCheckinCooldown(ctx context.Context, accountID string) error {
 	if manager.pool != nil {
 		if _, ok := manager.pool.ByID(accountID); ok {
-			manager.pool.MarkOK(accountID, "")
+			manager.pool.ClearAccountAuthCooldown(accountID)
 			manager.Flush()
 			return nil
 		}
@@ -424,10 +424,30 @@ func (manager *Manager) clearCheckinCooldown(ctx context.Context, accountID stri
 
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := manager.poolState.RecordPoolState(persistCtx, accounts.PoolState{ID: accountID}); err != nil {
+	rows, err := manager.poolState.LoadCooldowns(persistCtx)
+	if err != nil {
 		return err
 	}
-	return manager.poolState.SaveCooldowns(persistCtx, accountID, nil)
+	kept := make([]accounts.CooldownRow, 0, len(rows))
+	state := accounts.PoolState{ID: accountID}
+	for _, row := range rows {
+		if row.AccountID != accountID {
+			continue
+		}
+		if row.Model == "" && accounts.NormalizeCooldownSource(row.Source) == accounts.CooldownSourceUpstream && row.Kind == accounts.KindAuth {
+			continue
+		}
+		kept = append(kept, row)
+		if row.Model == "" && (state.DownUntil.IsZero() || row.DownUntil.After(state.DownUntil)) {
+			state.DownUntil = row.DownUntil
+			state.LastError = row.Message
+			state.LastErrorKind = row.Kind
+		}
+	}
+	if err := manager.poolState.RecordPoolState(persistCtx, state); err != nil {
+		return err
+	}
+	return manager.poolState.SaveCooldowns(persistCtx, accountID, kept)
 }
 
 func (manager *Manager) refreshCheckinQuota(ctx context.Context, accountID string, adapter providers.Adapter) {
