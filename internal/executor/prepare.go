@@ -25,6 +25,31 @@ type PrepareError struct {
 	Message string
 }
 
+// providerScope records whether the caller explicitly selected one upstream
+// provider (via a provider-prefixed model or a non-pool legacy route). A
+// session binding may carry the provider internally, but a bare pooled model is
+// still allowed to leave a temporarily exhausted provider on failover.
+type providerScopeContextKey struct{}
+
+type providerScopeValue struct {
+	scoped bool
+}
+
+func withProviderScope(ctx context.Context, scoped bool) context.Context {
+	if ctx == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, providerScopeContextKey{}, providerScopeValue{scoped: scoped})
+}
+
+func providerScopeFromContext(ctx context.Context) (bool, bool) {
+	if ctx == nil {
+		return false, false
+	}
+	value, ok := ctx.Value(providerScopeContextKey{}).(providerScopeValue)
+	return value.scoped, ok
+}
+
 func (e *PrepareError) Error() string {
 	if e == nil {
 		return ""
@@ -149,6 +174,7 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	}
 
 	providerFilter, modelRegion := ResolveProviderFilter(&request, in.CrossProviderPool || in.ModelAggregation)
+	providerScoped := ProviderPrefix(publicModel) != "" || (!in.CrossProviderPool && providerFilter != "")
 	prefer := strings.TrimSpace(in.PreferAccount)
 	baseProviderFilter := providerFilter
 	providerFilter = ApplyPinnedProviderFilter(e.Pool, providerFilter, publicModel, prefer)
@@ -217,6 +243,7 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		effectiveAllow = nil
 	}
 	ctx := WithAllowedProviders(WithRequestID(in.Context, requestID), effectiveAllow)
+	ctx = withProviderScope(ctx, providerScoped)
 	// Session affinity is on by default: header/conversation id when present,
 	// otherwise ContentSessionSeed for multi-turn without client headers.
 	// Providers read ConversationFromContext to pin Trae conversation_id and

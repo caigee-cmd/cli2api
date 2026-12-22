@@ -39,6 +39,72 @@ func newCheckinManager(t *testing.T, checkiner providers.AccountCheckiner) (*Man
 	return manager, account
 }
 
+type checkinQuotaProber struct {
+	calls atomic.Int64
+}
+
+func (p *checkinQuotaProber) Probe(context.Context, string) (providers.AccountHealth, error) {
+	return providers.AccountHealth{}, nil
+}
+
+func (p *checkinQuotaProber) Quota(ctx context.Context, _ string) (*providers.QuotaInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p.calls.Add(1)
+	return &providers.QuotaInfo{
+		ProviderID: "qoder", Total: 100, Remaining: 100, Unit: "credits",
+		FetchedAt: time.Now().UTC().Format(time.RFC3339),
+		Windows:   []providers.QuotaWindow{{ID: "credits", Total: 100, Remaining: 100, Unit: "credits"}},
+	}, nil
+}
+
+func newCheckinManagerWithProber(t *testing.T, checkiner providers.AccountCheckiner, prober providers.AccountProber) (*Manager, Account) {
+	t.Helper()
+	store, err := sqlstore.OpenStore(filepath.Join(t.TempDir(), "checkin-refresh.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	manager := NewManager(ManagerConfig{DataDir: t.TempDir()}, store, nil)
+	t.Cleanup(func() { manager.Close() })
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "qoder", Checkin: checkiner, Prober: prober})
+	manager.SetProviders(registry)
+	enabled := true
+	account, err := store.Create(context.Background(), accounts.CreateAccount{Name: "CN", Provider: "qoder", Region: "cn", Enabled: true, AutoCheckin: &enabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.pool.Upsert(Item{ID: account.ID, Provider: "qoder", Region: "cn", Runtime: "in_process"})
+	return manager, account
+}
+
+func TestCheckinPreservesQuotaRefreshAfterClientCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	prober := &checkinQuotaProber{}
+	manager, account := newCheckinManagerWithProber(t, checkinFunc(func(context.Context, string) (providers.CheckinResult, error) {
+		cancel()
+		return providers.CheckinResult{Status: "success", Message: "claimed"}, nil
+	}), prober)
+
+	updated, err := manager.CheckinAccount(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.LastCheckinStatus != "success" {
+		t.Fatalf("checkin status = %q, want success", updated.LastCheckinStatus)
+	}
+	if prober.calls.Load() != 1 {
+		t.Fatalf("quota probe calls = %d, want 1 after a durable claim", prober.calls.Load())
+	}
+	item, ok := manager.pool.ByID(account.ID)
+	if !ok || item.Quota == nil || item.Quota.Remaining != 100 || item.Quota.FetchedAt == "" {
+		t.Fatalf("pool quota = %+v, want refreshed 100-credit snapshot", item.Quota)
+	}
+}
+
 func TestCheckinCapabilityRecordsAndDeduplicates(t *testing.T) {
 	var calls atomic.Int64
 	manager, account := newCheckinManager(t, checkinFunc(func(context.Context, string) (providers.CheckinResult, error) {

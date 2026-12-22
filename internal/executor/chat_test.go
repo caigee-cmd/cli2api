@@ -256,6 +256,62 @@ func TestChatNonStreamCrossProviderFailoverReleasesRegionPin(t *testing.T) {
 	}
 }
 
+func TestChatNonStreamBareModelStickyQuotaEscapesToAnotherProvider(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"model":"shared","choices":[{"message":{"content":"OK-W"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
+	}))
+	defer other.Close()
+
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "q1", URL: "http://127.0.0.1:1", Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"shared"}})
+	pool.Upsert(Item{ID: "w1", URL: other.URL, Provider: "workbuddy", Region: "cn", Runtime: "child_process", Models: []string{"shared"}})
+	pool.MergeQuota("q1", &accounts.QuotaSnapshot{
+		Used: 100, Total: 100, Remaining: 0, Percentage: 100, Unit: "credits", Exceeded: true,
+	})
+
+	ex := NewChatExecutor(pool, "")
+	ex.HTTPClient = other.Client()
+	ex.SessionAffinity.Bind("session-quota-escape", "q1")
+
+	got, err := ex.ChatNonStream(WithSessionKey(context.Background(), "session-quota-escape"), translate.ChatRequest{
+		Model: "shared", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AccountID != "w1" || got.Provider != "workbuddy" {
+		t.Fatalf("got %+v, want bare cross-provider quota failover to w1", got)
+	}
+	if bound, ok := ex.SessionAffinity.Get("session-quota-escape"); !ok || bound != "w1" {
+		t.Fatalf("session binding = %q, %v; want w1", bound, ok)
+	}
+}
+
+func TestChatNonStreamExplicitProviderStickyKeepsQuotaTerminal(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("explicit provider scope must not escape to another provider")
+	}))
+	defer other.Close()
+
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "q1", URL: "http://127.0.0.1:1", Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"shared"}})
+	pool.Upsert(Item{ID: "w1", URL: other.URL, Provider: "workbuddy", Region: "cn", Runtime: "child_process", Models: []string{"shared"}})
+	pool.MergeQuota("q1", &accounts.QuotaSnapshot{
+		Used: 100, Total: 100, Remaining: 0, Percentage: 100, Unit: "credits", Exceeded: true,
+	})
+
+	ex := NewChatExecutor(pool, "")
+	ex.SessionAffinity.Bind("session-explicit-quota", "q1")
+	ctx := withProviderScope(WithSessionKey(context.Background(), "session-explicit-quota"), true)
+	_, err := ex.ChatNonStream(ctx, translate.ChatRequest{
+		Model: "shared", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "", "qoder")
+	var execution *ExecutionError
+	if !errors.As(err, &execution) || execution.Classified.Kind != accounts.KindQuota {
+		t.Fatalf("err = %v, want terminal quota error for explicit provider scope", err)
+	}
+}
+
 func TestChatNonStreamPinnedCNDoesNotEscapeToGlobal(t *testing.T) {
 	cn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Qoder-Account", "c1")

@@ -41,7 +41,9 @@ func (manager *Manager) ClaimStudentCredit(ctx context.Context, accountID string
 		err = fmt.Errorf("provider returned an invalid student-credit result")
 	}
 	if err == nil && result.Status == "success" {
-		manager.refreshCheckinQuota(claimCtx, accountID, adapter)
+		refreshCtx, cancelRefresh := manager.checkinRefreshContext(claimCtx)
+		manager.refreshCheckinQuota(refreshCtx, accountID, adapter)
+		cancelRefresh()
 	}
 	return result, err
 }
@@ -170,7 +172,9 @@ func (manager *Manager) checkinAccount(ctx context.Context, accountID string, al
 				return account, fmt.Errorf("clear cooldown after check-in: %w", err)
 			}
 		}
-		manager.refreshCheckinQuota(ctx, accountID, adapter)
+		refreshCtx, cancelRefresh := manager.checkinRefreshContext(ctx)
+		manager.refreshCheckinQuota(refreshCtx, accountID, adapter)
+		cancelRefresh()
 		return manager.store.Get(ctx, accountID)
 	}
 	result, checkErr := adapter.Checkin.Checkin(ctx, accountID)
@@ -202,12 +206,30 @@ func (manager *Manager) checkinAccount(ctx context.Context, accountID string, al
 		}
 	}
 	if result.Status != "skipped" {
-		manager.refreshCheckinQuota(ctx, accountID, adapter)
+		refreshCtx, cancelRefresh := manager.checkinRefreshContext(ctx)
+		manager.refreshCheckinQuota(refreshCtx, accountID, adapter)
+		cancelRefresh()
 	}
 	readCtx, stopReading := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stopReading()
 	updated, err := manager.store.Get(readCtx, accountID)
 	return updated, errors.Join(checkErr, err)
+}
+
+// checkinRefreshContext detaches post-claim work from the client request. A
+// successful claim is durable even when the console tab closes or the HTTP
+// request is canceled; quota/catalog refresh must still run so the account
+// card reflects the newly granted credits promptly.
+func (manager *Manager) checkinRefreshContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+	if manager == nil || manager.runCtx == nil {
+		return refreshCtx, cancel
+	}
+	stop := context.AfterFunc(manager.runCtx, cancel)
+	return refreshCtx, func() {
+		stop()
+		cancel()
+	}
 }
 
 const (

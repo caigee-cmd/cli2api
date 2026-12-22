@@ -225,6 +225,11 @@ type routingPlan struct {
 	SessionKey   string
 	BoundAccount string
 	PublicModel  string
+	// ProviderScoped records that the caller explicitly selected one upstream
+	// provider. A bare cross-provider model can still carry a provider filter
+	// after session affinity is resolved, but that filter is an internal hint
+	// and must not stop quota failover to another provider.
+	ProviderScoped bool
 	// agg is the immutable aggregate plan for this request, used only to label
 	// why a sticky pin was overridden by canvas priority. Nil for plain routes.
 	agg *AggregatePlan
@@ -340,9 +345,15 @@ func stickyAccountCanServeModel(item Item, publicModel string) bool {
 func (e ChatExecutor) prepareRouting(ctx context.Context, prefer, providerFilter string, req translate.ChatRequest, plan *AggregatePlan) (string, string, string, routingPlan) {
 	prefer = strings.TrimSpace(prefer)
 	providerFilter = strings.ToLower(strings.TrimSpace(providerFilter))
+	providerScoped, scopeKnown := providerScopeFromContext(ctx)
+	if !scopeKnown {
+		// Direct executor callers have no Prepare context; a non-empty
+		// providerFilter is their explicit scope.
+		providerScoped = providerFilter != ""
+	}
 	publicModel := req.Model
 	if prefer != "" {
-		return prefer, providerFilter, "", routingPlan{Source: routingPin, PublicModel: publicModel}
+		return prefer, providerFilter, "", routingPlan{Source: routingPin, PublicModel: publicModel, ProviderScoped: providerScoped}
 	}
 
 	planRoute := routingPlan{Source: routingPool, SessionKey: resolveSessionKey(ctx, req), PublicModel: publicModel, agg: plan}
@@ -387,7 +398,8 @@ func (e ChatExecutor) prepareRouting(ctx context.Context, prefer, providerFilter
 		return "", providerFilter, "", planRoute
 	}
 	return item.ID, itemProvider(item), accounts.NormalizeRegion(item.Region), routingPlan{
-		Source: routingSticky, SessionKey: planRoute.SessionKey, BoundAccount: item.ID, PublicModel: publicModel, agg: plan,
+		Source: routingSticky, SessionKey: planRoute.SessionKey, BoundAccount: item.ID, PublicModel: publicModel,
+		ProviderScoped: providerScoped, agg: plan,
 	}
 }
 
@@ -1488,7 +1500,7 @@ func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, err
 					pinnedRegion = accounts.NormalizeRegion(pinned.Region)
 				}
 			}
-			allowQuotaEscape := l.plan != nil && l.plan.AllowFallbacks
+			allowQuotaEscape := (l.plan != nil && l.plan.AllowFallbacks) || (l.plan == nil && !l.routing.ProviderScoped)
 			if exhausted, escapeReason := stickyPinnedProviderExhausted(err, allowQuotaEscape); exhausted &&
 				e.providerHasCapacity(pinnedProvider, pinnedRegion, publicModel, l.allowed, l.eligible, l.plan) {
 				if e.SessionAffinity != nil {
