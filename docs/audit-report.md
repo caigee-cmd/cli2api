@@ -376,6 +376,19 @@ WorkBuddy 签到此前只要 claim 接口返回 code 0 就记录成功；同时�
 
 验证：生产容器 running/healthy，`/health` 与 `/ready` 返回 200，实际版本 `v0.8.20`、提交 `b3502d35e14112bd3d4b68d309ad9a646a5284ab`、镜像 ID `sha256:0fa1bab10dd55bcacb15bd0b0176657a7a5f60e0f4e566f32ba8eba079aff2ae`；updater job `de7cb16c13043779` 状态 `succeeded`，保留 `same_version_refresh`、`allow_downgrade` 和 source 切换能力。
 
+### 2.45 空闲自检首次真实运行结果与边界
+
+生产 `v0.8.20` 启动后按配置等待 30 分钟静默窗口，并在 UTC `2026-12-22T17:01:51Z` 发出首个空闲探测：
+
+- 模型：`hy4flash-free`
+- Provider：`workbuddy`
+- 免费确认：`free=true`
+- 单次请求结果：上游返回 `429 / code=6004`，网关记录 `ok=false`，没有伪造成功。
+- 网关侧副作用检查：WorkBuddy 账号额度快照与 `fetched_at` 未被探测改写；未发现该探针写入账号级或模型级冷却。
+- 生产更新器状态仍为 `succeeded`，容器仍为 healthy，`/health` 与 `/ready` 均为 200。
+
+该结果证明空闲自检确实会走真实路由并记录真实上游结果；`429` 属于上游返回，不是目录或本地健康失败。目录侧 `custom` 仍显示既有的 `GROUP_CLOSED`（API Key 分组关闭时段）陈旧标记；`codearts`、`deveco`、`trae`、`workbuddy` 目录为 fresh。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
