@@ -2,6 +2,7 @@ package update
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 )
@@ -11,22 +12,27 @@ type ReleaseSource interface {
 }
 
 type Info struct {
-	CurrentVersion   string    `json:"current_version"`
-	NextVersion      string    `json:"next_version,omitempty"`
-	SkippedVersions  []string  `json:"skipped_versions,omitempty"`
-	RollbackVersions []Release `json:"rollback_versions,omitempty"`
-	RecentReleases   []Release `json:"recent_releases,omitempty"`
-	HasUpdate        bool      `json:"has_update"`
-	Managed          bool      `json:"managed"`
-	Cached           bool      `json:"cached"`
-	Warning          string    `json:"warning,omitempty"`
-	Release          *Release  `json:"release,omitempty"`
+	CurrentVersion     string    `json:"current_version"`
+	NextVersion        string    `json:"next_version,omitempty"`
+	SkippedVersions    []string  `json:"skipped_versions,omitempty"`
+	RollbackVersions   []Release `json:"rollback_versions,omitempty"`
+	RecentReleases     []Release `json:"recent_releases,omitempty"`
+	HasUpdate          bool      `json:"has_update"`
+	Managed            bool      `json:"managed"`
+	Cached             bool      `json:"cached"`
+	Warning            string    `json:"warning,omitempty"`
+	Release            *Release  `json:"release,omitempty"`
+	Source             string    `json:"source,omitempty"`
+	GitHubRepository   string    `json:"github_repository,omitempty"`
+	ImageRepository    string    `json:"image_repository,omitempty"`
+	SourceConfigurable bool      `json:"source_configurable,omitempty"`
 }
 
 type Checker struct {
 	currentVersion string
 	source         ReleaseSource
 	cacheTTL       time.Duration
+	sourceMu       sync.Mutex
 	mu             sync.Mutex
 	cached         *Info
 	expiresAt      time.Time
@@ -36,7 +42,32 @@ func NewChecker(currentVersion string, source ReleaseSource) *Checker {
 	return &Checker{currentVersion: currentVersion, source: source, cacheTTL: 10 * time.Minute}
 }
 
+// SetRepository switches the release source without leaking a cached result
+// from the previous repository. It is intentionally limited to source
+// implementations that expose SetRepo; arbitrary URLs are never accepted.
+func (c *Checker) SetRepository(repo string) {
+	repo = strings.TrimSpace(repo)
+	if repo == "" {
+		return
+	}
+	c.sourceMu.Lock()
+	defer c.sourceMu.Unlock()
+	setter, ok := c.source.(interface{ SetRepo(string) bool })
+	if !ok {
+		return
+	}
+	if !setter.SetRepo(repo) {
+		return
+	}
+	c.mu.Lock()
+	c.cached = nil
+	c.expiresAt = time.Time{}
+	c.mu.Unlock()
+}
+
 func (c *Checker) Check(ctx context.Context, force bool) (Info, error) {
+	c.sourceMu.Lock()
+	defer c.sourceMu.Unlock()
 	current, err := ParseVersion(c.currentVersion)
 	if err != nil {
 		return Info{CurrentVersion: c.currentVersion, Managed: false, Warning: "development build"}, nil

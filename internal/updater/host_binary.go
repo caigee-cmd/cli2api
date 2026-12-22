@@ -18,6 +18,10 @@ import (
 const maxHostBinaryBytes = 64 << 20
 
 func (e *Executor) stageHostBinary(ctx context.Context, version string, progress func(string)) error {
+	return e.stageHostBinaryFromRepo(ctx, e.config.GitHubRepo, version, progress)
+}
+
+func (e *Executor) stageHostBinaryFromRepo(ctx context.Context, githubRepository, version string, progress func(string)) error {
 	hostPath := strings.TrimSpace(e.config.HostBinaryPath)
 	if hostPath == "" {
 		return nil
@@ -26,14 +30,14 @@ func (e *Executor) stageHostBinary(ctx context.Context, version string, progress
 		progress("host_binary")
 	}
 	asset := hostUpdaterAssetName()
-	body, err := e.downloadReleaseFile(ctx, version, asset)
+	body, err := e.downloadReleaseFileFromRepo(ctx, githubRepository, version, asset)
 	if err != nil {
 		return fmt.Errorf("download host updater: %w", err)
 	}
 	if len(body) == 0 || len(body) > maxHostBinaryBytes {
 		return fmt.Errorf("host updater is empty or too large")
 	}
-	checksums, err := e.downloadReleaseFile(ctx, version, "cli2api-updater_checksums.txt")
+	checksums, err := e.downloadReleaseFileFromRepo(ctx, githubRepository, version, "cli2api-updater_checksums.txt")
 	if err != nil {
 		return fmt.Errorf("download host updater checksums: %w", err)
 	}
@@ -133,10 +137,14 @@ func (e *Executor) RestartHost() {
 }
 
 func (e *Executor) downloadReleaseFile(ctx context.Context, version, name string) ([]byte, error) {
+	return e.downloadReleaseFileFromRepo(ctx, e.config.GitHubRepo, version, name)
+}
+
+func (e *Executor) downloadReleaseFileFromRepo(ctx context.Context, githubRepository, version, name string) ([]byte, error) {
 	if e.fetch != nil {
 		return e.fetch(ctx, version, name)
 	}
-	downloadURL := fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", strings.Trim(e.config.GitHubRepo, "/"), version, name)
+	downloadURL := fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", strings.Trim(githubRepository, "/"), version, name)
 	if err := validateHostBinaryURL(downloadURL); err != nil {
 		return nil, err
 	}

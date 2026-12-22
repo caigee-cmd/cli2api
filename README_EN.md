@@ -39,6 +39,14 @@ cd cli2api
 ./scripts/start.sh        # Windows: scripts\start.ps1
 ```
 
+The first deployment provisions the managed updater automatically. Linux needs
+sudo once; macOS / Windows register a background service for the current user.
+After setup, releases no longer require shell commands on the host.
+The default update source is `caigee-cmd/cli2api`; set
+`CLI2API_UPDATE_SOURCE=fork` in `deploy/.env` for the personal fork, or override
+the image/repository explicitly. After deployment, the same choice can be
+switched from **System → Updates**; the host updater persists it.
+
 1. Save the **administrator key** printed on first start.
 2. Open `http://127.0.0.1:3010`, sign in, and add an account under **Accounts**.
 3. Create a client key under **API keys**, then pick a model and test it under **Access**.
@@ -67,7 +75,7 @@ The Go gateway handles authentication, routing, and request logging. PAT-backed 
 - **Three APIs**: Chat Completions, Responses, and Anthropic Messages, plus model listing. Streaming and function tools included.
 - **Many accounts**: balanced weighted rotation, adaptive (error / latency / load scoring with exploration), fill-first, least-busy, and opt-in same-provider earliest-expiry-first (FEFO). Automatic selection, session affinity, concurrency limits, cooldowns, and failover stay on.
 - **One console**: accounts, models, client keys, proxies, quotas, and request logs.
-- **Docker**: account data persists. An optional host updater downloads, confirms, and rolls back from the console.
+- **Docker**: account data persists. The official launchers install and verify the required host updater; download, confirm, and rollback releases from the console.
 
 Qoder CN, WorkBuddy, and Trae are implemented; live-account acceptance is still pending. Kimi Code CN and CodeArts have single-account end-to-end acceptance. CodeArts quota-exhaustion failover, and live upgrade / rollback, are still pending. Experimental providers are not promised individually; their state is whatever the code currently does.
 

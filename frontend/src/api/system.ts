@@ -12,6 +12,10 @@ export type UpdateAgentStatus = {
   error?: string
   started_at?: string
   finished_at?: string
+  source?: string
+  github_repository?: string
+  image_repository?: string
+  source_configurable?: boolean
 }
 
 export type UpdatePreparationStatus = {
@@ -20,10 +24,18 @@ export type UpdatePreparationStatus = {
   state: string
   current_version?: string
   target_version?: string
+  source?: string
   backup_path?: string
   error?: string
   started_at?: string
   finished_at?: string
+}
+
+export type UpdateSourceOption = {
+  id: string
+  label: string
+  github_repository: string
+  image_repository: string
 }
 
 export type SystemUpdateInfo = {
@@ -47,6 +59,11 @@ export type SystemUpdateInfo = {
   has_update: boolean
   managed: boolean
   cached: boolean
+  source?: string
+  github_repository?: string
+  image_repository?: string
+  source_configurable?: boolean
+  sources?: UpdateSourceOption[]
   warning?: string
   release?: {
     tag_name: string
@@ -135,6 +152,13 @@ export type StartUpdateResult = {
 
 export function fetchSystemUpdate(force = false) {
   return api<SystemUpdateInfo>(`/api/system/update${force ? '?force=1' : ''}`)
+}
+
+export function setSystemUpdateSource(source: string) {
+  return api<{ source: string; github_repository: string; image_repository: string; sources: UpdateSourceOption[] }>('/api/system/update/source', {
+    method: 'PUT',
+    body: JSON.stringify({ source }),
+  })
 }
 
 export function fetchSystemSettings() {

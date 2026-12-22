@@ -40,11 +40,13 @@ type Config struct {
 	ListenAddress string
 	AuthToken     string
 	StatusFile    string
+	Source        string
 }
 
 type Service struct {
 	config  Config
 	applier applier
+	source  string
 	mu      sync.Mutex
 	status  control.AgentStatus
 	cancel  context.CancelFunc
@@ -53,8 +55,19 @@ type Service struct {
 var backupNamePattern = regexp.MustCompile(`^qoder-[0-9]{8}T[0-9]{6}\.[0-9]{9}Z\.db$`)
 
 func NewService(config Config, applier applier) *Service {
-	service := &Service{config: config, applier: applier, status: control.AgentStatus{ProtocolVersion: control.AgentProtocolVersion, Available: true, StagedUpdate: true, State: "idle"}}
+	source := control.UpdateSourceUpstream
+	if normalized, err := control.NormalizeUpdateSource(config.Source); err == nil {
+		source = normalized
+	}
+	service := &Service{
+		config: config, applier: applier, source: source,
+		status: control.AgentStatus{ProtocolVersion: control.AgentProtocolVersion, Available: true, StagedUpdate: true, State: "idle", Source: source},
+	}
 	service.loadStatus()
+	if normalized, err := control.NormalizeUpdateSource(service.status.Source); err == nil {
+		service.source = normalized
+	}
+	service.status = withSourceInfo(service.status, service.source)
 	return service
 }
 
@@ -62,6 +75,7 @@ func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
 	mux.HandleFunc("/v1/status", s.handleStatus)
+	mux.HandleFunc("/v1/source", s.handleSource)
 	mux.HandleFunc("/v1/prepare", s.handlePrepare)
 	mux.HandleFunc("/v1/apply", s.handleApply)
 	mux.HandleFunc("/v1/cancel", s.handleCancel)
@@ -153,6 +167,55 @@ func (s *Service) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "protocol_version": control.AgentProtocolVersion})
 }
 
+func withSourceInfo(status control.AgentStatus, source string) control.AgentStatus {
+	info := control.UpdateSourceInfoOrDefault(source)
+	status.Source = info.ID
+	status.GitHubRepository = info.GitHubRepository
+	status.ImageRepository = info.ImageRepository
+	status.SourceConfigurable = true
+	return status
+}
+
+func (s *Service) handleSource(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.mu.Lock()
+		status := withSourceInfo(s.status, s.source)
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, status)
+	case http.MethodPut, http.MethodPost:
+		var request struct {
+			Source string `json:"source"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		source, err := control.NormalizeUpdateSource(request.Source)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.mu.Lock()
+		if isActiveState(s.status.State) || s.status.State == "ready_to_apply" {
+			s.mu.Unlock()
+			writeError(w, http.StatusConflict, "update already in progress")
+			return
+		}
+		s.source = source
+		s.status.Source = source
+		s.status = withSourceInfo(s.status, source)
+		s.persistStatusLocked()
+		status := withSourceInfo(s.status, source)
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, status)
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "GET or PUT only")
+	}
+}
+
 func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "GET only")
@@ -160,12 +223,30 @@ func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	status := s.status
+	source := s.source
 	s.mu.Unlock()
 	status.ProtocolVersion = control.AgentProtocolVersion
 	status.Available = true
 	status.StagedUpdate = true
 	status.Version = buildinfo.Version
+	status = withSourceInfo(status, source)
 	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Service) resolveRequestSource(value string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(value) == "" {
+		return s.source, nil
+	}
+	source, err := control.NormalizeUpdateSource(value)
+	if err != nil {
+		return "", err
+	}
+	if source != s.source {
+		return "", fmt.Errorf("update source %q is not selected", source)
+	}
+	return source, nil
 }
 
 func (s *Service) handleUpdate(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +261,12 @@ func (s *Service) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	source, err := s.resolveRequestSource(request.Source)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	request.Source = source
 	if err := validateApplyRequest(request); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -200,6 +287,12 @@ func (s *Service) handlePrepare(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	source, err := s.resolveRequestSource(request.Source)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	request.Source = source
 	if err := validatePrepareRequest(request); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -225,7 +318,7 @@ func (s *Service) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	s.cancel = cancel
-	s.status = control.AgentStatus{ProtocolVersion: control.AgentProtocolVersion, Available: true, StagedUpdate: true, State: "queued", JobID: jobID, CurrentVersion: request.CurrentVersion, TargetVersion: request.TargetVersion, StartedAt: now}
+	s.status = control.AgentStatus{ProtocolVersion: control.AgentProtocolVersion, Available: true, StagedUpdate: true, State: "queued", JobID: jobID, CurrentVersion: request.CurrentVersion, TargetVersion: request.TargetVersion, Source: request.Source, StartedAt: now}
 	s.persistStatusLocked()
 	s.mu.Unlock()
 
@@ -248,7 +341,7 @@ func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request) {
 		s.cancel()
 		s.cancel = nil
 	}
-	s.status = control.AgentStatus{ProtocolVersion: control.AgentProtocolVersion, Available: true, StagedUpdate: true, State: "idle", FinishedAt: time.Now().UTC().Format(time.RFC3339)}
+	s.status = withSourceInfo(control.AgentStatus{ProtocolVersion: control.AgentProtocolVersion, Available: true, StagedUpdate: true, State: "idle", Source: s.source, FinishedAt: time.Now().UTC().Format(time.RFC3339)}, s.source)
 	s.persistStatusLocked()
 	writeJSON(w, http.StatusOK, s.status)
 }
@@ -265,6 +358,12 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	source, err := s.resolveRequestSource(request.Source)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	request.Source = source
 	if err := validateApplyRequest(request); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -277,7 +376,7 @@ func (s *Service) handleApply(w http.ResponseWriter, r *http.Request) {
 func (s *Service) startApply(w http.ResponseWriter, request ApplyRequest, requireReady bool) {
 	s.mu.Lock()
 	if requireReady {
-		if s.status.State != "ready_to_apply" || s.status.TargetVersion != request.TargetVersion || s.status.CurrentVersion != request.CurrentVersion {
+		if s.status.State != "ready_to_apply" || s.status.TargetVersion != request.TargetVersion || s.status.CurrentVersion != request.CurrentVersion || (s.status.Source != "" && s.status.Source != request.Source) {
 			s.mu.Unlock()
 			writeError(w, http.StatusConflict, "target image is not prepared")
 			return
@@ -299,7 +398,7 @@ func (s *Service) startApply(w http.ResponseWriter, request ApplyRequest, requir
 	s.status = control.AgentStatus{
 		ProtocolVersion: control.AgentProtocolVersion,
 		Available:       true, StagedUpdate: true, State: "queued", JobID: jobID,
-		CurrentVersion: request.CurrentVersion, TargetVersion: request.TargetVersion,
+		CurrentVersion: request.CurrentVersion, TargetVersion: request.TargetVersion, Source: request.Source,
 		BackupPath: request.BackupPath, StartedAt: now,
 	}
 	s.persistStatusLocked()

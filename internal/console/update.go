@@ -49,6 +49,15 @@ func (h *Handler) HandleSystemUpdateCancel(w http.ResponseWriter, r *http.Reques
 	coord.HandleCancel(w, r)
 }
 
+func (h *Handler) HandleSystemUpdateSource(w http.ResponseWriter, r *http.Request) {
+	coord := h.updateCoordinator()
+	if coord == nil {
+		writeErr(w, http.StatusServiceUnavailable, "update_unavailable", "update coordinator unavailable")
+		return
+	}
+	coord.HandleSource(w, r)
+}
+
 func (h *Handler) HandleSystemUpdateRollback(w http.ResponseWriter, r *http.Request) {
 	coord := h.updateCoordinator()
 	if coord == nil {

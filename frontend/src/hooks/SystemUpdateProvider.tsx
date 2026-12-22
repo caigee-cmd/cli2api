@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { applyPreparedSystemUpdate, cancelSystemUpdate, fetchSystemUpdate, rollbackSystemUpdate, startSystemUpdate, type StartUpdateResult, type SystemUpdateInfo } from '@/api/system'
+import { applyPreparedSystemUpdate, cancelSystemUpdate, fetchSystemUpdate, rollbackSystemUpdate, setSystemUpdateSource, startSystemUpdate, type StartUpdateResult, type SystemUpdateInfo } from '@/api/system'
 import { useI18n } from '@/hooks/useI18n'
 import { SystemUpdateContext, type SystemUpdateController } from './useSystemUpdate'
 
@@ -19,6 +19,7 @@ export function SystemUpdateProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true)
   const [checking, setChecking] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [sourceBusy, setSourceBusy] = useState(false)
   const [error, setError] = useState('')
   const [started, setStarted] = useState<StartUpdateResult | null>(null)
   const [reloadIn, setReloadIn] = useState<number | null>(null)
@@ -95,10 +96,10 @@ export function SystemUpdateProvider({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer)
   }, [reloadIn])
 
-  const canPrepare = Boolean(info?.managed && info?.has_update && info?.next_version && info?.agent?.available && !readyToApply && !busy && !submitting && reloadIn == null)
-  const canApply = Boolean(readyToApply && info?.agent?.available && !applying && !submitting && reloadIn == null)
+  const canPrepare = Boolean(info?.managed && info?.has_update && info?.next_version && info?.agent?.available && !readyToApply && !busy && !submitting && !sourceBusy && reloadIn == null)
+  const canApply = Boolean(readyToApply && info?.agent?.available && !applying && !submitting && !sourceBusy && reloadIn == null)
   const canCancel = Boolean(info?.agent?.available && (preparing || readyToApply) && !applying && !submitting && reloadIn == null)
-  const canRollback = Boolean(info?.managed && info?.agent?.available && (info.rollback_versions?.length ?? 0) > 0 && !readyToApply && !busy && !submitting && reloadIn == null)
+  const canRollback = Boolean(info?.managed && info?.agent?.available && (info.rollback_versions?.length ?? 0) > 0 && !readyToApply && !busy && !submitting && !sourceBusy && reloadIn == null)
   const primaryLabel = reloadIn != null
     ? t('updateReloadingIn', { seconds: reloadIn })
     : canApply
@@ -163,6 +164,21 @@ export function SystemUpdateProvider({ children }: { children: ReactNode }) {
     }
   }
 
+  async function changeSource(source: string) {
+    if (!source || source === info?.source || sourceBusy) return
+    setSourceBusy(true)
+    setError('')
+    try {
+      await setSystemUpdateSource(source)
+      await load(true, true)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('updateSourceChangeFailed'))
+      await load(false, true)
+    } finally {
+      setSourceBusy(false)
+    }
+  }
+
   async function cancelPreparedUpdate() {
     setSubmitting(true)
     setError('')
@@ -179,10 +195,10 @@ export function SystemUpdateProvider({ children }: { children: ReactNode }) {
   }
 
   const controller: SystemUpdateController = {
-    info, loading, checking, submitting, error, setError, reloadIn, load, elapsed,
+    info, loading, checking, submitting, sourceBusy, error, setError, reloadIn, load, elapsed,
     readyToApply, busy, justUpdated, targetVersion, newerThanPrepared, updateStateText,
     canPrepare, canApply, canCancel, canRollback, primaryLabel, statusHint,
-    prepareUpdate, confirmUpdate, cancelPreparedUpdate, rollbackTo,
+    prepareUpdate, confirmUpdate, cancelPreparedUpdate, rollbackTo, changeSource,
   }
   return <SystemUpdateContext.Provider value={controller}>{children}</SystemUpdateContext.Provider>
 }

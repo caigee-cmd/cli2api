@@ -2,8 +2,9 @@
 
 ## 1. Start
 
-Docker Compose is the supported installation. Use Docker Engine + Compose on
-Linux or Docker Desktop on macOS / Windows (Linux containers).
+Docker Compose runs the application. The supported launchers also provision and
+verify the required host updater. Use Docker Engine + Compose on Linux or Docker
+Desktop on macOS / Windows (Linux containers).
 The `qoder-data` volume stores SQLite and account credentials. Source runs are
 for development and do not support managed updates.
 
@@ -26,8 +27,9 @@ back to a local build when necessary, and wait for `/health` (liveness). The
 Compose healthcheck uses `/ready` (readiness), which also checks SQLite and
 draining state.
 
-To run Compose directly, create `deploy/.env` first (an empty file is enough
-for defaults; do not overwrite an existing file):
+To run Compose directly for development or manual operation, create
+`deploy/.env` first (an empty file is enough for defaults; do not overwrite an
+existing file). This bypasses host-updater provisioning:
 
 ```bash
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
@@ -202,6 +204,9 @@ console; environment variables cannot replace it.
 | `UPDATE_AGENT_URL` | empty | Docker Desktop host updater URL, written by the installer |
 | `UPDATE_AGENT_TOKEN` | empty | Docker Desktop updater token, written by the installer |
 | `CLI2API_UPDATER_SOCKET_DIR` | platform-specific | Host directory mounted read-only for the Linux updater socket |
+| `CLI2API_UPDATE_SOURCE` | `upstream` | Initial managed update source: `upstream` or `fork`; the console selector persists later changes in the host updater |
+| `CLI2API_IMAGE_REPOSITORY` | unset | Optional downstream image mirror override for the host updater |
+| `CLI2API_GITHUB_REPOSITORY` | unset | Optional downstream release mirror override for the host updater |
 
 These are process settings; Compose passes only variables declared in its
 `environment` section. For variables not listed there, add them through a local
@@ -274,9 +279,33 @@ base64 data URLs, and Codex image modalities all pass through, and each model's
 declared capability is exposed as `supports_images` on `/v1/models` and
 `/api/models`. Zhipu does not declare image input.
 
-## 6. Managed updates (optional)
+## 6. Managed updates
 
-Start `qoder-api-proxy` once before installing the optional host updater.
+Managed updates are provisioned by the supported deployment launchers; the
+host updater is required, not an optional feature. `scripts/start.sh` and
+`scripts/start.ps1` start the application, install the platform updater when
+needed, recreate the application once to load its updater connection, and
+verify that the running container can reach it. Re-running a launcher does not
+reinstall or restart an already healthy updater.
+
+Managed updates default to the canonical `caigee-cmd/cli2api` release and
+GHCR image. Set `CLI2API_UPDATE_SOURCE=fork` in `deploy/.env` to use the
+personal `guyu233/cli2api` release instead; `CLI2API_IMAGE_REPOSITORY` and
+`CLI2API_GITHUB_REPOSITORY` remain available as explicit mirror overrides.
+The same two trusted sources are available from **System → Updates** in the
+console. The selector updates the host updater configuration; it does not
+silently downgrade a running version when the selected source has an older
+release.
+
+On Linux, deployment installs a systemd service and therefore requires root
+privileges once (the shell launcher uses `sudo` when needed). macOS installs a
+per-user LaunchAgent; Windows installs a per-user Scheduled Task. The Windows
+launcher must run as the Docker Desktop user, and Docker Desktop must use Linux
+containers.
+
+Direct `docker compose up` is a development/manual path and does not provision
+host services. For a managed production deployment, use the platform launcher
+above; do not skip updater installation.
 
 | Host | Container platform | Updater asset |
 |------|--------------------|---------------|
@@ -289,27 +318,6 @@ Start `qoder-api-proxy` once before installing the optional host updater.
 
 Installers prefer checksum-verified release binaries and fall back to the
 running container's binary or a local Go build when needed.
-
-macOS + Docker Desktop:
-
-```bash
-./deploy/install-updater.sh
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --force-recreate qoder-api-proxy
-```
-
-Linux + systemd:
-
-```bash
-sudo ./deploy/install-updater.sh
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d --force-recreate qoder-api-proxy
-```
-
-Windows + Docker Desktop in Linux-container mode, from the logged-in Docker user's PowerShell:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy\install-updater.ps1
-docker compose --env-file deploy\.env -f deploy\docker-compose.yml up -d --force-recreate qoder-api-proxy
-```
 
 The application container never receives the Docker socket. Linux uses a private
 Unix Socket. macOS runs a per-user LaunchAgent and Windows runs a current-user

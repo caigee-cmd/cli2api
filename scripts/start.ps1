@@ -14,6 +14,32 @@ function Invoke-Compose {
     return ($LASTEXITCODE -eq 0)
 }
 
+function Read-EnvValue {
+    param([string]$Key)
+    if (-not (Test-Path $EnvFile)) { return "" }
+    $Match = Get-Content $EnvFile | Where-Object { $_ -match "^$([Regex]::Escape($Key))=" } | Select-Object -First 1
+    if (-not $Match) { return "" }
+    return ($Match -replace "^$([Regex]::Escape($Key))=", "").Trim()
+}
+
+function Apply-InitialImageSource {
+    if (-not [string]::IsNullOrWhiteSpace($env:CLI2API_IMAGE)) { return }
+    $Image = Read-EnvValue "CLI2API_IMAGE"
+    if (-not [string]::IsNullOrWhiteSpace($Image)) {
+        $env:CLI2API_IMAGE = $Image
+        return
+    }
+    $Source = $env:CLI2API_UPDATE_SOURCE
+    if ([string]::IsNullOrWhiteSpace($Source)) { $Source = Read-EnvValue "CLI2API_UPDATE_SOURCE" }
+    if ([string]::IsNullOrWhiteSpace($Source)) { $Source = "upstream" }
+    switch ($Source.ToLowerInvariant()) {
+        "upstream" { $env:CLI2API_IMAGE = "ghcr.io/caigee-cmd/cli2api:latest" }
+        "fork" { $env:CLI2API_IMAGE = "ghcr.io/guyu233/cli2api:latest" }
+        "guyu" { $env:CLI2API_IMAGE = "ghcr.io/guyu233/cli2api:latest" }
+        default { throw "CLI2API_UPDATE_SOURCE must be upstream or fork, got '$Source'." }
+    }
+}
+
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     throw "Docker is required. Install and start Docker Desktop first."
 }
@@ -21,6 +47,7 @@ if (-not (Test-Path $EnvFile)) {
     Copy-Item $EnvExample $EnvFile
     Write-Host "Created $EnvFile; SQLite will generate the API key on first startup."
 }
+Apply-InitialImageSource
 & docker info *> $null
 if ($LASTEXITCODE -ne 0) {
     throw "Docker Desktop is not running."
@@ -53,6 +80,11 @@ if (-not $Healthy) {
     [void](Invoke-Compose ps)
     [void](Invoke-Compose logs --no-color --tail=100 qoder-api-proxy)
     throw "CLI2API did not become healthy."
+}
+
+& (Join-Path $RootDir "deploy\install-updater.ps1")
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install or verify the required managed updater."
 }
 
 Write-Host "CLI2API is running at http://127.0.0.1:3010"

@@ -6,8 +6,11 @@ ENV_FILE="${ROOT_DIR}/deploy/.env"
 COMPOSE_FILE="${ROOT_DIR}/deploy/docker-compose.yml"
 CONTAINER_NAME="qoder-api-proxy"
 SERVICE_NAME="qoder-api-proxy"
+# Managed updates default to the canonical upstream. Set
+# CLI2API_UPDATE_SOURCE=fork in deploy/.env to use this personal fork instead.
 IMAGE_REPOSITORY="ghcr.io/caigee-cmd/cli2api"
 GITHUB_REPOSITORY="caigee-cmd/cli2api"
+UPDATE_SOURCE="upstream"
 
 require_commands() {
   for command in "$@"; do
@@ -28,6 +31,73 @@ ensure_env_file() {
 read_env_value() {
   local key="$1"
   awk -v key="${key}" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }' "${ENV_FILE}"
+}
+
+apply_repository_source() {
+  local source image github default_image default_github
+  source="${CLI2API_UPDATE_SOURCE:-$(read_env_value CLI2API_UPDATE_SOURCE)}"
+  source="${source:-upstream}"
+  case "${source}" in
+    guyu) source="fork" ;;
+  esac
+  case "${source}" in
+    upstream)
+      default_image="ghcr.io/caigee-cmd/cli2api"
+      default_github="caigee-cmd/cli2api"
+      ;;
+    fork)
+      default_image="ghcr.io/guyu233/cli2api"
+      default_github="guyu233/cli2api"
+      ;;
+    *)
+      echo "CLI2API_UPDATE_SOURCE must be upstream or fork, got '${source}'." >&2
+      exit 1
+      ;;
+  esac
+  image="${CLI2API_IMAGE_REPOSITORY:-$(read_env_value CLI2API_IMAGE_REPOSITORY)}"
+  github="${CLI2API_GITHUB_REPOSITORY:-$(read_env_value CLI2API_GITHUB_REPOSITORY)}"
+  IMAGE_REPOSITORY="${image:-${default_image}}"
+  GITHUB_REPOSITORY="${github:-${default_github}}"
+  UPDATE_SOURCE="${source}"
+  # The first Compose run happens before the updater service exists. Persist
+  # the selected image so later Compose calls and updater reconnects use the
+  # same repository as the selected release source.
+  if [[ -z "${CLI2API_IMAGE:-}" && -z "$(read_env_value CLI2API_IMAGE)" ]]; then
+    set_env_value CLI2API_IMAGE "${IMAGE_REPOSITORY}:latest"
+  fi
+}
+
+agent_healthcheck() {
+  local agent_url token
+  agent_url="$(read_env_value UPDATE_AGENT_URL)"
+  if [[ -n "${agent_url}" ]]; then
+    token="$(read_env_value UPDATE_AGENT_TOKEN)"
+    docker exec "${CONTAINER_NAME}" curl --silent --fail \
+      --header "Authorization: Bearer ${token}" \
+      "${agent_url%/}/health" >/dev/null
+  else
+    docker exec "${CONTAINER_NAME}" curl --silent --fail \
+      --unix-socket /run/cli2api-updater/updater.sock \
+      http://localhost/health >/dev/null
+  fi
+}
+
+reconcile_application() {
+  local attempt
+  if ! agent_healthcheck; then
+    docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" \
+      up -d --force-recreate "${SERVICE_NAME}"
+    for attempt in {1..60}; do
+      if curl --silent --fail http://127.0.0.1:3010/health >/dev/null 2>&1 && agent_healthcheck; then
+        echo "Application is connected to the managed updater."
+        return 0
+      fi
+      sleep 1
+    done
+    echo "Application cannot reach the managed updater. Check the updater service and deployment configuration." >&2
+    return 1
+  fi
+  echo "Application is already connected to the managed updater."
 }
 
 set_env_value() {
@@ -161,6 +231,11 @@ install_linux() {
   fi
   require_commands docker systemctl install mktemp awk curl stat chown
   ensure_env_file
+  apply_repository_source
+  if systemctl is-active --quiet cli2api-updater.service && agent_healthcheck; then
+    echo "Managed updater is already installed and reachable."
+    return
+  fi
   set_env_value CLI2API_UPDATER_SOCKET_DIR /run/cli2api-updater
   set_env_value UPDATE_AGENT_URL ""
   set_env_value UPDATE_AGENT_TOKEN ""
@@ -215,6 +290,8 @@ ExecStart=/usr/local/bin/cli2api-updater \\
   --service ${SERVICE_NAME} \\
   --container ${CONTAINER_NAME} \\
   --image-repository ${IMAGE_REPOSITORY} \\
+  --github-repository ${GITHUB_REPOSITORY} \\
+  --source ${UPDATE_SOURCE} \\
   --health-url http://127.0.0.1:3010/health
 Restart=always
 RestartSec=3
@@ -241,6 +318,11 @@ install_macos() {
     exit 1
   fi
   ensure_env_file
+  apply_repository_source
+  if launchctl print "gui/${UID}/com.caigee.cli2api-updater" >/dev/null 2>&1 && agent_healthcheck; then
+    echo "Managed updater is already installed and reachable."
+    return
+  fi
 
   local token
   token="$(read_env_value UPDATE_AGENT_TOKEN)"
@@ -295,6 +377,8 @@ install_macos() {
     printf ' %q' --service "${SERVICE_NAME}"
     printf ' %q' --container "${CONTAINER_NAME}"
     printf ' %q' --image-repository "${IMAGE_REPOSITORY}"
+    printf ' %q' --github-repository "${GITHUB_REPOSITORY}"
+    printf ' %q' --source "${UPDATE_SOURCE}"
     printf ' %q' --health-url http://127.0.0.1:3010/health
     printf '\n'
   } > "${wrapper}"
@@ -358,5 +442,5 @@ case "$(uname -s)" in
     ;;
 esac
 
-echo "Managed updater installed. Recreate qoder-api-proxy once so it can use the updater channel:"
-echo "docker compose --env-file ${ENV_FILE} -f ${COMPOSE_FILE} up -d --force-recreate qoder-api-proxy"
+reconcile_application
+echo "Managed updater is installed and verified."

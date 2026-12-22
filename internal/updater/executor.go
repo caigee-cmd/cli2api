@@ -29,6 +29,7 @@ type ExecutorConfig struct {
 	HealthTimeout   time.Duration
 	HostBinaryPath  string
 	GitHubRepo      string
+	Source          string
 	GitHubToken     string
 	RestartCommand  []string
 }
@@ -117,6 +118,9 @@ func NewExecutor(config ExecutorConfig) *Executor {
 	if strings.TrimSpace(config.GitHubRepo) == "" {
 		config.GitHubRepo = "caigee-cmd/cli2api"
 	}
+	if strings.TrimSpace(config.Source) == "" {
+		config.Source = control.UpdateSourceUpstream
+	}
 	return &Executor{
 		config: config,
 		runner: execCommandRunner{},
@@ -129,6 +133,31 @@ func NewExecutor(config ExecutorConfig) *Executor {
 		// but strip Authorization off api.github.com and pin public-IP dials.
 		download: newDownloadHTTPClient(),
 	}
+}
+
+func (e *Executor) repositoryForSource(source string) (string, string, error) {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		source = e.config.Source
+	}
+	info, err := control.UpdateSourceInfoFor(source)
+	if err != nil {
+		return "", "", err
+	}
+	imageRepository := info.ImageRepository
+	githubRepository := info.GitHubRepository
+	upstream, _ := control.UpdateSourceInfoFor(control.UpdateSourceUpstream)
+	fork, _ := control.UpdateSourceInfoFor(control.UpdateSourceFork)
+	// Explicit repository flags are retained as a downstream mirror override.
+	// The two built-in source repositories are not overrides, so the console can
+	// switch between them without being pinned by the installer's initial choice.
+	if strings.TrimSpace(e.config.ImageRepository) != "" && e.config.ImageRepository != upstream.ImageRepository && e.config.ImageRepository != fork.ImageRepository {
+		imageRepository = e.config.ImageRepository
+	}
+	if strings.TrimSpace(e.config.GitHubRepo) != "" && e.config.GitHubRepo != upstream.GitHubRepository && e.config.GitHubRepo != fork.GitHubRepository {
+		githubRepository = e.config.GitHubRepo
+	}
+	return imageRepository, githubRepository, nil
 }
 
 func isTrustedGitHubAPIHost(value *url.URL) bool {
@@ -145,12 +174,16 @@ func (e *Executor) Prepare(ctx context.Context, _ string, request control.Prepar
 	if _, err := control.ParseVersion(request.TargetVersion); err != nil {
 		return fmt.Errorf("invalid target version")
 	}
-	targetImage := e.config.ImageRepository + ":" + request.TargetVersion
+	imageRepository, githubRepository, err := e.repositoryForSource(request.Source)
+	if err != nil {
+		return err
+	}
+	targetImage := imageRepository + ":" + request.TargetVersion
 	progress("pulling")
 	if _, err := e.runner.Run(ctx, "docker", "pull", targetImage); err != nil {
 		return fmt.Errorf("pull target image: %w", err)
 	}
-	return e.stageHostBinary(ctx, request.TargetVersion, progress)
+	return e.stageHostBinaryFromRepo(ctx, githubRepository, request.TargetVersion, progress)
 }
 
 func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, progress func(string)) (bool, error) {
@@ -170,8 +203,12 @@ func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, pr
 		return false, err
 	}
 
-	currentImage := e.config.ImageRepository + ":" + request.CurrentVersion
-	targetImage := e.config.ImageRepository + ":" + request.TargetVersion
+	imageRepository, githubRepository, err := e.repositoryForSource(request.Source)
+	if err != nil {
+		return false, err
+	}
+	currentImage := imageRepository + ":" + request.CurrentVersion
+	targetImage := imageRepository + ":" + request.TargetVersion
 	progress("preparing")
 	if _, err := e.runner.Run(ctx, "docker", "image", "tag", before.Image, currentImage); err != nil {
 		return false, fmt.Errorf("preserve current image: %w", err)
@@ -184,7 +221,7 @@ func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, pr
 		if _, err := e.runner.Run(ctx, "docker", "image", "inspect", targetImage); err != nil {
 			return false, fmt.Errorf("prepared image is unavailable: %w", err)
 		}
-		if err := e.stageHostBinary(ctx, request.TargetVersion, progress); err != nil {
+		if err := e.stageHostBinaryFromRepo(ctx, githubRepository, request.TargetVersion, progress); err != nil {
 			return false, err
 		}
 	} else {
@@ -192,7 +229,7 @@ func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, pr
 		if _, err := e.runner.Run(ctx, "docker", "pull", targetImage); err != nil {
 			return false, err
 		}
-		if err := e.stageHostBinary(ctx, request.TargetVersion, progress); err != nil {
+		if err := e.stageHostBinaryFromRepo(ctx, githubRepository, request.TargetVersion, progress); err != nil {
 			return false, err
 		}
 	}

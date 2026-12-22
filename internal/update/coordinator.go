@@ -123,12 +123,17 @@ type cancellableUpdateAgent interface {
 	Cancel(context.Context) error
 }
 
+type repositoryReleaseChecker interface {
+	SetRepository(string)
+}
+
 type Job struct {
 	JobID          string `json:"job_id"`
 	AgentJobID     string `json:"agent_job_id,omitempty"`
 	State          string `json:"state"`
 	CurrentVersion string `json:"current_version,omitempty"`
 	TargetVersion  string `json:"target_version,omitempty"`
+	Source         string `json:"source,omitempty"`
 	BackupPath     string `json:"backup_path,omitempty"`
 	Error          string `json:"error,omitempty"`
 	StartedAt      string `json:"started_at,omitempty"`
@@ -137,8 +142,49 @@ type Job struct {
 
 type systemUpdateInfo struct {
 	Info
-	Agent  AgentStatus `json:"agent"`
-	Update *Job        `json:"update,omitempty"`
+	Agent   AgentStatus        `json:"agent"`
+	Update  *Job               `json:"update,omitempty"`
+	Sources []UpdateSourceInfo `json:"sources"`
+}
+
+func (c *Coordinator) agentStatus(ctx context.Context) (AgentStatus, error) {
+	if c.Agent == nil {
+		err := fmt.Errorf("Updater daemon is unavailable")
+		return AgentStatus{Available: false, State: "unavailable", Error: err.Error()}, err
+	}
+	return c.Agent.Status(ctx)
+}
+
+func (c *Coordinator) configureSource(status AgentStatus) string {
+	source, err := NormalizeUpdateSource(status.Source)
+	if err != nil {
+		source = UpdateSourceUpstream
+	}
+	info, _ := UpdateSourceInfoFor(source)
+	repository := strings.TrimSpace(status.GitHubRepository)
+	if repository == "" {
+		repository = info.GitHubRepository
+	}
+	if checker, ok := c.Checker.(repositoryReleaseChecker); ok {
+		checker.SetRepository(repository)
+	}
+	return source
+}
+
+func applySourceInfo(info *Info, status AgentStatus, source string) {
+	info.Source = source
+	info.GitHubRepository = strings.TrimSpace(status.GitHubRepository)
+	info.ImageRepository = strings.TrimSpace(status.ImageRepository)
+	if info.GitHubRepository == "" || info.ImageRepository == "" {
+		sourceInfo, _ := UpdateSourceInfoFor(source)
+		if info.GitHubRepository == "" {
+			info.GitHubRepository = sourceInfo.GitHubRepository
+		}
+		if info.ImageRepository == "" {
+			info.ImageRepository = sourceInfo.ImageRepository
+		}
+	}
+	info.SourceConfigurable = status.SourceConfigurable || status.ProtocolVersion >= 3
 }
 
 func (c *Coordinator) Handle(w http.ResponseWriter, r *http.Request) {
@@ -205,13 +251,68 @@ func (c *Coordinator) HandleRollback(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "target_version": target})
 }
 
+func (c *Coordinator) HandleSource(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "PUT only")
+		return
+	}
+	var body struct {
+		Source string `json:"source"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	source, err := NormalizeUpdateSource(body.Source)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_source", err.Error())
+		return
+	}
+	statusCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	status, statusErr := c.agentStatus(statusCtx)
+	cancel()
+	if statusErr != nil || !status.Available {
+		message := "Updater daemon is unavailable"
+		if statusErr != nil {
+			message = statusErr.Error()
+		}
+		writeErr(w, http.StatusBadGateway, "updater_unavailable", message)
+		return
+	}
+	if c.Running.Load() || updaterStateActive(status.State) || status.State == "ready_to_apply" {
+		writeErr(w, http.StatusConflict, "update_in_progress", "The update source cannot change while an update is prepared or running")
+		return
+	}
+	updater, ok := c.Agent.(SourceUpdater)
+	if !ok || (status.ProtocolVersion != 0 && status.ProtocolVersion < 3) {
+		writeErr(w, http.StatusConflict, "updater_source_unsupported", "The installed host updater does not support source selection")
+		return
+	}
+	updateCtx, updateCancel := context.WithTimeout(r.Context(), 8*time.Second)
+	updated, err := updater.SetSource(updateCtx, source)
+	updateCancel()
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "update_source_failed", err.Error())
+		return
+	}
+	updated.Source = source
+	c.configureSource(updated)
+	info, _ := UpdateSourceInfoFor(source)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"source": source, "github_repository": info.GitHubRepository,
+		"image_repository": info.ImageRepository, "sources": SupportedUpdateSources(),
+	})
+}
+
 func (c *Coordinator) HandleCancel(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
 	statusCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-	status, statusErr := c.Agent.Status(statusCtx)
+	status, statusErr := c.agentStatus(statusCtx)
 	cancel()
 	if statusErr != nil || !status.Available {
 		message := "Updater daemon is unavailable"
@@ -254,7 +355,7 @@ func (c *Coordinator) HandleCancel(w http.ResponseWriter, r *http.Request) {
 
 func (c *Coordinator) HandleApply(w http.ResponseWriter, r *http.Request) {
 	statusCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-	status, _ := c.Agent.Status(statusCtx)
+	status, _ := c.agentStatus(statusCtx)
 	cancel()
 	job := c.adoptPrepared(status)
 	if job == nil || job.State != "ready_to_apply" {
@@ -273,22 +374,24 @@ func (c *Coordinator) HandleApply(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Coordinator) HandleInfo(w http.ResponseWriter, r *http.Request) {
+	statusCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	status, statusErr := c.agentStatus(statusCtx)
+	cancel()
+	if statusErr != nil {
+		status = AgentStatus{Available: false, State: "unavailable", Error: statusErr.Error()}
+	}
+	source := c.configureSource(status)
 	info, err := c.Checker.Check(r.Context(), r.URL.Query().Get("force") == "1")
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "update_check_failed", err.Error())
 		return
 	}
-	statusCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-	defer cancel()
-	status, statusErr := c.Agent.Status(statusCtx)
-	if statusErr != nil {
-		status = AgentStatus{Available: false, State: "unavailable", Error: statusErr.Error()}
-	}
+	applySourceInfo(&info, status, source)
 	job := c.adoptPrepared(status)
 	if job == nil && status.State == "succeeded" && strings.TrimSpace(status.JobID) != "" {
-		job = &Job{JobID: "agent-" + status.JobID, AgentJobID: status.JobID, State: "succeeded", CurrentVersion: status.CurrentVersion, TargetVersion: status.TargetVersion, StartedAt: status.StartedAt, FinishedAt: status.FinishedAt}
+		job = &Job{JobID: "agent-" + status.JobID, AgentJobID: status.JobID, State: "succeeded", CurrentVersion: status.CurrentVersion, TargetVersion: status.TargetVersion, Source: status.Source, StartedAt: status.StartedAt, FinishedAt: status.FinishedAt}
 	}
-	writeJSON(w, http.StatusOK, systemUpdateInfo{Info: info, Agent: status, Update: job})
+	writeJSON(w, http.StatusOK, systemUpdateInfo{Info: info, Agent: status, Update: job, Sources: SupportedUpdateSources()})
 }
 
 func (c *Coordinator) HandleApplyNow(w http.ResponseWriter, _ *http.Request) {
@@ -327,6 +430,31 @@ func (c *Coordinator) prepareImage(jobID string) {
 	}
 
 	setUpdateState("checking")
+	if c.Agent == nil {
+		_, err := c.Checker.Check(ctx, true)
+		if err != nil {
+			fail(err.Error())
+		} else {
+			fail("Updater daemon is unavailable")
+		}
+		return
+	}
+	statusCtx, statusCancel := context.WithTimeout(ctx, 3*time.Second)
+	status, err := c.agentStatus(statusCtx)
+	statusCancel()
+	if err != nil || !status.Available {
+		message := "Updater daemon is unavailable"
+		if err != nil {
+			message = err.Error()
+		}
+		fail(message)
+		return
+	}
+	source := c.configureSource(status)
+	if updaterStateActive(status.State) || status.State == "ready_to_apply" {
+		fail("Updater daemon is busy")
+		return
+	}
 	info, err := c.Checker.Check(ctx, true)
 	if err != nil {
 		fail(err.Error())
@@ -343,37 +471,22 @@ func (c *Coordinator) prepareImage(jobID string) {
 	c.Mutate(jobID, func(job *Job) {
 		job.CurrentVersion = info.CurrentVersion
 		job.TargetVersion = info.NextVersion
+		job.Source = source
 	})
-
-	statusCtx, statusCancel := context.WithTimeout(ctx, 3*time.Second)
-	status, err := c.Agent.Status(statusCtx)
-	statusCancel()
-	if err != nil || !status.Available {
-		message := "Updater daemon is unavailable"
-		if err != nil {
-			message = err.Error()
-		}
-		fail(message)
-		return
-	}
-	if updaterStateActive(status.State) {
-		fail("Updater daemon is busy")
-		return
-	}
 	if !status.StagedUpdate {
 		c.Maintenance.Store(true)
-		c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion)
+		c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source)
 		return
 	}
 	agent, ok := c.Agent.(preparedUpdateAgent)
 	if !ok {
 		c.Maintenance.Store(true)
-		c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion)
+		c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source)
 		return
 	}
 
 	setUpdateState("submitting")
-	request := PrepareRequest{CurrentVersion: info.CurrentVersion, TargetVersion: info.NextVersion}
+	request := PrepareRequest{CurrentVersion: info.CurrentVersion, TargetVersion: info.NextVersion, Source: source}
 	prepareCtx, prepareCancel := context.WithTimeout(ctx, 8*time.Second)
 	response, err := agent.Prepare(prepareCtx, request)
 	prepareCancel()
@@ -404,6 +517,31 @@ func (c *Coordinator) prepareOneShot(jobID string) {
 	}
 
 	setUpdateState("checking")
+	if c.Agent == nil {
+		_, err := c.Checker.Check(ctx, true)
+		if err != nil {
+			fail(err.Error())
+		} else {
+			fail("Updater daemon is unavailable")
+		}
+		return
+	}
+	statusCtx, statusCancel := context.WithTimeout(ctx, 3*time.Second)
+	status, err := c.agentStatus(statusCtx)
+	statusCancel()
+	if err != nil || !status.Available {
+		message := "Updater daemon is unavailable"
+		if err != nil {
+			message = err.Error()
+		}
+		fail(message)
+		return
+	}
+	source := c.configureSource(status)
+	if updaterStateActive(status.State) || status.State == "ready_to_apply" {
+		fail("Updater daemon is busy")
+		return
+	}
 	info, err := c.Checker.Check(ctx, true)
 	if err != nil {
 		fail(err.Error())
@@ -420,25 +558,10 @@ func (c *Coordinator) prepareOneShot(jobID string) {
 	c.Mutate(jobID, func(job *Job) {
 		job.CurrentVersion = info.CurrentVersion
 		job.TargetVersion = info.NextVersion
+		job.Source = source
 	})
 
-	statusCtx, statusCancel := context.WithTimeout(ctx, 3*time.Second)
-	status, err := c.Agent.Status(statusCtx)
-	statusCancel()
-	if err != nil || !status.Available {
-		message := "Updater daemon is unavailable"
-		if err != nil {
-			message = err.Error()
-		}
-		fail(message)
-		return
-	}
-	if updaterStateActive(status.State) {
-		fail("Updater daemon is busy")
-		return
-	}
-
-	c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion)
+	c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source)
 }
 
 func (c *Coordinator) rollback(jobID, targetVersion string) {
@@ -449,6 +572,31 @@ func (c *Coordinator) rollback(jobID, targetVersion string) {
 		c.Running.Store(false)
 	}
 	c.Mutate(jobID, func(job *Job) { job.State = "checking" })
+	if c.Agent == nil {
+		_, err := c.Checker.Check(ctx, true)
+		if err != nil {
+			fail(err.Error())
+		} else {
+			fail("Updater daemon is unavailable")
+		}
+		return
+	}
+	statusCtx, statusCancel := context.WithTimeout(ctx, 3*time.Second)
+	status, err := c.agentStatus(statusCtx)
+	statusCancel()
+	if err != nil || !status.Available {
+		message := "Updater daemon is unavailable"
+		if err != nil {
+			message = err.Error()
+		}
+		fail(message)
+		return
+	}
+	source := c.configureSource(status)
+	if updaterStateActive(status.State) || status.State == "ready_to_apply" {
+		fail("Updater daemon is busy")
+		return
+	}
 	info, err := c.Checker.Check(ctx, true)
 	if err != nil {
 		fail(err.Error())
@@ -472,26 +620,12 @@ func (c *Coordinator) rollback(jobID, targetVersion string) {
 	c.Mutate(jobID, func(job *Job) {
 		job.CurrentVersion = info.CurrentVersion
 		job.TargetVersion = targetVersion
+		job.Source = source
 	})
-	statusCtx, statusCancel := context.WithTimeout(ctx, 3*time.Second)
-	status, err := c.Agent.Status(statusCtx)
-	statusCancel()
-	if err != nil || !status.Available {
-		message := "Updater daemon is unavailable"
-		if err != nil {
-			message = err.Error()
-		}
-		fail(message)
-		return
-	}
-	if updaterStateActive(status.State) {
-		fail("Updater daemon is busy")
-		return
-	}
-	c.submitOneShot(jobID, info.CurrentVersion, targetVersion)
+	c.submitOneShot(jobID, info.CurrentVersion, targetVersion, source)
 }
 
-func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion string) {
+func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion, source string) {
 	ctx := c.backgroundContext()
 	fail := func(message string) {
 		c.Finish(jobID, "failed", message, true)
@@ -516,6 +650,7 @@ func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion string)
 		CurrentVersion: currentVersion,
 		TargetVersion:  targetVersion,
 		BackupPath:     filepath.Join("/data/backups", backup.Name),
+		Source:         source,
 	}
 	applyCtx, applyCancel := context.WithTimeout(ctx, 8*time.Second)
 	response, err := c.Agent.Apply(applyCtx, request)
@@ -564,7 +699,7 @@ func (c *Coordinator) applyPrepared(jobID string) {
 		job.BackupPath = filepath.Join("/data/backups", backup.Name)
 		job.State = "submitting"
 	})
-	request := ApplyRequest{CurrentVersion: job.CurrentVersion, TargetVersion: job.TargetVersion, BackupPath: filepath.Join("/data/backups", backup.Name)}
+	request := ApplyRequest{CurrentVersion: job.CurrentVersion, TargetVersion: job.TargetVersion, BackupPath: filepath.Join("/data/backups", backup.Name), Source: job.Source}
 	applyCtx, applyCancel := context.WithTimeout(ctx, 8*time.Second)
 	response, err := agent.ApplyPrepared(applyCtx, request)
 	applyCancel()
@@ -589,7 +724,7 @@ func (c *Coordinator) monitorPrepared(jobID, agentJobID string) {
 			return
 		}
 		statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		status, err := c.Agent.Status(statusCtx)
+		status, err := c.agentStatus(statusCtx)
 		cancel()
 		if err == nil && (status.JobID == "" || status.JobID == agentJobID) {
 			switch status.State {
@@ -636,12 +771,15 @@ func (c *Coordinator) adoptPrepared(status AgentStatus) *Job {
 		if c.Job.TargetVersion == "" {
 			c.Job.TargetVersion = status.TargetVersion
 		}
+		if c.Job.Source == "" {
+			c.Job.Source = status.Source
+		}
 		c.Job.Error = ""
 		c.Running.Store(true)
 		copy := *c.Job
 		return &copy
 	}
-	job := &Job{JobID: "agent-" + status.JobID, AgentJobID: status.JobID, State: "ready_to_apply", CurrentVersion: status.CurrentVersion, TargetVersion: status.TargetVersion, StartedAt: status.StartedAt}
+	job := &Job{JobID: "agent-" + status.JobID, AgentJobID: status.JobID, State: "ready_to_apply", CurrentVersion: status.CurrentVersion, TargetVersion: status.TargetVersion, Source: status.Source, StartedAt: status.StartedAt}
 	c.Job = job
 	c.Running.Store(true)
 	copy := *job
@@ -740,7 +878,7 @@ func (c *Coordinator) monitor(jobID, agentJobID string) {
 			return
 		}
 		statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		status, err := c.Agent.Status(statusCtx)
+		status, err := c.agentStatus(statusCtx)
 		cancel()
 		if err == nil && (status.JobID == "" || status.JobID == agentJobID) {
 			if status.State == "failed" {

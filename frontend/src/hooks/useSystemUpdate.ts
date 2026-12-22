@@ -6,6 +6,7 @@ export type SystemUpdateController = {
   loading: boolean
   checking: boolean
   submitting: boolean
+  sourceBusy: boolean
   error: string
   setError: (value: string) => void
   reloadIn: number | null
@@ -27,6 +28,7 @@ export type SystemUpdateController = {
   confirmUpdate: () => Promise<void>
   cancelPreparedUpdate: () => Promise<void>
   rollbackTo: (version: string) => Promise<void>
+  changeSource: (source: string) => Promise<void>
 }
 
 export const SystemUpdateContext = createContext<SystemUpdateController | null>(null)

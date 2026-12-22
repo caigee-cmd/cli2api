@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -18,6 +19,7 @@ const defaultGitHubAPI = "https://api.github.com"
 type GitHubReleaseSource struct {
 	client  *http.Client
 	baseURL string
+	mu      sync.RWMutex
 	repo    string
 	token   string
 }
@@ -31,8 +33,23 @@ func NewGitHubReleaseSource(repo, token string) *GitHubReleaseSource {
 	return &GitHubReleaseSource{client: client, baseURL: defaultGitHubAPI, repo: repo, token: strings.TrimSpace(token)}
 }
 
+func (s *GitHubReleaseSource) SetRepo(repo string) bool {
+	repo = strings.Trim(strings.TrimSpace(repo), "/")
+	s.mu.Lock()
+	changed := s.repo != repo
+	s.repo = repo
+	s.mu.Unlock()
+	return changed
+}
+
+func (s *GitHubReleaseSource) repository() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.repo
+}
+
 func (s *GitHubReleaseSource) ListReleases(ctx context.Context) ([]Release, error) {
-	if strings.TrimSpace(s.repo) == "" {
+	if strings.TrimSpace(s.repository()) == "" {
 		return nil, fmt.Errorf("update repository required")
 	}
 	releases := make([]Release, 0, 100)
@@ -49,7 +66,7 @@ func (s *GitHubReleaseSource) ListReleases(ctx context.Context) ([]Release, erro
 }
 
 func (s *GitHubReleaseSource) listReleasePage(ctx context.Context, page int) ([]Release, error) {
-	requestURL := fmt.Sprintf("%s/repos/%s/releases?per_page=100&page=%d", strings.TrimRight(s.baseURL, "/"), s.repo, page)
+	requestURL := fmt.Sprintf("%s/repos/%s/releases?per_page=100&page=%d", strings.TrimRight(s.baseURL, "/"), s.repository(), page)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
 		return nil, err

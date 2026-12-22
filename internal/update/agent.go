@@ -14,18 +14,20 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
-const AgentProtocolVersion = 2
+const AgentProtocolVersion = 3
 const maxAgentResponseBytes = 1 << 20
 
 type PrepareRequest struct {
 	CurrentVersion string `json:"current_version"`
 	TargetVersion  string `json:"target_version"`
+	Source         string `json:"source,omitempty"`
 }
 
 type ApplyRequest struct {
 	CurrentVersion string `json:"current_version"`
 	TargetVersion  string `json:"target_version"`
 	BackupPath     string `json:"backup_path"`
+	Source         string `json:"source,omitempty"`
 	SkipPull       bool   `json:"skip_pull,omitempty"`
 }
 
@@ -34,23 +36,34 @@ type ApplyResponse struct {
 }
 
 type AgentStatus struct {
-	ProtocolVersion int    `json:"protocol_version"`
-	Available       bool   `json:"available"`
-	StagedUpdate    bool   `json:"staged_update"`
-	Version         string `json:"version,omitempty"`
-	State           string `json:"state"`
-	JobID           string `json:"job_id,omitempty"`
-	CurrentVersion  string `json:"current_version,omitempty"`
-	TargetVersion   string `json:"target_version,omitempty"`
-	BackupPath      string `json:"backup_path,omitempty"`
-	Error           string `json:"error,omitempty"`
-	StartedAt       string `json:"started_at,omitempty"`
-	FinishedAt      string `json:"finished_at,omitempty"`
+	ProtocolVersion    int    `json:"protocol_version"`
+	Available          bool   `json:"available"`
+	StagedUpdate       bool   `json:"staged_update"`
+	Version            string `json:"version,omitempty"`
+	State              string `json:"state"`
+	JobID              string `json:"job_id,omitempty"`
+	CurrentVersion     string `json:"current_version,omitempty"`
+	TargetVersion      string `json:"target_version,omitempty"`
+	BackupPath         string `json:"backup_path,omitempty"`
+	Error              string `json:"error,omitempty"`
+	StartedAt          string `json:"started_at,omitempty"`
+	FinishedAt         string `json:"finished_at,omitempty"`
+	Source             string `json:"source,omitempty"`
+	GitHubRepository   string `json:"github_repository,omitempty"`
+	ImageRepository    string `json:"image_repository,omitempty"`
+	SourceConfigurable bool   `json:"source_configurable,omitempty"`
 }
 
 type Agent interface {
 	Status(context.Context) (AgentStatus, error)
 	Apply(context.Context, ApplyRequest) (ApplyResponse, error)
+}
+
+// SourceUpdater is implemented by updater daemons that support a persisted,
+// allowlisted release source selection. Older daemons simply do not satisfy
+// this interface, so callers can keep the source picker disabled.
+type SourceUpdater interface {
+	SetSource(context.Context, string) (AgentStatus, error)
 }
 
 type PreparedAgent interface {
@@ -101,9 +114,20 @@ func (c *AgentClient) Status(ctx context.Context) (AgentStatus, error) {
 		return AgentStatus{Available: false, State: "unavailable", Error: err.Error()}, err
 	}
 	status.Available = true
+	status.SourceConfigurable = status.SourceConfigurable || status.ProtocolVersion >= 3
 	if status.ProtocolVersion != 0 && (status.ProtocolVersion < 1 || status.ProtocolVersion > AgentProtocolVersion) {
 		return AgentStatus{Available: false, State: "unavailable", Error: fmt.Sprintf("unsupported updater protocol %d", status.ProtocolVersion)}, fmt.Errorf("unsupported updater protocol %d", status.ProtocolVersion)
 	}
+	return status, nil
+}
+
+func (c *AgentClient) SetSource(ctx context.Context, source string) (AgentStatus, error) {
+	var status AgentStatus
+	if err := c.doJSON(ctx, http.MethodPut, "/v1/source", map[string]any{"source": source}, &status); err != nil {
+		return AgentStatus{}, err
+	}
+	status.Available = true
+	status.SourceConfigurable = true
 	return status, nil
 }
 

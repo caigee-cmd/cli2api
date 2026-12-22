@@ -28,6 +28,7 @@ import { SystemPageSkeleton } from '@/components/ui/PageSkeletons'
 import { useI18n } from '@/hooks/useI18n'
 import { CompactSwitch } from '@/components/ui/CompactSwitch'
 import { UpdateControls } from '@/components/system/UpdateControls'
+import { UpdateSourceSelector } from '@/components/system/UpdateSourceSelector'
 import { useSystemUpdate } from '@/hooks/useSystemUpdate'
 import { VersionHistory } from '@/components/VersionHistory'
 import { buildVersionHistory } from '@/lib/versionHistory'
@@ -530,6 +531,7 @@ export function SystemPage() {
             </Chip>
           </div>
 
+          <UpdateSourceSelector update={update} />
           <div className="px-5 py-5">
             <UpdateControls update={update} />
             <VersionHistory
