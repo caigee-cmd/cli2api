@@ -343,7 +343,7 @@ If an upgrade fails its health check or updater replacement, the updater restore
 the previous image and pre-update database snapshot. The three most recent
 official snapshots are retained in `/data/backups` (deploy cutover dumps are pruned).
 
-The flow is implemented, but live upgrade / rollback acceptance remains pending.
+The fixed-version upgrade flow was live-verified on Linux against the production-style host updater, including backup creation, container replacement, and post-update health checks. Live rollback acceptance and macOS/Windows host acceptance remain pending.
 Keep a separate database backup before upgrading.
 
 Keep `deploy/.env` private: Docker Desktop mode stores an updater token there.
