@@ -3,21 +3,19 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
-## 0.8.20 - 2026-12-21
+## 0.8.20 - 2026-12-22
 
 ### English
 
-- A rejected request body never writes a cooldown clock, not even a model-scoped one, so a bad client payload cannot park the model it named for the next hour.
-- Relay OpenAI / Anthropic streams decode each upstream chunk once and share it with the accumulator and converter, instead of parsing the same frame three times.
-- Error-frame detection on the relay path is a typed probe with a cheap key pre-scan, so ordinary content deltas never build a map of dynamic values.
-- Usage accounting is skipped for frames that cannot contain a usage object, and SSE events are written through one pooled buffer instead of formatting each field separately.
+- Console model catalog reads now fill missing or aged snapshots in the background for both pool-wide and account-scoped views, so slow provider `/models` calls no longer block the page while aging catalogs still refresh without gateway traffic.
+- Add an opt-in idle self-test that sends at most one one-token, reasoning-disabled probe after a long quiet period. It prefers confirmed free models, respects a daily budget, skips while a live request is in flight, and never applies cooldowns or writes request logs.
+- Document the idle self-test and paid-fallback environment variables in the deployment guide.
 
 ### 中文
 
-- 被拒绝的请求体不再写入任何冷却时钟（包括模型级冷却），一次错误的客户端负载不会把它点名的模型冷却一小时。
-- OpenAI / Anthropic 流式中继每帧只解码一次，并与累加器、转换器共用结果，不再对同一帧解析三次。
-- 中继链路的错误帧判定改为类型化探测加廉价关键字预扫描，普通内容增量不再构造动态 map。
-- 不含 usage 对象的帧直接跳过用量统计；SSE 事件改为走一个池化缓冲写出，不再逐字段格式化输出。
+- 控制台模型目录读取现在会对全池和单账号的缺失/过期快照在后台补齐，慢速供应商的 `/models` 不再阻塞页面，同时即使没有网关流量也会让老化目录继续刷新。
+- 新增可配置的空闲自检：长时间无请求后最多发送一个单 token、关闭推理的探测请求；优先使用已确认免费模型，遵守每日预算，有真实请求在途时跳过，且不会写入冷却或请求日志。
+- 在部署文档中补充空闲自检与付费回退环境变量说明。
 
 ## 0.8.19 - 2026-12-22
 
