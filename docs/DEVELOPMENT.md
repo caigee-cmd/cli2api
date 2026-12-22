@@ -17,7 +17,7 @@ and the maintainer release workflow.
 
 ## Requirements
 
-Go `1.26+`, Node.js `22+`, npm, and Docker for container development.
+Go `1.26.12+`, Node.js `22+`, npm, and Docker for container development.
 
 ## Validate
 
@@ -29,6 +29,7 @@ go test -race ./...   # needs gcc on PATH (Windows: winget WinLibs; bin often un
 go vet ./...
 gofmt -l cmd internal  # expect empty; CI fails on any listed file
 staticcheck ./...     # expect clean
+go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...  # expect no reachable vulnerabilities
 # deadcode from cmd/server roots lists adapters/api facade hooks by design — docs/deadcode-allowlist.md
 
 # Hot-path benches (routing + prepare + ingress + session affinity + SSE; keep when touching these paths)

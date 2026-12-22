@@ -144,3 +144,33 @@ func TestServiceCancelsPreparedImage(t *testing.T) {
 		t.Fatalf("status = %s", status.Body.String())
 	}
 }
+
+type timeoutPreparer struct{}
+
+func (timeoutPreparer) Prepare(ctx context.Context, _ string, _ control.PrepareRequest, _ func(string)) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (timeoutPreparer) Apply(context.Context, string, ApplyRequest, func(string)) (bool, error) {
+	return false, nil
+}
+
+func TestRunPrepareSurfacesInternalTimeout(t *testing.T) {
+	service := NewService(Config{}, timeoutPreparer{})
+	service.status = control.AgentStatus{
+		Available: true, StagedUpdate: true, JobID: "job-timeout", State: "preparing",
+		CurrentVersion: "v0.8.19", TargetVersion: "v0.8.19",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	service.runPrepare(ctx, timeoutPreparer{}, "job-timeout", control.PrepareRequest{
+		CurrentVersion: "v0.8.19", TargetVersion: "v0.8.19",
+	})
+	service.mu.Lock()
+	status := service.status
+	service.mu.Unlock()
+	if status.State != "failed" || !strings.Contains(strings.ToLower(status.Error), "timed out") {
+		t.Fatalf("status after prepare timeout = %+v", status)
+	}
+}

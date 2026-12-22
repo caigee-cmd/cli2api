@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -138,5 +139,43 @@ func (client *Client) Checkin(ctx context.Context, accountID string) (providers.
 	if err != nil {
 		return providers.CheckinResult{}, err
 	}
-	return providers.CheckinResult{Status: "success", Message: message}, nil
+
+	// A successful HTTP envelope is not enough to prove the daily grant landed.
+	// Re-read today_checked_in once; a known false answer stays retryable instead
+	// of being stamped as a false success. A status outage is not counter-evidence
+	// to the successful claim, so keep the claim and let the periodic status sync
+	// reconcile it later.
+	client.invalidateUserResource(accountID, credential.AccessToken)
+	activity, known := client.verifyCheckinClaim(ctx, accountID, credential)
+	if known && !*activity.Data.TodayCheckedIn {
+		return providers.CheckinResult{}, fmt.Errorf("workbuddy check-in was accepted but today_checked_in is still false")
+	}
+	result := providers.CheckinResult{Status: "success", Message: message}
+	if known {
+		result.EarliestCheckin = providers.CheckinClockFromText(activity.Data.StartTime)
+		if activity.Data.CurrentStreak != nil {
+			result.Streak = *activity.Data.CurrentStreak
+		}
+		if activity.Data.Points != nil {
+			result.RewardCredits = *activity.Data.Points
+		}
+	}
+	return result, nil
+}
+
+var checkinVerificationRetryDelay = 500 * time.Millisecond
+
+func (client *Client) verifyCheckinClaim(ctx context.Context, accountID string, credential Credential) (checkinActivityStatus, bool) {
+	activity, known := client.checkinActivity(ctx, accountID, credential)
+	if known && *activity.Data.TodayCheckedIn {
+		return activity, true
+	}
+	timer := time.NewTimer(checkinVerificationRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return checkinActivityStatus{}, false
+	case <-timer.C:
+	}
+	return client.checkinActivity(ctx, accountID, credential)
 }

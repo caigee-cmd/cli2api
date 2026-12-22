@@ -414,15 +414,17 @@ func TestSessionUsageHeadersMatchReferenceIdentity(t *testing.T) {
 func TestCacheEnrichDiagnosticsReasonsEndToEnd(t *testing.T) {
 	credential := Credential{AccessToken: "at", UID: "u1", Domain: DomainCN}
 	cases := []struct {
-		name       string
-		sessionID  string
-		handler    http.HandlerFunc
-		wantOK     bool
-		wantRead   int
-		wantWrite  int
-		wantReason string
-		wantLog    []string
-		env        string
+		name           string
+		sessionID      string
+		handler        http.HandlerFunc
+		wantOK         bool
+		wantRead       int
+		wantWrite      int
+		wantReason     string
+		wantLog        []string
+		env            string
+		attemptTimeout time.Duration
+		totalTimeout   time.Duration
 	}{
 		{
 			name:      "success",
@@ -483,8 +485,10 @@ func TestCacheEnrichDiagnosticsReasonsEndToEnd(t *testing.T) {
 			wantLog:    []string{"reason=response_too_large", "bytes=65537", "attempts=1"},
 		},
 		{
-			name:      "timeout",
-			sessionID: "sess-timeout-123456",
+			name:           "timeout",
+			totalTimeout:   120 * time.Millisecond,
+			attemptTimeout: 30 * time.Millisecond,
+			sessionID:      "sess-timeout-123456",
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.Copy(io.Discard, r.Body)
 				select {
@@ -507,8 +511,14 @@ func TestCacheEnrichDiagnosticsReasonsEndToEnd(t *testing.T) {
 				}
 				tc.handler(w, r)
 			}))
-			client.cacheEnrichTotalTimeout = 120 * time.Millisecond
-			client.cacheEnrichAttemptTimeout = 30 * time.Millisecond
+			client.cacheEnrichTotalTimeout = 900 * time.Millisecond
+			client.cacheEnrichAttemptTimeout = 400 * time.Millisecond
+			if tc.totalTimeout > 0 {
+				client.cacheEnrichTotalTimeout = tc.totalTimeout
+			}
+			if tc.attemptTimeout > 0 {
+				client.cacheEnrichAttemptTimeout = tc.attemptTimeout
+			}
 			client.cacheEnrichRetryDelays = []time.Duration{time.Millisecond}
 
 			now := time.Unix(1700000000, 0)

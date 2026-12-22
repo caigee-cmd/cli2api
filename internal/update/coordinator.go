@@ -149,7 +149,7 @@ type systemUpdateInfo struct {
 
 func (c *Coordinator) agentStatus(ctx context.Context) (AgentStatus, error) {
 	if c.Agent == nil {
-		err := fmt.Errorf("Updater daemon is unavailable")
+		err := fmt.Errorf("updater daemon is unavailable")
 		return AgentStatus{Available: false, State: "unavailable", Error: err.Error()}, err
 	}
 	return c.Agent.Status(ctx)

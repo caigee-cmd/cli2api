@@ -289,6 +289,38 @@ WorkBuddy global 会先广告 `DeepSeek-V4.1-Flash`，实际聊天接口返回 `
 
 验证：既有 `TestAggregateStreamFailsOverWorkBuddyModelUnavailable` 覆盖 11102 剔除、跨成员成功和 attempt 状态；本次修改后的全量 Go 测试与 CI 通过。
 
+### 2.34 生产工具链与前端/worker 依赖存在可达漏洞（安全，已修复）
+
+初始安全扫描使用 Go 1.26.0 与 golang.org/x/net v0.56.0，govulncheck 在生产调用路径上报告 32 个可达标准库漏洞（含 HTTP 请求走私、TLS、x509、MaxBytesReader 竞争等）；worker 的 undici 6.21.2 命中高危资源耗尽、请求走私和 TLS 校验绕过问题，前端依赖也有 Vite/React Router 高危公告。
+
+修复：go.mod 与 Docker builder 固定到 Go 1.26.12，x/net 升到 v0.64.0；worker 升到 undici 6.29.2，前端安全更新落到 React Router 7.18.8、Vite 8.4.5 及对应 lockfile。CI 新增 staticcheck、Go govulncheck、worker npm audit、前端 npm audit，防止工具链或依赖问题再次无感进入生产。
+
+验证：govulncheck ./... 输出 No vulnerabilities found；worker/frontend 的 npm audit 均为 0；全量 go test -race -count=1 ./...、前端测试/lint/build/sync 和 worker 测试通过。
+
+### 2.35 WorkBuddy 签到“HTTP 成功但状态未确认”与旧积分缓存（正确性，已修复）
+
+WorkBuddy 签到此前只要 claim 接口返回 code 0 就记录成功；同时额度读取有 15 秒缓存，签到后紧接着的刷新可能继续显示签到前余额，造成“签到成功/积分未变”的假象。
+
+修复：签到成功后重新读取 today_checked_in，上游明确仍为 false 时返回可重试错误，不落假成功；只在状态读取不可用时保留 claim 成功并交给后续同步确认。成功 claim 主动失效该账号的 billing cache，确保后续额度刷新读取签到后的真实余额。
+
+验证：TestCheckinQueriesActivityStatusBeforeClaimAndVerifiesAfter、TestCheckinRejectedWhenUpstreamStillReportsUnchecked、TestCheckinSuccessInvalidatesPreClaimBillingCache 及 WorkBuddy/executor/runtime/control race 测试通过。
+
+### 2.36 账号级模型白名单未约束账号级聚合成员（聚合正确性，已修复）
+
+聚合成员指定 account_id 时，校验只检查 provider policy，没有检查该账号自己的 ModelsRestricted/EnabledModels；当账号沿用旧版账号级白名单时，逻辑模型可能被配置到一个明确禁用了该模型的账号，预览与真实路由不一致。
+
+修复：账号级成员同时校验账号白名单，使用统一 canonical model 比较；provider-wide 成员仍由 provider policy 和实时账号 catalog 判断。
+
+验证：TestValidateAggregationPinnedMemberHonorsAccountModelRestriction 覆盖大小写/分隔符规范化和禁用模型拒绝，control 定向测试通过。
+
+### 2.37 工程校验与 CI 漂移（工程质量，已修复）
+
+文档要求 staticcheck clean，但实际工作树仍有 ST1005 和 U1000；CI 又没有执行静态检查和漏洞扫描，导致此类问题不会被发布门禁发现。
+
+修复：修正 updater 错误文案和未使用包装函数，加入文档/贡献者验证命令，并把固定版本的 staticcheck、govulncheck 及两端 npm audit 放入 CI。
+
+验证：本地 staticcheck ./...、go vet ./...、go test ./...、gofmt -l cmd internal、双语 changelog 校验及全量 race 测试通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
@@ -344,3 +376,7 @@ WorkBuddy global 会先广告 `DeepSeek-V4.1-Flash`，实际聊天接口返回 `
 | 供应商设置弹窗 | 浅色 1280 | 保底、代理、签到、模型限制、保存/取消正常 |
 
 自动检查结果：54 个主页面组合均无 document 级横向溢出、空白页或导航异常；唯一控制台错误是上述后台 quota 502，已修复。登录错误态产生的 401 是预期行为。
+
+### 3.3 生产宿主机安全更新待维护窗口（高，环境事实）
+
+生产 ECS 当前为 Alibaba Cloud Linux 4，dnf updateinfo 显示 132 条可用安全更新，其中内核有 1 条 Critical；容器自身已运行最新应用镜像且健康，但宿主机内核/基础包更新需要维护窗口、数据库备份和重启验证。本轮先完成应用代码与容器内工具链修复，宿主机更新不在无确认的请求路径中自动执行。

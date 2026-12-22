@@ -446,6 +446,9 @@ func validateAggregationMember(
 		if !providerPolicyAllowsModel(aggregationPolicyFor(policies, group), model) {
 			return fmt.Errorf("model %q is not enabled in provider settings for %s/%s", model, provider, region)
 		}
+		if !accountAllowsAggregationModel(account, model) {
+			return fmt.Errorf("model %q is not enabled on account %q", model, accountID)
+		}
 		return nil
 	}
 
@@ -499,4 +502,17 @@ func copyStrings(value []string) []string {
 		return nil
 	}
 	return append([]string(nil), value...)
+}
+
+func accountAllowsAggregationModel(account accounts.Account, model string) bool {
+	if !account.ModelsRestricted {
+		return true
+	}
+	want := accounts.CanonicalModelID(model)
+	for _, enabled := range account.EnabledModels {
+		if accounts.CanonicalModelID(enabled) == want {
+			return true
+		}
+	}
+	return false
 }

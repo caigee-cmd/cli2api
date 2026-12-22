@@ -492,3 +492,34 @@ func TestValidateAggregationMembersHonorsProviderPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateAggregationPinnedMemberHonorsAccountModelRestriction(t *testing.T) {
+	st, err := store.OpenStore(filepath.Join(t.TempDir(), "aggregation-account-models.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+	runtime := &providerTestRuntime{store: st}
+	ps := NewProviderSettings(runtime)
+	ctx := context.Background()
+
+	account, err := st.Create(ctx, accounts.CreateAccount{Name: "qoder-cn", Provider: "qoder", Region: "cn"})
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	if err := st.Update(ctx, account.ID, accounts.UpdateAccount{
+		EnabledModels: []string{"deepseek-flash"}, SetModelRouting: true,
+	}); err != nil {
+		t.Fatalf("restrict account models: %v", err)
+	}
+	if err := ps.ValidateAggregationMembers(ctx, []accounts.AggregationMember{{
+		Provider: "qoder", Region: "cn", Model: "DEEPSEEK_FLASH", AccountID: account.ID,
+	}}); err != nil {
+		t.Fatalf("enabled account model rejected: %v", err)
+	}
+	if err := ps.ValidateAggregationMembers(ctx, []accounts.AggregationMember{{
+		Provider: "qoder", Region: "cn", Model: "glm-5.3-flash", AccountID: account.ID,
+	}}); err == nil {
+		t.Fatal("disabled per-account model must not be accepted into an aggregation")
+	}
+}

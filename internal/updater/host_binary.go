@@ -143,10 +143,6 @@ func (e *Executor) RestartHost() {
 	osExit(0)
 }
 
-func (e *Executor) downloadReleaseFile(ctx context.Context, version, name string) ([]byte, error) {
-	return e.downloadReleaseFileFromRepo(ctx, e.config.GitHubRepo, version, name)
-}
-
 func (e *Executor) downloadReleaseFileFromRepo(ctx context.Context, githubRepository, version, name string) ([]byte, error) {
 	if e.fetch != nil {
 		return e.fetch(ctx, version, name)

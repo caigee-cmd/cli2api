@@ -29,6 +29,12 @@ jobs:
         run: go test ./internal/contract ./internal/core/... ./internal/providerspec ./internal/conformance -count=1
       - run: go test ./...
       - run: go vet ./...
+      - name: Staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          "$(go env GOPATH)/bin/staticcheck" ./...
+      - name: Go vulnerability check
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: Formatting
         run: |
           unformatted="$(gofmt -l cmd internal)"
@@ -89,6 +95,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: worker
       - run: npm test
         working-directory: worker
 
@@ -103,6 +111,8 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+        working-directory: frontend
+      - run: npm audit --audit-level=high
         working-directory: frontend
       - run: npm run lint
         working-directory: frontend

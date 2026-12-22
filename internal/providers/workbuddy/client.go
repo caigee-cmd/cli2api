@@ -1458,6 +1458,15 @@ func (c *Client) cachedUserResource(accountID, accessToken string) ([]byte, int,
 	return append([]byte(nil), hit.body...), hit.status, true
 }
 
+func (c *Client) invalidateUserResource(accountID, accessToken string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.resourceCache, userResourceCacheKey(accountID, accessToken))
+	c.mu.Unlock()
+}
+
 func (c *Client) rememberUserResource(accountID, accessToken string, body []byte, status int) {
 	if c == nil {
 		return
