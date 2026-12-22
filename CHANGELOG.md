@@ -19,19 +19,15 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - 中继链路的错误帧判定改为类型化探测加廉价关键字预扫描，普通内容增量不再构造动态 map。
 - 不含 usage 对象的帧直接跳过用量统计；SSE 事件改为走一个池化缓冲写出，不再逐字段格式化输出。
 
-## 0.8.19 - 2026-12-21
+## 0.8.19 - 2026-12-22
 
 ### English
 
-- All automatic startup catalog paths now share one effective probe per account and honor the failure backoff, instead of letting `RefreshAll` or lazy fills bypass it.
-- Forced refreshes remain available for explicit operator and versionfeed actions.
-- Unchanged temporary provider outages are logged at most hourly; the actionable `keeps failing` escalation is reserved for auth failures.
+- Adaptive routing now gives a bounded scheduling boost to fresh, positive credit balances that expire soon, helping use limited-time credits without discarding account weights or health/failover behavior.
 
 ### 中文
 
-- 启动阶段所有自动目录刷新路径现在按账号共享一次有效探测，并遵守失败退避，不再被 `RefreshAll` 或 lazy fill 绕过。
-- 人工操作和版本通道切换仍可使用强制刷新。
-- 未变化的临时供应商故障最多每小时记录一次；`keeps failing` 升级告警只保留给认证失效。
+- 自适应调度现在会在积分余额为正、数据新鲜且即将到期时给予有限的使用紧迫度加权，帮助消耗限时积分，同时保留账号权重、健康评分和故障切换语义。
 
 ## 0.8.18 - 2026-12-16
 
