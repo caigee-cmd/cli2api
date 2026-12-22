@@ -61,8 +61,8 @@ const TONES = {
 
 function toneOf(status: string): Span['tone'] {
   if (status === 'ok') return 'success'
-  if (status === 'streaming' || status === 'started' || status === 'incomplete') return 'warning'
-  if (status === 'error' || status === 'canceled' || status === 'failover') return 'danger'
+  if (status === 'streaming' || status === 'started' || status === 'incomplete' || status === 'failover') return 'warning'
+  if (status === 'error' || status === 'canceled') return 'danger'
   return 'muted'
 }
 

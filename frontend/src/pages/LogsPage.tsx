@@ -56,7 +56,7 @@ type ErrorKindFilter = 'all' | 'quota' | 'rate_limit' | 'auth' | 'not_ready' | '
 
 function statusColor(status?: string): 'success' | 'warning' | 'danger' | 'default' {
   if (status === 'ok') return 'success'
-  if (status === 'streaming' || status === 'started' || status === 'incomplete') return 'warning'
+  if (status === 'streaming' || status === 'started' || status === 'incomplete' || status === 'failover') return 'warning'
   if (status === 'error' || status === 'canceled') return 'danger'
   return 'default'
 }
@@ -1192,7 +1192,7 @@ export function LogsPage() {
                                 {attempt.latency_ms != null ? (
                                   <span className="mono text-caption text-muted">{formatLatency(attempt.latency_ms)}</span>
                                 ) : null}
-                                <Chip size="sm" variant="soft" color={statusColor(attempt.status === 'failover' ? 'canceled' : attempt.status)}>
+                                <Chip size="sm" variant="soft" color={statusColor(attempt.status)}>
                                   {attempt.status}
                                 </Chip>
                               </div>

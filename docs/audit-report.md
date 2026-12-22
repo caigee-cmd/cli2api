@@ -6,7 +6,7 @@ status: canonical
 read-when: 需要了解本轮审计范围、证据来源、已修复与未修复缺陷时
 summary: 基于生产快照、基准测试和代码走查的项目审计结论；缺陷按证据分级，修复项标注提交。
 related: [docs/architecture.md, docs/refactoring-plan.md, docs/competitor-research.md, docs/PERF.md]
-last-updated: 2026-12-21
+last-updated: 2026-12-22
 ---
 
 # CLI2API 审计报告
@@ -264,6 +264,14 @@ R25 的并发合并只解决同一时刻的重复请求，但启动后的 `Catal
 修复：自适应候选增加有限的临期积分紧迫度加成。只有 provider 明确上报、在 24 小时内刷新、余额为正且到期日在 14 天内的积分才会获得加成；加成随到期日临近线性上升，未知、过期或陈旧配额不改变权重。基础账号优先级仍然保留，紧急加成不会让无健康数据的账号无限抢占流量，失败仍由现有 failover/cooldown 处理。
 
 验证：`TestAdaptiveQuotaBoostUsesFreshExpiringCredits`、`TestAdaptiveQuotaBoostIgnoresUnknownOrFreeCredits`、`TestAdaptiveScoreWithQuotaBoostIsAdditive`，以及 core route/executor 定向测试。
+
+### 2.31 成功故障转移与临时目录故障的可观测性（可观测性，已修复）
+
+生产容器启动时只出现一次 `GROUP_CLOSED` 目录探测，但旧日志把它显示为 `catalog refresh failed`；同时请求时间线把成功请求里的 `failover` 尝试标成红色终止错误。二者都没有改变路由结果，却会让一次正常的跨供应商切换看起来像网关故障。审计还发现，聚合密钥在聚合回调缺失时会回退到原始供应商目录，违反“只暴露调度组逻辑模型”的契约。
+
+修复：聚合密钥的 `/v1/models` 在回调缺失时失败关闭为空列表，绝不回退原始目录；成功请求的 `failover` 尝试统一显示为 warning；`GROUP_CLOSED` 目录探测日志标记为 `catalog refresh deferred`，但健康状态、退避和 failover 行为保持不变。
+
+验证：`TestHandleModelsAggregationKeyWithoutCallbackFailsClosed`、`TestCatalogErrorLogPreservesProviderEnvelope`、前端 build/lint/test，以及全量 `go test ./...`、`go vet ./...` 和 executor/gateway/runtime race 测试。
 
 ## 3. 已确认但本轮未修复（按风险排序）
 

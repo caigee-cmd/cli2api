@@ -40,10 +40,16 @@ func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 	if h != nil {
 		identity = h.requestIdentity(r)
 	}
-	if h != nil && identity.ModelAggregation && h.AggregationKeyModels != nil {
+	if h != nil && identity.ModelAggregation {
 		// Aggregation keys expose only provider-neutral logical model-pool
-		// entries, never real provider rows.
-		models = h.AggregationKeyModels(r.Context(), r, models)
+		// entries, never real provider rows. If the app wiring is missing or
+		// broken, fail closed to an empty list; falling through to the raw
+		// provider catalog would leak a different key's model namespace.
+		if h.AggregationKeyModels != nil {
+			models = h.AggregationKeyModels(r.Context(), r, models)
+		} else {
+			models = []map[string]any{}
+		}
 	} else {
 		if h != nil && h.crossProviderPoolOn() && h.MergeAggregationModels != nil {
 			ctx := r.Context()

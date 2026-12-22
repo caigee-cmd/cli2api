@@ -57,7 +57,7 @@ func TestHandleModelsUsesAggregationKeyList(t *testing.T) {
 	}
 }
 
-func TestHandleModelsAggregationKeyWithoutCallbackKeepsPrefixOff(t *testing.T) {
+func TestHandleModelsAggregationKeyWithoutCallbackFailsClosed(t *testing.T) {
 	h := &Handler{
 		Models: func(bool, string) ([]map[string]any, error) {
 			return []map[string]any{{"id": "kimi-k2.6", "object": "model", "provider": "qoder"}}, nil
@@ -73,7 +73,7 @@ func TestHandleModelsAggregationKeyWithoutCallbackKeepsPrefixOff(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if len(body.Data) != 1 || body.Data[0]["id"] != "kimi-k2.6" {
-		t.Fatalf("data=%v", body.Data)
+	if len(body.Data) != 0 {
+		t.Fatalf("aggregation key without callback leaked raw models: %v", body.Data)
 	}
 }

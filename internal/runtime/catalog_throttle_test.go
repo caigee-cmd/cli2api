@@ -315,6 +315,9 @@ func TestCatalogErrorLogPreservesProviderEnvelope(t *testing.T) {
 
 	manager.logCatalogErr(item, groupClosed)
 	got := output.String()
+	if strings.Contains(got, "catalog refresh failed") || !strings.Contains(got, "catalog refresh deferred") {
+		t.Fatalf("temporary GROUP_CLOSED must be logged as deferred: %q", got)
+	}
 	if strings.Contains(got, "stage=decode") || !strings.Contains(got, "stage=provider") {
 		t.Fatalf("provider error was logged as a decode failure: %q", got)
 	}
