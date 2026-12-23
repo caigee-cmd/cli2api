@@ -417,7 +417,7 @@ force-ready 以前直接改写 `Exceeded`、`Remaining` 和 `Percentage`，再�
 
 ### 2.50 quota cooldown 恢复接受过期或无法确认用途的额度包（路由正确性，已修复）
 
-原恢复判据只看 `Remain > 0`，未检查 `scope`、`unit` 和有效期，过期或非积分资源也可能解除账号级 quota cooldown。现在只接受明确属于账号 FEFO 且以 credits 计价的有效额度包。
+当 provider 未给聚合 Windows、只给 packages 时，原恢复判据只看 `Remain > 0`，未检查 `scope`、`unit` 和有效期，过期或非积分资源也可能解除账号级 quota cooldown。现在 package-only 分支只接受明确属于账号 FEFO、以 `credits` 计价且未过期的额度包，兼容历史空单位；Windows 存在时仍以 provider aggregate window 为权威证据。
 
 验证：`TestQuotaInfoShowsCapacity` 覆盖过期包、未知 scope、非 credit 单位和有效/混合额度包。
 
@@ -513,10 +513,22 @@ Quota 恢复曾用“每个 package 都是有效 account-fefo credits”描述�
 
 说明：`BenchmarkRelayOpenAIStream` 是唯一在修改前后都存在的基准，因此只有它有同口径的前后对比；会话标识与工具名两项是新增基准，修改前的数值由“同函数走整包解析分支”的对照基准给出（`...BodyAlias` 即为该分支）。
 
+2026-12-23 对当前主线提交 `d1cdace1` 与其父提交 `b4c6310a` 复测路由和流式热点，命令使用 `-run '^$' -bench ... -benchmem -count=3`，下表记录三次中位数。样本中路由基准高约 6%–21%，网关流式基准变化在 4% 以内；分配数相同。该小样本受本机负载影响，作为当前基线记录。
+
+| Benchmark | `b4c6310a` | `d1cdace1` |
+|---|---:|---:|
+| `BenchmarkPickRouteRoundRobin` | 28.8 µs/op | 32.7 µs/op |
+| `BenchmarkPickRoutePreferAccount` | 0.77 µs/op | 0.83 µs/op |
+| `BenchmarkPickRouteWeightedRoundRobin` | 30.6 µs/op | 32.4 µs/op |
+| `BenchmarkPickRouteAdaptive` | 29.8 µs/op | 36.1 µs/op |
+| `BenchmarkRelayOpenAIStream` | 184.9 µs/op | 184.6 µs/op |
+| `BenchmarkAnthropicStreamConversion` | 689.4 µs/op | 664.8 µs/op |
+| `BenchmarkAnthropicStreamConversionLongText` | 4.21 ms/op | 4.11 ms/op |
+
 ## 5. 未覆盖或无法在本环境验证的部分
 
 - 真实上游协议回归：本机没有可用账号凭据，无法对所有 provider 做在线回放。生产容器日志显示 workbuddy / trae / codearts 三条链路在运行，但本轮未对其做协议级断言。
-- `go test -race ./...` 仅在 CI（Linux + cgo）执行；本机为 Windows，未本地运行 race。
+- `go test -race ./...` 已在 Windows/amd64 本机完整执行并通过（2026-12-23）。
 - 前端视觉验收：已在生产真实数据下完成 9 个主页面 × 深浅色 × 1280/768/420 共 54 组，以及登录、错误态和两个弹窗；未使用真实移动设备，420px 为 Chromium viewport 模拟。详见 §6。
 - 真实账号行为：按要求不在本机使用任何真实供应商账号；线上行为只通过云服务器部署后的日志与指标观察。
 - 未验证“生产环境是否真的出现过由 2.1 导致的 502”：审计时的生产快照里 1,440 条 `incomplete` 中有 1,435 条 `upstream_terminal` / `downstream_terminal` / `flush_state` 全为空，无法据此判断是旧版本写入的行还是本轮修复能覆盖的真实缺陷。2.1 的结论来自代码路径与新增回归测试，不来自生产错误码统计。

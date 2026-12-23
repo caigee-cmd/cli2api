@@ -368,8 +368,8 @@ last-updated: 2026-12-23
 
 ## R40 额度包失效与未知单位的恢复判据（本地完成）
 
-- **问题**：账号 quota cooldown 恢复只看 `Remain > 0`，会把过期包、未知 scope 或非 credits 资源当成可用积分。
-- **方案**：只有明确 `account-fefo`、credits 单位且未过期的额度包才能证明仍有容量。
+- **问题**：package-only quota cooldown 恢复只看 `Remain > 0`，会把过期包、未知 scope 或非 credits 资源当成可用积分；注释也把所有 provider 的 windows 和 packages 误写成独立额度桶。
+- **方案**：Windows 存在时以 provider aggregate windows 为权威；只有无 windows 时，明确 `account-fefo`、`credits` 单位且未过期的额度包才能证明仍有容量，兼容历史空单位。
 - **验证**：`TestQuotaInfoShowsCapacity` 覆盖有效、过期、未知 scope、非 credit 和混合包。
 - **完成标准**：无可靠、未过期积分时保持 cooldown。
 
