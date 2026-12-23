@@ -2,11 +2,13 @@ package store
 
 import (
 	"context"
-	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 )
 
 func TestRequestLogsInsertListGetAndPurge(t *testing.T) {
@@ -353,9 +355,27 @@ func TestRequestLogsPaginationAndTimeFilter(t *testing.T) {
 	if err != nil || byID.Total != 1 || byID.Items[0].ID != exactID {
 		t.Fatalf("id = %+v err=%v", byID, err)
 	}
-	prefix, err := store.ListRequestLogs(ctx, accounts.RequestLogFilter{Query: exactID[:8], Limit: 10})
+	all, err := store.ListRequestLogs(ctx, accounts.RequestLogFilter{Limit: 10})
+	if err != nil || all.Total != 5 || len(all.Items) != 5 {
+		t.Fatalf("all = %+v err=%v", all, err)
+	}
+	prefixLen := 8
+	for prefixLen < len(exactID) {
+		unique := true
+		for _, item := range all.Items {
+			if item.ID != exactID && strings.HasPrefix(item.ID, exactID[:prefixLen]) {
+				unique = false
+				break
+			}
+		}
+		if unique {
+			break
+		}
+		prefixLen++
+	}
+	prefix, err := store.ListRequestLogs(ctx, accounts.RequestLogFilter{Query: exactID[:prefixLen], Limit: 10})
 	if err != nil || prefix.Total != 1 || prefix.Items[0].ID != exactID {
-		t.Fatalf("id prefix = %+v err=%v", prefix, err)
+		t.Fatalf("id prefix len=%d value=%q = %+v err=%v", prefixLen, exactID[:prefixLen], prefix, err)
 	}
 	noneQuery, err := store.ListRequestLogs(ctx, accounts.RequestLogFilter{Query: "glm-5.3", Limit: 10})
 	if err != nil || noneQuery.Total != 0 {
