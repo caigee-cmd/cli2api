@@ -45,6 +45,24 @@ export function accountCooldownParts(account: AccountRow) {
   return { upstream, gateway, any }
 }
 
+export type AccountErrorPresentation = {
+  scope: 'account' | 'model'
+  models: string[]
+}
+
+// accountErrorPresentation hides retired last_error text unless a matching
+// live cooldown proves the failure is still relevant. Model-scoped failures
+// remain visible while their model clock runs, but never style the whole
+// account as unhealthy.
+export function accountErrorPresentation(account: AccountRow): AccountErrorPresentation | null {
+  if (!(account.last_error || account.lastError)) return null
+  const state = accountState(account)
+  const accountWide = Boolean(accountCooldownParts(account).any) || state === 'cooling' || state === 'quota_exhausted' || state === 'dead' || state === 'auth_failed' || state === 'login' || state === 'unavailable'
+  if (accountWide) return { scope: 'account', models: [] }
+  const models = modelCooldownEntries(account).map((entry) => entry.model)
+  return models.length ? { scope: 'model', models } : null
+}
+
 export function accountState(account: AccountRow): AccountState {
   if (!account.enabled) return 'disabled'
   if (account.status === 'quota_exhausted' || account.quota?.exceeded) return 'quota_exhausted'

@@ -29,6 +29,7 @@ import { QuotaMeter } from '@/components/account/QuotaMeter'
 import { RuntimeMeter } from '@/components/account/RuntimeMeter'
 import {
   accountState,
+  accountErrorPresentation,
   checkedInToday,
   accountCooldownParts,
   cooldownLabel,
@@ -241,6 +242,7 @@ export function AccountCard({
         : undefined
   const lastError = account.last_error || account.lastError
   const errorKind = account.last_error_kind || account.kind
+  const errorPresentation = accountErrorPresentation(account)
   const provider = accountProviderLabel(account.provider, account.region, t)
   // The provider mark already names the family, so the header tag only carries
   // the region. The full provider label stays in the mark and tag tooltips.
@@ -491,21 +493,34 @@ export function AccountCard({
           />
         ) : null}
 
-        {lastError ? (
+        {lastError && errorPresentation ? (
           <Tooltip>
             <Tooltip.Trigger>
-              <div className="flex w-full cursor-help gap-2 rounded-lg bg-surface-secondary p-2 text-left text-caption leading-5 text-foreground">
-                <WarningCircle size={14} className="mt-0.5 shrink-0 text-danger" />
+              <div className="flex w-full cursor-help gap-2 rounded-lg bg-surface-secondary p-2 text-left text-caption leading-5 text-foreground" role="status">
+                <WarningCircle
+                  size={14}
+                  className={`mt-0.5 shrink-0 ${errorPresentation.scope === 'account' ? 'text-danger' : 'text-warning'}`}
+                />
                 <div className="min-w-0 flex-1">
+                  <div className={`mb-0.5 truncate font-medium ${errorPresentation.scope === 'account' ? 'text-danger' : 'text-warning'}`}>
+                    {errorPresentation.scope === 'account'
+                      ? t('lastErrorAccount')
+                      : t('lastErrorModel', { models: errorPresentation.models.join(' · ') })}
+                  </div>
                   {errorKind ? <div className="mono mb-0.5 truncate text-caption opacity-75">{errorKind}</div> : null}
                   <p className="break-words line-clamp-3">{lastError}</p>
                 </div>
               </div>
             </Tooltip.Trigger>
             <Tooltip.Content>
-              <div className="max-w-md whitespace-pre-wrap break-words">
+              <div className={`max-w-md whitespace-pre-wrap break-words ${errorPresentation.scope === 'account' ? 'text-danger' : 'text-warning'}`}>
+                <div className="mb-1 font-medium">
+                  {errorPresentation.scope === 'account'
+                    ? t('lastErrorAccount')
+                    : t('lastErrorModel', { models: errorPresentation.models.join(' · ') })}
+                </div>
                 {errorKind ? <div className="mono mb-1 text-caption opacity-75">{errorKind}</div> : null}
-                {lastError}
+                <div className="text-foreground">{lastError}</div>
               </div>
             </Tooltip.Content>
           </Tooltip>

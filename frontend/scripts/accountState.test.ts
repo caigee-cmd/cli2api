@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { accountState, applyAccountStateEvent } from '../src/lib/account.ts'
+import { accountErrorPresentation, accountState, applyAccountStateEvent } from '../src/lib/account.ts'
 
 function run(name: string, fn: () => void) {
   try {
@@ -85,6 +85,32 @@ run('a model cooldown event marks only the affected model while the account stay
   assert.equal(accountState(next), 'ready')
   assert.deepEqual(next.model_cooldowns, { 'hy4flash-free': until })
   assert.deepEqual(next.model_cooldown_sources, { 'hy4flash-free': 'upstream' })
+})
+
+run('a model-scoped error stays a model warning and names the affected model', () => {
+  const until = new Date(Date.now() + 60_000).toISOString()
+  const presentation = accountErrorPresentation(baseAccount({
+    last_error: 'rate limited', last_error_kind: 'rate_limit',
+    model_cooldowns: { 'hy4flash-free': until },
+  }))
+  assert.deepEqual(presentation, { scope: 'model', models: ['hy4flash-free'] })
+})
+
+run('an expired model error is historical and no longer rendered as active', () => {
+  const presentation = accountErrorPresentation(baseAccount({
+    last_error: 'rate limited', last_error_kind: 'rate_limit',
+    model_cooldowns: { 'hy4flash-free': new Date(Date.now() - 1_000).toISOString() },
+  }))
+  assert.equal(presentation, null)
+})
+
+run('an account cooldown keeps its last error account-scoped', () => {
+  const presentation = accountErrorPresentation(baseAccount({
+    status: 'cooling', ready: false,
+    cooldown_until: new Date(Date.now() + 60_000).toISOString(),
+    last_error: 'authentication failed', last_error_kind: 'auth',
+  }))
+  assert.deepEqual(presentation, { scope: 'account', models: [] })
 })
 
 run('an empty model cooldown snapshot clears stale model cooldowns', () => {
