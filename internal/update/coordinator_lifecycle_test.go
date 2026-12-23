@@ -144,6 +144,191 @@ func TestRestoreStatusKeepsMaintenanceForRestartedActiveJobWithoutBackup(t *test
 	coordinator.Close()
 }
 
+func TestRestoreStatusAllowsUpdaterProbeWhileBlockingTraffic(t *testing.T) {
+	withFastUpdaterStatusPoll(t)
+	steps := make([]statusStep, 40)
+	for i := range steps {
+		steps[i] = statusStep{status: AgentStatus{
+			Available: true, State: "checking", JobID: "host-job",
+			CurrentVersion: "v0.8.20", TargetVersion: "v0.8.20", Source: "fork",
+		}}
+	}
+	steps = append(steps, statusStep{status: AgentStatus{
+		Available: true, State: "succeeded", JobID: "host-job",
+		CurrentVersion: "v0.8.20", TargetVersion: "v0.8.20", Source: "fork",
+	}})
+	coordinator := &Coordinator{Agent: &scriptedStatusAgent{steps: steps}}
+	coordinator.RestoreStatus(context.Background())
+	if !coordinator.Maintenance.Load() || !coordinator.UpdateProbe.Load() {
+		t.Fatalf("startup health-check gates = maintenance:%v probe:%v", coordinator.Maintenance.Load(), coordinator.UpdateProbe.Load())
+	}
+	if !coordinator.Running.Load() {
+		t.Fatal("startup health-check reconciliation did not keep the update job running")
+	}
+	job := coordinator.Snapshot()
+	if job == nil || job.State != "checking" {
+		t.Fatalf("adopted startup job = %+v", job)
+	}
+	waitFor(t, func() bool {
+		job := coordinator.Snapshot()
+		return job != nil && job.State == "succeeded" && !coordinator.Running.Load() && !coordinator.Maintenance.Load() && !coordinator.UpdateProbe.Load()
+	}, "startup health-check status did not settle at succeeded")
+	coordinator.Close()
+}
+
+func TestRestoreStatusHealthCheckFailsClosedOnUpdaterRestart(t *testing.T) {
+	withFastUpdaterStatusPoll(t)
+	agent := &scriptedStatusAgent{steps: []statusStep{
+		{status: AgentStatus{Available: true, State: "checking", JobID: "host-job", BackupPath: "/data/backups/qoder-20261223T010203.000000000Z.db"}},
+		{status: AgentStatus{Available: true, State: "interrupted", JobID: "host-job", BackupPath: "/data/backups/qoder-20261223T010203.000000000Z.db"}},
+	}}
+	coordinator := &Coordinator{Agent: agent}
+	coordinator.RestoreStatus(context.Background())
+	waitFor(t, func() bool {
+		return agent.calls.Load() >= 3 && coordinator.Maintenance.Load() && !coordinator.UpdateProbe.Load()
+	}, "interrupted apply did not fail closed while keeping the monitor alive")
+	if !coordinator.Running.Load() {
+		t.Fatal("interrupted apply released the running job")
+	}
+	coordinator.Close()
+}
+
+func TestRestoreStatusHealthCheckFailsClosedOnRestartFailure(t *testing.T) {
+	withFastUpdaterStatusPoll(t)
+	agent := &scriptedStatusAgent{steps: []statusStep{
+		{status: AgentStatus{Available: true, State: "checking", JobID: "host-job"}},
+		{status: AgentStatus{Available: true, State: "failed", JobID: "host-job", Error: updaterRestartedDuringOperation}},
+	}}
+	coordinator := &Coordinator{Agent: agent}
+	coordinator.RestoreStatus(context.Background())
+	waitFor(t, func() bool {
+		return agent.calls.Load() >= 4 && coordinator.Maintenance.Load() && !coordinator.UpdateProbe.Load() && coordinator.Running.Load()
+	}, "restart failure stopped monitoring or released fail-closed maintenance")
+	coordinator.Close()
+}
+
+func TestRestoreStatusHealthCheckCancelsWhenUpdaterBecomesIdle(t *testing.T) {
+	withFastUpdaterStatusPoll(t)
+	agent := &scriptedStatusAgent{steps: []statusStep{
+		{status: AgentStatus{Available: true, State: "checking", JobID: "host-job"}},
+		{status: AgentStatus{Available: true, State: "idle"}},
+	}}
+	coordinator := &Coordinator{Agent: agent}
+	coordinator.RestoreStatus(context.Background())
+	waitFor(t, func() bool {
+		job := coordinator.Snapshot()
+		return job != nil && job.State == "failed" && job.Error == "Update cancelled" &&
+			!coordinator.Maintenance.Load() && !coordinator.UpdateProbe.Load() && !coordinator.Running.Load()
+	}, "idle updater did not finish the startup job and release running")
+	coordinator.Close()
+}
+
+func TestRestoreStatusHealthCheckFailsClosedOnMismatchedJobAndRecovers(t *testing.T) {
+	withFastUpdaterStatusPoll(t)
+	steps := []statusStep{{status: AgentStatus{Available: true, State: "checking", JobID: "host-job"}}}
+	for i := 0; i < 40; i++ {
+		steps = append(steps, statusStep{status: AgentStatus{Available: true, State: "succeeded", JobID: "other-job"}})
+	}
+	steps = append(steps, statusStep{status: AgentStatus{Available: true, State: "succeeded", JobID: "host-job"}})
+	agent := &scriptedStatusAgent{steps: steps}
+	coordinator := &Coordinator{Agent: agent}
+	coordinator.RestoreStatus(context.Background())
+	waitFor(t, func() bool {
+		return agent.calls.Load() >= 3 && coordinator.Maintenance.Load() && !coordinator.UpdateProbe.Load() && coordinator.Running.Load()
+	}, "mismatched job did not fail closed")
+	waitFor(t, func() bool {
+		job := coordinator.Snapshot()
+		return job != nil && job.State == "succeeded" && !coordinator.Maintenance.Load() && !coordinator.UpdateProbe.Load() && !coordinator.Running.Load()
+	}, "matching terminal status did not recover from mismatched job")
+	coordinator.Close()
+}
+
+func TestRestoreStatusHealthCheckFailsClosedOnUnknownAndKeepsMonitoring(t *testing.T) {
+	withFastUpdaterStatusPoll(t)
+	steps := []statusStep{{status: AgentStatus{Available: true, State: "checking", JobID: "host-job"}}}
+	for i := 0; i < 40; i++ {
+		steps = append(steps, statusStep{status: AgentStatus{Available: true, State: "unknown", JobID: "host-job"}})
+	}
+	steps = append(steps, statusStep{status: AgentStatus{Available: true, State: "succeeded", JobID: "host-job"}})
+	agent := &scriptedStatusAgent{steps: steps}
+	coordinator := &Coordinator{Agent: agent}
+	coordinator.RestoreStatus(context.Background())
+	waitFor(t, func() bool {
+		return agent.calls.Load() >= 3 && coordinator.Maintenance.Load() && !coordinator.UpdateProbe.Load() && coordinator.Running.Load()
+	}, "unknown updater status did not fail closed")
+	waitFor(t, func() bool {
+		job := coordinator.Snapshot()
+		return job != nil && job.State == "succeeded" && !coordinator.Maintenance.Load() && !coordinator.UpdateProbe.Load() && !coordinator.Running.Load()
+	}, "unknown updater status stopped monitoring before terminal recovery")
+	coordinator.Close()
+}
+
+func TestRestoreStatusRollingBackAllowsProbeThenUnblocksAfterRollback(t *testing.T) {
+	withFastUpdaterStatusPoll(t)
+	steps := make([]statusStep, 40)
+	for i := range steps {
+		steps[i] = statusStep{status: AgentStatus{Available: true, State: "rolling_back", JobID: "host-job", BackupPath: "/data/backups/qoder-20261223T010203.000000000Z.db"}}
+	}
+	steps = append(steps, statusStep{status: AgentStatus{Available: true, State: "rolled_back", JobID: "host-job", BackupPath: "/data/backups/qoder-20261223T010203.000000000Z.db"}})
+	coordinator := &Coordinator{Agent: &scriptedStatusAgent{steps: steps}}
+	coordinator.RestoreStatus(context.Background())
+	if !coordinator.Maintenance.Load() || !coordinator.UpdateProbe.Load() || !coordinator.Running.Load() {
+		t.Fatalf("rollback gates = maintenance:%v probe:%v running:%v", coordinator.Maintenance.Load(), coordinator.UpdateProbe.Load(), coordinator.Running.Load())
+	}
+	waitFor(t, func() bool {
+		job := coordinator.Snapshot()
+		return job != nil && job.State == "rolled_back" && !coordinator.Maintenance.Load() && !coordinator.UpdateProbe.Load() && !coordinator.Running.Load()
+	}, "rollback did not settle at rolled_back")
+	coordinator.Close()
+}
+
+func TestRestoreStatusKeepsMaintenanceForImageReadyApply(t *testing.T) {
+	withFastUpdaterStatusPoll(t)
+	agent := &scriptedStatusAgent{steps: []statusStep{{status: AgentStatus{
+		Available: true, State: "image_ready", JobID: "host-job",
+		BackupPath: "/data/backups/qoder-20261223T010203.000000000Z.db",
+	}}}}
+	coordinator := &Coordinator{Agent: agent}
+	coordinator.RestoreStatus(context.Background())
+	if !coordinator.Maintenance.Load() || coordinator.UpdateProbe.Load() || !coordinator.Running.Load() {
+		t.Fatalf("image_ready apply gates = maintenance:%v probe:%v running:%v", coordinator.Maintenance.Load(), coordinator.UpdateProbe.Load(), coordinator.Running.Load())
+	}
+	if job := coordinator.Snapshot(); job == nil || job.State != "image_ready" {
+		t.Fatalf("image_ready job = %+v", job)
+	}
+	coordinator.Close()
+}
+
+func TestObserveAgentStatusKeepsTrafficBlockedAndProbeOpenDuringHealthCheck(t *testing.T) {
+	coordinator := &Coordinator{Job: &Job{JobID: "local-job", AgentJobID: "host-job", State: "checking"}}
+	coordinator.Maintenance.Store(true)
+	coordinator.UpdateProbe.Store(true)
+	coordinator.Running.Store(true)
+	coordinator.observeAgentStatus(AgentStatus{Available: true, State: "checking", JobID: "host-job"})
+	if !coordinator.Maintenance.Load() || !coordinator.UpdateProbe.Load() || !coordinator.Running.Load() {
+		t.Fatalf("health-check observation changed gates: maintenance=%v probe=%v running=%v", coordinator.Maintenance.Load(), coordinator.UpdateProbe.Load(), coordinator.Running.Load())
+	}
+	coordinator.observeAgentStatus(AgentStatus{Available: true, State: "interrupted", JobID: "host-job"})
+	if !coordinator.Maintenance.Load() || coordinator.UpdateProbe.Load() || !coordinator.Running.Load() {
+		t.Fatalf("interrupted observation did not fail closed: maintenance=%v probe=%v running=%v", coordinator.Maintenance.Load(), coordinator.UpdateProbe.Load(), coordinator.Running.Load())
+	}
+	coordinator.observeAgentStatus(AgentStatus{Available: true, State: "succeeded", JobID: "host-job"})
+	if coordinator.Maintenance.Load() || coordinator.UpdateProbe.Load() || coordinator.Running.Load() {
+		t.Fatalf("terminal observation left gates set: maintenance=%v probe=%v running=%v", coordinator.Maintenance.Load(), coordinator.UpdateProbe.Load(), coordinator.Running.Load())
+	}
+}
+
+func TestObserveAgentStatusIgnoresStaleActiveStatusAfterTerminal(t *testing.T) {
+	coordinator := &Coordinator{Job: &Job{JobID: "local-job", AgentJobID: "host-job", State: "succeeded"}}
+	coordinator.observeAgentStatus(AgentStatus{Available: true, State: "checking", JobID: "host-job"})
+	if coordinator.Maintenance.Load() || coordinator.UpdateProbe.Load() || coordinator.Running.Load() {
+		t.Fatalf("stale active status revived terminal job: maintenance=%v probe=%v running=%v", coordinator.Maintenance.Load(), coordinator.UpdateProbe.Load(), coordinator.Running.Load())
+	}
+	if job := coordinator.Snapshot(); job == nil || job.State != "succeeded" {
+		t.Fatalf("stale active status changed job: %+v", job)
+	}
+}
+
 func TestAdoptPreparedDoesNotReplaceMismatchedAgentJob(t *testing.T) {
 	coordinator := &Coordinator{Job: &Job{JobID: "local-job", AgentJobID: "old-agent-job", State: "running"}}
 	got := coordinator.adoptPrepared(AgentStatus{State: "ready_to_apply", JobID: "new-agent-job"})

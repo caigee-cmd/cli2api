@@ -521,9 +521,13 @@ func (s *Service) run(ctx context.Context, jobID string, request ApplyRequest) {
 	}
 	var progressMu sync.Mutex
 	var progressErr error
+	applyStarted := false
 	rolledBack, err := s.applier.Apply(ctx, jobID, request, func(state string) {
 		progressMu.Lock()
 		defer progressMu.Unlock()
+		if state == "recreating" {
+			applyStarted = true
+		}
 		if progressErr != nil {
 			return
 		}
@@ -535,6 +539,7 @@ func (s *Service) run(ctx context.Context, jobID string, request ApplyRequest) {
 	})
 	progressMu.Lock()
 	statusErr := progressErr
+	started := applyStarted
 	progressMu.Unlock()
 	if statusErr != nil {
 		state := "interrupted"
@@ -560,6 +565,11 @@ func (s *Service) run(ctx context.Context, jobID string, request ApplyRequest) {
 	state := "failed"
 	if rolledBack {
 		state = "rolled_back"
+	} else if started {
+		// Once the container was recreated, a failed rollback leaves the data
+		// plane unproven. Keep the updater fail-closed instead of reporting a
+		// terminal failure that would let the coordinator reopen traffic.
+		state = "interrupted"
 	}
 	if statusErr := s.updateState(jobID, state, err.Error(), true); statusErr != nil {
 		unpersistedState := "interrupted"
@@ -662,7 +672,7 @@ func validatePrepareRequest(request control.PrepareRequest) error {
 
 func isActiveState(state string) bool {
 	switch state {
-	case "queued", "preparing", "pulling", "host_binary", "recreating", "checking", "rolling_back", "interrupted", "unknown":
+	case "queued", "preparing", "pulling", "host_binary", "image_ready", "recreating", "checking", "rolling_back", "interrupted", "unknown":
 		return true
 	default:
 		return false

@@ -91,6 +91,34 @@ func TestReadyProbeFlipsDuringMaintenanceWhileHealthStaysUp(t *testing.T) {
 	}
 }
 
+func TestReadyProbeAllowsUpdaterProbeWhileTrafficStaysBlocked(t *testing.T) {
+	coord := &appupdate.Coordinator{}
+	coord.Maintenance.Store(true)
+	coord.UpdateProbe.Store(true)
+	s := New(Server{
+		Ready:  func(ctx context.Context) error { return nil },
+		Update: coord,
+	})
+
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ready":true`) || !strings.Contains(rec.Body.String(), `"maintenance":true`) {
+		t.Fatalf("updater probe ready = %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"service_updating"`) {
+		t.Fatalf("business route during updater probe = %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"maintenance":true`) {
+		t.Fatalf("health during updater probe = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestMiddlewareEchoesOrGeneratesTraceID(t *testing.T) {
 	s := New(Server{})
 	rec := httptest.NewRecorder()

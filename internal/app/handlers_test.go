@@ -19,7 +19,7 @@ func (durableStatusAgent) Apply(context.Context, update.ApplyRequest) (update.Ap
 	return update.ApplyResponse{}, nil
 }
 
-func TestNewUpdateCoordinatorRestoresHostApplyMaintenance(t *testing.T) {
+func TestNewUpdateCoordinatorBlocksTrafficAndAllowsProbeDuringHostHealthCheck(t *testing.T) {
 	previousVersion := buildinfo.Version
 	buildinfo.Version = "v0.8.20"
 	t.Cleanup(func() { buildinfo.Version = previousVersion })
@@ -31,8 +31,8 @@ func TestNewUpdateCoordinatorRestoresHostApplyMaintenance(t *testing.T) {
 	coordinator := (&App{Cfg: config.Config{DataDir: t.TempDir()}}).newUpdateCoordinator(nil, agent)
 	t.Cleanup(coordinator.Close)
 
-	if !coordinator.Maintenance.Load() || !coordinator.Running.Load() {
-		t.Fatalf("restored apply flags = maintenance:%v running:%v", coordinator.Maintenance.Load(), coordinator.Running.Load())
+	if !coordinator.Maintenance.Load() || !coordinator.UpdateProbe.Load() || !coordinator.Running.Load() {
+		t.Fatalf("startup health-check flags = maintenance:%v probe:%v running:%v", coordinator.Maintenance.Load(), coordinator.UpdateProbe.Load(), coordinator.Running.Load())
 	}
 	job := coordinator.Snapshot()
 	if job == nil || job.AgentJobID != "host-job" || job.State != "recreating" {

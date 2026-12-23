@@ -73,19 +73,21 @@ last-updated: 2026-12-23
 | R53 | 固定版本刷新同步 release target SHA | 发布正确性 | 部署完成 |
 | R54 | 无刷新时间的旧目录由控制台触发填充 | 目录新鲜度 | 本地完成 |
 | R55 | 真实 TLS 证书错误不跨账号重试 | 路由正确性 | 本地完成 |
-| R56 | 非流式在途尝试受路由总时限约束 | 路由可靠性 | 本地完成 |
-| R57 | 额度探测不清除探测期间新写入的冷却 | 配额正确性 | 本地完成 |
-| R58 | Native Responses 保留聚合 fallback 预算 | 路由正确性 | 本地完成 |
-| R59 | aggregation-only key 接受 slash logical ID | 兼容性 | 本地完成 |
-| R60 | 目录保留明确声明的 `auto` 模型 | 目录正确性 | 本地完成 |
-| R61 | SSE message heartbeat 不按错误处理 | 协议正确性 | 本地完成 |
-| R62 | 旧签到 URL 可进入控制台重定向 | 兼容性 | 本地完成 |
-| R63 | updater 以 readiness 验证更新结果 | 更新可靠性 | 本地完成 |
-| R64 | 受限 `auto` 额度阻塞时选择确认免费的成员 | 路由正确性 | 本地完成 |
+| R56 | 非流式在途尝试受路由总时限约束 | 路由可靠性 | 已完成 |
+| R57 | 额度探测不清除探测期间新写入的冷却 | 配额正确性 | 已完成 |
+| R58 | Native Responses 保留聚合 fallback 预算 | 路由正确性 | 已完成 |
+| R59 | aggregation-only key 接受 slash logical ID | 兼容性 | 已完成 |
+| R60 | 目录保留明确声明的 `auto` 模型 | 目录正确性 | 已完成 |
+| R61 | SSE message heartbeat 不按错误处理 | 协议正确性 | 已完成 |
+| R62 | 旧签到 URL 可进入控制台重定向 | 兼容性 | 已完成 |
+| R63 | updater 以 readiness 验证更新结果 | 更新可靠性 | 已完成 |
+| R64 | 受限 `auto` 额度阻塞时选择确认免费的成员 | 路由正确性 | 已完成 |
 | R65 | WorkBuddy 6004 使用供应商重置窗口 | 路由可靠性 | 已完成 |
 | R66 | 晚到流失败记录实际尝试模型 | 路由正确性 | 已完成 |
 | R67 | updater 状态持久化与重启恢复 | 更新可靠性 | 已完成 |
 | R68 | 账号卡片区分账号级与模型级错误 | 前端语义 | 已完成 |
+| R69 | updater readiness 检查与重启维护状态避免互锁 | 更新可靠性 | 已完成 |
+| R70 | 固定版本 refresh 累计发布说明 | 发布正确性 | 已完成 |
 
 ---
 
@@ -587,9 +589,23 @@ last-updated: 2026-12-23
 - **验证**：`accountState.test.ts` 覆盖活动模型错误、过期模型错误和账号级错误。
 - **完成标准**：卡片不会因为一个模型瞬时限流而误导操作者认为整个账号不可用。
 
+## R69 updater readiness 检查与重启维护状态避免互锁（已完成）
+
+- **问题**：新容器启动时把 host updater 的 `recreating/checking/rolling_back` 当成持久 maintenance，而 updater 正在等待 `/ready=true`，更新和回滚都可能永久互锁。直接解除 maintenance 又会放行 `/api/*`、`/v1/*`，回滚恢复 SQLite 备份时可能丢失期间接受的写入。
+- **方案**：拆分业务流量门禁与 updater 探测门禁：`Maintenance` 在整个 apply 期间继续拦截业务流量，`UpdateProbe` 仅在启动 health-check/rollback 阶段允许 `/ready` 在校验 SQLite 依赖后返回 200。启动监控覆盖终态、`ready_to_apply`、`interrupted`、重启失败、`unknown`、JobID 错配、空 JobID 取消与回滚；终态后清理两个门禁和 Running。`image_ready` 纳入活跃状态，终态后的陈旧状态观察被忽略；容器已重建但回滚失败时保持 `interrupted`，不误报终态 `failed`。
+- **验证**：`TestRestoreStatusAllowsUpdaterProbeWhileBlockingTraffic`、`TestRestoreStatusHealthCheckFailsClosedOnUpdaterRestart`、`TestRestoreStatusHealthCheckFailsClosedOnRestartFailure`、`TestRestoreStatusHealthCheckCancelsWhenUpdaterBecomesIdle`、`TestRestoreStatusHealthCheckFailsClosedOnMismatchedJobAndRecovers`、`TestRestoreStatusHealthCheckFailsClosedOnUnknownAndKeepsMonitoring`、`TestRestoreStatusRollingBackAllowsProbeThenUnblocksAfterRollback`、`TestRestoreStatusKeepsMaintenanceForImageReadyApply`、`TestObserveAgentStatusKeepsTrafficBlockedAndProbeOpenDuringHealthCheck`、`TestObserveAgentStatusIgnoresStaleActiveStatusAfterTerminal`、`TestReadyProbeAllowsUpdaterProbeWhileTrafficStaysBlocked`、`TestServiceRestoresInterruptedImageReadyApplyAsFailClosed`、`TestServiceKeepsApplyFailClosedWhenRollbackFails`，以及相关 race 与 vet。
+- **完成标准**：updater 检查期间 `/ready` 可完成版本与依赖校验，但业务请求始终被 503 拦截；真正的中断/未知 apply 保持 fail-closed，成功或已验证回滚后恢复流量。
+
+## R70 固定版本 refresh 累计发布说明（已完成）
+
+- **问题**：固定版本 refresh 只用当前 `changelog/unreleased/` 替换 GitHub Release body 和 `CHANGELOG.md` 同版本段落，导致先前 refresh 的用户可见说明被覆盖。
+- **方案**：`extract-for-release` 在目标版本已归档时合并已有段落与本次 fragments，对相同 bullet 去重，并重新校验双语 bullet 数量；新版本和空 fragments 的既有行为保持不变。
+- **验证**：`python scripts/release-notes.py self-test` 覆盖同版本累计、去重与归档；`validate` 和 `extract-for-release v0.8.20` 通过。
+- **完成标准**：同一版本再次发布时，Release body 与归档段落同时保留旧说明和新增说明，且不会重复相同条目。
+
 ## 历史执行顺序
 
-R11、R12、R13、R14、R15、R16 和 R17 均已合入当前 `main` 并有相应测试或视觉记录。R36 的线上回滚和跨平台宿主验收仍待完成。R56–R64 已在工作树本地验证，CI、提交和发布状态仍待推进。
+R11、R12、R13、R14、R15、R16 和 R17 均已合入当前 `main` 并有相应测试或视觉记录。R36 的跨平台宿主验收仍待完成；其线上自动回滚路径已在 2026-12-23 的 readiness 互锁故障中实际触发并恢复健康。R56–R69 已合入当前 `main` 并通过 CI；R69/R70 随本次 `v0.8.20` refresh 发布。
 
 ## 不在本计划内
 

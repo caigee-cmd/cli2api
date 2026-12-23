@@ -29,6 +29,10 @@ type Coordinator struct {
 	DataDir string
 
 	Maintenance atomic.Bool
+	// UpdateProbe allows the host updater's readiness check to pass while
+	// Maintenance keeps business traffic blocked during a startup health check
+	// or rollback. It must never be used to bypass Maintenance for /api or /v1.
+	UpdateProbe atomic.Bool
 	Running     atomic.Bool
 	mu          sync.Mutex
 	Job         *Job
@@ -172,6 +176,7 @@ func (c *Coordinator) RestoreStatus(ctx context.Context) {
 		ctx = context.Background()
 	}
 	c.Maintenance.Store(true)
+	c.UpdateProbe.Store(false)
 	c.Running.Store(true)
 	statusCtx, cancel := context.WithTimeout(ctx, updaterStatusRequestTimeout)
 	status, err := c.agentStatus(statusCtx)
@@ -192,6 +197,7 @@ func (c *Coordinator) monitorRestoredStatus() {
 			return
 		}
 		c.Maintenance.Store(true)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(true)
 		if !sleepContext(ctx, updaterStatusPollInterval) {
 			return
@@ -203,10 +209,14 @@ func (c *Coordinator) monitorRestoredStatus() {
 // adopt. An interrupted apply is deliberately left fail-closed because a host
 // updater restart cannot prove that its Docker child stopped.
 func (c *Coordinator) restoreAgentStatus(status AgentStatus) bool {
-	return c.restoreAgentStatusForJob("", status)
+	return c.restoreAgentStatusForJobMode("", status, true)
 }
 
 func (c *Coordinator) restoreAgentStatusForJob(expectedJobID string, status AgentStatus) bool {
+	return c.restoreAgentStatusForJobMode(expectedJobID, status, false)
+}
+
+func (c *Coordinator) restoreAgentStatusForJobMode(expectedJobID string, status AgentStatus, startup bool) bool {
 	if !status.Available || strings.TrimSpace(status.State) == "" {
 		return false
 	}
@@ -256,13 +266,26 @@ func (c *Coordinator) restoreAgentStatusForJob(expectedJobID string, status Agen
 		c.Running.Store(true)
 		if status.State == "ready_to_apply" {
 			c.Maintenance.Store(false)
+			c.UpdateProbe.Store(false)
+			return true
+		}
+		// The new container starts while the host updater is still recreating or
+		// actively checking it. Keep business traffic blocked, but allow the
+		// updater's readiness probe to observe a healthy, version-matched
+		// process so the host can either commit the update or roll it back.
+		if startup && updaterHealthCheckState(status.State) {
+			c.Maintenance.Store(true)
+			c.UpdateProbe.Store(true)
+			c.goBackground(func() { c.monitorStartupHealthCheck(local.JobID, status.JobID) })
 			return true
 		}
 		if updaterApplyActive(status) {
 			c.Maintenance.Store(true)
+			c.UpdateProbe.Store(false)
 			c.goBackground(func() { c.monitor(local.JobID, status.JobID) })
 		} else {
 			c.Maintenance.Store(false)
+			c.UpdateProbe.Store(false)
 			c.goBackground(func() { c.monitorPrepared(local.JobID, status.JobID) })
 		}
 		return true
@@ -277,6 +300,7 @@ func (c *Coordinator) restoreAgentStatusForJob(expectedJobID string, status Agen
 		}
 		c.mu.Unlock()
 		c.Maintenance.Store(true)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(true)
 		return false
 	}
@@ -295,6 +319,7 @@ func (c *Coordinator) restoreAgentStatusForJob(expectedJobID string, status Agen
 		}
 		c.mu.Unlock()
 		c.Maintenance.Store(false)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 		return true
 	}
@@ -341,11 +366,12 @@ func (c *Coordinator) observeAgentStatus(status AgentStatus) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.Job == nil || c.Job.AgentJobID == "" || c.Job.AgentJobID != status.JobID {
+	if c.Job == nil || c.Job.AgentJobID == "" || c.Job.AgentJobID != status.JobID || terminalAgentState(c.Job.State) {
 		return
 	}
 	if isUpdaterRestartInterruption(status) {
 		c.Maintenance.Store(true)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(true)
 		return
 	}
@@ -354,18 +380,26 @@ func (c *Coordinator) observeAgentStatus(status AgentStatus) {
 		c.Job.Error = status.Error
 		c.Job.FinishedAt = status.FinishedAt
 		c.Maintenance.Store(false)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 		return
 	}
 	if status.State == "ready_to_apply" {
 		c.Job.State = status.State
 		c.Maintenance.Store(false)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(true)
 		return
 	}
 	if updaterApplyActive(status) {
-		c.Maintenance.Store(true)
 		c.Running.Store(true)
+		// Business traffic stays blocked through every active apply phase. The
+		// dedicated UpdateProbe gate is the only thing that lets /ready succeed
+		// while the host updater checks a newly recreated container.
+		c.Maintenance.Store(true)
+		if !updaterHealthCheckState(status.State) || !c.UpdateProbe.Load() {
+			c.UpdateProbe.Store(false)
+		}
 	}
 }
 
@@ -388,17 +422,23 @@ func (c *Coordinator) setLocalJobMaintenance(jobID string, maintenance bool) boo
 		return false
 	}
 	c.Maintenance.Store(maintenance)
+	c.UpdateProbe.Store(false)
 	c.Running.Store(true)
 	return true
 }
 
 func (c *Coordinator) setMonitoredMaintenance(jobID, agentJobID string, maintenance bool) bool {
+	return c.setMonitoredReadiness(jobID, agentJobID, maintenance, false)
+}
+
+func (c *Coordinator) setMonitoredReadiness(jobID, agentJobID string, maintenance, updateProbe bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.Job == nil || c.Job.JobID != jobID || c.Job.AgentJobID != agentJobID || terminalAgentState(c.Job.State) {
 		return false
 	}
 	c.Maintenance.Store(maintenance)
+	c.UpdateProbe.Store(updateProbe)
 	c.Running.Store(true)
 	return true
 }
@@ -423,6 +463,7 @@ func (c *Coordinator) finishMonitoredJob(jobID, agentJobID, state, message strin
 	c.Job.Error = message
 	c.Job.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	c.Maintenance.Store(false)
+	c.UpdateProbe.Store(false)
 	c.Running.Store(false)
 	return true
 }
@@ -533,6 +574,7 @@ func (c *Coordinator) HandleRollback(w http.ResponseWriter, r *http.Request) {
 	c.Job = &Job{JobID: jobID, State: "preparing", TargetVersion: target, StartedAt: time.Now().UTC().Format(time.RFC3339)}
 	c.mu.Unlock()
 	c.Maintenance.Store(true)
+	c.UpdateProbe.Store(false)
 	c.goBackground(func() { c.rollback(jobID, target) })
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "target_version": target})
 }
@@ -636,6 +678,7 @@ func (c *Coordinator) HandleCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	c.Running.Store(false)
 	c.Maintenance.Store(false)
+	c.UpdateProbe.Store(false)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -654,6 +697,7 @@ func (c *Coordinator) HandleApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.Maintenance.Store(true)
+	c.UpdateProbe.Store(false)
 	c.Mutate(jobID, func(job *Job) { job.State = "backing_up" })
 	c.goBackground(func() { c.applyPrepared(jobID) })
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID})
@@ -698,6 +742,7 @@ func (c *Coordinator) HandleApplyNow(w http.ResponseWriter, _ *http.Request) {
 	c.Job = &Job{JobID: jobID, State: "preparing", StartedAt: time.Now().UTC().Format(time.RFC3339)}
 	c.mu.Unlock()
 	c.Maintenance.Store(true)
+	c.UpdateProbe.Store(false)
 	c.goBackground(func() { c.prepareOneShot(jobID) })
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID})
@@ -714,6 +759,7 @@ func (c *Coordinator) prepareImage(jobID string) {
 			job.Error = message
 			job.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 		})
+		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 	}
 
@@ -767,12 +813,14 @@ func (c *Coordinator) prepareImage(jobID string) {
 	})
 	if !status.StagedUpdate {
 		c.Maintenance.Store(true)
+		c.UpdateProbe.Store(false)
 		c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source, false)
 		return
 	}
 	agent, ok := c.Agent.(preparedUpdateAgent)
 	if !ok {
 		c.Maintenance.Store(true)
+		c.UpdateProbe.Store(false)
 		c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source, false)
 		return
 	}
@@ -805,6 +853,7 @@ func (c *Coordinator) prepareOneShot(jobID string) {
 			job.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 		})
 		c.Maintenance.Store(false)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 	}
 
@@ -865,6 +914,7 @@ func (c *Coordinator) rollback(jobID, targetVersion string) {
 	fail := func(message string) {
 		c.Finish(jobID, "failed", message, true)
 		c.Maintenance.Store(false)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 	}
 	c.Mutate(jobID, func(job *Job) { job.State = "checking" })
@@ -930,6 +980,7 @@ func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion, source
 	fail := func(message string) {
 		c.Finish(jobID, "failed", message, true)
 		c.Maintenance.Store(false)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 	}
 	c.Mutate(jobID, func(job *Job) { job.State = "backing_up" })
@@ -977,6 +1028,7 @@ func (c *Coordinator) applyPrepared(jobID string) {
 	if job == nil || job.JobID != jobID {
 		c.Finish(jobID, "failed", "Update preparation was lost", true)
 		c.Maintenance.Store(false)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 		return
 	}
@@ -984,6 +1036,7 @@ func (c *Coordinator) applyPrepared(jobID string) {
 	if !ok {
 		c.Finish(jobID, "failed", "Host updater does not support staged updates", true)
 		c.Maintenance.Store(false)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 		return
 	}
@@ -991,6 +1044,7 @@ func (c *Coordinator) applyPrepared(jobID string) {
 	if c.Backup == nil {
 		c.Finish(jobID, "failed", "backup unavailable", true)
 		c.Maintenance.Store(false)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 		return
 	}
@@ -998,6 +1052,7 @@ func (c *Coordinator) applyPrepared(jobID string) {
 	if err != nil {
 		c.Finish(jobID, "failed", err.Error(), true)
 		c.Maintenance.Store(false)
+		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 		return
 	}
@@ -1120,11 +1175,20 @@ func applyingPreparedUpdate(job *Job) bool {
 	}
 }
 
+func updaterHealthCheckState(state string) bool {
+	switch state {
+	case "recreating", "checking", "rolling_back":
+		return true
+	default:
+		return false
+	}
+}
+
 func updaterApplyActive(status AgentStatus) bool {
 	switch status.State {
 	case "recreating", "rolling_back", "interrupted":
 		return true
-	case "queued", "preparing", "pulling", "host_binary", "checking":
+	case "queued", "preparing", "pulling", "host_binary", "image_ready", "checking":
 		return status.BackupPath != ""
 	default:
 		return false
@@ -1188,6 +1252,80 @@ func (c *Coordinator) Mutate(jobID string, mutate func(*Job)) bool {
 	}
 	mutate(c.Job)
 	return true
+}
+
+// monitorStartupHealthCheck keeps the host updater's readiness probe green
+// while business traffic stays in maintenance during a recreate/check/rollback
+// probe. It then adopts the terminal result so a later update can start.
+func (c *Coordinator) monitorStartupHealthCheck(jobID, agentJobID string) {
+	ctx := c.backgroundContext()
+	probeReady := true
+	for ctx.Err() == nil {
+		if !c.monitorJobCurrent(jobID, agentJobID) {
+			return
+		}
+		statusCtx, cancel := context.WithTimeout(ctx, updaterStatusRequestTimeout)
+		status, err := c.agentStatus(statusCtx)
+		cancel()
+		if err != nil || !status.Available {
+			// Preserve the last readiness decision across transient control-plane
+			// failures so this container cannot fail the health check it is serving.
+			if !sleepContext(ctx, updaterStatusPollInterval) {
+				return
+			}
+			continue
+		}
+		if status.State == "idle" && status.JobID == "" {
+			c.finishMonitoredJob(jobID, agentJobID, "failed", "Update cancelled")
+			return
+		}
+		if status.JobID != agentJobID {
+			// A different or missing job cannot prove this container safe. Keep
+			// traffic blocked and keep monitoring instead of dropping the tracker.
+			probeReady = false
+			c.setMonitoredReadiness(jobID, agentJobID, true, false)
+			if !sleepContext(ctx, updaterStatusPollInterval) {
+				return
+			}
+			continue
+		}
+		if isUpdaterRestartInterruption(status) {
+			probeReady = false
+			c.setMonitoredReadiness(jobID, agentJobID, true, false)
+			if !sleepContext(ctx, updaterStatusPollInterval) {
+				return
+			}
+			continue
+		}
+		if !updaterStateActive(status.State) || status.State == "ready_to_apply" {
+			if c.restoreAgentStatusForJob(jobID, status) {
+				return
+			}
+			// Incomplete or unsafe states stay fail-closed, and the monitor must
+			// remain alive until a trustworthy outcome arrives.
+			probeReady = false
+			c.setMonitoredReadiness(jobID, agentJobID, true, false)
+			if !sleepContext(ctx, updaterStatusPollInterval) {
+				return
+			}
+			continue
+		}
+		switch {
+		case updaterHealthCheckState(status.State) && probeReady:
+			c.setMonitoredReadiness(jobID, agentJobID, true, true)
+		case updaterApplyActive(status):
+			probeReady = false
+			c.setMonitoredReadiness(jobID, agentJobID, true, false)
+		default:
+			// Preparation states do not prove the apply is safe, but they also do
+			// not require us to discard a still-valid probe window. Keep traffic
+			// blocked and retain the current readiness decision.
+			c.setMonitoredReadiness(jobID, agentJobID, true, probeReady)
+		}
+		if !sleepContext(ctx, updaterStatusPollInterval) {
+			return
+		}
+	}
 }
 
 func (c *Coordinator) monitor(jobID, agentJobID string) {
@@ -1282,7 +1420,7 @@ func newSystemUpdateJobID() (string, error) {
 
 func updaterStateActive(state string) bool {
 	switch state {
-	case "queued", "preparing", "pulling", "host_binary", "recreating", "checking", "rolling_back", "ready_to_apply", "interrupted":
+	case "queued", "preparing", "pulling", "host_binary", "image_ready", "recreating", "checking", "rolling_back", "ready_to_apply", "interrupted":
 		return true
 	default:
 		return false

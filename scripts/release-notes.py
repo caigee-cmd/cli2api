@@ -294,6 +294,22 @@ def merge_notes(items: list[dict[str, str]]) -> dict[str, str]:
     return merged
 
 
+def merge_note_texts(blocks: list[str]) -> str:
+    """Merge note blocks while keeping identical bullet items once."""
+    seen: set[str] = set()
+    lines: list[str] = []
+    for block in blocks:
+        for line in block.strip().splitlines():
+            stripped = line.strip()
+            if BULLET_RE.match(stripped):
+                item = re.sub(r"^[-*]\s+", "", stripped)
+                if item in seen:
+                    continue
+                seen.add(item)
+            lines.append(line.rstrip())
+    return "\n".join(lines).strip()
+
+
 def extract_unreleased(unreleased_dir: Path) -> str:
     fragments = load_fragments(unreleased_dir)
     if not fragments:
@@ -310,18 +326,34 @@ def extract(changelog: Path, unreleased_dir: Path, version: str) -> str:
 
 
 def extract_for_release(changelog: Path, unreleased_dir: Path, version: str) -> str:
-    fragments = load_fragments(unreleased_dir)
-    if fragments:
-        return render_notes(merge_notes([notes for _, notes in fragments]))
-
     wanted = normalize_version(version)
-    try:
-        title, body = find_section(load_changelog(changelog), wanted)
-    except ChangelogError as exc:
+    archived: dict[str, str] | None = None
+    for title, notes in validate_changelog(changelog):
+        if section_heading_version(title) == wanted:
+            archived = notes
+            break
+
+    fragments = load_fragments(unreleased_dir)
+    if not fragments:
+        if archived is not None:
+            return render_notes(archived)
         raise ChangelogError(
             f"add bilingual files in changelog/unreleased/ before releasing {wanted}"
-        ) from exc
-    return render_notes(notes_from_section(body, title))
+        )
+
+    fresh = merge_notes([notes for _, notes in fragments])
+    if archived is None:
+        return render_notes(fresh)
+
+    # Fixed-version refreshes publish the same version more than once. Keep
+    # the previously archived notes and append the new fragments instead of
+    # replacing the release body and CHANGELOG section.
+    combined = {
+        lang: merge_note_texts([archived[lang], fresh[lang]])
+        for lang in ("English", "中文")
+    }
+    combined = require_notes(combined, f"{wanted} release notes")
+    return render_notes(combined)
 
 
 def validate_changelog(path: Path) -> list[tuple[str, dict[str, str]]]:
@@ -530,11 +562,15 @@ Published user-facing notes.
             encoding="utf-8",
         )
         notes = extract_for_release(changelog, unreleased, "v0.1.1")
+        assert "- Old archived body" in notes
+        assert "- Add host updater" in notes
+        assert "- 旧归档内容" in notes
+        assert "- 增加本机更新器" in notes
         assert consume(changelog, unreleased, "0.1.1", "2026-08-24", notes, ["host-updater.md"]) is True
         replay = changelog.read_text(encoding="utf-8")
         assert "## 0.1.1 - 2026-08-24" in replay
         assert "- Add host updater" in replay
-        assert "Old archived body" not in replay
+        assert "- Old archived body" in replay
         assert replay.count("## 0.1.1") == 1
         assert "\n\n## 0.1.0 - 2026-08-22\n" in replay
         assert not (unreleased / "host-updater.md").exists()
@@ -548,6 +584,41 @@ Published user-facing notes.
         archived = changelog.read_text(encoding="utf-8")
         assert "cli2api-build-" not in archived
         assert "- Add host updater" in archived
+
+    with _temp_tree() as (root, changelog, unreleased):
+        changelog.write_text(
+            sample_archive
+            + """
+## 0.1.1 - 2026-08-23
+
+### English
+
+- Keep existing release note
+
+### 中文
+
+- 保留已有发布说明
+""",
+            encoding="utf-8",
+        )
+        (unreleased / "same-note.md").write_text(
+            """### English
+
+- Keep existing release note
+- Add a second note
+
+### 中文
+
+- 保留已有发布说明
+- 增加第二条说明
+""",
+            encoding="utf-8",
+        )
+        notes = extract_for_release(changelog, unreleased, "v0.1.1")
+        assert notes.count("- Keep existing release note") == 1
+        assert notes.count("- 保留已有发布说明") == 1
+        assert "- Add a second note" in notes
+        assert "- 增加第二条说明" in notes
 
     with _temp_tree() as (root, changelog, unreleased):
         changelog.write_text(sample_archive, encoding="utf-8")

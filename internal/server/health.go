@@ -52,10 +52,13 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, base)
 		return
 	}
-	// Managed update flips Maintenance so /api and /v1 reject new work, but
-	// /ready is outside BlocksDuringUpdate. Report not-ready so orchestrators
-	// drain traffic while /health stays 200 for liveness.
-	if s.updater().Maintenance.Load() {
+	// Managed update flips Maintenance so /api and /v1 reject new work. The
+	// host updater's startup health check is allowed to see ready=true through
+	// UpdateProbe so it can commit or roll back, while business traffic stays
+	// blocked until the update reaches a terminal state. SQLite/dependency
+	// checks below still run for that probe.
+	maintenance := s.updater().Maintenance.Load()
+	if maintenance && !s.updater().UpdateProbe.Load() {
 		base["ready"] = false
 		base["reason"] = "maintenance"
 		writeJSON(w, http.StatusServiceUnavailable, base)
@@ -75,5 +78,6 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	base["ready"] = true
+	base["maintenance"] = maintenance
 	writeJSON(w, http.StatusOK, base)
 }

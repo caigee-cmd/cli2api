@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -61,6 +62,13 @@ func TestServiceRejectsNonLoopbackTCP(t *testing.T) {
 	if _, _, err := service.listen(); err == nil {
 		t.Fatal("non-loopback TCP listener unexpectedly accepted")
 	}
+}
+
+type rollbackFailureApplier struct{}
+
+func (rollbackFailureApplier) Apply(_ context.Context, _ string, _ ApplyRequest, progress func(string)) (bool, error) {
+	progress("recreating")
+	return false, errors.New("update failed: boom; rollback failed: restore sqlite")
 }
 
 type stagedApplier struct {
@@ -309,6 +317,71 @@ func TestServiceRestoresInterruptedDurableApplyAsFailClosed(t *testing.T) {
 	}
 	if !isActiveState(got.State) {
 		t.Fatal("interrupted apply must continue to reject new updater jobs")
+	}
+}
+
+func TestServiceRestoresInterruptedImageReadyApplyAsFailClosed(t *testing.T) {
+	statusFile := filepath.Join(t.TempDir(), "status.json")
+	status := control.AgentStatus{
+		Available: true, State: "image_ready", JobID: "host-job", BackupPath: "/data/backups/qoder-20260824T010203.000000000Z.db",
+	}
+	data, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statusFile, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	service := NewService(Config{StatusFile: statusFile}, blockingApplier{})
+	service.mu.Lock()
+	got := service.status
+	service.mu.Unlock()
+	if got.State != "interrupted" || got.JobID != "host-job" || got.BackupPath == "" {
+		t.Fatalf("restarted image_ready status = %+v", got)
+	}
+	if !isActiveState(got.State) {
+		t.Fatal("interrupted image_ready apply must continue to reject new updater jobs")
+	}
+}
+
+func TestServiceKeepsApplyFailClosedWhenRollbackFails(t *testing.T) {
+	service := NewService(Config{}, rollbackFailureApplier{})
+	request := ApplyRequest{
+		CurrentVersion: "v0.2.1", TargetVersion: "v0.2.2",
+		BackupPath: "/data/backups/qoder-20260824T010203.000000000Z.db",
+		Source:     control.UpdateSourceUpstream,
+	}
+	response := httptest.NewRecorder()
+	service.startApply(response, request, false)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("apply status = %d body=%s", response.Code, response.Body.String())
+	}
+
+	deadline := time.After(4 * time.Second)
+	for {
+		service.mu.Lock()
+		state := service.status.State
+		message := service.status.Error
+		backup := service.status.BackupPath
+		service.mu.Unlock()
+		if state == "interrupted" {
+			if !strings.Contains(message, "rollback failed") {
+				t.Fatalf("rollback failure message = %q", message)
+			}
+			if backup != request.BackupPath {
+				t.Fatalf("backup path = %q, want %q", backup, request.BackupPath)
+			}
+			if terminalUpdateState(state) || !isActiveState(state) {
+				t.Fatalf("failed rollback must remain active/fail-closed, got %q", state)
+			}
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("apply did not fail closed after rollback failure: state=%q error=%q", state, message)
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 

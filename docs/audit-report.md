@@ -589,6 +589,18 @@ updater 现在在异步准备/apply 前持久化状态；重启时恢复 host �
 
 验证：`accountState.test.ts` 的活动模型错误、过期模型错误和账号级错误用例。
 
+### 2.79 updater readiness 与启动恢复互锁（更新可靠性，已修复）
+
+同版本 refresh 的新容器启动时会看到 host updater 仍处于 `recreating/checking`，此前把该状态恢复为 maintenance，导致 `/ready` 永远失败；updater 又在等待 `/ready`，rollback 也会遇到同一问题。直接解除 maintenance 又会同时放行 `/api/*`、`/v1/*`，回滚恢复 SQLite 备份时可能丢失期间接受的写入。现在业务流量门禁 `Maintenance` 与 updater 探测门禁 `UpdateProbe` 分离：apply 全程继续拦截业务流量，仅在启动 health-check/rollback 阶段允许 `/ready` 在 SQLite 依赖校验通过后返回 200。启动监控会继续跟踪终态、`ready_to_apply`、`interrupted`、重启失败、`unknown`、JobID 错配和回滚，空 JobID 的 idle 结束为取消；`image_ready` 纳入活跃状态，终态后的陈旧状态观察被忽略。容器已重建但回滚失败时，updater 保持 `interrupted` 而不是终态 `failed`，避免协调器误放开流量。
+
+验证：`TestRestoreStatusAllowsUpdaterProbeWhileBlockingTraffic`、`TestRestoreStatusHealthCheckFailsClosedOnUpdaterRestart`、`TestRestoreStatusHealthCheckFailsClosedOnRestartFailure`、`TestRestoreStatusHealthCheckCancelsWhenUpdaterBecomesIdle`、`TestRestoreStatusHealthCheckFailsClosedOnMismatchedJobAndRecovers`、`TestRestoreStatusHealthCheckFailsClosedOnUnknownAndKeepsMonitoring`、`TestRestoreStatusRollingBackAllowsProbeThenUnblocksAfterRollback`、`TestRestoreStatusKeepsMaintenanceForImageReadyApply`、`TestObserveAgentStatusKeepsTrafficBlockedAndProbeOpenDuringHealthCheck`、`TestObserveAgentStatusIgnoresStaleActiveStatusAfterTerminal`、`TestReadyProbeAllowsUpdaterProbeWhileTrafficStaysBlocked`、`TestServiceRestoresInterruptedImageReadyApplyAsFailClosed`、`TestServiceKeepsApplyFailClosedWhenRollbackFails`，以及 update/updater/server/app race 与 vet。
+
+### 2.80 固定版本 refresh 覆盖既有发布说明（发布正确性，已修复）
+
+固定版本 `v0.8.20` 多次 refresh 时，release workflow 只提取当前 `changelog/unreleased/` 并替换 GitHub Release body 与 `CHANGELOG.md` 的同版本段落，导致先前 refresh 的用户可见说明丢失。现在 `extract-for-release` 会合并目标版本已归档说明与本次 fragments，对相同 bullet 去重并重新校验双语条目数；新版本、无 fragments 和失败重跑行为保持兼容。
+
+验证：`python scripts/release-notes.py self-test` 覆盖同版本累计与去重；`python scripts/release-notes.py validate` 与 `extract-for-release v0.8.20` 通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

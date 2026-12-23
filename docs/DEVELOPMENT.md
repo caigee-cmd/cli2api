@@ -114,7 +114,7 @@ Do not create or push version tags by hand. The tag, GitHub Release, updater ass
 ### Before you run it
 
 1. `main` is the commit you want to ship. The workflow waits for CI on that exact SHA.
-2. `changelog/unreleased/` has bilingual fragment files for every user-facing change on `main` since the last published tag. The workflow concatenates those files into the GitHub Release and the console System page. `validate` allows an empty unreleased directory; `extract-for-release` fails if it is empty and the new version heading does not already exist.
+2. `changelog/unreleased/` has bilingual fragment files for every user-facing change on `main` since the last published tag. The workflow concatenates those files into the GitHub Release and the console System page. When a fixed-version refresh targets an already archived version, `extract-for-release` keeps that version's archived notes and appends the new fragments, de-duplicating identical bullets. `validate` allows an empty unreleased directory; `extract-for-release` fails if it is empty and the target version heading does not already exist.
 3. Do not archive fragments or edit `CHANGELOG.md` yourself before the run. The workflow reads `changelog/unreleased/` first; archive only after the tag is public, through the pull request the workflow opens.
 4. Do not ship a change that edits the SQL bytes of an already-applied SQLite migration. Existing databases panic on boot with `checksum mismatch`, and the host updater rolls back. Append a new numbered entry in `internal/store/migrations.go`; the public architecture map is in `docs/ARCHITECTURE_SUMMARY.md`.
 
