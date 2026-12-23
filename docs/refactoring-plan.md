@@ -71,6 +71,7 @@ last-updated: 2026-12-23
 | R51 | quota Windows 与 package 明细优先级 | 配额语义 | 本地完成 |
 | R52 | 聚合目录跟随当前文档成员 | 目录正确性 | 本地完成 |
 | R53 | 固定版本刷新同步 release target SHA | 发布正确性 | 部署完成 |
+| R54 | 无刷新时间的旧目录由控制台触发填充 | 目录新鲜度 | 本地完成 |
 
 ---
 
@@ -465,6 +466,13 @@ last-updated: 2026-12-23
 - **方案**：每次 `gh release edit` 同时设置 `--target "$RELEASE_SHA"`；build time 由 prepare job 生成一次并供 updater assets、容器和 release notes 共用。
 - **验证**：`v0.8.20` refresh run `51268218992` 成功，release tag 与 target metadata 指向同一 SHA，build SHA/time marker 与本次 main commit 对齐。
 - **完成标准**：tag、GitHub Release metadata、updater build marker 与容器 build info 指向同一次构建。
+
+## R54 无刷新时间的旧目录由控制台触发填充（本地完成）
+
+- **问题**：普通控制台目录读取把有内容但 `ModelsAt` 为零的 legacy L0 当作永久新鲜。runtime 请求路径会触发更新，但当周期刷新关闭且没有推理请求时，console read 不会自行调度刷新。
+- **方案**：在 TTL 有效时把零时间戳视为过期快照，通过既有非阻塞 coalesced fill 和失败退避刷新，保留现有模型投影供当前读取立即返回。
+- **验证**：`TestCatalogAccountGetSchedulesPopulatedLegacyL0WithoutTimestamp` 覆盖实际账户目录读取、回调目标、非强制模式与立即返回；更新 `TestCatalogLazyPoolGetDoesNotBlockOnMissingL0` 的 fresh fixture 使用真实时间戳；`go test ./internal/control` 通过。
+- **完成标准**：legacy catalog freshness 未知时，console read 触发有界后台刷新且不等待上游响应。
 
 ## 执行顺序建议
 

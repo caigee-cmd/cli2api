@@ -456,9 +456,10 @@ func (c *Catalog) clearL0Retry(ids []string) {
 	}
 }
 
-// accountsNeedingL0 lists pool members with no L0 snapshot or a snapshot older
-// than ttl. A populated catalog with a zero ModelsAt is treated as legacy and
-// left alone here; runtime's request path still refreshes it automatically.
+// accountsNeedingL0 lists pool members with no trustworthy L0 age or a
+// snapshot older than ttl. Legacy populated snapshots with a zero ModelsAt
+// need a background refresh too, so console reads do not depend on gateway
+// traffic to establish their freshness.
 func accountsNeedingL0(snap []AccountModelAllow, accountID string, now time.Time, ttl time.Duration) []string {
 	ids := make([]string, 0, len(snap))
 	for _, item := range snap {
@@ -469,7 +470,7 @@ func accountsNeedingL0(snap []AccountModelAllow, accountID string, now time.Time
 			ids = append(ids, item.AccountID)
 			continue
 		}
-		if !item.ModelsAt.IsZero() && ttl > 0 && now.Sub(item.ModelsAt) >= ttl {
+		if ttl > 0 && (item.ModelsAt.IsZero() || now.Sub(item.ModelsAt) >= ttl) {
 			ids = append(ids, item.AccountID)
 		}
 	}

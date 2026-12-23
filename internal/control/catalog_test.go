@@ -116,7 +116,7 @@ func TestCatalogLazyPoolGetDoesNotBlockOnMissingL0(t *testing.T) {
 	started := make(chan []string, 1)
 	release := make(chan struct{})
 	pool := []AccountModelAllow{
-		{AccountID: "ready", Provider: "qoder", Region: "global", Catalog: []providers.ModelInfo{{PublicModel: "a", NativeModel: "a"}}},
+		{AccountID: "ready", Provider: "qoder", Region: "global", Catalog: []providers.ModelInfo{{PublicModel: "a", NativeModel: "a"}}, ModelsAt: time.Now()},
 		{AccountID: "slow", Provider: "custom", Region: "global"},
 	}
 	catalog := NewCatalog(
@@ -201,6 +201,59 @@ func TestCatalogAccountGetSchedulesAgedL0WithoutBlocking(t *testing.T) {
 		t.Fatal("status must report refreshing while account background fill is in flight")
 	}
 	close(release)
+}
+
+func TestCatalogAccountGetSchedulesPopulatedLegacyL0WithoutTimestamp(t *testing.T) {
+	type refreshCall struct {
+		ids   []string
+		force bool
+	}
+	started := make(chan refreshCall, 1)
+	release := make(chan struct{})
+	pool := []AccountModelAllow{{
+		AccountID: "legacy", Provider: "qoder", Region: "global",
+		Catalog: []providers.ModelInfo{{PublicModel: "legacy-model", NativeModel: "legacy-model"}},
+		Models:  []string{"legacy-model"},
+	}}
+	catalog := NewCatalog(
+		func() []AccountModelAllow { return pool },
+		func(_ context.Context, ids []string, force bool) error {
+			started <- refreshCall{ids: append([]string(nil), ids...), force: force}
+			<-release
+			return nil
+		},
+		func() uint64 { return 1 },
+	)
+	defer close(release)
+
+	done := make(chan []map[string]any, 1)
+	go func() {
+		models, err := catalog.Get(false, "legacy", CatalogModeMerge)
+		if err != nil {
+			t.Errorf("Get: %v", err)
+		}
+		done <- models
+	}()
+
+	select {
+	case call := <-started:
+		if len(call.ids) != 1 || call.ids[0] != "legacy" || call.force {
+			t.Fatalf("background refresh = %+v, want only legacy with force=false", call)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background refresh for a populated L0 without a timestamp")
+	}
+	select {
+	case models := <-done:
+		if len(models) != 1 || models[0]["id"] != "legacy-model" {
+			t.Fatalf("account Get should return the cached legacy projection, got %#v", models)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("account Get blocked on the background catalog refresh")
+	}
+	if status := catalog.Status(); !status.Refreshing {
+		t.Fatal("status must report refreshing while the legacy catalog fill is in flight")
+	}
 }
 
 func TestCatalogAccountGetMissingL0FailsInBackgroundWithoutBlocking(t *testing.T) {

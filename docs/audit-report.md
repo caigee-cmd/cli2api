@@ -499,6 +499,12 @@ Quota 恢复曾用“每个 package 都是有效 account-fefo credits”描述�
 
 验证：release workflow `51268218992` 完成成功；release tag、build SHA marker 和 `targetCommitish` 均指向 `6a0c258a`，7 个 updater 资产已上传，build-time marker 为有效 UTC RFC3339 时间。
 
+### 2.64 控制台读取未填充无时间戳的历史目录（目录新鲜度，已修复）
+
+控制台目录投影会把有内容但 `ModelsAt` 为零的历史 L0 视为 legacy ready，普通读取不安排刷新。推理请求和启动扫描仍会尝试更新，但在自动周期刷新关闭、启动探测失败且无网关流量时，控制台本身无法恢复该目录。现在 TTL 启用时将零时间戳作为未知新鲜度处理，使用已有的非阻塞、去重和失败退避流程安排后台刷新，同时立即返回当前投影。
+
+验证：`TestCatalogAccountGetSchedulesPopulatedLegacyL0WithoutTimestamp` 覆盖控制台账户目录正常入口并确认回调非强制；`TestCatalogLazyPoolGetDoesNotBlockOnMissingL0` 将 ready fixture 显式设为新鲜；`go test ./internal/control` 通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
