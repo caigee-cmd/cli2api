@@ -7,10 +7,55 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	accountruntime "github.com/caigee-cmd/cli2api/internal/runtime"
 	sqlstore "github.com/caigee-cmd/cli2api/internal/store"
 )
+
+func TestAccountEventPublishesModelCooldownSnapshot(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlstore.OpenStore(filepath.Join(t.TempDir(), "cooldown-events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	account, err := store.Create(ctx, accounts.CreateAccount{Name: "WorkBuddy", Provider: "workbuddy", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := accountruntime.NewManager(accountruntime.ManagerConfig{DataDir: t.TempDir()}, store, &fakeStarter{})
+	defer manager.Close()
+
+	ready := true
+	manager.Pool().Upsert(executor.Item{
+		ID: account.ID, Provider: "workbuddy", Ready: &ready,
+		Models: []string{"hy4flash-free", "deepseek-v4.1-flash"},
+	})
+	stream, cancel := manager.SubscribeEvents(0)
+	defer cancel()
+	manager.Pool().MarkClassified(account.ID, executor.Classified{
+		Kind: accounts.KindRateLimit, Model: "hy4flash-free", Cooldown: time.Minute,
+		Message: "WorkBuddy 6004", Source: executor.CooldownSourceUpstream,
+	})
+
+	select {
+	case event := <-stream:
+		state, ok := event.Data.(events.AccountState)
+		if !ok {
+			t.Fatalf("event data = %#v, want AccountState", event.Data)
+		}
+		until := state.ModelCooldowns["hy4flash-free"]
+		if until == "" || state.ModelCooldownSources["hy4flash-free"] != accounts.CooldownSourceUpstream {
+			t.Fatalf("model cooldown projection = %+v / %+v", state.ModelCooldowns, state.ModelCooldownSources)
+		}
+		if len(state.ModelCooldowns) != 1 || state.Ready == false {
+			t.Fatalf("account event = %+v, want only the limited model and a ready account", state)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("account cooldown event not published")
+	}
+}
 
 func TestSplitCooldownClocksPersistRestoreAndQuotaRecovery(t *testing.T) {
 	ctx := context.Background()

@@ -45,6 +45,10 @@ type AccountState struct {
 	// source label when the corresponding clock expires.
 	UpstreamDownUntil string `json:"upstream_down_until"`
 	GatewayDownUntil  string `json:"gateway_down_until"`
+	// Model cooldown maps are full snapshots so listeners can add, update, or
+	// clear model-scoped limits without reloading the account list.
+	ModelCooldowns       map[string]string `json:"model_cooldowns"`
+	ModelCooldownSources map[string]string `json:"model_cooldown_sources"`
 	LastError         string `json:"last_error,omitempty"`
 	LastKind          string `json:"last_kind,omitempty"`
 }

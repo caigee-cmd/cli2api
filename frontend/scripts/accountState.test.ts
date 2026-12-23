@@ -69,6 +69,39 @@ run('an active cooldown event keeps the account cooling', () => {
   assert.equal(accountState(next), 'cooling')
 })
 
+run('a model cooldown event marks only the affected model while the account stays ready', () => {
+  const until = new Date(Date.now() + 60_000).toISOString()
+  const next = applyAccountStateEvent(baseAccount({ ready: true }), {
+    account_id: 'acc-1',
+    runtime_state: 'ready',
+    ready: true,
+    cooldown_until: '',
+    model_cooldowns: { 'hy4flash-free': until },
+    model_cooldown_sources: { 'hy4flash-free': 'upstream' },
+    last_error: 'rate limited',
+    last_kind: 'rate_limit',
+  })
+  assert.equal(next.status, 'ready')
+  assert.equal(accountState(next), 'ready')
+  assert.deepEqual(next.model_cooldowns, { 'hy4flash-free': until })
+  assert.deepEqual(next.model_cooldown_sources, { 'hy4flash-free': 'upstream' })
+})
+
+run('an empty model cooldown snapshot clears stale model cooldowns', () => {
+  const next = applyAccountStateEvent(baseAccount({
+    model_cooldowns: { 'hy4flash-free': new Date(Date.now() + 60_000).toISOString() },
+    model_cooldown_sources: { 'hy4flash-free': 'upstream' },
+  }), {
+    account_id: 'acc-1',
+    runtime_state: 'ready',
+    ready: true,
+    model_cooldowns: null,
+    model_cooldown_sources: null,
+  })
+  assert.equal(next.model_cooldowns, undefined)
+  assert.equal(next.model_cooldown_sources, undefined)
+})
+
 run('cleared cooldown during startup does not report ready', () => {
   const next = applyAccountStateEvent(baseAccount({
     status: 'cooling',

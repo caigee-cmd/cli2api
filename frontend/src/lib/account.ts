@@ -85,6 +85,8 @@ export function applyAccountStateEvent(account: AccountRow, data: AccountStateEv
   next.down_until = data.cooldown_until || undefined
   if (data.upstream_down_until !== undefined) next.upstream_down_until = data.upstream_down_until || undefined
   if (data.gateway_down_until !== undefined) next.gateway_down_until = data.gateway_down_until || undefined
+  if (data.model_cooldowns !== undefined) next.model_cooldowns = data.model_cooldowns || undefined
+  if (data.model_cooldown_sources !== undefined) next.model_cooldown_sources = data.model_cooldown_sources || undefined
   if (data.last_error !== undefined) next.last_error = data.last_error
   if (data.last_kind !== undefined) next.last_error_kind = data.last_kind || undefined
   const cooldownActive = Boolean(accountCooldownParts(next).any)

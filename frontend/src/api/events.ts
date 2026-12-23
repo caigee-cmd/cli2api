@@ -18,6 +18,8 @@ export type AccountStateEvent = {
   cooldown_until?: string
   upstream_down_until?: string
   gateway_down_until?: string
+  model_cooldowns?: Record<string, string> | null
+  model_cooldown_sources?: Record<string, string> | null
   last_error?: string
   last_kind?: string
 }

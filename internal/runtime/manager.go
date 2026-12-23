@@ -310,10 +310,12 @@ func (m *Manager) publishAccount(item Item) {
 		return
 	}
 	state := events.AccountState{
-		AccountID:    item.ID,
-		RuntimeState: item.RuntimeState,
-		LastError:    item.LastError,
-		LastKind:     item.LastKind,
+		AccountID:            item.ID,
+		RuntimeState:         item.RuntimeState,
+		ModelCooldowns:       activeModelCooldowns(item.ModelDownUntil),
+		ModelCooldownSources: activeModelCooldownSources(item),
+		LastError:            item.LastError,
+		LastKind:             item.LastKind,
 	}
 	if item.Ready != nil {
 		state.Ready = *item.Ready
