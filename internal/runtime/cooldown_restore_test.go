@@ -54,6 +54,11 @@ func TestRestoreClampsRateLimitCooldownAndPreservesOtherKinds(t *testing.T) {
 			BackoffLevel: 1, Kind: accounts.KindRateLimit, Message: "429", ModelKind: accounts.KindRateLimit,
 		},
 		{
+			AccountID: rateAccount.ID, Model: "hy4flash-free", Source: accounts.CooldownSourceUpstream, DownUntil: overLong,
+			BackoffLevel: 1, Kind: accounts.KindRateLimit,
+			Message: "您的使用量已超出频率限制，将在 2026-12-24 02:00:00 UTC+8 重置", ModelKind: accounts.KindRateLimit,
+		},
+		{
 			AccountID: rateAccount.ID, Model: "glm-short", Source: accounts.CooldownSourceUpstream, DownUntil: short,
 			Kind: accounts.KindRateLimit, Message: "429", ModelKind: accounts.KindRateLimit,
 		},
@@ -113,6 +118,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		!rateItem.ModelDownUntil["glm-long"].Equal(clamped) {
 		t.Fatalf("model rate_limit cooldown = %s / %s, want clamp %s",
 			rateItem.ModelUpstreamDownUntil["glm-long"], rateItem.ModelDownUntil["glm-long"], clamped)
+	}
+	if !rateItem.ModelUpstreamDownUntil["hy4flash-free"].Equal(overLong) {
+		t.Fatalf("WorkBuddy reset cooldown = %s, want full provider reset %s", rateItem.ModelUpstreamDownUntil["hy4flash-free"], overLong)
 	}
 	if rateItem.ModelLastKind["glm-long"] != accounts.KindRateLimit || rateItem.ModelBackoff["glm-long"] != 1 {
 		t.Fatalf("rate_limit metadata lost: kind=%q backoff=%d", rateItem.ModelLastKind["glm-long"], rateItem.ModelBackoff["glm-long"])

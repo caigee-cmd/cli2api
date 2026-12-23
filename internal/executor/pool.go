@@ -2143,7 +2143,7 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 				}
 			}
 			cooldown := c.Cooldown
-			if level > 1 {
+			if level > 1 && !c.Hard {
 				cooldown, _ = nextBackoffCooldown(c.Cooldown, level-1)
 				// Jitter only on escalated repeats so shared outages do not
 				// wake every account together. First cool of a kind stays

@@ -15,6 +15,7 @@ import (
 const maxRetryAfter = accounts.MaxRateLimitCooldown
 const minRateLimitCooldown = 30 * time.Second
 const maxQuotaRetryAfter = 24 * time.Hour
+const maxWorkBuddyResetCooldown = 24 * time.Hour
 
 // Test seams: cooldown jitter and Retry-After parsing are deterministic when
 // tests install fixed clock/random sources.
@@ -130,6 +131,16 @@ func clampRetryAfter(value time.Duration) time.Duration {
 	}
 	if value > maxRetryAfter {
 		return maxRetryAfter
+	}
+	return value
+}
+
+func clampWorkBuddyReset(value time.Duration) time.Duration {
+	if value <= 0 {
+		return 0
+	}
+	if value > maxWorkBuddyResetCooldown {
+		return maxWorkBuddyResetCooldown
 	}
 	return value
 }

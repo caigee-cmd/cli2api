@@ -71,6 +71,22 @@ func TestClassifyRetryAfterClampingAndQuotaHints(t *testing.T) {
 	}
 }
 
+func TestClassifyWorkBuddyResetPreservesAuthoritativeWindow(t *testing.T) {
+	workBuddy := ClassifyError(&providers.Error{
+		Kind: KindRateLimit, Status: 429, Code: "6004", Message: "WorkBuddy usage limit",
+		RetryAfter: 2 * time.Hour,
+	})
+	if workBuddy.Cooldown != 2*time.Hour || workBuddy.RetryAfter != 2*time.Hour || !workBuddy.Hard {
+		t.Fatalf("WorkBuddy reset classification = %+v, want exact two-hour hard cooldown", workBuddy)
+	}
+	if got := ClassifyError(&providers.Error{
+		Kind: KindRateLimit, Status: 429, Code: "429", Message: "ordinary rate limit",
+		RetryAfter: 2 * time.Hour,
+	}); got.Cooldown != maxRetryAfter {
+		t.Fatalf("ordinary rate-limit cooldown = %+v, want %s cap", got, maxRetryAfter)
+	}
+}
+
 func TestCooldownJitterAndRetryAfterUseInjectedSeams(t *testing.T) {
 	oldJitter := cooldownJitterInt63
 	oldNow := retryAfterNow

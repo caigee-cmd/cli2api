@@ -298,7 +298,11 @@ func classifyErrorRaw(err error) Classified {
 			// the full hint instead of testing it again inside the
 			// circuit window.
 			classified.Hard = true
-			classified.Cooldown = clampRetryAfter(providerErr.RetryAfter)
+			if providerErr.Code == "6004" {
+				classified.Cooldown = clampWorkBuddyReset(providerErr.RetryAfter)
+			} else {
+				classified.Cooldown = clampRetryAfter(providerErr.RetryAfter)
+			}
 			if classified.Cooldown < 30*time.Second {
 				classified.Cooldown = 30 * time.Second
 			}

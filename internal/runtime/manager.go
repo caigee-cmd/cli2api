@@ -535,7 +535,7 @@ func (m *Manager) restoreCooldownsAt(ctx context.Context, now time.Time) {
 			if level > item.BackoffLevel {
 				item.BackoffLevel = level
 			}
-			until := clampRestoredCooldown(row.DownUntil, row.Kind, now)
+			until := clampRestoredCooldown(row.DownUntil, row.Kind, row.Message, now)
 			if source == accounts.CooldownSourceGateway {
 				item.GatewayDownUntil = until
 				if row.Kind != "" {
@@ -559,7 +559,7 @@ func (m *Manager) restoreCooldownsAt(ctx context.Context, now time.Time) {
 			if strings.TrimSpace(kind) == "" {
 				kind = row.Kind
 			}
-			until := clampRestoredCooldown(row.DownUntil, kind, now)
+			until := clampRestoredCooldown(row.DownUntil, kind, row.Message, now)
 			if source == accounts.CooldownSourceGateway {
 				if item.ModelGatewayDownUntil == nil {
 					item.ModelGatewayDownUntil = map[string]time.Time{}
@@ -610,11 +610,15 @@ func (m *Manager) restoreCooldownsAt(ctx context.Context, now time.Time) {
 // clampRestoredCooldown bounds a restored rate_limit deadline to the same
 // maximum used for a fresh rate-limit classification. Other kinds keep their
 // persisted semantics (quota may legitimately wait until the next window).
-func clampRestoredCooldown(until time.Time, kind string, now time.Time) time.Time {
+func clampRestoredCooldown(until time.Time, kind, message string, now time.Time) time.Time {
 	if !strings.EqualFold(strings.TrimSpace(kind), accounts.KindRateLimit) {
 		return until
 	}
-	limit := now.Add(accounts.MaxRateLimitCooldown)
+	maxCooldown := accounts.MaxRateLimitCooldown
+	if strings.Contains(message, "您的使用量已超出频率限制") && strings.Contains(message, "重置") {
+		maxCooldown = 24 * time.Hour
+	}
+	limit := now.Add(maxCooldown)
 	if until.After(limit) {
 		return limit
 	}
