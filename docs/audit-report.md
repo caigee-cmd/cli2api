@@ -565,6 +565,30 @@ aggregation-only request 在读取逻辑模型之前先按 `/` 识别 provider p
 
 验证：`TestRestrictedAutoChoosesConfirmedFreeModelForPaidQuotaBlocks` 覆盖 exceeded、credit floor、percent floor、FEFO depleted 和 nil quota cooldown；`TestRestrictedAutoNeedsEnabledCatalogConfirmedFreeMember`、`TestRestrictedAutoDoesNotFallBackToPaidWhenFreeMemberIsCooling` 验证拒绝边界。
 
+### 2.75 WorkBuddy 6004 重置窗口被通用上限截短（路由可靠性，已修复）
+
+生产请求记录了 WorkBuddy `6004` 的真实模型级重置时间和仍有余额的账号；旧逻辑把明确 Retry-After 统一压成十分钟，导致窗口内反复尝试同一模型。现在该错误使用单独的有界供应商窗口，Hard 状态不继续指数放大，重启恢复也保留同一语义。
+
+验证：`TestClassifyWorkBuddyResetPreservesAuthoritativeWindow`、`TestHardRateLimitDoesNotEscalateAuthoritativeCooldown`、`TestRestoreClampsRateLimitCooldownAndPreservesOtherKinds`。
+
+### 2.76 晚到流失败误用逻辑聚合模型（路由正确性，已修复）
+
+流式响应在 headers 提交后失败时，网关原先只能拿到公开聚合模型，可能冷却逻辑模型而不是实际成员。`StreamResult` 现在携带 attempted provider model；worker、in-process、Native Responses 和 gateway relay 失败均使用该归因。
+
+验证：aggregate late-stream、in-process stream、Native Responses collection 与 gateway relay 回归测试。
+
+### 2.77 updater 重启生命周期失去可靠性围栏（更新可靠性，已修复）
+
+updater 现在在异步准备/apply 前持久化状态；重启时恢复 host 状态，带备份路径的中断 apply 继续 fail-closed，状态不可写时拒绝新的破坏性操作。应用启动在 HTTP 暴露前恢复 maintenance，并持续重试不可信状态。
+
+验证：`internal/update`、`internal/updater`、`internal/app` 生命周期测试与 race；ambiguous apply 回归验证明确 `ready_to_apply` 时关闭 traffic maintenance，同时保留可重试任务。
+
+### 2.78 账号卡片把模型级旧错误显示为整账号故障（前端语义，已修复）
+
+卡片现在只在账号级冷却或账号故障时使用危险样式。模型级最近错误仅在对应模型仍有活动冷却时显示警告和模型名；冷却结束后隐藏旧错误，避免 WorkBuddy 6004 这类模型级限流长期误导账号状态。
+
+验证：`accountState.test.ts` 的活动模型错误、过期模型错误和账号级错误用例。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

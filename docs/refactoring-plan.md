@@ -82,6 +82,10 @@ last-updated: 2026-12-23
 | R62 | 旧签到 URL 可进入控制台重定向 | 兼容性 | 本地完成 |
 | R63 | updater 以 readiness 验证更新结果 | 更新可靠性 | 本地完成 |
 | R64 | 受限 `auto` 额度阻塞时选择确认免费的成员 | 路由正确性 | 本地完成 |
+| R65 | WorkBuddy 6004 使用供应商重置窗口 | 路由可靠性 | 已完成 |
+| R66 | 晚到流失败记录实际尝试模型 | 路由正确性 | 已完成 |
+| R67 | updater 状态持久化与重启恢复 | 更新可靠性 | 已完成 |
+| R68 | 账号卡片区分账号级与模型级错误 | 前端语义 | 已完成 |
 
 ---
 
@@ -554,6 +558,34 @@ last-updated: 2026-12-23
 - **方案**：只有在明确付费 quota blocker 存在时，允许受限 `auto` 从 key-enabled、目录确认免费的成员中路由；使用实际 native model 做 cooldown 与定价判断，免费 member 冷却时不回退到付费 member。
 - **验证**：`TestRestrictedAutoChoosesConfirmedFreeModelForPaidQuotaBlocks`、`TestRestrictedAutoNeedsEnabledCatalogConfirmedFreeMember`、`TestRestrictedAutoDoesNotFallBackToPaidWhenFreeMemberIsCooling`。
 - **完成标准**：free fallback 仅绕过 paid quota blocker，未知定价、allowlist 外成员和付费模型继续被挡住。
+
+## R65 WorkBuddy 6004 使用供应商重置窗口（已完成）
+
+- **问题**：WorkBuddy 6004 已在报文中给出模型级重置时间，但执行器把所有显式 Retry-After 统一压到十分钟；软重启还会恢复成同一通用上限。
+- **方案**：对 WorkBuddy 6004 使用单独的有界供应商窗口，Hard 失败不沿普通指数退避继续放大；持久化恢复同样识别该上游重置语义。
+- **验证**：`TestClassifyWorkBuddyResetPreservesAuthoritativeWindow`、`TestHardRateLimitDoesNotEscalateAuthoritativeCooldown`、`TestRestoreClampsRateLimitCooldownAndPreservesOtherKinds`。
+- **完成标准**：限流只影响对应模型，重置前不重复烧请求，兄弟模型继续可路由。
+
+## R66 晚到流失败记录实际尝试模型（已完成）
+
+- **问题**：聚合请求在返回响应头后失败时，网关只持有公开逻辑模型；直接用它写冷却会误伤整个聚合组。
+- **方案**：`StreamResult` 携带实际供应商模型，worker、in-process、Native Responses 收集失败和 gateway relay 失败均优先使用该值。
+- **验证**：`TestAggregateLateStreamFailureCoolsAttemptedMemberModel`、`TestAggregateInProcessStreamResultCarriesMemberModel`、`TestNativeResponsesLateCollectionFailureCoolsAttemptedMemberModel`、gateway attempted-model 回归测试。
+- **完成标准**：只冷却实际失败的成员模型，不冷却逻辑模型或其他成员。
+
+## R67 updater 状态持久化与重启恢复（已完成）
+
+- **问题**：应用或 updater 在准备、重建、回滚中重启时，内存中的 maintenance/operation 状态会丢失，存在 fail-open 或重复 apply 风险。
+- **方案**：在异步执行前原子持久化状态；启动时恢复 host 状态；带备份路径的中断任务保持 fail-closed；状态文件写失败时拒绝破坏性操作。应用启动在暴露 HTTP 前协调 maintenance 与重试监控。
+- **验证**：updater lifecycle、状态持久化失败、中断恢复、app 启动恢复测试；`go test -race ./internal/update ./internal/updater ./internal/app` 与 `go vet` 通过。
+- **完成标准**：重启不会把仍在 apply 的实例误判为可接流量，也不会在状态不可证明时重复更新。
+
+## R68 账号卡片区分账号级与模型级错误（已完成）
+
+- **问题**：账号行只有一个 `last_error`，卡片无条件用红色危险条显示；模型级限流结束后旧错误仍像整账号故障。
+- **方案**：只有账号级冷却或账号故障显示危险态；模型级错误仅在对应模型仍有活动冷却时显示为警告并列出模型；过期历史错误不再渲染。
+- **验证**：`accountState.test.ts` 覆盖活动模型错误、过期模型错误和账号级错误。
+- **完成标准**：卡片不会因为一个模型瞬时限流而误导操作者认为整个账号不可用。
 
 ## 历史执行顺序
 
