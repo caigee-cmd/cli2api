@@ -3,6 +3,9 @@ package executor
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,6 +88,94 @@ func TestAggregateFailoverSettingsDriveAttempts(t *testing.T) {
 	loop = e.newRouteLoop(prepared.Context, "", "", prepared.Request)
 	if loop.attempts < 2 {
 		t.Fatalf("max_attempts=0 must try every candidate, got %d", loop.attempts)
+	}
+}
+
+func TestAggregateLateStreamFailureCoolsAttemptedMemberModel(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "account-a", Provider: "qoder", Region: "global", Models: []string{"real-a"}})
+	e := ChatExecutor{Pool: pool}
+	resolver := &aggResolverStub{agg: accounts.Aggregation{
+		ID: "public-logical-model", Enabled: true, Strategy: accounts.AggregationPriority,
+		Members: []accounts.AggregationMember{{Provider: "qoder", Model: "real-a"}},
+	}}
+	prepared, err := e.Prepare(PrepareInput{
+		Context:  context.Background(),
+		Request:  translate.ChatRequest{Model: "public-logical-model"},
+		Identity: auth.ConsoleIdentity(), CrossProviderPool: true, Aggregations: resolver, Now: time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("prepare aggregate: %v", err)
+	}
+	loop := e.newRouteLoop(prepared.Context, "", "", prepared.Request)
+	model := loop.attemptModel(Item{ID: "account-a", Provider: "qoder", Models: []string{"real-a"}}, prepared.Request)
+	if model != "real-a" {
+		t.Fatalf("attempted model = %q, want real-a", model)
+	}
+	streamResult := StreamResult{PoolAccountID: "account-a", AttemptedModel: model}
+	e.ObserveStreamFailure(prepared.Context, prepared.Request, streamResult.PoolAccountID,
+		&providers.Error{Kind: accounts.KindModelNotAvailable, Message: "model unavailable"}, streamResult.AttemptedModel)
+	item, ok := pool.ByID("account-a")
+	if !ok {
+		t.Fatal("account missing from pool")
+	}
+	if _, ok := item.ModelDownUntil["real-a"]; !ok {
+		t.Fatalf("attempted provider model was not cooled: %+v", item.ModelDownUntil)
+	}
+	if _, ok := item.ModelDownUntil["public-logical-model"]; ok {
+		t.Fatalf("logical aggregate model must not be cooled: %+v", item.ModelDownUntil)
+	}
+}
+
+func TestAggregateInProcessStreamResultCarriesMemberModel(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{
+		ID: "account-a", Provider: "workbuddy", Region: "cn", Runtime: "in_process",
+		Models: []string{"real-a"},
+	})
+	var dispatched []string
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "workbuddy", Chat: fakeInProcessStreamFunc(func(_ context.Context, _ string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+		dispatched = append(dispatched, req.Model)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n")),
+		}, providers.ResolvedChat{}, nil
+	})})
+	plan := NewAggregatePlan(accounts.Aggregation{
+		ID: "public-logical-model", Strategy: accounts.AggregationPriority, AllowFallbacks: true,
+		Members: []accounts.AggregationMember{{Provider: "workbuddy", Model: "real-a"}},
+	})
+	ex := NewChatExecutor(pool, "")
+	ex.Providers = registry
+	ctx := WithAggregatePlan(context.Background(), plan)
+	req := translate.ChatRequest{Model: "public-logical-model", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}}
+	result, err := ex.ChatStreamProxy(ctx, req, "", "")
+	if err != nil {
+		t.Fatalf("stream proxy: %v", err)
+	}
+	if result.Response != nil && result.Response.Body != nil {
+		defer result.Response.Body.Close()
+	}
+	if len(dispatched) != 1 || dispatched[0] != "real-a" {
+		t.Fatalf("dispatched models = %v, want [real-a]", dispatched)
+	}
+	if result.AttemptedModel != "real-a" {
+		t.Fatalf("attempted model = %q, want real-a", result.AttemptedModel)
+	}
+	ex.ObserveStreamFailure(ctx, req, result.PoolAccountID, &providers.Error{
+		Kind: accounts.KindRateLimit, Status: http.StatusTooManyRequests, RetryAfter: time.Minute, Message: "late stream failure",
+	}, result.AttemptedModel)
+	item, ok := pool.ByID("account-a")
+	if !ok {
+		t.Fatal("account missing from pool")
+	}
+	if _, ok := item.ModelDownUntil["real-a"]; !ok {
+		t.Fatalf("attempted provider model was not cooled: %+v", item.ModelDownUntil)
+	}
+	if _, ok := item.ModelDownUntil["public-logical-model"]; ok {
+		t.Fatalf("logical aggregate model must not be cooled: %+v", item.ModelDownUntil)
 	}
 }
 

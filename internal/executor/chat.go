@@ -119,6 +119,9 @@ type StreamResult struct {
 	// bookkeeping must always address the pool item.
 	PoolAccountID string
 	Provider      string
+	// AttemptedModel is the provider model used by the successful upstream
+	// attempt. Gateway stream-body failures happen after this result returns.
+	AttemptedModel string
 	// UsageSource labels streamed usage frames that carry accounting but omit
 	// source. Empty preserves sourceless (e.g. locally estimated) usage.
 	UsageSource    string
@@ -2730,8 +2733,9 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 	}
 	return StreamResult{
 		Response: resp, AccountID: item.ID, PoolAccountID: item.ID, Provider: item.Provider,
-		UsageSource: adapter.DefaultStreamUsageSource(),
-		TTFBMs:      ttfb, ReasoningLevel: resolved.ReasoningLevel,
+		UsageSource:    adapter.DefaultStreamUsageSource(),
+		AttemptedModel: req.Model,
+		TTFBMs:         ttfb, ReasoningLevel: resolved.ReasoningLevel,
 		NativeResponses: nativeResponses, NativeAnthropic: nativeAnthropic,
 		StreamFormat: streamFormat,
 	}, Classified{}, nil
@@ -3299,6 +3303,7 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			AccountID:      item.ID,
 			PoolAccountID:  poolID,
 			Provider:       loop.resultProvider(item),
+			AttemptedModel: loop.attemptModel(item, req),
 			UsageSource:    "upstream",
 			AttemptCount:   i + 1,
 			TTFBMs:         ttfb,
