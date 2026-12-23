@@ -420,6 +420,67 @@ func TestSetEnvValueAtomicPreservesExistingSettings(t *testing.T) {
 	}
 }
 
+func TestWriteEnvFileAtomicSyncsDirectoryAfterRename(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, ".env")
+	const contents = "CLI2API_IMAGE=ghcr.io/caigee-cmd/cli2api:v0.8.20\n"
+	syncCalls := 0
+
+	err := writeEnvFileAtomicWithDirectorySync(path, 0o600, []byte(contents), func(got string) error {
+		syncCalls++
+		if got != directory {
+			t.Fatalf("sync directory = %q, want %q", got, directory)
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatalf("read renamed file during directory sync: %v", readErr)
+		}
+		if string(data) != contents {
+			t.Fatalf("renamed file during directory sync = %q, want %q", data, contents)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if syncCalls != 1 {
+		t.Fatalf("directory sync calls = %d, want 1", syncCalls)
+	}
+}
+
+func TestWriteEnvFileAtomicReturnsDirectorySyncError(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, ".env")
+	syncErr := errors.New("directory sync failed")
+
+	err := writeEnvFileAtomicWithDirectorySync(path, 0o600, []byte("new\n"), func(got string) error {
+		if got != directory {
+			t.Fatalf("sync directory = %q, want %q", got, directory)
+		}
+		return syncErr
+	})
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("error = %v, want wrapped %v", err, syncErr)
+	}
+	if !strings.Contains(err.Error(), "sync env file directory") {
+		t.Fatalf("error = %v, want directory-sync context", err)
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("read replaced file after sync error: %v", readErr)
+	}
+	if string(data) != "new\n" {
+		t.Fatalf("replaced file = %q, want new contents", data)
+	}
+	matches, globErr := filepath.Glob(filepath.Join(directory, ".cli2api-env-*"))
+	if globErr != nil {
+		t.Fatal(globErr)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("temporary files left after sync error: %v", matches)
+	}
+}
+
 func TestExecutorConfigRequiresAbsoluteFiles(t *testing.T) {
 	for _, config := range []ExecutorConfig{
 		{ComposeFile: "deploy/docker-compose.yml", EnvFile: "/tmp/.env"},

@@ -588,6 +588,10 @@ func setEnvValueAtomic(path string, mode os.FileMode, key, value string) error {
 }
 
 func writeEnvFileAtomic(path string, mode os.FileMode, data []byte) error {
+	return writeEnvFileAtomicWithDirectorySync(path, mode, data, syncDirectory)
+}
+
+func writeEnvFileAtomicWithDirectorySync(path string, mode os.FileMode, data []byte, syncDir func(string) error) error {
 	directory := filepath.Dir(path)
 	temp, err := os.CreateTemp(directory, ".cli2api-env-*")
 	if err != nil {
@@ -615,6 +619,9 @@ func writeEnvFileAtomic(path string, mode os.FileMode, data []byte) error {
 	}
 	if err := os.Rename(tempPath, path); err != nil {
 		return fmt.Errorf("replace env file: %w", err)
+	}
+	if err := syncDir(directory); err != nil {
+		return fmt.Errorf("sync env file directory: %w", err)
 	}
 	return nil
 }
