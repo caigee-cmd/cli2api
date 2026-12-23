@@ -119,8 +119,9 @@ type StreamResult struct {
 	// bookkeeping must always address the pool item.
 	PoolAccountID string
 	Provider      string
-	// AttemptedModel is the provider model used by the successful upstream
-	// attempt. Gateway stream-body failures happen after this result returns.
+	// AttemptedModel is the concrete provider model used by the successful
+	// attempt. Late stream failures happen after chat dispatch has returned, so
+	// gateway bookkeeping cannot recover this from an aggregate public model.
 	AttemptedModel string
 	// UsageSource labels streamed usage frames that carry accounting but omit
 	// source. Empty preserves sourceless (e.g. locally estimated) usage.
@@ -2733,9 +2734,8 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 	}
 	return StreamResult{
 		Response: resp, AccountID: item.ID, PoolAccountID: item.ID, Provider: item.Provider,
-		UsageSource:    adapter.DefaultStreamUsageSource(),
-		AttemptedModel: req.Model,
-		TTFBMs:         ttfb, ReasoningLevel: resolved.ReasoningLevel,
+		AttemptedModel: req.Model, UsageSource: adapter.DefaultStreamUsageSource(),
+		TTFBMs: ttfb, ReasoningLevel: resolved.ReasoningLevel,
 		NativeResponses: nativeResponses, NativeAnthropic: nativeAnthropic,
 		StreamFormat: streamFormat,
 	}, Classified{}, nil
@@ -2978,7 +2978,7 @@ func (e ChatExecutor) nativeResponsesNonStream(ctx context.Context, req translat
 		OutputTokens: collected.OutputTokens, CachedTokens: collected.CachedTokens,
 	}
 	if err != nil {
-		e.ObserveStreamFailure(ctx, req, poolAccountID(upstream), err, req.Model)
+		e.ObserveStreamFailure(ctx, req, poolAccountID(upstream), err, firstNonEmpty(upstream.AttemptedModel, req.Model))
 		return result, err
 	}
 	e.CommitSession(ctx, req, upstream.Routing, poolAccountID(upstream))
