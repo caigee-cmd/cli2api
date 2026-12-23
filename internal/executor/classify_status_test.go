@@ -23,6 +23,39 @@ func TestClassifyBare4xxIsInvalidRequestWithoutFailover(t *testing.T) {
 	}
 }
 
+func TestClassifyExplicitModelNotFoundAllowsFailover(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "provider code",
+			body: `{"error":{"message":"The model was not found","code":"model_not_found"}}`,
+		},
+		{
+			name: "clear message",
+			body: `{"error":{"message":"model not found"}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Classify(404, tc.body, "", "", "")
+			if got.Kind != KindModelNotAvailable {
+				t.Fatalf("kind = %q, want %q", got.Kind, KindModelNotAvailable)
+			}
+			if !got.Failover {
+				t.Fatal("explicit model-not-found response must allow model/account failover")
+			}
+			if got.Cooldown != 0 {
+				t.Fatalf("cooldown = %s, want 0", got.Cooldown)
+			}
+			if got.Status != 400 {
+				t.Fatalf("status = %d, want 400", got.Status)
+			}
+		})
+	}
+}
+
 // Auth, rate limit, timeout and conflict keep their retryable policy.
 func TestClassifySpecial4xxKeepPolicy(t *testing.T) {
 	cases := []struct {

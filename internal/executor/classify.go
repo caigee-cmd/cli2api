@@ -553,10 +553,12 @@ func notReadyLike(lower string) bool {
 }
 
 func modelNotAvailableLike(lower, code string) bool {
-	if code == "model_not_available" || code == "model_catalog_unavailable" || code == "11102" {
+	if code == "model_not_available" || code == "model_not_found" || code == "model_catalog_unavailable" || code == "11102" {
 		return true
 	}
 	return strings.Contains(lower, "model_not_available") ||
+		strings.Contains(lower, "model_not_found") ||
+		strings.Contains(lower, "model not found") ||
 		strings.Contains(lower, "is not available for this qoder account") ||
 		strings.Contains(lower, "model_catalog_unavailable") ||
 		strings.Contains(lower, "no accounts serve model") ||

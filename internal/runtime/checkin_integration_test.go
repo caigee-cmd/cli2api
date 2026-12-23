@@ -96,6 +96,9 @@ func TestCheckinPreservesQuotaRefreshAfterClientCancellation(t *testing.T) {
 	if updated.LastCheckinStatus != "success" {
 		t.Fatalf("checkin status = %q, want success", updated.LastCheckinStatus)
 	}
+	if updated.LastCheckinAt == "" {
+		t.Fatal("real check-in success must record LastCheckinAt")
+	}
 	if prober.calls.Load() != 1 {
 		t.Fatalf("quota probe calls = %d, want 1 after a durable claim", prober.calls.Load())
 	}
@@ -120,6 +123,34 @@ func TestCheckinCapabilityRecordsAndDeduplicates(t *testing.T) {
 	records, err := manager.store.ListCheckinRecords(context.Background(), account.ID, 20)
 	if err != nil || len(records) != 1 || calls.Load() != 1 {
 		t.Fatalf("records=%+v calls=%d err=%v", records, calls.Load(), err)
+	}
+}
+
+func TestCheckinAlreadyConfirmedByStatusSyncDoesNotClaimAgain(t *testing.T) {
+	var calls atomic.Int64
+	manager, account := newCheckinManager(t, checkinFunc(func(context.Context, string) (providers.CheckinResult, error) {
+		calls.Add(1)
+		return providers.CheckinResult{Status: "success", Message: "unexpected duplicate claim"}, nil
+	}))
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := manager.store.RecordCheckinStatus(context.Background(), account.ID, accounts.CheckinStatusUpdate{
+		Status: "already", Message: "upstream already checked in", Source: "upstream", SyncedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, err := manager.CheckinAccount(context.Background(), account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("check-in calls=%d, want no duplicate claim", calls.Load())
+	}
+	if updated.LastCheckinStatus != "already" || updated.LastCheckinSource != "upstream" || updated.LastCheckinAt != "" {
+		t.Fatalf("status sync facts changed after duplicate check-in request: %+v", updated)
+	}
+	if records, err := manager.store.ListCheckinRecords(context.Background(), account.ID, 20); err != nil || len(records) != 0 {
+		t.Fatalf("check-in records=%+v err=%v, want none", records, err)
 	}
 }
 

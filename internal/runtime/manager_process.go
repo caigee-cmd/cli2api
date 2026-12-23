@@ -143,6 +143,9 @@ func (m *Manager) ReplaceProxyAPIKey(ctx context.Context, key string) error {
 }
 
 func (m *Manager) startAccount(ctx context.Context, account Account) error {
+	// A new run generation fences Probe results captured from the previous
+	// item, including an explicit stop/start that reuses the same account ID.
+	m.invalidateInProcessProbe(account.ID)
 	// An explicit start takes ownership from any in-flight recovery pass.
 	m.mu.Lock()
 	if m.startEpoch == nil {
@@ -483,6 +486,10 @@ func (m *Manager) SyncCredential(ctx context.Context, id, authType string) error
 }
 
 func (m *Manager) stopAccount(id string) error {
+	// A stop/disable/delete can race a Probe already waiting on the account
+	// gate. Advance the generation and clear the repair schedule before removing
+	// the live item so the old response cannot write readiness back afterwards.
+	m.invalidateInProcessProbe(id)
 	m.pool.Remove(id)
 	return m.stopChildProcess(id)
 }

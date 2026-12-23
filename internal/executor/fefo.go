@@ -34,6 +34,10 @@ func routeQuotaExceeded(item Item, q RouteQuery) bool {
 	if itemServesFreeModel(item, model) {
 		return false
 	}
+	if isAutoModelName(model) && item.ModelsRestricted &&
+		restrictedAutoFreeModel(item, restrictedAutoModelCandidates(item, true), time.Now()) != "" {
+		return false
+	}
 	if item.Quota != nil && item.Quota.Exceeded {
 		return true
 	}

@@ -46,6 +46,23 @@ func TestCheckinSchedule(t *testing.T) {
 	}
 }
 
+func TestCheckinScheduleUsesUpstreamAlreadySyncWithoutClaimTimestamp(t *testing.T) {
+	location := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 9, 19, 22, 0, 0, 0, location)
+	account := Account{
+		ID: "account", Enabled: true, AutoCheckin: true,
+		LastCheckinStatus: "already", LastCheckinSource: "upstream",
+		LastCheckinSyncedAt: now.Add(-time.Minute).Format(time.RFC3339Nano),
+	}
+	if checkinDue(account, "09:00", now) {
+		t.Fatal("same-day upstream already status scheduled another claim")
+	}
+	account.LastCheckinSyncedAt = now.Add(-24 * time.Hour).Format(time.RFC3339Nano)
+	if !checkinDue(account, "09:00", now) {
+		t.Fatal("previous-day upstream status suppressed today's scheduled claim")
+	}
+}
+
 func TestCheckinScheduleRetriesAtRolloverWindow(t *testing.T) {
 	location := time.FixedZone("CST", 8*3600)
 	base := time.Date(2026, 11, 24, 1, 10, 0, 0, location)

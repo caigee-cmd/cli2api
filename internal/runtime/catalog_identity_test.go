@@ -42,3 +42,10 @@ func TestCatalogIdentityStaleEmptyChannel(t *testing.T) {
 		t.Fatal("unknown channel must not be stale")
 	}
 }
+
+func TestCatalogIdentityStaleWhenLiveVersionAppearedAfterStamp(t *testing.T) {
+	t.Setenv("CLI2API_KIMI_VERSION", "2.0.0")
+	if !catalogIdentityStale("kimi", "") {
+		t.Fatal("a catalog stamped before the first live version must be stale")
+	}
+}

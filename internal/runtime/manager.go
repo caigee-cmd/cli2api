@@ -81,8 +81,12 @@ type Manager struct {
 	workbuddy             WorkBuddyMaintainer
 	catalogHealthRecorder CatalogHealthRecorder
 	checkinRunning        map[string]bool
-	checkinStatusRunning  bool
-	mu                    sync.Mutex
+	// checkinEpoch increments when a real claim starts. Read-only status probes
+	// capture it before network I/O and may commit only if no claim superseded
+	// their observation. Guarded by mu.
+	checkinEpoch         map[string]uint64
+	checkinStatusRunning bool
+	mu                   sync.Mutex
 	// bgClosed/bgWG track auxiliary goroutines (check-in status sync, model
 	// catalog refresh) that touch the pool or store. Close stops new ones,
 	// cancels runCtx, and waits for them before the backing store closes so
@@ -189,6 +193,19 @@ type Manager struct {
 	// being re-probed on every 30s tick. Guarded by mu.
 	reconcileAt map[string]time.Time
 
+	// in-process accounts have no child-process watchdog. When one transient
+	// Probe error takes the account out of routing, this bounded maintenance
+	// sweep retries it with per-account exponential backoff. inProcessRecoveryMu
+	// coalesces complete sweeps; the state map is guarded by mu and pruned with
+	// the pool so it stays bounded by the current account count.
+	inProcessRecoveryMu sync.Mutex
+	inProcessRecovery   map[string]inProcessRecoveryState
+	// inProcessProbeMu guards per-account Probe gates. A gate serializes the
+	// complete health/status apply path without holding a global lock across
+	// network I/O; entries are reference-counted and removed when idle.
+	inProcessProbeMu    sync.Mutex
+	inProcessProbeGates map[string]*inProcessProbeGate
+
 	// catalogMu guards automatic catalog-refresh backoff and repeated-failure
 	// log throttling. A failed L0 refresh (for example a custom account whose
 	// upstream group is closed) must not be retried on every incoming request
@@ -220,36 +237,39 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	manager := &Manager{
-		config:            config,
-		store:             store,
-		poolState:         store,
-		starter:           starter,
-		pool:              NewPool(nil, nil),
-		processes:         map[string]ManagedProcess{},
-		restarts:          map[string]int{},
-		restartBackoff:    map[string]int{},
-		recovering:        map[string]bool{},
-		recoverPending:    map[string]string{},
-		startEpoch:        map[string]uint64{},
-		nextPort:          config.BasePort,
-		ports:             map[string]int{},
-		usedPorts:         map[int]string{},
-		httpClient:        providers.NewHTTPClient(2 * time.Second),
-		runCtx:            runCtx,
-		cancel:            cancel,
-		persistDirty:      map[string]Item{},
-		persistedVersions: map[string]uint64{},
-		persistCloseCh:    make(chan struct{}),
-		cpuPrev:           map[int]procTime{},
-		quotaProbeLevels:  map[string]int{},
-		healthFailures:    map[string]int{},
-		reconcileAt:       map[string]time.Time{},
-		catalogRetryAt:    map[string]time.Time{},
-		catalogLogs:       map[string]catalogLogState{},
-		catalogFailures:   map[string]int{},
-		catalogInflight:   map[string]*catalogAttempt{},
-		catalogClock:      time.Now,
-		events:            events.NewBus(),
+		config:              config,
+		store:               store,
+		poolState:           store,
+		starter:             starter,
+		pool:                NewPool(nil, nil),
+		processes:           map[string]ManagedProcess{},
+		restarts:            map[string]int{},
+		restartBackoff:      map[string]int{},
+		recovering:          map[string]bool{},
+		recoverPending:      map[string]string{},
+		startEpoch:          map[string]uint64{},
+		nextPort:            config.BasePort,
+		ports:               map[string]int{},
+		usedPorts:           map[int]string{},
+		httpClient:          providers.NewHTTPClient(2 * time.Second),
+		runCtx:              runCtx,
+		cancel:              cancel,
+		persistDirty:        map[string]Item{},
+		persistedVersions:   map[string]uint64{},
+		persistCloseCh:      make(chan struct{}),
+		cpuPrev:             map[int]procTime{},
+		quotaProbeLevels:    map[string]int{},
+		healthFailures:      map[string]int{},
+		checkinEpoch:        map[string]uint64{},
+		reconcileAt:         map[string]time.Time{},
+		inProcessRecovery:   map[string]inProcessRecoveryState{},
+		inProcessProbeGates: map[string]*inProcessProbeGate{},
+		catalogRetryAt:      map[string]time.Time{},
+		catalogLogs:         map[string]catalogLogState{},
+		catalogFailures:     map[string]int{},
+		catalogInflight:     map[string]*catalogAttempt{},
+		catalogClock:        time.Now,
+		events:              events.NewBus(),
 	}
 	manager.persistCond = sync.NewCond(&manager.persistMu)
 	manager.persistDone.Add(1)

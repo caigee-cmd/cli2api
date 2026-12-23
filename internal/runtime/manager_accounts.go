@@ -58,7 +58,9 @@ func (m *Manager) RemoveAccount(id string) error {
 	// Watchdog state must not outlive the account: a deleted worker never gets
 	// another probe to clear these, so the maps would grow with every removal.
 	delete(m.healthFailures, id)
+	delete(m.checkinEpoch, id)
 	delete(m.reconcileAt, id)
+	delete(m.inProcessRecovery, id)
 	delete(m.recoverPending, id)
 	delete(m.startEpoch, id)
 	m.mu.Unlock()

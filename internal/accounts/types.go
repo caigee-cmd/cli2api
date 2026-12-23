@@ -97,8 +97,10 @@ type CheckinAllResult struct {
 	Message   string `json:"message,omitempty"`
 }
 
-// CheckinStatusUpdate persists an upstream status read. CheckinAt is only set
-// when upstream confirms today's check-in; AutoTime is the derived HH:MM slot.
+// CheckinStatusUpdate persists a read-only upstream status observation and the
+// time it was verified. CheckinAt is empty for status syncs: LastCheckinAt is
+// reserved for a real local check-in attempt, so an upstream "already" result
+// cannot fabricate a claim timestamp. AutoTime is the derived HH:MM slot.
 type CheckinStatusUpdate struct {
 	Status    string
 	Message   string

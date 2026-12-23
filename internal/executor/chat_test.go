@@ -580,6 +580,73 @@ func TestChatNonStreamAllSaturatedReturnsRateLimit(t *testing.T) {
 	}
 }
 
+// Two requests can both select the last idle account before either calls
+// Pool.Acquire. The loser must not consume its only attempt; when the now-full
+// account is excluded, re-picking has to report capacity 429 rather than the
+// unclassified "no worker accounts" error that the gateway renders as 502.
+func TestRouteLoopAcquireRaceReturnsCapacityWithoutConsumingAttempt(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{
+		ID: "solo", Provider: "qoder", Region: "global", Runtime: "child_process",
+		Models: []string{"shared"}, MaxInFlight: 1,
+	})
+	executor := NewChatExecutor(pool, "")
+	loopA := executor.newRouteLoop(context.Background(), "", "", translate.ChatRequest{Model: "shared"})
+	loopB := executor.newRouteLoop(context.Background(), "", "", translate.ChatRequest{Model: "shared"})
+	loops := []*routeLoop{&loopA, &loopB}
+	type selection struct {
+		loop *routeLoop
+		item Item
+		err  error
+	}
+	start := make(chan struct{})
+	picked := make(chan selection, len(loops))
+	for _, loop := range loops {
+		go func(loop *routeLoop) {
+			<-start
+			item, err := loop.selectNext(executor, "shared")
+			picked <- selection{loop: loop, item: item, err: err}
+		}(loop)
+	}
+	close(start)
+
+	selections := make([]selection, len(loops))
+	for i := range selections {
+		selections[i] = <-picked
+		if selections[i].err != nil {
+			t.Fatalf("selection %d: %v", i, selections[i].err)
+		}
+		if selections[i].item.ID != "solo" || selections[i].loop.index != 0 {
+			t.Fatalf("selection %d = item:%+v index:%d, want solo at attempt 0", i, selections[i].item, selections[i].loop.index)
+		}
+	}
+
+	winner, loser := selections[0], selections[1]
+	if !executor.acquireInFlight("", winner.item.ID) {
+		t.Fatal("first contender should acquire the idle slot")
+	}
+	defer executor.releaseInFlight("", winner.item.ID)
+	if winner.loop.beginAttempt(executor, winner.item, "shared") != 0 || winner.loop.index != 1 {
+		t.Fatalf("winner attempt index=%d, want 1", winner.loop.index)
+	}
+	if executor.acquireInFlight("", loser.item.ID) {
+		executor.releaseInFlight("", loser.item.ID)
+		t.Fatal("second contender unexpectedly acquired a full slot")
+	}
+	if loser.loop.index != 0 {
+		t.Fatalf("lost Acquire consumed attempt: index=%d", loser.loop.index)
+	}
+
+	_, err := loser.loop.selectNext(executor, "shared")
+	var execution *ExecutionError
+	if !errors.As(err, &execution) || execution.Classified.Kind != accounts.KindRateLimit || execution.Classified.Status != http.StatusTooManyRequests || execution.Classified.Code != "rate_limit" {
+		t.Fatalf("re-pick err = %v, want capacity rate_limit 429", err)
+	}
+	if loser.loop.index != 0 {
+		t.Fatalf("capacity failure consumed attempt: index=%d", loser.loop.index)
+	}
+}
+
 // P1#2: a 200 on model-B must not clear a cooldown recorded for model-A.
 // markOK now scopes by model, so the success path only resets model-B.
 func TestChatNonStreamSuccessScopedByModelLeavesOtherModelCooled(t *testing.T) {

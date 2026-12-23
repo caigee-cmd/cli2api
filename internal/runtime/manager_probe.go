@@ -227,6 +227,96 @@ func (m *Manager) refreshOne(ctx context.Context, item Item, forceQuota bool) er
 }
 
 func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bool) error {
+	return m.refreshInProcessGated(ctx, item, forceQuota, false)
+}
+
+// refreshInProcessAutomatic is the bounded recovery-sweep entry point. It uses
+// the same per-account gate as manual refresh, then re-reads both the live pool
+// and persisted auth state. If a queued manual refresh already restored the
+// account, the stale automatic attempt is skipped before any upstream Probe.
+func (m *Manager) refreshInProcessAutomatic(ctx context.Context, item Item) error {
+	return m.refreshInProcessGated(ctx, item, false, true)
+}
+
+func (m *Manager) refreshInProcessGated(ctx context.Context, item Item, forceQuota, automatic bool) error {
+	lease, ok := m.acquireInProcessProbe(ctx, item.ID)
+	if !ok {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errInProcessProbeObsolete
+	}
+	defer lease.release()
+
+	current, err := m.currentInProcessProbeItem(ctx, lease, automatic)
+	if err != nil {
+		return err
+	}
+	if automatic && inProcessItemRoutable(current) {
+		m.clearInProcessRecovery(item.ID)
+		return nil
+	}
+	if automatic {
+		account, err := m.store.Get(ctx, item.ID)
+		if err != nil {
+			return err
+		}
+		if !account.Enabled || account.Status == "login_required" || account.LastErrorKind == KindAuth {
+			m.clearInProcessRecovery(item.ID)
+			return nil
+		}
+		// The store read can race another lifecycle mutation. Re-read the live
+		// pool while the gate still blocks every Probe for this account.
+		current, err = m.currentInProcessProbeItem(ctx, lease, true)
+		if err != nil {
+			return err
+		}
+		if inProcessItemRoutable(current) {
+			m.clearInProcessRecovery(item.ID)
+			return nil
+		}
+	}
+	return m.refreshInProcessLocked(ctx, current, forceQuota, lease, automatic)
+}
+
+func inProcessItemRoutable(item Item) bool {
+	return item.Ready == nil || *item.Ready || (item.Hot != nil && *item.Hot)
+}
+
+func (m *Manager) currentInProcessProbeItem(ctx context.Context, lease *inProcessProbeLease, requireRuntime bool) (Item, error) {
+	if err := ctx.Err(); err != nil {
+		return Item{}, err
+	}
+	if lease == nil || !lease.isCurrent() {
+		return Item{}, errInProcessProbeObsolete
+	}
+	item, ok := m.pool.ByID(lease.accountID)
+	if !ok {
+		return Item{}, errInProcessProbeObsolete
+	}
+	if requireRuntime && item.Runtime != string(providers.RuntimeInProcess) {
+		return Item{}, errInProcessProbeObsolete
+	}
+	return item, nil
+}
+
+func (m *Manager) applyInProcessProbeResult(ctx context.Context, lease *inProcessProbeLease, requireRuntime bool, apply func(Item) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return lease.applyIfCurrent(func() error {
+		item, ok := m.pool.ByID(lease.accountID)
+		if !ok {
+			return errInProcessProbeObsolete
+		}
+		if requireRuntime && item.Runtime != string(providers.RuntimeInProcess) {
+			return errInProcessProbeObsolete
+		}
+		return apply(item)
+	})
+}
+
+func (m *Manager) refreshInProcessLocked(ctx context.Context, item Item, forceQuota bool, lease *inProcessProbeLease, automatic bool) error {
 	adapter, ok := m.providers.Get(item.Provider)
 	if !ok || adapter.Prober == nil {
 		// No prober registered: leave pool state alone and never hit ""+/health.
@@ -236,12 +326,22 @@ func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bo
 		}
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !lease.isCurrent() {
+		return errInProcessProbeObsolete
+	}
 	health, err := adapter.Prober.Probe(ctx, item.ID)
 	if errors.Is(err, providers.ErrProbeIncomplete) {
 		return nil
 	}
+	// A canceled caller must not turn its cancellation into an account outage.
+	// The probe may return a transport error after the cancel signal wins.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	if err != nil {
-		m.pool.MergeHealth(item.ID, false, false, 0, item.Restarts, err.Error())
 		// A Qoder gateway 401/403 means the PAT is no longer valid, not a
 		// transient outage: mark the account login_required so the card shows
 		// "re-login" instead of a generic error.
@@ -249,12 +349,14 @@ func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bo
 		if providers.IsAuthFailure(err) {
 			status, kind = "login_required", KindAuth
 		}
-		_ = m.store.Observe(ctx, item.ID, "", status, err.Error(), kind)
+		applyErr := m.applyInProcessProbeResult(ctx, lease, automatic, func(current Item) error {
+			m.pool.MergeHealth(current.ID, false, false, 0, current.Restarts, err.Error())
+			return m.store.Observe(ctx, current.ID, "", status, err.Error(), kind)
+		})
+		if applyErr != nil {
+			return applyErr
+		}
 		return fmt.Errorf("probe account %s: %w", item.ID, err)
-	}
-	m.pool.MergeHealth(item.ID, health.Ready, health.Hot, health.InFlight, item.Restarts, health.LastError)
-	if health.Ready || health.Hot {
-		m.resetRestartBackoff(item.ID)
 	}
 	status := "login_required"
 	kind := ""
@@ -272,7 +374,13 @@ func (m *Manager) refreshInProcess(ctx context.Context, item Item, forceQuota bo
 			}
 		}
 	}
-	if err := m.store.Observe(ctx, item.ID, health.UID, status, health.LastError, kind); err != nil {
+	if err := m.applyInProcessProbeResult(ctx, lease, automatic, func(current Item) error {
+		m.pool.MergeHealth(current.ID, health.Ready, health.Hot, health.InFlight, current.Restarts, health.LastError)
+		if health.Ready || health.Hot {
+			m.resetRestartBackoff(current.ID)
+		}
+		return m.store.Observe(ctx, current.ID, health.UID, status, health.LastError, kind)
+	}); err != nil {
 		return err
 	}
 	if !health.Ready && !health.Hot {

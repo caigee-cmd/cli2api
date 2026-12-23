@@ -92,22 +92,84 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 			// frames as if the stream had recovered.
 			return classifiedErr
 		}
-		// Each data line is handled on its own: upstreams differ on whether they
-		// put one JSON payload per line, and a frame may bundle content, usage and
-		// [DONE] together. Tool-call fragments are absorbed and withheld here so
-		// a damaged buffer never reaches the client as fragments.
+		dataLineCount := 0
+		for _, rawLine := range frame {
+			line := strings.TrimSuffix(rawLine, "\r")
+			if strings.HasPrefix(line, "data:") || line == "data" {
+				dataLineCount++
+			}
+		}
+		fullPayload := strings.TrimSpace(data)
+		completePayload := dataLineCount > 1 && fullPayload != "" && fullPayload != "[DONE]" && json.Valid([]byte(fullPayload))
+		completeDataRewritten := ""
+		dropCompleteData := false
+		if completePayload {
+			needsToolArgs := frameMentionsOpenAIToolArgs(fullPayload)
+			needsNameRestore := len(toolNames) > 0 && frameMentionsChatToolName(fullPayload, toolNames)
+			mustRewrite := needsNameRestore || strings.Contains(fullPayload, `"tool_calls"`)
+			if needsToolArgs || needsNameRestore {
+				var decoded map[string]any
+				if json.Unmarshal([]byte(fullPayload), &decoded) == nil {
+					if _, ok := decoded["choices"]; ok {
+						if needsNameRestore {
+							restoreOpenAIStreamToolNames(decoded, toolNames)
+						}
+						if relayed := normalizer.absorb(decoded); relayed == nil {
+							dropCompleteData = true
+						} else if mustRewrite {
+							if encoded, err := json.Marshal(relayed); err == nil {
+								completeDataRewritten = string(encoded)
+							}
+						}
+						if normalizer.finish != "" {
+							if err := flushToolArguments(); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
+			if stats.FirstTokenAt == nil && SSEDeltaHasToken("data: "+fullPayload) {
+				now := time.Now()
+				stats.FirstTokenAt = &now
+			}
+		}
+		// Standards-compliant multi-line data fields form one payload. Valid JSON
+		// is processed once above. If joined data is not valid JSON, retain the
+		// legacy per-line behavior for nonconforming upstreams that send multiple
+		// complete payloads without a blank-line separator between them.
 		// Compact in place: the frame slice belongs to this relay, so dropping
 		// blank lines and trimming the CR does not need a second slice per
 		// frame. One frame is one upstream event, so this runs per token.
 		kept := 0
+		completeDataWritten := false
 	nextLine:
 		for _, rawLine := range frame {
 			line := strings.TrimSuffix(rawLine, "\r")
 			if strings.TrimSpace(line) == "" {
 				continue
 			}
-			if strings.HasPrefix(line, "data:") {
-				payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if strings.HasPrefix(line, "data:") || line == "data" {
+				if completePayload {
+					if dropCompleteData {
+						continue nextLine
+					}
+					if completeDataRewritten != "" {
+						if !completeDataWritten {
+							frame[kept] = "data: " + completeDataRewritten
+							kept++
+							completeDataWritten = true
+						}
+						continue nextLine
+					}
+					frame[kept] = line
+					kept++
+					continue nextLine
+				}
+				payload := ""
+				if line != "data" {
+					payload = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+				}
 				if payload == "[DONE]" {
 					if err := flushToolArguments(); err != nil {
 						return err
@@ -160,17 +222,14 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 			kept++
 		}
 		lines := frame[:kept]
-		for _, line := range lines {
-			// Cheap byte gates before the JSON decoders: a plain content delta
-			// carries neither member, and decoding it twice per token was the
-			// largest avoidable cost on the OpenAI relay path.
-			if stream.StringMayCarryFinishReason(line) {
-				if fr := SSEDeltaFinishReason(line); fr != "" {
+		if completePayload {
+			if stream.StringMayCarryFinishReason(fullPayload) {
+				if fr := SSEDeltaFinishReason("data: " + fullPayload); fr != "" {
 					stats.FinishReason = fr
 				}
 			}
-			if stream.StringMayCarryUsage(line) {
-				if usage, ok := parseStreamUsageLineWithSource(line, defaultUsageSource); ok {
+			if stream.StringMayCarryUsage(fullPayload) {
+				if usage, ok := parseStreamUsagePayloadWithSource([]byte(fullPayload), defaultUsageSource); ok {
 					usage.FirstTokenAt = stats.FirstTokenAt
 					usage.SSEEventCount = stats.SSEEventCount
 					usage.BytesRead = stats.BytesRead
@@ -186,6 +245,33 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 					// usage and turned a complete turn into a 502.
 					if usage.FinishReason != "" {
 						stats.FinishReason = usage.FinishReason
+					}
+				}
+			}
+		} else {
+			for _, line := range lines {
+				// Cheap byte gates before the JSON decoders: a plain content delta
+				// carries neither member, and decoding it twice per token was the
+				// largest avoidable cost on the OpenAI relay path.
+				if stream.StringMayCarryFinishReason(line) {
+					if fr := SSEDeltaFinishReason(line); fr != "" {
+						stats.FinishReason = fr
+					}
+				}
+				if stream.StringMayCarryUsage(line) {
+					if usage, ok := parseStreamUsageLineWithSource(line, defaultUsageSource); ok {
+						usage.FirstTokenAt = stats.FirstTokenAt
+						usage.SSEEventCount = stats.SSEEventCount
+						usage.BytesRead = stats.BytesRead
+						usage.LastEvent = stats.LastEvent
+						stats.MergeUsage(usage)
+						stats.FirstTokenAt = usage.FirstTokenAt
+						stats.SSEEventCount = usage.SSEEventCount
+						stats.BytesRead = usage.BytesRead
+						stats.LastEvent = usage.LastEvent
+						if usage.FinishReason != "" {
+							stats.FinishReason = usage.FinishReason
+						}
 					}
 				}
 			}
@@ -366,11 +452,8 @@ func streamJSONLooksLikeError(raw string) bool {
 	return rawPayloadLooksLikeError([]byte(strings.TrimSpace(raw)))
 }
 
-// streamErrorProbe is the typed shape streamValueLooksLikeError inspects. Key
-// presence is what matters for choices/error/code/msgCode/kind, so they stay
-// RawMessage: nil means "key absent", any non-nil value (including null) means
-// "present". This keeps the predicate on the hot relay path free of the
-// map[string]any decode it used to pay per frame.
+// streamErrorProbe is the typed shape streamValueLooksLikeError inspects. Fast
+// raw values keep the predicate on the hot relay path free of a map decode.
 type streamErrorProbe struct {
 	Choices json.RawMessage `json:"choices"`
 	Error   json.RawMessage `json:"error"`
@@ -429,23 +512,33 @@ func rawJSONMayLookLikeError(raw []byte) bool {
 	return false
 }
 
-func (p streamErrorProbe) looksLikeError() bool {
-	if p.Choices != nil {
+func streamRawValuePresent(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return false
 	}
-	if p.Error != nil {
+	if raw[0] == '"' {
+		var value string
+		return json.Unmarshal(raw, &value) == nil && strings.TrimSpace(value) != ""
+	}
+	return true
+}
+
+func (p streamErrorProbe) looksLikeError() bool {
+	hasChoices := p.Choices != nil
+	if streamRawValuePresent(p.Error) {
 		return true
 	}
-	if p.Body != nil && rawPayloadLooksLikeError(p.Body) {
+	if streamRawValuePresent(p.Body) && rawPayloadLooksLikeError(p.Body) {
 		return true
 	}
 	if p.Status != nil && *p.Status >= 400 {
 		return true
 	}
-	if p.Code != nil || p.MsgCode != nil || p.Kind != nil {
+	if streamRawValuePresent(p.Code) || streamRawValuePresent(p.MsgCode) || streamRawValuePresent(p.Kind) {
 		return true
 	}
-	if p.Message != nil && strings.TrimSpace(*p.Message) != "" {
+	if !hasChoices && p.Message != nil && strings.TrimSpace(*p.Message) != "" {
 		return true
 	}
 	return false

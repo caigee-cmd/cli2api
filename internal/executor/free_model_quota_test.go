@@ -50,8 +50,15 @@ func TestPickRouteFreeModelSurvivesAccountQuotaCooldown(t *testing.T) {
 		Kind: KindQuota, Cooldown: time.Hour, Message: "quota exhausted",
 		Source: CooldownSourceUpstream,
 	})
-	if _, ok := pool.PickRoute(RouteQuery{PublicModel: "free-one"}); !ok {
+	free, ok := pool.PickRoute(RouteQuery{PublicModel: "free-one"})
+	if !ok {
 		t.Fatal("free model was blocked by an account quota cooldown")
+	}
+	if retryAfter := pool.RetryAfter(free, "free-one"); retryAfter != 0 {
+		t.Fatalf("free model RetryAfter = %s, want 0 during quota-only cooldown", retryAfter)
+	}
+	if _, err := (ChatExecutor{Pool: pool}).pick("request", "", "", "", "free-one", nil, nil, nil, nil); err != nil {
+		t.Fatalf("executor pick rejected free model during quota-only cooldown: %v", err)
 	}
 	paid, ok := pool.PickRoute(RouteQuery{PublicModel: "paid-one"})
 	if ok && pool.RetryAfter(paid, "paid-one") <= 0 {
@@ -68,6 +75,32 @@ func TestPickRouteFreeModelSurvivesAccountQuotaCooldown(t *testing.T) {
 	}
 	if got := pool.ReadyItems(RouteQuery{PublicModel: "free-one"}); len(got) != 1 {
 		t.Fatalf("ReadyItems free route = %+v, want one account", got)
+	}
+}
+
+func TestRestrictedAutoChoosesConfirmedFreeModelDuringQuotaCooldown(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{
+		ID: "restricted", Provider: "qoder", Region: "global",
+		Models:        []string{"paid-model", "free-model"},
+		EnabledModels: []string{"paid-model", "free-model"}, ModelsRestricted: true,
+		FreeModels: []string{"free-model"}, Quota: &QuotaSnapshot{Exceeded: true},
+	})
+	pool.MarkClassified("restricted", Classified{
+		Kind: KindQuota, Cooldown: time.Hour, Source: CooldownSourceUpstream,
+	})
+	item, ok := pool.PickRoute(RouteQuery{PublicModel: "auto"})
+	if !ok {
+		t.Fatal("auto route was blocked although an enabled free model can serve")
+	}
+	if got := AccountModelID(item, "auto"); got != "free-model" {
+		t.Fatalf("auto selected %q, want the confirmed free member", got)
+	}
+	if retry := pool.RetryAfter(item, "auto"); retry != 0 {
+		t.Fatalf("free auto RetryAfter=%s, want 0 during quota-only cooldown", retry)
+	}
+	if _, err := (ChatExecutor{Pool: pool}).pick("request", "", "", "", "auto", nil, nil, nil, nil); err != nil {
+		t.Fatalf("executor pick rejected free auto route: %v", err)
 	}
 }
 

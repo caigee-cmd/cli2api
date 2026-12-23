@@ -30,6 +30,28 @@ func TestRelayNativeAnthropicStreamRestoresToolName(t *testing.T) {
 	}
 }
 
+func TestRelayNativeAnthropicStreamRestoresMultilineToolName(t *testing.T) {
+	input := "event: content_block_start\n" +
+		"data: {\"type\":\"content_block_start\",\"index\":0,\n" +
+		"data: \"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"foo_bar\",\"input\":{}}}\n\n" +
+		"event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n"
+	var out bytes.Buffer
+	stats, err := relayNativeAnthropicStream(&out, strings.NewReader(input), map[string]string{"foo_bar": "foo.bar"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stats.SawDone || stats.SSEEventCount != 2 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	text := out.String()
+	if !strings.Contains(text, `"name":"foo.bar"`) || strings.Contains(text, `"name":"foo_bar"`) {
+		t.Fatalf("multiline tool name not restored: %s", text)
+	}
+	if !strings.Contains(text, "event: content_block_start") || !strings.Contains(text, "event: message_stop") {
+		t.Fatalf("event framing lost: %s", text)
+	}
+}
+
 func TestRelayNativeAnthropicStreamKeepsUnrelatedFramesVerbatim(t *testing.T) {
 	// Content deltas must stay byte-for-byte even when a tool-name map is
 	// present: decode/remarsal only runs when a sanitized name appears.
@@ -82,6 +104,54 @@ func TestRelayNativeAnthropicStreamCollectsUsageAndStop(t *testing.T) {
 	}
 	if stats.UsageSource != "upstream" {
 		t.Fatalf("usage source = %q", stats.UsageSource)
+	}
+}
+
+func TestRelayNativeAnthropicStreamCollectsMultilineUsageAndStop(t *testing.T) {
+	input := "event: message_start\n" +
+		"data: {\"type\":\"message_start\",\n" +
+		"data: \"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":4}}}\n\n" +
+		"event: message_delta\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\n" +
+		"data: \"usage\":{\"output_tokens\":2}}\n\n" +
+		"event: message_stop\n" + `data: {"type":"message_stop"}` + "\n\n"
+	var out bytes.Buffer
+	stats, err := relayNativeAnthropicStream(&out, strings.NewReader(input), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != input {
+		t.Fatalf("multiline native relay changed bytes:\n got %q\nwant %q", out.String(), input)
+	}
+	if derefInt(stats.PromptTokens) != 7 || derefInt(stats.CompletionTokens) != 2 {
+		t.Fatalf("tokens = %d/%d, want 7/2", derefInt(stats.PromptTokens), derefInt(stats.CompletionTokens))
+	}
+	if stats.CacheReadTokens == nil || *stats.CacheReadTokens != 4 {
+		t.Fatalf("cache read = %v", stats.CacheReadTokens)
+	}
+	if stats.FinishReason != "end_turn" || !stats.SawDone {
+		t.Fatalf("finish=%q sawDone=%v", stats.FinishReason, stats.SawDone)
+	}
+}
+
+func TestRelayNativeAnthropicStreamClassifiesMultilineError(t *testing.T) {
+	input := "event: error\n" +
+		"data: {\"type\":\"error\",\n" +
+		"data: \"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}\n\n"
+	var out bytes.Buffer
+	stats, err := relayNativeAnthropicStream(&out, strings.NewReader(input), nil)
+	if err == nil {
+		t.Fatal("expected multiline error frame to be classified")
+	}
+	if stats.FinishReason != "error" {
+		t.Fatalf("finish reason = %q, want error", stats.FinishReason)
+	}
+	if out.String() != input {
+		t.Fatalf("error frame must stay verbatim:\n got %q\nwant %q", out.String(), input)
+	}
+	var execErr *executor.ExecutionError
+	if !errors.As(err, &execErr) || execErr.Classified.Kind != "rate_limit" {
+		t.Fatalf("error = %v, want classified rate_limit", err)
 	}
 }
 

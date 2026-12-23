@@ -6,7 +6,7 @@ status: current
 read-when: 继续处理本轮审计遗留项、或决定下一批改动顺序时
 summary: 按证据与性价比排序的改造清单；每项给出根因、方案、涉及模块、收益、风险、验证与完成标准。
 related: [docs/audit-report.md, docs/ARCHITECTURE_TARGET.md, docs/REFACTORING.md]
-last-updated: 2026-12-22
+last-updated: 2026-12-23
 ---
 
 # 改造计划（审计后续）
@@ -51,6 +51,24 @@ last-updated: 2026-12-22
 | R31 | 签到真实状态与积分缓存刷新 | 签到正确性 | 本地完成 |
 | R32 | 目录刷新合并与固定版本更新安全 | 可靠性与更新 | 本地完成 |
 | R33 | 固定版本发布标记与回滚能力协商 | 发布/更新 | 本地完成 |
+| R34 | 控制台目录老化与非阻塞读取 | 目录新鲜度 | 本地完成 |
+| R35 | 空闲期低成本自检 | 可用性/资源成本 | 本地完成 |
+| R36 | 固定版本生产刷新与 updater 回滚验收 | 发布/运维 | 部署完成 |
+| R37 | 受限账号 `auto` 白名单和原生映射 | 路由正确性 | 本地完成 |
+| R38 | 免费模型 quota cooldown 的 executor 路径 | 路由正确性 | 本地完成 |
+| R39 | force-ready 与 Qoder 附加额度真值 | 配额正确性 | 本地完成 |
+| R40 | 额度包失效与未知单位的恢复判据 | 路由正确性 | 本地完成 |
+| R41 | 签到状态同步不得伪造 claim 时间 | 签到正确性 | 本地完成 |
+| R42 | 明确 `model_not_found` 的成员 failover | 路由正确性 | 本地完成 |
+| R43 | 受限 `auto` 的模型级冷却候选选择 | 路由正确性 | 本地完成 |
+| R44 | 免费成员的受限 `auto` 额度豁免 | 路由正确性 | 本地完成 |
+| R45 | upstream already 签到结果的调度闭环 | 签到正确性 | 本地完成 |
+| R46 | 同账号 Probe gate 与 lifecycle generation fence | 运行时正确性 | 本地完成 |
+| R47 | sticky 逃逸地域范围与 Acquire attempt 记账 | 路由正确性 | 本地完成 |
+| R48 | 完整 SSE frame 与多行 data 语义 | 协议正确性 | 本地完成 |
+| R49 | 健康额度定期复验与签到写入排序 | 配额/签到正确性 | 本地完成 |
+| R50 | 冷目录非阻塞读取与版本竞态围栏 | 目录正确性 | 本地完成 |
+| R51 | quota Windows 与 package 明细优先级 | 配额语义 | 本地完成 |
 
 ---
 
@@ -309,7 +327,7 @@ last-updated: 2026-12-22
 ## R34 控制台目录老化与非阻塞读取（本地完成）
 
 - **问题**：池级读取只后台补齐“缺失”目录，超过 TTL 的已存在目录在无网关流量时不刷新；单账号读取遇到缺失目录同步等待慢 `/models`，弹窗卡住。
-- **方案**：控制台读取统一识别缺失与老化快照；池级和已有快照的单账号读取后台合并补齐并立即返回当前投影；单账号首次无快照仍同步刷新以返回明确错误。账号模型弹窗跟随 `catalog_refreshing` 轮询，不重复提交。
+- **方案**：控制台读取统一识别缺失与老化快照；池级和已有快照的单账号读取后台合并补齐并立即返回当前投影；当时单账号首次无快照仍同步刷新以返回明确错误。R50 后首次缺失 L0 也后台填充，并用 `catalog_refreshing` / `CatalogStatus` 反馈，不阻塞账号弹窗。
 - **验证**：`internal/control` 新增老化/首次失败/非阻塞用例，前端 build/sync 与账号弹窗逻辑通过 lint/build。
 - **完成标准**：慢供应商不阻塞控制台；无网关流量时老化目录仍会被后台刷新；首次失败可见且不再伪装为空列表。
 
@@ -326,6 +344,111 @@ last-updated: 2026-12-22
 - **方案**：每次升级前生成带 SHA-256 与 `PRAGMA integrity_check` 的 SQLite 备份；按 Release checksum manifest 校验宿主 updater；镜像拉取后执行 updater Apply，并保留健康检查失败自动回滚、`same_version_refresh` 和 `allow_downgrade`。
 - **验证**：生产容器 running/healthy，`/health`、`/ready` 返回 200；版本 `v0.8.20`、提交 `b3502d35e14112bd3d4b68d309ad9a646a5284ab`、镜像 ID `sha256:0fa1bab10dd55bcacb15bd0b0176657a7a5f60e0f4e566f32ba8eba079aff2ae`；updater job `de7cb16c13043779` succeeded；V0.8.20 release 7 个资产、tag 指向提交，Compose 与容器环境变量均启用空闲自检。
 - **完成标准**：升级可在长时间网络操作下安全重试，数据库可回滚，容器只保留最新镜像，实际版本与发布资产一致。
+
+## R37 受限账号 `auto` 白名单和原生映射（本地完成）
+
+- **问题**：`auto` 被归一化为空路由名，绕过 `ModelsRestricted` 检查；派发时可能选到目录首个禁用模型，且未应用 public→native 映射。
+- **方案**：受限账号的 `auto` 只能从 `EnabledModels` 中选当前可路由成员，并保留 provider-native ID；非受限 wildcard 语义维持原样。
+- **验证**：`TestRestrictedAutoOnlySelectsEnabledRoutableModel` 与 `TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect`。
+- **完成标准**：restricted 空 allowlist 或已知目录中无可用 enabled model 时不进入 `auto` 路由，存在合法模型时不把其他目录项发给上游。
+
+## R38 免费模型 quota cooldown 的 executor 路径（本地完成）
+
+- **问题**：Pool 会为确认免费的模型选择 quota-cooled 账号，但 `RetryAfter` 仍返回账号 cooldown，导致 `ChatExecutor.pick` 误返回 429。
+- **方案**：仅在确认模型免费且账号只有 quota cooldown 时清除账号级 Retry-After；模型级 cooldown、网关失败和 availability schedule 继续生效。
+- **验证**：`TestPickRouteFreeModelSurvivesAccountQuotaCooldown` 覆盖 Pool、Retry-After 与 executor pick。
+- **完成标准**：免费路由真实进入 executor，同时付费模型继续得到额度错误。
+
+## R39 force-ready 与 Qoder 附加额度真值（本地完成）
+
+- **问题**：force-ready 会改写上游 quota 的 `Exceeded`、`Remaining`、`Percentage`；只含 AddOn 或 ResourcePackage 的 Qoder quota 可能被当成空快照丢弃。
+- **方案**：force-ready 仅让 Pool 的 quota image fail-open，SQLite、事件与账号视图保留 canonical provider facts；以 Qoder bucket presence bit 判断零值额度是否为真实快照。
+- **验证**：`TestPersistQuotaForceReadyKeepsUpstreamFacts` 与 `TestFetchProviderQuotaPersistsQoderAuxiliaryBuckets` 覆盖池、SQLite、视图、事件、路由和桶零值。
+- **完成标准**：不伪造积分/百分比，同时 force-ready 不因真实零余额退出路由。
+
+## R40 额度包失效与未知单位的恢复判据（本地完成）
+
+- **问题**：账号 quota cooldown 恢复只看 `Remain > 0`，会把过期包、未知 scope 或非 credits 资源当成可用积分。
+- **方案**：只有明确 `account-fefo`、credits 单位且未过期的额度包才能证明仍有容量。
+- **验证**：`TestQuotaInfoShowsCapacity` 覆盖有效、过期、未知 scope、非 credit 和混合包。
+- **完成标准**：无可靠、未过期积分时保持 cooldown。
+
+## R41 签到状态同步不得伪造 claim 时间（本地完成）
+
+- **问题**：上游只读状态 `already` 会把本次同步时间写入 `LastCheckinAt`。
+- **方案**：状态同步仅更新状态、来源与 `LastCheckinSyncedAt`；实际 claim 流程仍写入真实 `LastCheckinAt`。
+- **验证**：`TestSyncCheckinStatusAlreadyDoesNotInventCheckinAt`、`TestSyncCheckinStatusAlreadyPreservesPreviousLocalCheckinAt` 与成功 claim 时间断言。
+- **完成标准**：上游状态核对不生成签到记录或冒充实际签到时间。
+
+## R42 明确 `model_not_found` 的成员 failover（本地完成）
+
+- **问题**：明确模型不存在的 provider 404 走普通 `invalid_request`，聚合模型不会尝试下一个成员。
+- **方案**：只把明确的 model-not-found code/text 分类为 `model_not_available`，generic 404 仍不可 failover。
+- **验证**：`TestClassifyExplicitModelNotFoundAllowsFailover` 与 `TestClassifyBare4xxIsInvalidRequestWithoutFailover`。
+- **完成标准**：缺失模型可切换到其他成员，不冷却账号，也不扩大所有 404 的重试范围。
+
+## R43 受限 `auto` 的模型级冷却候选选择（本地完成）
+
+- **问题**：`auto` 只解析第一个 enabled model，首模型 cooldown 会挡住同账号的其他健康 allowlisted member。
+- **方案**：为受限 `auto` 建立有序 enabled/native 候选；先选择未 model-cooled 的成员，全部冷却时返回最近恢复时刻。
+- **验证**：`TestRestrictedAutoOnlySelectsEnabledRoutableModel`、`TestRestrictedAutoUsesShortestModelCooldownWhenAllEnabledModelsAreDown`。
+- **完成标准**：不选 allowlist 之外模型，且一个模型 cooldown 不隔离同账号其他已启用成员。
+
+## R44 免费成员的受限 `auto` 额度豁免（本地完成）
+
+- **问题**：quota gate 与派发模型都看字面 `auto`，无法用目录已确认免费成员证明 quota-only cooldown 下仍可服务。
+- **方案**：仅账号额度 exhausted/cooling 时，受限 `auto` 在白名单中优先选未 model-cooled 的确认免费成员，并让 quota gate 与 Retry-After 使用一致 free 判定。
+- **验证**：`TestRestrictedAutoChoosesConfirmedFreeModelDuringQuotaCooldown`。
+- **完成标准**：实际 executor 派发免费成员，认证、gateway 与模型 cooldown 仍保持隔离。
+
+## R45 upstream already 签到结果的调度闭环（本地完成）
+
+- **问题**：状态同步现在只更新 `LastCheckinSyncedAt`，而 schedule 和普通非强制 CheckinAccount 仍只看 `LastCheckinAt`，会重复 claim。
+- **方案**：按 provider local day，将 source=upstream、status=already 且 syncedAt 为当天视为已完成；next day 可正常调度，force 仍可显式触发。
+- **验证**：`TestCheckinScheduleUsesUpstreamAlreadySyncWithoutClaimTimestamp`、`TestCheckinAlreadyConfirmedByStatusSyncDoesNotClaimAgain`。
+- **完成标准**：当天只读确认不会触发重复 claim 或生成伪造本地时间。
+
+## R46 同账号 Probe gate 与 lifecycle generation fence（本地完成）
+
+- **问题**：人工、启动和自动 Probe 可并发，旧响应晚到后覆盖新 Pool/store 健康状态；Stop/Restart 也可被旧 Probe 结果污染。
+- **方案**：按账号的 context-aware gate 串行 Probe 和短状态提交；Stop/Restart/Delete 推进 generation，lease 失效；gate 由引用计数自动清理。
+- **验证**：覆盖自动失败/人工成功反序、人工恢复时跳过自动 Probe、等待取消、Stop/Restart fence、gate 回收、`go test -race ./internal/runtime`。
+- **完成标准**：不持有全局锁进行网络 IO，同账号健康写入有序，取消和生命周期事件会阻止过期结果落盘。
+
+## R47 sticky 逃逸地域范围与 Acquire attempt 记账（本地完成）
+
+- **问题**：容量逃逸可从 sticky provider/region 改换账号池范围；Pick 后、Acquire 前发生并发竞争时会先消费 attempt 和 escape 状态。
+- **方案**：容量逃逸限制在 same provider+region，冷却逃逸限制在 same region。`selectNext` 只选候选，Acquire 成功后由 `beginAttempt` 提交 attempt、pin 和逃逸统计。
+- **验证**：`TestChatNonStreamSessionAffinityCapacityStaysInProviderRegion`、`TestChatNonStreamSessionAffinityCooldownEscapeStaysInRegion`、`TestRouteLoopAcquireRaceReturnsCapacityWithoutConsumingAttempt`。
+- **完成标准**：Qoder global 不会因容量/冷却切到 Qoder CN；输掉最后槽位竞争的请求仍得到既有 capacity 429，不伪报 502。
+
+## R48 完整 SSE frame 与多行 data 语义（本地完成）
+
+- **问题**：首事件 Probe 在第一条 `data:` 后立即判定，OpenAI relay 逐行统计和归一化，原生 Anthropic relay 逐行观察；多行 JSON 被拆开后可能漏掉 usage、finish reason、工具调用或终止错误。
+- **方案**：按空行边界处理完整事件并合并全部 data 行；单行热路径不做额外 JSON 校验，多行有效 JSON 只解析一次。无需改写时保留原始行，工具参数、工具名或错误输出需要改写时才重组。
+- **验证**：`TestProbeStreamBodyInlineClassifiesMultilineErrorData`、`TestChatStreamProxyFailsOverMultilineErrorData`、`TestRelayOpenAIStreamCollectsMultilineUsageAndFinishReason`、`TestRelayOpenAIStreamNormalizesMultilineToolCallFrame`、`TestRelayNativeAnthropicStreamCollectsMultilineUsageAndStop`、`TestRelayNativeAnthropicStreamClassifiesMultilineError`。
+- **完成标准**：多行首事件可触发 failover；OpenAI 与原生 Anthropic 的跨行 usage、finish reason、工具字段和终止错误正确识别；普通单行流的吞吐与分配不回退。
+
+## R49 健康额度定期复验与签到写入排序（本地完成）
+
+- **问题**：非 exhausted 的健康 quota 快照从未定期复验，上游耗尽后仍可能继续路由付费模型；Qoder 签到后的强制积分读取绕过 quota gate，且只读签到状态可在真实 claim 完成后把旧 pending 写回。
+- **方案**：支持 quota 的 provider 每 30 分钟复验健康快照，耗尽路径沿用原退避阶梯；签到强制读取加入同一 quota gate；真实 claim 开始时推进 check-in epoch，状态 Probe 仅在 epoch 未变化且没有 claim 运行时提交。
+- **验证**：`TestRefreshStaleQuotaRefreshesOldHealthySnapshot`、`TestForcedCheckinQuotaWaitsForQuotaGate`、`TestForcedCheckinQuotaCancellationDoesNotProbe`、`TestCheckinStatusCannotOverwriteClaimAfterLastRead`。
+- **完成标准**：真实积分不会被旧采样覆盖，健康快照及时发现耗尽，状态同步和真实 claim 有明确先后顺序。
+
+## R50 冷目录非阻塞读取与版本竞态围栏（本地完成）
+
+- **问题**：无 L0 目录的账号首次读取会同步访问上游，失败后下一次读取继续绕过退避；目录请求期间发生 versionfeed 提升时，旧响应会在返回后读取新版本并把旧目录标成最新。
+- **方案**：所有普通目录读取只调度 coalesced 后台填充，失败写入同一 retry gate 并通过 Status 暴露；目录按请求开始前的 identity 打戳，频道在请求期间出现或改变时保持 stale，等待后续权威刷新。
+- **验证**：`TestCatalogAccountGetMissingL0FailsInBackgroundWithoutBlocking`、`TestCatalogRefreshStampsVersionSelectedBeforeUpstreamCall`、`TestCatalogIdentityStaleWhenLiveVersionAppearedAfterStamp`。
+- **完成标准**：冷账号读取不阻塞控制台，连续失败不会每次探测，旧版本响应无法伪装成新版本目录。
+
+## R51 quota Windows 与 package 明细优先级（本地完成）
+
+- **问题**：运行时 helper 的注释把所有 Windows/packages 都写成互相独立的桶，但 QwenWork 由同一 wallet rows 生成窗口聚合和 package 明细，MiniMaxCode 的 packages 则来自 best-effort details endpoint。
+- **方案**：显式记录 provider-neutral 的优先规则。若 Windows 存在，以 provider aggregate windows 为权威；只有无 windows 时才用明确 account-fefo `credits` package 及有效期恢复 quota cooldown，兼容历史空单位。
+- **验证**：`TestQuotaInfoShowsCapacity` 增加窗口正值/过期 package 与窗口耗尽/正值 package 两种冲突样例。
+- **完成标准**：注释、测试和 provider 构造语义一致，不让可选明细阻止有效 aggregate quota，也不让 package 单独推翻耗尽窗口。
 
 ## 执行顺序建议
 

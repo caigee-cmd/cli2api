@@ -3,6 +3,7 @@ package runtime
 import (
 	"testing"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -38,8 +39,57 @@ func TestQuotaInfoShowsCapacity(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "positive aggregate window remains authoritative when optional package details are stale",
+			info: &providers.QuotaInfo{
+				Windows: []providers.QuotaWindow{{Remaining: 10}},
+				Packages: []providers.QuotaPackage{{
+					Remain: 0, Unit: "tokens", Scope: "unknown", EndsAt: 1,
+				}},
+			},
+			want: true,
+		},
+		{
+			name: "depleted aggregate window is not overridden by package detail",
+			info: &providers.QuotaInfo{
+				Windows: []providers.QuotaWindow{{Remaining: 0, Exceeded: true}},
+				Packages: []providers.QuotaPackage{{
+					Remain: 10, Unit: "credits", Scope: accounts.QuotaPackageScopeAccountFEFO,
+				}},
+			},
+			want: false,
+		},
+		{
 			name: "package with room",
-			info: &providers.QuotaInfo{Packages: []providers.QuotaPackage{{Remain: 3}}},
+			info: &providers.QuotaInfo{Packages: []providers.QuotaPackage{{
+				Remain: 3, Unit: "credits", Scope: accounts.QuotaPackageScopeAccountFEFO,
+			}}},
+			want: true,
+		},
+		{
+			name: "expired package is not capacity",
+			info: &providers.QuotaInfo{Packages: []providers.QuotaPackage{{
+				Remain: 3, Unit: "credits", Scope: accounts.QuotaPackageScopeAccountFEFO, EndsAt: 1,
+			}}},
+			want: false,
+		},
+		{
+			name: "unknown package scope is not capacity",
+			info: &providers.QuotaInfo{Packages: []providers.QuotaPackage{{Remain: 3, Unit: "credits"}}},
+			want: false,
+		},
+		{
+			name: "non-credit package is not account capacity",
+			info: &providers.QuotaInfo{Packages: []providers.QuotaPackage{{
+				Remain: 3, Unit: "tokens", Scope: accounts.QuotaPackageScopeAccountFEFO,
+			}}},
+			want: false,
+		},
+		{
+			name: "live package survives expired sibling",
+			info: &providers.QuotaInfo{Packages: []providers.QuotaPackage{
+				{Remain: 3, Unit: "credits", Scope: accounts.QuotaPackageScopeAccountFEFO, EndsAt: 1},
+				{Remain: 2, Unit: "credits", Scope: accounts.QuotaPackageScopeAccountFEFO},
+			}},
 			want: true,
 		},
 		{

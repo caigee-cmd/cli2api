@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -109,76 +108,139 @@ func relayNativeAnthropicStream(dst io.Writer, src io.Reader, names map[string]s
 	defer stream.ReleaseScanBuf(scanBuf)
 	scanner := bufio.NewScanner(src)
 	scanner.Buffer(*scanBuf, maxSSELineSize)
-	eventName := ""
 	var frameErr error
-	newline := []byte{'\n'}
+	frame := make([]string, 0, 4)
+	var out []byte
+	flushFrame := func() error {
+		if len(frame) == 0 {
+			if _, err := dst.Write([]byte{'\n'}); err != nil {
+				return newStreamWriteError(err)
+			}
+			return nil
+		}
+		eventName, payload := nativeAnthropicFrame(frame)
+		rewritten := ""
+		if payload != "" && payload != "[DONE]" {
+			stats.SSEEventCount++
+			if anthropicFrameLooksLikeError(eventName, payload) {
+				stats.FinishReason = "error"
+				if classified := classifyStreamSSEError(eventName, payload); classified != nil {
+					frameErr = classified
+				} else {
+					frameErr = executor.ClassifyUpstreamBody(0, payload)
+				}
+			} else {
+				if stats.FirstTokenAt == nil && strings.Contains(payload, "content_block_delta") {
+					now := time.Now()
+					stats.FirstTokenAt = &now
+				}
+				if anthropicFrameNeedsObservation(payload) {
+					observeAnthropicStreamFrame(payload, &stats)
+				}
+				if len(names) > 0 && frameMentionsChatToolName(payload, names) {
+					var event map[string]any
+					if json.Unmarshal([]byte(payload), &event) == nil && restoreAnthropicEventNames(event, names) {
+						if encoded, err := json.Marshal(event); err == nil {
+							rewritten = string(encoded)
+						}
+					}
+				}
+			}
+		}
+
+		out = out[:0]
+		if rewritten == "" {
+			for _, line := range frame {
+				out = append(out, line...)
+				out = append(out, '\n')
+			}
+		} else {
+			for _, line := range frame {
+				if strings.HasPrefix(line, "data:") {
+					continue
+				}
+				out = append(out, line...)
+				out = append(out, '\n')
+			}
+			out = append(out, "data: "...)
+			out = append(out, rewritten...)
+			out = append(out, '\n')
+		}
+		out = append(out, '\n')
+		if _, err := dst.Write(out); err != nil {
+			return newStreamWriteError(err)
+		}
+		frame = frame[:0]
+		if frameErr != nil {
+			return frameErr
+		}
+		return nil
+	}
 	for scanner.Scan() {
 		raw := scanner.Bytes()
 		if n := len(raw); n > 0 && raw[n-1] == '\r' {
 			raw = raw[:n-1]
 		}
 		stats.BytesRead += int64(len(raw) + 1)
-		if bytes.HasPrefix(raw, []byte("event:")) {
-			eventName = string(bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("event:"))))
-		}
-		out := raw
-		if bytes.HasPrefix(raw, []byte("data:")) {
-			payload := string(bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("data:"))))
-			if payload != "" && payload != "[DONE]" {
-				stats.SSEEventCount++
-				if anthropicFrameLooksLikeError(eventName, payload) {
-					// Relay the upstream error frame verbatim (including its
-					// terminating blank line) and stop before any trailing
-					// frames. The handler suppresses a second synthesized error
-					// event once FinishReason is "error".
-					stats.FinishReason = "error"
-					if classified := classifyStreamSSEError(eventName, payload); classified != nil {
-						frameErr = classified
-					} else {
-						frameErr = executor.ClassifyUpstreamBody(0, payload)
-					}
-				} else {
-					if stats.FirstTokenAt == nil && strings.Contains(payload, "content_block_delta") {
-						now := time.Now()
-						stats.FirstTokenAt = &now
-					}
-					if anthropicFrameNeedsObservation(payload) {
-						observeAnthropicStreamFrame(payload, &stats)
-					}
-					if len(names) > 0 && frameMentionsChatToolName(payload, names) {
-						var event map[string]any
-						if json.Unmarshal([]byte(payload), &event) == nil && restoreAnthropicEventNames(event, names) {
-							if encoded, err := json.Marshal(event); err == nil {
-								out = append([]byte("data: "), encoded...)
-							}
-						}
-					}
-				}
-			}
-		}
-		if _, err := dst.Write(out); err != nil {
-			return stats, newStreamWriteError(err)
-		}
-		if _, err := dst.Write(newline); err != nil {
-			return stats, newStreamWriteError(err)
-		}
 		if len(raw) == 0 {
-			eventName = ""
-			if frameErr != nil {
-				return stats, frameErr
+			if err := flushFrame(); err != nil {
+				return stats, err
 			}
+			continue
 		}
+		frame = append(frame, string(raw))
 	}
 	if err := scanner.Err(); err != nil {
 		return stats, executor.StreamReadError(err)
 	}
-	if frameErr != nil {
-		return stats, frameErr
+	if len(frame) > 0 {
+		if err := flushFrame(); err != nil {
+			return stats, err
+		}
 	}
 	if !stats.SawDone {
 		return stats, executor.StreamIncompleteError()
 	}
 	return stats, nil
+}
+
+// nativeAnthropicFrame preserves the hot-path zero-allocation behavior for the
+// common one-data-line event while joining standards-compliant multi-line data.
+func nativeAnthropicFrame(frame []string) (eventName, payload string) {
+	eventName = "message"
+	dataLines := 0
+	for _, rawLine := range frame {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if strings.HasPrefix(line, "event:") {
+			if name := strings.TrimSpace(strings.TrimPrefix(line, "event:")); name != "" {
+				eventName = name
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "data:") || line == "data" {
+			dataLines++
+			if dataLines == 1 {
+				if line == "data" {
+					payload = ""
+				} else {
+					payload = strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
+				}
+			}
+		}
+	}
+	if dataLines <= 1 {
+		return eventName, payload
+	}
+	joined := make([]string, 0, dataLines)
+	for _, rawLine := range frame {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if strings.HasPrefix(line, "data:") {
+			joined = append(joined, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		} else if line == "data" {
+			joined = append(joined, "")
+		}
+	}
+	return eventName, strings.Join(joined, "\n")
 }
 
 // anthropicFrameLooksLikeError is a cheap gate for native Anthropic error

@@ -344,7 +344,7 @@ func (failingCatalog) Models(context.Context, string) ([]providers.ModelInfo, er
 	return nil, fmt.Errorf("models status=500: upstream html error page (internal server error)")
 }
 
-func TestModelsAPICatalogFailureUses503(t *testing.T) {
+func TestModelsAPICatalogFailureReturnsRefreshingSnapshot(t *testing.T) {
 	srv := New(config.Config{
 		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
 		QoderHome: t.TempDir(), DataDir: t.TempDir(),
@@ -357,13 +357,10 @@ func TestModelsAPICatalogFailureUses503(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusServiceUnavailable {
+	if rec.Code != http.StatusOK {
 		t.Fatalf("catalog failure status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if rec.Code == http.StatusBadGateway {
-		t.Fatal("catalog failures must not use 502; reverse proxies replace that with HTML")
-	}
-	if !bytes.Contains(rec.Body.Bytes(), []byte(`"catalog_failed"`)) {
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"catalog_refreshing":true`)) {
 		t.Fatalf("body=%s", rec.Body.String())
 	}
 }
@@ -421,10 +418,14 @@ func TestModelsAPIMemoizesCatalogByGeneration(t *testing.T) {
 	if first.Code != http.StatusOK {
 		t.Fatalf("first /api/models = %d %s", first.Code, first.Body.String())
 	}
-	afterFirst := catalog.hits.Load()
-	if afterFirst < baseline+1 {
-		t.Fatalf("first GET must fill L0, hits=%d baseline=%d", afterFirst, baseline)
+	deadline := time.Now().Add(2 * time.Second)
+	for catalog.hits.Load() < baseline+1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("first GET did not schedule L0 fill, hits=%d baseline=%d", catalog.hits.Load(), baseline)
+		}
+		time.Sleep(time.Millisecond)
 	}
+	afterFirst := catalog.hits.Load()
 	second := getModels("/api/models?account=wb-cn")
 	if second.Code != http.StatusOK {
 		t.Fatalf("memoized /api/models = %d %s", second.Code, second.Body.String())

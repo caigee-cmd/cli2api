@@ -17,6 +17,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/core/engine"
+	corestream "github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -440,56 +441,61 @@ func capacityError(err error) bool {
 	return execution.Classified.Code == "rate_limit" && execution.Classified.Message == "all accounts at capacity"
 }
 
-// stickyPinnedProviderExhausted reports a sticky first pick that cannot serve
-// under the bound provider/region pin: concurrency saturation, cooling with
-// no ready sibling, zero matching accounts, or (for a failover-enabled
-// aggregate) an exhausted quota. Plain provider-pinned routes keep quota
-// terminal so an explicit provider choice is never silently changed.
-func stickyPinnedProviderExhausted(err error, allowQuotaEscape bool) (ok bool, escapeReason string) {
+type stickyEscapeScope uint8
+
+const (
+	stickyEscapeNone stickyEscapeScope = iota
+	// Capacity is local to one provider deployment. A busy account may move
+	// to a ready sibling, but must not move Qoder global traffic to Qoder CN or
+	// silently change provider family.
+	stickyEscapeSameProviderRegion
+	// Cooling is not a prompt-cache escape: keep the bound region, while a bare
+	// cross-provider model may still use another provider's healthy seat there.
+	stickyEscapeSameRegion
+	// Quota escape is already provider-aware at the call site. Bare models may
+	// cross regions because the selected provider has no usable balance left.
+	stickyEscapeAny
+)
+
+// stickyPinnedProviderExhausted reports the narrowest legitimate scope for a
+// sticky first pick that cannot serve under the bound provider/region pin:
+// concurrency saturation, cooling with no ready sibling, zero matching
+// accounts, or (for a failover-enabled aggregate) an exhausted quota. Plain
+// provider-pinned routes keep quota terminal so an explicit provider choice is
+// never silently changed.
+func stickyPinnedProviderExhausted(err error, allowQuotaEscape bool) (stickyEscapeScope, string) {
 	if capacityError(err) {
-		return true, "concurrency_saturated"
+		return stickyEscapeSameProviderRegion, "concurrency_saturated"
 	}
 	var execution *ExecutionError
 	if !errors.As(err, &execution) || execution == nil {
-		return false, ""
+		return stickyEscapeNone, ""
 	}
 	c := execution.Classified
 	switch {
 	case c.Code == "no_accounts":
-		return true, "provider_exhausted"
+		return stickyEscapeSameRegion, "provider_exhausted"
 	case allowQuotaEscape && (c.Kind == accounts.KindQuota || c.Code == "insufficient_quota"):
 		// An exhausted provider account must not pin a cross-provider
 		// aggregate forever. The caller verifies that another member has a
 		// ready account before dropping the sticky pin.
-		return true, "provider_quota_exhausted"
+		return stickyEscapeAny, "provider_quota_exhausted"
 	case c.Code == "rate_limit" && (c.Message == "all accounts are cooling down" ||
 		strings.Contains(c.Message, "cooling down on all available accounts")):
-		return true, "account_cooldown"
+		return stickyEscapeSameRegion, "account_cooldown"
 	default:
-		return false, ""
+		return stickyEscapeNone, ""
 	}
 }
 
-// providerHasCapacity reports whether any provider other than the pinned one
-// can take this model right now. The caller's own provider filter is a
-// constraint, so saturation inside it is not a reason to leave.
-func (e ChatExecutor) providerHasCapacity(pinnedProvider, pinnedRegion, publicModel string, allowed []string, eligible func(Item) bool, plan *AggregatePlan) bool {
-	if e.Pool == nil || pinnedProvider == "" {
+// scopeHasCapacity reports whether the proposed sticky-escape scope can take
+// this model right now. The query is authoritative for provider, region,
+// model-scoped cooldown, concurrency capacity, and aggregate member resolution.
+func (e ChatExecutor) scopeHasCapacity(providerFilter, regionFilter, publicModel string, allowed []string, eligible func(Item) bool, plan *AggregatePlan) bool {
+	if e.Pool == nil {
 		return false
 	}
-	// Pass the aggregate plan into the query so a virtual model resolves to
-	// each member's concrete upstream model. Without it, a cross-provider
-	// sticky route sees zero capacity for the public logical id and cannot
-	// escape an exhausted provider.
-	query := e.routeQuery("", "", "", publicModel, allowed, nil, func(item Item) bool {
-		if itemProvider(item) == pinnedProvider && (pinnedRegion == "" || accounts.NormalizeRegion(item.Region) == pinnedRegion) {
-			return false
-		}
-		// HasCapacity applies the model-scoped cooldown check with this query;
-		// duplicating it here with a public-only query misses concrete-member
-		// cooldown keys.
-		return eligible == nil || eligible(item)
-	}, plan)
+	query := e.routeQuery("", providerFilter, regionFilter, publicModel, allowed, nil, eligible, plan)
 	return e.Pool.HasCapacity(query)
 }
 
@@ -1021,30 +1027,72 @@ func probeStreamBodyInline(ctx context.Context, body io.ReadCloser) (io.ReadClos
 	// 7.0-7.7us/op vs 22.6-28.6us/op.
 	reader := bufio.NewReaderSize(body, 4*1024)
 	var consumed bytes.Buffer
-	eventName := ""
+	frameLines := make([]string, 0, 4)
+	finishFrame := func(force bool) (io.ReadCloser, Classified, error, bool) {
+		if len(frameLines) == 0 {
+			return nil, Classified{}, nil, false
+		}
+		eventName, data := corestream.ParseFrame(frameLines)
+		if data == "" && !force {
+			return nil, Classified{}, nil, false
+		}
+		trimmedData := strings.TrimSpace(data)
+		if trimmedData != "" && !force && trimmedData != "[DONE]" && !json.Valid([]byte(data)) {
+			switch trimmedData[0] {
+			case '{', '[', '"':
+				// A data field may be one line of a multi-line JSON event. Wait
+				// for the rest instead of classifying the truncated payload.
+				return nil, Classified{}, nil, false
+			}
+		}
+		if classified, failed := probeFrameFailure(eventName, data); failed {
+			_ = body.Close()
+			return nil, classified, fmt.Errorf("upstream stream failed before the first event: %s", classified.Message), true
+		}
+		if data != "" {
+			return &replayReadCloser{Reader: io.MultiReader(&consumed, reader), Closer: body}, Classified{}, nil, true
+		}
+		frameLines = frameLines[:0]
+		return nil, Classified{}, nil, false
+	}
 	for {
 		line, err := reader.ReadString('\n')
 		if line != "" {
 			consumed.WriteString(line)
 			text := strings.TrimSpace(strings.TrimRight(line, "\r\n"))
 			switch {
-			case text == "", strings.HasPrefix(text, ":"):
-				// Frame separator or keep-alive comment: keep waiting.
-			case strings.HasPrefix(text, "event:"):
-				eventName = strings.TrimSpace(strings.TrimPrefix(text, "event:"))
-			case strings.HasPrefix(text, "data:"):
-				data := strings.TrimSpace(strings.TrimPrefix(text, "data:"))
-				if classified, failed := probeFrameFailure(eventName, data); failed {
-					body.Close()
-					return nil, classified, fmt.Errorf("upstream stream failed before the first event: %s", classified.Message)
+			case text == "":
+				// SSE dispatches an event only after the blank-line separator.
+				// Parsing here preserves every data line in the frame.
+				if probed, classified, probeErr, handled := finishFrame(true); handled {
+					return probed, classified, probeErr
 				}
-				return &replayReadCloser{Reader: io.MultiReader(&consumed, reader), Closer: body}, Classified{}, nil
+			case strings.HasPrefix(text, ":"):
+				// Keep-alive comment: keep waiting for a data-bearing frame.
+			case strings.HasPrefix(text, "event:"), strings.HasPrefix(text, "id:"), strings.HasPrefix(text, "retry:"):
+				frameLines = append(frameLines, text)
+			case strings.HasPrefix(text, "data:"):
+				frameLines = append(frameLines, text)
+				if probed, classified, probeErr, handled := finishFrame(false); handled {
+					return probed, classified, probeErr
+				}
+			case text == "event", text == "id", text == "retry":
+				// SSE permits a field name without a colon, meaning an empty value.
+				frameLines = append(frameLines, text+":")
+			case text == "data":
+				frameLines = append(frameLines, "data:")
 			default:
+				if probed, classified, probeErr, handled := finishFrame(true); handled {
+					return probed, classified, probeErr
+				}
 				// Non-SSE payload: let the relay surface it unchanged.
 				return &replayReadCloser{Reader: io.MultiReader(&consumed, reader), Closer: body}, Classified{}, nil
 			}
 		}
 		if err != nil {
+			if probed, classified, probeErr, handled := finishFrame(true); handled {
+				return probed, classified, probeErr
+			}
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				// A context error is not an account failure. Hand back what was
 				// already read and let the relay decide: a canceled request is
@@ -1068,38 +1116,64 @@ func probeStreamBodyInline(ctx context.Context, body io.ReadCloser) (io.ReadClos
 func probeFrameFailure(eventName, data string) (Classified, bool) {
 	data = strings.TrimSpace(data)
 	if data == "" {
-		if strings.EqualFold(eventName, "error") {
+		if strings.EqualFold(eventName, "error") || strings.EqualFold(eventName, "response.failed") {
 			return Classify(0, "upstream stream error", "", "", ""), true
 		}
 		return Classified{}, false
 	}
 	var payload map[string]any
 	if json.Unmarshal([]byte(data), &payload) != nil {
-		// Some workers and adapters encode the error as a JSON string rather
-		// than an object. An explicit event: error still has to fail the
-		// probe, otherwise a quota/dead-account response becomes a successful
-		// 200 stream and the next provider is never tried.
-		if strings.EqualFold(eventName, "error") {
-			body := data
-			var text string
-			if json.Unmarshal([]byte(data), &text) == nil {
-				body = text
-			}
-			return Classify(0, body, "", "", ""), true
+		// Some workers/adapters encode the frame as a JSON string. Recursively
+		// inspect that form too, then fall back to the event name for plain-text
+		// error envelopes.
+		var nested string
+		if json.Unmarshal([]byte(data), &nested) == nil {
+			return probeFrameFailure(eventName, nested)
+		}
+		if strings.EqualFold(eventName, "error") || strings.EqualFold(eventName, "response.failed") {
+			return Classify(0, data, "", "", ""), true
 		}
 		return Classified{}, false
 	}
-	if _, ok := payload["choices"]; ok {
-		return Classified{}, false
-	}
+	_, hasChoices := payload["choices"]
 	status := 0
 	if value, ok := payload["status"].(float64); ok {
 		status = int(value)
 	}
-	if _, ok := payload["error"]; ok {
+	errorValuePresent := func(value any) bool {
+		switch typed := value.(type) {
+		case nil:
+			return false
+		case string:
+			return strings.TrimSpace(typed) != ""
+		case map[string]any:
+			return len(typed) > 0
+		default:
+			return true
+		}
+	}
+	eventError := strings.EqualFold(eventName, "error") || strings.EqualFold(eventName, "response.failed")
+	typeName, _ := payload["type"].(string)
+	typeError := strings.EqualFold(strings.TrimSpace(typeName), "error") ||
+		strings.EqualFold(strings.TrimSpace(typeName), "response.failed")
+	topLevelError := errorValuePresent(payload["error"])
+	responseError := false
+	if response, ok := payload["response"].(map[string]any); ok {
+		responseError = errorValuePresent(response["error"])
+	}
+	hasCode := errorValuePresent(payload["code"])
+	hasMsgCode := errorValuePresent(payload["msgCode"])
+	hasKind := errorValuePresent(payload["kind"])
+	message, _ := payload["message"].(string)
+	statusError := status >= 400
+	if eventError || typeError || topLevelError || responseError || statusError || hasCode || hasMsgCode || hasKind {
 		return Classify(status, data, "", "", ""), true
 	}
-	if strings.EqualFold(eventName, "error") {
+	// A chunk may legitimately contain a nested content field named message.
+	// Treat the weak top-level message signal as an error only when choices do
+	// not already establish that this is a content frame. Strong error markers
+	// above still win when a nonconforming upstream includes both.
+	if !hasChoices && strings.TrimSpace(message) != "" {
 		return Classify(status, data, "", "", ""), true
 	}
 	return Classified{}, false
@@ -1283,6 +1357,10 @@ type routeLoop struct {
 	// the first picked account (not from a model prefix, grant, or explicit
 	// pin). A later failure releases that pin so failover can cross regions.
 	regionPinned bool
+	// pendingEscapeReason is committed only when a selected candidate wins the
+	// Pool.Acquire race. Losing that race is not a routing escape and must not
+	// publish affinity statistics or consume an attempt.
+	pendingEscapeReason string
 	// eligible narrows candidates to one protocol capability; nil admits all.
 	eligible func(Item) bool
 	// resolver maps an item to its concrete aggregated model. Nil for normal
@@ -1515,9 +1593,12 @@ func (l *routeLoop) tryLazyCatalogRefresh(e ChatExecutor, publicModel string, pi
 	return true
 }
 
-func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, error) {
+// selectNext chooses a candidate without consuming an attempt. The caller must
+// win Pool.Acquire before beginAttempt; a selection that loses that race is
+// only an exclude/retry signal, never a dispatched upstream attempt.
+func (l *routeLoop) selectNext(e ChatExecutor, publicModel string) (Item, error) {
 	if l.wallClockExpired() {
-		return Item{}, l.index, NewExecutionError(Classified{
+		return Item{}, NewExecutionError(Classified{
 			Kind: KindUnavailable, Code: "route_deadline", Message: "route wall-clock budget exhausted",
 			Failover: false,
 		}, nil)
@@ -1532,10 +1613,10 @@ func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, err
 	}
 	if err != nil {
 		// Sticky routing pins the bound provider and region before this pick.
-		// When that pin has no ready seat (concurrency full, cooling, or zero
-		// matching accounts) but another provider can serve the model, drop the
-		// pin so cross-provider pools can escape the same way saturation already
-		// did. Explicit provider pins (l.pinned) still keep quota terminal.
+		// When that pin has no ready seat, widen only as far as the failure
+		// permits: capacity stays inside the same provider deployment, cooling
+		// stays inside the same region, and a bare-model quota escape may cross
+		// both. The widened scope is provisional until Pool.Acquire succeeds.
 		if l.routing.Source == routingSticky && l.index == 0 && l.pinned == "" && (l.plan == nil || l.plan.AllowFallbacks) {
 			pinnedProvider, pinnedRegion := l.providerFilter, l.regionFilter
 			if pinnedProvider == "" && l.plan != nil && l.routing.BoundAccount != "" && e.Pool != nil {
@@ -1545,15 +1626,31 @@ func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, err
 				}
 			}
 			allowQuotaEscape := (l.plan != nil && l.plan.AllowFallbacks) || (l.plan == nil && !l.routing.ProviderScoped)
-			if exhausted, escapeReason := stickyPinnedProviderExhausted(err, allowQuotaEscape); exhausted &&
-				e.providerHasCapacity(pinnedProvider, pinnedRegion, publicModel, l.allowed, l.eligible, l.plan) {
-				if e.SessionAffinity != nil {
-					e.SessionAffinity.RecordEscape(escapeReason)
-				}
-				l.routing.Source = routingPool
+			scope, escapeReason := stickyPinnedProviderExhausted(err, allowQuotaEscape)
+			if scope == stickyEscapeSameRegion && l.routing.ProviderScoped {
+				scope = stickyEscapeSameProviderRegion
+			}
+			if scope == stickyEscapeSameProviderRegion && pinnedProvider == "" {
+				scope = stickyEscapeNone
+			}
+			providerFilter, regionFilter := "", ""
+			switch scope {
+			case stickyEscapeSameProviderRegion:
+				providerFilter = pinnedProvider
+				regionFilter = pinnedRegion
+			case stickyEscapeSameRegion:
+				regionFilter = pinnedRegion
+			case stickyEscapeAny:
+				// Leave both filters empty.
+			}
+			if scope != stickyEscapeNone &&
+				e.scopeHasCapacity(providerFilter, regionFilter, publicModel, l.allowed, l.eligible, l.plan) {
+				// Commit the escape reason only after a slot is acquired. A
+				// concurrent loser must not look like it actually left the pin.
+				l.pendingEscapeReason = escapeReason
 				l.prefer = ""
-				l.providerFilter = ""
-				l.regionFilter = ""
+				l.providerFilter = providerFilter
+				l.regionFilter = regionFilter
 				l.regionPinned = false
 				if l.plan != nil {
 					l.attempts, _ = e.aggregateAttemptBudget(l.plan, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible)
@@ -1564,8 +1661,22 @@ func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, err
 			}
 		}
 		if err != nil {
-			return Item{}, l.index, err
+			return Item{}, err
 		}
+	}
+	return item, nil
+}
+
+// beginAttempt commits a selected candidate after its in-flight slot was
+// acquired. Attempt indexes, routing observations, region pinning, and escape
+// statistics all move here so a lost Acquire race consumes none of them.
+func (l *routeLoop) beginAttempt(e ChatExecutor, item Item, publicModel string) int {
+	if l.pendingEscapeReason != "" {
+		l.routing.Source = routingPool
+		if e.SessionAffinity != nil {
+			e.SessionAffinity.RecordEscape(l.pendingEscapeReason)
+		}
+		l.pendingEscapeReason = ""
 	}
 	l.rememberPickedAttempt(item, publicModel)
 	attemptIndex := l.index
@@ -1582,7 +1693,18 @@ func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, err
 		l.regionPinned = true
 	}
 	l.index++
-	return item, attemptIndex, nil
+	return attemptIndex
+}
+
+// pickNext preserves the synchronous select+begin contract used by route tests
+// and direct callers that do not reserve a Pool slot themselves. Production
+// request loops use selectNext, Acquire, then beginAttempt.
+func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, error) {
+	item, err := l.selectNext(e, publicModel)
+	if err != nil {
+		return Item{}, l.index, err
+	}
+	return item, l.beginAttempt(e, item, publicModel), nil
 }
 
 func (l *routeLoop) skipAttempted(item Item, model string) bool {
@@ -1936,7 +2058,7 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
 	defer func() { result.Routing = loop.routing.Source }()
 	for loop.index < loop.attempts {
-		item, i, err := loop.pickNext(e, req.Model)
+		item, err := loop.selectNext(e, req.Model)
 		if err != nil {
 			attempts, accountID, provider, pickErr := loop.pickFailure(err)
 			if loop.lastErr != nil {
@@ -1945,11 +2067,18 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 			return ChatResult{}, pickErr
 		}
 		// Acquire with the pool id before any rewrite of item.ID (X-Qoder-Account).
+		// A stale selection that loses this race has not consumed an upstream
+		// attempt; re-pick so the full account is skipped naturally or capacity
+		// 429 is surfaced when no eligible seat remains.
 		poolID := item.ID
 		if !e.acquireInFlight(loop.requestID, poolID) {
-			loop.exclude(item)
+			// Lost a pre-dispatch race: InFlight already reflects the winner.
+			// Do not exclude or consume an attempt. The next pick skips the
+			// now-full account and either tries a sibling or returns 429 when the
+			// whole eligible scope is saturated.
 			continue
 		}
+		i := loop.beginAttempt(e, item, req.Model)
 		release := func() { e.releaseInFlight(loop.requestID, poolID) }
 		if isInProcessItem(item) || e.qoderDirect(item) {
 			failedOver := false
@@ -2874,7 +3003,7 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 	defer func() { result.Routing = loop.routing.Source }()
 	startedAll := time.Now()
 	for loop.index < loop.attempts {
-		item, i, err := loop.pickNext(e, req.Model)
+		item, err := loop.selectNext(e, req.Model)
 		if err != nil {
 			attempts, accountID, provider, pickErr := loop.pickFailure(err)
 			if loop.lastErr != nil {
@@ -2882,21 +3011,27 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			}
 			return StreamResult{}, pickErr
 		}
-		noteStreamRoute(ctx, item.ID, loop.resultProvider(item))
-		// Re-check after pick: the heartbeat can MarkHeadersCommitted in the
-		// window between a prior failover continue and this new attempt. Starting
-		// account B under account A's already-flushed headers is forbidden.
-		if i > 0 && streamHeadersCommitted(ctx) {
+		// Re-check after selection: the heartbeat can MarkHeadersCommitted in
+		// the window between a prior failover continue and this new attempt.
+		// Starting account B under account A's already-flushed headers is
+		// forbidden. A stale selection that loses Acquire has not begun an
+		// attempt and therefore does not advance this index.
+		if loop.index > 0 && streamHeadersCommitted(ctx) {
 			if loop.lastErr != nil {
-				return StreamResult{AttemptCount: i, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
+				return StreamResult{AttemptCount: loop.index, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
 			}
-			return StreamResult{AttemptCount: i, AccountID: item.ID, Provider: loop.resultProvider(item)}, errStreamHeadersCommitted
+			return StreamResult{AttemptCount: loop.index, AccountID: item.ID, Provider: loop.resultProvider(item)}, errStreamHeadersCommitted
 		}
 		poolID := item.ID
 		if !e.acquireInFlight(loop.requestID, poolID) {
-			loop.exclude(item)
+			// Lost a pre-dispatch race: InFlight already reflects the winner.
+			// Do not exclude or consume an attempt. The next pick skips the
+			// now-full account and either tries a sibling or returns 429 when the
+			// whole eligible scope is saturated.
 			continue
 		}
+		i := loop.beginAttempt(e, item, req.Model)
+		noteStreamRoute(ctx, item.ID, loop.resultProvider(item))
 		release := func() { e.releaseInFlight(loop.requestID, poolID) }
 		if isInProcessItem(item) || e.qoderDirect(item) {
 			failedOver := false

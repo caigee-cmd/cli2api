@@ -44,8 +44,14 @@ func catalogIdentityStale(channel, stamped string) bool {
 	}
 	current := strings.TrimSpace(versionfeed.Get(channel))
 	stamped = strings.TrimSpace(stamped)
-	if current == "" || stamped == "" {
+	if current == "" {
 		return false
+	}
+	// A channel with a live version but a catalog stamped with no identity is
+	// unknown, not fresh. This also covers a request that started before the
+	// channel's first version became available.
+	if stamped == "" {
+		return true
 	}
 	return current != stamped
 }

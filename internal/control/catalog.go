@@ -316,33 +316,13 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 	now := time.Now()
 	ttl := c.l0TTL()
 	needed := accountsNeedingL0(snap, accountID, now, ttl)
-	stale := accountsWithAgedL0(snap, accountID, now, ttl)
-	missingOnly := missingL0Accounts(needed, stale)
 
-	// Console reads must never sit behind one slow custom /models when there
-	// is already a snapshot to show. Pool-wide reads always schedule a
-	// coalesced background fill. Account-scoped reads do the same for an aged
-	// snapshot, but a first open with no L0 at all still refreshes
-	// synchronously so the modal can surface an actionable error instead of
-	// showing an empty list. Explicit refresh=1 remains synchronous and forced.
-	if !refresh && c.RefreshL0 != nil {
-		if accountID == "" {
-			if len(needed) > 0 {
-				c.scheduleL0Fill(needed)
-			}
-		} else {
-			if len(stale) > 0 {
-				c.scheduleL0Fill(stale)
-			}
-			if len(missingOnly) > 0 {
-				refreshErr = c.refreshL0([]string{accountID}, true)
-				if refreshErr == nil {
-					c.clearL0Retry([]string{accountID})
-				}
-				gen = c.gen()
-				snap = c.Snapshot()
-			}
-		}
+	// Ordinary reads never wait on provider /models. Missing and stale L0
+	// entries share one coalesced background fill with a persisted failure
+	// backoff. The caller gets the current projection immediately and can read
+	// Status for the refresh error. Explicit refresh=1 remains synchronous.
+	if !refresh && c.RefreshL0 != nil && len(needed) > 0 {
+		c.scheduleL0Fill(needed)
 	}
 	if refresh && c.RefreshL0 != nil {
 		ids := []string(nil)
@@ -377,7 +357,9 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 		c.syncedAt = time.Now()
 		if refreshErr != nil {
 			c.lastErr = refreshErr.Error()
-		} else {
+		} else if refresh {
+			// A non-forced read only scheduled asynchronous work. Do not clear a
+			// failure that the background fill may have just published.
 			c.lastErr = ""
 		}
 	}
@@ -417,10 +399,8 @@ func (c *Catalog) scheduleL0Fill(missing []string) {
 	if len(ids) == 0 {
 		return
 	}
-	refresh := c.RefreshL0
 	snapshot := c.Snapshot
 	ttl := c.l0TTL()
-	ctx := c.backgroundContext()
 	c.lifecycleMu.Lock()
 	if c.closed {
 		c.lifecycleMu.Unlock()
@@ -435,7 +415,7 @@ func (c *Catalog) scheduleL0Fill(missing []string) {
 	c.lifecycleMu.Unlock()
 	go func() {
 		defer c.bgWG.Done()
-		err := refresh(ctx, ids, false)
+		err := c.refreshL0(ids, false)
 		stillStale := map[string]bool{}
 		if err != nil && snapshot != nil {
 			for _, id := range accountsNeedingL0(snapshot(), "", time.Now(), ttl) {
@@ -494,48 +474,6 @@ func accountsNeedingL0(snap []AccountModelAllow, accountID string, now time.Time
 		}
 	}
 	return ids
-}
-
-// accountsWithAgedL0 lists accounts whose populated snapshot is older than ttl.
-func accountsWithAgedL0(snap []AccountModelAllow, accountID string, now time.Time, ttl time.Duration) []string {
-	if ttl <= 0 {
-		return nil
-	}
-	ids := make([]string, 0, len(snap))
-	for _, item := range snap {
-		if accountID != "" && item.AccountID != accountID {
-			continue
-		}
-		if item.Catalog == nil && item.Models == nil {
-			continue
-		}
-		if !item.ModelsAt.IsZero() && now.Sub(item.ModelsAt) >= ttl {
-			ids = append(ids, item.AccountID)
-		}
-	}
-	return ids
-}
-
-// missingL0Accounts subtracts the stale set from all accounts needing a
-// refresh, leaving accounts with no L0 snapshot at all.
-func missingL0Accounts(needed, stale []string) []string {
-	if len(needed) == 0 {
-		return nil
-	}
-	if len(stale) == 0 {
-		return needed
-	}
-	staleSet := make(map[string]struct{}, len(stale))
-	for _, id := range stale {
-		staleSet[id] = struct{}{}
-	}
-	out := make([]string, 0, len(needed))
-	for _, id := range needed {
-		if _, ok := staleSet[id]; !ok {
-			out = append(out, id)
-		}
-	}
-	return out
 }
 
 // Status reports projection sync state plus per-provider L0 health.

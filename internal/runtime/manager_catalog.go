@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -18,6 +19,37 @@ type CatalogHealthRecorder interface {
 	Attempt(provider string)
 	Success(provider string, models int, clientVersion string)
 	Failure(provider string, err error)
+}
+
+const (
+	CatalogRefreshTypeEmptyResult = "empty_result"
+	CatalogRefreshCodeEmptyModels = "EMPTY_MODELS"
+)
+
+// CatalogRefreshError reports a successfully decoded catalog response that
+// contains no model usable for routing.
+type CatalogRefreshError struct {
+	Type string
+	Code string
+	Err  error
+}
+
+func (e *CatalogRefreshError) Error() string {
+	if e == nil {
+		return "catalog refresh failed"
+	}
+	detail := ""
+	if e.Err != nil {
+		detail = ": " + e.Err.Error()
+	}
+	return fmt.Sprintf("catalog refresh failed type=%s code=%s%s", strings.TrimSpace(e.Type), strings.TrimSpace(e.Code), detail)
+}
+
+func (e *CatalogRefreshError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
 }
 
 // Per-account catalog snapshots on Pool items. Qoder uses worker /admin/models
@@ -447,6 +479,37 @@ func catalogRefreshTarget(item Item) Item {
 	}
 }
 
+func catalogModelsUsable(models []providers.ModelInfo) bool {
+	for _, model := range models {
+		public := strings.TrimSpace(model.PublicModel)
+		if public == "" {
+			public = strings.TrimSpace(model.NativeModel)
+		}
+		canonical := executor.CanonicalModelID(public)
+		if canonical != "" && canonical != "auto" {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) applyCatalogModels(item Item, models []providers.ModelInfo, clientVersion, versionChannel string) error {
+	if !catalogModelsUsable(models) {
+		err := &CatalogRefreshError{
+			Type: CatalogRefreshTypeEmptyResult,
+			Code: CatalogRefreshCodeEmptyModels,
+			Err:  errors.New("provider returned no usable models"),
+		}
+		m.recordCatalogFailure(item, err)
+		m.logCatalogErr(item, err)
+		return err
+	}
+	m.pool.MergeCatalog(item.ID, models, clientVersion, versionChannel)
+	m.pool.MergeNativeModels(item.ID, providers.NativeModelMap(models))
+	m.recordCatalogSuccess(item, len(models), clientVersion)
+	return nil
+}
+
 func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
 	if m == nil || m.pool == nil || item.ID == "" {
 		return nil
@@ -455,11 +518,11 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
 	if health != nil {
 		health.Attempt(item.Provider)
 	}
-	channel, _ := catalogIdentity(item.Provider, item.Region)
+	channel, requestedVersion := catalogIdentity(item.Provider, item.Region)
 	adapter, registered := m.providers.Get(item.Provider)
 	registeredWorker := registered && adapter.Worker != nil
 	if !registeredWorker && (item.Runtime == string(providers.RuntimeInProcess) || strings.TrimSpace(item.URL) == "") {
-		return m.fetchProviderModels(ctx, item, channel)
+		return m.fetchProviderModels(ctx, item, channel, requestedVersion)
 	}
 	if registered && adapter.Models != nil {
 		models, err := adapter.Models.Models(ctx, item.ID)
@@ -468,13 +531,11 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
 			m.logCatalogErr(item, err)
 			return err
 		}
-		// Re-read after Models(): WorkBuddy/Kimi/OpenCode may reject a discovered
-		// UA and fall back to the pinned CLI identity inside the adapter.
-		_, version := catalogIdentity(item.Provider, item.Region)
-		m.pool.MergeCatalog(item.ID, models, version, channel)
-		m.pool.MergeNativeModels(item.ID, providers.NativeModelMap(models))
-		m.recordCatalogSuccess(item, len(models), version)
-		return nil
+		// Stamp the identity selected before the upstream call. If versionfeed
+		// promotes or the adapter reports a fallback during the request, the
+		// result remains visibly stale and a later refresh cannot mistake it for
+		// the newly selected version.
+		return m.applyCatalogModels(item, models, requestedVersion, channel)
 	}
 	// Fallback for tests / incomplete registries without adapter.Models:
 	// talk to the legacy child-process worker /admin/models through the
@@ -495,11 +556,7 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
 		m.logCatalogRefresh(item, status, rawBody, err)
 		return err
 	}
-	_, version := catalogIdentity(item.Provider, item.Region)
-	m.pool.MergeCatalog(item.ID, models, version, channel)
-	m.pool.MergeNativeModels(item.ID, providers.NativeModelMap(models))
-	m.recordCatalogSuccess(item, len(models), version)
-	return nil
+	return m.applyCatalogModels(item, models, requestedVersion, channel)
 }
 
 func (m *Manager) recordCatalogSuccess(item Item, models int, clientVersion string) {
@@ -528,10 +585,18 @@ func (m *Manager) recordCatalogFailure(item Item, err error) {
 }
 
 func (m *Manager) logCatalogErr(item Item, err error) {
+	var resultErr *CatalogRefreshError
 	var transport providers.TransportError
 	var statusErr providers.HTTPStatusError
 	var providerErr *providers.Error
 	switch {
+	case errors.As(err, &resultErr) && resultErr != nil:
+		detail := ""
+		if resultErr.Err != nil {
+			detail = resultErr.Err.Error()
+		}
+		m.logCatalogFailure(item, fmt.Sprintf("catalog refresh failed account=%s provider=%s stage=result type=%s code=%s error=%q",
+			item.ID, item.Provider, resultErr.Type, resultErr.Code, detail))
 	case errors.As(err, &statusErr):
 		m.logCatalogFailure(item, fmt.Sprintf(catalogRefreshLogPrefix(err)+" account=%s provider=%s stage=status status=%d body=%q", item.ID, item.Provider, statusErr.Status, providers.RedactUpstreamBody(statusErr.Body, 256)))
 	case errors.As(err, &transport):
@@ -564,7 +629,7 @@ func (m *Manager) logCatalogRefresh(item Item, status int, rawBody string, err e
 	}
 }
 
-func (m *Manager) fetchProviderModels(ctx context.Context, item Item, channel string) error {
+func (m *Manager) fetchProviderModels(ctx context.Context, item Item, channel, requestedVersion string) error {
 	if m.providers == nil {
 		return fmt.Errorf("providers registry unavailable")
 	}
@@ -578,14 +643,5 @@ func (m *Manager) fetchProviderModels(ctx context.Context, item Item, channel st
 		m.logCatalogErr(item, err)
 		return err
 	}
-	_, version := catalogIdentity(item.Provider, item.Region)
-	m.pool.MergeCatalog(item.ID, models, version, channel)
-	// Keep the public-id -> provider-native key map in sync on the in-process
-	// path too. Providers such as Trae preserve a case-sensitive config_name
-	// and Qoder PAT accounts route through mapped_key; without this map
-	// NativeModelID falls back to the public spelling and the upstream rejects
-	// or misroutes the model.
-	m.pool.MergeNativeModels(item.ID, providers.NativeModelMap(models))
-	m.recordCatalogSuccess(item, len(models), version)
-	return nil
+	return m.applyCatalogModels(item, models, requestedVersion, channel)
 }

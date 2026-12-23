@@ -140,6 +140,10 @@ func (manager *Manager) checkinAccount(ctx context.Context, accountID string, al
 		return Account{}, fmt.Errorf("check-in is already running for this account")
 	}
 	manager.checkinRunning[accountID] = true
+	if manager.checkinEpoch == nil {
+		manager.checkinEpoch = map[string]uint64{}
+	}
+	manager.checkinEpoch[accountID]++
 	manager.mu.Unlock()
 	defer func() {
 		manager.mu.Lock()
@@ -166,7 +170,9 @@ func (manager *Manager) checkinAccount(ctx context.Context, accountID string, al
 	defer cancel()
 	stop := context.AfterFunc(manager.runCtx, cancel)
 	defer stop()
-	if !force && CheckedInLocalDay(account.LastCheckinAt, account.LastCheckinStatus, time.Now().In(location)) {
+	now := time.Now().In(location)
+	if !force && (CheckedInLocalDay(account.LastCheckinAt, account.LastCheckinStatus, now) ||
+		checkedInUpstreamLocalDay(account.LastCheckinStatus, account.LastCheckinSource, account.LastCheckinSyncedAt, now)) {
 		if account.Provider == "workbuddy" {
 			if err := manager.clearCheckinCooldown(ctx, accountID); err != nil {
 				return account, fmt.Errorf("clear cooldown after check-in: %w", err)
@@ -301,6 +307,7 @@ func (manager *Manager) SyncCheckinStatuses(ctx context.Context) {
 func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) {
 	manager.mu.Lock()
 	busy := manager.checkinRunning[account.ID]
+	checkinEpoch := manager.checkinEpoch[account.ID]
 	manager.mu.Unlock()
 	if busy {
 		return
@@ -358,9 +365,6 @@ func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) 
 			if update.Message == "" {
 				update.Message = "上游显示今日已签到"
 			}
-			if !CheckedInLocalDay(account.LastCheckinAt, account.LastCheckinStatus, now.In(location)) {
-				update.CheckinAt = now.Format(time.RFC3339Nano)
-			}
 		case "pending":
 			update.Status = "pending"
 			update.Message = strings.TrimSpace(result.Message)
@@ -399,7 +403,17 @@ func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) 
 	}
 	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelPersist()
-	if err := manager.store.RecordCheckinStatus(persistCtx, account.ID, update); err != nil {
+	// Hold mu only for the short SQLite commit. A real claim that starts before
+	// this point advances checkinEpoch and makes the observation stale. A claim
+	// that starts after this lock waits, then writes its newer local success.
+	manager.mu.Lock()
+	if manager.checkinRunning[account.ID] || manager.checkinEpoch[account.ID] != checkinEpoch {
+		manager.mu.Unlock()
+		return
+	}
+	err = manager.store.RecordCheckinStatus(persistCtx, account.ID, update)
+	manager.mu.Unlock()
+	if err != nil {
 		log.Printf("checkin status account=%s: %v", account.ID, err)
 		return
 	}
@@ -465,9 +479,9 @@ func (manager *Manager) refreshCheckinQuota(ctx context.Context, accountID strin
 		return
 	}
 	// Qoder check-in lands its reward in the OpenAPI add-on bucket. Refresh the
-	// real upstream OpenAPI quota in-process explicitly (ungated QuotaSnapshot)
-	// so the grant shows up even when a concurrent fetchProviderQuota holds the
-	// per-account gate — without type-asserting *qoder.Client.
+	// real upstream OpenAPI quota in-process without type-asserting
+	// *qoder.Client. The forced fetch joins the normal quota gate, then reads
+	// after any older sample so the grant cannot be overwritten by stale data.
 	if account.Provider == "qoder" {
 		if registered, ok := manager.providers.Get(account.Provider); ok {
 			if snapper, ok := registered.Chat.(forcedQuotaSnapshotter); ok {
@@ -508,9 +522,15 @@ type forcedQuotaSnapshotter interface {
 }
 
 // refreshForcedQuotaSnapshot pulls a forced upstream quota snapshot and
-// persists it. It never synthesizes a number. Callers must not hold the
-// shared quota-fetch gate (see refreshCheckinQuota).
+// persists it. It never synthesizes a number. It joins the same per-account
+// quota gate as ordinary refreshes so an older in-flight sample cannot land
+// after the post-check-in grant snapshot.
 func (manager *Manager) refreshForcedQuotaSnapshot(ctx context.Context, accountID string, client forcedQuotaSnapshotter) {
+	release, ok := manager.acquireQuotaFetch(ctx, accountID)
+	if !ok {
+		return
+	}
+	defer release()
 	snapshot, err := client.QuotaSnapshot(ctx, accountID, true)
 	if err != nil || snapshot == nil {
 		return
@@ -525,6 +545,10 @@ func CheckedInLocalDay(at, status string, now time.Time) bool {
 		return false
 	}
 	return recordedToday(at, now)
+}
+
+func checkedInUpstreamLocalDay(status, source, syncedAt string, now time.Time) bool {
+	return status == "already" && source == "upstream" && recordedToday(syncedAt, now)
 }
 
 func recordedToday(at string, now time.Time) bool {
@@ -590,6 +614,9 @@ func checkinDueFor(account Account, configuredTime string, now time.Time, allowD
 	}
 	if recordedToday(account.LastCheckinAt, now) &&
 		(account.LastCheckinStatus == "success" || account.LastCheckinStatus == "already") {
+		return false
+	}
+	if checkedInUpstreamLocalDay(account.LastCheckinStatus, account.LastCheckinSource, account.LastCheckinSyncedAt, now) {
 		return false
 	}
 	due, err := checkinSlot(configuredTime, account.ID, now)
@@ -806,6 +833,7 @@ func (manager *Manager) RunMaintenanceLoop(stop <-chan struct{}) {
 			manager.probeWorkerLiveness(ctx)
 			lastLiveness = now
 		}
+		manager.recoverUnreadyInProcess(ctx, now)
 		if now.Sub(lastStaleQuota) >= staleQuotaInterval {
 			manager.refreshStaleQuota(ctx)
 			lastStaleQuota = now
@@ -821,7 +849,13 @@ func (manager *Manager) RunMaintenanceLoop(stop <-chan struct{}) {
 // staleQuotaInterval is how often the maintenance loop considers exhausted
 // accounts. It is only the sweep cadence: the per-account backoff below
 // decides whether a given account is actually re-fetched on that sweep.
-const staleQuotaInterval = 5 * time.Minute
+const (
+	staleQuotaInterval = 5 * time.Minute
+	// healthyQuotaRefreshInterval re-samples non-exhausted balances often enough
+	// to catch upstream depletion without turning every healthy account into a
+	// five-minute quota poller.
+	healthyQuotaRefreshInterval = 30 * time.Minute
+)
 
 // quotaProbeBackoff is the per-account wait between consecutive quota probes
 // while an account keeps reporting Exceeded, indexed by the number of
@@ -903,6 +937,17 @@ func (manager *Manager) quotaNeedsRevalidationFor(item Item, now time.Time) bool
 	return manager != nil && manager.pool != nil && manager.pool.FEFOQuotaDepleted(item.ID)
 }
 
+func (manager *Manager) quotaNeedsPeriodicRefresh(item Item, now time.Time) bool {
+	if manager == nil || manager.providers == nil || item.Quota == nil || item.Quota.Exceeded {
+		return false
+	}
+	adapter, ok := manager.providers.Get(item.Provider)
+	if !ok || adapter.Prober == nil || !providers.QuotaSupported(adapter.Prober) {
+		return false
+	}
+	return quotaSnapshotStale(item.Quota, now, healthyQuotaRefreshInterval)
+}
+
 // refreshStaleQuota re-fetches quota for accounts whose cached snapshot still
 // reports Exceeded. A snapshot can go stale when upstream credits are
 // replenished out-of-band (billing reset, add-on purchase) or when a flaky
@@ -948,14 +993,20 @@ func (manager *Manager) refreshStaleQuota(ctx context.Context) {
 			return
 		}
 		item := candidate.item
-		if !manager.quotaNeedsRevalidationFor(item, now) {
+		revalidate := manager.quotaNeedsRevalidationFor(item, now)
+		periodic := manager.quotaNeedsPeriodicRefresh(item, now)
+		if !revalidate && !periodic {
 			// Recovered (or never exhausted): the next exhaustion is a new
 			// episode and starts from the 5-minute probes again.
 			manager.resetQuotaProbeLevel(item.ID)
 			continue
 		}
 		level := manager.quotaProbeLevel(item.ID)
-		if item.Quota != nil && !quotaSnapshotStale(item.Quota, now, quotaProbeDelay(level)) {
+		delay := quotaProbeDelay(level)
+		if !revalidate {
+			delay = healthyQuotaRefreshInterval
+		}
+		if item.Quota != nil && !quotaSnapshotStale(item.Quota, now, delay) {
 			continue
 		}
 		before := ""

@@ -203,16 +203,45 @@ func TestCatalogAccountGetSchedulesAgedL0WithoutBlocking(t *testing.T) {
 	close(release)
 }
 
-func TestCatalogAccountGetSurfacesFirstL0Failure(t *testing.T) {
+func TestCatalogAccountGetMissingL0FailsInBackgroundWithoutBlocking(t *testing.T) {
+	var calls atomic.Int32
 	catalog := NewCatalog(
 		func() []AccountModelAllow {
 			return []AccountModelAllow{{AccountID: "empty", Provider: "custom", Region: "global"}}
 		},
-		func(context.Context, []string, bool) error { return errors.New("upstream models unavailable") },
+		func(context.Context, []string, bool) error {
+			calls.Add(1)
+			return errors.New("upstream models unavailable")
+		},
 		func() uint64 { return 1 },
 	)
-	if _, err := catalog.Get(false, "empty", CatalogModeMerge); err == nil || err.Error() != "upstream models unavailable" {
-		t.Fatalf("first account read must surface the refresh error, got %v", err)
+	models, err := catalog.Get(false, "empty", CatalogModeMerge)
+	if err != nil {
+		t.Fatalf("first account read blocked on or surfaced the background refresh error: %v", err)
+	}
+	if len(models) != 0 {
+		t.Fatalf("missing L0 must project an empty current list, got %d", len(models))
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		status := catalog.Status()
+		if status.LastError == "upstream models unavailable" && !status.Refreshing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background refresh error did not surface: %+v", status)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("first background refresh calls=%d, want 1", calls.Load())
+	}
+	if _, err := catalog.Get(false, "empty", CatalogModeMerge); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if calls.Load() != 1 {
+		t.Fatalf("failed missing L0 bypassed retry backoff: calls=%d", calls.Load())
 	}
 }
 

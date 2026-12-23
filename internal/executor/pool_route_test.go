@@ -9,7 +9,10 @@ import (
 
 func TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect(t *testing.T) {
 	p := NewPool(nil, nil)
-	p.Upsert(Item{ID: "c1", Provider: "codearts", Models: []string{"GLM-5.2"}})
+	p.Upsert(Item{
+		ID: "c1", Provider: "codearts", Models: []string{"GLM-5.2"},
+		NativeModels: map[string]string{"glm-5.2": "glm5-native"},
+	})
 	p.Upsert(Item{ID: "w1", Provider: "workbuddy", Models: []string{"auto"}})
 	p.Upsert(Item{ID: "unknown", Provider: "workbuddy"})
 
@@ -20,7 +23,7 @@ func TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect(t *testing.T) {
 	if got := p.LenRoute(q); got != 3 {
 		t.Fatalf("auto candidates = %d, want 3", got)
 	}
-	if got := AccountModelID(Item{ID: "c1", Models: []string{"GLM-5.2"}}, "auto"); got != "GLM-5.2" {
+	if got := AccountModelID(Item{ID: "c1", Models: []string{"GLM-5.2"}, NativeModels: map[string]string{"glm-5.2": "glm5-native"}}, "auto"); got != "glm5-native" {
 		t.Fatalf("codearts auto rewrite = %q", got)
 	}
 	if got := AccountModelID(Item{ID: "w1", Models: []string{"auto"}}, "auto"); got != "auto" {
@@ -28,6 +31,61 @@ func TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect(t *testing.T) {
 	}
 	if got := AccountModelID(Item{ID: "unknown"}, "auto"); got != "auto" {
 		t.Fatalf("unknown-catalog auto rewrite = %q", got)
+	}
+}
+
+func TestRestrictedAutoOnlySelectsEnabledRoutableModel(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{
+		ID: "limited", Provider: "qoder",
+		Models:        []string{"disabled-first", "enabled-public", "fallback-public"},
+		NativeModels:  map[string]string{"enabled-public": "enabled-native", "fallback-public": "fallback-native"},
+		EnabledModels: []string{"enabled-public", "fallback-public"}, ModelsRestricted: true,
+	})
+	p.MarkClassified("limited", Classified{Kind: KindRateLimit, Model: "enabled-native", Cooldown: time.Hour})
+
+	item, ok := p.PickRoute(RouteQuery{PublicModel: "auto"})
+	if !ok || item.ID != "limited" {
+		t.Fatalf("restricted auto route = %+v ok=%v", item, ok)
+	}
+	if got := AccountModelID(item, "auto"); got != "fallback-native" {
+		t.Fatalf("restricted auto selected %q, want healthy enabled native model", got)
+	}
+
+	noEnabled := NewPool(nil, nil)
+	noEnabled.Upsert(Item{
+		ID: "empty-allowlist", Provider: "qoder", Models: []string{"disabled-first"},
+		ModelsRestricted: true,
+	})
+	if _, ok := noEnabled.PickRoute(RouteQuery{PublicModel: "auto"}); ok {
+		t.Fatal("restricted auto routed an account with no enabled models")
+	}
+
+	staleEnabled := NewPool(nil, nil)
+	staleEnabled.Upsert(Item{
+		ID: "stale-allowlist", Provider: "qoder", Models: []string{"disabled-first"},
+		EnabledModels: []string{"missing-model"}, ModelsRestricted: true,
+	})
+	if _, ok := staleEnabled.PickRoute(RouteQuery{PublicModel: "auto"}); ok {
+		t.Fatal("restricted auto routed an account whose enabled model is absent from its known catalog")
+	}
+}
+
+func TestRestrictedAutoUsesShortestModelCooldownWhenAllEnabledModelsAreDown(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{
+		ID: "limited", Provider: "qoder",
+		Models:        []string{"first", "second"},
+		EnabledModels: []string{"first", "second"}, ModelsRestricted: true,
+	})
+	p.MarkClassified("limited", Classified{Kind: KindRateLimit, Model: "first", Cooldown: time.Hour})
+	p.MarkClassified("limited", Classified{Kind: KindRateLimit, Model: "second", Cooldown: 30 * time.Minute})
+	item, ok := p.PickRoute(RouteQuery{PublicModel: "auto"})
+	if !ok {
+		t.Fatal("all-model cooldown hint was hidden")
+	}
+	if retry := p.RetryAfter(item, "auto"); retry <= 0 || retry > 31*time.Minute {
+		t.Fatalf("RetryAfter=%s, want earliest enabled model cooldown near 30m", retry)
 	}
 }
 

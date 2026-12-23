@@ -572,71 +572,77 @@ func TestChatNonStreamSessionAffinityRateLimitEscapesSameRegion(t *testing.T) {
 	}
 }
 
-func TestChatNonStreamSessionAffinityEscapesSaturatedProvider(t *testing.T) {
-	server := func(id string) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, `{"model":"glm-5.2","choices":[{"message":{"content":"`+id+`"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
-		}))
-	}
-	trae := server("trae")
-	defer trae.Close()
-	other := server("qoder")
-	defer other.Close()
+func TestChatNonStreamSessionAffinityCapacityStaysInProviderRegion(t *testing.T) {
+	var sameRegionOtherHits, crossRegionHits atomic.Int32
+	sameRegionOther := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sameRegionOtherHits.Add(1)
+		_, _ = io.WriteString(w, `{"model":"glm-5.2","choices":[{"message":{"content":"wrong-provider"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
+	}))
+	defer sameRegionOther.Close()
+	crossRegion := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		crossRegionHits.Add(1)
+		_, _ = io.WriteString(w, `{"model":"glm-5.2","choices":[{"message":{"content":"wrong-region"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
+	}))
+	defer crossRegion.Close()
 
 	pool := NewPool(nil, nil)
-	pool.Upsert(Item{ID: "trae", URL: trae.URL, Provider: "trae", Region: "cn", Runtime: "child_process", MaxInFlight: 1})
-	pool.Upsert(Item{ID: "qoder", URL: other.URL, Provider: "qoder", Region: "global", Runtime: "child_process"})
-	if !pool.Acquire("trae") {
-		t.Fatal("acquire trae slot")
+	pool.Upsert(Item{ID: "q-global", URL: "http://127.0.0.1:1", Provider: "qoder", Region: "global", Runtime: "child_process", MaxInFlight: 1})
+	pool.Upsert(Item{ID: "q-cn", URL: crossRegion.URL, Provider: "qoder", Region: "cn", Runtime: "child_process"})
+	pool.Upsert(Item{ID: "wb-global", URL: sameRegionOther.URL, Provider: "workbuddy", Region: "global", Runtime: "child_process"})
+	if !pool.Acquire("q-global") {
+		t.Fatal("acquire q-global slot")
 	}
 	executor := NewChatExecutor(pool, "")
-	executor.SessionAffinity.Bind("session-full", "trae")
+	executor.SessionAffinity.Bind("session-full", "q-global")
 
-	result, err := executor.ChatNonStream(WithSessionKey(context.Background(), "session-full"), translate.ChatRequest{
+	_, err := executor.ChatNonStream(WithSessionKey(context.Background(), "session-full"), translate.ChatRequest{
 		Model: "glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
 	}, "", "")
-	if err != nil || result.AccountID != "qoder" || result.Routing != routingPool {
-		t.Fatalf("result = %+v, err=%v", result, err)
+	var execution *ExecutionError
+	if !errors.As(err, &execution) || execution.Classified.Code != "rate_limit" || execution.Classified.Status != http.StatusTooManyRequests {
+		t.Fatalf("err = %v, want capacity rate_limit 429", err)
 	}
-	if reason := executor.SessionAffinity.Stats().LastEscapeReason; reason != "concurrency_saturated" {
-		t.Fatalf("escape reason = %q, want concurrency_saturated", reason)
+	if sameRegionOtherHits.Load() != 0 || crossRegionHits.Load() != 0 {
+		t.Fatalf("capacity escape left provider/region: other=%d cross-region=%d", sameRegionOtherHits.Load(), crossRegionHits.Load())
 	}
-	// A completed request rebinds to the account that actually served it, so
-	// the next turn follows the account that had room.
-	if bound, ok := executor.SessionAffinity.Get("session-full"); !ok || bound != "qoder" {
-		t.Fatalf("binding = %q, %v", bound, ok)
+	if reason := executor.SessionAffinity.Stats().LastEscapeReason; reason != "" {
+		t.Fatalf("escape reason = %q, want none", reason)
+	}
+	if bound, ok := executor.SessionAffinity.Get("session-full"); !ok || bound != "q-global" {
+		t.Fatalf("binding = %q, %v; want q-global", bound, ok)
 	}
 }
 
-func TestChatNonStreamSessionAffinityEscapesCooledProvider(t *testing.T) {
-	server := func(id string) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, `{"model":"glm-5.2","choices":[{"message":{"content":"`+id+`"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
-		}))
-	}
-	trae := server("trae")
-	defer trae.Close()
-	other := server("qoder")
-	defer other.Close()
+func TestChatNonStreamSessionAffinityCooldownEscapeStaysInRegion(t *testing.T) {
+	var crossRegionHits atomic.Int32
+	crossRegion := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		crossRegionHits.Add(1)
+		_, _ = io.WriteString(w, `{"model":"glm-5.2","choices":[{"message":{"content":"wrong-region"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
+	}))
+	defer crossRegion.Close()
 
 	pool := NewPool(nil, nil)
-	pool.Upsert(Item{ID: "trae", URL: trae.URL, Provider: "trae", Region: "cn", Runtime: "child_process"})
-	pool.Upsert(Item{ID: "qoder", URL: other.URL, Provider: "qoder", Region: "global", Runtime: "child_process"})
-	pool.MarkDown("trae", time.Hour, "cooling")
+	pool.Upsert(Item{ID: "q-global", URL: "http://127.0.0.1:1", Provider: "qoder", Region: "global", Runtime: "child_process"})
+	pool.Upsert(Item{ID: "q-cn", URL: crossRegion.URL, Provider: "qoder", Region: "cn", Runtime: "child_process"})
+	pool.MarkDown("q-global", time.Hour, "cooling")
 	executor := NewChatExecutor(pool, "")
-	executor.SessionAffinity.Bind("session-cool", "trae")
+	executor.SessionAffinity.Bind("session-cool", "q-global")
 
-	result, err := executor.ChatNonStream(WithSessionKey(context.Background(), "session-cool"), translate.ChatRequest{
+	_, err := executor.ChatNonStream(WithSessionKey(context.Background(), "session-cool"), translate.ChatRequest{
 		Model: "glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
 	}, "", "")
-	if err != nil || result.AccountID != "qoder" || result.Routing != routingPool {
-		t.Fatalf("result = %+v, err=%v", result, err)
+	var execution *ExecutionError
+	if !errors.As(err, &execution) || execution.Classified.Kind != accounts.KindRateLimit || execution.Classified.Status != http.StatusTooManyRequests {
+		t.Fatalf("err = %v, want cooling rate_limit 429", err)
 	}
-	if reason := executor.SessionAffinity.Stats().LastEscapeReason; reason != "provider_exhausted" && reason != "account_cooldown" {
-		t.Fatalf("escape reason = %q, want provider_exhausted or account_cooldown", reason)
+	if crossRegionHits.Load() != 0 {
+		t.Fatalf("cooldown escape crossed into Qoder CN: %d hits", crossRegionHits.Load())
 	}
-	if bound, ok := executor.SessionAffinity.Get("session-cool"); !ok || bound != "qoder" {
-		t.Fatalf("binding = %q, %v", bound, ok)
+	if reason := executor.SessionAffinity.Stats().LastEscapeReason; reason != "" {
+		t.Fatalf("escape reason = %q, want none", reason)
+	}
+	if bound, ok := executor.SessionAffinity.Get("session-cool"); !ok || bound != "q-global" {
+		t.Fatalf("binding = %q, %v; want q-global", bound, ok)
 	}
 }
 

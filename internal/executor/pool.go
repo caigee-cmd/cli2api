@@ -285,6 +285,9 @@ func dropProvenModel(item *Item, want string) {
 // Cooling empty-catalog accounts must stay visible as retry hints so a
 // quota pool is not reported as model_not_available.
 func itemCouldServeModel(item Item, publicModel string) bool {
+	if isAutoModelName(publicModel) {
+		return !item.ModelsRestricted || restrictedAutoModelID(item, true) != ""
+	}
 	want := routeModel(publicModel)
 	if want == "" {
 		return true
@@ -313,8 +316,8 @@ func itemModelAllowed(item Item, want string) bool {
 }
 
 // AccountModelID returns the model id this account should send upstream for
-// the client's public name. "auto" may expand to the first catalog model when
-// the account does not advertise auto itself.
+// the client's public name. "auto" uses an explicitly supported auto model,
+// otherwise it resolves through the account's allowed catalog models.
 func AccountModelID(item Item, publicModel string) string {
 	if isAutoModelName(publicModel) {
 		return autoAccountModelID(item, publicModel)
@@ -328,12 +331,18 @@ func AccountModelID(item Item, publicModel string) string {
 // produced errors like "codearts model is required" while the request had a
 // perfectly valid account behind it.
 func autoAccountModelID(item Item, publicModel string) string {
+	if item.ModelsRestricted {
+		if routed := restrictedAutoModelID(item, false); routed != "" {
+			return routed
+		}
+		return ""
+	}
 	if itemHasCatalogModel(item, "auto") || itemHasProvenModel(item, "auto") {
 		return "auto"
 	}
 	for _, model := range item.Models {
-		if native := strings.TrimSpace(model); native != "" {
-			return native
+		if strings.TrimSpace(model) != "" {
+			return NativeModelID(item, model)
 		}
 	}
 	return strings.TrimSpace(publicModel)
@@ -347,6 +356,9 @@ func ItemCouldServeModel(item Item, publicModel string) bool {
 }
 
 func itemHasModel(item Item, publicModel string) bool {
+	if isAutoModelName(publicModel) {
+		return !item.ModelsRestricted || restrictedAutoModelID(item, false) != ""
+	}
 	want := routeModel(publicModel)
 	if want == "" {
 		return true
@@ -364,6 +376,86 @@ func itemHasModel(item Item, publicModel string) bool {
 		return !itemDown(item, time.Now())
 	}
 	return false
+}
+
+// restrictedAutoModelID picks an enabled public model this account can route
+// for an "auto" request. A known catalog must contain the selected model. An
+// unknown catalog may use a configured model only while the account is usable,
+// unless the caller is checking whether a cooling account could serve later.
+func restrictedAutoModelID(item Item, includeCoolingUnknown bool) string {
+	candidates := restrictedAutoModelCandidates(item, includeCoolingUnknown)
+	if len(candidates) == 0 {
+		return ""
+	}
+	if freeModel := restrictedAutoFreeModel(item, candidates, time.Now()); freeModel != "" {
+		return freeModel
+	}
+	for _, candidate := range candidates {
+		key := cooldownModelKey(candidate)
+		if until := item.ModelDownUntil[key]; until.IsZero() || !time.Now().Before(until) {
+			return candidate
+		}
+	}
+	return candidates[0]
+}
+
+func restrictedAutoModelCandidates(item Item, includeCoolingUnknown bool) []string {
+	var candidates []string
+	seen := make(map[string]struct{}, len(item.EnabledModels))
+	for _, enabled := range item.EnabledModels {
+		enabled = strings.TrimSpace(enabled)
+		want := CanonicalModelID(enabled)
+		if want == "" {
+			continue
+		}
+		if want == "auto" {
+			if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) ||
+				(item.Models == nil && (includeCoolingUnknown || !itemDown(item, time.Now()))) {
+				if _, ok := seen[want]; !ok {
+					seen[want] = struct{}{}
+					candidates = append(candidates, "auto")
+				}
+			}
+			continue
+		}
+		if itemHasCatalogModel(item, want) || itemHasProvenModel(item, want) {
+			native := NativeModelID(item, enabled)
+			key := cooldownModelKey(native)
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				candidates = append(candidates, native)
+			}
+			continue
+		}
+		if item.Models == nil && (includeCoolingUnknown || !itemDown(item, time.Now())) {
+			native := NativeModelID(item, enabled)
+			key := cooldownModelKey(native)
+			if _, ok := seen[key]; !ok {
+				seen[key] = struct{}{}
+				candidates = append(candidates, native)
+			}
+		}
+	}
+	return candidates
+}
+
+// restrictedAutoFreeModel lets auto resolve to a confirmed free member when
+// the account's paid quota is exhausted. The selection stays model-scoped and
+// skips free members that are cooling independently.
+func restrictedAutoFreeModel(item Item, candidates []string, now time.Time) string {
+	if item.Quota == nil || (!item.Quota.Exceeded && !item.AccountUpstreamQuotaCooling(now)) {
+		return ""
+	}
+	for _, candidate := range candidates {
+		if !itemServesFreeModel(item, candidate) {
+			continue
+		}
+		until := item.ModelDownUntil[cooldownModelKey(candidate)]
+		if until.IsZero() || !now.Before(until) {
+			return candidate
+		}
+	}
+	return ""
 }
 
 // NativeModelID returns the provider-native catalog spelling for a public
@@ -1636,7 +1728,25 @@ func routeAccountAvailable(item Item, q RouteQuery, now time.Time) bool {
 	if !itemDown(item, now) {
 		return true
 	}
-	if !itemServesFreeModel(item, effectiveModel(item, q)) {
+	if !routeServesFreeModel(item, q, now) {
+		return false
+	}
+	return accountQuotaOnlyCooldown(item, now)
+}
+
+func routeServesFreeModel(item Item, q RouteQuery, now time.Time) bool {
+	model := effectiveModel(item, q)
+	if itemServesFreeModel(item, model) {
+		return true
+	}
+	if !isAutoModelName(model) || !item.ModelsRestricted {
+		return false
+	}
+	return restrictedAutoFreeModel(item, restrictedAutoModelCandidates(item, true), now) != ""
+}
+
+func accountQuotaOnlyCooldown(item Item, now time.Time) bool {
+	if !itemDown(item, now) {
 		return false
 	}
 	if !item.GatewayDownUntil.IsZero() && now.Before(item.GatewayDownUntil) {
@@ -1653,6 +1763,19 @@ func routeAccountAvailable(item Item, q RouteQuery, now time.Time) bool {
 	return item.UpstreamDownUntil.IsZero() && item.GatewayDownUntil.IsZero() && item.LastKind == KindQuota
 }
 func itemModelDown(item Item, q RouteQuery, now time.Time) bool {
+	if isAutoModelName(effectiveModel(item, q)) && item.ModelsRestricted {
+		candidates := restrictedAutoModelCandidates(item, true)
+		if len(candidates) == 0 {
+			return false
+		}
+		for _, candidate := range candidates {
+			until := item.ModelDownUntil[cooldownModelKey(candidate)]
+			if until.IsZero() || !now.Before(until) {
+				return false
+			}
+		}
+		return true
+	}
 	// Empty cooldown map is the common case; checking it before resolving the
 	// model skips the normalization/allocations PickRoute would pay per candidate.
 	if len(item.ModelDownUntil) == 0 {
@@ -1688,10 +1811,23 @@ func modelScopedCooldown(kind string) bool {
 // considering account/model cooldowns and the daily availability window.
 func resumeAt(item Item, q RouteQuery, now time.Time) time.Time {
 	next := item.DownUntil
-	model := cooldownModel(item, effectiveModel(item, q))
-	if model != "" {
-		if until, ok := item.ModelDownUntil[model]; ok && (next.IsZero() || until.After(next)) {
-			next = until
+	publicModel := effectiveModel(item, q)
+	if routeServesFreeModel(item, q, now) && accountQuotaOnlyCooldown(item, now) {
+		// The account-level quota clock does not block a confirmed zero-price
+		// route. Keep model and availability-schedule clocks below intact.
+		next = time.Time{}
+	}
+	if isAutoModelName(publicModel) && item.ModelsRestricted {
+		if modelUntil, allDown := restrictedAutoModelCooldownUntil(item, now); allDown &&
+			(next.IsZero() || modelUntil.After(next)) {
+			next = modelUntil
+		}
+	} else {
+		model := cooldownModel(item, publicModel)
+		if model != "" {
+			if until, ok := item.ModelDownUntil[model]; ok && (next.IsZero() || until.After(next)) {
+				next = until
+			}
 		}
 	}
 	if sched := accounts.ScheduleNextOpen(itemSchedule(item), now); !sched.IsZero() {
@@ -1700,6 +1836,24 @@ func resumeAt(item Item, q RouteQuery, now time.Time) time.Time {
 		}
 	}
 	return next
+}
+
+func restrictedAutoModelCooldownUntil(item Item, now time.Time) (time.Time, bool) {
+	candidates := restrictedAutoModelCandidates(item, true)
+	if len(candidates) == 0 {
+		return time.Time{}, false
+	}
+	var earliest time.Time
+	for _, candidate := range candidates {
+		until := item.ModelDownUntil[cooldownModelKey(candidate)]
+		if until.IsZero() || !now.Before(until) {
+			return time.Time{}, false
+		}
+		if earliest.IsZero() || until.Before(earliest) {
+			earliest = until
+		}
+	}
+	return earliest, !earliest.IsZero()
 }
 
 func itemSchedule(item Item) accounts.AvailabilitySchedule {

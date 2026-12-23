@@ -188,11 +188,12 @@ func (m *Manager) clearRecoveredQuotaCooldown(ctx context.Context, accountID str
 // quotaInfoShowsCapacity reports whether the snapshot is positive evidence that
 // the account has capacity right now.
 //
-// Windows and packages are per-bucket, so every bucket must still have room;
-// clearing on one healthy bucket while another is exhausted would just re-park
-// the account on the next request. A provider that reports only numbers must
-// report remaining capacity (a percentage is not enough: its direction is not
-// part of the contract).
+// Windows are the provider's authoritative aggregate bucket view when present.
+// Some adapters also attach per-package expiry details, while others can fetch
+// those details only on a best-effort endpoint, so package metadata must not
+// veto a positive aggregate window. Packages are the fallback evidence when a
+// provider has no windows. A provider that reports only numbers must report
+// remaining capacity because percentage direction is not part of the contract.
 func quotaInfoShowsCapacity(info *providers.QuotaInfo) bool {
 	if info == nil || info.Exceeded {
 		return false
@@ -201,12 +202,7 @@ func quotaInfoShowsCapacity(info *providers.QuotaInfo) bool {
 		return quotaWindowsHaveRemaining(info.Windows)
 	}
 	if len(info.Packages) > 0 {
-		for _, pkg := range info.Packages {
-			if pkg.Remain > 0 {
-				return true
-			}
-		}
-		return false
+		return quotaPackagesHaveCapacity(info.Packages, time.Now())
 	}
 	if info.Remaining > 0 {
 		return true
@@ -218,6 +214,22 @@ func quotaInfoShowsCapacity(info *providers.QuotaInfo) bool {
 		return true
 	}
 	return false
+}
+
+func quotaPackagesHaveCapacity(packages []providers.QuotaPackage, now time.Time) bool {
+	if len(packages) == 0 {
+		return false
+	}
+	live := false
+	for _, pkg := range packages {
+		if pkg.Scope != accounts.QuotaPackageScopeAccountFEFO || (pkg.Unit != "" && pkg.Unit != "credits") {
+			return false
+		}
+		if pkg.Remain > 0 && (pkg.EndsAt <= 0 || pkg.EndsAt > now.Unix()) {
+			live = true
+		}
+	}
+	return live
 }
 
 func quotaWindowsHaveRemaining(windows []providers.QuotaWindow) bool {
@@ -259,7 +271,9 @@ func quotaInfoHasWindows(info *providers.QuotaInfo) bool {
 	if info == nil {
 		return false
 	}
-	if len(info.Windows) > 0 || len(info.Packages) > 0 {
+	// HasAddOn and HasResourcePackage are presence bits. Their numeric
+	// fields can be explicit zero facts and must still be persisted.
+	if len(info.Windows) > 0 || len(info.Packages) > 0 || info.HasAddOn || info.HasResourcePackage {
 		return true
 	}
 	return info.Total > 0 || info.Used > 0 || info.Remaining > 0 || info.Percentage > 0 || info.Exceeded
@@ -294,19 +308,15 @@ func (m *Manager) persistQuota(ctx context.Context, accountID string, quota *Quo
 	if quota == nil {
 		return
 	}
-	if m.forceReady(accountID) {
-		// Local/dev override: keep the account routable even when upstream
-		// still reports a hard zero balance. Marker file:
-		//   $QODER_DATA_DIR/force-ready/<accountID>
-		quota.Exceeded = false
-		if quota.Remaining <= 0 {
-			quota.Remaining = 1
-		}
-		if quota.Percentage >= 100 {
-			quota.Percentage = 99
-		}
+	forcedRoute := m.forceReady(accountID)
+	if forcedRoute {
+		// Keep the local force-ready route override without fabricating quota
+		// facts. A nil routing image fails open, while account views fall back to
+		// the canonical snapshot persisted below.
+		m.pool.MergeQuota(accountID, nil)
+	} else {
+		m.pool.MergeQuota(accountID, quota)
 	}
-	m.pool.MergeQuota(accountID, quota)
 	if err := m.store.SaveQuota(ctx, accountID, quota); err != nil {
 		log.Printf("persist quota account=%s: %v", accountID, err)
 		return

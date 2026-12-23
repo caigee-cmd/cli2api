@@ -6,7 +6,7 @@ status: canonical
 read-when: 需要了解本轮审计范围、证据来源、已修复与未修复缺陷时
 summary: 基于生产快照、基准测试和代码走查的项目审计结论；缺陷按证据分级，修复项标注提交。
 related: [docs/architecture.md, docs/refactoring-plan.md, docs/competitor-research.md, docs/PERF.md]
-last-updated: 2026-12-22
+last-updated: 2026-12-23
 ---
 
 # CLI2API 审计报告
@@ -16,7 +16,7 @@ last-updated: 2026-12-22
 | 维度 | 方法 | 证据 |
 |---|---|---|
 | 代码 | 逐包走查 `gateway` / `core` / `translate` / `executor` / `runtime` / `store` / `logs` / `console` / `server` / `app` | 仓库当前工作树 |
-| 生产行为 | 只读快照 + 容器指标 + 日志聚类 | `47.117.147.85` 上 `/data/backups` 中 2026-12-21T10:02 的 SQLite 快照（48,961 条请求记录），`docker stats`，`docker logs` |
+| 生产行为 | 只读快照 + 容器指标 + 日志聚类 | 生产主机 SQLite 快照（2026-12-21T10:02，48,961 条请求记录）、容器指标和日志 |
 | 性能 | 仓库既有 benchmark + 新增 benchmark，`-benchmem` | `go test -bench ... -benchmem`，见 §4 |
 | 正确性 | 全量 `go test ./...`、`go vet ./...`、`go test -race`（CI） | 本地与 CI 结果 |
 | 协议 | 对照实现与测试阅读 `NATIVE_PROTOCOL_REQUESTS.md` 与 `gateway/*_test.go` | 仓库文档 + 测试 |
@@ -364,7 +364,7 @@ WorkBuddy 签到此前只要 claim 接口返回 code 0 就记录成功；同时�
 
 问题：池级目录读取只对“缺失”快照触发后台补齐，已存在但超过 5 分钟 TTL 的目录在没有网关流量时不会刷新；单账号读取遇到缺失目录时同步等待上游 `/models`，慢供应商会卡住弹窗。另无空闲期低成本自测，长时间无请求时协议/路由问题只能等真实用户触发。
 
-修复：控制台池级与单账号读取都会把缺失或老化 L0 合并为后台补齐并立即返回已有投影；单账号首次无快照仍同步刷新并返回可操作错误。新增默认开启的空闲自检：30 分钟无推理流量后，每小时最多一次、每天最多 24 次，只发单 token、关闭推理的非流式探测；优先已确认免费模型，付费回退显式 opt-in；有真实请求在途时跳过，且不写冷却、不写请求日志、不移动轮询游标。
+修复：控制台池级与单账号读取把缺失或老化 L0 合并为后台补齐并立即返回已有投影；首次缺失 L0 最初保持同步错误可见，后续目录读取策略按 §2.60 调整为后台补齐，并通过 `catalog_refreshing` / `CatalogStatus` 呈现结果。新增默认开启的空闲自检：30 分钟无推理流量后，每小时最多一次、每天最多 24 次，只发单 token、关闭推理的非流式探测；优先已确认免费模型，付费回退显式 opt-in；有真实请求在途时跳过，且不写冷却、不写请求日志、不移动轮询游标。
 
 验证：`TestCatalogAccountGetSchedulesAgedL0WithoutBlocking`、`TestCatalogAccountGetSurfacesFirstL0Failure`、`TestCatalogPoolGetRefreshesStaleL0WithoutBlocking`、`TestIdleSelfTestWaitsForIdleAndRespectsDailyBudget`、`TestIdleSelfTestSkipsWhileRequestInFlight`、`TestIdleProbeCandidatesPreferConfirmedFreeModelsThroughQuotaCooldown`、`TestProbeIdleCandidateUsesMinimalRequestAndDoesNotCoolAccount`、`TestInferenceHandlersInvokeOnRequestHook`；`go test ./...`、关键包 `-race`、前端测试/lint/build/sync 通过。
 
@@ -396,6 +396,96 @@ WorkBuddy 签到此前只要 claim 接口返回 code 0 就记录成功；同时�
 修复：新增共享的 `providers.NormalizeJSONBody`，先剥离 UTF-8 BOM；合法 UTF-8 原样返回；非 UTF-8 仅在 GB18030 解码干净且无 U+FFFD 替换字符时转换；否则保留原始字节。custom 目录抓取与错误分类都先经过该规范化，真实 `GROUP_CLOSED` 仍归类为可故障转移的 provider unavailable。
 
 验证：`TestNormalizeJSONBodyKeepsUTF8AndStripsBOM`、`TestNormalizeJSONBodyDecodesGB18030`、`TestNormalizeJSONBodyReturnsUndecodableBytes`、`TestParseCatalogJSONAcceptsGB18030ProviderEnvelope`；provider/custom 定向测试、`go vet ./...`、`staticcheck ./...` 通过。
+
+### 2.47 `auto` 路由绕过模型白名单并丢失原生映射（路由正确性，已修复）
+
+`routeModel("auto")` 会得到空路由名，账号模型限制判断因此提前放行；派发时受限账号还可能取目录第一项，忽略 `EnabledModels` 和 public→native 映射。修复后，受限账号只会从其可路由的启用模型中选择，并保留原生模型 ID；非受限账号原有的 `auto` 选择语义保持不变。
+
+验证：`TestRestrictedAutoOnlySelectsEnabledRoutableModel` 与 `TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect`。
+
+### 2.48 免费模型在 Pool 放行后仍被 executor 的 Retry-After 拦截（路由正确性，已修复）
+
+Pool 已允许已确认免费的模型穿过账号级 quota cooldown，但 `RetryAfter` 仍返回付费请求产生的账号冷却时间，`ChatExecutor.pick` 随后把可用免费路由转换为 429。现在 Retry-After 只忽略 quota-only 账号冷却，模型级冷却、网关故障和可用时段限制继续生效。
+
+验证：`TestPickRouteFreeModelSurvivesAccountQuotaCooldown` 覆盖 Pool、Retry-After 与 executor pick。
+
+### 2.49 force-ready 改写上游额度事实，Qoder 附加额度可能被丢弃（数据正确性，已修复）
+
+force-ready 以前直接改写 `Exceeded`、`Remaining` 和 `Percentage`，再把伪造值写入 SQLite 和 quota 事件。现在只有路由池使用 fail-open 的额度投影，持久化、事件和控制台仍保留上游快照。另将 Qoder `HasAddOn` / `HasResourcePackage` 视作桶存在标记，即使余额为零也持久化其真实状态。
+
+验证：`TestPersistQuotaForceReadyKeepsUpstreamFacts` 覆盖池、SQLite、控制台、事件和路由；`TestFetchProviderQuotaPersistsQoderAuxiliaryBuckets` 覆盖两种附加桶的正值与零值。
+
+### 2.50 quota cooldown 恢复接受过期或无法确认用途的额度包（路由正确性，已修复）
+
+原恢复判据只看 `Remain > 0`，未检查 `scope`、`unit` 和有效期，过期或非积分资源也可能解除账号级 quota cooldown。现在只接受明确属于账号 FEFO 且以 credits 计价的有效额度包。
+
+验证：`TestQuotaInfoShowsCapacity` 覆盖过期包、未知 scope、非 credit 单位和有效/混合额度包。
+
+### 2.51 上游“已签到”状态同步伪造实际签到时间（签到正确性，已修复）
+
+只读 `CheckinStatus` 返回 `already` 且本地无当天记录时，原逻辑把探测时间写进 `LastCheckinAt`，与独立的 `LastCheckinSyncedAt` 混淆。现在状态同步只写状态、来源和同步时间，真实 claim 仍写实际签到时间，也不会覆盖历史 claim 时间。
+
+验证：`TestSyncCheckinStatusAlreadyDoesNotInventCheckinAt`、`TestSyncCheckinStatusAlreadyPreservesPreviousLocalCheckinAt` 和真实 claim 时间断言。
+
+### 2.52 明确 `model_not_found` 被当成不可重试的普通 404（路由正确性，已修复）
+
+模型不存在的上游错误会被通用 4xx 规则分类为 `invalid_request`，导致映射模型无法继续 failover。现在只将明确的 `model_not_found` 代码或清晰文本归为 `model_not_available`，裸 404 仍保持不可重试，避免把任意路径错误升级成模型故障。
+
+验证：`TestClassifyExplicitModelNotFoundAllowsFailover` 与 `TestClassifyBare4xxIsInvalidRequestWithoutFailover`。
+
+### 2.53 受限 `auto` 只检查首个启用成员，忽略其他健康成员（路由正确性，已修复）
+
+受限 `auto` 先解析 `EnabledModels` 中的第一个目录成员，随后该成员的模型级冷却会把整个账号排除，即使后续启用成员仍可服务。修复后 `auto` 逐个选择未冷却的启用成员；当全部成员都冷却时，Pool 使用最早到期时间作为重试提示。
+
+验证：`TestRestrictedAutoOnlySelectsEnabledRoutableModel`、`TestRestrictedAutoUsesShortestModelCooldownWhenAllEnabledModelsAreDown`。
+
+### 2.54 受限 `auto` 无法在额度冷却时选择确认免费的成员（路由正确性，已修复）
+
+额度门按字面 `auto` 计算时没有匹配 `FreeModels`，同时上游派发也可能选择白名单里的付费成员，造成“免费成员可用但请求仍报额度不足”。修复后，仅当账号额度已耗尽或处于额度冷却时，路由可把受限 `auto` 解析到未模型冷却的确认免费成员，并在派发时使用该模型的原生 ID。
+
+验证：`TestRestrictedAutoChoosesConfirmedFreeModelDuringQuotaCooldown` 同时覆盖 Pool、`RetryAfter` 和 executor pick。
+
+### 2.55 上游状态同步已确认签到后仍会被定时任务再次 claim（签到正确性，已修复）
+
+为避免伪造 `LastCheckinAt`，状态同步改为记录独立 `LastCheckinSyncedAt`，但定时调度只检查真实 claim 时间。上游当天返回 `already` 后，自动签到仍会重复请求，并可能再次写入本地 claim 时间。修复后，当天、来源为 upstream 的 `already` 同时阻止定时与非强制手动 claim；用户显式 force 仍可触发。
+
+验证：`TestCheckinScheduleUsesUpstreamAlreadySyncWithoutClaimTimestamp`、`TestCheckinAlreadyConfirmedByStatusSyncDoesNotClaimAgain`。
+
+### 2.56 账号 Probe 并发结果可能逆序覆盖较新的健康状态（运行时正确性，已修复）
+
+自动恢复 Probe 和手动/启动刷新可能并发运行，较早开始的旧错误可在新 Probe 成功后返回并把账号重新标成不可用。现在同一账号的 `refreshInProcess` 流程经可取消的单账号 gate 串行，写回前检查 generation；Stop、Delete、Restart 使旧结果失效。每轮自动恢复仍限量并退避，认证失败不自动晋升为 ready。
+
+验证：`TestInProcessProbeGateSerializesOldAutomaticFailureBeforeManualSuccess`、`TestAutomaticRecoverySkipsProbeAfterManualRestoresReadyAccount`、`TestInProcessProbeCanceledWhileWaitingDoesNotProbe`、`TestInProcessProbeResultIsFencedAfterStopAndRestart`，另有 runtime race 测试。
+
+### 2.57 sticky 容量逃逸跨供应商区域且 Acquire 竞态会消耗 attempt（路由正确性，已修复）
+
+会话粘性绑定账号饱和时，原逃逸查询从所有 provider/region 查容量，可能把 Qoder global 请求交给 Qoder CN。另一个请求在选号后抢先占满最后并发槽位时，Acquire 失败路径会先排除账号并消耗 attempt，最后落到无账号错误。修复后容量逃逸只检查绑定的 provider/region；冷却逃逸保持同 region。候选选择改为先检查 Pool.Acquire，只有成功占槽才提交 attempt、会话逃逸统计和路由状态。
+
+验证：`TestChatNonStreamSessionAffinityCapacityStaysInProviderRegion`、`TestChatNonStreamSessionAffinityCooldownEscapeStaysInRegion`、`TestRouteLoopAcquireRaceReturnsCapacityWithoutConsumingAttempt`。quota 逃逸继续遵守既有 aggregate/bare-route 策略。
+
+### 2.58 多行 SSE data 被逐行消费，首事件 failover 与网关统计可能漏报（协议正确性，已修复）
+
+SSE 允许同一事件的 JSON 分散在多条 `data:` 中。首事件 Probe 原先读取第一条 data 就返回，OpenAI relay 逐行做 usage、finish reason 与工具参数处理，原生 Anthropic relay 也逐行观察。结果是跨行 quota/error 可能被当正常流，跨行 usage、stop reason 和 tool call 可能丢失。现在三处都按空行边界合并完整 frame；有效多行 JSON 只解析一次，普通单行事件保持原热路径，无需改写时原样透传。错误分类同时改为强错误信号优先，并忽略值为 `null` 的 `error/code/kind` 字段。
+
+验证：`TestProbeStreamBodyInlineClassifiesMultilineErrorData`、`TestChatStreamProxyFailsOverMultilineErrorData`、`TestRelayOpenAIStreamCollectsMultilineUsageAndFinishReason`、`TestRelayOpenAIStreamNormalizesMultilineToolCallFrame`、`TestRelayOpenAIStreamClassifiesMultilineErrorPayload`、`TestRelayNativeAnthropicStreamCollectsMultilineUsageAndStop`、`TestRelayNativeAnthropicStreamClassifiesMultilineError`、`TestClassifyStreamSSEErrorPrioritizesStrongSignals`；`go test ./...`、定向 race 与 `go vet ./internal/executor ./internal/gateway` 通过。`BenchmarkRelayOpenAIStream` 保持约 0.20 ms / 57.5 KB / 453 allocs。
+
+### 2.59 健康额度不刷新、签到后 quota 乱序与状态覆盖（配额/签到正确性，已修复）
+
+非 exhausted 的 quota 快照此前不会进入维护刷新，上游余额耗尽后仍可能被当成健康账号。Qoder 签到后的强制额度读取又绕过普通 quota gate，旧的普通采样可能晚到覆盖新增积分。只读签到状态还存在最后一个读取后的竞态窗口，旧 pending 可覆盖刚刚完成的真实 claim。现在健康快照每 30 分钟复验，签到强制读取进入同一 quota gate，真实 claim 通过 check-in epoch 和短提交临界区阻止旧状态回写。
+
+验证：`TestRefreshStaleQuotaRefreshesOldHealthySnapshot`、`TestForcedCheckinQuotaWaitsForQuotaGate`、`TestForcedCheckinQuotaCancellationDoesNotProbe`、`TestCheckinStatusCannotOverwriteClaimAfterLastRead`；runtime/control 全包测试、定向 race 和 `go vet` 通过。
+
+### 2.60 冷目录阻塞控制台且版本提升期间旧目录被打成新版本（目录正确性，已修复）
+
+无 L0 的首次账号目录读取会同步访问上游，并使用强制刷新绕过失败退避，持续失败时会拖慢每次读取。目录刷新又在请求返回后重新读取 versionfeed，刷新期间版本提升会让旧目录被标成新版本并跳过下一轮更新。现在普通读取统一走后台 coalesced fill，失败进入 retry gate 并在 Status 暴露；目录按请求开始时的客户端版本打戳，期间出现或变化的新版本会让结果保持 stale。
+
+验证：`TestCatalogAccountGetMissingL0FailsInBackgroundWithoutBlocking`、`TestCatalogRefreshStampsVersionSelectedBeforeUpstreamCall`、`TestCatalogIdentityStaleWhenLiveVersionAppearedAfterStamp`；control/runtime 全包测试与定向 race 通过。
+
+### 2.61 明确聚合窗口与额度包的恢复优先语义（配额契约，已验证）
+
+Quota 恢复曾用“每个 package 都是有效 account-fefo credits”描述所有 provider，但实际 provider 契约不同：QwenWork 的 windows 从活跃 wallet rows 聚合、packages 保留逐钱包详情；MiniMaxCode 的 window 来自会员总余额，credit details 是 best-effort 的到期明细。现在文档和回归矩阵明确 Windows 存在时以 provider 聚合窗口作为权威容量证据，Packages 只在没有 Windows 时参与恢复，并要求 account-fefo、`credits` 单位（兼容历史空单位）和有效期。
+
+验证：`TestQuotaInfoShowsCapacity` 覆盖有效窗口/包、冲突明细、仅包、过期包、未知 scope 和非 credits 单位。该优先关系来自当前 adapter 构造代码；生产上游若在会员余额与明细余额冲突时具有不同实时语义，仍需脱敏真实 payload 验证。
 
 ## 3. 已确认但本轮未修复（按风险排序）
 
