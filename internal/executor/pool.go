@@ -39,11 +39,11 @@ type Item struct {
 	// QuotaCooldownGeneration fences recovery probes against later account
 	// quota failures. It is process-local scheduler state, not account data.
 	QuotaCooldownGeneration uint64 `json:"-"`
-	LastError    string
-	LastKind     string
-	Ready        *bool
-	Hot          *bool
-	InFlight     int
+	LastError               string
+	LastKind                string
+	Ready                   *bool
+	Hot                     *bool
+	InFlight                int
 	// InFlightSince is when the slot last went from idle to busy
 	// (InFlight 0→1). Cleared when InFlight returns to 0. Read-only
 	// console projection for /api/live elapsed; no new SM.
@@ -670,7 +670,7 @@ type Pool struct {
 	// quotaCooldownCounter assigns unique, monotonic generations to account
 	// quota cooldown writes without retaining tombstones for deleted accounts.
 	quotaCooldownCounter uint64
-	observer                PoolObserver
+	observer             PoolObserver
 	// catalogGeneration bumps whenever any account's L0 catalog is written or
 	// expired. Display projections memoize against this, not a wall-clock TTL.
 	catalogGeneration atomic.Uint64
