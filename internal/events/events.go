@@ -49,8 +49,8 @@ type AccountState struct {
 	// clear model-scoped limits without reloading the account list.
 	ModelCooldowns       map[string]string `json:"model_cooldowns"`
 	ModelCooldownSources map[string]string `json:"model_cooldown_sources"`
-	LastError         string `json:"last_error,omitempty"`
-	LastKind          string `json:"last_kind,omitempty"`
+	LastError            string            `json:"last_error,omitempty"`
+	LastKind             string            `json:"last_kind,omitempty"`
 }
 
 // QuotaState carries the exact snapshot persisted from upstream.
