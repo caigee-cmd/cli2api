@@ -338,20 +338,31 @@ func TestModelSettingPatchIsCatalogOnly(t *testing.T) {
 	}
 }
 
-type failingCatalog struct{}
+type failingCatalog struct {
+	release <-chan struct{}
+}
 
-func (failingCatalog) Models(context.Context, string) ([]providers.ModelInfo, error) {
+func (c failingCatalog) Models(ctx context.Context, _ string) ([]providers.ModelInfo, error) {
+	if c.release != nil {
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return nil, fmt.Errorf("models status=500: upstream html error page (internal server error)")
 }
 
 func TestModelsAPICatalogFailureReturnsRefreshingSnapshot(t *testing.T) {
+	release := make(chan struct{})
 	srv := New(config.Config{
 		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
 		QoderHome: t.TempDir(), DataDir: t.TempDir(),
 	})
 	defer srv.Close()
+	defer close(release)
 	srv.Pool.Upsert(executor.Item{ID: "wb-global", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess)})
-	srv.Providers.Register(providers.Adapter{ID: "workbuddy", Models: failingCatalog{}})
+	srv.Providers.Register(providers.Adapter{ID: "workbuddy", Models: failingCatalog{release: release}})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/models?account=wb-global", nil)
 	req.Header.Set("Authorization", "Bearer secret")
