@@ -595,6 +595,7 @@ last-updated: 2026-12-23
 - **方案**：拆分业务流量门禁与 updater 探测门禁：`Maintenance` 在整个 apply 期间继续拦截业务流量，`UpdateProbe` 仅在启动 health-check/rollback 阶段允许 `/ready` 在校验 SQLite 依赖后返回 200。启动监控覆盖终态、`ready_to_apply`、`interrupted`、重启失败、`unknown`、JobID 错配、空 JobID 取消与回滚；终态后清理两个门禁和 Running。`image_ready` 纳入活跃状态，终态后的陈旧状态观察被忽略；容器已重建但回滚失败时保持 `interrupted`，不误报终态 `failed`。
 - **验证**：`TestRestoreStatusAllowsUpdaterProbeWhileBlockingTraffic`、`TestRestoreStatusHealthCheckFailsClosedOnUpdaterRestart`、`TestRestoreStatusHealthCheckFailsClosedOnRestartFailure`、`TestRestoreStatusHealthCheckCancelsWhenUpdaterBecomesIdle`、`TestRestoreStatusHealthCheckFailsClosedOnMismatchedJobAndRecovers`、`TestRestoreStatusHealthCheckFailsClosedOnUnknownAndKeepsMonitoring`、`TestRestoreStatusRollingBackAllowsProbeThenUnblocksAfterRollback`、`TestRestoreStatusKeepsMaintenanceForImageReadyApply`、`TestObserveAgentStatusKeepsTrafficBlockedAndProbeOpenDuringHealthCheck`、`TestObserveAgentStatusIgnoresStaleActiveStatusAfterTerminal`、`TestReadyProbeAllowsUpdaterProbeWhileTrafficStaysBlocked`、`TestServiceRestoresInterruptedImageReadyApplyAsFailClosed`、`TestServiceKeepsApplyFailClosedWhenRollbackFails`，以及相关 race 与 vet。
 - **完成标准**：updater 检查期间 `/ready` 可完成版本与依赖校验，但业务请求始终被 503 拦截；真正的中断/未知 apply 保持 fail-closed，成功或已验证回滚后恢复流量。
+- **生产验收**：2026-12-23 在生产执行 `babd2bd2` 托管 refresh；`checking` 阶段 `/ready=200 (maintenance=true)` 且 `/v1/models=503`，`succeeded` 后 `/ready=200 (maintenance=false)`、`/v1/models=401`，容器 healthy，备份 `qoder-20261223T161013.017296017Z.db` 存在，镜像仅保留 `ghcr.io/guyu233/cli2api:v0.8.20`。
 
 ## R70 固定版本 refresh 累计发布说明（已完成）
 
@@ -605,7 +606,7 @@ last-updated: 2026-12-23
 
 ## 历史执行顺序
 
-R11、R12、R13、R14、R15、R16 和 R17 均已合入当前 `main` 并有相应测试或视觉记录。R36 的跨平台宿主验收仍待完成；其线上自动回滚路径已在 2026-12-23 的 readiness 互锁故障中实际触发并恢复健康。R56–R69 已合入当前 `main` 并通过 CI；R69/R70 随本次 `v0.8.20` refresh 发布。
+R11、R12、R13、R14、R15、R16 和 R17 均已合入当前 `main` 并有相应测试或视觉记录。R36 的跨平台宿主验收仍待完成；其线上自动回滚路径已在 2026-12-23 的 readiness 互锁故障中实际触发并恢复健康，随后同一版本修复已通过生产托管 refresh 验收。R56–R69 已合入当前 `main` 并通过 CI；R69/R70 随本次 `v0.8.20` refresh 发布。
 
 ## 不在本计划内
 

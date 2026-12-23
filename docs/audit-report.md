@@ -601,6 +601,10 @@ updater 现在在异步准备/apply 前持久化状态；重启时恢复 host �
 
 验证：`python scripts/release-notes.py self-test` 覆盖同版本累计与去重；`python scripts/release-notes.py validate` 与 `extract-for-release v0.8.20` 通过。
 
+### 2.81 生产 v0.8.20 readiness 门禁与自动更新验收（生产验收，通过）
+
+2026-12-23（UTC）在生产主机执行托管 prepare/apply，目标提交 `babd2bd277528223bab12623f4298f398b7e5d3b`，镜像 digest `sha256:059c3834f2b2466572645a81c3f565b0102e965e1d79c0c975b8581dee26391a`。实测采样：apply 初期旧容器 `/ready` 与 `/v1/models` 均返回 503；新容器 `checking` 阶段 `/ready` 返回 200（`ready=true, maintenance=true`），同刻 `/v1/models` 仍为 503；updater 进入 `succeeded` 后 `/ready` 返回 200（`maintenance=false`）、`/v1/models` 返回 401（已解除 `service_updating` 门禁而非业务放行遗漏）、`/health` 报告 commit `babd2bd2`、容器 healthy 且 RestartCount=0。apply 前生成的 `/data/backups/qoder-20261223T161013.017296017Z.db`（33.5 MiB）存在，更新后主机只保留 `ghcr.io/guyu233/cli2api:v0.8.20` 一个 cli2api 镜像。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
