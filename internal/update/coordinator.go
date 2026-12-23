@@ -43,6 +43,11 @@ type Coordinator struct {
 	bgWG        sync.WaitGroup
 }
 
+const updaterStatusRequestTimeout = 3 * time.Second
+const updaterRestartedDuringOperation = "updater restarted during an active operation"
+
+var updaterStatusPollInterval = 2 * time.Second
+
 func (c *Coordinator) backgroundContext() context.Context {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
@@ -153,6 +158,287 @@ func (c *Coordinator) agentStatus(ctx context.Context) (AgentStatus, error) {
 		return AgentStatus{Available: false, State: "unavailable", Error: err.Error()}, err
 	}
 	return c.Agent.Status(ctx)
+}
+
+// RestoreStatus reconciles the container's readiness with the host updater's
+// durable status before the server starts accepting requests. A failed or
+// incomplete probe keeps maintenance enabled and retries until a trustworthy
+// status becomes available.
+func (c *Coordinator) RestoreStatus(ctx context.Context) {
+	if c == nil || c.Agent == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.Maintenance.Store(true)
+	c.Running.Store(true)
+	statusCtx, cancel := context.WithTimeout(ctx, updaterStatusRequestTimeout)
+	status, err := c.agentStatus(statusCtx)
+	cancel()
+	if err == nil && c.restoreAgentStatus(status) {
+		return
+	}
+	c.goBackground(c.monitorRestoredStatus)
+}
+
+func (c *Coordinator) monitorRestoredStatus() {
+	ctx := c.backgroundContext()
+	for ctx.Err() == nil {
+		statusCtx, cancel := context.WithTimeout(ctx, updaterStatusRequestTimeout)
+		status, err := c.agentStatus(statusCtx)
+		cancel()
+		if err == nil && c.restoreAgentStatus(status) {
+			return
+		}
+		c.Maintenance.Store(true)
+		c.Running.Store(true)
+		if !sleepContext(ctx, updaterStatusPollInterval) {
+			return
+		}
+	}
+}
+
+// restoreAgentStatus returns true when the host's status is complete enough to
+// adopt. An interrupted apply is deliberately left fail-closed because a host
+// updater restart cannot prove that its Docker child stopped.
+func (c *Coordinator) restoreAgentStatus(status AgentStatus) bool {
+	return c.restoreAgentStatusForJob("", status)
+}
+
+func (c *Coordinator) restoreAgentStatusForJob(expectedJobID string, status AgentStatus) bool {
+	if !status.Available || strings.TrimSpace(status.State) == "" {
+		return false
+	}
+	c.mu.Lock()
+	if expectedJobID != "" && (c.Job == nil || c.Job.JobID != expectedJobID || terminalAgentState(c.Job.State)) {
+		c.mu.Unlock()
+		return false
+	}
+	if c.Job != nil && !agentStatusMatchesJob(c.Job, status) {
+		c.mu.Unlock()
+		return false
+	}
+	if c.Job != nil && status.JobID != "" && (c.Job.AgentJobID == "" || c.Job.AgentJobID != status.JobID) {
+		c.Job.AgentJobID = status.JobID
+	}
+	if c.Job != nil && status.State != "idle" {
+		c.Job.State = status.State
+		c.Job.Error = status.Error
+		if status.CurrentVersion != "" {
+			c.Job.CurrentVersion = status.CurrentVersion
+		}
+		if status.TargetVersion != "" {
+			c.Job.TargetVersion = status.TargetVersion
+		}
+		if status.Source != "" {
+			c.Job.Source = status.Source
+		}
+		if status.BackupPath != "" {
+			c.Job.BackupPath = status.BackupPath
+		}
+	}
+	c.mu.Unlock()
+	c.configureSource(status)
+	if updaterStateActive(status.State) {
+		if strings.TrimSpace(status.JobID) == "" {
+			return false
+		}
+		c.mu.Lock()
+		if c.Job == nil {
+			c.Job = jobFromAgentStatus(status)
+		}
+		local := *c.Job
+		c.mu.Unlock()
+		if local.AgentJobID != status.JobID {
+			return false
+		}
+		c.Running.Store(true)
+		if status.State == "ready_to_apply" {
+			c.Maintenance.Store(false)
+			return true
+		}
+		if updaterApplyActive(status) {
+			c.Maintenance.Store(true)
+			c.goBackground(func() { c.monitor(local.JobID, status.JobID) })
+		} else {
+			c.Maintenance.Store(false)
+			c.goBackground(func() { c.monitorPrepared(local.JobID, status.JobID) })
+		}
+		return true
+	}
+	if isUpdaterRestartInterruption(status) {
+		c.mu.Lock()
+		if c.Job == nil {
+			c.Job = jobFromAgentStatus(status)
+		} else {
+			c.Job.State = status.State
+			c.Job.Error = status.Error
+		}
+		c.mu.Unlock()
+		c.Maintenance.Store(true)
+		c.Running.Store(true)
+		return false
+	}
+	if status.State == "idle" || terminalAgentState(status.State) {
+		c.mu.Lock()
+		if c.Job == nil && strings.TrimSpace(status.JobID) != "" {
+			c.Job = jobFromAgentStatus(status)
+		} else if c.Job != nil && status.State == "idle" {
+			c.Job.State = "failed"
+			c.Job.Error = "Updater reports no active job"
+			c.Job.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+		} else if c.Job != nil {
+			c.Job.State = status.State
+			c.Job.Error = status.Error
+			c.Job.FinishedAt = status.FinishedAt
+		}
+		c.mu.Unlock()
+		c.Maintenance.Store(false)
+		c.Running.Store(false)
+		return true
+	}
+	return false
+}
+
+func agentStatusMatchesJob(job *Job, status AgentStatus) bool {
+	if job == nil {
+		return true
+	}
+	if job.AgentJobID != "" && job.AgentJobID == status.JobID {
+		return true
+	}
+	if status.State == "idle" && status.JobID == "" {
+		return true
+	}
+	if job.BackupPath == "" || status.BackupPath == "" || job.BackupPath != status.BackupPath {
+		return false
+	}
+	if job.CurrentVersion == "" || job.CurrentVersion != status.CurrentVersion || job.TargetVersion == "" || job.TargetVersion != status.TargetVersion {
+		return false
+	}
+	return job.Source == "" || status.Source == "" || job.Source == status.Source
+}
+
+func jobFromAgentStatus(status AgentStatus) *Job {
+	return &Job{
+		JobID:          "agent-" + status.JobID,
+		AgentJobID:     status.JobID,
+		State:          status.State,
+		CurrentVersion: status.CurrentVersion,
+		TargetVersion:  status.TargetVersion,
+		Source:         status.Source,
+		BackupPath:     status.BackupPath,
+		Error:          status.Error,
+		StartedAt:      status.StartedAt,
+		FinishedAt:     status.FinishedAt,
+	}
+}
+
+func (c *Coordinator) observeAgentStatus(status AgentStatus) {
+	if c == nil || !status.Available || strings.TrimSpace(status.JobID) == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Job == nil || c.Job.AgentJobID == "" || c.Job.AgentJobID != status.JobID {
+		return
+	}
+	if isUpdaterRestartInterruption(status) {
+		c.Maintenance.Store(true)
+		c.Running.Store(true)
+		return
+	}
+	if terminalAgentState(status.State) {
+		c.Job.State = status.State
+		c.Job.Error = status.Error
+		c.Job.FinishedAt = status.FinishedAt
+		c.Maintenance.Store(false)
+		c.Running.Store(false)
+		return
+	}
+	if status.State == "ready_to_apply" {
+		c.Job.State = status.State
+		c.Maintenance.Store(false)
+		c.Running.Store(true)
+		return
+	}
+	if updaterApplyActive(status) {
+		c.Maintenance.Store(true)
+		c.Running.Store(true)
+	}
+}
+
+func (c *Coordinator) monitorJobCurrent(jobID, agentJobID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Job != nil && c.Job.JobID == jobID && c.Job.AgentJobID == agentJobID && !terminalAgentState(c.Job.State)
+}
+
+func (c *Coordinator) localJobCurrent(jobID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Job != nil && c.Job.JobID == jobID && !terminalAgentState(c.Job.State)
+}
+
+func (c *Coordinator) setLocalJobMaintenance(jobID string, maintenance bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Job == nil || c.Job.JobID != jobID || terminalAgentState(c.Job.State) {
+		return false
+	}
+	c.Maintenance.Store(maintenance)
+	c.Running.Store(true)
+	return true
+}
+
+func (c *Coordinator) setMonitoredMaintenance(jobID, agentJobID string, maintenance bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Job == nil || c.Job.JobID != jobID || c.Job.AgentJobID != agentJobID || terminalAgentState(c.Job.State) {
+		return false
+	}
+	c.Maintenance.Store(maintenance)
+	c.Running.Store(true)
+	return true
+}
+
+func (c *Coordinator) mutateMonitoredJob(jobID, agentJobID string, mutate func(*Job)) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Job == nil || c.Job.JobID != jobID || c.Job.AgentJobID != agentJobID || terminalAgentState(c.Job.State) {
+		return false
+	}
+	mutate(c.Job)
+	return true
+}
+
+func (c *Coordinator) finishMonitoredJob(jobID, agentJobID, state, message string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Job == nil || c.Job.JobID != jobID || c.Job.AgentJobID != agentJobID || terminalAgentState(c.Job.State) {
+		return false
+	}
+	c.Job.State = state
+	c.Job.Error = message
+	c.Job.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+	c.Maintenance.Store(false)
+	c.Running.Store(false)
+	return true
+}
+
+func isUpdaterRestartInterruption(status AgentStatus) bool {
+	return status.State == "interrupted" ||
+		(status.State == "failed" && strings.Contains(status.Error, updaterRestartedDuringOperation))
+}
+
+func terminalAgentState(state string) bool {
+	switch state {
+	case "succeeded", "failed", "rolled_back":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Coordinator) configureSource(status AgentStatus) string {
@@ -379,6 +665,8 @@ func (c *Coordinator) HandleInfo(w http.ResponseWriter, r *http.Request) {
 	cancel()
 	if statusErr != nil {
 		status = AgentStatus{Available: false, State: "unavailable", Error: statusErr.Error()}
+	} else {
+		c.observeAgentStatus(status)
 	}
 	source := c.configureSource(status)
 	info, err := c.Checker.Check(r.Context(), r.URL.Query().Get("force") == "1")
@@ -669,7 +957,12 @@ func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion, source
 	response, err := c.Agent.Apply(applyCtx, request)
 	applyCancel()
 	if err != nil {
-		fail(err.Error())
+		c.Mutate(jobID, func(job *Job) {
+			job.State = "applying_unknown"
+			job.Error = err.Error()
+		})
+		c.setLocalJobMaintenance(jobID, true)
+		c.goBackground(func() { c.monitorAmbiguousApply(jobID) })
 		return
 	}
 	c.Mutate(jobID, func(job *Job) {
@@ -717,9 +1010,12 @@ func (c *Coordinator) applyPrepared(jobID string) {
 	response, err := agent.ApplyPrepared(applyCtx, request)
 	applyCancel()
 	if err != nil {
-		c.Finish(jobID, "failed", err.Error(), true)
-		c.Maintenance.Store(false)
-		c.Running.Store(false)
+		c.Mutate(jobID, func(job *Job) {
+			job.State = "applying_unknown"
+			job.Error = err.Error()
+		})
+		c.setLocalJobMaintenance(jobID, true)
+		c.goBackground(func() { c.monitorAmbiguousApply(jobID) })
 		return
 	}
 	c.Mutate(jobID, func(job *Job) {
@@ -731,38 +1027,45 @@ func (c *Coordinator) applyPrepared(jobID string) {
 
 func (c *Coordinator) monitorPrepared(jobID, agentJobID string) {
 	ctx := c.backgroundContext()
-	deadline := time.Now().Add(15 * time.Minute)
-	for time.Now().Before(deadline) {
+	for {
+		if !c.monitorJobCurrent(jobID, agentJobID) {
+			return
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		statusCtx, cancel := context.WithTimeout(ctx, updaterStatusRequestTimeout)
 		status, err := c.agentStatus(statusCtx)
 		cancel()
-		if err == nil && (status.JobID == "" || status.JobID == agentJobID) {
+		if err == nil && status.Available && status.State == "idle" && status.JobID == "" {
+			c.finishMonitoredJob(jobID, agentJobID, "failed", "Update cancelled")
+			return
+		}
+		if err == nil && status.Available && status.JobID == agentJobID {
 			switch status.State {
 			case "ready_to_apply":
-				c.Mutate(jobID, func(job *Job) { job.State = "ready_to_apply" })
+				c.mutateMonitoredJob(jobID, agentJobID, func(job *Job) { job.State = "ready_to_apply" })
+				c.setMonitoredMaintenance(jobID, agentJobID, false)
 				return
-			case "failed":
-				c.Finish(jobID, "failed", status.Error, true)
-				c.Running.Store(false)
-				return
-			case "idle":
-				c.Finish(jobID, "failed", "Update cancelled", true)
-				c.Running.Store(false)
+			case "succeeded", "failed", "rolled_back":
+				c.finishMonitoredJob(jobID, agentJobID, status.State, status.Error)
 				return
 			}
+			if updaterApplyActive(status) {
+				c.mutateMonitoredJob(jobID, agentJobID, func(job *Job) {
+					job.State = "running"
+					job.BackupPath = status.BackupPath
+				})
+				c.setMonitoredMaintenance(jobID, agentJobID, true)
+				c.monitor(jobID, agentJobID)
+				return
+			}
+			c.setMonitoredMaintenance(jobID, agentJobID, false)
 		}
-		if !sleepContext(ctx, 2*time.Second) {
+		if !sleepContext(ctx, updaterStatusPollInterval) {
 			return
 		}
 	}
-	if ctx.Err() != nil {
-		return
-	}
-	c.Finish(jobID, "failed", "Image preparation timed out", true)
-	c.Running.Store(false)
 }
 
 func (c *Coordinator) adoptPrepared(status AgentStatus) *Job {
@@ -772,6 +1075,10 @@ func (c *Coordinator) adoptPrepared(status AgentStatus) *Job {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.Job != nil {
+		if c.Job.AgentJobID == "" || c.Job.AgentJobID != status.JobID || terminalAgentState(c.Job.State) {
+			copy := *c.Job
+			return &copy
+		}
 		if applyingPreparedUpdate(c.Job) {
 			copy := *c.Job
 			return &copy
@@ -804,7 +1111,7 @@ func applyingPreparedUpdate(job *Job) bool {
 		return false
 	}
 	switch job.State {
-	case "backing_up", "running":
+	case "backing_up", "running", "applying_unknown":
 		return true
 	case "submitting":
 		return job.BackupPath != ""
@@ -815,7 +1122,7 @@ func applyingPreparedUpdate(job *Job) bool {
 
 func updaterApplyActive(status AgentStatus) bool {
 	switch status.State {
-	case "recreating", "rolling_back":
+	case "recreating", "rolling_back", "interrupted":
 		return true
 	case "queued", "preparing", "pulling", "host_binary", "checking":
 		return status.BackupPath != ""
@@ -885,44 +1192,74 @@ func (c *Coordinator) Mutate(jobID string, mutate func(*Job)) bool {
 
 func (c *Coordinator) monitor(jobID, agentJobID string) {
 	ctx := c.backgroundContext()
-	deadline := time.Now().Add(15 * time.Minute)
-	for time.Now().Before(deadline) {
+	for {
+		if !c.monitorJobCurrent(jobID, agentJobID) {
+			return
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		statusCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		statusCtx, cancel := context.WithTimeout(ctx, updaterStatusRequestTimeout)
 		status, err := c.agentStatus(statusCtx)
 		cancel()
-		if err == nil && (status.JobID == "" || status.JobID == agentJobID) {
+		if err == nil && status.Available && status.State == "idle" && status.JobID == "" {
+			c.finishMonitoredJob(jobID, agentJobID, "failed", "Update cancelled")
+			return
+		}
+		if err == nil && status.Available && status.JobID == agentJobID {
+			if isUpdaterRestartInterruption(status) {
+				c.setMonitoredMaintenance(jobID, agentJobID, true)
+				if !sleepContext(ctx, updaterStatusPollInterval) {
+					return
+				}
+				continue
+			}
 			if status.State == "failed" {
-				c.Finish(jobID, "failed", status.Error, true)
-				c.Maintenance.Store(false)
-				c.Running.Store(false)
+				c.finishMonitoredJob(jobID, agentJobID, "failed", status.Error)
 				return
 			}
 			if status.State == "rolled_back" {
-				c.Finish(jobID, "rolled_back", status.Error, true)
-				c.Maintenance.Store(false)
-				c.Running.Store(false)
+				c.finishMonitoredJob(jobID, agentJobID, "rolled_back", status.Error)
 				return
 			}
 			if status.State == "succeeded" {
-				c.Finish(jobID, "succeeded", "", true)
-				c.Maintenance.Store(false)
-				c.Running.Store(false)
+				c.finishMonitoredJob(jobID, agentJobID, "succeeded", "")
 				return
 			}
+			if status.State == "ready_to_apply" {
+				c.mutateMonitoredJob(jobID, agentJobID, func(job *Job) { job.State = "ready_to_apply" })
+				c.setMonitoredMaintenance(jobID, agentJobID, false)
+				return
+			}
+			c.setMonitoredMaintenance(jobID, agentJobID, true)
+		} else {
+			// A failed status read or a different job ID cannot prove that the
+			// container is safe to receive traffic.
+			c.setMonitoredMaintenance(jobID, agentJobID, true)
 		}
-		if !sleepContext(ctx, 2*time.Second) {
+		if !sleepContext(ctx, updaterStatusPollInterval) {
 			return
 		}
 	}
-	if ctx.Err() != nil {
-		return
+}
+
+func (c *Coordinator) monitorAmbiguousApply(jobID string) {
+	ctx := c.backgroundContext()
+	for ctx.Err() == nil {
+		if !c.localJobCurrent(jobID) {
+			return
+		}
+		statusCtx, cancel := context.WithTimeout(ctx, updaterStatusRequestTimeout)
+		status, err := c.agentStatus(statusCtx)
+		cancel()
+		if err == nil && c.restoreAgentStatusForJob(jobID, status) {
+			return
+		}
+		c.setLocalJobMaintenance(jobID, true)
+		if !sleepContext(ctx, updaterStatusPollInterval) {
+			return
+		}
 	}
-	c.Finish(jobID, "failed", "Updater health check timed out", true)
-	c.Maintenance.Store(false)
-	c.Running.Store(false)
 }
 
 func (c *Coordinator) Finish(jobID, state, message string, finished bool) {
@@ -945,7 +1282,7 @@ func newSystemUpdateJobID() (string, error) {
 
 func updaterStateActive(state string) bool {
 	switch state {
-	case "queued", "preparing", "pulling", "host_binary", "recreating", "checking", "rolling_back", "ready_to_apply":
+	case "queued", "preparing", "pulling", "host_binary", "recreating", "checking", "rolling_back", "ready_to_apply", "interrupted":
 		return true
 	default:
 		return false

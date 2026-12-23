@@ -209,10 +209,18 @@ func (s *Service) handleSource(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "update already in progress")
 			return
 		}
+		previousSource := s.source
+		previousStatus := s.status
 		s.source = source
 		s.status.Source = source
 		s.status = withSourceInfo(s.status, source)
-		s.persistStatusLocked()
+		if err := s.persistStatusLocked(); err != nil {
+			s.source = previousSource
+			s.status = previousStatus
+			s.mu.Unlock()
+			writeError(w, http.StatusInternalServerError, "could not persist updater status")
+			return
+		}
 		status := withSourceInfo(s.status, source)
 		s.mu.Unlock()
 		writeJSON(w, http.StatusOK, status)
@@ -323,9 +331,16 @@ func (s *Service) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	ctx, cancel := context.WithTimeout(context.Background(), prepareTimeout)
-	s.cancel = cancel
+	previousStatus := s.status
 	s.status = control.AgentStatus{ProtocolVersion: control.AgentProtocolVersion, Available: true, StagedUpdate: true, State: "queued", JobID: jobID, CurrentVersion: request.CurrentVersion, TargetVersion: request.TargetVersion, Source: request.Source, StartedAt: now}
-	s.persistStatusLocked()
+	if err := s.persistStatusLocked(); err != nil {
+		s.status = previousStatus
+		s.mu.Unlock()
+		cancel()
+		writeError(w, http.StatusInternalServerError, "could not persist updater status")
+		return
+	}
+	s.cancel = cancel
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusAccepted, control.ApplyResponse{JobID: jobID})
@@ -343,12 +358,18 @@ func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "update cannot be cancelled")
 		return
 	}
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
-	}
+	previousStatus := s.status
+	previousCancel := s.cancel
 	s.status = withSourceInfo(control.AgentStatus{ProtocolVersion: control.AgentProtocolVersion, Available: true, StagedUpdate: true, State: "idle", Source: s.source, FinishedAt: time.Now().UTC().Format(time.RFC3339)}, s.source)
-	s.persistStatusLocked()
+	if err := s.persistStatusLocked(); err != nil {
+		s.status = previousStatus
+		writeError(w, http.StatusInternalServerError, "could not persist updater status")
+		return
+	}
+	s.cancel = nil
+	if previousCancel != nil {
+		previousCancel()
+	}
 	writeJSON(w, http.StatusOK, s.status)
 }
 
@@ -400,14 +421,21 @@ func (s *Service) startApply(w http.ResponseWriter, request ApplyRequest, requir
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
-	s.cancel = cancel
+	previousStatus := s.status
 	s.status = control.AgentStatus{
 		ProtocolVersion: control.AgentProtocolVersion,
 		Available:       true, StagedUpdate: true, State: "queued", JobID: jobID,
 		CurrentVersion: request.CurrentVersion, TargetVersion: request.TargetVersion, Source: request.Source,
 		BackupPath: request.BackupPath, StartedAt: now,
 	}
-	s.persistStatusLocked()
+	if err := s.persistStatusLocked(); err != nil {
+		s.status = previousStatus
+		s.mu.Unlock()
+		cancel()
+		writeError(w, http.StatusInternalServerError, "could not persist updater status")
+		return
+	}
+	s.cancel = cancel
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusAccepted, control.ApplyResponse{JobID: jobID})
@@ -470,7 +498,9 @@ func (s *Service) run(ctx context.Context, jobID string, request ApplyRequest) {
 		s.updateState(jobID, state, "", false)
 	})
 	if err == nil {
-		s.updateState(jobID, "succeeded", "", true)
+		if err := s.updateState(jobID, "succeeded", "", true); err != nil {
+			return
+		}
 		if host, ok := s.applier.(hostBinaryUpdater); ok {
 			go func() {
 				time.Sleep(100 * time.Millisecond)
@@ -494,23 +524,28 @@ func terminalUpdateState(state string) bool {
 		return false
 	}
 }
-func (s *Service) updateState(jobID, state, message string, finished bool) {
+func (s *Service) updateState(jobID, state, message string, finished bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.status.JobID != jobID {
-		return
+		return nil
 	}
 	// A late worker callback after timeout/cancel must not resurrect a job
 	// from a terminal state or move it back to an in-progress phase.
 	if terminalUpdateState(s.status.State) {
-		return
+		return nil
 	}
+	previous := s.status
 	s.status.State = state
 	s.status.Error = message
 	if finished {
 		s.status.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	}
-	s.persistStatusLocked()
+	if err := s.persistStatusLocked(); err != nil {
+		s.status = previous
+		return err
+	}
+	return nil
 }
 
 func validateApplyRequest(request ApplyRequest) error {
@@ -543,7 +578,7 @@ func validatePrepareRequest(request control.PrepareRequest) error {
 
 func isActiveState(state string) bool {
 	switch state {
-	case "queued", "preparing", "pulling", "host_binary", "recreating", "checking", "rolling_back":
+	case "queued", "preparing", "pulling", "host_binary", "recreating", "checking", "rolling_back", "interrupted", "unknown":
 		return true
 	default:
 		return false
@@ -575,10 +610,16 @@ func (s *Service) loadStatus() {
 	}
 	data, err := os.ReadFile(s.config.StatusFile)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			s.status.State = "unknown"
+			s.status.Error = "updater status could not be read"
+		}
 		return
 	}
 	var status control.AgentStatus
 	if json.Unmarshal(data, &status) != nil {
+		s.status.State = "unknown"
+		s.status.Error = "updater status is invalid"
 		return
 	}
 	status.ProtocolVersion = control.AgentProtocolVersion
@@ -586,24 +627,30 @@ func (s *Service) loadStatus() {
 	status.StagedUpdate = true
 	if isActiveState(status.State) {
 		status.State = "failed"
+		if status.BackupPath != "" {
+			status.State = "interrupted"
+		}
 		status.Error = "updater restarted during an active operation"
 		status.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	}
 	s.status = status
 }
 
-func (s *Service) persistStatusLocked() {
+func (s *Service) persistStatusLocked() error {
 	if strings.TrimSpace(s.config.StatusFile) == "" {
-		return
+		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(s.config.StatusFile), 0o700); err != nil {
-		return
+		return fmt.Errorf("create updater status directory: %w", err)
 	}
 	data, err := json.MarshalIndent(s.status, "", "  ")
 	if err != nil {
-		return
+		return fmt.Errorf("encode updater status: %w", err)
 	}
-	_ = writeEnvFileAtomic(s.config.StatusFile, 0o600, append(data, '\n'))
+	if err := writeEnvFileAtomic(s.config.StatusFile, 0o600, append(data, '\n')); err != nil {
+		return fmt.Errorf("write updater status: %w", err)
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

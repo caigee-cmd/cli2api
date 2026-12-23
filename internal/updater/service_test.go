@@ -3,9 +3,13 @@ package updater
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,6 +66,21 @@ func TestServiceRejectsNonLoopbackTCP(t *testing.T) {
 type stagedApplier struct {
 	prepareCalled chan struct{}
 	applyCalled   chan struct{}
+}
+
+type countedStagedApplier struct {
+	prepareCalls atomic.Int32
+	applyCalls   atomic.Int32
+}
+
+func (a *countedStagedApplier) Prepare(context.Context, string, control.PrepareRequest, func(string)) error {
+	a.prepareCalls.Add(1)
+	return nil
+}
+
+func (a *countedStagedApplier) Apply(context.Context, string, ApplyRequest, func(string)) (bool, error) {
+	a.applyCalls.Add(1)
+	return false, nil
 }
 
 func (a *stagedApplier) Prepare(context.Context, string, control.PrepareRequest, func(string)) error {
@@ -202,5 +221,75 @@ func TestRunPrepareCannotBecomeReadyAfterDeadline(t *testing.T) {
 	service.mu.Unlock()
 	if status.State != "failed" || !strings.Contains(strings.ToLower(status.Error), "timed out") {
 		t.Fatalf("status after nil prepare timeout = %+v", status)
+	}
+}
+
+func TestServiceRejectsApplyAndPrepareWhenStatusCannotBePersisted(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "not-a-directory")
+	if err := os.WriteFile(blocker, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	applier := &countedStagedApplier{}
+	service := NewService(Config{StatusFile: filepath.Join(blocker, "status.json")}, applier)
+
+	prepareBody := []byte(`{"current_version":"v0.2.1","target_version":"v0.2.2"}`)
+	prepare := httptest.NewRecorder()
+	service.Handler().ServeHTTP(prepare, httptest.NewRequest(http.MethodPost, "/v1/prepare", bytes.NewReader(prepareBody)))
+	if prepare.Code != http.StatusInternalServerError {
+		t.Fatalf("prepare status = %d body=%s, want persistence error", prepare.Code, prepare.Body.String())
+	}
+	if got := applier.prepareCalls.Load(); got != 0 {
+		t.Fatalf("prepare started %d times after persistence failure", got)
+	}
+
+	applyBody := []byte(`{"current_version":"v0.2.1","target_version":"v0.2.2","backup_path":"/data/backups/qoder-20260824T010203.000000000Z.db"}`)
+	apply := httptest.NewRecorder()
+	service.Handler().ServeHTTP(apply, httptest.NewRequest(http.MethodPost, "/v1/update", bytes.NewReader(applyBody)))
+	if apply.Code != http.StatusInternalServerError {
+		t.Fatalf("update status = %d body=%s, want persistence error", apply.Code, apply.Body.String())
+	}
+	if got := applier.applyCalls.Load(); got != 0 {
+		t.Fatalf("apply started %d times after persistence failure", got)
+	}
+
+	service.mu.Lock()
+	service.status = control.AgentStatus{
+		ProtocolVersion: control.AgentProtocolVersion, Available: true, StagedUpdate: true,
+		State: "ready_to_apply", JobID: "prepared-job", CurrentVersion: "v0.2.1", TargetVersion: "v0.2.2",
+	}
+	service.mu.Unlock()
+	preparedApply := httptest.NewRecorder()
+	service.Handler().ServeHTTP(preparedApply, httptest.NewRequest(http.MethodPost, "/v1/apply", bytes.NewReader(applyBody)))
+	if preparedApply.Code != http.StatusInternalServerError {
+		t.Fatalf("prepared apply status = %d body=%s, want persistence error", preparedApply.Code, preparedApply.Body.String())
+	}
+	if got := applier.applyCalls.Load(); got != 0 {
+		t.Fatalf("prepared apply started %d times after persistence failure", got)
+	}
+}
+
+func TestServiceRestoresInterruptedDurableApplyAsFailClosed(t *testing.T) {
+	statusFile := filepath.Join(t.TempDir(), "status.json")
+	status := control.AgentStatus{
+		Available: true, State: "recreating", JobID: "host-job", BackupPath: "/data/backups/qoder-20260824T010203.000000000Z.db",
+	}
+	data, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statusFile, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	service := NewService(Config{StatusFile: statusFile}, blockingApplier{})
+	service.mu.Lock()
+	got := service.status
+	service.mu.Unlock()
+	if got.State != "interrupted" || got.JobID != "host-job" || got.BackupPath == "" {
+		t.Fatalf("restarted updater status = %+v", got)
+	}
+	if !isActiveState(got.State) {
+		t.Fatal("interrupted apply must continue to reject new updater jobs")
 	}
 }

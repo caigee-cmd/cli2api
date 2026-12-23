@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 
+	"github.com/caigee-cmd/cli2api/internal/buildinfo"
 	appconsole "github.com/caigee-cmd/cli2api/internal/console"
 	"github.com/caigee-cmd/cli2api/internal/control"
 	appupdate "github.com/caigee-cmd/cli2api/internal/update"
@@ -19,6 +20,13 @@ func (a *App) newUpdateCoordinator(checker appupdate.ReleaseChecker, agent appup
 	}
 	if a.Control != nil && a.Control.Backup != nil {
 		coord.Backup = a.Control.Backup.Snapshot
+	}
+	// Development builds cannot apply managed releases. A versioned container
+	// restores readiness from the host updater before its HTTP server is exposed.
+	if agent != nil {
+		if _, err := appupdate.ParseVersion(buildinfo.Version); err == nil {
+			coord.RestoreStatus(context.Background())
+		}
 	}
 	return coord
 }

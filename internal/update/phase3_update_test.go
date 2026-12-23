@@ -18,8 +18,8 @@ func (f fakeAgent) Apply(context.Context, ApplyRequest) (ApplyResponse, error) {
 }
 
 func TestCoordinatorMonitorSuccessClearsMaintenanceAndRunning(t *testing.T) {
-	coordinator := &Coordinator{Agent: fakeAgent{status: AgentStatus{State: "succeeded", JobID: "agent-job"}}}
-	coordinator.Job = &Job{JobID: "update-job", State: "running"}
+	coordinator := &Coordinator{Agent: fakeAgent{status: AgentStatus{Available: true, State: "succeeded", JobID: "agent-job"}}}
+	coordinator.Job = &Job{JobID: "update-job", AgentJobID: "agent-job", State: "running"}
 	coordinator.Maintenance.Store(true)
 	coordinator.Running.Store(true)
 	coordinator.monitor("update-job", "agent-job")
