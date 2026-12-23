@@ -8,10 +8,12 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 ### English
 
 - Keep updater preparation and apply status visible when a later status-file write fails, and stop unsafe work when its progress cannot be recorded.
+- Keep business traffic blocked during managed updates while allowing the host updater's readiness probe to verify the recreated container, preventing same-version update and rollback deadlocks without accepting writes that a rollback could discard.
 
 ### 中文
 
 - updater 后续状态文件写入失败时会明确显示失败状态，并在进度无法持久化时停止不安全的更新操作。
+- 托管更新期间继续拦截业务流量，仅允许宿主更新器通过就绪探测校验重建后的容器，既避免同版本更新与回滚互锁，也不会接收可能被回滚丢弃的写入。
 
 ## 0.8.19 - 2026-12-22
 
