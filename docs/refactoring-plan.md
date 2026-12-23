@@ -69,6 +69,7 @@ last-updated: 2026-12-23
 | R49 | 健康额度定期复验与签到写入排序 | 配额/签到正确性 | 本地完成 |
 | R50 | 冷目录非阻塞读取与版本竞态围栏 | 目录正确性 | 本地完成 |
 | R51 | quota Windows 与 package 明细优先级 | 配额语义 | 本地完成 |
+| R52 | 聚合目录跟随当前文档成员 | 目录正确性 | 本地完成 |
 
 ---
 
@@ -449,6 +450,13 @@ last-updated: 2026-12-23
 - **方案**：显式记录 provider-neutral 的优先规则。若 Windows 存在，以 provider aggregate windows 为权威；只有无 windows 时才用明确 account-fefo `credits` package 及有效期恢复 quota cooldown，兼容历史空单位。
 - **验证**：`TestQuotaInfoShowsCapacity` 增加窗口正值/过期 package 与窗口耗尽/正值 package 两种冲突样例。
 - **完成标准**：注释、测试和 provider 构造语义一致，不让可选明细阻止有效 aggregate quota，也不让 package 单独推翻耗尽窗口。
+
+## R52 聚合目录跟随当前文档成员（本地完成）
+
+- **问题**：文档驱动的聚合在运行时从当前 pipeline document 收集成员，目录投影却优先使用 SQLite 中的 `Members` 快照。嵌套聚合更新后，快照会过期；纯文档聚合也可能从普通目录中消失。目录还可能把聚合配置的 reasoning level 广告给不支持该 level 的成员。
+- **方案**：有文档时用 `route.CollectPipeline` 解析当前可达成员，只有无文档的旧式聚合才使用持久化 `Members`。无效文档不回退到旧快照；聚合 reasoning 只保留所有已解析成员共同声明的 level。数值 override 保持既有语义。
+- **验证**：`TestMergeAggregationModelsUsesDocumentInsteadOfStaleMembers`、`TestMergeAggregationModelsIncludesDocumentOnlyAggregation`、`TestAggregationKeyModelsUsesDocumentMembersForGrantsAndCapabilities`、`TestAggregationCatalogDoesNotFallBackFromInvalidDocument`、`TestMergeAggregationModelsConstrainsConfiguredReasoningToMembers`；`go test ./...`、`go test -race ./internal/control`、`go vet ./internal/control` 通过。
+- **完成标准**：普通目录、key 目录、成员隐藏和 grant 过滤以同一份当前可达成员为准，reasoning 不超出成员能力交集。
 
 ## 执行顺序建议
 

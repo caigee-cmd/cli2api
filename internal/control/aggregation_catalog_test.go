@@ -95,6 +95,115 @@ func TestAggregationKeyModelsFiltersDocumentMembersByProviderGrant(t *testing.T)
 	}
 }
 
+func TestMergeAggregationModelsUsesDocumentInsteadOfStaleMembers(t *testing.T) {
+	models := []map[string]any{
+		{
+			"id": "document-member", "provider": "qoder",
+			"catalog_context_length": 200000, "max_output_tokens": 64000,
+		},
+		{
+			"id": "stale-member", "provider": "workbuddy",
+			"catalog_context_length": 128000, "max_output_tokens": 32000,
+		},
+	}
+	list := aggregationCatalogLister{
+		{
+			ID: "nested", Name: "Nested", Enabled: true,
+			Document: `{"version":1,"steps":[{"id":"m","kind":"member","provider":"qoder","model":"document-member"}]}`,
+		},
+		{
+			ID: "logical-document", Name: "Logical document", Enabled: true,
+			Document: `{"version":1,"steps":[{"id":"g","kind":"group","aggregation_id":"nested"}]}`,
+			Members:  []accounts.AggregationMember{{Provider: "workbuddy", Model: "stale-member"}},
+		},
+	}
+
+	got := MergeAggregationModels(context.Background(), list, models)
+	entry := aggregationTestEntry(got, "logical-document")
+	if entry == nil {
+		t.Fatalf("document-backed aggregation missing: %#v", got)
+	}
+	if aggregationTestEntry(got, "document-member") != nil {
+		t.Fatalf("document member was not hidden: %#v", got)
+	}
+	if aggregationTestEntry(got, "stale-member") == nil {
+		t.Fatalf("stale snapshot member was hidden: %#v", got)
+	}
+	if entry["aggregation_members"] != 1 || entry["catalog_context_length"] != 200000 {
+		t.Fatalf("aggregation metadata came from stale members: %#v", entry)
+	}
+}
+
+func TestMergeAggregationModelsIncludesDocumentOnlyAggregation(t *testing.T) {
+	models := []map[string]any{{
+		"id": "document-member", "provider": "qoder", "catalog_context_length": 200000,
+	}}
+	list := aggregationCatalogLister{{
+		ID: "logical-document", Name: "Logical document", Enabled: true,
+		Document: `{"version":1,"steps":[{"id":"m","kind":"member","provider":"qoder","model":"document-member"}]}`,
+	}}
+
+	got := MergeAggregationModels(context.Background(), list, models)
+	entry := aggregationTestEntry(got, "logical-document")
+	if entry == nil || entry["aggregation_members"] != 1 {
+		t.Fatalf("document-only aggregation missing or miscounted: %#v", got)
+	}
+	if aggregationTestEntry(got, "document-member") != nil {
+		t.Fatalf("document member was not hidden: %#v", got)
+	}
+}
+
+func TestAggregationKeyModelsUsesDocumentMembersForGrantsAndCapabilities(t *testing.T) {
+	models := []map[string]any{
+		{
+			"id": "document-member", "provider": "qoder", "regions": []string{"global"},
+			"catalog_context_length": 200000,
+		},
+		{
+			"id": "stale-member", "provider": "workbuddy", "regions": []string{"cn"},
+			"catalog_context_length": 128000,
+		},
+	}
+	list := aggregationCatalogLister{
+		{
+			ID: "nested", Name: "Nested", Enabled: true,
+			Document: `{"version":1,"steps":[{"id":"m","kind":"member","provider":"qoder","region":"global","model":"document-member"}]}`,
+		},
+		{
+			ID: "logical-document", Name: "Logical document", Enabled: true,
+			Document: `{"version":1,"steps":[{"id":"g","kind":"group","aggregation_id":"nested"}]}`,
+			Members:  []accounts.AggregationMember{{Provider: "workbuddy", Region: "cn", Model: "stale-member"}},
+		},
+	}
+
+	got := AggregationKeyModels(context.Background(), list, models, []string{"qoder:global"})
+	entry := aggregationTestEntry(got, "logical-document")
+	if entry == nil {
+		t.Fatalf("document member grant was not honored: %#v", got)
+	}
+	if entry["aggregation_members"] != 1 || entry["catalog_context_length"] != 200000 {
+		t.Fatalf("aggregation metadata came from stale members: %#v", entry)
+	}
+}
+
+func TestAggregationCatalogDoesNotFallBackFromInvalidDocument(t *testing.T) {
+	models := []map[string]any{{"id": "member-a", "provider": "qoder"}}
+	list := aggregationCatalogLister{{
+		ID: "logical", Name: "Logical", Enabled: true,
+		Document: "{invalid",
+		Members:  []accounts.AggregationMember{{Provider: "qoder", Model: "member-a"}},
+	}}
+
+	merged := MergeAggregationModels(context.Background(), list, models)
+	if len(merged) != 1 || merged[0]["id"] != "member-a" {
+		t.Fatalf("invalid document fell back to persisted members: %#v", merged)
+	}
+	keyModels := AggregationKeyModels(context.Background(), list, models, nil)
+	if len(keyModels) != 0 {
+		t.Fatalf("invalid document was exposed as a logical model: %#v", keyModels)
+	}
+}
+
 func TestAggregationKeyModelsAppliesProviderGrantsWithoutCatalog(t *testing.T) {
 	list := aggregationCatalogLister{
 		{
@@ -245,6 +354,39 @@ func TestMergeAggregationModelsAppliesConfiguredOverrides(t *testing.T) {
 	}
 	if entry["reasoning_default"] != "high" || entry["reasoning_effort"] != "high" {
 		t.Fatalf("default effort = %#v", entry["reasoning_default"])
+	}
+}
+
+func TestMergeAggregationModelsConstrainsConfiguredReasoningToMembers(t *testing.T) {
+	models := []map[string]any{
+		{
+			"id": "model-a", "provider": "qoder",
+			"reasoning_options": []string{"low", "high"}, "reasoning_default": "low",
+		},
+		{
+			"id": "model-b", "provider": "workbuddy",
+			"reasoning_options": []string{"high", "max"}, "reasoning_default": "high",
+		},
+	}
+	list := aggregationCatalogLister{{
+		ID: "pool", Name: "Pool", Enabled: true,
+		ReasoningOptions: []string{"low", "high", "max"}, ReasoningEffort: "low",
+		Members: []accounts.AggregationMember{
+			{Provider: "qoder", Model: "model-a"},
+			{Provider: "workbuddy", Model: "model-b"},
+		},
+	}}
+
+	entry := aggregationTestEntry(MergeAggregationModels(context.Background(), list, models), "pool")
+	if entry == nil {
+		t.Fatal("missing aggregation entry")
+	}
+	options, _ := entry["reasoning_options"].([]string)
+	if len(options) != 1 || options[0] != "high" {
+		t.Fatalf("reasoning options must stay within member intersection: %#v", entry["reasoning_options"])
+	}
+	if _, ok := entry["reasoning_default"]; ok {
+		t.Fatalf("unsupported configured default was advertised: %#v", entry["reasoning_default"])
 	}
 }
 

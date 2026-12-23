@@ -487,6 +487,12 @@ Quota 恢复曾用“每个 package 都是有效 account-fefo credits”描述�
 
 验证：`TestQuotaInfoShowsCapacity` 覆盖有效窗口/包、冲突明细、仅包、过期包、未知 scope 和非 credits 单位。该优先关系来自当前 adapter 构造代码；生产上游若在会员余额与明细余额冲突时具有不同实时语义，仍需脱敏真实 payload 验证。
 
+### 2.62 聚合目录成员快照可能落后于当前文档（目录正确性，已修复）
+
+运行时按聚合 document 编译当前可达成员，目录投影此前却在 `Members` 非空时优先使用数据库快照。嵌套聚合更新后，外层快照可能仍指向旧成员，导致普通目录隐藏错误模型、聚合能力来自错误成员，API key 的 provider grant 也可能漏掉文档实际可达的成员。现在 document 非空时统一调用 `route.CollectPipeline`，只有 document 为空的旧式聚合读取持久化 `Members`；文档解析失败时不回退到过期快照。聚合 reasoning options 只保留所有已解析成员共同支持的等级，数值 override 维持现有契约。
+
+验证：`TestMergeAggregationModelsUsesDocumentInsteadOfStaleMembers` 覆盖嵌套文档与外层快照冲突，另有 document-only、API key grant、无效文档和 reasoning 交集测试；`go test ./...`、`go test -race ./internal/control`、`go vet ./internal/control` 通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

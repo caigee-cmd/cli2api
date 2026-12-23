@@ -75,13 +75,18 @@ func MergeAggregationModels(ctx context.Context, lister AggregationLister, model
 	}
 
 	index := aggregationCatalogIndex(models)
+	aggCatalog := aggregationCatalogByID(aggs)
 	hidden := map[string]bool{}
 	entries := make([]map[string]any, 0, len(aggs))
 	for _, agg := range aggs {
-		if !agg.Enabled || len(agg.Members) == 0 {
+		if !agg.Enabled {
 			continue
 		}
-		members := resolveAggregationCatalogMembers(agg, index)
+		routingMembers, ok := aggregationRoutingMembers(agg, aggCatalog)
+		if !ok || len(routingMembers) == 0 {
+			continue
+		}
+		members := resolveAggregationCatalogMembers(routingMembers, index)
 		if len(members) == 0 {
 			// Every member is filtered out by the caller's provider policy. Do
 			// not advertise a logical ID that cannot route to any real model.
@@ -90,7 +95,7 @@ func MergeAggregationModels(ctx context.Context, lister AggregationLister, model
 		for _, member := range members {
 			hidden[member.id] = true
 		}
-		entries = append(entries, buildAggregationEntry(agg, members))
+		entries = append(entries, buildAggregationEntry(agg, members, len(routingMembers)))
 	}
 	if len(entries) == 0 && len(hidden) == 0 {
 		return models
@@ -133,26 +138,27 @@ func AggregationKeyModels(ctx context.Context, lister AggregationLister, models 
 		return []map[string]any{}
 	}
 	index := aggregationCatalogIndex(models)
-	aggCatalog := make(map[string]accounts.Aggregation, len(aggs))
-	for _, agg := range aggs {
-		aggCatalog[agg.ID] = agg
-	}
+	aggCatalog := aggregationCatalogByID(aggs)
 	ignoreGrants := len(allowedGrants) == 0 || accounts.IsAggregationOnly(allowedGrants)
 	out := make([]map[string]any, 0, len(aggs))
 	seen := make(map[string]bool, len(aggs))
 	for _, agg := range aggs {
-		if !agg.Enabled || (len(agg.Members) == 0 && strings.TrimSpace(agg.Document) == "") {
+		if !agg.Enabled {
 			continue
 		}
-		if !ignoreGrants && !aggregationHasGrantedMember(agg, allowedGrants, aggCatalog) {
+		routingMembers, ok := aggregationRoutingMembers(agg, aggCatalog)
+		if !ok || len(routingMembers) == 0 {
+			continue
+		}
+		if !ignoreGrants && !aggregationMembersHaveGrant(routingMembers, allowedGrants) {
 			continue
 		}
 		if strings.TrimSpace(agg.ID) == "" || seen[agg.ID] {
 			continue
 		}
 		seen[agg.ID] = true
-		members := resolveAggregationCatalogMembers(agg, index)
-		out = append(out, buildAggregationEntry(agg, members))
+		members := resolveAggregationCatalogMembers(routingMembers, index)
+		out = append(out, buildAggregationEntry(agg, members, len(routingMembers)))
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		left, _ := out[i]["id"].(string)
@@ -162,17 +168,30 @@ func AggregationKeyModels(ctx context.Context, lister AggregationLister, models 
 	return out
 }
 
-func aggregationHasGrantedMember(agg accounts.Aggregation, allowedGrants []string, catalog map[string]accounts.Aggregation) bool {
-	members := agg.Members
-	// Persisted member rows are normally present, but document-only rows are
-	// valid and must still be filtered by provider grants. CollectPipeline is
-	// the same parser used by the live request path, so the catalog view and
-	// routing view cannot disagree about reachable members.
-	if len(members) == 0 && strings.TrimSpace(agg.Document) != "" {
-		if _, parsed, err := route.CollectPipeline(agg.ID, agg.Document, catalog); err == nil {
-			members = parsed
-		}
+func aggregationCatalogByID(aggs []accounts.Aggregation) map[string]accounts.Aggregation {
+	catalog := make(map[string]accounts.Aggregation, len(aggs))
+	for _, agg := range aggs {
+		catalog[agg.ID] = agg
 	}
+	return catalog
+}
+
+// aggregationRoutingMembers returns the concrete members the live route can
+// reach. A document is authoritative when present because nested aggregations
+// can change after the outer row was saved, leaving its persisted member list
+// stale. Invalid documents cannot fall back to that stale snapshot.
+func aggregationRoutingMembers(agg accounts.Aggregation, catalog map[string]accounts.Aggregation) ([]accounts.AggregationMember, bool) {
+	if strings.TrimSpace(agg.Document) == "" {
+		return agg.Members, true
+	}
+	_, members, err := route.CollectPipeline(agg.ID, agg.Document, catalog)
+	if err != nil {
+		return nil, false
+	}
+	return members, true
+}
+
+func aggregationMembersHaveGrant(members []accounts.AggregationMember, allowedGrants []string) bool {
 	for _, member := range members {
 		provider := accounts.NormalizeProviderFamily(member.Provider)
 		if raw := strings.ToLower(strings.TrimSpace(member.Provider)); raw == "" {
@@ -212,9 +231,9 @@ func aggregationCatalogKey(provider, modelKey string) string {
 	return provider + "\x00" + modelKey
 }
 
-func resolveAggregationCatalogMembers(agg accounts.Aggregation, index map[string][]map[string]any) []aggregationCatalogMember {
-	resolved := make([]aggregationCatalogMember, 0, len(agg.Members))
-	for _, member := range agg.Members {
+func resolveAggregationCatalogMembers(members []accounts.AggregationMember, index map[string][]map[string]any) []aggregationCatalogMember {
+	resolved := make([]aggregationCatalogMember, 0, len(members))
+	for _, member := range members {
 		key := aggregationCatalogKey(member.Provider, modelAllowKey(member.Model))
 		if key == "" {
 			continue
@@ -357,10 +376,27 @@ func reasoningAccepted(options []string, level string) bool {
 	return false
 }
 
-// buildAggregationEntry derives one provider-neutral catalog row. Configured
-// overrides win; otherwise every capability is the conservative intersection
-// computed from the resolved members.
-func buildAggregationEntry(agg accounts.Aggregation, members []aggregationCatalogMember) map[string]any {
+func constrainAggregationReasoningOptions(configured []string, caps aggregationCapabilities) []string {
+	if !caps.hasReasoning || len(caps.reasoning) == 0 {
+		return nil
+	}
+	requested := providers.UniqueReasoningOptions(configured)
+	if len(requested) == 0 {
+		return append([]string(nil), caps.reasoning...)
+	}
+	out := make([]string, 0, len(caps.reasoning))
+	for _, option := range caps.reasoning {
+		if reasoningAccepted(requested, option) {
+			out = append(out, option)
+		}
+	}
+	return out
+}
+
+// buildAggregationEntry derives one provider-neutral catalog row. Numeric
+// overrides retain their configured values. Reasoning options are restricted
+// to the conservative intersection declared by every resolved member.
+func buildAggregationEntry(agg accounts.Aggregation, members []aggregationCatalogMember, configuredMemberCount int) map[string]any {
 	entry := map[string]any{"object": "model"}
 	caps := aggregationCapabilities{}
 	if len(members) > 0 {
@@ -377,7 +413,7 @@ func buildAggregationEntry(agg accounts.Aggregation, members []aggregationCatalo
 	entry["owned_by"] = "aggregation"
 	entry["aggregation"] = true
 	entry["aggregation_strategy"] = string(agg.Strategy)
-	entry["aggregation_members"] = len(agg.Members)
+	entry["aggregation_members"] = configuredMemberCount
 	entry["context_editable"] = false
 
 	window := agg.ContextLength
@@ -404,10 +440,7 @@ func buildAggregationEntry(agg accounts.Aggregation, members []aggregationCatalo
 		entry["prompt_max_tokens"] = caps.promptMax
 	}
 
-	options := providers.UniqueReasoningOptions(agg.ReasoningOptions)
-	if len(options) == 0 && caps.hasReasoning {
-		options = caps.reasoning
-	}
+	options := constrainAggregationReasoningOptions(agg.ReasoningOptions, caps)
 	if len(options) > 0 {
 		entry["reasoning_options"] = options
 	}
