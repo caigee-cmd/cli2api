@@ -7,39 +7,13 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Model catalogs now derive aggregation membership from the active pipeline document, so nested edits cannot leave stale member snapshots hiding or advertising the wrong models. Aggregated reasoning levels are limited to levels supported by every reachable member.
-- Keep restricted `auto` routes within enabled models and preserve provider-native model mappings.
-- Let confirmed free models route through quota-only account cooldowns while keeping paid models blocked.
-- Preserve provider-reported quota snapshots for force-ready accounts and retain explicit-zero Qoder add-on/resource package facts. Use authoritative aggregate windows when supplied and validate live credit packages when they are the provider's quota evidence.
-- Keep check-in status refreshes separate from real claim timestamps, and fail over explicit model-not-found responses to another mapped member.
-- Fail over on explicit upstream SSE errors before committing response headers, and automatically re-probe temporarily unavailable in-process accounts with bounded backoff.
-- Keep sticky capacity escape inside the bound provider and region, and do not spend an attempt when another request wins the last in-flight slot.
-- Use alternate enabled members for restricted `auto` requests when the first member is model-cooled, including a confirmed free member during quota-only cooldown.
-- Do not repeat a scheduled or manual claim after a same-day upstream status sync confirms that check-in already succeeded.
-- Parse complete SSE frames across first-event probing, OpenAI-compatible relays, and native Anthropic relays, preserving multi-line usage, finish reasons, tool calls, and terminal errors while ignoring null error markers.
-- Revalidate healthy quota snapshots every 30 minutes, serialize post-check-in forced credit reads with ordinary quota samples, and prevent a slower read-only check-in status probe from overwriting a completed claim.
-- Keep first-time account catalog reads off the request path, reuse failure backoff for missing catalogs, and stamp catalogs with the client version selected before the upstream call so concurrent version promotions remain visibly stale until refreshed.
-- Decode GB18030/GBK error and catalog envelopes from Chinese relay endpoints before classifying them, so a valid `GROUP_CLOSED` response is no longer misreported as malformed JSON or as an invalid client request.
-- Keep the original bytes when a body is neither UTF-8 nor clean GB18030, preserving the real parse failure instead of a lossy replacement.
-- Update the console dependency lockfile to the patched `es-toolkit` release and rebuild the embedded console assets, clearing the newly reported high-severity template-injection advisory.
+- Treat populated account model catalogs without a refresh timestamp as stale for non-blocking console reads, so they receive background refreshes even when gateway traffic is idle.
+- Stop account failover when TLS certificate verification fails, since another account cannot change the shared trust-store failure.
 
 ### 中文
 
-- 模型目录现在根据当前聚合流程文档解析成员，避免嵌套聚合更新后旧成员快照隐藏或展示错误模型。聚合模型只公布所有可达成员共同支持的推理等级。
-- 受限账号的 `auto` 只从已启用模型中选择，并保留供应商原生模型映射。
-- 已确认免费的模型可以穿过仅额度冷却，付费模型仍保持拦截。
-- force-ready 账号保留上游真实额度快照和 Qoder 附加额度；有聚合额度窗口时以窗口为准，只有以额度包作为证据时才检查有效期和积分单位。
-- 签到状态同步不再伪造实际 claim 时间，明确的模型不存在错误会切换到其他聚合成员。
-- 在提交响应头前识别明确的上游 SSE 错误并尝试故障转移；进程内账号的临时探测失败通过有界退避自动恢复。
-- sticky 容量逃逸保持在绑定的供应商和区域内，请求争抢最后一个并发槽位失败时不消耗重试次数。
-- 受限账号的 `auto` 会跳过模型级冷却的首选成员，额度冷却时也可选用已确认免费的启用成员。
-- 当天的上游签到状态已确认成功后，定时任务和手动入口都不会重复提交 claim。
-- 首事件探测、OpenAI 兼容转发和原生 Anthropic 转发都会按完整 SSE frame 处理，正确保留跨行 usage、结束原因、工具调用和终止错误，同时忽略值为 null 的错误标记。
-- 健康的额度快照每 30 分钟重新核对，签到后的强制积分读取与普通额度采样串行，较慢的只读签到状态同步不能再覆盖已经完成的真实 claim。
-- 账号首次目录读取不再阻塞请求，缺失目录复用失败退避，并按上游请求开始时实际选择的客户端版本打戳，版本提升期间产生的旧目录不会被误标为最新。
-- 在归类中文中转站的错误和目录响应前先解码 GB18030/GBK，避免把合法的 `GROUP_CLOSED` 响应误报成 JSON 格式错误或客户端参数错误。
-- 当响应既不是 UTF-8 也不是干净的 GB18030 时保留原始字节，避免有损替换掩盖真实解析失败。
-- 更新控制台依赖锁文件到已修复的 `es-toolkit` 版本并重新构建内嵌控制台静态资源，清除新报告的高危模板注入公告。
+- 控制台读取时将缺少刷新时间的已有账号模型目录视为过期并安排后台更新，避免网关空闲时目录长期无法刷新。
+- TLS 证书校验失败现在停止账号切换，因为其他账号无法改变共用信任库导致的握手失败。
 
 ## 0.8.19 - 2026-12-22
 
