@@ -180,6 +180,16 @@ func classifyErrorRaw(err error) Classified {
 			Message: err.Error(), Source: CooldownSourceUpstream,
 		}
 	}
+	if providers.IsTLSVerifyError(err) {
+		// Certificate verification is deterministic and shared by every
+		// account. net/http wraps x509 verification errors in *url.Error, so
+		// this check must precede generic transport failover classification.
+		return Classified{
+			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
+			Failover: false, Code: providers.CodeTLSVerifyFailed,
+			Type: "api_error", Message: err.Error(),
+		}
+	}
 	if isTransportFailure(err) {
 		// The request never reached one upstream: a dial, TLS handshake, or
 		// reset failure says nothing about that account's credential, quota,
@@ -192,15 +202,6 @@ func classifyErrorRaw(err error) Classified {
 			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
 			Failover: true, Cooldown: 0, Code: "upstream_unreachable", Type: "api_error",
 			Message: err.Error(),
-		}
-	}
-	if providers.IsTLSVerifyError(err) {
-		// Certificate verification is deterministic and shared by every
-		// account: no failover, no cooldown, surface the hint as-is.
-		return Classified{
-			Kind: accounts.KindUnavailable, Status: http.StatusBadGateway,
-			Failover: false, Code: providers.CodeTLSVerifyFailed,
-			Type: "api_error", Message: err.Error(),
 		}
 	}
 	var providerErr *providers.Error

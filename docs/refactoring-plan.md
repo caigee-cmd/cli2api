@@ -72,6 +72,7 @@ last-updated: 2026-12-23
 | R52 | 聚合目录跟随当前文档成员 | 目录正确性 | 本地完成 |
 | R53 | 固定版本刷新同步 release target SHA | 发布正确性 | 部署完成 |
 | R54 | 无刷新时间的旧目录由控制台触发填充 | 目录新鲜度 | 本地完成 |
+| R55 | 真实 TLS 证书错误不跨账号重试 | 路由正确性 | 本地完成 |
 
 ---
 
@@ -473,6 +474,13 @@ last-updated: 2026-12-23
 - **方案**：在 TTL 有效时把零时间戳视为过期快照，通过既有非阻塞 coalesced fill 和失败退避刷新，保留现有模型投影供当前读取立即返回。
 - **验证**：`TestCatalogAccountGetSchedulesPopulatedLegacyL0WithoutTimestamp` 覆盖实际账户目录读取、回调目标、非强制模式与立即返回；更新 `TestCatalogLazyPoolGetDoesNotBlockOnMissingL0` 的 fresh fixture 使用真实时间戳；`go test ./internal/control` 通过。
 - **完成标准**：legacy catalog freshness 未知时，console read 触发有界后台刷新且不等待上游响应。
+
+## R55 真实 TLS 证书错误不跨账号重试（本地完成）
+
+- **问题**：`net/http` 把 x509 trust/hostname verification error 包装为 `*url.Error`。分类器先命中通用 transport 分支，错误会被标成可切换账号的 `upstream_unreachable`，尽管所有账号共享同一个系统信任库。
+- **方案**：先识别 `providers.IsTLSVerifyError` 并返回 terminal `tls_verify_failed`，再处理可 failover 的一般 transport error。
+- **验证**：`TestClassifyErrorRealHTTPX509VerifyIsTerminal` 使用真实 `httptest.NewTLSServer` 证书错误；`TestChatNonStreamTLSVerifyTriesOnlyOneAccount` 断言只记一次 attempt、不访问第二账号；`go test ./internal/executor` 通过。
+- **完成标准**：证书校验错误明确停止 failover，临时 dial/reset/handshake transport error 仍保持无冷却 failover。
 
 ## 执行顺序建议
 

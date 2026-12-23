@@ -505,6 +505,12 @@ Quota 恢复曾用“每个 package 都是有效 account-fefo credits”描述�
 
 验证：`TestCatalogAccountGetSchedulesPopulatedLegacyL0WithoutTimestamp` 覆盖控制台账户目录正常入口并确认回调非强制；`TestCatalogLazyPoolGetDoesNotBlockOnMissingL0` 将 ready fixture 显式设为新鲜；`go test ./internal/control` 通过。
 
+### 2.65 TLS 证书校验失败被包装成可重试传输错误（路由正确性，已修复）
+
+`net/http` 将 x509 证书校验失败放进 `*url.Error`；原分类顺序先命中通用传输故障分支，误报 `upstream_unreachable` 并轮询其他账号。证书信任或主机名校验失败由本机共享信任库决定，换账号不能修复。现在先识别 TLS verify error，返回 `tls_verify_failed` 且不 failover；其他连接重置和握手超时仍可跨账号尝试。
+
+验证：`TestClassifyErrorRealHTTPX509VerifyIsTerminal` 覆盖 `http.Client` 返回的真实 `*url.Error`，`TestChatNonStreamTLSVerifyTriesOnlyOneAccount` 覆盖 executor 只记录一次 attempt；`go test ./internal/executor` 通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
