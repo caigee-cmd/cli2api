@@ -390,7 +390,7 @@ jobs:
           # The body marker is the updater's atomic signal. Do not write it
           # until the image, assets, checksum manifest, and both architecture
           # manifests have been verified above.
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --draft=false --latest
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --notes-file release-notes.md --draft=false --latest
           body="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body')"
           if ! grep -Fq "<!-- cli2api-build-sha: $RELEASE_SHA -->" <<< "$body"; then
             echo "$RELEASE_TAG body is missing the expected build marker" >&2

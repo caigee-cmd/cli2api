@@ -70,6 +70,7 @@ last-updated: 2026-12-23
 | R50 | 冷目录非阻塞读取与版本竞态围栏 | 目录正确性 | 本地完成 |
 | R51 | quota Windows 与 package 明细优先级 | 配额语义 | 本地完成 |
 | R52 | 聚合目录跟随当前文档成员 | 目录正确性 | 本地完成 |
+| R53 | 固定版本刷新同步 release target SHA | 发布正确性 | 部署完成 |
 
 ---
 
@@ -457,6 +458,13 @@ last-updated: 2026-12-23
 - **方案**：有文档时用 `route.CollectPipeline` 解析当前可达成员，只有无文档的旧式聚合才使用持久化 `Members`。无效文档不回退到旧快照；聚合 reasoning 只保留所有已解析成员共同声明的 level。数值 override 保持既有语义。
 - **验证**：`TestMergeAggregationModelsUsesDocumentInsteadOfStaleMembers`、`TestMergeAggregationModelsIncludesDocumentOnlyAggregation`、`TestAggregationKeyModelsUsesDocumentMembersForGrantsAndCapabilities`、`TestAggregationCatalogDoesNotFallBackFromInvalidDocument`、`TestMergeAggregationModelsConstrainsConfiguredReasoningToMembers`；`go test ./...`、`go test -race ./internal/control`、`go vet ./internal/control` 通过。
 - **完成标准**：普通目录、key 目录、成员隐藏和 grant 过滤以同一份当前可达成员为准，reasoning 不超出成员能力交集。
+
+## R53 固定版本刷新同步 release target SHA（部署完成）
+
+- **问题**：固定版本 refresh 会移动 release tag 并更新 body build marker，但 GitHub Release `targetCommitish` 仍保留旧 commit。
+- **方案**：每次 `gh release edit` 同时设置 `--target "$RELEASE_SHA"`；build time 由 prepare job 生成一次并供 updater assets、容器和 release notes 共用。
+- **验证**：`v0.8.20` refresh run `51268218992` 成功，release tag 与 target metadata 指向同一 SHA，build SHA/time marker 与本次 main commit 对齐。
+- **完成标准**：tag、GitHub Release metadata、updater build marker 与容器 build info 指向同一次构建。
 
 ## 执行顺序建议
 

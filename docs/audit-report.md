@@ -493,6 +493,12 @@ Quota 恢复曾用“每个 package 都是有效 account-fefo credits”描述�
 
 验证：`TestMergeAggregationModelsUsesDocumentInsteadOfStaleMembers` 覆盖嵌套文档与外层快照冲突，另有 document-only、API key grant、无效文档和 reasoning 交集测试；`go test ./...`、`go test -race ./internal/control`、`go vet ./internal/control` 通过。
 
+### 2.63 固定版本刷新后 release target metadata 未同步（发布正确性，已修复）
+
+`v0.8.20` refresh 已移动 tag 并写入新的 build SHA/time marker，但 GitHub Release 的 `targetCommitish` 仍指向旧 commit。updater 以 release body marker 为更新信号，因此不会破坏这次刷新；release metadata 仍应与 tag 对齐。已将 `v0.8.20` 的 target 更新到本次 `main` commit，并调整 workflow 在每次发布时把同一 SHA 传给 `gh release edit --target`。
+
+验证：release workflow `51268218992` 完成成功；release tag、build SHA marker 和 `targetCommitish` 均指向 `6a0c258a`，7 个 updater 资产已上传，build-time marker 为有效 UTC RFC3339 时间。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
