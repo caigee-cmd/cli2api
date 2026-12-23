@@ -24,6 +24,22 @@ type nativeResponsesFake struct {
 	err   error
 }
 
+type nativeResponsesScriptFake struct {
+	calls     atomic.Int32
+	failCalls int32
+}
+
+func (f *nativeResponsesScriptFake) ResponsesStream(_ context.Context, _ string, _ *translate.NativeResponsesRequest, _ providers.RequestOptions) (*http.Response, providers.ResolvedChat, error) {
+	if f.calls.Add(1) <= f.failCalls {
+		return nil, providers.ResolvedChat{}, &providers.Error{Status: http.StatusTooManyRequests, Message: "rate limit"}
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n")),
+	}, providers.ResolvedChat{}, nil
+}
+
 func (f *nativeResponsesFake) ResponsesStream(_ context.Context, _ string, _ *translate.NativeResponsesRequest, _ providers.RequestOptions) (*http.Response, providers.ResolvedChat, error) {
 	f.calls.Add(1)
 	if f.err != nil {
@@ -83,15 +99,105 @@ func priorityNativeTestPool() *Pool {
 }
 
 func newNativeTestRequest(t *testing.T) (*translate.NativeResponsesRequest, translate.ChatRequest) {
+	return newNativeTestRequestForModel(t, "deepseek-v4.1-flash")
+}
+
+func newNativeTestRequestForModel(t *testing.T, model string) (*translate.NativeResponsesRequest, translate.ChatRequest) {
 	t.Helper()
-	native, err := translate.ParseNativeResponses([]byte(`{"model":"deepseek-v4.1-flash","input":"hi"}`))
+	native, err := translate.ParseNativeResponses([]byte(`{"model":"` + model + `","input":"hi"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return native, translate.ChatRequest{
-		Model:    "deepseek-v4.1-flash",
+		Model:    model,
 		Stream:   true,
 		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}
+}
+
+func TestNativeResponsesRequiredHonorsAggregateFallbackAndAttemptLimits(t *testing.T) {
+	tests := []struct {
+		name          string
+		allowFallback bool
+		maxAttempts   int
+		members       []accounts.AggregationMember
+		models        []string
+		wantAttempts  int
+	}{
+		{
+			name:          "fallbacks disabled",
+			allowFallback: false,
+			maxAttempts:   7,
+			members: []accounts.AggregationMember{
+				{Provider: "qoder", Model: "member-a", AccountID: "q1", Priority: 0},
+				{Provider: "qoder", Model: "member-b", AccountID: "q2", Priority: 1},
+			},
+			models: []string{"member-a", "member-b"}, wantAttempts: 1,
+		},
+		{
+			name:          "max attempts counts member pairs",
+			allowFallback: true,
+			maxAttempts:   2,
+			members: []accounts.AggregationMember{
+				{Provider: "qoder", Model: "member-a", AccountID: "q1", Priority: 0},
+				{Provider: "qoder", Model: "member-b", AccountID: "q1", Priority: 0},
+				{Provider: "qoder", Model: "member-c", AccountID: "q1", Priority: 0},
+			},
+			models: []string{"member-a", "member-b", "member-c"}, wantAttempts: 2,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			plan := NewAggregatePlan(accounts.Aggregation{
+				ID: "native/" + strings.ReplaceAll(test.name, " ", "-"), Strategy: accounts.AggregationPriority,
+				AllowFallbacks: test.allowFallback, MaxAttempts: test.maxAttempts, Members: test.members,
+			})
+			native, req := newNativeTestRequestForModel(t, plan.ID)
+			pool := NewPool(nil, nil)
+			pool.Upsert(Item{ID: "q1", Provider: "qoder", Region: "global", Runtime: string(providers.RuntimeInProcess), Models: test.models})
+			pool.Upsert(Item{ID: "q2", Provider: "qoder", Region: "global", Runtime: string(providers.RuntimeInProcess), Models: test.models})
+			pool.SetAggregationStrategyOverride(true)
+			fake := &nativeResponsesFake{err: &providers.Error{Status: http.StatusTooManyRequests, Message: "rate limit"}}
+			registry := providers.NewRegistry()
+			registry.Register(providers.Adapter{ID: "qoder", Chat: &chatStreamFake{}, NativeResponses: fake})
+			ex := NewChatExecutor(pool, "")
+			ex.Providers = registry
+			result, err := ex.ChatStreamProxyNativeOnly(WithAggregatePlan(context.Background(), plan), req, native, "", "")
+			if err == nil {
+				t.Fatal("expected every attempted native member to fail")
+			}
+			if got := fake.calls.Load(); got != int32(test.wantAttempts) || result.AttemptCount != test.wantAttempts {
+				t.Fatalf("calls=%d attempts=%d, want %d", got, result.AttemptCount, test.wantAttempts)
+			}
+		})
+	}
+}
+
+func TestNativeResponsesRequiredCanRetryAnotherMemberOnSameAccount(t *testing.T) {
+	plan := NewAggregatePlan(accounts.Aggregation{
+		ID: "native/member-pairs", Strategy: accounts.AggregationPriority, AllowFallbacks: true,
+		Members: []accounts.AggregationMember{
+			{Provider: "qoder", Model: "member-a", AccountID: "q1", Priority: 0},
+			{Provider: "qoder", Model: "member-b", AccountID: "q1", Priority: 0},
+		},
+	})
+	native, req := newNativeTestRequestForModel(t, plan.ID)
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "q1", Provider: "qoder", Region: "global", Runtime: string(providers.RuntimeInProcess), Models: []string{"member-a", "member-b"}})
+	pool.SetAggregationStrategyOverride(true)
+	fake := &nativeResponsesScriptFake{failCalls: 1}
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "qoder", Chat: &chatStreamFake{}, NativeResponses: fake})
+	ex := NewChatExecutor(pool, "")
+	ex.Providers = registry
+
+	result, err := ex.ChatStreamProxyNativeOnly(WithAggregatePlan(context.Background(), plan), req, native, "", "")
+	if err != nil {
+		t.Fatalf("second aggregate member should be attempted: %v", err)
+	}
+	defer drainStream(t, result)
+	if fake.calls.Load() != 2 || result.AttemptCount != 2 {
+		t.Fatalf("calls=%d attempts=%d, want 2", fake.calls.Load(), result.AttemptCount)
 	}
 }
 

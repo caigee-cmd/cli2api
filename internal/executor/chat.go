@@ -1173,7 +1173,7 @@ func probeFrameFailure(eventName, data string) (Classified, bool) {
 	// Treat the weak top-level message signal as an error only when choices do
 	// not already establish that this is a content frame. Strong error markers
 	// above still win when a nonconforming upstream includes both.
-	if !hasChoices && strings.TrimSpace(message) != "" {
+	if !hasChoices && strings.TrimSpace(message) != "" && !strings.EqualFold(strings.TrimSpace(typeName), "message") {
 		return Classify(status, data, "", "", ""), true
 	}
 	return Classified{}, false
@@ -1447,6 +1447,26 @@ func (e ChatExecutor) aggregateAttemptBudget(plan *AggregatePlan, providerFilter
 	return attempts, tierBudget
 }
 
+func (e ChatExecutor) applyAggregateAttemptBudget(loop *routeLoop, publicModel string) {
+	if loop == nil || loop.plan == nil {
+		return
+	}
+	loop.attempts, loop.tierBudget = e.aggregateAttemptBudget(
+		loop.plan, loop.providerFilter, loop.regionFilter, publicModel, loop.allowed, loop.excluded, loop.eligible,
+	)
+	if loop.attempts > maxExhaustiveAttempts {
+		loop.attempts = maxExhaustiveAttempts
+	}
+	if loop.tierBudget > loop.attempts {
+		loop.tierBudget = loop.attempts
+	}
+	if loop.tierBudget > 0 {
+		loop.tierAttempts = make(map[int]int)
+	} else {
+		loop.tierAttempts = nil
+	}
+}
+
 func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter string, req translate.ChatRequest) routeLoop {
 	aggPlan := aggregatePlanFrom(ctx)
 	prefer, providerFilter, regionFilter, routing := e.prepareRouting(ctx, prefer, providerFilter, req, aggPlan)
@@ -1598,10 +1618,7 @@ func (l *routeLoop) tryLazyCatalogRefresh(e ChatExecutor, publicModel string, pi
 // only an exclude/retry signal, never a dispatched upstream attempt.
 func (l *routeLoop) selectNext(e ChatExecutor, publicModel string) (Item, error) {
 	if l.wallClockExpired() {
-		return Item{}, NewExecutionError(Classified{
-			Kind: KindUnavailable, Code: "route_deadline", Message: "route wall-clock budget exhausted",
-			Failover: false,
-		}, nil)
+		return Item{}, NewExecutionError(routeDeadlineClassified(), nil)
 	}
 	item, err := e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan, l.skipAttempted)
 	// A model that appeared upstream after the last catalog snapshot looks
@@ -1653,7 +1670,7 @@ func (l *routeLoop) selectNext(e ChatExecutor, publicModel string) (Item, error)
 				l.regionFilter = regionFilter
 				l.regionPinned = false
 				if l.plan != nil {
-					l.attempts, _ = e.aggregateAttemptBudget(l.plan, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible)
+					e.applyAggregateAttemptBudget(l, publicModel)
 				} else {
 					l.attempts = e.attemptsFor(l.providerFilter, l.regionFilter, publicModel, l.allowed, l.eligible, l.resolver)
 				}
@@ -1802,6 +1819,13 @@ func (l *routeLoop) canFailover(classified Classified) bool {
 
 func (l *routeLoop) wallClockExpired() bool {
 	return l != nil && !l.deadline.IsZero() && time.Now().After(l.deadline)
+}
+
+func routeDeadlineClassified() Classified {
+	return Classified{
+		Kind: accounts.KindUnavailable, Status: http.StatusGatewayTimeout,
+		Code: "route_deadline", Type: "api_error", Message: "route wall-clock budget exhausted",
+	}
 }
 
 // routeWallClockBudget caps the entire failover walk so stacked first-byte
@@ -2055,7 +2079,15 @@ func (e ChatExecutor) attachInFlightRelease(resp *http.Response, requestID, pool
 }
 
 func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) (result ChatResult, returnErr error) {
-	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	requestCtx := ctx
+	routeDeadline := time.Now().Add(e.routeWallClockBudget())
+	routeCtx, cancelRoute := context.WithDeadline(ctx, routeDeadline)
+	defer cancelRoute()
+	loop := e.newRouteLoop(routeCtx, prefer, providerFilter, req)
+	loop.deadline = routeDeadline
 	defer func() { result.Routing = loop.routing.Source }()
 	for loop.index < loop.attempts {
 		item, err := loop.selectNext(e, req.Model)
@@ -2082,7 +2114,7 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 		release := func() { e.releaseInFlight(loop.requestID, poolID) }
 		if isInProcessItem(item) || e.qoderDirect(item) {
 			failedOver := false
-			result, _, err := e.chatInProcessNonStreamAttempt(ctx, item, loop.dispatchRequest(item, req), i, loop.canFailover, &failedOver)
+			result, _, err := e.chatInProcessNonStreamAttempt(routeCtx, requestCtx, item, loop.dispatchRequest(item, req), i, loop.canFailover, &failedOver)
 			if err == nil {
 				result.AttemptCount = i + 1
 				e.observeRouting(&loop.routing, poolID)
@@ -2112,20 +2144,20 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 			return ChatResult{}, err
 		}
 		headerAccount := loop.headerAccount(item, i)
-		httpReq, err := e.newWorkerRequest(ctx, item, payload, headerAccount)
+		httpReq, err := e.newWorkerRequest(routeCtx, item, payload, headerAccount)
 		if err != nil {
 			release()
 			return ChatResult{}, err
 		}
 		started := time.Now()
-		attemptCtx := ctx
+		attemptCtx := routeCtx
 		cancelAttempt := func() {}
 		if e.NonStreamTimeout > 0 {
-			attemptCtx, cancelAttempt = context.WithTimeout(ctx, e.NonStreamTimeout)
+			attemptCtx, cancelAttempt = context.WithTimeout(routeCtx, e.NonStreamTimeout)
 		}
 		httpReq = httpReq.WithContext(attemptCtx)
 		resp, err := e.HTTPClient.Do(httpReq)
-		if err != nil && ctx.Err() == nil && attemptCtx.Err() != nil &&
+		if err != nil && routeCtx.Err() == nil && attemptCtx.Err() != nil &&
 			(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			err = fmt.Errorf("%w: worker did not finish within %s", providers.ErrNonStreamTimeout, e.NonStreamTimeout)
 		}
@@ -2133,6 +2165,16 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 			cancelAttempt()
 			finished := time.Now().UTC()
 			latency := int(finished.Sub(started).Milliseconds())
+			if requestCtx.Err() == nil && errors.Is(routeCtx.Err(), context.DeadlineExceeded) {
+				classified := routeDeadlineClassified()
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code,
+					ErrorMessage: classified.Message, LatencyMs: &latency,
+				})
+				release()
+				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, NewExecutionError(classified, routeCtx.Err())
+			}
 			if requestContextDone(ctx, err) {
 				classified := ClassifyError(err)
 				e.recordAttempt(ctx, accounts.RequestAttempt{
@@ -2174,6 +2216,16 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 		if readErr != nil {
 			finished := time.Now().UTC()
 			latency := int(finished.Sub(started).Milliseconds())
+			if requestCtx.Err() == nil && errors.Is(routeCtx.Err(), context.DeadlineExceeded) {
+				classified := routeDeadlineClassified()
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code,
+					ErrorMessage: classified.Message, LatencyMs: &latency,
+				})
+				release()
+				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, NewExecutionError(classified, routeCtx.Err())
+			}
 			if requestContextDone(ctx, readErr) {
 				classified := ClassifyError(readErr)
 				e.recordAttempt(ctx, accounts.RequestAttempt{
@@ -2288,7 +2340,7 @@ func sanitizeForItem(item Item, req translate.ChatRequest) translate.ChatRequest
 	return req
 }
 
-func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, attemptIndex int, canFailover func(Classified) bool, failedOver *bool) (out ChatResult, class Classified, returnErr error) {
+func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx, requestCtx context.Context, item Item, req translate.ChatRequest, attemptIndex int, canFailover func(Classified) bool, failedOver *bool) (out ChatResult, class Classified, returnErr error) {
 	// A provider adapter is third-party-facing code. A panic there must become
 	// one failed account attempt, not a broken HTTP handler that the client
 	// experiences as a silent hang. The route loop can then fail over to the
@@ -2374,6 +2426,15 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 		logResolvedReasoning(ctx, "chat_non_stream", item, req.Model, outcome.ReasoningLevel)
 	}
 	if err != nil {
+		if requestCtx.Err() == nil && errors.Is(parent.Err(), context.DeadlineExceeded) {
+			classified := routeDeadlineClassified()
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()), RouteModel: req.Model,
+				Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code,
+				ErrorMessage: classified.Message,
+			})
+			return ChatResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, parent.Err())
+		}
 		if requestContextDone(ctx, err) {
 			classified := ClassifyError(err)
 			e.recordAttempt(ctx, accounts.RequestAttempt{
@@ -2998,7 +3059,11 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 	// earlier seat that can serve the request through the chat path.
 	if nativeMode == nativeResponsesRequired {
 		loop.eligible = e.nativeResponsesCapable
-		loop.attempts = e.attemptsFor(loop.providerFilter, loop.regionFilter, req.Model, loop.allowed, loop.eligible, loop.resolver)
+		if loop.plan != nil {
+			e.applyAggregateAttemptBudget(&loop, req.Model)
+		} else {
+			loop.attempts = e.attemptsFor(loop.providerFilter, loop.regionFilter, req.Model, loop.allowed, loop.eligible, loop.resolver)
+		}
 	}
 	defer func() { result.Routing = loop.routing.Source }()
 	startedAll := time.Now()

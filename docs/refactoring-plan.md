@@ -73,6 +73,14 @@ last-updated: 2026-12-23
 | R53 | 固定版本刷新同步 release target SHA | 发布正确性 | 部署完成 |
 | R54 | 无刷新时间的旧目录由控制台触发填充 | 目录新鲜度 | 本地完成 |
 | R55 | 真实 TLS 证书错误不跨账号重试 | 路由正确性 | 本地完成 |
+| R56 | 非流式在途尝试受路由总时限约束 | 路由可靠性 | 本地完成 |
+| R57 | 额度探测不清除探测期间新写入的冷却 | 配额正确性 | 本地完成 |
+| R58 | Native Responses 保留聚合 fallback 预算 | 路由正确性 | 本地完成 |
+| R59 | aggregation-only key 接受 slash logical ID | 兼容性 | 本地完成 |
+| R60 | 目录保留明确声明的 `auto` 模型 | 目录正确性 | 本地完成 |
+| R61 | SSE message heartbeat 不按错误处理 | 协议正确性 | 本地完成 |
+| R62 | 旧签到 URL 可进入控制台重定向 | 兼容性 | 本地完成 |
+| R63 | updater 以 readiness 验证更新结果 | 更新可靠性 | 本地完成 |
 
 ---
 
@@ -342,12 +350,13 @@ last-updated: 2026-12-23
 - **验证**：配置解析、候选排序、空闲门槛、每日预算、在途跳过、单次探测不改冷却等单测；`go test ./...` 与关键包 `-race` 通过。
 - **完成标准**：空闲期能低成本覆盖真实请求链路，同时不会明显消耗积分或干扰调度。
 
-## R36 固定版本生产刷新与 updater 可回滚验收（部署完成）
+## R36 固定版本生产刷新与 updater 可回滚验收（升级部署完成，回滚待验收）
 
 - **问题**：生产升级时镜像 digest 刷新和大资产下载会超过 15 分钟 prepare 窗口；旧 `docker inspect` 只确认镜像 ID，难以确认同标签刷新是否成功。
 - **方案**：每次升级前生成带 SHA-256 与 `PRAGMA integrity_check` 的 SQLite 备份；按 Release checksum manifest 校验宿主 updater；镜像拉取后执行 updater Apply，并保留健康检查失败自动回滚、`same_version_refresh` 和 `allow_downgrade`。
-- **验证**：生产容器 running/healthy，`/health`、`/ready` 返回 200；版本 `v0.8.20`、提交 `b3502d35e14112bd3d4b68d309ad9a646a5284ab`、镜像 ID `sha256:0fa1bab10dd55bcacb15bd0b0176657a7a5f60e0f4e566f32ba8eba079aff2ae`；updater job `de7cb16c13043779` succeeded；V0.8.20 release 7 个资产、tag 指向提交，Compose 与容器环境变量均启用空闲自检。
-- **完成标准**：升级可在长时间网络操作下安全重试，数据库可回滚，容器只保留最新镜像，实际版本与发布资产一致。
+- **验证**：2026-12-23 通过 Codex 内置浏览器读取生产 `/health` 与 `/ready`，均报告 `v0.8.20`、commit `84be412b245834de9df1adf2af1e3ac9b1612354`，ready 为 true。之前记录的成功升级和备份校验仍有效。
+- **状态**：固定版本升级和数据库备份已在 Linux 生产环境验收。公开部署说明中的线上故障回滚验收及 macOS/Windows 宿主验收仍待完成。
+- **完成标准**：升级可在长时间网络操作下安全重试，数据库可回滚，容器只保留最新镜像，实际版本与发布资产一致。成功升级和故障回滚均须分别记录证据。
 
 ## R37 受限账号 `auto` 白名单和原生映射（本地完成）
 
@@ -465,7 +474,7 @@ last-updated: 2026-12-23
 
 - **问题**：固定版本 refresh 会移动 release tag 并更新 body build marker，但 GitHub Release `targetCommitish` 仍保留旧 commit。
 - **方案**：每次 `gh release edit` 同时设置 `--target "$RELEASE_SHA"`；build time 由 prepare job 生成一次并供 updater assets、容器和 release notes 共用。
-- **验证**：`v0.8.20` refresh run `51268218992` 成功，release tag 与 target metadata 指向同一 SHA，build SHA/time marker 与本次 main commit 对齐。
+- **验证**：`v0.8.20` refresh run `51282862565` 成功，release tag、target metadata、build SHA/time marker 均指向 `84be412b245834de9df1adf2af1e3ac9b1612354`，build time 为 `2026-12-23T08:07:19Z`。
 - **完成标准**：tag、GitHub Release metadata、updater build marker 与容器 build info 指向同一次构建。
 
 ## R54 无刷新时间的旧目录由控制台触发填充（本地完成）
@@ -482,14 +491,65 @@ last-updated: 2026-12-23
 - **验证**：`TestClassifyErrorRealHTTPX509VerifyIsTerminal` 使用真实 `httptest.NewTLSServer` 证书错误；`TestChatNonStreamTLSVerifyTriesOnlyOneAccount` 断言只记一次 attempt、不访问第二账号；`go test ./internal/executor` 通过。
 - **完成标准**：证书校验错误明确停止 failover，临时 dial/reset/handshake transport error 仍保持无冷却 failover。
 
-## 执行顺序建议
+## R56 非流式在途尝试受路由总时限约束（本地完成）
 
-1. R11（结构 + 直接性能收益）→ 需要一次跨包改动窗口。
-2. R12（安全入口）→ 可以在 R11 之后独立做。
-3. R15（可观测分段）→ 依赖 schema 追加，独立小 PR。
-4. R14（真实 quota reset 平局打破）→ 已完成；无 reset 信号时保持原行为。
-5. R13 → 前端同步，放在最后。
-6. R16 / R17 → 随时可做，不阻塞其它项。
+- **问题**：route wall-clock 只在选择候选和判断 failover 时读取；最后一个已开始的非流式 provider attempt 仍可等待自己的 15 分钟上限。
+- **方案**：为非流式 route walk 建立整体 deadline，并使 worker 与 in-process attempt 从该 context 派生；route deadline 返回独立 `route_deadline` 分类，不标记账号冷却。保留调用方 cancellation/deadline 的原有语义。
+- **验证**：`TestChatNonStreamRouteDeadlineCancelsAttemptWithoutCoolingAccount` 使用阻塞 in-process adapter，验证 route deadline 取消在途请求且账号时钟不变。
+- **完成标准**：非流式 provider attempt 在剩余路由预算结束时退出，客户端取消仍单独识别；provider 无法响应 context cancellation 属于 adapter 契约缺口。
+
+## R57 额度探测不清除探测期间新写入的冷却（本地完成）
+
+- **问题**：旧的正余额 probe 可在请求路径后来写入额度冷却后清除该冷却，probe gate 只序列化 quota fetch，不覆盖 `MarkClassified`。
+- **方案**：Pool 为 upstream account quota cooldown 维护独立 generation；quota probe 在网络请求前采样，完成后在同一 Pool 锁内核对 generation 并清除。
+- **验证**：`TestPositiveQuotaProbeCannotClearNewerQuotaCooldown` 用 barrier prober 验证旧正样本保留新冷却，后续正样本可以恢复账号。
+- **完成标准**：generation 不一致时不执行冷却清除；gateway 与模型级冷却继续保留原语义。
+
+## R58 Native Responses 保留聚合 fallback 预算（本地完成）
+
+- **问题**：严格 Native Responses 候选过滤后以账号数量重算尝试次数，丢失 `AllowFallbacks=false`、`MaxAttempts` 与同账号多成员预算。
+- **方案**：native-capable 候选过滤后重新使用 AggregatePlan 的 `(account, member)` 预算和 priority-tier 上限。
+- **验证**：`TestNativeResponsesRequiredHonorsAggregateFallbackAndAttemptLimits`、`TestNativeResponsesRequiredCanRetryAnotherMemberOnSameAccount`。
+- **完成标准**：协议能力过滤不改变逻辑模型配置的尝试上限，且同账号可按配置尝试不同成员。
+
+## R59 aggregation-only key 接受 slash logical ID（本地完成）
+
+- **问题**：只接受聚合模型的 key 在聚合 resolver 前处理 provider prefix，逻辑 ID 如 `workbuddy/team-model` 被拒绝或错误当成 provider route。
+- **方案**：aggregation-key 请求先按精确 ID 查聚合 resolver，命中后保留逻辑模型并清除 provider prefix 路由解释。
+- **验证**：`TestPrepareAggregationOnlyKeyAcceptsSlashLogicalID`。
+- **完成标准**：有效 slash-named aggregate ID 可准备 route plan，未命中的 ID 仍返回 `model_not_aggregated`。
+
+## R60 目录保留明确声明的 `auto` 模型（本地完成）
+
+- **问题**：`Pool.MergeCatalog` 无条件过滤 canonical `auto`，即使 provider 明确将其作为 public/native routing declaration。
+- **方案**：根据 `PublicModel` 是否明确声明 `auto` 决定是否保留条目；显示名为 Auto 的普通目录项不改变 `auto` 路由，免费模型列表也不将 `auto` 视为免费具体模型。
+- **验证**：`TestMergeCatalogPreservesOnlyDeclaredAutoModel`。
+- **完成标准**：只保留实际 `PublicModel=auto` 声明，避免 display label 产生错误 alias。
+
+## R61 SSE message heartbeat 不按错误处理（本地完成）
+
+- **问题**：首事件探测将没有 `choices` 但含顶层 `message` 的 `type=message` keepalive 判为上游错误。
+- **方案**：对明确的 `type=message` heartbeat 不启用弱 message-only error heuristic；结构化 error/status/code 仍走强判据。
+- **验证**：`TestProbeFrameFailurePreservesMessageHeartbeat`；保留完整 SSE frame 和多行 data 识别测试。
+- **完成标准**：heartbeat 被原样交给 relay，结构化错误 failover 语义不回退。
+
+## R62 旧签到 URL 可进入控制台重定向（本地完成）
+
+- **问题**：前端 `/checkins` 已重定向至 `/accounts`，但 server SPA allowlist 返回 404。
+- **方案**：在 server shell allowlist 加入旧路径并扩展 shell header 测试。
+- **验证**：`TestConsoleShellIsNoCache` 现在覆盖 `/checkins`。
+- **完成标准**：旧 URL 返回 SPA shell，由前端完成到账号页的重定向。
+
+## R63 updater 以 readiness 验证更新结果（本地完成）
+
+- **问题**：更新器用总是可返回 200 的 `/health` liveness 判断更新成功，未核验 SQLite readiness 或 maintenance 状态。
+- **方案**：默认探测 `/ready` 并要求 `ready=true` 和版本匹配；兼容旧 `--health-url .../health` 参数并规范化为 readiness URL，安装脚本改用 `--readiness-url`。
+- **验证**：`TestExecutorRequiresReadinessAfterLivenessSucceeds`，以及 `go test ./internal/updater ./cmd/updater`。
+- **完成标准**：新旧 launcher 均检查 readiness，未就绪或版本不匹配时进入既有失败回滚流程。
+
+## 历史执行顺序
+
+R11、R12、R13、R14、R15、R16 和 R17 均已合入当前 `main` 并有相应测试或视觉记录。R36 的线上回滚和跨平台宿主验收仍待完成。R56–R63 已在工作树本地验证，CI、提交和发布状态仍待推进。
 
 ## 不在本计划内
 

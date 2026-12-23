@@ -31,6 +31,7 @@ func (m *Manager) fetchProviderQuota(ctx context.Context, accountID string, prob
 		return
 	}
 	defer release()
+	cooldownGeneration := m.pool.AccountQuotaCooldownGeneration(accountID)
 	info, err := prober.Quota(ctx, accountID)
 	if err != nil || info == nil || !quotaInfoHasWindows(info) {
 		// An empty snapshot is "not fetched yet", not a zero balance. Saving it
@@ -42,7 +43,7 @@ func (m *Manager) fetchProviderQuota(ctx context.Context, accountID string, prob
 		m.preserveStoredOverage(ctx, accountID, quota)
 	}
 	m.persistQuota(ctx, accountID, quota)
-	m.clearRecoveredQuotaCooldown(ctx, accountID, info)
+	m.clearRecoveredQuotaCooldown(accountID, info, cooldownGeneration)
 }
 
 // fetchProviderQuotaErr is fetchProviderQuota but surfaces a genuine
@@ -68,6 +69,7 @@ func (m *Manager) fetchProviderQuotaSnapshot(ctx context.Context, accountID stri
 		return nil, &QuotaRefreshError{Err: ctx.Err()}
 	}
 	defer release()
+	cooldownGeneration := m.pool.AccountQuotaCooldownGeneration(accountID)
 	info, err := prober.Quota(ctx, accountID)
 	if err != nil {
 		return nil, &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: %w", accountID, err)}
@@ -84,7 +86,7 @@ func (m *Manager) fetchProviderQuotaSnapshot(ctx context.Context, accountID stri
 	}
 	if publish {
 		m.persistQuota(ctx, accountID, quota)
-		m.clearRecoveredQuotaCooldown(ctx, accountID, info)
+		m.clearRecoveredQuotaCooldown(accountID, info, cooldownGeneration)
 	}
 	return quota, nil
 }
@@ -169,20 +171,16 @@ func quotaSnapshotFromInfo(info *providers.QuotaInfo) *QuotaSnapshot {
 // even after the provider reported capacity. The release is evidence-based: it
 // needs an explicit capacity number from the provider, so a provider that does
 // not report quota can never clear a cooldown by staying silent.
-func (m *Manager) clearRecoveredQuotaCooldown(ctx context.Context, accountID string, info *providers.QuotaInfo) {
+func (m *Manager) clearRecoveredQuotaCooldown(accountID string, info *providers.QuotaInfo, generation uint64) {
 	if m == nil || info == nil || info.Exceeded {
-		return
-	}
-	item, ok := m.pool.ByID(accountID)
-	if !ok || !item.AccountUpstreamQuotaCooling(time.Now()) {
 		return
 	}
 	if !quotaInfoShowsCapacity(info) {
 		return
 	}
-	m.pool.ClearAccountQuotaCooldown(accountID)
-	m.Flush()
-	_ = ctx
+	if m.pool.ClearAccountQuotaCooldownIfGeneration(accountID, generation) {
+		m.Flush()
+	}
 }
 
 // quotaInfoShowsCapacity reports whether the snapshot is positive evidence that

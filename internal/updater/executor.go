@@ -111,8 +111,9 @@ func NewExecutor(config ExecutorConfig) *Executor {
 		config.ImageRepository = "ghcr.io/caigee-cmd/cli2api"
 	}
 	if config.HealthURL == "" {
-		config.HealthURL = "http://127.0.0.1:3010/health"
+		config.HealthURL = "http://127.0.0.1:3010/ready"
 	}
+	config.HealthURL = readinessURL(config.HealthURL)
 	if config.HealthTimeout <= 0 {
 		config.HealthTimeout = 120 * time.Second
 	}
@@ -492,24 +493,42 @@ func (e *Executor) waitForVersion(ctx context.Context, expected string) error {
 		if err == nil {
 			resp, requestErr := e.client.Do(req)
 			if requestErr == nil {
-				var health struct {
-					OK      bool   `json:"ok"`
+				var readiness struct {
+					Ready   bool   `json:"ready"`
 					Version string `json:"version"`
 				}
-				decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&health)
+				decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&readiness)
 				_ = resp.Body.Close()
-				if resp.StatusCode < 300 && decodeErr == nil && health.OK && health.Version == expected {
+				if resp.StatusCode < 300 && decodeErr == nil && readiness.Ready && readiness.Version == expected {
 					return nil
 				}
 			}
 		}
+		wait := 2 * time.Second
+		if remaining := time.Until(deadline); remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-timer.C:
 		}
 	}
-	return fmt.Errorf("health check did not reach version %s", expected)
+	return fmt.Errorf("readiness check did not reach version %s", expected)
+}
+
+func readinessURL(value string) string {
+	parsed, err := url.Parse(strings.TrimSpace(value))
+	if err != nil || parsed.Path == "" {
+		return value
+	}
+	if parsed.Path == "/health" || strings.HasSuffix(parsed.Path, "/health") {
+		parsed.Path = strings.TrimSuffix(parsed.Path, "/health") + "/ready"
+		return parsed.String()
+	}
+	return value
 }
 
 func (e *Executor) validateConfig() error {

@@ -362,3 +362,10 @@ func TestStickyQuotaEscapeOnlyEnabledForAggregateFailover(t *testing.T) {
 		t.Fatalf("aggregate quota escape = %v/%q", scope, reason)
 	}
 }
+
+func TestProbeFrameFailurePreservesMessageHeartbeat(t *testing.T) {
+	classified, failed := probeFrameFailure("", `{"type":"message","message":"keepalive"}`)
+	if failed {
+		t.Fatalf("message heartbeat classified as failure: %+v", classified)
+	}
+}

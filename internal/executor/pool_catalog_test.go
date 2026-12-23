@@ -97,3 +97,37 @@ func TestExpireCatalogsClearsModelsAt(t *testing.T) {
 		t.Fatalf("unrelated expire=%d", n)
 	}
 }
+
+func TestMergeCatalogPreservesOnlyDeclaredAutoModel(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "declared", Provider: "qoder", Region: "global"})
+	p.Upsert(Item{ID: "concrete", Provider: "codearts"})
+	p.Upsert(Item{ID: "display-only", Provider: "workbuddy", Region: "cn"})
+	p.MergeCatalog("declared", []providers.ModelInfo{
+		{PublicModel: "auto", NativeModel: "auto", DisplayName: "Auto", Free: true},
+		{PublicModel: "qwen3.8-max", NativeModel: "qmodel_38max"},
+	}, "", "")
+	p.MergeCatalog("concrete", []providers.ModelInfo{{PublicModel: "GLM-5.2", NativeModel: "GLM-5.2"}}, "", "")
+	p.MergeCatalog("display-only", []providers.ModelInfo{{PublicModel: "default-model", NativeModel: "default-model", DisplayName: "Auto"}}, "", "")
+
+	declared, _ := p.ByID("declared")
+	if len(declared.Catalog) != 2 || CanonicalModelID(declared.Catalog[0].PublicModel) != "auto" || !itemHasCatalogModel(declared, "auto") {
+		t.Fatalf("declared auto catalog was dropped: catalog=%v models=%v", declared.Catalog, declared.Models)
+	}
+	if got := AccountModelID(declared, "auto"); got != "auto" {
+		t.Fatalf("declared auto rewrite = %q, want auto", got)
+	}
+	for _, model := range declared.FreeModels {
+		if CanonicalModelID(model) == "auto" {
+			t.Fatalf("auto leaked into FreeModels: %v", declared.FreeModels)
+		}
+	}
+	concrete, _ := p.ByID("concrete")
+	if itemHasCatalogModel(concrete, "auto") || AccountModelID(concrete, "auto") != "GLM-5.2" {
+		t.Fatalf("undeclared auto changed concrete routing: models=%v", concrete.Models)
+	}
+	displayOnly, _ := p.ByID("display-only")
+	if itemHasCatalogModel(displayOnly, "auto") || AccountModelID(displayOnly, "auto") != "default-model" {
+		t.Fatalf("display label declared auto: models=%v", displayOnly.Models)
+	}
+}

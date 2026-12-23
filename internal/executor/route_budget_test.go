@@ -1,11 +1,31 @@
 package executor
 
 import (
+	"context"
+	"errors"
+	"net/http"
 	"testing"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
+
+type routeDeadlineChat struct {
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (c *routeDeadlineChat) ChatNonStream(ctx context.Context, _ string, _ translate.ChatRequest) (providers.ChatOutcome, error) {
+	close(c.started)
+	<-ctx.Done()
+	close(c.canceled)
+	return providers.ChatOutcome{}, ctx.Err()
+}
+
+func (c *routeDeadlineChat) ChatStream(context.Context, string, translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	return nil, providers.ResolvedChat{}, providers.ErrUnsupported
+}
 
 func TestRouteWallClockBlocksFailover(t *testing.T) {
 	loop := routeLoop{
@@ -32,6 +52,47 @@ func TestRouteWallClockBudgetBounds(t *testing.T) {
 	e.StreamFirstByte = 3 * time.Minute
 	if got = e.routeWallClockBudget(); got != 5*time.Minute {
 		t.Fatalf("cap = %v, want 5m", got)
+	}
+}
+
+func TestChatNonStreamRouteDeadlineCancelsAttemptWithoutCoolingAccount(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "a", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess), Models: []string{"m"}})
+	chat := &routeDeadlineChat{started: make(chan struct{}), canceled: make(chan struct{})}
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "workbuddy", Chat: chat})
+	executor := NewChatExecutor(pool, "")
+	executor.Providers = registry
+	executor.RouteWallClock = 40 * time.Millisecond
+	executor.NonStreamTimeout = 5 * time.Second
+
+	started := time.Now()
+	_, err := executor.ChatNonStream(context.Background(), translate.ChatRequest{
+		Model: "m", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "", "")
+	if err == nil {
+		t.Fatal("expected route deadline")
+	}
+	var executionErr *ExecutionError
+	if !errors.As(err, &executionErr) || executionErr.Classified.Code != "route_deadline" || executionErr.Classified.Status != http.StatusGatewayTimeout {
+		t.Fatalf("error = %#v, want classified route_deadline gateway timeout", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("route deadline took %s, want under one second", elapsed)
+	}
+	select {
+	case <-chat.started:
+	default:
+		t.Fatal("provider attempt did not start")
+	}
+	select {
+	case <-chat.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("route deadline did not cancel the in-flight provider attempt")
+	}
+	item, ok := pool.ByID("a")
+	if !ok || !item.DownUntil.IsZero() || !item.GatewayDownUntil.IsZero() || !item.UpstreamDownUntil.IsZero() {
+		t.Fatalf("route deadline changed account cooldown state: %+v", item)
 	}
 }
 

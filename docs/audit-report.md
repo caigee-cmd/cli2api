@@ -5,7 +5,7 @@ scope: [backend, frontend, storage, security, build]
 status: canonical
 read-when: 需要了解本轮审计范围、证据来源、已修复与未修复缺陷时
 summary: 基于生产快照、基准测试和代码走查的项目审计结论；缺陷按证据分级，修复项标注提交。
-related: [docs/architecture.md, docs/refactoring-plan.md, docs/competitor-research.md, docs/PERF.md]
+related: [docs/ARCHITECTURE_TARGET.md, docs/ARCHITECTURE_SUMMARY.md, docs/refactoring-plan.md, docs/competitor-research.md, docs/PERF.md]
 last-updated: 2026-12-23
 ---
 
@@ -335,7 +335,7 @@ WorkBuddy 签到此前只要 claim 接口返回 code 0 就记录成功；同时�
 
 修复：只对目录确认的 `FreeModels` 在 quota 冷却下放行，付费模型仍被拦截；Qoder、QwenWork、Trae 只把权威零价字段解析为免费，未知/缺失定价保持保守。
 
-验证：`free_model_quota_test.go`、`TestModelInfosDerivesFreeOnlyFromAuthoritativeZeroPrice`、`TestCatalogFreeModels` 及 executor 全量测试。
+验证：`free_model_quota_test.go`、`TestModelInfosDerivesFreeOnlyFromAuthoritativeZeroPrice`、`TestMergeCatalogFreeModelsDedupesSpellings` 及 executor 全量测试。
 
 ### 2.40 签到确认、真实积分与冷却隔离（签到正确性，已修复）
 
@@ -366,15 +366,15 @@ WorkBuddy 签到此前只要 claim 接口返回 code 0 就记录成功；同时�
 
 修复：控制台池级与单账号读取把缺失或老化 L0 合并为后台补齐并立即返回已有投影；首次缺失 L0 最初保持同步错误可见，后续目录读取策略按 §2.60 调整为后台补齐，并通过 `catalog_refreshing` / `CatalogStatus` 呈现结果。新增默认开启的空闲自检：30 分钟无推理流量后，每小时最多一次、每天最多 24 次，只发单 token、关闭推理的非流式探测；优先已确认免费模型，付费回退显式 opt-in；有真实请求在途时跳过，且不写冷却、不写请求日志、不移动轮询游标。
 
-验证：`TestCatalogAccountGetSchedulesAgedL0WithoutBlocking`、`TestCatalogAccountGetSurfacesFirstL0Failure`、`TestCatalogPoolGetRefreshesStaleL0WithoutBlocking`、`TestIdleSelfTestWaitsForIdleAndRespectsDailyBudget`、`TestIdleSelfTestSkipsWhileRequestInFlight`、`TestIdleProbeCandidatesPreferConfirmedFreeModelsThroughQuotaCooldown`、`TestProbeIdleCandidateUsesMinimalRequestAndDoesNotCoolAccount`、`TestInferenceHandlersInvokeOnRequestHook`；`go test ./...`、关键包 `-race`、前端测试/lint/build/sync 通过。
+验证：`TestCatalogAccountGetSchedulesAgedL0WithoutBlocking`、`TestCatalogAccountGetMissingL0FailsInBackgroundWithoutBlocking`、`TestCatalogPoolGetRefreshesStaleL0WithoutBlocking`、`TestIdleSelfTestWaitsForIdleAndRespectsDailyBudget`、`TestIdleSelfTestSkipsWhileRequestInFlight`、`TestIdleProbeCandidatesPreferConfirmedFreeModelsThroughQuotaCooldown`、`TestProbeIdleCandidateUsesMinimalRequestAndDoesNotCoolAccount`、`TestInferenceHandlersInvokeOnRequestHook`；`go test ./...`、关键包 `-race`、前端测试/lint/build/sync 通过。
 
-### 2.44 生产 v0.8.20 固定版本刷新与回滚能力上线验证
+### 2.44 生产 v0.8.20 固定版本刷新与备份验收
 
 问题：GHCR 首次拉取新 digest 与 GitHub updater 资产下载可能持续数分钟，15 分钟准备窗口在网络恢复后仍可能提前失败；仅看镜像 ID 不足以识别同标签刷新后的真实 digest。
 
 处理：升级前执行 `sqlite3.backup` 生成一致性快照，校验 `PRAGMA integrity_check=ok` 与 SHA-256；按 Release checksum manifest 校验并替换宿主机 updater；镜像拉取完成后使用已校验本地镜像执行 updater `Apply`，保留健康检查失败自动回滚与 `allow_downgrade` 能力。生产 Compose 增加空闲自检配置，v0.8.20 容器启动后确认配置生效。
 
-验证：生产容器 running/healthy，`/health` 与 `/ready` 返回 200，实际版本 `v0.8.20`、提交 `b3502d35e14112bd3d4b68d309ad9a646a5284ab`、镜像 ID `sha256:0fa1bab10dd55bcacb15bd0b0176657a7a5f60e0f4e566f32ba8eba079aff2ae`；updater job `de7cb16c13043779` 状态 `succeeded`，保留 `same_version_refresh`、`allow_downgrade` 和 source 切换能力。
+验证：2026-12-23 通过 Codex 内置浏览器读取生产 `/health` 与 `/ready`，均报告版本 `v0.8.20`、commit `84be412b245834de9df1adf2af1e3ac9b1612354`，ready 为 true。此前执行的数据库备份与完整性校验、同版本刷新和 updater 成功状态仍有记录。真实故障回滚未在本轮执行，详见 §5。
 
 ### 2.45 空闲自检首次真实运行结果与边界
 
@@ -497,7 +497,7 @@ Quota 恢复曾用“每个 package 都是有效 account-fefo credits”描述�
 
 `v0.8.20` refresh 已移动 tag 并写入新的 build SHA/time marker，但 GitHub Release 的 `targetCommitish` 仍指向旧 commit。updater 以 release body marker 为更新信号，因此不会破坏这次刷新；release metadata 仍应与 tag 对齐。已将 `v0.8.20` 的 target 更新到本次 `main` commit，并调整 workflow 在每次发布时把同一 SHA 传给 `gh release edit --target`。
 
-验证：release workflow `51268218992` 完成成功；release tag、build SHA marker 和 `targetCommitish` 均指向 `6a0c258a`，7 个 updater 资产已上传，build-time marker 为有效 UTC RFC3339 时间。
+验证：历史 refresh workflow `51268218992` 曾将 release 指向 `6a0c258a`。随后 run `51282862565` 成功刷新固定版本；截至 2026-12-23，tag、release target 和 build marker 指向 `84be412b245834de9df1adf2af1e3ac9b1612354`，7 个 updater 资产已上传，build time 为 `2026-12-23T08:07:19Z`。
 
 ### 2.64 控制台读取未填充无时间戳的历史目录（目录新鲜度，已修复）
 
@@ -510,6 +510,54 @@ Quota 恢复曾用“每个 package 都是有效 account-fefo credits”描述�
 `net/http` 将 x509 证书校验失败放进 `*url.Error`；原分类顺序先命中通用传输故障分支，误报 `upstream_unreachable` 并轮询其他账号。证书信任或主机名校验失败由本机共享信任库决定，换账号不能修复。现在先识别 TLS verify error，返回 `tls_verify_failed` 且不 failover；其他连接重置和握手超时仍可跨账号尝试。
 
 验证：`TestClassifyErrorRealHTTPX509VerifyIsTerminal` 覆盖 `http.Client` 返回的真实 `*url.Error`，`TestChatNonStreamTLSVerifyTriesOnlyOneAccount` 覆盖 executor 只记录一次 attempt；`go test ./internal/executor` 通过。
+
+### 2.66 非流式最后一次上游尝试不受 route wall-clock 约束（路由可靠性，已修复）
+
+route wall-clock 之前只在选择账号和判断 failover 时检查，最后一次已启动的非流式请求仍可能等待自身的 15 分钟 timeout。现在 worker 和 in-process attempts 从整条 route 的 deadline context 派生，并返回独立 `route_deadline` 分类，不写账号冷却。
+
+验证：`TestChatNonStreamRouteDeadlineCancelsAttemptWithoutCoolingAccount` 用阻塞 in-process adapter 验证在途取消、错误分类和冷却时钟不变。
+
+### 2.67 旧额度探测清除探测期间新写入的额度冷却（配额正确性，已修复）
+
+同账号 quota gate 只串行化 quota fetch，不能阻止聊天请求写入新的 upstream quota cooldown。之前较早启动的正余额 probe 可在完成后清除该新冷却。Pool 现在为 quota cooldown 写入维护专用 generation，probe 在网络调用前采样，并在同一个 Pool lock 内进行 generation 比对和 cooldown 清除。
+
+验证：`TestPositiveQuotaProbeCannotClearNewerQuotaCooldown` 验证旧正样本保留新冷却，后续正样本能够解除原有冷却。
+
+### 2.68 严格 Native Responses 过滤丢失聚合尝试预算（路由正确性，已修复）
+
+Native Responses 能力过滤原先用账号数量覆盖聚合预算，导致 `AllowFallbacks=false` 和 `MaxAttempts` 语义丢失，也可能限制同账号多个可路由成员。当前重新依据 immutable AggregatePlan 与过滤后的候选计算 `(account, member)` budget 和 priority tier。
+
+验证：`TestNativeResponsesRequiredHonorsAggregateFallbackAndAttemptLimits`、`TestNativeResponsesRequiredCanRetryAnotherMemberOnSameAccount`。
+
+### 2.69 aggregation-only key 拒绝带斜杠的逻辑模型 ID（兼容性，已修复）
+
+aggregation-only request 在读取逻辑模型之前先按 `/` 识别 provider prefix，合法 ID 如 `workbuddy/team-model` 被拒绝。现在按 key contract 先执行精确 aggregation resolver，命中后按逻辑模型 route。
+
+验证：`TestPrepareAggregationOnlyKeyAcceptsSlashLogicalID`。
+
+### 2.70 显式声明的 `auto` 模型从目录消失（目录正确性，已修复）
+
+`Pool.MergeCatalog` 无条件跳过 canonical `auto`，与 `AccountModelID` 对已声明 literal auto 的路由行为冲突。现在保留 `PublicModel=auto` 的真实声明，普通 `DisplayName=Auto` 不构成模型 declaration，且不将 `auto` 放入 `FreeModels`。
+
+验证：`TestMergeCatalogPreservesOnlyDeclaredAutoModel`。
+
+### 2.71 SSE message heartbeat 被首帧探测误判成上游错误（协议正确性，已修复）
+
+缺少 `choices` 的 `type=message` keepalive 可能命中弱 top-level message 错误判断，并在 header commit 前产生 502。现在明确排除此 heartbeat 形状，同时保留 `event:error`、status、code 与结构化错误判定。
+
+验证：`TestProbeFrameFailurePreservesMessageHeartbeat` 和现有 multiline event failover 测试。
+
+### 2.72 旧 `/checkins` 地址无法进入 SPA 重定向（兼容性，已修复）
+
+前端仍将 `/checkins` 重定向到 `/accounts`，但 server SPA allowlist 曾直接返回 404。当前允许该路径返回 shell，前端执行现有重定向。
+
+验证：`TestConsoleShellIsNoCache` 包含 `/checkins`。
+
+### 2.73 updater 以 liveness 而非 readiness 确认更新（更新可靠性，已修复）
+
+`/health` 只代表进程存活，即使 SQLite 不可用或服务仍处于 maintenance 也会返回 200。Host updater 现在检查 `/ready`、`ready=true` 与目标版本；旧 `--health-url .../health` 参数会映射到 readiness URL。
+
+验证：`TestExecutorRequiresReadinessAfterLivenessSucceeds` 模拟 `/health` 成功而 `/ready` 返回 dependency failure，updater 必须失败并让既有 rollback 路径处理该结果。
 
 ## 3. 已确认但本轮未修复（按风险排序）
 

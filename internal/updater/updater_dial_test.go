@@ -18,7 +18,7 @@ func TestExecutorHealthClientReachesLoopbackWithoutDialPin(t *testing.T) {
 
 	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"ok":true,"version":"v0.2.2"}`)
+		_, _ = fmt.Fprintf(w, `{"ready":true,"version":"v0.2.2"}`)
 	}))
 	defer health.Close()
 

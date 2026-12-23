@@ -87,7 +87,7 @@ func TestExecutorApplySuccess(t *testing.T) {
 
 	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q}`, targetVersion)
+		_, _ = fmt.Fprintf(w, `{"ready":true,"version":%q}`, targetVersion)
 	}))
 	defer health.Close()
 
@@ -153,7 +153,7 @@ func TestExecutorApplyFixedVersionRefresh(t *testing.T) {
 	image := repository + ":" + version
 	rollback := repository + ":rollback-0123456789ab"
 	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q}`, version)
+		_, _ = fmt.Fprintf(w, `{"ready":true,"version":%q}`, version)
 	}))
 	defer health.Close()
 	runner := &scriptedRunner{t: t, steps: []runnerStep{
@@ -219,7 +219,7 @@ func TestExecutorRollbackUsesFreshContextAndOldImage(t *testing.T) {
 
 	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q}`, currentVersion)
+		_, _ = fmt.Fprintf(w, `{"ready":true,"version":%q}`, currentVersion)
 	}))
 	defer health.Close()
 
@@ -273,6 +273,33 @@ func TestExecutorRollbackUsesFreshContextAndOldImage(t *testing.T) {
 		t.Fatalf("env = %q, want pinned current image %q", data, currentImage)
 	}
 	runner.assertDone()
+}
+
+func TestExecutorRequiresReadinessAfterLivenessSucceeds(t *testing.T) {
+	const version = "v0.8.20"
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/health" {
+			_, _ = fmt.Fprintf(w, `{"ok":true,"version":%q}`, version)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprintf(w, `{"ready":false,"reason":"dependency_unavailable","version":%q}`, version)
+	}))
+	defer server.Close()
+
+	executor := NewExecutor(ExecutorConfig{
+		HealthURL: server.URL + "/health", HealthTimeout: 30 * time.Millisecond,
+	})
+	err := executor.waitForVersion(context.Background(), version)
+	if err == nil || !strings.Contains(err.Error(), "readiness check") {
+		t.Fatalf("waitForVersion error = %v, want readiness failure", err)
+	}
+	if len(paths) != 1 || paths[0] != "/ready" {
+		t.Fatalf("probe paths = %v, want only /ready", paths)
+	}
 }
 
 func TestExecutorPrepareToleratesHostBinaryDownloadFailure(t *testing.T) {

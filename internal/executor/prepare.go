@@ -149,23 +149,24 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 	// models from the model pool, so the plan must exist before the key
 	// contract is checked.
 	var aggregatePlan *AggregatePlan
-	if in.Aggregations != nil && (in.CrossProviderPool || in.ModelAggregation) && ProviderPrefix(publicModel) == "" {
+	if in.Aggregations != nil && (in.CrossProviderPool || in.ModelAggregation) &&
+		(in.ModelAggregation || ProviderPrefix(publicModel) == "") {
 		if plan, ok := e.resolveAggregation(in.Context, in.Aggregations, publicModel, in.Identity.AllowedProviders, request); ok {
 			aggregatePlan = plan
 		}
 	}
 	if in.ModelAggregation {
 		// An aggregation key's contract is stricter than the shared pool: it may
-		// only call configured logical model-pool IDs. A real catalog id or a
-		// provider-prefixed id would leak the split view back.
-		if strings.Contains(strings.TrimSpace(publicModel), "/") || aggregatePlan == nil {
+		// only call configured logical model-pool IDs. A resolver hit is
+		// authoritative even when the logical ID contains a slash.
+		if aggregatePlan == nil {
 			return PreparedRequest{}, &PrepareError{
 				Status:  400,
 				Code:    "model_not_aggregated",
 				Message: "this API key only accepts its aggregated model names; call /v1/models for the list",
 			}
 		}
-	} else if RejectsBareModel(publicModel, in.CrossProviderPool) {
+	} else if aggregatePlan == nil && RejectsBareModel(publicModel, in.CrossProviderPool) {
 		return PreparedRequest{}, &PrepareError{
 			Status:  400,
 			Code:    "provider_prefix_required",
@@ -173,8 +174,11 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		}
 	}
 
-	providerFilter, modelRegion := ResolveProviderFilter(&request, in.CrossProviderPool || in.ModelAggregation)
-	providerScoped := ProviderPrefix(publicModel) != "" || (!in.CrossProviderPool && providerFilter != "")
+	var providerFilter, modelRegion string
+	if aggregatePlan == nil {
+		providerFilter, modelRegion = ResolveProviderFilter(&request, in.CrossProviderPool || in.ModelAggregation)
+	}
+	providerScoped := aggregatePlan == nil && (ProviderPrefix(publicModel) != "" || (!in.CrossProviderPool && providerFilter != ""))
 	prefer := strings.TrimSpace(in.PreferAccount)
 	baseProviderFilter := providerFilter
 	providerFilter = ApplyPinnedProviderFilter(e.Pool, providerFilter, publicModel, prefer)

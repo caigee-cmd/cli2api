@@ -5,7 +5,7 @@ scope: [architecture, providers, routing, storage, security, frontend]
 status: canonical
 read-when: 需要在“自己实现还是复用成熟方案”之间做判断时
 summary: 本轮实际核验过的开源 AI 网关及其可借鉴/不可照搬的设计；标注每个结论的核查深度。
-related: [docs/architecture.md, docs/audit-report.md, docs/refactoring-plan.md]
+related: [docs/ARCHITECTURE_TARGET.md, docs/ARCHITECTURE_SUMMARY.md, docs/audit-report.md, docs/refactoring-plan.md]
 last-updated: 2026-12-23
 ---
 
@@ -99,7 +99,7 @@ CLI2API 与这些项目的关系不是“追赶功能”，而是“个人单用
 
 ### 1.9 WorkBuddy2API
 
-- 2026-12-23 GitHub 精确名称检索返回 51 个非 fork 仓库、563 个 fork。无法确认唯一官方仓库，旧链接 `Sliverkiss/workbuddy2api` 当前返回 404。搜索数量是当日 GitHub 索引快照，未逐个审查 614 个结果。
+- 无法确认唯一官方仓库，旧链接 `Sliverkiss/workbuddy2api` 当前返回 404。早期记录的 GitHub 搜索结果数量没有保存可复现的完整查询和响应快照，因此不作为可靠的项目数量结论。
 - 深入检查的代表实现包括 [ckldy/workbuddy2api](https://github.com/ckldy/workbuddy2api)、[HanawaBanana/workbuddy2api](https://github.com/HanawaBanana/workbuddy2api)、[hawklithm/workbuddy2api](https://github.com/hawklithm/workbuddy2api)、[3304711297/workbuddy2api](https://github.com/3304711297/workbuddy2api)、[Zhengyuuuui/workbuddy2api](https://github.com/Zhengyuuuui/workbuddy2api)、[DistPub/workbuddy2api](https://github.com/DistPub/workbuddy2api) 和 [Tom6814/WorkBuddy2API](https://github.com/Tom6814/WorkBuddy2API)。`ckldy` 提交作者与失效原仓库 owner 重合，`HanawaBanana` README 自称历史延续副本，仍不足以证明唯一官方治理身份。
 - **源码与测试核验**：`hawklithm` 的 `session_routing.py`、`provider_health.py` 及 `test_session_bindings_survive_restart_and_quota_switch`、`test_failover_observes_stream_quota_without_replay` 覆盖会话、health 与流式切换；`ckldy` 的 `internal/pool/pool_test.go` 覆盖 credits 排序/cooldown，`internal/server/handler_test.go` 覆盖 hard-credit failover；`Zhengyuuuui` 的 account pool 测试覆盖 affinity、round-robin 和 rate-limit rotation。
 - **可借鉴**：积分排序、hard/soft/model-level cooldown、anti-thundering-herd、签到后恢复以及流式 quota failover 的测试模式。
@@ -126,12 +126,12 @@ CLI2API 与这些项目的关系不是“追赶功能”，而是“个人单用
 
 ## 3. 对本项目的具体结论
 
-1. **协议转换应当是一层，而不是散在 handler 里的分支。** New API 的 RelayKit 证明这层可以独立编译与测试。CLI2API 已经有 `internal/translate` 与 `internal/core/codec`，本轮审计发现的问题是同一份 body 在不同层被反复解析（见 `docs/audit-report.md` §3.2/§3.3），根因正是“解析入口分散”。下一步应把“一次解析、多次复用”作为该层的契约。
-2. **安全策略需要单一入口。** Sub2API 把 CORS / URL allowlist / CSP / trusted proxies 做成显式配置。CLI2API 的实现质量不低（`custom` 的 SSRF 防护会拒绝元数据域名与 link-local 字面量，usage 脚本在 goja 沙箱里跑），但分散在多处，难以整体检视。
-3. **管理 API 版本化。** CLIProxyAPI 给 `/v0` → `/v8` 的退役窗口。CLI2API 的 `/api/*` 若要做破坏性改动，应显式引入版本或至少记录变更契约。
-4. **配额窗口是调度的一等公民。** 生态普遍展示 5h/7d 窗口与重置时间；CLI2API 已有 per-account quota 与 FEFO，但“窗口何时重置”的预测缺失，导致 FEFO 只能按剩余量排序。
-5. **不要为了对标而引入 Redis / 独立日志库 / 多租户。** 生产实测 80 MiB RSS、7.7% CPU、49k 请求/26 天，单连接 SQLite 已足够。性能瓶颈不在存储层。
-6. **`underscores_in_headers` 是必须写进部署文档的坑。** 反向代理默认丢弃下划线请求头，CLI2API 的 `Session-Id` / `Thread-Id` 粘性会静默失效，退化成按内容指纹绑定。
+1. **协议转换应当是一层，并由 golden 与能力矩阵锁定语义。** CLI2API 的 R11 已复用 Responses/Messages 解析结果和工具元数据，R16 已移除转换流对完整回复的无条件缓存。剩余优化以 `docs/refactoring-plan.md` 和当前基准为准。原生 body 仍需保持 provider identity prepare 所需的逐字节透传。
+2. **安全策略需要单一入口。** CLI2API 的 R12 已在 `internal/core/policy` 汇总 SSRF、请求体上限、CORS 和 UI 安全头策略。新增调用点仍须经过共享规则。
+3. **管理 API 版本化。** CLI2API 已提供 `/api/v1/*` 与 `X-CLI2API-API-Version: 1`，旧 `/api/*` 保持兼容窗口，见 R13。
+4. **配额窗口是调度的一等公民。** CLI2API 的 R14 已在同一 provider family 的已知剩余额度相等、且所有候选均有未来 reset time 时用最早 reset 打破 FEFO 平局。没有上游 reset 信号时保持原排序。
+5. **不要为了对标而引入 Redis / 独立日志库 / 多租户。** SQLite 读写现已分离连接，读池为只读。2026-12-21 的生产资源样本属于历史快照，不能单独证明当前负载下的存储瓶颈，新增基础设施仍需对应压力数据。
+6. **区分代理下划线规则与 CLI2API 的会话头。** `underscores_in_headers` 适用于含下划线的 HTTP header 名。CLI2API 的 `Session-Id` / `Thread-Id` 使用连字符，不受该开关影响；部署代理时应核对实际 header 转发规则，而不是要求设置该选项。
 7. **把 cooldown、Retry-After、fallback 与 affinity rebind 当作一套路由契约测试。** LiteLLM 与 CLIProxyAPI 都按失败类别管理冷却并测试 failover 后重绑。CLI2API 已区分模型级/账号级冷却，本轮新增的 scope/并发测试继续锁定 provider 与 region 边界。
 8. **额度必须参与候选过滤，全部候选耗尽时保持确定性错误。** Agent Router 的 E2E 测试把有额度优先、耗尽后切换和全耗尽 429 放进一个场景。CLI2API 应继续用 provider 提供的真实额度来过滤，不能靠无上游事实的预算推断。
 9. **健康状态变化应直接影响可选账号集合。** Helicone 与 Bifrost 的源码分别测试 health membership、stream fallback 边界；CLI2API 的 in-process Probe 恢复应维持有界、可取消，并确保旧结果不能覆盖更新状态。

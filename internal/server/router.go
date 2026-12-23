@@ -76,7 +76,7 @@ func (s *Server) routes() {
 			r.URL.Path != "/og-card.svg" &&
 			r.URL.Path != "/site.webmanifest" {
 			switch {
-			case r.URL.Path == "/login" || r.URL.Path == "/auth" || r.URL.Path == "/providers" || r.URL.Path == "/model-pool" || strings.HasPrefix(r.URL.Path, "/model-pool/") || r.URL.Path == "/access" || r.URL.Path == "/accounts" || r.URL.Path == "/system" || r.URL.Path == "/logs" || r.URL.Path == "/keys" || r.URL.Path == "/usage":
+			case r.URL.Path == "/login" || r.URL.Path == "/auth" || r.URL.Path == "/providers" || r.URL.Path == "/model-pool" || strings.HasPrefix(r.URL.Path, "/model-pool/") || r.URL.Path == "/access" || r.URL.Path == "/accounts" || r.URL.Path == "/checkins" || r.URL.Path == "/system" || r.URL.Path == "/logs" || r.URL.Path == "/keys" || r.URL.Path == "/usage":
 			default:
 				http.NotFound(w, r)
 				return

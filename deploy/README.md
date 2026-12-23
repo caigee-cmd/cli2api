@@ -340,7 +340,10 @@ Fixed-version releases are supported. The updater compares the running build
 commit with the release's commit, so a rebuilt `v0.8.19` can be offered even
 though the displayed version stays unchanged. Apply verifies that the recreated
 container uses the prepared target image, and keeps the old image under a
-separate rollback tag until the health check succeeds.
+separate rollback tag until the readiness check succeeds. After recreation, the
+host updater checks `/ready` and the expected version, including SQLite
+availability and maintenance state. Older installed launchers that pass
+`--health-url .../health` are normalized to the matching `/ready` endpoint.
 
 Updates jump directly to the latest stable release. The console shows skipped
 versions and offers rollback to one of the three previous stable releases.

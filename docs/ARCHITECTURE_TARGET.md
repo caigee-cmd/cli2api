@@ -6,7 +6,7 @@ status: current
 read-when: 需要在本轮审计结论之上做结构性改动（协议解析合并、安全策略入口、调度扩展）时
 summary: 现状分层核对 + 目标边界与请求生命周期；不替代 ARCHITECTURE_SUMMARY.md，也不复制本地详细契约。
 related: [docs/ARCHITECTURE_SUMMARY.md, docs/audit-report.md, docs/refactoring-plan.md, docs/CONTRACT.md]
-last-updated: 2026-12-21
+last-updated: 2026-12-23
 ---
 
 # 架构核对与目标边界
@@ -36,7 +36,7 @@ cmd/server
 - 依赖方向与 `docs/ARCHITECTURE_SUMMARY.md` 一致，未发现反向依赖；`accounts` 不 import `runtime` / `executor`；`gateway` / `console` / `server` 不 import `store` / `runtime.Manager`。
 - `executor.Prepare` 不接收 `*http.Request`，也不 import `store`；gateway/console 不 import `internal/api`（该包仍是 test-only 门面）。
 - 唯一存在的嵌套锁序是 `runtime.Manager.mu → executor.Pool.mu`（`manager_recovery.go`），反方向不存在；`Pool` 的 observer 在释放锁之后回调，这条隐式契约**没有文档化**（见 §4.3）。
-- 数据面（`gateway` → `executor` → provider）与管理面（`console` → `control` → `store`）在代码上分开，但**共享同一个 SQLite 连接**（`SetMaxOpenConns(1)`），因此“逻辑分离、物理共享”是现状事实。
+- 数据面（`gateway` → `executor` → provider）与管理面（`console` → `control` → `store`）在代码上分开，共享同一个 SQLite 文件；store 使用一个写连接和四个 `query_only=1` 只读连接（R19）。
 
 ### 1.2 请求生命周期（以 `/v1/chat/completions` 流式为例）
 
@@ -58,7 +58,7 @@ cmd/server
 
 - 三个公共入口各自独占一条入站路径：`ParseChat` / `ParseMessages` / `ParseResponses`（`translate` + `core/codec`）。
 - 出站靠 adapter 声明的 `UpstreamDialect` 与可选 `Native*` 接口分派：同方言透传、专有方言重建、跨协议翻译（`docs/NATIVE_PROTOCOL_REQUESTS.md` 为现状而非待办）。
-- 已确认的语义偏差（本轮未修，见审计 §3.2/§3.3）：同一 body 在一次请求内被解析 4–6 次；转换流把整段回复缓存进 `strings.Builder` 而消费方并不读取。
+- 早期审计确认的重复解析与转换流完整回复缓存已分别按 R11、R16 修复。后续协议合并仍须保留原生 body 逐字节透传契约，并用当前实现和基准确认剩余解析成本。
 
 ### 1.4 账号、调度与故障恢复
 
@@ -77,50 +77,50 @@ cmd/server
 ### 1.6 安全边界
 
 - 三条互不复用的认证边界：控制台密钥（常量时间比较）、客户端密钥（SHA-256 查表）、上游凭证（AES-256-GCM，主密钥同在 `app_secrets`）。
-- 默认 `HOST=127.0.0.1`；容器内 `0.0.0.0`，靠端口映射约束（当前生产映射到 `0.0.0.0`，见审计 §3.9）。
+- 默认 `HOST=127.0.0.1`；容器内 `0.0.0.0`。2026-12-21 生产部署快照将宿主端口映射到 `0.0.0.0`，认证失败限流见审计 §3.2。
 - 本轮补上日志脱敏覆盖 stderr；`/v1` 未知路径不再返回纯文本 404。
 
 ## 2. 目标边界（建议，按性价比排序）
 
 ### 2.1 协议层：一次解析、多次消费
 
-目标：`translate.Parse*` 成为**唯一**把 body 变成 IR 的地方；它返回的 IR 附带会话标识、tool 名称映射、rectify 结论，后续任何层不再重新解码 body。
+目标：继续收敛解析边界。R11 已复用 Responses 顶层成员、Messages wire/session 解析和工具元数据解析，原生 body 继续逐字节保留。剩余工作以当前 profile 和可重复基准确认。
 
-- 现状违反点：`conversationIDFromRequest`（本轮已按需化）、`shouldRectifyAnthropicRequest`、`ParseResponses` 与 `codec.DecodeResponses` 与 `native.Compat()` 三次解码、`ResponseToolNames` 再复制。
+- 当前约束：provider identity prepare 依赖原始 body；任何新增 IR 共享都必须保留该行为。已完成的解析复用细节见 `docs/refactoring-plan.md` R11。
 - 收益：`/v1/responses` 至少省掉 3 次整包解码；`/v1/messages` 省掉 2 次。
 - 风险：`translate` 与 `core/codec` 的职责边界要重画；`NativeRequest` 必须保持逐字节原样（provider 依赖它做 identity prepare）。
 - 验收：`docs/NATIVE_PROTOCOL_REQUESTS.md` 的能力矩阵测试全绿；新增针对 `/v1/responses` 的解码次数/分配基准。
 
 ### 2.2 安全策略：单一入口
 
-目标：把分散的 SSRF / CORS / CSP / 请求体上限 / 代理策略收敛为 `internal/policy`（或 `config`）中的一份显式策略，`server`、`providers/custom`、`console` 只读取它。
+目标：维护已建立的共享安全策略，并审查新增 provider 是否继续使用同一入口。SSRF、请求体上限、CORS 和 UI 安全头策略已在 R12 汇总到 `internal/core/policy`。
 
-- 现状：`providers/custom/credential.go`、`providers/custom/usage_fetch_guard.go`、`server/middleware.go`、`gateway/request_body.go` 各自实现。
+- 现状：provider、server 和 gateway 入口读取共享策略；provider-specific host authorization 仍保留明确调用点。
 - 收益：可整体检视；新增 provider 不会漏掉防护。
 - 风险：`custom` 的 SSRF 规则已经有测试，抽取时不能弱化（元数据域名、link-local 必须继续拒绝）。
 - 验收：现有 custom 相关测试不变通过 + 一份策略表测试。
 
 ### 2.3 管理面：版本化前缀
 
-目标：`/api/*` 引入显式版本（如 `/api/v1/*` 或 `X-CLI2API-API-Version`），为破坏性变更留窗口。
+目标：维护已完成的 `/api/v1/*` 与 `X-CLI2API-API-Version: 1` 契约。旧 `/api/*` 目前仍在兼容窗口内。
 
-- 现状：无版本前缀（CLIProxyAPI 已给出 `/v0` → `/v8` 的退役范例）。
+- 现状：`server` 将版本前缀映射到既有 console handler；前端统一发送版本头，详见 R13。
 - 风险：前端同步改动较大；收益主要是长期可维护性，因此排在 2.1/2.2 之后。
 
 ### 2.4 调度：配额窗口预测
 
-目标：在 FEFO 之上补“窗口何时重置”的维度（`QuotaInfo.Windows` 已带 `ResetAt` 一类字段时优先用真实数据，缺失则不发明）。
+目标：维护已实现的 reset-time tie-break。R14 只在同一 provider family 的已知剩余额度相等、且所有候选都报告未来 reset time 时启用。
 
 - 约束：`AGENTS.md` 明确禁止发明模型能力/推理档位；同理，没有上游重置时间就不能推测。
-- 验收：只有当 provider 真实上报重置时间时才参与排序。
+- 验收：保留 `TestSelectFEFOEqualRemainingUsesSoonestReset`、`TestSelectFEFOMissingResetPreservesRoundRobin` 和相关候选测试。
 
 ### 2.5 可观测：把“网关自身开销”与“上游耗时”分开
 
-目标：`request_logs` 已有 `ttfb_ms` / `latency_ms`；再补“网关入站解析 → 上游开始发送”的分段，用于证明网关自身不是瓶颈。
+目标：维护现有网关分段指标，并继续分别观察解析和首个 provider attempt 开始时间。
 
-- 现状：`executor` 有 `started`，gateway 有首字节时间，但没有“解析完成时刻”。
+- 现状：migration 044 已加入 `parse_ms` / `upstream_start_ms`，统计接口提供 avg/p50/p95。
 - 收益：性能回归可定位到段。
-- 风险：新增列需要新 migration（不可改已发布 SQL）。
+- 迁移：parse/upstream-start 字段已在 migration 044 追加；后续字段仍须新建编号 migration。
 
 ## 3. 明确不做的事
 
@@ -143,12 +143,12 @@ cmd/server
 
 `Pool.ForEach` 的回调里不得回调 `Manager`（observer 在解锁后触发）。这条契约是 `executor` 与 `runtime` 之间唯一的隐式耦合点，应写进包文档。
 
-### 4.4 三份 `writeErr` 契约
+### 4.4 五份 `writeErr` 契约
 
 `gateway/http.go`（带分类头）、`console/http.go`、`server/http.go`、`update/coordinator.go`、`updater/service.go` 各有一份 JSON 错误写出，头策略不同。收敛时要注意 `X-CLI2API-Error-Source` 的语义（gateway 发起 vs 上游返回）。
 
 ## 5. 迁移与回滚
 
-- 本轮改动全部是行为修复与优化，无 schema 变更、无配置格式变更、无 API 破坏性变更（唯一语义收紧：`/v1/models` 拒绝非 GET；未知 `/v1` 路径从纯文本 404 变 JSON 404）。
-- 回滚方式：镜像回退到上一 tag；数据库无需回滚（没有任何 migration 变化）。
-- 部署前必须备份 `data/qoder.db`（`VACUUM INTO` 或冷拷贝），见 `docs/PRIVATE_DEPLOYMENT.md` 的本地流程。
+- R11–R20 包括 migration 044 与 045。schema 采用追加迁移，镜像回退不回退数据库 schema；部署前创建并验证 SQLite 备份。
+- 生产 v0.8.20 在 2026-12-23 的 `/health` 与 `/ready` 报告 commit `84be412b245834de9df1adf2af1e3ac9b1612354`。故障回滚尚未在真实环境执行，线上 rollback acceptance 仍待验收。
+- 部署和备份入口见 `deploy/README.md` 与 `docs/DEVELOPMENT.md`。

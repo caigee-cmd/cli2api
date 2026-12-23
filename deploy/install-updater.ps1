@@ -353,7 +353,7 @@ Set-StrictMode -Version Latest
     "--image-repository", "$ImageRepository",
     "--github-repository", "$GitHubRepository",
     "--source", "$UpdateSource",
-    "--health-url", "http://127.0.0.1:3010/health"
+    "--readiness-url", "http://127.0.0.1:3010/ready"
 )
 & "$Binary" `$UpdaterArguments 1>> "$StdoutLog" 2>> "$StderrLog"
 exit `$LASTEXITCODE

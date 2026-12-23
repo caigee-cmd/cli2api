@@ -36,6 +36,9 @@ type Item struct {
 	// cool-down from quota recovery, and vice versa.
 	UpstreamKind string
 	GatewayKind  string
+	// QuotaCooldownGeneration fences recovery probes against later account
+	// quota failures. It is process-local scheduler state, not account data.
+	QuotaCooldownGeneration uint64 `json:"-"`
 	LastError    string
 	LastKind     string
 	Ready        *bool
@@ -664,7 +667,10 @@ type Pool struct {
 	// a snapshot reflects its true production order even though the observer
 	// runs after the lock is released.
 	stateCounter uint64
-	observer     PoolObserver
+	// quotaCooldownCounter assigns unique, monotonic generations to account
+	// quota cooldown writes without retaining tombstones for deleted accounts.
+	quotaCooldownCounter uint64
+	observer                PoolObserver
 	// catalogGeneration bumps whenever any account's L0 catalog is written or
 	// expired. Display projections memoize against this, not a wall-clock TTL.
 	catalogGeneration atomic.Uint64
@@ -2021,6 +2027,10 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 				setModelCooldownSource(&p.items[i], model, source, until)
 			} else {
 				setAccountCooldownSource(&p.items[i], source, until)
+				if source == CooldownSourceUpstream && c.Kind == KindQuota {
+					p.quotaCooldownCounter++
+					p.items[i].QuotaCooldownGeneration = p.quotaCooldownCounter
+				}
 				if source == CooldownSourceGateway {
 					p.items[i].GatewayKind = c.Kind
 				} else {
@@ -2054,8 +2064,34 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 // before the quota deadline expires even if a local gateway timeout or
 // not-ready gate is also cooling the account.
 func (p *Pool) ClearAccountQuotaCooldown(id string) {
+	p.clearAccountQuotaCooldown(id, nil)
+}
+
+// AccountQuotaCooldownGeneration returns the generation of upstream account
+// quota cooldown writes observed for one account.
+func (p *Pool) AccountQuotaCooldownGeneration(id string) uint64 {
 	if p == nil || id == "" {
-		return
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.items {
+		if p.items[i].ID == id {
+			return p.items[i].QuotaCooldownGeneration
+		}
+	}
+	return 0
+}
+
+// ClearAccountQuotaCooldownIfGeneration clears quota cooldown only when no
+// newer upstream quota failure was recorded after the caller's probe began.
+func (p *Pool) ClearAccountQuotaCooldownIfGeneration(id string, generation uint64) bool {
+	return p.clearAccountQuotaCooldown(id, &generation)
+}
+
+func (p *Pool) clearAccountQuotaCooldown(id string, expectedGeneration *uint64) bool {
+	if p == nil || id == "" {
+		return false
 	}
 	var changed *Item
 	p.mu.Lock()
@@ -2064,9 +2100,13 @@ func (p *Pool) ClearAccountQuotaCooldown(id string) {
 		if it.ID != id {
 			continue
 		}
+		if expectedGeneration != nil && it.QuotaCooldownGeneration != *expectedGeneration {
+			p.mu.Unlock()
+			return false
+		}
 		if it.UpstreamDownUntil.IsZero() && it.GatewayDownUntil.IsZero() && it.DownUntil.IsZero() {
 			p.mu.Unlock()
-			return
+			return false
 		}
 		// Legacy single-clock items never populated the split clocks; treat
 		// their DownUntil as the upstream clock so a quota probe recovery
@@ -2078,7 +2118,7 @@ func (p *Pool) ClearAccountQuotaCooldown(id string) {
 		if it.UpstreamDownUntil.IsZero() {
 			// Only the gateway clock is active; nothing for a quota probe to clear.
 			p.mu.Unlock()
-			return
+			return false
 		}
 		kind := it.UpstreamKind
 		if kind == "" {
@@ -2086,7 +2126,7 @@ func (p *Pool) ClearAccountQuotaCooldown(id string) {
 		}
 		if kind != "" && kind != KindQuota {
 			p.mu.Unlock()
-			return
+			return false
 		}
 		it.UpstreamDownUntil = time.Time{}
 		it.UpstreamKind = ""
@@ -2113,6 +2153,7 @@ func (p *Pool) ClearAccountQuotaCooldown(id string) {
 	if changed != nil && observer != nil {
 		observer(*changed)
 	}
+	return changed != nil
 }
 
 // ClearAccountAuthCooldown drops only an account-wide upstream auth cooldown.
@@ -2633,9 +2674,10 @@ func (p *Pool) MergeCatalog(id string, models []providers.ModelInfo, clientVersi
 			native = public
 		}
 		canonical := CanonicalModelID(public)
-		if canonical == "" || canonical == "auto" {
+		if canonical == "" {
 			continue
 		}
+		declaresAuto := canonical == "auto"
 		model.PublicModel = public
 		model.NativeModel = native
 		model.DisplayName = display
@@ -2643,7 +2685,7 @@ func (p *Pool) MergeCatalog(id string, models []providers.ModelInfo, clientVersi
 		for _, spelling := range []string{public, native, display} {
 			spelling = strings.TrimSpace(spelling)
 			key := CanonicalModelID(spelling)
-			if spelling == "" || key == "" || key == "auto" {
+			if spelling == "" || key == "" || (key == "auto" && !declaresAuto) {
 				continue
 			}
 			if _, ok := seen[key]; ok {

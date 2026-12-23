@@ -324,7 +324,7 @@ ExecStart=/usr/local/bin/cli2api-updater \\
   --image-repository ${IMAGE_REPOSITORY} \\
   --github-repository ${GITHUB_REPOSITORY} \\
   --source ${UPDATE_SOURCE} \\
-  --health-url http://127.0.0.1:3010/health
+  --readiness-url http://127.0.0.1:3010/ready
 Restart=always
 RestartSec=3
 NoNewPrivileges=true
@@ -418,7 +418,7 @@ install_macos() {
     printf ' %q' --image-repository "${IMAGE_REPOSITORY}"
     printf ' %q' --github-repository "${GITHUB_REPOSITORY}"
     printf ' %q' --source "${UPDATE_SOURCE}"
-    printf ' %q' --health-url http://127.0.0.1:3010/health
+    printf ' %q' --readiness-url http://127.0.0.1:3010/ready
     printf '\n'
   } > "${wrapper}"
   chmod 0700 "${wrapper}"

@@ -132,6 +132,31 @@ func TestPrepareAggregationKeyAcceptsLogicalModel(t *testing.T) {
 	}
 }
 
+func TestPrepareAggregationOnlyKeyAcceptsSlashLogicalID(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "q1", Provider: "qoder", Models: []string{"kimi-k2.6"}})
+	ex := NewChatExecutor(pool, "")
+	identity := auth.KeyIdentity(accounts.APIKey{
+		ID: "key_agg_only", Name: "agg-only", Providers: []string{accounts.AggregationProvider},
+		Enabled: true, ModelAggregation: true,
+	})
+	resolver := stubAggregationResolver{agg: accounts.Aggregation{
+		ID: "workbuddy/team-model", Enabled: true,
+		Members: []accounts.AggregationMember{{Provider: "qoder", Model: "kimi-k2.6"}},
+	}}
+	got, err := ex.Prepare(PrepareInput{
+		Request:  translate.ChatRequest{Model: resolver.agg.ID, Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}},
+		Identity: identity, ModelAggregation: true, Aggregations: resolver, Now: time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("valid slash logical ID was rejected: %v", err)
+	}
+	plan := aggregatePlanFrom(got.Context)
+	if plan == nil || plan.ID != resolver.agg.ID || got.PublicModel != resolver.agg.ID || got.Request.Model != resolver.agg.ID || got.ProviderFilter != "" {
+		t.Fatalf("prepared request lost logical aggregation scope: public=%q request=%q provider=%q plan=%+v", got.PublicModel, got.Request.Model, got.ProviderFilter, plan)
+	}
+}
+
 type stubAggregationResolver struct {
 	agg accounts.Aggregation
 }
