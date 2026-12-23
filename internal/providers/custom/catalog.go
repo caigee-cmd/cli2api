@@ -30,6 +30,7 @@ const catalogTTL = 30 * time.Minute
 // ParseCatalogJSON maps the upstream model list onto ModelInfo. Public and
 // native ids stay equal; the control plane adds the custom/ route prefix.
 func ParseCatalogJSON(raw []byte) ([]providers.ModelInfo, error) {
+	raw = providers.NormalizeJSONBody(raw)
 	var entries []CatalogEntry
 	var envelope catalogEnvelope
 	if err := json.Unmarshal(raw, &envelope); err == nil && len(envelope.Data) > 0 {
@@ -139,6 +140,7 @@ func (c *Client) fetchCatalog(ctx context.Context, accountID string, credential 
 	if err != nil {
 		return nil, err
 	}
+	body = providers.NormalizeJSONBody(body)
 	if resp.StatusCode >= 300 {
 		return nil, newProviderError(resp.StatusCode, string(body))
 	}

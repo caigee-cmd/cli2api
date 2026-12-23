@@ -11,7 +11,11 @@ import (
 )
 
 func redactSecrets(text string) string {
-	return providers.RedactUpstreamBody(text, 0)
+	return providers.RedactUpstreamBody(normalizedUpstreamText(text), 0)
+}
+
+func normalizedUpstreamText(text string) string {
+	return string(providers.NormalizeJSONBody([]byte(text)))
 }
 
 // Classify maps endpoint HTTP errors onto the executor taxonomy. Known relay
@@ -149,7 +153,7 @@ func groupUnavailable(lower string) bool {
 // top-level and nested error envelopes without letting a catalog decode error
 // hide the useful provider message.
 func errorFields(body string) (code, message string) {
-	text := strings.TrimSpace(body)
+	text := strings.TrimSpace(normalizedUpstreamText(body))
 	if text == "" {
 		return "", ""
 	}

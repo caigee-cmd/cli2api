@@ -389,6 +389,14 @@ WorkBuddy 签到此前只要 claim 接口返回 code 0 就记录成功；同时�
 
 该结果证明空闲自检确实会走真实路由并记录真实上游结果；`429` 属于上游返回，不是目录或本地健康失败。目录侧 `custom` 仍显示既有的 `GROUP_CLOSED`（API Key 分组关闭时段）陈旧标记；`codearts`、`deveco`、`trae`、`workbuddy` 目录为 fresh。
 
+### 2.46 中文中转站 GB18030 错误信封误判（供应商分类，已修复）
+
+问题：生产 `custom` 账号的 `GROUP_CLOSED` 响应常为 GB18030/GBK 编码。原目录解析在 UTF-8 解码失败后直接返回 `json: cannot unmarshal ...`，错误分类器也按乱码文本判断，导致上游“分组未开启时间”被误报为本地 JSON 或请求错误。
+
+修复：新增共享的 `providers.NormalizeJSONBody`，先剥离 UTF-8 BOM；合法 UTF-8 原样返回；非 UTF-8 仅在 GB18030 解码干净且无 U+FFFD 替换字符时转换；否则保留原始字节。custom 目录抓取与错误分类都先经过该规范化，真实 `GROUP_CLOSED` 仍归类为可故障转移的 provider unavailable。
+
+验证：`TestNormalizeJSONBodyKeepsUTF8AndStripsBOM`、`TestNormalizeJSONBodyDecodesGB18030`、`TestNormalizeJSONBodyReturnsUndecodableBytes`、`TestParseCatalogJSONAcceptsGB18030ProviderEnvelope`；provider/custom 定向测试、`go vet ./...`、`staticcheck ./...` 通过。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

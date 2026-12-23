@@ -14,6 +14,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 type fakeStore struct {
@@ -138,6 +139,25 @@ func TestParseCatalogJSON(t *testing.T) {
 	}
 	if _, err := ParseCatalogJSON([]byte(`[]`)); err == nil {
 		t.Fatal("an empty bare array must fail")
+	}
+}
+
+func TestParseCatalogJSONAcceptsGB18030ProviderEnvelope(t *testing.T) {
+	const text = `{"code":"GROUP_CLOSED","message":"API Key 所属分组未到开启时间"}`
+	encoded, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ParseCatalogJSON(encoded)
+	providerErr, ok := err.(*providers.Error)
+	if !ok {
+		t.Fatalf("error type = %T, want provider error", err)
+	}
+	if providerErr.Code != "GROUP_CLOSED" || providerErr.Message != "API Key 所属分组未到开启时间" {
+		t.Fatalf("provider error = %+v", providerErr)
+	}
+	if got := Classify(http.StatusBadRequest, string(encoded)); got.Kind != accounts.KindUnavailable || got.Status != http.StatusServiceUnavailable {
+		t.Fatalf("GB18030 GROUP_CLOSED must classify as unavailable, got %+v", got)
 	}
 }
 
