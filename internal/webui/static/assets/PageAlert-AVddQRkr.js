@@ -1,0 +1,1 @@
+import{Ar as e,b as t}from"./heroui-core-eLNG0g6N.js";var n=e();function r({status:e=`danger`,title:r,description:i}){return n.jsxs(t,{status:e,children:[n.jsx(t.Indicator,{}),n.jsxs(t.Content,{children:[n.jsx(t.Title,{children:r}),i?n.jsx(t.Description,{children:i}):null]})]})}export{r as t};
