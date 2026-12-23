@@ -83,6 +83,20 @@ func (a *countedStagedApplier) Apply(context.Context, string, ApplyRequest, func
 	return false, nil
 }
 
+type progressPersistenceFailureApplier struct{}
+
+func (a *progressPersistenceFailureApplier) Prepare(ctx context.Context, _ string, _ control.PrepareRequest, progress func(string)) error {
+	progress("pulling")
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (a *progressPersistenceFailureApplier) Apply(ctx context.Context, _ string, _ ApplyRequest, progress func(string)) (bool, error) {
+	progress("recreating")
+	<-ctx.Done()
+	return true, context.Canceled
+}
+
 func (a *stagedApplier) Prepare(context.Context, string, control.PrepareRequest, func(string)) error {
 	close(a.prepareCalled)
 	return nil
@@ -295,5 +309,83 @@ func TestServiceRestoresInterruptedDurableApplyAsFailClosed(t *testing.T) {
 	}
 	if !isActiveState(got.State) {
 		t.Fatal("interrupted apply must continue to reject new updater jobs")
+	}
+}
+
+func TestServiceFailsClosedWhenPrepareProgressCannotBePersisted(t *testing.T) {
+	directory := t.TempDir()
+	service := NewService(Config{StatusFile: filepath.Join(directory, "status.json")}, &progressPersistenceFailureApplier{})
+	blocker := filepath.Join(directory, "not-a-directory")
+	response := httptest.NewRecorder()
+	service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/prepare", bytes.NewReader(
+		[]byte(`{"current_version":"v0.2.1","target_version":"v0.2.2"}`),
+	)))
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("prepare status = %d body=%s", response.Code, response.Body.String())
+	}
+	if err := os.WriteFile(blocker, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service.mu.Lock()
+	service.config.StatusFile = filepath.Join(blocker, "status.json")
+	service.mu.Unlock()
+
+	deadline := time.After(3 * time.Second)
+	for {
+		service.mu.Lock()
+		state := service.status.State
+		message := service.status.Error
+		service.mu.Unlock()
+		if state == "failed" && message == "could not persist updater status" {
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("prepare status did not fail closed: state=%q error=%q", state, message)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func TestServiceKeepsMaintenanceBlockedWhenApplyProgressCannotBePersisted(t *testing.T) {
+	directory := t.TempDir()
+	applier := &progressPersistenceFailureApplier{}
+	service := NewService(Config{StatusFile: filepath.Join(directory, "status.json")}, applier)
+	request := ApplyRequest{
+		CurrentVersion: "v0.2.1", TargetVersion: "v0.2.2",
+		BackupPath: "/data/backups/qoder-20260824T010203.000000000Z.db",
+		Source:     control.UpdateSourceUpstream,
+	}
+	response := httptest.NewRecorder()
+	service.startApply(response, request, false)
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("apply status = %d body=%s", response.Code, response.Body.String())
+	}
+	blocker := filepath.Join(directory, "not-a-directory")
+	if err := os.WriteFile(blocker, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service.mu.Lock()
+	service.config.StatusFile = filepath.Join(blocker, "status.json")
+	service.mu.Unlock()
+
+	deadline := time.After(4 * time.Second)
+	for {
+		service.mu.Lock()
+		state := service.status.State
+		message := service.status.Error
+		backupPath := service.status.BackupPath
+		service.mu.Unlock()
+		if state == "rolled_back" && message == "could not persist updater status" {
+			if backupPath != request.BackupPath {
+				t.Fatalf("backup path = %q, want %q", backupPath, request.BackupPath)
+			}
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("apply status did not preserve verified rollback: state=%q error=%q", state, message)
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }

@@ -458,7 +458,9 @@ func (s *Service) runPrepare(ctx context.Context, worker preparer, jobID string,
 		stillCurrent := s.status.JobID == jobID && s.status.State != "idle"
 		s.mu.Unlock()
 		if stillCurrent {
-			s.updateState(jobID, "failed", "update preparation timed out", true)
+			if err := s.updateState(jobID, "failed", "update preparation timed out", true); err != nil {
+				s.setUnpersistedState(jobID, "failed", "could not persist updater status", true)
+			}
 		}
 	}
 	select {
@@ -467,16 +469,39 @@ func (s *Service) runPrepare(ctx context.Context, worker preparer, jobID string,
 		return
 	case <-time.After(250 * time.Millisecond):
 	}
-	err := worker.Prepare(ctx, jobID, request, func(state string) { s.updateState(jobID, state, "", false) })
+	var progressMu sync.Mutex
+	var progressErr error
+	err := worker.Prepare(ctx, jobID, request, func(state string) {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		if progressErr != nil {
+			return
+		}
+		if err := s.updateState(jobID, state, "", false); err != nil {
+			progressErr = err
+			s.cancelJob(jobID)
+		}
+	})
+	progressMu.Lock()
+	statusErr := progressErr
+	progressMu.Unlock()
+	if statusErr != nil {
+		s.setUnpersistedState(jobID, "failed", "could not persist updater status", true)
+		return
+	}
 	if ctx.Err() != nil {
 		failTimeout()
 		return
 	}
 	if err != nil {
-		s.updateState(jobID, "failed", err.Error(), true)
+		if statusErr := s.updateState(jobID, "failed", err.Error(), true); statusErr != nil {
+			s.setUnpersistedState(jobID, "failed", "could not persist updater status", true)
+		}
 		return
 	}
-	s.updateState(jobID, "ready_to_apply", "", false)
+	if statusErr := s.updateState(jobID, "ready_to_apply", "", false); statusErr != nil {
+		s.setUnpersistedState(jobID, "failed", "could not persist updater status", true)
+	}
 }
 
 func (s *Service) run(ctx context.Context, jobID string, request ApplyRequest) {
@@ -494,11 +519,34 @@ func (s *Service) run(ctx context.Context, jobID string, request ApplyRequest) {
 		return
 	case <-timer.C:
 	}
+	var progressMu sync.Mutex
+	var progressErr error
 	rolledBack, err := s.applier.Apply(ctx, jobID, request, func(state string) {
-		s.updateState(jobID, state, "", false)
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		if progressErr != nil {
+			return
+		}
+		if err := s.updateState(jobID, state, "", false); err != nil {
+			progressErr = err
+			s.setUnpersistedState(jobID, "interrupted", "could not persist updater status", false)
+			s.cancelJob(jobID)
+		}
 	})
+	progressMu.Lock()
+	statusErr := progressErr
+	progressMu.Unlock()
+	if statusErr != nil {
+		state := "interrupted"
+		if rolledBack {
+			state = "rolled_back"
+		}
+		s.setUnpersistedState(jobID, state, "could not persist updater status", rolledBack)
+		return
+	}
 	if err == nil {
 		if err := s.updateState(jobID, "succeeded", "", true); err != nil {
+			s.setUnpersistedState(jobID, "interrupted", "could not persist updater status", false)
 			return
 		}
 		if host, ok := s.applier.(hostBinaryUpdater); ok {
@@ -513,7 +561,43 @@ func (s *Service) run(ctx context.Context, jobID string, request ApplyRequest) {
 	if rolledBack {
 		state = "rolled_back"
 	}
-	s.updateState(jobID, state, err.Error(), true)
+	if statusErr := s.updateState(jobID, state, err.Error(), true); statusErr != nil {
+		unpersistedState := "interrupted"
+		if rolledBack {
+			unpersistedState = "rolled_back"
+		}
+		s.setUnpersistedState(jobID, unpersistedState, "could not persist updater status", rolledBack)
+	}
+}
+
+func (s *Service) cancelJob(jobID string) {
+	s.mu.Lock()
+	if s.status.JobID != jobID {
+		s.mu.Unlock()
+		return
+	}
+	cancel := s.cancel
+	s.cancel = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// setUnpersistedState exposes a bounded in-memory outcome when the durable
+// status file itself is unavailable. Apply outcomes without a verified
+// rollback remain interrupted so the coordinator keeps maintenance enabled.
+func (s *Service) setUnpersistedState(jobID, state, message string, finished bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.status.JobID != jobID || terminalUpdateState(s.status.State) {
+		return
+	}
+	s.status.State = state
+	s.status.Error = message
+	if finished {
+		s.status.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+	}
 }
 
 func terminalUpdateState(state string) bool {
