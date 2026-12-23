@@ -7,25 +7,19 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Keep the legacy check-ins URL routed to the console so it can redirect to the accounts page.
-- Stop non-stream requests at the route wall-clock deadline without cooling the account when the provider attempt is still in flight.
-- Preserve valid slash-named aggregate models and their configured native Responses attempt limits.
-- Keep explicitly declared `auto` models in account catalogs while excluding display-name-only aliases.
-- Preserve SSE message heartbeat frames during first-event error detection.
-- Prevent an older positive quota probe from clearing a newer quota cooldown.
-- Verify readiness and the expected version after a managed update recreates the application.
-- Let restricted `auto` routes use confirmed-free enabled members when paid quota floors or cooldowns block paid members.
+- Show model-scoped cooldowns in live account updates while keeping other models routable.
+- Show model-scoped recent errors as warnings only while the affected model is cooling, and hide retired last-error text instead of presenting it as an active account failure.
+- Record late streaming and native Responses failures against the provider model actually attempted by an aggregate route.
+- Persist updater operation state before destructive work, restore interrupted maintenance state after restarts, and reject new updates when durable status cannot be written.
+- Honor WorkBuddy 6004 model reset times so rate-limited models stay parked until the provider window resets.
 
 ### 中文
 
-- 保留旧签到地址的控制台路由，使其可以重定向到账号页面。
-- 非流式请求达到路由总时限后终止在途尝试，且不因此冷却账号。
-- 保留合法的斜杠逻辑模型 ID，并遵守原生 Responses 聚合的尝试次数限制。
-- 仅保留目录明确声明的 `auto` 模型，不将显示名称误作模型别名。
-- 首事件错误探测保留 SSE message heartbeat。
-- 较早启动的正向额度探测不会清除随后写入的额度冷却。
-- 托管更新重建应用后核验就绪状态和目标版本。
-- 付费额度下限或冷却阻挡付费成员时，受限 `auto` 仅尝试已启用且确认免费的成员。
+- 账号实时状态会显示模型级冷却，同时保留其他模型的路由能力。
+- 模型级最近错误仅在对应模型冷却期间显示为警告；冷却结束后隐藏旧错误，不再误显示为账号故障。
+- 聚合路由的流式响应和原生 Responses 晚到失败时，按实际尝试的供应商模型记录冷却。
+- 在破坏性操作前持久化更新器状态，重启后恢复中断任务的维护状态，并在状态无法可靠落盘时拒绝新的更新。
+- WorkBuddy 6004 会按供应商提供的重置时间冷却对应模型，避免重置前重复请求。
 
 ## 0.8.19 - 2026-12-22
 
