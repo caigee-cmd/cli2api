@@ -7,19 +7,11 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
 ### English
 
-- Show model-scoped cooldowns in live account updates while keeping other models routable.
-- Show model-scoped recent errors as warnings only while the affected model is cooling, and hide retired last-error text instead of presenting it as an active account failure.
-- Record late streaming and native Responses failures against the provider model actually attempted by an aggregate route.
-- Persist updater operation state before destructive work, restore interrupted maintenance state after restarts, and reject new updates when durable status cannot be written.
-- Honor WorkBuddy 6004 model reset times so rate-limited models stay parked until the provider window resets.
+- Keep updater preparation and apply status visible when a later status-file write fails, and stop unsafe work when its progress cannot be recorded.
 
 ### 中文
 
-- 账号实时状态会显示模型级冷却，同时保留其他模型的路由能力。
-- 模型级最近错误仅在对应模型冷却期间显示为警告；冷却结束后隐藏旧错误，不再误显示为账号故障。
-- 聚合路由的流式响应和原生 Responses 晚到失败时，按实际尝试的供应商模型记录冷却。
-- 在破坏性操作前持久化更新器状态，重启后恢复中断任务的维护状态，并在状态无法可靠落盘时拒绝新的更新。
-- WorkBuddy 6004 会按供应商提供的重置时间冷却对应模型，避免重置前重复请求。
+- updater 后续状态文件写入失败时会明确显示失败状态，并在进度无法持久化时停止不安全的更新操作。
 
 ## 0.8.19 - 2026-12-22
 
