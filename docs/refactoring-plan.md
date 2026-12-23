@@ -81,6 +81,7 @@ last-updated: 2026-12-23
 | R61 | SSE message heartbeat 不按错误处理 | 协议正确性 | 本地完成 |
 | R62 | 旧签到 URL 可进入控制台重定向 | 兼容性 | 本地完成 |
 | R63 | updater 以 readiness 验证更新结果 | 更新可靠性 | 本地完成 |
+| R64 | 受限 `auto` 额度阻塞时选择确认免费的成员 | 路由正确性 | 本地完成 |
 
 ---
 
@@ -547,9 +548,16 @@ last-updated: 2026-12-23
 - **验证**：`TestExecutorRequiresReadinessAfterLivenessSucceeds`，以及 `go test ./internal/updater ./cmd/updater`。
 - **完成标准**：新旧 launcher 均检查 readiness，未就绪或版本不匹配时进入既有失败回滚流程。
 
+## R64 受限 `auto` 额度阻塞时选择确认免费的成员（本地完成）
+
+- **问题**：付费额度被 exceeded、credit/percent floor 或可信 FEFO 包耗尽阻止时，受限 `auto` 可能无法选择该账号中已确认免费的 enabled member；Quota 快照为空但账号处于 upstream quota cooldown 时也会放弃免费候选。
+- **方案**：只有在明确付费 quota blocker 存在时，允许受限 `auto` 从 key-enabled、目录确认免费的成员中路由；使用实际 native model 做 cooldown 与定价判断，免费 member 冷却时不回退到付费 member。
+- **验证**：`TestRestrictedAutoChoosesConfirmedFreeModelForPaidQuotaBlocks`、`TestRestrictedAutoNeedsEnabledCatalogConfirmedFreeMember`、`TestRestrictedAutoDoesNotFallBackToPaidWhenFreeMemberIsCooling`。
+- **完成标准**：free fallback 仅绕过 paid quota blocker，未知定价、allowlist 外成员和付费模型继续被挡住。
+
 ## 历史执行顺序
 
-R11、R12、R13、R14、R15、R16 和 R17 均已合入当前 `main` 并有相应测试或视觉记录。R36 的线上回滚和跨平台宿主验收仍待完成。R56–R63 已在工作树本地验证，CI、提交和发布状态仍待推进。
+R11、R12、R13、R14、R15、R16 和 R17 均已合入当前 `main` 并有相应测试或视觉记录。R36 的线上回滚和跨平台宿主验收仍待完成。R56–R64 已在工作树本地验证，CI、提交和发布状态仍待推进。
 
 ## 不在本计划内
 

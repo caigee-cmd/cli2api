@@ -559,6 +559,12 @@ aggregation-only request 在读取逻辑模型之前先按 `/` 识别 provider p
 
 验证：`TestExecutorRequiresReadinessAfterLivenessSucceeds` 模拟 `/health` 成功而 `/ready` 返回 dependency failure，updater 必须失败并让既有 rollback 路径处理该结果。
 
+### 2.74 受限 `auto` 在 paid quota blocker 下未使用确认免费的成员（路由正确性，已修复）
+
+受限 `auto` 原先只在 `Quota.Exceeded` 或 quota cooldown 且 quota snapshot 非空时选择免费模型。credit/percent floor 和可信 FEFO 包耗尽同样会阻止付费成员，但不会进入该 fallback；Quota 为 nil 的 quota cooldown 也无法识别。现在只在明确付费额度 blocker 下选择 enabled 且目录确认免费的 member，并携带选定 native model 到 dispatch 和 cooldown 记账。未知定价、allowlist 外成员和冷却中的免费模型都不会退回付费候选。
+
+验证：`TestRestrictedAutoChoosesConfirmedFreeModelForPaidQuotaBlocks` 覆盖 exceeded、credit floor、percent floor、FEFO depleted 和 nil quota cooldown；`TestRestrictedAutoNeedsEnabledCatalogConfirmedFreeMember`、`TestRestrictedAutoDoesNotFallBackToPaidWhenFreeMemberIsCooling` 验证拒绝边界。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

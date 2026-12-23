@@ -133,6 +133,15 @@ type Item struct {
 	// ModelsRestricted is set. An empty restricted list serves nothing.
 	EnabledModels    []string
 	ModelsRestricted bool
+	// routedAutoModel is populated only on a PickRoute snapshot when a quota
+	// block forced restricted "auto" onto a confirmed-free enabled member. It
+	// keeps dispatch and cooldown bookkeeping pinned to that exact choice.
+	routedAutoModel string
+	// Route-local quota inputs let the shared quota gate recognize a floor or
+	// FEFO block without widening restrictedAutoFreeModel's public signature.
+	routeCreditFloorDefault  float64
+	routePercentFloorDefault float64
+	routeFEFONow             time.Time
 	// StateVersion is a process-local monotonic stamp assigned under p.mu
 	// whenever a persistable mutation lands. The persistence observer runs
 	// after p.mu is released, so concurrent observers can enqueue snapshots
@@ -334,6 +343,9 @@ func AccountModelID(item Item, publicModel string) string {
 // produced errors like "codearts model is required" while the request had a
 // perfectly valid account behind it.
 func autoAccountModelID(item Item, publicModel string) string {
+	if item.routedAutoModel != "" {
+		return item.routedAutoModel
+	}
 	if item.ModelsRestricted {
 		if routed := restrictedAutoModelID(item, false); routed != "" {
 			return routed
@@ -390,12 +402,15 @@ func restrictedAutoModelID(item Item, includeCoolingUnknown bool) string {
 	if len(candidates) == 0 {
 		return ""
 	}
-	if freeModel := restrictedAutoFreeModel(item, candidates, time.Now()); freeModel != "" {
-		return freeModel
+	now := time.Now()
+	if restrictedAutoQuotaBlocked(item, routeQuotaInputs(item), now) {
+		// A paid quota block permits only a confirmed-free member. Returning
+		// no model is safer than falling back to an enabled paid member.
+		return restrictedAutoFreeModel(item, candidates, now)
 	}
 	for _, candidate := range candidates {
 		key := cooldownModelKey(candidate)
-		if until := item.ModelDownUntil[key]; until.IsZero() || !time.Now().Before(until) {
+		if until := item.ModelDownUntil[key]; until.IsZero() || !now.Before(until) {
 			return candidate
 		}
 	}
@@ -442,15 +457,19 @@ func restrictedAutoModelCandidates(item Item, includeCoolingUnknown bool) []stri
 	return candidates
 }
 
-// restrictedAutoFreeModel lets auto resolve to a confirmed free member when
-// the account's paid quota is exhausted. The selection stays model-scoped and
-// skips free members that are cooling independently.
+// restrictedAutoFreeModel selects a confirmed-free enabled member only while
+// paid quota is blocked. Candidates already carry their provider-native
+// spelling, so callers can use the returned value directly for dispatch.
 func restrictedAutoFreeModel(item Item, candidates []string, now time.Time) string {
-	if item.Quota == nil || (!item.Quota.Exceeded && !item.AccountUpstreamQuotaCooling(now)) {
+	if !restrictedAutoQuotaBlocked(item, routeQuotaInputs(item), now) {
 		return ""
 	}
+	return availableRestrictedAutoFreeModel(item, candidates, now)
+}
+
+func availableRestrictedAutoFreeModel(item Item, candidates []string, now time.Time) string {
 	for _, candidate := range candidates {
-		if !itemServesFreeModel(item, candidate) {
+		if !restrictedAutoCandidateFree(item, candidate) {
 			continue
 		}
 		until := item.ModelDownUntil[cooldownModelKey(candidate)]
@@ -459,6 +478,87 @@ func restrictedAutoFreeModel(item Item, candidates []string, now time.Time) stri
 		}
 	}
 	return ""
+}
+
+// routeQuotaInputs restores the route-local floor/FEFO values stamped onto an
+// Item before routeQuotaExceeded calls restrictedAutoFreeModel.
+func routeQuotaInputs(item Item) RouteQuery {
+	return RouteQuery{
+		PublicModel:         "auto",
+		creditFloorDefault:  item.routeCreditFloorDefault,
+		percentFloorDefault: item.routePercentFloorDefault,
+		fefoNow:             item.routeFEFONow,
+	}
+}
+
+func withRouteQuotaInputs(item Item, q RouteQuery) Item {
+	item.routeCreditFloorDefault = q.creditFloorDefault
+	item.routePercentFloorDefault = q.percentFloorDefault
+	item.routeFEFONow = q.fefoNow
+	return item
+}
+
+// restrictedAutoCandidateFree maps a native candidate back to its public
+// enabled-model entry before checking catalog pricing. Qoder can expose a
+// friendly public ID that differs from the gateway-native key, and FreeModels
+// stores the public spelling.
+func restrictedAutoCandidateFree(item Item, candidate string) bool {
+	if itemServesFreeModel(item, candidate) {
+		return true
+	}
+	candidateKey := cooldownModelKey(candidate)
+	for _, enabled := range item.EnabledModels {
+		if cooldownModelKey(NativeModelID(item, enabled)) == candidateKey &&
+			itemServesFreeModel(item, enabled) {
+			return true
+		}
+	}
+	return false
+}
+
+// restrictedAutoQuotaBlocked applies the same paid-quota blockers as routing,
+// plus an account-wide upstream quota cooldown. The latter can exist while the
+// quota snapshot is nil, so it is checked before the quota sample.
+func restrictedAutoQuotaBlocked(item Item, q RouteQuery, now time.Time) bool {
+	if item.AccountUpstreamQuotaCooling(now) {
+		return true
+	}
+	if item.Quota == nil {
+		return false
+	}
+	if item.Quota.Exceeded {
+		return true
+	}
+	if !q.fefoNow.IsZero() {
+		if _, depleted, tracked := fefoQuotaState(item, q.fefoNow); tracked && depleted {
+			return true
+		}
+	}
+	var floor float64
+	var applies bool
+	switch item.Quota.Unit {
+	case "credits":
+		floor, applies = q.creditFloorDefault, true
+		if item.CreditFloor != nil {
+			floor = *item.CreditFloor
+		}
+	case "percent":
+		floor, applies = q.percentFloorDefault, true
+		if item.PercentFloor != nil {
+			floor = *item.PercentFloor
+		}
+	}
+	return applies && floor > 0 && !(item.Quota.Remaining > floor)
+}
+
+// restrictedAutoFreeModelForQuotaBlock returns a free route only when paid
+// quota is blocked. Healthy accounts keep their existing enabled-model order.
+func restrictedAutoFreeModelForQuotaBlock(item Item, q RouteQuery, now time.Time) string {
+	if !isAutoModelName(effectiveModel(item, q)) || !item.ModelsRestricted ||
+		!restrictedAutoQuotaBlocked(item, q, now) {
+		return ""
+	}
+	return availableRestrictedAutoFreeModel(item, restrictedAutoModelCandidates(item, true), now)
 }
 
 // NativeModelID returns the provider-native catalog spelling for a public
@@ -532,6 +632,7 @@ func itemServesFreeModel(item Item, publicModel string) bool {
 }
 
 func routeBaseMatches(item Item, q RouteQuery) bool {
+	item = withRouteQuotaInputs(item, q)
 	if routeQuotaExceeded(item, q) {
 		return false
 	}
@@ -581,6 +682,7 @@ func normalizeRouteFilters(q *RouteQuery) {
 // that its quota is exceeded. Free-model accounts are never quota-blocked:
 // they spend no credits, so an exhausted account can still serve them.
 func routeBlockedByQuota(item Item, q RouteQuery) bool {
+	item = withRouteQuotaInputs(item, q)
 	if !routeQuotaExceeded(item, q) {
 		return false
 	}
@@ -608,6 +710,7 @@ func routeResolvedModel(item Item, q RouteQuery) (string, bool) {
 }
 
 func routeMatches(item Item, q RouteQuery) bool {
+	item = withRouteQuotaInputs(item, q)
 	if !routeBaseMatches(item, q) {
 		return false
 	}
@@ -616,6 +719,7 @@ func routeMatches(item Item, q RouteQuery) bool {
 }
 
 func routeHintMatches(item Item, q RouteQuery) bool {
+	item = withRouteQuotaInputs(item, q)
 	if !routeBaseMatches(item, q) {
 		return false
 	}
@@ -1204,8 +1308,20 @@ func (p *Pool) CooldownModelID(id, publicModel string) string {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	now := time.Now()
+	q := RouteQuery{
+		PublicModel:         publicModel,
+		creditFloorDefault:  p.defaultCreditFloor,
+		percentFloorDefault: p.defaultPercentFloor,
+	}
+	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
+		q.fefoNow = now
+	}
 	for i := range p.items {
 		if p.items[i].ID == id {
+			if freeModel := restrictedAutoFreeModelForQuotaBlock(p.items[i], q, now); freeModel != "" {
+				return cooldownModelKey(freeModel)
+			}
 			return cooldownModelKey(AccountModelID(p.items[i], publicModel))
 		}
 	}
@@ -1246,11 +1362,22 @@ func (p *Pool) PickRoute(q RouteQuery) (Item, bool) {
 	if len(p.items) == 0 {
 		return Item{}, false
 	}
+	now := time.Now()
+	normalizeRouteFilters(&q)
+	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
+		q.fefoNow = now
+	}
+	q.creditFloorDefault = p.defaultCreditFloor
+	q.percentFloorDefault = p.defaultPercentFloor
 	item, ok := p.pickRouteLocked(q)
 	if !ok {
 		return Item{}, false
 	}
-	return item.clone(), true
+	item = withRouteQuotaInputs(item.clone(), q)
+	if freeModel := restrictedAutoFreeModelForQuotaBlock(item, q, now); freeModel != "" {
+		item.routedAutoModel = freeModel
+	}
+	return item, true
 }
 
 func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
@@ -1748,7 +1875,10 @@ func routeServesFreeModel(item Item, q RouteQuery, now time.Time) bool {
 	if !isAutoModelName(model) || !item.ModelsRestricted {
 		return false
 	}
-	return restrictedAutoFreeModel(item, restrictedAutoModelCandidates(item, true), now) != ""
+	if item.routedAutoModel != "" && restrictedAutoCandidateFree(item, item.routedAutoModel) {
+		return true
+	}
+	return restrictedAutoFreeModelForQuotaBlock(item, q, now) != ""
 }
 
 func accountQuotaOnlyCooldown(item Item, now time.Time) bool {
@@ -3144,6 +3274,10 @@ func (item Item) clone() Item {
 // until the SQLite write finishes.
 func (item Item) cloneObserver() Item {
 	out := item
+	out.routedAutoModel = ""
+	out.routeCreditFloorDefault = 0
+	out.routePercentFloorDefault = 0
+	out.routeFEFONow = time.Time{}
 	out.Catalog = nil
 	out.Models = nil
 	out.NativeModels = nil
@@ -3228,6 +3362,11 @@ func (p *Pool) Upsert(item Item) {
 	if p == nil || item.ID == "" {
 		return
 	}
+	// Route-only auto resolution is a selection snapshot, never source state.
+	item.routedAutoModel = ""
+	item.routeCreditFloorDefault = 0
+	item.routePercentFloorDefault = 0
+	item.routeFEFONow = time.Time{}
 	item.Provider = NormalizeProviderFamily(item.Provider)
 	item.Region = NormalizeRegion(item.Region)
 	p.mu.Lock()

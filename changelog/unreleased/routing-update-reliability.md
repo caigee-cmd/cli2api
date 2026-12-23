@@ -7,6 +7,7 @@
 - Preserve SSE message heartbeat frames during first-event error detection.
 - Prevent an older positive quota probe from clearing a newer quota cooldown.
 - Verify readiness and the expected version after a managed update recreates the application.
+- Let restricted `auto` routes use confirmed-free enabled members when paid quota floors or cooldowns block paid members.
 
 ### 中文
 
@@ -17,3 +18,4 @@
 - 首事件错误探测保留 SSE message heartbeat。
 - 较早启动的正向额度探测不会清除随后写入的额度冷却。
 - 托管更新重建应用后核验就绪状态和目标版本。
+- 付费额度下限或冷却阻挡付费成员时，受限 `auto` 仅尝试已启用且确认免费的成员。
