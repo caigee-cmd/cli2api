@@ -226,12 +226,16 @@ func TestRunPrepareCannotBecomeReadyAfterDeadline(t *testing.T) {
 
 func TestServiceRejectsApplyAndPrepareWhenStatusCannotBePersisted(t *testing.T) {
 	dir := t.TempDir()
+	applier := &countedStagedApplier{}
+	// Start from a readable idle state, then switch to a path whose parent is a
+	// file. This keeps the test focused on persistence failure instead of
+	// treating an unreadable startup state as an active update on some OSes.
+	service := NewService(Config{StatusFile: filepath.Join(dir, "status.json")}, applier)
 	blocker := filepath.Join(dir, "not-a-directory")
 	if err := os.WriteFile(blocker, []byte("file"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	applier := &countedStagedApplier{}
-	service := NewService(Config{StatusFile: filepath.Join(blocker, "status.json")}, applier)
+	service.config.StatusFile = filepath.Join(blocker, "status.json")
 
 	prepareBody := []byte(`{"current_version":"v0.2.1","target_version":"v0.2.2"}`)
 	prepare := httptest.NewRecorder()
