@@ -481,6 +481,28 @@ func TestModelScopedKindWithoutModelDoesNotParkAccount(t *testing.T) {
 	}
 }
 
+func TestHardRateLimitDoesNotEscalateAuthoritativeCooldown(t *testing.T) {
+	p := NewPool([]string{"http://a:3020"}, []string{"a"})
+	hard := Classified{
+		Kind: KindRateLimit, Cooldown: 2 * time.Hour, Hard: true, Failover: true,
+		Model: "hy4flash-free", Message: "WorkBuddy 6004",
+	}
+	p.MarkClassified("a", hard)
+	time.Sleep(10 * time.Millisecond)
+	p.MarkClassified("a", hard)
+	second, _ := p.ByID("a")
+	secondUntil := second.ModelUpstreamDownUntil["hy4flash-free"]
+	time.Sleep(10 * time.Millisecond)
+	p.MarkClassified("a", hard)
+	third, _ := p.ByID("a")
+	thirdUntil := third.ModelUpstreamDownUntil["hy4flash-free"]
+	if delta := thirdUntil.Sub(secondUntil); delta < 0 || delta >= time.Second {
+		t.Fatalf("hard cooldown escalated from %s to %s (delta %s)", secondUntil, thirdUntil, delta)
+	}
+	if third.ModelBackoff["hy4flash-free"] != 2 {
+		t.Fatalf("model backoff level = %d, want 2", third.ModelBackoff["hy4flash-free"])
+	}
+}
 func TestRepeatedFailuresBackOff(t *testing.T) {
 	p := NewPool([]string{"http://a:3020"}, []string{"a"})
 	base := 30 * time.Second

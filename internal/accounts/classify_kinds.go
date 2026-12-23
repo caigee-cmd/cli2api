@@ -39,10 +39,9 @@ func NormalizeCooldownSource(source string) string {
 // bound is shared with persist/restore so a restart cannot resume past it.
 const BackoffMaxLevel = 8
 
-// MaxRateLimitCooldown is the maximum duration a rate_limit cooldown may be
-// set to, including a cooldown restored from SQLite after a restart. It
-// matches the executor's Retry-After clamp so an over-long upstream reset hint
-// cannot park an account for hours.
+// MaxRateLimitCooldown is the maximum ordinary rate_limit cooldown, including
+// a cooldown restored from SQLite after a restart. Provider-declared reset
+// windows with their own bounded policy may use a longer duration.
 const MaxRateLimitCooldown = 10 * time.Minute
 
 // ClampBackoffLevel bounds a persisted or restored backoff ladder value.

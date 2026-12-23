@@ -85,6 +85,27 @@ func TestClassifyWorkBuddyResetPreservesAuthoritativeWindow(t *testing.T) {
 	}); got.Cooldown != maxRetryAfter {
 		t.Fatalf("ordinary rate-limit cooldown = %+v, want %s cap", got, maxRetryAfter)
 	}
+
+	ready := true
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{
+		ID: "workbuddy", Provider: "workbuddy", Ready: &ready,
+		Models: []string{"hy4flash-free", "deepseek-v4.1-flash"},
+	})
+	pool.MarkClassified("workbuddy", Classified{
+		Kind: workBuddy.Kind, Model: "hy4flash-free", Cooldown: workBuddy.Cooldown,
+		Hard: workBuddy.Hard, Source: CooldownSourceUpstream,
+	})
+	item, ok := pool.ByID("workbuddy")
+	if !ok || item.ModelDownUntil["hy4flash-free"].IsZero() || !item.DownUntil.IsZero() {
+		t.Fatalf("WorkBuddy reset must cool only its model: %+v", item)
+	}
+	if itemModelDown(item, RouteQuery{PublicModel: "hy4flash-free"}, time.Now()) != true {
+		t.Fatal("rate-limited model should remain parked until its reset")
+	}
+	if itemModelDown(item, RouteQuery{PublicModel: "deepseek-v4.1-flash"}, time.Now()) {
+		t.Fatal("a sibling model must remain routable")
+	}
 }
 
 func TestCooldownJitterAndRetryAfterUseInjectedSeams(t *testing.T) {
