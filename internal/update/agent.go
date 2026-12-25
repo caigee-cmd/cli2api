@@ -15,24 +15,68 @@ import (
 )
 
 const AgentProtocolVersion = 3
+const AgentJobSafetyVersion = 1
 const maxAgentResponseBytes = 1 << 20
+const AgentStatusSchemaVersion = 2
+
+const (
+	RecoveryActionRetryRollback = "retry_rollback"
+	RecoveryActionMarkFailed    = "mark_failed"
+)
 
 type PrepareRequest struct {
-	CurrentVersion string `json:"current_version"`
-	TargetVersion  string `json:"target_version"`
-	Source         string `json:"source,omitempty"`
+	CurrentVersion                 string `json:"current_version"`
+	TargetVersion                  string `json:"target_version"`
+	Source                         string `json:"source,omitempty"`
+	HostBinaryDigest               string `json:"host_binary_digest,omitempty"`
+	TargetMinimumCompatibleVersion string `json:"target_minimum_compatible_version,omitempty"`
 }
 
 type ApplyRequest struct {
-	CurrentVersion string `json:"current_version"`
-	TargetVersion  string `json:"target_version"`
-	BackupPath     string `json:"backup_path"`
-	Source         string `json:"source,omitempty"`
-	SkipPull       bool   `json:"skip_pull,omitempty"`
+	CurrentVersion   string `json:"current_version"`
+	TargetVersion    string `json:"target_version"`
+	BackupPath       string `json:"backup_path"`
+	BackupHash       string `json:"backup_hash,omitempty"`
+	ArtifactDigest   string `json:"artifact_digest,omitempty"`
+	HostBinaryDigest string `json:"host_binary_digest,omitempty"`
+	Source           string `json:"source,omitempty"`
+	SkipPull         bool   `json:"skip_pull,omitempty"`
+	// MinimumCompatibleVersion is declared by the target release. Once an
+	// update succeeds, older rollback targets below this floor are forbidden.
+	MinimumCompatibleVersion string `json:"minimum_compatible_version,omitempty"`
+	// FencingToken is assigned by the host service from its persisted status.
+	FencingToken uint64 `json:"fencing_token,omitempty"`
 	// AllowDowngrade is set only by the console rollback flow after it has
 	// verified the target against the exposed rollback list. Normal updates and
 	// prepared refreshes must never silently install an older build.
 	AllowDowngrade bool `json:"allow_downgrade,omitempty"`
+}
+
+// RecoveryRequest is the authenticated operator recovery operation accepted by
+// the host updater. Snapshot fields are filled by the service from its
+// persisted status and are never trusted from the HTTP client.
+type RecoveryRequest struct {
+	Action  string `json:"action"`
+	Confirm bool   `json:"confirm,omitempty"`
+
+	JobID                    string              `json:"-"`
+	Source                   string              `json:"-"`
+	CurrentVersion           string              `json:"-"`
+	TargetVersion            string              `json:"-"`
+	BackupPath               string              `json:"-"`
+	BackupHash               string              `json:"-"`
+	ArtifactDigest           string              `json:"-"`
+	ServiceInstanceID        string              `json:"-"`
+	PreviousVersion          string              `json:"-"`
+	PreviousImageID          string              `json:"-"`
+	RollbackImage            string              `json:"-"`
+	TargetImage              string              `json:"-"`
+	HostBinaryDigest         string              `json:"-"`
+	PreviousHostBinaryDigest string              `json:"-"`
+	DataMountIdentity        string              `json:"-"`
+	PreviousNetworks         map[string][]string `json:"-"`
+	MinimumCompatibleVersion string              `json:"-"`
+	FencingToken             uint64              `json:"-"`
 }
 
 type ApplyResponse struct {
@@ -40,22 +84,41 @@ type ApplyResponse struct {
 }
 
 type AgentStatus struct {
-	ProtocolVersion    int    `json:"protocol_version"`
-	Available          bool   `json:"available"`
-	StagedUpdate       bool   `json:"staged_update"`
-	Version            string `json:"version,omitempty"`
-	State              string `json:"state"`
-	JobID              string `json:"job_id,omitempty"`
-	CurrentVersion     string `json:"current_version,omitempty"`
-	TargetVersion      string `json:"target_version,omitempty"`
-	BackupPath         string `json:"backup_path,omitempty"`
-	Error              string `json:"error,omitempty"`
-	StartedAt          string `json:"started_at,omitempty"`
-	FinishedAt         string `json:"finished_at,omitempty"`
-	Source             string `json:"source,omitempty"`
-	GitHubRepository   string `json:"github_repository,omitempty"`
-	ImageRepository    string `json:"image_repository,omitempty"`
-	SourceConfigurable bool   `json:"source_configurable,omitempty"`
+	ProtocolVersion                int                 `json:"protocol_version"`
+	Available                      bool                `json:"available"`
+	StagedUpdate                   bool                `json:"staged_update"`
+	Version                        string              `json:"version,omitempty"`
+	State                          string              `json:"state"`
+	JobID                          string              `json:"job_id,omitempty"`
+	CurrentVersion                 string              `json:"current_version,omitempty"`
+	TargetVersion                  string              `json:"target_version,omitempty"`
+	BackupPath                     string              `json:"backup_path,omitempty"`
+	BackupHash                     string              `json:"backup_hash,omitempty"`
+	ArtifactDigest                 string              `json:"artifact_digest,omitempty"`
+	ServiceInstanceID              string              `json:"service_instance_id,omitempty"`
+	PreviousVersion                string              `json:"previous_version,omitempty"`
+	PreviousImageID                string              `json:"previous_image_id,omitempty"`
+	RollbackImage                  string              `json:"rollback_image,omitempty"`
+	TargetImage                    string              `json:"target_image,omitempty"`
+	HostBinaryDigest               string              `json:"host_binary_digest,omitempty"`
+	PreviousHostBinaryDigest       string              `json:"previous_host_binary_digest,omitempty"`
+	DataMountIdentity              string              `json:"data_mount_identity,omitempty"`
+	PreviousNetworks               map[string][]string `json:"previous_networks,omitempty"`
+	MinimumCompatibleVersion       string              `json:"minimum_compatible_version,omitempty"`
+	TargetMinimumCompatibleVersion string              `json:"target_minimum_compatible_version,omitempty"`
+	JobSafetyVersion               int                 `json:"job_safety_version,omitempty"`
+	SchemaVersion                  int                 `json:"schema_version,omitempty"`
+	Revision                       uint64              `json:"revision,omitempty"`
+	FencingToken                   uint64              `json:"fencing_token,omitempty"`
+	RecoveryReason                 string              `json:"recovery_reason,omitempty"`
+	LastTransitionAt               string              `json:"last_transition_at,omitempty"`
+	Error                          string              `json:"error,omitempty"`
+	StartedAt                      string              `json:"started_at,omitempty"`
+	FinishedAt                     string              `json:"finished_at,omitempty"`
+	Source                         string              `json:"source,omitempty"`
+	GitHubRepository               string              `json:"github_repository,omitempty"`
+	ImageRepository                string              `json:"image_repository,omitempty"`
+	SourceConfigurable             bool                `json:"source_configurable,omitempty"`
 	// SameVersionRefresh means this updater can safely replace a fixed-version
 	// tag with a different build. Older daemons reject equal versions.
 	SameVersionRefresh bool `json:"same_version_refresh,omitempty"`
@@ -68,6 +131,12 @@ type AgentStatus struct {
 type Agent interface {
 	Status(context.Context) (AgentStatus, error)
 	Apply(context.Context, ApplyRequest) (ApplyResponse, error)
+}
+
+// RecoveryAgent is implemented by host updaters that expose authenticated
+// operator recovery for unknown, interrupted, and rollback-failure states.
+type RecoveryAgent interface {
+	Recover(context.Context, RecoveryRequest) (AgentStatus, error)
 }
 
 // SourceUpdater is implemented by updater daemons that support a persisted,
@@ -178,6 +247,15 @@ func (c *AgentClient) Prepare(ctx context.Context, request PrepareRequest) (Appl
 
 func (c *AgentClient) Cancel(ctx context.Context) error {
 	return c.doJSON(ctx, http.MethodPost, "/v1/cancel", map[string]any{}, nil)
+}
+
+func (c *AgentClient) Recover(ctx context.Context, request RecoveryRequest) (AgentStatus, error) {
+	var status AgentStatus
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/recover", request, &status); err != nil {
+		return AgentStatus{}, err
+	}
+	status.Available = true
+	return status, nil
 }
 
 func (c *AgentClient) doJSON(ctx context.Context, method, path string, input, output any) error {

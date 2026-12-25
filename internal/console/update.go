@@ -66,3 +66,14 @@ func (h *Handler) HandleSystemUpdateRollback(w http.ResponseWriter, r *http.Requ
 	}
 	coord.HandleRollback(w, r)
 }
+
+// HandleSystemUpdateRecover exposes the authenticated operator recovery
+// operation for unknown, interrupted, or rollback-failed update states.
+func (h *Handler) HandleSystemUpdateRecover(w http.ResponseWriter, r *http.Request) {
+	coord := h.updateCoordinator()
+	if coord == nil {
+		writeErr(w, http.StatusServiceUnavailable, "update_unavailable", "update coordinator unavailable")
+		return
+	}
+	coord.HandleRecover(w, r)
+}

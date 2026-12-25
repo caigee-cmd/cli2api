@@ -29,8 +29,7 @@ export function LoginPage() {
 
   if (overview && apiKey && !busy) return <Navigate to={from === '/login' ? '/' : from} replace />
 
-  async function onSubmit(event: React.FormEvent) {
-    event.preventDefault()
+  async function submitLogin() {
     const next = password.trim()
     if (!next) {
       setMessage(t('loginNeedKey'))
@@ -67,7 +66,7 @@ export function LoginPage() {
             </div>
             <Toolbar isAttached>
               <Tooltip>
-                <Tooltip.Trigger>
+                <Tooltip.Trigger role="none" tabIndex={-1}>
                   <Button isIconOnly size="sm" variant="ghost" onPress={() => setLang(lang === 'zh' ? 'en' : 'zh')} aria-label={lang === 'zh' ? 'English' : '中文'}>
                     <Globe size={15} />
                   </Button>
@@ -75,7 +74,7 @@ export function LoginPage() {
                 <Tooltip.Content>{lang === 'zh' ? 'English' : '中文'}</Tooltip.Content>
               </Tooltip>
               <Tooltip>
-                <Tooltip.Trigger>
+                <Tooltip.Trigger role="none" tabIndex={-1}>
                   <Button isIconOnly size="sm" variant="ghost" onPress={toggleTheme} aria-label={theme === 'dark' ? 'Light mode' : 'Dark mode'}>
                     {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
                   </Button>
@@ -97,7 +96,7 @@ export function LoginPage() {
 
         <section className="flex items-center px-5 py-10 sm:px-8 lg:px-8 xl:px-10">
           <Card data-gsap-reveal variant="transparent" className="w-full bg-transparent p-0 shadow-none">
-            <form onSubmit={(event) => void onSubmit(event)}>
+            <form onSubmit={(event) => { event.preventDefault(); void submitLogin() }}>
               <Card.Header className="px-2 py-6 sm:px-4">
                 <div className="flex min-w-0 items-center gap-3">
                   <BrandMark size={28} loading={busy} />
@@ -137,7 +136,7 @@ export function LoginPage() {
                   </InputGroup>
                 </TextField>
                 {message ? <PageAlert title={message} /> : <p className="text-caption text-muted">{t('loginHint')}</p>}
-                <Button type="submit" fullWidth size="lg" isPending={busy}>
+                <Button type="submit" fullWidth size="lg" isPending={busy} onPress={() => void submitLogin()}>
                   {busy ? t('loggingInConsole') : t('loginSubmit')}
                   {!busy ? <ArrowRight size={17} /> : null}
                 </Button>

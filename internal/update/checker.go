@@ -12,21 +12,22 @@ type ReleaseSource interface {
 }
 
 type Info struct {
-	CurrentVersion     string    `json:"current_version"`
-	NextVersion        string    `json:"next_version,omitempty"`
-	SameVersion        bool      `json:"same_version,omitempty"`
-	SkippedVersions    []string  `json:"skipped_versions,omitempty"`
-	RollbackVersions   []Release `json:"rollback_versions,omitempty"`
-	RecentReleases     []Release `json:"recent_releases,omitempty"`
-	HasUpdate          bool      `json:"has_update"`
-	Managed            bool      `json:"managed"`
-	Cached             bool      `json:"cached"`
-	Warning            string    `json:"warning,omitempty"`
-	Release            *Release  `json:"release,omitempty"`
-	Source             string    `json:"source,omitempty"`
-	GitHubRepository   string    `json:"github_repository,omitempty"`
-	ImageRepository    string    `json:"image_repository,omitempty"`
-	SourceConfigurable bool      `json:"source_configurable,omitempty"`
+	CurrentVersion       string    `json:"current_version"`
+	NextVersion          string    `json:"next_version,omitempty"`
+	MinCompatibleVersion string    `json:"min_compatible_version,omitempty"`
+	SameVersion          bool      `json:"same_version,omitempty"`
+	SkippedVersions      []string  `json:"skipped_versions,omitempty"`
+	RollbackVersions     []Release `json:"rollback_versions,omitempty"`
+	RecentReleases       []Release `json:"recent_releases,omitempty"`
+	HasUpdate            bool      `json:"has_update"`
+	Managed              bool      `json:"managed"`
+	Cached               bool      `json:"cached"`
+	Warning              string    `json:"warning,omitempty"`
+	Release              *Release  `json:"release,omitempty"`
+	Source               string    `json:"source,omitempty"`
+	GitHubRepository     string    `json:"github_repository,omitempty"`
+	ImageRepository      string    `json:"image_repository,omitempty"`
+	SourceConfigurable   bool      `json:"source_configurable,omitempty"`
 }
 
 type Checker struct {
@@ -110,8 +111,13 @@ func (c *Checker) Check(ctx context.Context, force bool) (Info, error) {
 	}
 	info := Info{CurrentVersion: currentVersion, Managed: true}
 	if next, ok, sameVersion := SelectLatestRelease(currentVersion, c.currentCommit, c.currentBuildTime, releases); ok {
+		minimum, markerErr := ReleaseMinimumCompatibleVersion(next)
+		if markerErr != nil {
+			return Info{}, markerErr
+		}
 		info.HasUpdate = true
 		info.NextVersion = next.TagName
+		info.MinCompatibleVersion = minimum
 		info.SameVersion = sameVersion
 		info.SkippedVersions = UpgradePath(currentVersion, next.TagName, releases)
 		info.Release = &next

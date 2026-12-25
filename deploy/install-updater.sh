@@ -130,6 +130,42 @@ reconcile_application() {
   echo "Application is already connected to the managed updater."
 }
 
+ensure_master_key() {
+  local key_path key_id key_file
+  key_path="$(read_env_value CLI2API_MASTER_KEY_HOST_PATH)"
+  key_path="${CLI2API_MASTER_KEY_HOST_PATH:-${key_path}}"
+  if [[ -z "${key_path}" ]]; then
+    key_path="${QODER_DATA_DIR:-${HOME}/.cli2api}/master.key"
+  fi
+  key_id="$(read_env_value CLI2API_MASTER_KEY_ID)"
+  key_id="${CLI2API_MASTER_KEY_ID:-${key_id:-active}}"
+  if [[ ! -f "${key_path}" ]]; then
+    mkdir -p "$(dirname "${key_path}")"
+    chmod 0700 "$(dirname "${key_path}")"
+    if command -v openssl >/dev/null 2>&1; then
+      (umask 077 && openssl rand -hex 32 > "${key_path}")
+    else
+      (umask 077 && od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "${key_path}")
+    fi
+    echo "Created a new 32-byte master key at ${key_path}. Back it up securely; losing it makes stored credentials unrecoverable."
+  fi
+  key_file="$(read_env_value CLI2API_MASTER_KEY_FILE)"
+  if [[ -z "${key_file}" ]]; then
+    key_file=/run/secrets/cli2api_master_key
+    set_env_value CLI2API_MASTER_KEY_FILE "${key_file}"
+  fi
+  if [[ -z "${key_id}" ]]; then
+    echo "CLI2API_MASTER_KEY_ID is required." >&2
+    exit 1
+  fi
+  if [[ -z "${key_file}" ]]; then
+    echo "CLI2API_MASTER_KEY_FILE is required." >&2
+    exit 1
+  fi
+  set_env_value CLI2API_MASTER_KEY_HOST_PATH "${key_path}"
+  set_env_value CLI2API_MASTER_KEY_ID "${key_id}"
+}
+
 set_env_value() {
   local key="$1"
   local value="$2"
@@ -261,6 +297,7 @@ install_linux() {
   fi
   require_commands docker systemctl install mktemp awk curl stat chown
   ensure_env_file
+  ensure_master_key
   apply_repository_source
   if ! docker container inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
     echo "Start ${CONTAINER_NAME} before installing the managed updater." >&2
@@ -300,6 +337,15 @@ install_linux() {
     install -m 0755 "${temp_dir}/cli2api-updater" /usr/local/bin/cli2api-updater
   fi
   rm -rf "${temp_dir}"
+
+  if ! /usr/local/bin/cli2api-updater --preflight \
+      --compose-file "${COMPOSE_FILE}" \
+      --env-file "${ENV_FILE}" \
+      --container "${CONTAINER_NAME}" \
+      --listen 127.0.0.1:3011; then
+    echo "Host safety preflight failed; refusing to install the managed updater." >&2
+    exit 1
+  fi
 
   install -d -m 0750 /run/cli2api-updater
   install -d -m 0700 /var/lib/cli2api-updater
@@ -350,6 +396,7 @@ install_macos() {
     exit 1
   fi
   ensure_env_file
+  ensure_master_key
   apply_repository_source
   if ! docker container inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
     echo "Start ${CONTAINER_NAME} before installing the managed updater." >&2
@@ -399,6 +446,14 @@ install_macos() {
     echo "Released updater asset unavailable; building from the checked-out source."
     (cd "${ROOT_DIR}" && go build -trimpath -o "${binary}" ./cmd/updater)
     chmod 0755 "${binary}"
+  fi
+  if ! "${binary}" --preflight \
+      --compose-file "${COMPOSE_FILE}" \
+      --env-file "${ENV_FILE}" \
+      --container "${CONTAINER_NAME}" \
+      --listen 127.0.0.1:3011; then
+    echo "Host safety preflight failed; refusing to install the managed updater." >&2
+    exit 1
   fi
   printf '%s\n' "${token}" > "${token_file}"
   chmod 0600 "${token_file}"

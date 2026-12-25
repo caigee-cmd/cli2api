@@ -32,10 +32,11 @@ type Coordinator struct {
 	// UpdateProbe allows the host updater's readiness check to pass while
 	// Maintenance keeps business traffic blocked during a startup health check
 	// or rollback. It must never be used to bypass Maintenance for /api or /v1.
-	UpdateProbe atomic.Bool
-	Running     atomic.Bool
-	mu          sync.Mutex
-	Job         *Job
+	UpdateProbe  atomic.Bool
+	Running      atomic.Bool
+	mu           sync.Mutex
+	Job          *Job
+	lastRevision uint64
 
 	// Background update jobs (prepare/apply/monitor) share one lifecycle so
 	// App.Close can cancel in-flight HTTP/SQLite work and wait for it before
@@ -137,16 +138,124 @@ type repositoryReleaseChecker interface {
 }
 
 type Job struct {
-	JobID          string `json:"job_id"`
-	AgentJobID     string `json:"agent_job_id,omitempty"`
-	State          string `json:"state"`
-	CurrentVersion string `json:"current_version,omitempty"`
-	TargetVersion  string `json:"target_version,omitempty"`
-	Source         string `json:"source,omitempty"`
-	BackupPath     string `json:"backup_path,omitempty"`
-	Error          string `json:"error,omitempty"`
-	StartedAt      string `json:"started_at,omitempty"`
-	FinishedAt     string `json:"finished_at,omitempty"`
+	JobID                          string              `json:"job_id"`
+	AgentJobID                     string              `json:"agent_job_id,omitempty"`
+	State                          string              `json:"state"`
+	CurrentVersion                 string              `json:"current_version,omitempty"`
+	TargetVersion                  string              `json:"target_version,omitempty"`
+	Source                         string              `json:"source,omitempty"`
+	BackupPath                     string              `json:"backup_path,omitempty"`
+	BackupHash                     string              `json:"backup_hash,omitempty"`
+	ArtifactDigest                 string              `json:"artifact_digest,omitempty"`
+	ServiceInstanceID              string              `json:"service_instance_id,omitempty"`
+	PreviousVersion                string              `json:"previous_version,omitempty"`
+	PreviousImageID                string              `json:"previous_image_id,omitempty"`
+	RollbackImage                  string              `json:"rollback_image,omitempty"`
+	TargetImage                    string              `json:"target_image,omitempty"`
+	HostBinaryDigest               string              `json:"host_binary_digest,omitempty"`
+	PreviousHostBinaryDigest       string              `json:"previous_host_binary_digest,omitempty"`
+	DataMountIdentity              string              `json:"data_mount_identity,omitempty"`
+	PreviousNetworks               map[string][]string `json:"previous_networks,omitempty"`
+	MinimumCompatibleVersion       string              `json:"minimum_compatible_version,omitempty"`
+	TargetMinimumCompatibleVersion string              `json:"target_minimum_compatible_version,omitempty"`
+	Revision                       uint64              `json:"revision,omitempty"`
+	FencingToken                   uint64              `json:"fencing_token,omitempty"`
+	RecoveryReason                 string              `json:"recovery_reason,omitempty"`
+	LastTransitionAt               string              `json:"last_transition_at,omitempty"`
+	Error                          string              `json:"error,omitempty"`
+	StartedAt                      string              `json:"started_at,omitempty"`
+	FinishedAt                     string              `json:"finished_at,omitempty"`
+}
+
+func copyAgentStatusFields(job *Job, status AgentStatus) {
+	if job == nil {
+		return
+	}
+	if status.BackupPath != "" {
+		job.BackupPath = status.BackupPath
+	}
+	if status.BackupHash != "" {
+		job.BackupHash = status.BackupHash
+	}
+	if status.ArtifactDigest != "" {
+		job.ArtifactDigest = status.ArtifactDigest
+	}
+	if status.ServiceInstanceID != "" {
+		job.ServiceInstanceID = status.ServiceInstanceID
+	}
+	if status.PreviousVersion != "" {
+		job.PreviousVersion = status.PreviousVersion
+	}
+	if status.PreviousImageID != "" {
+		job.PreviousImageID = status.PreviousImageID
+	}
+	if status.RollbackImage != "" {
+		job.RollbackImage = status.RollbackImage
+	}
+	if status.TargetImage != "" {
+		job.TargetImage = status.TargetImage
+	}
+	if status.HostBinaryDigest != "" {
+		job.HostBinaryDigest = status.HostBinaryDigest
+	}
+	if status.PreviousHostBinaryDigest != "" {
+		job.PreviousHostBinaryDigest = status.PreviousHostBinaryDigest
+	}
+	if status.DataMountIdentity != "" {
+		job.DataMountIdentity = status.DataMountIdentity
+	}
+	if len(status.PreviousNetworks) > 0 {
+		job.PreviousNetworks = cloneNetworks(status.PreviousNetworks)
+	}
+	if status.MinimumCompatibleVersion != "" {
+		job.MinimumCompatibleVersion = status.MinimumCompatibleVersion
+	}
+	if status.TargetMinimumCompatibleVersion != "" {
+		job.TargetMinimumCompatibleVersion = status.TargetMinimumCompatibleVersion
+	}
+	if status.Revision > job.Revision {
+		job.Revision = status.Revision
+	}
+	if status.FencingToken > job.FencingToken {
+		job.FencingToken = status.FencingToken
+	}
+	if status.RecoveryReason != "" {
+		job.RecoveryReason = status.RecoveryReason
+	}
+	if status.LastTransitionAt != "" {
+		job.LastTransitionAt = status.LastTransitionAt
+	}
+}
+
+func cloneNetworks(in map[string][]string) map[string][]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for name, aliases := range in {
+		out[name] = append([]string(nil), aliases...)
+	}
+	return out
+}
+
+func (c *Coordinator) acceptRevisionLocked(status AgentStatus) bool {
+	if status.Revision == 0 {
+		// Unversioned legacy host status (and status scripts that predate the
+		// revision field) are accepted as observations; the job identity and
+		// terminal/active state checks still fence them.
+		return true
+	}
+	if status.Revision < c.lastRevision {
+		return false
+	}
+	c.lastRevision = status.Revision
+	return true
+}
+
+func (c *Coordinator) acceptRevision(status AgentStatus) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.acceptRevisionLocked(status)
 }
 
 type systemUpdateInfo struct {
@@ -216,11 +325,30 @@ func (c *Coordinator) restoreAgentStatusForJob(expectedJobID string, status Agen
 	return c.restoreAgentStatusForJobMode(expectedJobID, status, false)
 }
 
+func transitionCoordinatorJob(job *Job, to, message, finishedAt string) bool {
+	if job == nil || to == "" {
+		return false
+	}
+	if job.State != "" && job.State != to && !CanCoordinatorTransition(job.State, to) {
+		return false
+	}
+	job.State = to
+	job.Error = message
+	if finishedAt != "" {
+		job.FinishedAt = finishedAt
+	}
+	return true
+}
+
 func (c *Coordinator) restoreAgentStatusForJobMode(expectedJobID string, status AgentStatus, startup bool) bool {
 	if !status.Available || strings.TrimSpace(status.State) == "" {
 		return false
 	}
 	c.mu.Lock()
+	if !c.acceptRevisionLocked(status) {
+		c.mu.Unlock()
+		return false
+	}
 	if expectedJobID != "" && (c.Job == nil || c.Job.JobID != expectedJobID || terminalAgentState(c.Job.State)) {
 		c.mu.Unlock()
 		return false
@@ -233,8 +361,12 @@ func (c *Coordinator) restoreAgentStatusForJobMode(expectedJobID string, status 
 		c.Job.AgentJobID = status.JobID
 	}
 	if c.Job != nil && status.State != "idle" {
-		c.Job.State = status.State
-		c.Job.Error = status.Error
+		if status.State != HostStateUnknown && status.State != HostStateInterrupted {
+			if !transitionCoordinatorJob(c.Job, status.State, status.Error, status.FinishedAt) && c.Job.State != status.State {
+				c.mu.Unlock()
+				return false
+			}
+		}
 		if status.CurrentVersion != "" {
 			c.Job.CurrentVersion = status.CurrentVersion
 		}
@@ -244,9 +376,7 @@ func (c *Coordinator) restoreAgentStatusForJobMode(expectedJobID string, status 
 		if status.Source != "" {
 			c.Job.Source = status.Source
 		}
-		if status.BackupPath != "" {
-			c.Job.BackupPath = status.BackupPath
-		}
+		copyAgentStatusFields(c.Job, status)
 	}
 	c.mu.Unlock()
 	c.configureSource(status)
@@ -284,7 +414,9 @@ func (c *Coordinator) restoreAgentStatusForJobMode(expectedJobID string, status 
 			c.UpdateProbe.Store(false)
 			c.goBackground(func() { c.monitor(local.JobID, status.JobID) })
 		} else {
-			c.Maintenance.Store(false)
+			// Preparation is part of the maintenance window: business traffic
+			// stays blocked until the image is explicitly ready_to_apply.
+			c.Maintenance.Store(true)
 			c.UpdateProbe.Store(false)
 			c.goBackground(func() { c.monitorPrepared(local.JobID, status.JobID) })
 		}
@@ -295,8 +427,8 @@ func (c *Coordinator) restoreAgentStatusForJobMode(expectedJobID string, status 
 		if c.Job == nil {
 			c.Job = jobFromAgentStatus(status)
 		} else {
-			c.Job.State = status.State
-			c.Job.Error = status.Error
+			copyAgentStatusFields(c.Job, status)
+			_ = transitionCoordinatorJob(c.Job, status.State, status.Error, status.FinishedAt)
 		}
 		c.mu.Unlock()
 		c.Maintenance.Store(true)
@@ -313,9 +445,11 @@ func (c *Coordinator) restoreAgentStatusForJobMode(expectedJobID string, status 
 			c.Job.Error = "Updater reports no active job"
 			c.Job.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 		} else if c.Job != nil {
-			c.Job.State = status.State
-			c.Job.Error = status.Error
-			c.Job.FinishedAt = status.FinishedAt
+			copyAgentStatusFields(c.Job, status)
+			if !transitionCoordinatorJob(c.Job, status.State, status.Error, status.FinishedAt) && c.Job.State != status.State {
+				c.mu.Unlock()
+				return false
+			}
 		}
 		c.mu.Unlock()
 		c.Maintenance.Store(false)
@@ -329,6 +463,12 @@ func (c *Coordinator) restoreAgentStatusForJobMode(expectedJobID string, status 
 func agentStatusMatchesJob(job *Job, status AgentStatus) bool {
 	if job == nil {
 		return true
+	}
+	if job.FencingToken != 0 && status.FencingToken != 0 && job.FencingToken != status.FencingToken {
+		return false
+	}
+	if status.Revision != 0 && job.Revision != 0 && status.Revision < job.Revision {
+		return false
 	}
 	if job.AgentJobID != "" && job.AgentJobID == status.JobID {
 		return true
@@ -346,7 +486,7 @@ func agentStatusMatchesJob(job *Job, status AgentStatus) bool {
 }
 
 func jobFromAgentStatus(status AgentStatus) *Job {
-	return &Job{
+	job := &Job{
 		JobID:          "agent-" + status.JobID,
 		AgentJobID:     status.JobID,
 		State:          status.State,
@@ -358,6 +498,8 @@ func jobFromAgentStatus(status AgentStatus) *Job {
 		StartedAt:      status.StartedAt,
 		FinishedAt:     status.FinishedAt,
 	}
+	copyAgentStatusFields(job, status)
+	return job
 }
 
 func (c *Coordinator) observeAgentStatus(status AgentStatus) {
@@ -369,6 +511,13 @@ func (c *Coordinator) observeAgentStatus(status AgentStatus) {
 	if c.Job == nil || c.Job.AgentJobID == "" || c.Job.AgentJobID != status.JobID || terminalAgentState(c.Job.State) {
 		return
 	}
+	if status.Revision != 0 && c.Job.Revision != 0 && status.Revision < c.Job.Revision {
+		return
+	}
+	if !c.acceptRevisionLocked(status) {
+		return
+	}
+	copyAgentStatusFields(c.Job, status)
 	if isUpdaterRestartInterruption(status) {
 		c.Maintenance.Store(true)
 		c.UpdateProbe.Store(false)
@@ -376,16 +525,21 @@ func (c *Coordinator) observeAgentStatus(status AgentStatus) {
 		return
 	}
 	if terminalAgentState(status.State) {
-		c.Job.State = status.State
-		c.Job.Error = status.Error
-		c.Job.FinishedAt = status.FinishedAt
+		if !transitionCoordinatorJob(c.Job, status.State, status.Error, status.FinishedAt) {
+			c.Maintenance.Store(true)
+			c.UpdateProbe.Store(false)
+			c.Running.Store(true)
+			return
+		}
 		c.Maintenance.Store(false)
 		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 		return
 	}
 	if status.State == "ready_to_apply" {
-		c.Job.State = status.State
+		if !transitionCoordinatorJob(c.Job, status.State, status.Error, status.FinishedAt) {
+			return
+		}
 		c.Maintenance.Store(false)
 		c.UpdateProbe.Store(false)
 		c.Running.Store(true)
@@ -539,6 +693,8 @@ func (c *Coordinator) HandlePrepare(w http.ResponseWriter, _ *http.Request) {
 	c.mu.Lock()
 	c.Job = &Job{JobID: jobID, State: "preparing", StartedAt: time.Now().UTC().Format(time.RFC3339)}
 	c.mu.Unlock()
+	c.Maintenance.Store(true)
+	c.UpdateProbe.Store(false)
 	c.goBackground(func() { c.prepareImage(jobID) })
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID})
 }
@@ -577,6 +733,62 @@ func (c *Coordinator) HandleRollback(w http.ResponseWriter, r *http.Request) {
 	c.UpdateProbe.Store(false)
 	c.goBackground(func() { c.rollback(jobID, target) })
 	writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID, "target_version": target})
+}
+
+// HandleRecover forwards an authenticated operator recovery action to the host
+// updater. The host status file remains authoritative; this method never
+// invents a recovered state locally.
+func (c *Coordinator) HandleRecover(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
+		return
+	}
+	var body struct {
+		Action  string `json:"action"`
+		Confirm bool   `json:"confirm,omitempty"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	body.Action = strings.TrimSpace(body.Action)
+	switch body.Action {
+	case RecoveryActionRetryRollback, RecoveryActionMarkFailed:
+	default:
+		writeErr(w, http.StatusBadRequest, "invalid_recovery_action", "action must be retry_rollback or mark_failed")
+		return
+	}
+	statusCtx, cancel := context.WithTimeout(r.Context(), updaterStatusRequestTimeout)
+	status, statusErr := c.agentStatus(statusCtx)
+	cancel()
+	if statusErr != nil || !status.Available {
+		message := "Updater daemon is unavailable"
+		if statusErr != nil {
+			message = statusErr.Error()
+		}
+		writeErr(w, http.StatusBadGateway, "updater_unavailable", message)
+		return
+	}
+	if !IsHostRecoverableState(status.State) {
+		writeErr(w, http.StatusConflict, "update_not_recoverable", "updater is not in a recoverable state")
+		return
+	}
+	agent, ok := c.Agent.(RecoveryAgent)
+	if !ok {
+		writeErr(w, http.StatusConflict, "update_recovery_unsupported", "installed host updater does not support operator recovery")
+		return
+	}
+	recoverCtx, recoverCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	updated, err := agent.Recover(recoverCtx, RecoveryRequest{Action: body.Action, Confirm: body.Confirm})
+	recoverCancel()
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, "update_recovery_failed", err.Error())
+		return
+	}
+	c.observeAgentStatus(updated)
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "agent": updated})
 }
 
 func (c *Coordinator) HandleSource(w http.ResponseWriter, r *http.Request) {
@@ -759,6 +971,7 @@ func (c *Coordinator) prepareImage(jobID string) {
 			job.Error = message
 			job.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 		})
+		c.Maintenance.Store(false)
 		c.UpdateProbe.Store(false)
 		c.Running.Store(false)
 	}
@@ -810,6 +1023,7 @@ func (c *Coordinator) prepareImage(jobID string) {
 		job.CurrentVersion = info.CurrentVersion
 		job.TargetVersion = info.NextVersion
 		job.Source = source
+		job.TargetMinimumCompatibleVersion = info.MinCompatibleVersion
 	})
 	if !status.StagedUpdate {
 		c.Maintenance.Store(true)
@@ -827,6 +1041,9 @@ func (c *Coordinator) prepareImage(jobID string) {
 
 	setUpdateState("submitting")
 	request := PrepareRequest{CurrentVersion: info.CurrentVersion, TargetVersion: info.NextVersion, Source: source}
+	if status.JobSafetyVersion >= AgentJobSafetyVersion {
+		request.TargetMinimumCompatibleVersion = info.MinCompatibleVersion
+	}
 	prepareCtx, prepareCancel := context.WithTimeout(ctx, 8*time.Second)
 	response, err := agent.Prepare(prepareCtx, request)
 	prepareCancel()
@@ -904,6 +1121,7 @@ func (c *Coordinator) prepareOneShot(jobID string) {
 		job.CurrentVersion = info.CurrentVersion
 		job.TargetVersion = info.NextVersion
 		job.Source = source
+		job.TargetMinimumCompatibleVersion = info.MinCompatibleVersion
 	})
 
 	c.submitOneShot(jobID, info.CurrentVersion, info.NextVersion, source, false)
@@ -967,12 +1185,74 @@ func (c *Coordinator) rollback(jobID, targetVersion string) {
 		fail("version is not in the allowed rollback list")
 		return
 	}
+	if err := validateRollbackCompatibility(targetVersion, status, info); err != nil {
+		fail(err.Error())
+		return
+	}
 	c.Mutate(jobID, func(job *Job) {
 		job.CurrentVersion = info.CurrentVersion
 		job.TargetVersion = targetVersion
 		job.Source = source
 	})
 	c.submitOneShot(jobID, info.CurrentVersion, targetVersion, source, true)
+}
+
+func validateRollbackCompatibility(target string, status AgentStatus, info Info) error {
+	targetVersion, err := ParseVersion(target)
+	if err != nil {
+		return fmt.Errorf("invalid rollback target version")
+	}
+	if err := validateRollbackEvidence(target, status.MinimumCompatibleVersion, status.BackupPath); err != nil {
+		return err
+	}
+	for _, release := range info.RollbackVersions {
+		if release.TagName != target {
+			continue
+		}
+		minimum, markerErr := ReleaseMinimumCompatibleVersion(release)
+		if markerErr != nil {
+			return markerErr
+		}
+		if minimum == "" {
+			return nil
+		}
+		parsed, parseErr := ParseVersion(minimum)
+		if parseErr != nil || targetVersion.Compare(parsed) < 0 {
+			return fmt.Errorf("rollback target %s does not satisfy its own compatibility floor %s", target, minimum)
+		}
+		return nil
+	}
+	return nil
+}
+
+func (c *Coordinator) createVerifiedBackup(ctx context.Context) (string, string, error) {
+	if c.Backup == nil {
+		return "", "", fmt.Errorf("backup unavailable")
+	}
+	keep, err := BackupRetentionFromEnv()
+	if err != nil {
+		return "", "", err
+	}
+	backup, err := c.Backup(ctx, filepath.Join(c.DataDir, "backups"), keep)
+	if err != nil {
+		return "", "", err
+	}
+	backupPath := strings.TrimSpace(backup.Path)
+	if backupPath == "" && strings.TrimSpace(backup.Name) != "" {
+		backupPath = filepath.Join(c.DataDir, "backups", backup.Name)
+	}
+	if backupPath == "" {
+		return "", "", fmt.Errorf("backup returned no path")
+	}
+	verification, err := VerifySQLiteBackup(ctx, backupPath)
+	if err != nil {
+		return "", "", fmt.Errorf("verify pre-update sqlite backup: %w", err)
+	}
+	name := strings.TrimSpace(backup.Name)
+	if name == "" {
+		name = filepath.Base(backupPath)
+	}
+	return filepath.Join("/data/backups", name), verification.SHA256, nil
 }
 
 func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion, source string, allowDowngrade bool) {
@@ -984,25 +1264,34 @@ func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion, source
 		c.Running.Store(false)
 	}
 	c.Mutate(jobID, func(job *Job) { job.State = "backing_up" })
-	if c.Backup == nil {
-		fail("backup unavailable")
-		return
-	}
-	backup, err := c.Backup(ctx, filepath.Join(c.DataDir, "backups"), 3)
+	backupPath, backupHash, err := c.createVerifiedBackup(ctx)
 	if err != nil {
 		fail(err.Error())
 		return
 	}
+	var minimumCompatible string
+	c.mu.Lock()
+	if c.Job != nil && c.Job.JobID == jobID {
+		minimumCompatible = c.Job.TargetMinimumCompatibleVersion
+	}
+	c.mu.Unlock()
 	c.Mutate(jobID, func(job *Job) {
-		job.BackupPath = filepath.Join("/data/backups", backup.Name)
+		job.BackupPath = backupPath
+		job.BackupHash = backupHash
 		job.State = "submitting"
 	})
+	status, _ := c.agentStatus(ctx)
+	hardened := status.JobSafetyVersion >= AgentJobSafetyVersion
 	request := ApplyRequest{
 		CurrentVersion: currentVersion,
 		TargetVersion:  targetVersion,
-		BackupPath:     filepath.Join("/data/backups", backup.Name),
+		BackupPath:     backupPath,
 		Source:         source,
 		AllowDowngrade: allowDowngrade,
+	}
+	if hardened {
+		request.BackupHash = backupHash
+		request.MinimumCompatibleVersion = minimumCompatible
 	}
 	applyCtx, applyCancel := context.WithTimeout(ctx, 8*time.Second)
 	response, err := c.Agent.Apply(applyCtx, request)
@@ -1041,14 +1330,7 @@ func (c *Coordinator) applyPrepared(jobID string) {
 		return
 	}
 	ctx := c.backgroundContext()
-	if c.Backup == nil {
-		c.Finish(jobID, "failed", "backup unavailable", true)
-		c.Maintenance.Store(false)
-		c.UpdateProbe.Store(false)
-		c.Running.Store(false)
-		return
-	}
-	backup, err := c.Backup(ctx, filepath.Join(c.DataDir, "backups"), 3)
+	backupPath, backupHash, err := c.createVerifiedBackup(ctx)
 	if err != nil {
 		c.Finish(jobID, "failed", err.Error(), true)
 		c.Maintenance.Store(false)
@@ -1057,10 +1339,29 @@ func (c *Coordinator) applyPrepared(jobID string) {
 		return
 	}
 	c.Mutate(jobID, func(job *Job) {
-		job.BackupPath = filepath.Join("/data/backups", backup.Name)
+		job.BackupPath = backupPath
+		job.BackupHash = backupHash
 		job.State = "submitting"
 	})
-	request := ApplyRequest{CurrentVersion: job.CurrentVersion, TargetVersion: job.TargetVersion, BackupPath: filepath.Join("/data/backups", backup.Name), Source: job.Source}
+	status, statusErr := c.agentStatus(ctx)
+	if statusErr != nil {
+		c.Finish(jobID, "failed", statusErr.Error(), true)
+		c.Maintenance.Store(false)
+		c.UpdateProbe.Store(false)
+		c.Running.Store(false)
+		return
+	}
+	request := ApplyRequest{
+		CurrentVersion: job.CurrentVersion,
+		TargetVersion:  job.TargetVersion,
+		BackupPath:     backupPath,
+		Source:         job.Source,
+	}
+	if status.JobSafetyVersion >= AgentJobSafetyVersion {
+		request.BackupHash = backupHash
+		request.HostBinaryDigest = job.HostBinaryDigest
+		request.MinimumCompatibleVersion = job.TargetMinimumCompatibleVersion
+	}
 	applyCtx, applyCancel := context.WithTimeout(ctx, 8*time.Second)
 	response, err := agent.ApplyPrepared(applyCtx, request)
 	applyCancel()
@@ -1092,30 +1393,101 @@ func (c *Coordinator) monitorPrepared(jobID, agentJobID string) {
 		statusCtx, cancel := context.WithTimeout(ctx, updaterStatusRequestTimeout)
 		status, err := c.agentStatus(statusCtx)
 		cancel()
+		if err == nil && status.Available && !c.acceptRevision(status) {
+			if !sleepContext(ctx, updaterStatusPollInterval) {
+				return
+			}
+			continue
+		}
 		if err == nil && status.Available && status.State == "idle" && status.JobID == "" {
 			c.finishMonitoredJob(jobID, agentJobID, "failed", "Update cancelled")
 			return
 		}
 		if err == nil && status.Available && status.JobID == agentJobID {
+			// Keep the coordinator's local projection in step with the host's
+			// durable status. Earlier code only updated it after the switch below
+			// for preparation states, so a direct ready_to_apply observation left
+			// the local job in preparing_image and the monitor loop could never
+			// settle. copyAgentStatusFieldsForMonitor is revision-gated and keeps
+			// the local job ID.
+			c.mu.Lock()
+			if c.Job != nil && c.Job.JobID == jobID && c.Job.AgentJobID == agentJobID && !terminalAgentState(c.Job.State) {
+				if status.Revision == 0 || c.Job.Revision == 0 || status.Revision >= c.Job.Revision {
+					c.copyAgentStatusFieldsForMonitor(c.Job, status)
+				}
+			}
+			c.mu.Unlock()
 			switch status.State {
 			case "ready_to_apply":
-				c.mutateMonitoredJob(jobID, agentJobID, func(job *Job) { job.State = "ready_to_apply" })
-				c.setMonitoredMaintenance(jobID, agentJobID, false)
+				// The host job is the single durable fact source. The coordinator
+				// projection is derived from the host observation; validate it as an
+				// allowed projection edge (or an idempotent ready state) and reject
+				// stale revisions, but never invent readiness from an unknown state.
+				c.mu.Lock()
+				if c.Job == nil || c.Job.JobID != jobID || c.Job.AgentJobID != agentJobID || terminalAgentState(c.Job.State) {
+					c.mu.Unlock()
+					return
+				}
+				if status.Revision != 0 && c.Job.Revision != 0 && status.Revision < c.Job.Revision {
+					c.mu.Unlock()
+					continue
+				}
+				if c.Job.State != CoordinatorStateReadyToApply && !canHostReadyProjection(c.Job.State) {
+					c.mu.Unlock()
+					c.setMonitoredMaintenance(jobID, agentJobID, true)
+					if !sleepContext(ctx, updaterStatusPollInterval) {
+						return
+					}
+					continue
+				}
+				c.acceptRevisionLocked(status)
+				c.Job.State = CoordinatorStateReadyToApply
+				copyAgentStatusFields(c.Job, status)
+				c.Job.Error = ""
+				c.Maintenance.Store(false)
+				c.UpdateProbe.Store(false)
+				c.Running.Store(true)
+				c.mu.Unlock()
 				return
 			case "succeeded", "failed", "rolled_back":
-				c.finishMonitoredJob(jobID, agentJobID, status.State, status.Error)
-				return
+				if c.finishMonitoredJobFromStatus(jobID, agentJobID, status) {
+					return
+				}
 			}
 			if updaterApplyActive(status) {
-				c.mutateMonitoredJob(jobID, agentJobID, func(job *Job) {
-					job.State = "running"
-					job.BackupPath = status.BackupPath
-				})
-				c.setMonitoredMaintenance(jobID, agentJobID, true)
-				c.monitor(jobID, agentJobID)
+				c.mu.Lock()
+				if c.Job == nil || c.Job.JobID != jobID || c.Job.AgentJobID != agentJobID || terminalAgentState(c.Job.State) {
+					c.mu.Unlock()
+					return
+				}
+				if !c.acceptRevisionLocked(status) {
+					c.mu.Unlock()
+					continue
+				}
+				c.Job.State = CoordinatorStateRunning
+				c.Job.BackupPath = status.BackupPath
+				copyAgentStatusFields(c.Job, status)
+				c.Maintenance.Store(true)
+				c.UpdateProbe.Store(false)
+				c.Running.Store(true)
+				c.mu.Unlock()
+				c.goBackground(func() { c.monitor(jobID, agentJobID) })
 				return
 			}
-			c.setMonitoredMaintenance(jobID, agentJobID, false)
+			// Preparation phases keep business traffic blocked until the image
+			// is ready_to_apply or the job reaches a terminal state.
+			c.mu.Lock()
+			if c.Job != nil && c.Job.JobID == jobID && c.Job.AgentJobID == agentJobID && !terminalAgentState(c.Job.State) && c.acceptRevisionLocked(status) {
+				c.copyAgentStatusFieldsForMonitor(c.Job, status)
+				c.Maintenance.Store(true)
+				c.UpdateProbe.Store(false)
+				c.Running.Store(true)
+			}
+			c.mu.Unlock()
+		} else {
+			// A different job ID or a failed status read cannot prove the
+			// container safe; keep maintenance fail-closed.
+			c.setMonitoredMaintenance(jobID, agentJobID, true)
 		}
 		if !sleepContext(ctx, updaterStatusPollInterval) {
 			return
@@ -1123,6 +1495,60 @@ func (c *Coordinator) monitorPrepared(jobID, agentJobID string) {
 	}
 }
 
+// canHostReadyProjection reports whether a coordinator-local projection may
+// adopt the host's durable ready_to_apply observation. The host state file is
+// the source of truth; these are the legal pre-apply local phases.
+func canHostReadyProjection(state string) bool {
+	switch state {
+	case "", CoordinatorStatePreparing, CoordinatorStateChecking, CoordinatorStateSubmitting,
+		CoordinatorStatePreparingImage, CoordinatorStateBackingUp, CoordinatorStateRunning,
+		CoordinatorStateApplyingUnknown, CoordinatorStateRecovering:
+		return true
+	default:
+		return false
+	}
+}
+
+// finishMonitoredJobFromStatus applies the host terminal state and revision in
+// one critical section. Stale revisions never settle a job.
+func (c *Coordinator) finishMonitoredJobFromStatus(jobID, agentJobID string, status AgentStatus) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Job == nil || c.Job.JobID != jobID || c.Job.AgentJobID != agentJobID || terminalAgentState(c.Job.State) {
+		return false
+	}
+	if !c.acceptRevisionLocked(status) {
+		return false
+	}
+	if !transitionCoordinatorJob(c.Job, status.State, status.Error, status.FinishedAt) {
+		return false
+	}
+	copyAgentStatusFields(c.Job, status)
+	c.Maintenance.Store(false)
+	c.UpdateProbe.Store(false)
+	c.Running.Store(false)
+	return true
+}
+
+// copyAgentStatusFieldsForMonitor copies host-owned fields while preserving
+// local job identity and only advancing monotonic revision tokens.
+func (c *Coordinator) copyAgentStatusFieldsForMonitor(job *Job, status AgentStatus) {
+	if job == nil {
+		return
+	}
+	if status.Revision >= job.Revision {
+		job.Revision = status.Revision
+	}
+	if status.FencingToken >= job.FencingToken {
+		job.FencingToken = status.FencingToken
+	}
+	if status.State != "" {
+		job.State = status.State
+	}
+	if status.Error != "" || terminalAgentState(status.State) || status.State == "ready_to_apply" {
+		job.Error = status.Error
+	}
+}
 func (c *Coordinator) adoptPrepared(status AgentStatus) *Job {
 	if status.State != "ready_to_apply" || strings.TrimSpace(status.JobID) == "" {
 		return c.Snapshot()
@@ -1138,7 +1564,11 @@ func (c *Coordinator) adoptPrepared(status AgentStatus) *Job {
 			copy := *c.Job
 			return &copy
 		}
-		c.Job.State = "ready_to_apply"
+		if c.Job.State != "" && c.Job.State != CoordinatorStateReadyToApply && !CanCoordinatorTransition(c.Job.State, CoordinatorStateReadyToApply) {
+			copy := *c.Job
+			return &copy
+		}
+		c.Job.State = CoordinatorStateReadyToApply
 		c.Job.AgentJobID = status.JobID
 		if c.Job.CurrentVersion == "" {
 			c.Job.CurrentVersion = status.CurrentVersion
@@ -1149,12 +1579,14 @@ func (c *Coordinator) adoptPrepared(status AgentStatus) *Job {
 		if c.Job.Source == "" {
 			c.Job.Source = status.Source
 		}
+		copyAgentStatusFields(c.Job, status)
 		c.Job.Error = ""
 		c.Running.Store(true)
 		copy := *c.Job
 		return &copy
 	}
-	job := &Job{JobID: "agent-" + status.JobID, AgentJobID: status.JobID, State: "ready_to_apply", CurrentVersion: status.CurrentVersion, TargetVersion: status.TargetVersion, Source: status.Source, StartedAt: status.StartedAt}
+	job := jobFromAgentStatus(status)
+	job.State = "ready_to_apply"
 	c.Job = job
 	c.Running.Store(true)
 	copy := *job
@@ -1340,6 +1772,12 @@ func (c *Coordinator) monitor(jobID, agentJobID string) {
 		statusCtx, cancel := context.WithTimeout(ctx, updaterStatusRequestTimeout)
 		status, err := c.agentStatus(statusCtx)
 		cancel()
+		if err == nil && status.Available && !c.acceptRevision(status) {
+			if !sleepContext(ctx, updaterStatusPollInterval) {
+				return
+			}
+			continue
+		}
 		if err == nil && status.Available && status.State == "idle" && status.JobID == "" {
 			c.finishMonitoredJob(jobID, agentJobID, "failed", "Update cancelled")
 			return
@@ -1390,6 +1828,12 @@ func (c *Coordinator) monitorAmbiguousApply(jobID string) {
 		statusCtx, cancel := context.WithTimeout(ctx, updaterStatusRequestTimeout)
 		status, err := c.agentStatus(statusCtx)
 		cancel()
+		if err == nil && status.Available && !c.acceptRevision(status) {
+			if !sleepContext(ctx, updaterStatusPollInterval) {
+				return
+			}
+			continue
+		}
 		if err == nil && c.restoreAgentStatusForJob(jobID, status) {
 			return
 		}
@@ -1428,7 +1872,7 @@ func updaterStateActive(state string) bool {
 }
 
 func BlocksDuringUpdate(path string) bool {
-	if path == "/api/system/update" || path == "/api/system/update/prepare" || path == "/api/system/update/apply" || path == "/api/system/update/cancel" || path == "/api/system/update/rollback" || path == "/health" {
+	if path == "/api/system/update" || path == "/api/system/update/prepare" || path == "/api/system/update/apply" || path == "/api/system/update/cancel" || path == "/api/system/update/rollback" || path == "/api/system/update/recover" || path == "/health" {
 		return false
 	}
 	return strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/v1/")

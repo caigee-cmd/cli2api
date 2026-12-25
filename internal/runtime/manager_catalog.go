@@ -154,7 +154,8 @@ func (m *Manager) refreshAccountModelsForced(ctx context.Context, item Item, for
 		close(attempt.done)
 		m.catalogMu.Unlock()
 	}()
-	return m.fetchAccountModels(ctx, item)
+	catalogVersion := m.nextAccountObservation(item.ID, AccountEventCatalog)
+	return m.fetchAccountModels(ctx, item, catalogVersion)
 }
 
 // noteCatalogFailure records a failed refresh and returns the backoff it just
@@ -493,7 +494,7 @@ func catalogModelsUsable(models []providers.ModelInfo) bool {
 	return false
 }
 
-func (m *Manager) applyCatalogModels(item Item, models []providers.ModelInfo, clientVersion, versionChannel string) error {
+func (m *Manager) applyCatalogModels(ctx context.Context, item Item, models []providers.ModelInfo, clientVersion, versionChannel string, catalogVersion uint64) error {
 	if !catalogModelsUsable(models) {
 		err := &CatalogRefreshError{
 			Type: CatalogRefreshTypeEmptyResult,
@@ -504,13 +505,20 @@ func (m *Manager) applyCatalogModels(item Item, models []providers.ModelInfo, cl
 		m.logCatalogErr(item, err)
 		return err
 	}
-	m.pool.MergeCatalog(item.ID, models, clientVersion, versionChannel)
-	m.pool.MergeNativeModels(item.ID, providers.NativeModelMap(models))
-	m.recordCatalogSuccess(item, len(models), clientVersion)
+	// The state machine fences out-of-order catalog observations by version
+	// and projects the accepted immutable snapshot into the pool.
+	accepted := m.applyCatalogObservation(ctx, item.ID, catalogVersion, AccountCatalogObservation{
+		Models:         cloneModelInfos(models),
+		ClientVersion:  clientVersion,
+		VersionChannel: versionChannel,
+	}, m.catalogNow())
+	if accepted {
+		m.recordCatalogSuccess(item, len(models), clientVersion)
+	}
 	return nil
 }
 
-func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
+func (m *Manager) fetchAccountModels(ctx context.Context, item Item, catalogVersion uint64) error {
 	if m == nil || m.pool == nil || item.ID == "" {
 		return nil
 	}
@@ -522,7 +530,7 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
 	adapter, registered := m.providers.Get(item.Provider)
 	registeredWorker := registered && adapter.Worker != nil
 	if !registeredWorker && (item.Runtime == string(providers.RuntimeInProcess) || strings.TrimSpace(item.URL) == "") {
-		return m.fetchProviderModels(ctx, item, channel, requestedVersion)
+		return m.fetchProviderModels(ctx, item, channel, requestedVersion, catalogVersion)
 	}
 	if registered && adapter.Models != nil {
 		models, err := adapter.Models.Models(ctx, item.ID)
@@ -535,7 +543,7 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
 		// promotes or the adapter reports a fallback during the request, the
 		// result remains visibly stale and a later refresh cannot mistake it for
 		// the newly selected version.
-		return m.applyCatalogModels(item, models, requestedVersion, channel)
+		return m.applyCatalogModels(ctx, item, models, requestedVersion, channel, catalogVersion)
 	}
 	// Fallback for tests / incomplete registries without adapter.Models:
 	// talk to the legacy child-process worker /admin/models through the
@@ -556,7 +564,7 @@ func (m *Manager) fetchAccountModels(ctx context.Context, item Item) error {
 		m.logCatalogRefresh(item, status, rawBody, err)
 		return err
 	}
-	return m.applyCatalogModels(item, models, requestedVersion, channel)
+	return m.applyCatalogModels(ctx, item, models, requestedVersion, channel, catalogVersion)
 }
 
 func (m *Manager) recordCatalogSuccess(item Item, models int, clientVersion string) {
@@ -629,7 +637,7 @@ func (m *Manager) logCatalogRefresh(item Item, status int, rawBody string, err e
 	}
 }
 
-func (m *Manager) fetchProviderModels(ctx context.Context, item Item, channel, requestedVersion string) error {
+func (m *Manager) fetchProviderModels(ctx context.Context, item Item, channel, requestedVersion string, catalogVersion uint64) error {
 	if m.providers == nil {
 		return fmt.Errorf("providers registry unavailable")
 	}
@@ -643,5 +651,5 @@ func (m *Manager) fetchProviderModels(ctx context.Context, item Item, channel, r
 		m.logCatalogErr(item, err)
 		return err
 	}
-	return m.applyCatalogModels(item, models, requestedVersion, channel)
+	return m.applyCatalogModels(ctx, item, models, requestedVersion, channel, catalogVersion)
 }

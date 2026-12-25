@@ -41,6 +41,11 @@ func (s *stubLogs) Start(entry accounts.RequestLog) {
 	s.entries = append(s.entries, entry)
 }
 
+func (s *stubLogs) StartDurable(ctx context.Context, entry accounts.RequestLog) error {
+	s.entries = append(s.entries, entry)
+	return nil
+}
+
 func TestPrepareRejectsBareModelWhenPoolDisabled(t *testing.T) {
 	ex := NewChatExecutor(NewPool(nil, nil), "")
 	_, err := ex.Prepare(PrepareInput{

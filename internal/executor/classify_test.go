@@ -413,7 +413,7 @@ func TestClassifyErrorUnsupportedIsNotAccountFailure(t *testing.T) {
 	if got.Kind != KindInvalidRequest || got.Failover || got.Cooldown != 0 || got.Status != 400 {
 		t.Fatalf("ErrUnsupported classified as account failure: %+v", got)
 	}
-	if got.Code != "unsupported" {
+	if got.Code != providers.UnsupportedCapabilityCode {
 		t.Fatalf("code=%q", got.Code)
 	}
 }

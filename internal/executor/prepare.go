@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -83,6 +84,7 @@ type AggregationCatalog interface {
 
 type RequestStarter interface {
 	Start(entry accounts.RequestLog)
+	StartDurable(ctx context.Context, entry accounts.RequestLog) error
 }
 
 // IdentityAPIKeyID is the console API key id that should be attributed to a
@@ -226,7 +228,7 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 		parseMs = timing.ParseMilliseconds()
 	}
 	if in.Logs != nil {
-		in.Logs.Start(accounts.RequestLog{
+		start := accounts.RequestLog{
 			ID:                  requestID,
 			CreatedAt:           started,
 			Stream:              request.Stream,
@@ -238,7 +240,23 @@ func (e ChatExecutor) Prepare(in PrepareInput) (PreparedRequest, error) {
 			EmptyMessageIndexes: translate.EmptyMessageIndexes(request.Messages),
 			MessageRoles:        translate.MessageRoles(request.Messages),
 			ParseMs:             parseMs,
-		})
+		}
+		// The request ledger must contain the minimal Start row before any
+		// route attempt can begin. Production recorders implement this as a
+		// synchronous durable write; test/legacy recorders may fall back to
+		// the non-blocking path inside StartDurable.
+		if durable, ok := in.Logs.(interface {
+			StartDurable(context.Context, accounts.RequestLog) error
+		}); ok {
+			if err := durable.StartDurable(in.Context, start); err != nil {
+				return PreparedRequest{}, &PrepareError{
+					Status: http.StatusServiceUnavailable, Code: "request_ledger_unavailable",
+					Message: "request ledger unavailable: " + err.Error(),
+				}
+			}
+		} else {
+			in.Logs.Start(start)
+		}
 	}
 	effectiveAllow := in.Identity.AllowedProviders
 	if aggregatePlan != nil && accounts.IsAggregationOnly(in.Identity.AllowedProviders) {

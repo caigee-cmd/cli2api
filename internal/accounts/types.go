@@ -244,12 +244,33 @@ type ProviderModelSetting struct {
 	ReasoningEffort string
 }
 
+// CheckinRecord is one persisted check-in claim attempt with its provider
+// request id, verified reward/time and failure reason.
 type CheckinRecord struct {
-	ID        string    `json:"id"`
-	AccountID string    `json:"account_id"`
-	Status    string    `json:"status"`
-	Message   string    `json:"message"`
-	CreatedAt time.Time `json:"created_at"`
+	ID                string    `json:"id"`
+	AccountID         string    `json:"account_id"`
+	Status            string    `json:"status"`
+	Message           string    `json:"message"`
+	CreatedAt         time.Time `json:"created_at"`
+	ProviderRequestID string    `json:"provider_request_id,omitempty"`
+	Reward            *float64  `json:"reward,omitempty"`
+	VerifiedAt        string    `json:"verified_at,omitempty"`
+	FailureReason     string    `json:"failure_reason,omitempty"`
+}
+
+// CheckinContractRecord is the write side for one claim attempt. The legacy
+// RecordCheckin signature stays compatible by wrapping this with an empty
+// contract.
+type CheckinContractRecord struct {
+	Status            string
+	Message           string
+	At                time.Time
+	ProviderRequestID string
+	Reward            *float64
+	VerifiedAt        string
+	FailureReason     string
+	Source            string
+	CanWriteClaimTime bool
 }
 
 // CooldownRow is one persisted cooldown: account-wide when Model is empty,

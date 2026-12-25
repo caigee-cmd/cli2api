@@ -482,6 +482,7 @@ type usageExtraction struct {
 	invalidMessage  string
 	hasNumbers      bool
 	hasTotal        bool
+	hasRemaining    bool
 	remaining       float64
 	used            float64
 	total           float64
@@ -502,6 +503,7 @@ func readExtraction(object map[string]any) usageExtraction {
 	remaining, hasRemaining := floatField(object, "remaining")
 	used, hasUsed := floatField(object, "used")
 	total, hasTotal := floatField(object, "total")
+	out.hasRemaining = hasRemaining
 	out.hasNumbers = hasRemaining || hasUsed || hasTotal
 	out.hasTotal = hasTotal
 	out.remaining, out.used, out.total = remaining, used, total
@@ -524,7 +526,6 @@ func (e usageExtraction) quota(now time.Time) *providers.QuotaInfo {
 	if e.planName != "" && !e.hasNumbers {
 		return &providers.QuotaInfo{
 			Unit: "balance", Plan: e.planName, FetchedAt: now.UTC().Format(time.RFC3339), ProviderID: ProviderID,
-			Windows: []providers.QuotaWindow{{ID: "balance", Label: e.planName, Unit: "balance"}},
 		}
 	}
 	if !e.hasNumbers {
@@ -535,11 +536,12 @@ func (e usageExtraction) quota(now time.Time) *providers.QuotaInfo {
 	if !e.hasTotal {
 		exceeded := e.remaining <= 0
 		return &providers.QuotaInfo{
-			Remaining: e.remaining, Unit: "balance", Exceeded: exceeded,
+			Remaining: e.remaining, RemainingReported: e.hasRemaining, Unit: "balance", Exceeded: exceeded,
 			Plan: e.planName, FetchedAt: now.UTC().Format(time.RFC3339), ProviderID: ProviderID,
 		}
 	}
 	info := creditInfo(e.used, e.total, e.remaining, false, now)
+	info.RemainingReported = true
 	info.Unit = "balance"
 	info.Plan = e.planName
 	return info

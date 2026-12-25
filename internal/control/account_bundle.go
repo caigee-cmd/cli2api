@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -22,10 +23,14 @@ const (
 // Native Qoder accounts carry user_blob/machine_id; all other providers carry
 // an already-normalized credential payload.
 type AccountBundleCredential struct {
-	Format     string          `json:"format"`
-	Credential json.RawMessage `json:"credential,omitempty"`
-	UserBlob   string          `json:"user_blob,omitempty"`
-	MachineID  string          `json:"machine_id,omitempty"`
+	// SourceAccountID is the original account whose identity is authenticated
+	// by an encrypted export envelope. It is intentionally separate from the
+	// newly allocated import account id.
+	SourceAccountID string `json:"source_account_id,omitempty"`
+	Format          string `json:"format"`
+	Credential      string `json:"credential,omitempty"`
+	UserBlob        string `json:"user_blob,omitempty"`
+	MachineID       string `json:"machine_id,omitempty"`
 }
 
 // AccountBundleEntry is one account plus its settings and credential.
@@ -56,6 +61,104 @@ type AccountBundle struct {
 	ExportedAt string               `json:"exported_at"`
 	Count      int                  `json:"count"`
 	Accounts   []AccountBundleEntry `json:"accounts"`
+	// Integrity authenticates the credential-bearing metadata of an encrypted
+	// bundle with the external master keyring. Routing/display fields such as
+	// Name, Enabled, or ProxyURL are intentionally excluded so an operator can
+	// adjust them before import, while swapping a credential, format, source
+	// account id, or provider/region between entries is rejected as a whole.
+	Integrity string `json:"integrity,omitempty"`
+}
+
+type bundleIntegrityItem struct {
+	SourceAccountID string `json:"source_account_id"`
+	Provider        string `json:"provider"`
+	Region          string `json:"region"`
+	Format          string `json:"format"`
+	Credential      string `json:"credential,omitempty"`
+	UserBlob        string `json:"user_blob,omitempty"`
+	MachineID       string `json:"machine_id,omitempty"`
+}
+
+const bundleIntegrityPurpose = "credential-export-bundle-integrity:v1"
+
+func (b AccountBundle) canonicalIntegrityPayload() ([]byte, error) {
+	items := make([]bundleIntegrityItem, len(b.Accounts))
+	for i, entry := range b.Accounts {
+		item := bundleIntegrityItem{
+			Provider: strings.TrimSpace(entry.Provider),
+			Region:   strings.TrimSpace(entry.Region),
+		}
+		if entry.Credential != nil {
+			item.SourceAccountID = strings.TrimSpace(entry.Credential.SourceAccountID)
+			item.Format = strings.TrimSpace(entry.Credential.Format)
+			item.Credential = entry.Credential.Credential
+			item.UserBlob = entry.Credential.UserBlob
+			item.MachineID = entry.Credential.MachineID
+		}
+		items[i] = item
+	}
+	return json.Marshal(struct {
+		Format   string                `json:"format"`
+		Version  int                   `json:"version"`
+		Accounts []bundleIntegrityItem `json:"accounts"`
+	}{Format: strings.TrimSpace(b.Format), Version: b.Version, Accounts: items})
+}
+
+func bundleHasEncryptedCredential(bundle AccountBundle) bool {
+	for _, entry := range bundle.Accounts {
+		if entry.Credential == nil {
+			continue
+		}
+		if isEncryptedExportEnvelope(entry.Credential.Credential) || isEncryptedExportEnvelope(entry.Credential.UserBlob) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Accounts) sealBundleIntegrity(bundle AccountBundle) (string, error) {
+	payload, err := bundle.canonicalIntegrityPayload()
+	if err != nil {
+		return "", err
+	}
+	// Seal the canonical manifest under a dedicated purpose. Import opens it
+	// and compares the exact canonical bytes with the supplied bundle.
+	exporter := a.credentialExporter()
+	if exporter == nil {
+		return "", operationError("credential_export_unavailable", "bundle integrity requires a configured master keyring")
+	}
+	return exporter.SealCredentialExport(bundleIntegrityPurpose, payload)
+}
+
+func (a *Accounts) verifyBundleIntegrity(bundle AccountBundle) error {
+	if !bundleHasEncryptedCredential(bundle) {
+		return nil
+	}
+	decoder := a.credentialExporter()
+	if decoder == nil {
+		return operationError("credential_export_unavailable", "encrypted bundle integrity verification requires a configured master keyring")
+	}
+	opener, ok := decoder.(interface {
+		OpenCredentialExport(purpose, ciphertext string) ([]byte, error)
+	})
+	if !ok {
+		return operationError("credential_export_unavailable", "credential exporter cannot verify bundle integrity")
+	}
+	if strings.TrimSpace(bundle.Integrity) == "" {
+		return operationError("invalid_bundle_integrity", "encrypted account bundle is missing its integrity tag")
+	}
+	expectedPayload, err := bundle.canonicalIntegrityPayload()
+	if err != nil {
+		return operationError("invalid_bundle_integrity", "bundle integrity payload cannot be encoded")
+	}
+	authenticatedPayload, err := opener.OpenCredentialExport(bundleIntegrityPurpose, bundle.Integrity)
+	if err != nil {
+		return operationError("invalid_bundle_integrity", "account bundle integrity verification failed")
+	}
+	if len(authenticatedPayload) != len(expectedPayload) || subtle.ConstantTimeCompare(authenticatedPayload, expectedPayload) != 1 {
+		return operationError("invalid_bundle_integrity", "account bundle credential metadata was modified after export")
+	}
+	return nil
 }
 
 // ExportBundle builds a portable migration file from every stored account.
@@ -93,18 +196,31 @@ func (a *Accounts) ExportBundle(ctx context.Context) (AccountBundle, error) {
 		// A missing credential is not fatal: keep the account configuration so
 		// the operator can sign in again after the move.
 		if exported, exportErr := a.Export(ctx, account.ID); exportErr == nil {
-			credential := &AccountBundleCredential{Format: exported.Format}
+			credential := &AccountBundleCredential{
+				SourceAccountID: exported.SourceAccountID,
+				Format:          exported.Format,
+			}
 			if exported.Format == "qoder-native-v1" {
 				credential.UserBlob = exported.UserBlob
+				if isEncryptedExportEnvelope(credential.UserBlob) {
+					credential.Format = exported.Format
+				}
 				credential.MachineID = exported.MachineID
 			} else {
-				credential.Credential = json.RawMessage(exported.Credential)
+				credential.Credential = exported.Credential
 			}
 			entry.Credential = credential
 		}
 		bundle.Accounts = append(bundle.Accounts, entry)
 	}
 	bundle.Count = len(bundle.Accounts)
+	if bundleHasEncryptedCredential(bundle) {
+		tag, tagErr := a.sealBundleIntegrity(bundle)
+		if tagErr != nil {
+			return AccountBundle{}, tagErr
+		}
+		bundle.Integrity = tag
+	}
 	return bundle, nil
 }
 
@@ -117,6 +233,9 @@ func (a *Accounts) ImportBundle(ctx context.Context, bundle AccountBundle) (Acco
 	}
 	if bundle.Version > AccountBundleVersion {
 		return AccountImportResult{}, operationError("unsupported_format", fmt.Sprintf("unsupported account bundle version %d", bundle.Version))
+	}
+	if err := a.verifyBundleIntegrity(bundle); err != nil {
+		return AccountImportResult{}, err
 	}
 	result := AccountImportResult{Object: "import_result", Data: make([]accounts.Account, 0, len(bundle.Accounts))}
 	for i, entry := range bundle.Accounts {
@@ -168,17 +287,37 @@ func (a *Accounts) importBundleEntry(ctx context.Context, entry AccountBundleEnt
 		if credential.Format == "qoder-native-v1" {
 			blob, err := base64.StdEncoding.DecodeString(credential.UserBlob)
 			if err != nil {
-				cleanup()
-				return accounts.Account{}, fmt.Errorf("user_blob must be base64: %w", err)
+				if !isEncryptedExportEnvelope(credential.UserBlob) {
+					cleanup()
+					return accounts.Account{}, fmt.Errorf("user_blob must be base64: %w", err)
+				}
+			}
+			userBlob := blob
+			if isEncryptedExportEnvelope(credential.UserBlob) {
+				decoded, decodeErr := a.DecodeEncryptedExportCredential(credential.SourceAccountID, credential.Format, credential.UserBlob)
+				if decodeErr != nil {
+					cleanup()
+					return accounts.Account{}, decodeErr
+				}
+				userBlob = decoded
 			}
 			if err := a.store().SaveCredential(ctx, account.ID, "native", accounts.NativeCredential{
-				UserBlob: blob, MachineID: credential.MachineID,
+				UserBlob: userBlob, MachineID: credential.MachineID,
 			}); err != nil {
 				cleanup()
 				return accounts.Account{}, err
 			}
-		} else if len(credential.Credential) > 0 {
-			if err := a.store().SaveCredentialPayload(ctx, account.ID, credential.Format, credential.Credential); err != nil {
+		} else if strings.TrimSpace(credential.Credential) != "" {
+			payload := []byte(credential.Credential)
+			if isEncryptedExportEnvelope(credential.Credential) {
+				decoded, decodeErr := a.DecodeEncryptedExportCredential(credential.SourceAccountID, credential.Format, credential.Credential)
+				if decodeErr != nil {
+					cleanup()
+					return accounts.Account{}, decodeErr
+				}
+				payload = decoded
+			}
+			if err := a.store().SaveCredentialPayload(ctx, account.ID, credential.Format, payload); err != nil {
 				cleanup()
 				return accounts.Account{}, err
 			}

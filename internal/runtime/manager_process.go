@@ -112,19 +112,25 @@ func (m *Manager) ReplaceProxyAPIKey(ctx context.Context, key string) error {
 		return nil
 	}
 	m.mu.Lock()
+	previousKey := m.config.ProxyAPIKey
 	m.config.ProxyAPIKey = key
-	accounts := make([]Account, 0, len(m.processes))
+	ids := make([]string, 0, len(m.processes))
 	for id := range m.processes {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	// Never call the store while holding the global Manager lock.
+	accounts := make([]Account, 0, len(ids))
+	for _, id := range ids {
 		account, err := m.store.Get(ctx, id)
 		if err != nil {
-			m.mu.Unlock()
+			m.restoreProxyAPIKeyConfig(previousKey)
 			return err
 		}
 		if account.Enabled {
 			accounts = append(accounts, account)
 		}
 	}
-	m.mu.Unlock()
 	// Push to the starter outside the manager lock; the default starter is the
 	// pointer *ExecStarter, so assert the behavior interface rather than the
 	// concrete (and never-matching) value type.
@@ -133,26 +139,46 @@ func (m *Manager) ReplaceProxyAPIKey(ctx context.Context, key string) error {
 	}
 	for _, account := range accounts {
 		if err := m.stopAccount(account.ID); err != nil {
+			m.restoreProxyAPIKeyConfig(previousKey)
 			return err
 		}
 		if err := m.startAccountWithRecovery(ctx, account); err != nil {
+			m.restoreProxyAPIKeyConfig(previousKey)
 			return err
 		}
 	}
 	return nil
 }
 
+// restoreProxyAPIKeyConfig rolls the manager and starter configuration back
+// after a partial ReplaceProxyAPIKey failure so future worker starts do not
+// inherit a key that SQLite and the live verifier never committed.
+func (m *Manager) restoreProxyAPIKeyConfig(previousKey string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.config.ProxyAPIKey = previousKey
+	m.mu.Unlock()
+	if starter, ok := m.starter.(APIKeyConfigurableStarter); ok {
+		starter.SetProxyAPIKey(previousKey)
+	}
+}
+
 func (m *Manager) startAccount(ctx context.Context, account Account) error {
 	// A new run generation fences Probe results captured from the previous
 	// item, including an explicit stop/start that reuses the same account ID.
 	m.invalidateInProcessProbe(account.ID)
-	// An explicit start takes ownership from any in-flight recovery pass.
-	m.mu.Lock()
-	if m.startEpoch == nil {
-		m.startEpoch = map[string]uint64{}
+	if m.accountState != nil {
+		m.accountState.SeedAccount(account)
 	}
-	m.startEpoch[account.ID]++
-	m.mu.Unlock()
+	// An explicit start takes ownership from any in-flight recovery pass. The
+	// durable state-machine epoch is the floor so a restart never reuses an
+	// epoch that persisted worker events still reference.
+	epoch := m.nextStartEpoch(account.ID)
+	if m.accountState != nil {
+		m.accountState.AdvanceEpoch(account.ID, epoch)
+	}
 	return m.startAccountInternal(ctx, account)
 }
 
@@ -172,6 +198,7 @@ func (m *Manager) startAccountInternal(ctx context.Context, account Account) err
 	if err != nil {
 		return err
 	}
+	epoch := m.currentStartEpoch(account.ID)
 	if descriptor.Runtime == providers.RuntimeInProcess {
 		if err := m.ensureNoChildWorker(account.ID); err != nil {
 			return err
@@ -187,6 +214,9 @@ func (m *Manager) startAccountInternal(ctx context.Context, account Account) err
 			Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 			EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 			RuntimeState: "starting",
+		})
+		m.applyWorkerObservation(ctx, account.ID, epoch, AccountWorkerObservation{
+			Runtime: string(descriptor.Runtime), State: "starting",
 		})
 		return nil
 	}
@@ -215,6 +245,9 @@ func (m *Manager) startAccountInternal(ctx context.Context, account Account) err
 			Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 			EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 			Ready: &ready, RuntimeState: "ready",
+		})
+		m.applyWorkerObservation(ctx, account.ID, epoch, AccountWorkerObservation{
+			Runtime: string(providers.RuntimeInProcess), State: "ready",
 		})
 		return nil
 	}
@@ -248,6 +281,9 @@ func (m *Manager) startAccountInternal(ctx context.Context, account Account) err
 		Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 		EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 		Ready: &notReady, RuntimeState: "starting",
+	})
+	m.applyWorkerObservation(ctx, account.ID, epoch, AccountWorkerObservation{
+		Runtime: string(descriptor.Runtime), State: "starting",
 	})
 
 	if worker == nil {
@@ -299,6 +335,9 @@ func (m *Manager) startAccountInternal(ctx context.Context, account Account) err
 		Weight: NormalizeWeight(account.Priority), MaxInFlight: account.MaxInFlight, Quota: account.Quota, CreditFloor: account.CreditFloor, PercentFloor: account.PercentFloor,
 		EnabledModels: account.EnabledModels, ModelsRestricted: account.ModelsRestricted,
 		Ready: &notReady, RuntimeState: "starting",
+	})
+	m.applyWorkerObservation(ctx, account.ID, epoch, AccountWorkerObservation{
+		Runtime: string(descriptor.Runtime), URL: process.URL(), Restarts: restarts, State: "starting",
 	})
 	go m.watchAccount(account.ID, process)
 	return nil
@@ -491,6 +530,7 @@ func (m *Manager) stopAccount(id string) error {
 	// the live item so the old response cannot write readiness back afterwards.
 	m.invalidateInProcessProbe(id)
 	m.pool.Remove(id)
+	m.applyWorkerObservation(context.Background(), id, m.currentStartEpoch(id), AccountWorkerObservation{State: "stopped"})
 	return m.stopChildProcess(id)
 }
 

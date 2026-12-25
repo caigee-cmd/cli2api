@@ -10,7 +10,7 @@ export function PageAlert({
   description?: string
 }) {
   return (
-    <Alert status={status}>
+    <Alert status={status} role="alert">
       <Alert.Indicator />
       <Alert.Content>
         <Alert.Title>{title}</Alert.Title>

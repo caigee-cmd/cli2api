@@ -681,3 +681,93 @@ func TestOpenStoreEnablesWAL(t *testing.T) {
 		t.Fatalf("journal_mode = %q, want wal", mode)
 	}
 }
+
+func TestCheckinContractRecordNeverWritesClaimTimeForNonConfirmed(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "checkin-contract.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	account, err := store.Create(ctx, accounts.CreateAccount{Name: "checkin", Provider: "qoder", Region: "cn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
+	if err := store.RecordCheckinWithContract(ctx, account.ID, accounts.CheckinContractRecord{
+		Status: "success", Message: "claimed", At: initial, VerifiedAt: initial.Format(time.RFC3339Nano),
+		ProviderRequestID: "claim-1", Reward: floatPtr(5), CanWriteClaimTime: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	account, err = store.Get(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if account.LastCheckinAt != initial.Format(time.RFC3339Nano) {
+		t.Fatalf("initial claim time = %q", account.LastCheckinAt)
+	}
+	reward := 5.0
+	for _, status := range []string{"error", "pending_verification", "claimed", "already"} {
+		if err := store.RecordCheckinWithContract(ctx, account.ID, accounts.CheckinContractRecord{
+			Status: status, Message: status, At: initial.Add(time.Hour),
+			VerifiedAt:        initial.Add(time.Hour).Format(time.RFC3339Nano),
+			ProviderRequestID: "claim-2", FailureReason: "not confirmed",
+			CanWriteClaimTime: false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		current, err := store.Get(ctx, account.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.LastCheckinAt != initial.Format(time.RFC3339Nano) {
+			t.Fatalf("status %s overwrote claim time: %q", status, current.LastCheckinAt)
+		}
+	}
+	if err := store.RecordCheckinWithContract(ctx, account.ID, accounts.CheckinContractRecord{
+		Status: "already", Message: "upstream already", Source: "upstream",
+		At: initial.Add(2 * time.Hour), VerifiedAt: initial.Add(2 * time.Hour).Format(time.RFC3339Nano),
+		ProviderRequestID: "claim-2", FailureReason: "not confirmed", CanWriteClaimTime: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.Get(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.LastCheckinAt != initial.Format(time.RFC3339Nano) {
+		t.Fatalf("status-only sync overwrote claim time: %q", current.LastCheckinAt)
+	}
+	records, err := store.ListCheckinRecords(ctx, account.ID, 10)
+	if err != nil || len(records) != 6 {
+		t.Fatalf("records = %+v err=%v", records, err)
+	}
+	latest := records[0]
+	if latest.Status != "already" || latest.ProviderRequestID != "claim-2" ||
+		latest.FailureReason != "not confirmed" || latest.Reward != nil || latest.VerifiedAt == "" {
+		t.Fatalf("latest contract record = %+v", latest)
+	}
+	first := records[len(records)-1]
+	if first.Reward == nil || *first.Reward != reward || first.ProviderRequestID != "claim-1" ||
+		first.VerifiedAt != initial.Format(time.RFC3339Nano) {
+		t.Fatalf("first contract record = %+v", first)
+	}
+	if err := store.RecordCheckinStatus(ctx, account.ID, accounts.CheckinStatusUpdate{
+		Status: "already", Message: "upstream", Source: "upstream",
+		SyncedAt: initial.Add(3 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err = store.Get(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.LastCheckinAt != initial.Format(time.RFC3339Nano) {
+		t.Fatalf("status-only sync overwrote claim time: %q", current.LastCheckinAt)
+	}
+	records, err = store.ListCheckinRecords(ctx, account.ID, 10)
+	if err != nil || len(records) != 6 {
+		t.Fatalf("records after status sync = %+v err=%v", records, err)
+	}
+}

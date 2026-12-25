@@ -102,7 +102,7 @@ Legacy `round-robin` / `least-quota-first` / `most-quota-first` are hard-cut: bo
 </p>
 
 - Bring your own accounts. CLI2API does not supply accounts, quotas, or an official API.
-- Compatibility is not full parity. Messages / Responses keep no server-side conversation and run no upstream-specific tools.
+- Compatibility is not full parity. Messages keep no server-side conversation. Responses support encrypted, API-key-scoped, TTL- and size-bounded `previous_response_id` and `conversation` state when an external master keyring is configured (`previous_response_id` and `conversation` cannot be combined). Upstream-specific tools are never executed by the gateway, and fields that cannot be converted losslessly return `unsupported_capability`.
 - Images depend on the upstream and the model, exposed as `supports_images`. What each provider currently supports is in the [deployment guide](deploy/README.md).
 - One model ID routes across upstreams by default, and a system setting turns that off. Key grants and region constraints still apply.
 - An upstream protocol change can break compatibility. Request logs omit prompt and completion bodies by default.

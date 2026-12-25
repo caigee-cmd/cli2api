@@ -56,3 +56,30 @@ func TestRegistryRoundTrip(t *testing.T) {
 		t.Fatalf("got=%+v ok=%v", got, ok)
 	}
 }
+
+func TestValidateRejectsUnimplementedProtocolAndMediaCapabilities(t *testing.T) {
+	s := providerspec.Spec{
+		ID: "x", Label: "X", Runtime: providerspec.RuntimeInProcess,
+		Dialect: providerspec.DialectOpenAIChat, TransformProfile: providerspec.ProfileCompat,
+		Regions: []providerspec.Region{{ID: "r", Label: "R"}},
+	}
+	for _, tc := range []struct {
+		name string
+		caps providerspec.Capabilities
+	}{
+		{"embeddings", providerspec.Capabilities{Embeddings: true}},
+		{"gemini", providerspec.Capabilities{Gemini: true}},
+		{"audio", providerspec.Capabilities{Audio: true}},
+		{"video", providerspec.Capabilities{Video: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.Capabilities = tc.caps
+			if err := s.Validate(); err == nil {
+				t.Fatalf("%s capability without a validated implementation must fail validation", tc.name)
+			}
+			if _, err := providerspec.Parse([]byte("id: x\nlabel: X\nruntime: in_process\ndialect: openai_chat\ntransform_profile: compat\nregions:\n  - id: r\n    label: R\ncapabilities:\n  " + tc.name + ": true\n")); err == nil {
+				t.Fatalf("YAML %s without implementation must fail parsing", tc.name)
+			}
+		})
+	}
+}

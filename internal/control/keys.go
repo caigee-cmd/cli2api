@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -20,8 +21,23 @@ const (
 	apiKeyTouchInterval = 30 * time.Second
 )
 
+// ErrAPIKeyCodecUnavailable means secure API-key storage was requested without
+// a configured codec. Create and Reveal fail closed instead of falling back to
+// legacy in-database encryption or plaintext.
+var ErrAPIKeyCodecUnavailable = errors.New("api key codec is not configured")
+
+// APIKeyCodec seals and opens console API-key secrets. Implementations own the
+// key material outside SQLite; control only invokes the codec.
+type APIKeyCodec interface {
+	SealAPIKey(plaintext string) (string, error)
+	OpenAPIKey(ciphertext string) (string, error)
+}
+
 type Keys struct {
 	store accounts.AccountStore
+
+	codec    APIKeyCodec
+	useCodec bool
 
 	mu        sync.Mutex
 	cipherKey string
@@ -30,11 +46,24 @@ type Keys struct {
 	lastTouch map[string]time.Time
 }
 
+// NewKeys returns the legacy store-backed key manager. It keeps the historical
+// app_secrets/api_key_encryption_key path for existing callers and tests.
 func NewKeys(store accounts.AccountStore) *Keys {
 	if store == nil {
 		return nil
 	}
 	return &Keys{store: store}
+}
+
+// NewKeysWithCodec returns a key manager that delegates all API-key secret
+// sealing and opening to codec. A nil codec is retained as a fail-closed
+// configuration so Create and Reveal return ErrAPIKeyCodecUnavailable instead
+// of silently falling back to the legacy database master key.
+func NewKeysWithCodec(store accounts.AccountStore, codec APIKeyCodec) *Keys {
+	if store == nil {
+		return nil
+	}
+	return &Keys{store: store, codec: codec, useCodec: true}
 }
 
 func (k *Keys) List(ctx context.Context) ([]accounts.APIKey, error) {
@@ -51,6 +80,9 @@ func (k *Keys) List(ctx context.Context) ([]accounts.APIKey, error) {
 func (k *Keys) encryptionKey(ctx context.Context) (string, error) {
 	if k == nil || k.store == nil {
 		return "", fmt.Errorf("api key store is not configured")
+	}
+	if k.useCodec {
+		return "", ErrAPIKeyCodecUnavailable
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -75,7 +107,28 @@ func (k *Keys) encryptionKey(ctx context.Context) (string, error) {
 	return encoded, nil
 }
 
+func (k *Keys) secureCodec() (APIKeyCodec, error) {
+	if k == nil || k.store == nil {
+		return nil, fmt.Errorf("api key store is not configured")
+	}
+	if k.codec == nil {
+		return nil, ErrAPIKeyCodecUnavailable
+	}
+	return k.codec, nil
+}
+
 func (k *Keys) Create(ctx context.Context, input accounts.CreateAPIKey) (accounts.APIKey, error) {
+	if k == nil || k.store == nil {
+		return accounts.APIKey{}, fmt.Errorf("api key store is not configured")
+	}
+	var codec APIKeyCodec
+	if k.useCodec {
+		var err error
+		codec, err = k.secureCodec()
+		if err != nil {
+			return accounts.APIKey{}, err
+		}
+	}
 	prepared, err := accounts.PrepareCreateAPIKey(input)
 	if err != nil {
 		return accounts.APIKey{}, err
@@ -84,13 +137,21 @@ func (k *Keys) Create(ctx context.Context, input accounts.CreateAPIKey) (account
 	if err != nil {
 		return accounts.APIKey{}, err
 	}
-	master, err := k.encryptionKey(ctx)
-	if err != nil {
-		return accounts.APIKey{}, err
-	}
-	ciphertext, err := accounts.EncryptAPIKeySecret(secret, master)
-	if err != nil {
-		return accounts.APIKey{}, err
+	var ciphertext string
+	if k.useCodec {
+		ciphertext, err = codec.SealAPIKey(secret)
+		if err != nil {
+			return accounts.APIKey{}, fmt.Errorf("seal api key secret: %w", err)
+		}
+	} else {
+		master, err := k.encryptionKey(ctx)
+		if err != nil {
+			return accounts.APIKey{}, err
+		}
+		ciphertext, err = accounts.EncryptAPIKeySecret(secret, master)
+		if err != nil {
+			return accounts.APIKey{}, err
+		}
 	}
 	now := time.Now().UTC()
 	stored, err := k.store.InsertAPIKey(ctx, accounts.StoredAPIKey{
@@ -120,12 +181,27 @@ func (k *Keys) Reveal(ctx context.Context, id string) (string, error) {
 	if k == nil || k.store == nil {
 		return "", accounts.ErrAPIKeySecretUnavailable
 	}
+	var codec APIKeyCodec
+	if k.useCodec {
+		var err error
+		codec, err = k.secureCodec()
+		if err != nil {
+			return "", err
+		}
+	}
 	ciphertext, ok, err := k.store.GetAPIKeySecret(ctx, id)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
 		return "", accounts.ErrAPIKeySecretUnavailable
+	}
+	if k.useCodec {
+		plaintext, err := codec.OpenAPIKey(ciphertext)
+		if err != nil {
+			return "", fmt.Errorf("open api key secret: %w", err)
+		}
+		return plaintext, nil
 	}
 	master, err := k.encryptionKey(ctx)
 	if err != nil {

@@ -54,7 +54,9 @@
   --surface-tertiary: oklch(0.96 0 0);
   --overlay: oklch(1 0 0);
   --overlay-foreground: var(--foreground);
-  --muted: oklch(0.556 0 0);
+  /* Muted Steel: slightly deeper than #71717A so 12px captions clear WCAG AA
+     against Canvas Gray and Pure Surface while staying cold zinc. */
+  --muted: oklch(0.52 0 0);
   --default: oklch(0.97 0 0);
   --default-foreground: oklch(0.205 0 0);
   --segment: oklch(1 0 0);
@@ -955,6 +957,22 @@ h1, h2, h3 {
   font-weight: 500;
 }
 
+/* Accessible error text ink: HeroUI's bright --danger fill is used for solid
+   badges/indicators, while small label text on a light surface needs a darker
+   red to clear WCAG AA 4.5:1 contrast. */
+:root {
+  --danger-ink: oklch(0.5 0.2 25);
+}
+.dark,
+[data-theme="dark"] {
+  --danger-ink: oklch(0.75 0.17 25);
+}
+[data-invalid="true"] .label,
+[aria-invalid="true"] .label,
+.label--invalid {
+  color: var(--danger-ink);
+}
+
 /* Recharts' accessibility layer focuses the chart on mousedown; the drag
    selection already shows where you are, so no focus outline on the plot. */
 .recharts-wrapper:focus,
@@ -962,6 +980,17 @@ h1, h2, h3 {
 .recharts-surface:focus,
 .recharts-surface:focus-visible {
   outline: none;
+}
+
+/* Drawer surfaces use the secondary surface, whose muted captions need the
+   same light-theme contrast as the main sidebar. HeroUI's imported theme
+   redeclares --muted later in the cascade, so pin it here as well. */
+:root,
+.light,
+.default,
+[data-theme="light"],
+[data-theme="default"] {
+  --muted: oklch(0.52 0 0);
 }
 
 /* Sidebar: active and hover are soft tone fills, no outlines or rails. The

@@ -70,6 +70,7 @@ func (m *Manager) refreshDetached(ctx context.Context, account Account, forceQuo
 	if !ok || adapter.Prober == nil {
 		return &DetachedRefreshError{Provider: account.Provider}
 	}
+	healthVersion := m.nextAccountObservation(account.ID, AccountEventHealth)
 	health, err := adapter.Prober.Probe(ctx, account.ID)
 	if errors.Is(err, providers.ErrProbeIncomplete) {
 		return nil
@@ -83,6 +84,9 @@ func (m *Manager) refreshDetached(ctx context.Context, account Account, forceQuo
 		if providers.IsAuthFailure(err) {
 			kind = KindAuth
 		}
+		m.applyHealthObservation(ctx, account.ID, healthVersion, AccountHealthObservation{
+			LastError: err.Error(), Status: "error", Kind: kind,
+		})
 		_ = m.store.ObserveHealth(ctx, account.ID, "", err.Error(), kind)
 		return fmt.Errorf("probe account %s: %w", account.ID, err)
 	}
@@ -92,6 +96,19 @@ func (m *Manager) refreshDetached(ctx context.Context, account Account, forceQuo
 			kind = classified.Kind
 		}
 	}
+	status := "ready"
+	if !health.Ready && !health.Hot {
+		status = "starting"
+		if health.LastError != "" {
+			status = "error"
+		}
+	} else if health.LastError != "" {
+		status = "error"
+	}
+	m.applyHealthObservation(ctx, account.ID, healthVersion, AccountHealthObservation{
+		Ready: health.Ready, Hot: health.Hot, InFlight: health.InFlight,
+		LastError: health.LastError, Status: status, Kind: kind, UID: health.UID,
+	})
 	if err := m.store.ObserveHealth(ctx, account.ID, health.UID, health.LastError, kind); err != nil {
 		return err
 	}
@@ -176,34 +193,40 @@ func (m *Manager) refreshOne(ctx context.Context, item Item, forceQuota bool) er
 	if adapter, ok := m.providers.Get(item.Provider); ok && adapter.Prober != nil {
 		return m.refreshInProcess(ctx, item, forceQuota)
 	}
+	healthVersion := m.nextAccountObservation(item.ID, AccountEventHealth)
 	worker := m.workerRuntimeFor(item.Provider)
 	if worker == nil {
 		err := fmt.Errorf("health account %s: no child-process worker runtime registered", item.ID)
-		m.pool.MergeHealth(item.ID, false, false, 0, item.Restarts, err.Error())
+		m.applyHealthObservation(ctx, item.ID, healthVersion, AccountHealthObservation{
+			Restarts: item.Restarts, LastError: err.Error(), Status: "error", Kind: KindUnavailable,
+		})
 		_ = m.store.Observe(ctx, item.ID, "", "error", err.Error(), KindUnavailable)
 		return err
 	}
 	health, statusCode, err := worker.WorkerHealth(ctx, item.URL)
 	if err != nil {
 		if statusCode == 0 {
-			ready := false
-			hot := false
-			m.pool.MergeHealth(item.ID, ready, hot, 0, item.Restarts, err.Error())
+			m.applyHealthObservation(ctx, item.ID, healthVersion, AccountHealthObservation{
+				Restarts: item.Restarts, LastError: err.Error(), Status: "error", Kind: KindUnavailable,
+			})
 			_ = m.store.Observe(ctx, item.ID, "", "error", err.Error(), KindUnavailable)
 			return fmt.Errorf("health account %s: %w", item.ID, err)
 		}
 		return fmt.Errorf("decode account %s health: %w", item.ID, err)
 	}
 	ready := statusCode < 300 && health.OK && health.Ready
-	m.pool.MergeHealth(item.ID, ready, health.Hot, health.InFlight, item.Restarts, health.LastError)
-	if ready || health.Hot {
-		m.resetRestartBackoff(item.ID)
-	}
 	status := "login_required"
 	if ready || health.Hot {
 		status = "ready"
 	} else if health.LastError != "" {
 		status = "error"
+	}
+	m.applyHealthObservation(ctx, item.ID, healthVersion, AccountHealthObservation{
+		Ready: ready, Hot: health.Hot, InFlight: health.InFlight, Restarts: item.Restarts,
+		LastError: health.LastError, Status: status, UID: health.UID,
+	})
+	if ready || health.Hot {
+		m.resetRestartBackoff(item.ID)
 	}
 	if err := m.store.Observe(ctx, item.ID, health.UID, status, health.LastError, ""); err != nil {
 		return err
@@ -332,6 +355,7 @@ func (m *Manager) refreshInProcessLocked(ctx context.Context, item Item, forceQu
 	if !lease.isCurrent() {
 		return errInProcessProbeObsolete
 	}
+	healthVersion := m.nextAccountObservation(item.ID, AccountEventHealth)
 	health, err := adapter.Prober.Probe(ctx, item.ID)
 	if errors.Is(err, providers.ErrProbeIncomplete) {
 		return nil
@@ -350,7 +374,9 @@ func (m *Manager) refreshInProcessLocked(ctx context.Context, item Item, forceQu
 			status, kind = "login_required", KindAuth
 		}
 		applyErr := m.applyInProcessProbeResult(ctx, lease, automatic, func(current Item) error {
-			m.pool.MergeHealth(current.ID, false, false, 0, current.Restarts, err.Error())
+			m.applyHealthObservation(ctx, current.ID, healthVersion, AccountHealthObservation{
+				Restarts: current.Restarts, LastError: err.Error(), Status: status, Kind: kind,
+			})
 			return m.store.Observe(ctx, current.ID, "", status, err.Error(), kind)
 		})
 		if applyErr != nil {
@@ -375,7 +401,10 @@ func (m *Manager) refreshInProcessLocked(ctx context.Context, item Item, forceQu
 		}
 	}
 	if err := m.applyInProcessProbeResult(ctx, lease, automatic, func(current Item) error {
-		m.pool.MergeHealth(current.ID, health.Ready, health.Hot, health.InFlight, current.Restarts, health.LastError)
+		m.applyHealthObservation(ctx, current.ID, healthVersion, AccountHealthObservation{
+			Ready: health.Ready, Hot: health.Hot, InFlight: health.InFlight, Restarts: current.Restarts,
+			LastError: health.LastError, Status: status, Kind: kind, UID: health.UID,
+		})
 		if health.Ready || health.Hot {
 			m.resetRestartBackoff(current.ID)
 		}

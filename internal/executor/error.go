@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/admission"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -112,6 +113,19 @@ func classifyErrorRaw(err error) Classified {
 	if errors.As(err, &execErr) && execErr != nil {
 		return execErr.Classified
 	}
+	var admissionErr *admission.Error
+	if errors.As(err, &admissionErr) && admissionErr != nil {
+		kind := accounts.KindUnavailable
+		if admissionErr.HTTPStatus() == http.StatusTooManyRequests {
+			kind = accounts.KindRateLimit
+		}
+		return Classified{
+			Kind: kind, Status: admissionErr.HTTPStatus(), Failover: false,
+			Cooldown: 0, RetryAfter: admissionErr.RetryAfter,
+			Code: admissionErr.Code(), Type: "api_error", Message: admissionErr.Error(),
+			Source: CooldownSourceGateway,
+		}
+	}
 	// An idle stream is a different phase from a missing head, but both mean
 	// the upstream stopped answering while the client is still waiting. Keep
 	// distinct codes for diagnosis and fail over for both.
@@ -158,7 +172,7 @@ func classifyErrorRaw(err error) Classified {
 		return Classified{
 			Kind: accounts.KindInvalidRequest, Status: http.StatusBadRequest,
 			Failover: false, Cooldown: 0, RetryAfter: 0,
-			Code: "unsupported", Message: err.Error(),
+			Code: providers.UnsupportedCapabilityCode, Message: err.Error(),
 			Source: CooldownSourceGateway,
 		}
 	}

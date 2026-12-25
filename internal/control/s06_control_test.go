@@ -187,6 +187,9 @@ func (s *fakeStore) SaveQuota(context.Context, string, *accounts.QuotaSnapshot) 
 func (s *fakeStore) RecordCheckin(context.Context, string, string, string, time.Time) error {
 	return nil
 }
+func (s *fakeStore) RecordCheckinWithContract(context.Context, string, accounts.CheckinContractRecord) error {
+	return nil
+}
 func (s *fakeStore) RecordCheckinStatus(context.Context, string, accounts.CheckinStatusUpdate) error {
 	return nil
 }

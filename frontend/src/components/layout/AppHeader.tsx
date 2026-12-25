@@ -29,7 +29,7 @@ export function AppHeader({
       <div className={wide
         ? 'flex w-full items-center gap-4 px-3 py-2 sm:px-4 lg:px-5'
         : 'mx-auto flex w-full max-w-[1480px] items-center gap-4 px-4 py-2 sm:px-6 lg:px-8'}>
-        <Button isIconOnly size="sm" variant="ghost" className="lg:hidden" onPress={onMenu} aria-label={t('menu')}>
+        <Button isIconOnly size="sm" variant="ghost" className="lg:hidden" onPress={onMenu} onClick={onMenu} aria-label={t('menu')}>
           <List size={17} />
         </Button>
 
@@ -43,7 +43,7 @@ export function AppHeader({
 
         <Toolbar isAttached>
           <Tooltip>
-            <Tooltip.Trigger>
+            <Tooltip.Trigger role="none" tabIndex={-1}>
               <Button isIconOnly size="sm" variant="ghost" isPending={loading} onPress={() => void refresh().catch(() => undefined)} aria-label={t('refresh')}>
                 <ArrowClockwise size={15} />
               </Button>
@@ -51,7 +51,7 @@ export function AppHeader({
             <Tooltip.Content>{t('refresh')}</Tooltip.Content>
           </Tooltip>
           <Tooltip>
-            <Tooltip.Trigger>
+            <Tooltip.Trigger role="none" tabIndex={-1}>
               <Button isIconOnly size="sm" variant="ghost" onPress={() => setLang(lang === 'zh' ? 'en' : 'zh')} aria-label={lang === 'zh' ? 'English' : '中文'}>
                 <Globe size={15} />
               </Button>
@@ -59,7 +59,7 @@ export function AppHeader({
             <Tooltip.Content>{lang === 'zh' ? 'English' : '中文'}</Tooltip.Content>
           </Tooltip>
           <Tooltip>
-            <Tooltip.Trigger>
+            <Tooltip.Trigger role="none" tabIndex={-1}>
               <Button isIconOnly size="sm" variant="ghost" onPress={toggleTheme} aria-label={theme === 'dark' ? 'Light mode' : 'Dark mode'}>
                 {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
               </Button>
@@ -67,7 +67,7 @@ export function AppHeader({
             <Tooltip.Content>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</Tooltip.Content>
           </Tooltip>
           <Tooltip>
-            <Tooltip.Trigger>
+            <Tooltip.Trigger role="none" tabIndex={-1}>
               <Button
                 isIconOnly
                 size="sm"

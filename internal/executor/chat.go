@@ -11,11 +11,13 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/admission"
 	"github.com/caigee-cmd/cli2api/internal/core/engine"
 	corestream "github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -59,6 +61,9 @@ type ChatExecutor struct {
 	// miss and re-picks, so a model added upstream within the catalog TTL is not
 	// reported as model_not_available on the first request.
 	CatalogRefresher func(ctx context.Context, accountIDs []string)
+	// Admission, when set, supplies the process-wide provider concurrency layer.
+	// Account capacity remains exclusively owned by Pool.Acquire/Release.
+	Admission *admission.Controller
 }
 
 // lazyCatalogRefresh coordinates one forced catalog refresh per logical model
@@ -951,10 +956,27 @@ func (e ChatExecutor) ObserveStreamFailure(ctx context.Context, req translate.Ch
 	if classified.Kind == accounts.KindQuota && classified.Cooldown <= 0 {
 		// The response already went out with 200, so there is no other account
 		// to fail over to. Still cool this one down, or the next request picks
-		// it again and fails the same way.
+		// it again and fails the same way. This is a post-stream observation,
+		// never a failover verdict: the client response is already committed.
 		classified.Cooldown = NextLocalMidnightCooldown()
 	}
-	e.markClassified(accountID, classified, model)
+	plan := AttemptPlan{AllowFallbacks: true, CooldownScope: coolScopeFor(classified)}
+	outcome := AttemptOutcome{
+		Stage: AttemptStageStream, AccountID: accountID, Model: model,
+		ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorSource: classified.Source,
+		ErrorMessage: classified.Message, Status: classified.Status, Type: classified.Type,
+		FailoverAllowed: false, ClientResponseCommitted: true,
+		Cooldown: classified.Cooldown, RetryAfter: classified.RetryAfter,
+	}
+	decision := DecideAttempt(plan, outcome)
+	if decision.Cool && decision.Scope != CoolScopeNone && decision.Duration > 0 {
+		e.Pool.MarkClassifiedDecision(accountID, classified, decision)
+	} else {
+		e.Pool.MarkClassified(accountID, Classified{
+			Kind: classified.Kind, Model: classified.Model, Message: classified.Message,
+			Source: classified.Source, Code: classified.Code, Status: classified.Status, Type: classified.Type,
+		})
+	}
 	forgetSticky()
 }
 
@@ -1238,9 +1260,32 @@ func (e ChatExecutor) markClassified(id string, c Classified, model string) {
 	if c.Model == "" && modelScopedCooldown(c.Kind) {
 		c.Model = e.cooldownModel(id, model)
 	}
-	e.Pool.MarkClassified(id, c)
+	// Every executor failure passes through the unified reliability decision
+	// before the pool is mutated. The decision is the sole authority for scope
+	// and cooldown; Pool.MarkClassifiedDecision writes exactly that verdict.
+	plan := AttemptPlan{AllowFallbacks: true, CooldownScope: coolScopeFor(c)}
+	provider := ""
+	if current, ok := e.Pool.ByID(id); ok {
+		provider = current.Provider
+	}
+	outcome := AttemptOutcome{
+		Stage: AttemptStageDispatch, AccountID: id, Provider: provider,
+		Model: firstNonEmpty(c.Model, model), ErrorKind: c.Kind, ErrorCode: c.Code,
+		ErrorSource: c.Source, ErrorMessage: c.Message, Status: c.Status, Type: c.Type,
+		FailoverAllowed: c.Failover, Cooldown: c.Cooldown, RetryAfter: c.RetryAfter,
+	}
+	decision := DecideAttempt(plan, outcome)
+	if !decision.Cool || decision.Scope == CoolScopeNone || decision.Duration <= 0 {
+		// Still record the terminal diagnosis for console visibility, but do not
+		// write any cooldown clock when the unified decision says not to cool.
+		e.Pool.MarkClassified(id, Classified{
+			Kind: c.Kind, Model: c.Model, Message: c.Message, Source: c.Source,
+			Code: c.Code, Status: c.Status, Type: c.Type,
+		})
+		return
+	}
+	e.Pool.MarkClassifiedDecision(id, c, decision)
 }
-
 func (e ChatExecutor) markOKLatency(id, model string, ttfbMs int) {
 	if e.Pool == nil {
 		return
@@ -1357,6 +1402,11 @@ type routeLoop struct {
 	attempts       int
 	pinned         string
 	index          int
+	// attemptPlan freezes the routing/reliability policy for this logical
+	// request. Every failover decision (non-stream, stream, native bridge,
+	// embeddings and Gemini) consults it through canFailover instead of
+	// re-deriving policy from mutable loop fields.
+	attemptPlan AttemptPlan
 	// regionPinned records that this request chose its region implicitly from
 	// the first picked account (not from a model prefix, grant, or explicit
 	// pin). A later failure releases that pin so failover can cross regions.
@@ -1566,6 +1616,90 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 	if routing.Source == routingPin {
 		loop.pinned = prefer
 	}
+	// Freeze the candidate snapshot, protocol requirement and budgets before
+	// the first attempt. Later picks may consume candidates, but they must not
+	// rewrite the policy under which an in-flight attempt is judged.
+	var frozenCandidates []AttemptCandidate
+	if e.Pool != nil {
+		limit := attempts
+		if limit < 1 {
+			limit = e.Pool.Len()
+		}
+		query := e.routeQuery(prefer, providerFilter, regionFilter, req.Model, allowed, nil, nil, aggPlan)
+		if aggPlan == nil {
+			for _, candidate := range e.Pool.ReadyItems(query) {
+				if len(frozenCandidates) >= limit {
+					break
+				}
+				frozenCandidates = append(frozenCandidates, AttemptCandidate{
+					AccountID: candidate.ID, Provider: candidate.Provider, Region: candidate.Region,
+					Model: req.Model,
+				})
+			}
+		} else {
+			// An aggregate logical model is virtual: freeze each reachable
+			// concrete member/model pair, not the virtual ID, so failure
+			// accounting and cooldown decisions keep the member identity.
+			members := aggPlan.routingMembers()
+			for _, candidate := range e.Pool.ReadyItems(query) {
+				for _, member := range members {
+					if len(frozenCandidates) >= limit {
+						break
+					}
+					if member.AccountID != "" && member.AccountID != candidate.ID {
+						continue
+					}
+					if member.Region != "" && NormalizeRegion(member.Region) != NormalizeRegion(candidate.Region) {
+						continue
+					}
+					if aggregateMemberProvider(member.Provider) != aggregateMemberProvider(candidate.Provider) {
+						continue
+					}
+					if !itemHasModel(candidate, member.Model) {
+						continue
+					}
+					memberQuery := query
+					memberQuery.PublicModel = member.Model
+					memberQuery.ModelResolver = nil
+					memberQuery.PriorityResolver = nil
+					memberQuery.WeightResolver = nil
+					if !routeMatches(candidate, memberQuery) {
+						continue
+					}
+					memberID := member.Model
+					if member.ID != 0 {
+						memberID = strconv.FormatInt(member.ID, 10)
+					} else if member.AccountID != "" {
+						memberID = member.AccountID + ":" + member.Model
+					}
+					frozenCandidates = append(frozenCandidates, AttemptCandidate{
+						AccountID: candidate.ID, Provider: candidate.Provider, Region: candidate.Region,
+						Model: member.Model, Member: memberID,
+					})
+				}
+			}
+		}
+	}
+	allowFallbacks := true
+	if aggPlan != nil {
+		allowFallbacks = aggPlan.AllowFallbacks
+	}
+	loop.attemptPlan = AttemptPlan{
+		RequestID:      loop.requestID,
+		Deadline:       loop.deadline,
+		Candidates:     frozenCandidates,
+		Protocol:       rawProtocolFromContext(ctx),
+		Capability:     rawCapabilityFromContext(ctx),
+		AllowFallbacks: allowFallbacks,
+		MemberBudget:   loop.attempts,
+		AccountBudget:  loop.attempts,
+		RetryBudget:    e.effectiveRetryPolicy(),
+		SessionKey:     loop.routing.SessionKey,
+		PinFirstSeat:   loop.routing.Source == routingPin || loop.routing.Source == routingSticky,
+		CooldownScope:  CoolScopeAccount,
+	}
+	// Keep legacy fields in sync with the frozen plan.
+	loop.attemptPlan.KindBudgetLeft = 1
 	return loop
 }
 
@@ -1795,6 +1929,27 @@ func (l routeLoop) dispatchRequest(item Item, req translate.ChatRequest) transla
 	return req
 }
 
+func (l *routeLoop) attemptIdentity(classified Classified) AttemptCandidate {
+	if l == nil {
+		return AttemptCandidate{}
+	}
+	itemID := strings.TrimSpace(l.currentItemID)
+	provider := strings.TrimSpace(l.providerFilter)
+	if candidate, ok := l.attemptPlan.CandidateFor(itemID); ok {
+		if candidate.Provider != "" {
+			provider = candidate.Provider
+		}
+	}
+	model := strings.TrimSpace(classified.Model)
+	if model == "" {
+		model = strings.TrimSpace(l.currentModel)
+	}
+	return AttemptCandidate{
+		AccountID: itemID, Provider: provider, Region: l.regionFilter,
+		Model: model, Member: strings.TrimSpace(l.currentModel),
+	}
+}
+
 func (l *routeLoop) canFailover(classified Classified) bool {
 	if l == nil || !classified.Failover || l.index >= l.attempts {
 		return false
@@ -1802,15 +1957,34 @@ func (l *routeLoop) canFailover(classified Classified) bool {
 	if l.wallClockExpired() {
 		return false
 	}
-	// pickNext increments index before the attempt runs, so index is already
-	// the count of accounts tried. A peer hop remains whenever index < attempts.
-	hasPeer := l.index < l.attempts
+	plan := l.attemptPlan
+	if plan.RequestID == "" && plan.Deadline.IsZero() && plan.CandidateCount() == 0 && plan.AccountBudget == 0 {
+		// Direct routeLoop tests construct a minimal loop without newRouteLoop.
+		plan = AttemptPlan{
+			AllowFallbacks: true, Deadline: l.deadline, AccountBudget: l.attempts,
+			RetryBudget: DefaultRetryPolicy(), CooldownScope: coolScopeFor(classified),
+		}
+	}
 	key := budgetKey(classified)
 	kindLeft := 1
 	if l.kindBudget != nil {
 		kindLeft = l.kindBudget.remaining(key)
 	}
-	decision := Decide(classified, hasPeer, kindLeft)
+	identity := l.attemptIdentity(classified)
+	committed := streamHeadersCommitted(l.ctx)
+	plan = plan.WithAttemptState(AttemptState{
+		HasPeer: l.index < l.attempts, KindBudgetLeft: kindLeft,
+		StreamHeadersCommitted: committed, CooldownScope: coolScopeFor(classified),
+	})
+	outcome := AttemptOutcome{
+		Stage: AttemptStageDispatch, AccountID: identity.AccountID, Provider: identity.Provider,
+		Model: firstNonEmpty(classified.Model, identity.Model), Member: identity.Member,
+		ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorSource: classified.Source,
+		ErrorMessage: classified.Message, Status: classified.Status, Type: classified.Type,
+		FailoverAllowed: classified.Failover, Cooldown: classified.Cooldown,
+		RetryAfter: classified.RetryAfter, ClientResponseCommitted: committed,
+	}
+	decision := DecideAttempt(plan, outcome)
 	if decision.Action == ActionTerminal {
 		return false
 	}
@@ -2071,6 +2245,83 @@ func (e ChatExecutor) releaseInFlight(requestID, id string) {
 	}
 }
 
+// acquireAttemptSlot acquires the provider admission slot and the pool account
+// slot for one concrete attempt. The returned release function is idempotent
+// and releases both layers. admitted=false with err=nil means the account lost
+// a pre-dispatch race; the caller should re-pick without consuming an attempt.
+func (e ChatExecutor) acquireAttemptSlot(ctx context.Context, requestID, poolID, provider string) (release func(), admitted bool, err error) {
+	var providerRelease, accountRelease func()
+	if e.Admission != nil {
+		if e.Admission.HasAccountAdmission() && strings.TrimSpace(poolID) != "" {
+			// The admission controller owns both provider and account layers.
+			// Account callbacks in production are wired to Pool.Acquire/Release,
+			// so acquiring through this single lease avoids double counting.
+			executionRelease, acquireErr := e.Admission.TryAcquireExecution(provider, poolID)
+			if acquireErr != nil {
+				return func() {}, false, acquireErr
+			}
+			accountRelease = executionRelease
+		} else if strings.TrimSpace(provider) != "" {
+			providerRelease, err = e.Admission.TryAcquireProvider(provider)
+			if err != nil {
+				return func() {}, false, err
+			}
+		}
+	}
+	if accountRelease == nil {
+		if !e.acquireInFlight(requestID, poolID) {
+			if providerRelease != nil {
+				providerRelease()
+			}
+			return func() {}, false, nil
+		}
+	}
+	e.noteInFlightAcquired(requestID, poolID, accountRelease != nil)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if accountRelease != nil {
+				e.noteInFlightReleased(requestID, poolID, true)
+				accountRelease()
+			} else {
+				e.releaseInFlight(requestID, poolID)
+			}
+			if providerRelease != nil {
+				providerRelease()
+			}
+		})
+	}, true, nil
+}
+
+// noteInFlightAcquired mirrors the recorder's open-request binding when the
+// account slot was acquired through the admission controller rather than
+// Pool.Acquire. The admission callbacks remain the sole pool authority.
+func (e ChatExecutor) noteInFlightAcquired(requestID, poolID string, externalAccount bool) {
+	if e.OnInFlightAcquire != nil && requestID != "" && poolID != "" {
+		e.OnInFlightAcquire(requestID, poolID)
+	}
+}
+
+func (e ChatExecutor) noteInFlightReleased(requestID, poolID string, externalAccount bool) {
+	if e.OnInFlightRelease != nil && requestID != "" && poolID != "" {
+		e.OnInFlightRelease(requestID, poolID)
+	}
+}
+
+// excludeProvider removes every account of a saturated provider from this
+// request's candidate set so a later provider can still serve it.
+func (l *routeLoop) excludeProvider(e ChatExecutor, provider string) {
+	if l == nil || e.Pool == nil || strings.TrimSpace(provider) == "" {
+		return
+	}
+	e.Pool.ForEach(func(candidate Item) bool {
+		if itemProvider(candidate) == provider {
+			l.excluded[candidate.ID] = struct{}{}
+		}
+		return true
+	})
+}
+
 // attachInFlightRelease transfers an acquired slot to the response body.
 // Close releases the pool id that was Acquired (not a rewritten account id).
 func (e ChatExecutor) attachInFlightRelease(resp *http.Response, requestID, poolID string) *http.Response {
@@ -2107,7 +2358,13 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 		// attempt; re-pick so the full account is skipped naturally or capacity
 		// 429 is surfaced when no eligible seat remains.
 		poolID := item.ID
-		if !e.acquireInFlight(loop.requestID, poolID) {
+		release, admitted, admissionErr := e.acquireAttemptSlot(loop.ctx, loop.requestID, poolID, item.Provider)
+		if admissionErr != nil {
+			loop.lastErr = NewExecutionError(ClassifyError(admissionErr), admissionErr)
+			loop.excludeProvider(e, item.Provider)
+			continue
+		}
+		if !admitted {
 			// Lost a pre-dispatch race: InFlight already reflects the winner.
 			// Do not exclude or consume an attempt. The next pick skips the
 			// now-full account and either tries a sibling or returns 429 when the
@@ -2115,7 +2372,6 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 			continue
 		}
 		i := loop.beginAttempt(e, item, req.Model)
-		release := func() { e.releaseInFlight(loop.requestID, poolID) }
 		if isInProcessItem(item) || e.qoderDirect(item) {
 			failedOver := false
 			result, _, err := e.chatInProcessNonStreamAttempt(routeCtx, requestCtx, item, loop.dispatchRequest(item, req), i, loop.canFailover, &failedOver)
@@ -3092,7 +3348,13 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			return StreamResult{AttemptCount: loop.index, AccountID: item.ID, Provider: loop.resultProvider(item)}, errStreamHeadersCommitted
 		}
 		poolID := item.ID
-		if !e.acquireInFlight(loop.requestID, poolID) {
+		release, admitted, admissionErr := e.acquireAttemptSlot(ctx, loop.requestID, poolID, item.Provider)
+		if admissionErr != nil {
+			loop.lastErr = NewExecutionError(ClassifyError(admissionErr), admissionErr)
+			loop.excludeProvider(e, item.Provider)
+			continue
+		}
+		if !admitted {
 			// Lost a pre-dispatch race: InFlight already reflects the winner.
 			// Do not exclude or consume an attempt. The next pick skips the
 			// now-full account and either tries a sibling or returns 429 when the
@@ -3101,7 +3363,6 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 		}
 		i := loop.beginAttempt(e, item, req.Model)
 		noteStreamRoute(ctx, item.ID, loop.resultProvider(item))
-		release := func() { e.releaseInFlight(loop.requestID, poolID) }
 		if isInProcessItem(item) || e.qoderDirect(item) {
 			failedOver := false
 			result, _, err := e.chatInProcessStreamAttempt(ctx, item, loop.dispatchRequest(item, req), native, i, nativeMode, loop.canFailover, &failedOver)

@@ -15,7 +15,7 @@ H3_RE = re.compile(r"^###\s+(.+?)\s*$")
 BULLET_RE = re.compile(r"^[-*]\s+\S")
 VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+)(?:\s+-\s+\d{4}-\d{2}-\d{2})?$", re.IGNORECASE)
 FRAGMENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\.md$")
-BUILD_MARKER_RE = re.compile(r"^[ \t]*<!--\s*cli2api-build-(?:sha|time):.*?-->[ \t]*\r?\n?", re.MULTILINE)
+BUILD_MARKER_RE = re.compile(r"^[ \t]*<!--\s*cli2api-(?:build-(?:sha|time)|min-compatible-version):.*?-->[ \t]*\r?\n?", re.MULTILINE)
 
 LANG_ALIASES = {
     "english": "English",

@@ -30,6 +30,11 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 	h.noteRequest()
 	timing, r := ensureRequestTiming(r)
+	r, releaseAdmission, admitted := h.beginRequestAdmission(w, r)
+	if !admitted {
+		return
+	}
+	defer releaseAdmission()
 	var req translate.ChatRequest
 	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()
@@ -38,12 +43,19 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	rawBody, readErr := readConversationBody(body, h.maxInflatedBodyBytes())
+	if readErr == nil {
+		readErr = chargeRequestAnalysisBytes(r.Context(), int64(len(rawBody)))
+	}
 	if readErr != nil {
 		if isRequestBodyTooLarge(readErr) {
 			writeRequestBodyError(w, readErr)
 			return
 		}
 		writeErr(w, http.StatusBadRequest, "invalid_request", readErr.Error())
+		return
+	}
+	if err := rejectUnsupportedMediaRequest(rawBody, "chat"); err != nil {
+		WriteCapabilityError(w, err)
 		return
 	}
 	// Exclusive IR ingress: wire unmarshal + DecodeChat ClientParams overlay.
@@ -356,14 +368,28 @@ func (h *Handler) finishRequestLog(requestID string, started time.Time, req tran
 	}
 	h.Recorder.Finish(entry)
 	logCacheDiagnostics(entry, routing)
-	if stats != nil && entry.Credits != nil {
-		h.Recorder.UsageDetail(accounts.RequestUsageDetail{
+	if stats != nil && status != accounts.RequestStatusStarted && status != accounts.RequestStatusStreaming {
+		detail := accounts.RequestUsageDetail{
 			RequestID: requestID,
 			CreatedAt: started,
 			Provider:  provider,
 			Credit:    entry.Credits,
 			Unit:      "credits",
-		})
+			Source:    strings.TrimSpace(stats.UsageSource),
+			Estimated: strings.EqualFold(strings.TrimSpace(stats.UsageSource), "estimate"),
+		}
+		if detail.Source == "" && detail.Credit != nil {
+			detail.Source = "upstream"
+		}
+		if detail.Value == nil && (detail.Source != "" || (entry.PromptTokens != nil || entry.CompletionTokens != nil)) {
+			// Providers that report token counts without credits still get a
+			// provenance row with unknown value rather than inventing zero
+			// credits; Estimated is only true when the upstream marked it so.
+			if detail.Source == "" {
+				detail.Source = "upstream_tokens"
+			}
+		}
+		h.Recorder.UsageDetail(detail)
 	}
 }
 

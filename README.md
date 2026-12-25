@@ -99,7 +99,7 @@ FEFO 只在同一供应商内，按最近一笔还能用的积分包到期日排
 </p>
 
 - 只连接你自己的账号。这里不提供账号、额度或官方 API。
-- 兼容不等于完整复刻。Messages / Responses 不保存服务端会话，也不执行上游专属工具。
+- 兼容不等于完整复刻。Messages 不保存服务端会话；Responses 仅在配置外部主密钥时提供按 API Key 隔离、加密且有 TTL/容量上限的 `previous_response_id` 与 `conversation` 状态（`previous_response_id` 与 `conversation` 不可同时使用）。上游专属工具不会被网关代为执行，无法无损转换的字段返回 `unsupported_capability`。
 - 图片取决于上游和模型，以 `supports_images` 为准。当前各供应商的范围见 [部署说明](deploy/README.md)。
 - 同名模型默认跨上游调度，可用系统开关关闭；账号权限、密钥授权和地域约束照旧生效。
 - 上游协议一变，兼容性就可能变。请求日志默认不存提示词和回复正文。

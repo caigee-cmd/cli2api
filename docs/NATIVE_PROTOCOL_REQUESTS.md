@@ -46,7 +46,7 @@ last-updated: 2026-12-19
 
 ### 2.1 `/v1/responses`
 
-`HandleResponses` 有上限地读完 body，解析为 `translate.NativeResponsesRequest`。非法 JSON、非对象、尾随值、缺 `model` 或 `input`、以及 `previous_response_id` / `conversation` 直接拒绝。
+`HandleResponses` 有上限地读完 body，解析为 `translate.NativeResponsesRequest`。非法 JSON、非对象、尾随值、缺 `model` 或 `input` 直接拒绝。配置外部主密钥与加密 `ResponseStateStore` 后，`previous_response_id` 或 `conversation` 会从网关侧状态库读取历史并物化进 `input`（二者不可同时使用；无状态存储时 `previous_response_id` 返回 `unsupported_capability`）；原生上游收到的请求已移除这两个网关自管字段。
 
 兼容转换 `Compat()` 会试一次，但失败不再挡住请求。随后：
 
@@ -128,10 +128,15 @@ fake 测试证明字段按上面的清单改写、其余成员留下来、失败
 
 已落地（本轮）：OpenAI 兼容个人供应商 `NativeChat`（WorkBuddy、Zhipu、Kimi、FreeMilk、CodeArts、OpenCode、QwenWork、Custom）、Codex / Meta / Custom `NativeResponses`、MiniMax Code / Custom `NativeAnthropic`、OpenAI↔Anthropic 单跳、Trae / DevEco raw-ish 重建、Qoder stream salvage 收窄。
 
+本轮已补齐（网关侧，模拟与单跳 bridge 测试覆盖）：
+
+- Anthropic ↔ Responses 请求/响应与流式单跳转换（重要字段有损时返回 `unsupported_capability`）；当存在对应 native 路由时直接使用，不走 OpenAI Chat 双跳。
+- `previous_response_id` 与网关侧 `conversation` 加密状态（按 API Key、session 和 response ID 隔离，带 TTL 与大小上限；无外部主密钥或存储不可用时 fail-closed）。
+
 仍未做：
 
-- Anthropic↔Responses 与 Responses↔专有上游的单跳（可能仍经 OpenAI deltas）。
-- `previous_response_id` 和网关侧 `conversation` 存储（无状态保持；自定义透传可原样转发上游若自支持）。
+- Responses ↔ 专有上游（COSY / Solo / 私有协议）仍需专用 builder 保真边界核查；部分路径仍走显式转换。
+- `/v1/embeddings` 与 Gemini `generateContent` 的网关入口与独立 IR 已落地，但当前生产 Provider 尚未声明 Embeddings / Gemini 槽位；对这些生产 Provider 调用会返回标准 501 `unsupported_capability`。
 - 真实账号上的多轮验收。本地测试和这一步仍然分开记。
 
 **边界：ChatRequest 是兼容路径，不是同方言透传的入口。原生协议是 adapter 显式实现的能力，并用 UpstreamDialect 约束。executor 仍是唯一的选号和执行策略中心。**

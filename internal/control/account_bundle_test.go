@@ -12,6 +12,7 @@ import (
 // restores them as fresh accounts without touching existing IDs.
 func TestBundleRoundTrip(t *testing.T) {
 	svc, _, store, _ := newTestServices()
+	svc.Accounts.Exporter = CredentialExportCodec{Ring: testKeyring(t)}
 	original := accounts.Account{
 		ID: "acc-old", Name: "Primary", Provider: "qoder", ProviderRegion: "global",
 		AuthType: "pat", Enabled: true, MaxInFlight: 4, Priority: 60,
@@ -33,8 +34,8 @@ func TestBundleRoundTrip(t *testing.T) {
 	if entry.Provider != "qoder" || entry.Region != "global" || entry.ProxyURL != original.ProxyURL {
 		t.Fatalf("settings not exported: %+v", entry)
 	}
-	if entry.Credential == nil || entry.Credential.Format != "qoder-pat-v1" || string(entry.Credential.Credential) != `{"pat":"secret"}` {
-		t.Fatalf("credential not exported: %+v", entry.Credential)
+	if entry.Credential == nil || entry.Credential.Format != "qoder-pat-v1" || !isEncryptedExportEnvelope(entry.Credential.Credential) {
+		t.Fatalf("encrypted credential not exported: %+v", entry.Credential)
 	}
 
 	// Marshal/unmarshal so the test uses the real wire shape.

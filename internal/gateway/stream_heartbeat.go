@@ -109,8 +109,10 @@ const (
 	heartbeatAbandoned
 )
 
-// newStreamHeartbeat returns nil when the writer cannot flush, which leaves the
-// original behaviour untouched.
+// newStreamHeartbeat returns a heartbeat even when the writer cannot flush.
+// A non-flushing writer disables early SSE commits, but the caller still needs
+// Abandon/Adopt to report whether headers were committed and to block failover
+// if the writer committed them itself.
 func newStreamHeartbeat(w http.ResponseWriter) *streamHeartbeat {
 	return newStreamHeartbeatWith(w, resolveHeartbeatAfter(), resolveHeartbeatInterval())
 }
@@ -118,8 +120,11 @@ func newStreamHeartbeat(w http.ResponseWriter) *streamHeartbeat {
 // newStreamHeartbeatWith is the test seam: explicit timings instead of the
 // environment, so tests do not have to fight the 1s floor above.
 func newStreamHeartbeatWith(w http.ResponseWriter, after, interval time.Duration) *streamHeartbeat {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if w == nil {
+		return nil
+	}
+	flusher, _ := w.(http.Flusher)
+	if flusher == nil {
 		return nil
 	}
 	if after <= 0 {
@@ -146,7 +151,7 @@ func (h *streamHeartbeat) Arm(setHeaders, onCommitted func()) {
 		return
 	}
 	h.mu.Lock()
-	if h.state != heartbeatIdle {
+	if h.state != heartbeatIdle || h.flusher == nil {
 		h.mu.Unlock()
 		return
 	}

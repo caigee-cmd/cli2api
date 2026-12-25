@@ -38,7 +38,14 @@ func (s *Server) Handler() http.Handler {
 			}
 		}
 		if s.updater().Maintenance.Load() && appupdate.BlocksDuringUpdate(r.URL.Path) {
-			writeErr(w, http.StatusServiceUnavailable, "service_updating", "Service update in progress")
+			switch {
+			case wantsGeminiEnvelope(r.URL.Path):
+				writeGoogleRouteError(w, http.StatusServiceUnavailable, "service_updating", "Service update in progress")
+			case r.URL.Path == endpoint.MessagesPath:
+				writeAnthropicRouteError(w, http.StatusServiceUnavailable, "api_error", "Service update in progress")
+			default:
+				writeErr(w, http.StatusServiceUnavailable, "service_updating", "Service update in progress")
+			}
 			return
 		}
 		s.mux.ServeHTTP(w, r)
@@ -47,19 +54,21 @@ func (s *Server) Handler() http.Handler {
 
 func isGatewayTimingPath(path string) bool {
 	switch path {
-	case endpoint.ChatCompletionsPath, endpoint.MessagesPath, endpoint.ResponsesPath, "/api/chat":
+	case endpoint.ChatCompletionsPath, endpoint.MessagesPath, endpoint.ResponsesPath,
+		endpoint.EmbeddingsPath, "/api/chat":
 		return true
 	default:
-		return false
+		return endpoint.IsGeminiPath(path)
 	}
 }
 
 func isOpenAIEndpoint(path string) bool {
 	switch path {
-	case endpoint.ModelsPath, endpoint.ChatCompletionsPath, endpoint.MessagesPath, endpoint.ResponsesPath:
+	case endpoint.ModelsPath, endpoint.ChatCompletionsPath, endpoint.MessagesPath,
+		endpoint.ResponsesPath, endpoint.EmbeddingsPath:
 		return true
 	default:
-		return false
+		return endpoint.IsGeminiPath(path)
 	}
 }
 
@@ -138,7 +147,14 @@ func (s *Server) withAPIKey(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		identity, ok := s.Auth.Authenticate(r.Context(), r)
 		if !ok {
-			writeErr(w, http.StatusUnauthorized, "invalid_api_key", "Missing/invalid API key")
+			switch {
+			case wantsGeminiEnvelope(r.URL.Path):
+				writeGoogleRouteError(w, http.StatusUnauthorized, "invalid_api_key", "Missing/invalid API key")
+			case r.URL.Path == endpoint.MessagesPath:
+				writeAnthropicRouteError(w, http.StatusUnauthorized, "authentication_error", "Missing/invalid API key")
+			default:
+				writeErr(w, http.StatusUnauthorized, "invalid_api_key", "Missing/invalid API key")
+			}
 			return
 		}
 		if identity.Kind == auth.KindKey && s.TouchKey != nil {

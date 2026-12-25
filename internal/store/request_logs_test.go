@@ -268,13 +268,15 @@ func TestUsageDetailBackfillUsesProviderThenAccountFallback(t *testing.T) {
 	if _, err := store.DB().ExecContext(ctx, `DROP TABLE IF EXISTS request_usage_details`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE filename = '020_request_usage_details.sql'`); err != nil {
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE filename = ?`, "020_request_usage_details.sql"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE filename = ?`, usageProvenanceCheckinContractFilename); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.runMigrations(ctx); err != nil {
 		t.Fatal(err)
 	}
-
 	explicitDetail, err := store.getRequestUsageDetail(ctx, rows[0].ID)
 	if err != nil {
 		t.Fatal(err)
@@ -1084,5 +1086,110 @@ func TestSummarizeModelCostsUsesServedModel(t *testing.T) {
 				t.Fatalf("wrong served-model usage: %+v", model)
 			}
 		})
+	}
+}
+
+func TestRequestUsageDetailRecordsProvenanceAndConfirmsMonotonic(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "usage-provenance.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.InsertRequestLog(ctx, accounts.RequestLog{
+		ID: "req_prov", CreatedAt: time.Now().UTC(), Status: accounts.RequestStatusOK, RequestedModel: "m",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	confirmed := 1.25
+	if err := store.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "req_prov", Provider: "workbuddy", Value: &confirmed, Credit: &confirmed,
+		Unit: "credits", Source: "upstream", Estimated: false, Reconciled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetRequestLog(ctx, "req_prov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsageDetail == nil || got.UsageDetail.Value == nil || *got.UsageDetail.Value != confirmed ||
+		got.UsageDetail.Source != "upstream" || got.UsageDetail.Estimated || got.UsageDetail.Reconciled {
+		t.Fatalf("confirmed usage detail = %+v", got.UsageDetail)
+	}
+	// Late/missing unknown and estimated observations must not overwrite a
+	// confirmed upstream credit sample.
+	if err := store.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "req_prov", Provider: "workbuddy", Source: "estimate", Estimated: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetRequestLog(ctx, "req_prov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsageDetail == nil || got.UsageDetail.Value == nil || *got.UsageDetail.Value != confirmed ||
+		got.UsageDetail.Source != "upstream" || got.UsageDetail.Estimated {
+		t.Fatalf("late estimated detail overwrote confirmed value: %+v", got.UsageDetail)
+	}
+	// An explicit reconciled value may replace the confirmed sample.
+	reconciled := 1.5
+	if err := store.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "req_prov", Provider: "workbuddy", Value: &reconciled, Unit: "credits",
+		Source: "reconcile", Reconciled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetRequestLog(ctx, "req_prov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsageDetail == nil || got.UsageDetail.Value == nil || *got.UsageDetail.Value != reconciled ||
+		!got.UsageDetail.Reconciled || got.UsageDetail.Source != "reconcile" {
+		t.Fatalf("reconciled usage detail = %+v", got.UsageDetail)
+	}
+	// A late "reconciled" callback that arrived without a numeric value must
+	// never erase an already confirmed numeric value.
+	if err := store.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "req_prov", Provider: "workbuddy", Unit: "credits",
+		Source: "reconcile", Reconciled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetRequestLog(ctx, "req_prov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsageDetail == nil || got.UsageDetail.Value == nil || *got.UsageDetail.Value != reconciled {
+		t.Fatalf("nil reconciled sample erased confirmed value: %+v", got.UsageDetail)
+	}
+}
+
+func TestRequestUsageDetailUnknownIsNotZero(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "usage-unknown.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.InsertRequestLog(ctx, accounts.RequestLog{
+		ID: "req_unknown", CreatedAt: time.Now().UTC(), Status: accounts.RequestStatusOK, RequestedModel: "m",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "req_unknown", Provider: "custom", Source: "upstream", Estimated: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetRequestLog(ctx, "req_unknown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsageDetail == nil || got.UsageDetail.Value != nil || got.UsageDetail.Credit != nil ||
+		!got.UsageDetail.Estimated || got.UsageDetail.Source != "upstream" {
+		t.Fatalf("unknown usage detail should stay nil, got %+v", got.UsageDetail)
+	}
+	if got.Credits != nil {
+		t.Fatalf("unknown credits became %v", *got.Credits)
 	}
 }

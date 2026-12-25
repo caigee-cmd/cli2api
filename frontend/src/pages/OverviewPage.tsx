@@ -57,6 +57,23 @@ const EMPTY_STATS: RequestStats = {
   series: [],
 }
 
+function normalizeStats(data: RequestStats): RequestStats {
+  const base = data && typeof data === 'object' ? data : EMPTY_STATS
+  return {
+    ...base,
+    totals: { ...EMPTY_STATS.totals, ...(base.totals ?? {}) },
+    latency: base.latency ?? {},
+    gateway: base.gateway ?? {},
+    tokens: { ...EMPTY_STATS.tokens, ...(base.tokens ?? {}) },
+    status: Array.isArray(base.status) ? base.status : [],
+    errors: Array.isArray(base.errors) ? base.errors : [],
+    models: Array.isArray(base.models) ? base.models : [],
+    accounts: Array.isArray(base.accounts) ? base.accounts : [],
+    providers: Array.isArray(base.providers) ? base.providers : [],
+    series: Array.isArray(base.series) ? base.series : [],
+  }
+}
+
 function familyLabel(provider: string | undefined, t: (key: string) => string) {
   if (!provider || provider === '(unknown)') return t('statsUnknown')
   return accountProviderFamilyLabel(provider, t)
@@ -246,7 +263,7 @@ export function OverviewPage() {
     void fetchRequestStats(query)
       .then((data) => {
         if (version !== statsRequestRef.current) return
-        setStats(data)
+        setStats(normalizeStats(data))
         setStatsError('')
         setFrameKey(nextKey)
       })

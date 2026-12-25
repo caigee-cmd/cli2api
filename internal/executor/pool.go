@@ -529,6 +529,9 @@ func restrictedAutoQuotaBlocked(item Item, q RouteQuery, now time.Time) bool {
 	if item.Quota.Exceeded {
 		return true
 	}
+	if item.Quota.Confidence == string(providers.QuotaConfidenceUnknown) {
+		return false
+	}
 	if !q.fefoNow.IsZero() {
 		if _, depleted, tracked := fefoQuotaState(item, q.fefoNow); tracked && depleted {
 			return true
@@ -2031,6 +2034,35 @@ func (p *Pool) MarkDown(id string, d time.Duration, err string) {
 	p.MarkClassified(id, Classified{Kind: KindNotReady, Cooldown: d, Message: err})
 }
 
+// MarkClassifiedDecision applies the executor reliability decision as the sole
+// cooldown authority. It deliberately shares the write path with
+// MarkClassified after narrowing the cooldown inputs to the decision scope,
+// duration, and exact account/model/member identity.
+func (p *Pool) MarkClassifiedDecision(id string, c Classified, decision ReliabilityDecision) {
+	if p == nil || id == "" {
+		return
+	}
+	if !decision.Cool || decision.Scope == CoolScopeNone || decision.Duration <= 0 {
+		// Exact diagnosis only: clear any cooldown hint so the shared writer
+		// cannot invent a clock the decision did not authorize.
+		c.Cooldown = 0
+		c.RetryAfter = 0
+	} else {
+		c.Cooldown = decision.Duration
+		if decision.Wait > 0 {
+			c.RetryAfter = decision.Wait
+		}
+		if decision.Scope == CoolScopeAccount {
+			c.Model = ""
+		} else if decision.Scope == CoolScopeModel {
+			c.Model = firstNonEmpty(decision.Model, c.Model)
+		}
+		if decision.AccountID != "" {
+			id = decision.AccountID
+		}
+	}
+	p.MarkClassified(id, c)
+}
 func (p *Pool) MarkClassified(id string, c Classified) {
 	if p == nil || id == "" || c.Kind == KindModelNotAvailable || c.Kind == KindCanceled {
 		return

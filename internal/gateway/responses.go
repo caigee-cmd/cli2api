@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -25,6 +26,11 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	h.noteRequest()
 	timing, r := ensureRequestTiming(r)
+	r, releaseAdmission, admitted := h.beginRequestAdmission(w, r)
+	if !admitted {
+		return
+	}
+	defer releaseAdmission()
 	maxBody := h.maxInflatedBodyBytes()
 	bodyReader := decodeRequestBody(w, r, h.maxRequestBodyBytes(), maxBody)
 	defer bodyReader.Close()
@@ -33,6 +39,9 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(bodyReader, maxBody+1))
+	if err == nil {
+		err = chargeRequestAnalysisBytes(r.Context(), int64(len(body)))
+	}
 	if err != nil {
 		if isRequestBodyTooLarge(err) {
 			writeRequestBodyError(w, err)
@@ -45,6 +54,10 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusRequestEntityTooLarge, "invalid_request", "request body too large")
 		return
 	}
+	if err := rejectUnsupportedMediaRequest(body, "responses"); err != nil {
+		WriteCapabilityError(w, err)
+		return
+	}
 	if id := conversationIDFromRequest(r, body); id != "" {
 		r = r.WithContext(WithConversationID(r.Context(), id))
 	}
@@ -54,6 +67,12 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	native, stateCtx, stateErr := h.resolveResponsesState(r, native)
+	if stateErr != nil {
+		WriteCapabilityError(w, stateErr)
+		return
+	}
+	resolvedBody := native.Body()
 	var translated translate.ResponsesTranslation
 	compat, compatErr := native.Compat()
 	if compatErr == nil {
@@ -66,9 +85,10 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	timing.MarkParsed(time.Now().UTC())
 	execution, err := h.PrepareNativeResponsesExecution(r, native, compatRequest)
 	if err != nil {
-		writeCompatibilityOpenAIError(w, err)
+		WriteCapabilityError(w, err)
 		return
 	}
+	execution.Context = executor.WithRawRequest(execution.Context, translate.ClientProtocolResponses, resolvedBody)
 	releaseKey, ok := h.reserveKeySlot(r)
 	if !ok {
 		h.finishCompatibility(execution, "", execution.ProviderFilter, "", accounts.RequestStatusError, 0, nil, errKeyConcurrencyLimited, 0, "")
@@ -82,37 +102,67 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		// body and parsing that copy again.
 		execution.ResponseToolNames = execution.NativeRequest.ToolNames()
 	}
-	// PreferNativeResponses is only a non-stream optimization hint for translatable
-	// requests; native capability never narrows routing candidates there.
-	if compatErr != nil {
-		if !h.Executor.HasNativeResponsesRoute(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter) {
-			writeErr(w, http.StatusBadRequest, "unsupported_request", "this Responses request requires a native Responses adapter")
+	// Responses → Anthropic is a direct single-hop conversion. When an
+	// Anthropic-native route is available, convert before routing and reject
+	// any field that cannot survive the hop rather than falling back to chat.
+	if h.Executor.HasNativeAnthropicRoute(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter) {
+		// resolveResponsesState materialized previous_response_id
+		// and conversation history into resolvedBody; the direct bridge now
+		// sees a self-contained request.
+		if _, convErr := translate.ResponsesToAnthropicMessagesRequest(resolvedBody, execution.PublicModel); convErr != nil {
+			h.finishCompatibility(execution, "", execution.ProviderFilter, "", accounts.RequestStatusError, 0, nil, convErr, 0, "")
+			WriteCapabilityError(w, convErr)
 			return
 		}
-		execution.RequireNativeResponses = true
-		execution.UseNativeResponses = true
-	} else {
-		execution.UseNativeResponses = h.Executor.PrefersNativeResponses(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
+		execution.UseNativeAnthropicBridge = true
+		execution.NativeAnthropicRaw = resolvedBody
+	}
+	// PreferNativeResponses is only a non-stream optimization hint for translatable
+	// requests; native capability never narrows routing candidates there.
+	if !execution.UseNativeAnthropicBridge {
+		if compatErr != nil {
+			if !h.Executor.HasNativeResponsesRoute(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter) {
+				writeErr(w, http.StatusBadRequest, "unsupported_request", "this Responses request requires a native Responses adapter")
+				return
+			}
+			execution.RequireNativeResponses = true
+			execution.UseNativeResponses = true
+		} else {
+			execution.UseNativeResponses = h.Executor.PrefersNativeResponses(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
+		}
 	}
 	w.Header().Set("X-Request-Id", execution.RequestID)
 	if execution.Request.Stream {
-		h.handleResponsesStream(w, r, execution)
+		h.handleResponsesStream(w, r, execution, stateCtx)
 		return
 	}
-	if execution.UseNativeResponses {
+	if execution.UseNativeResponses || execution.UseNativeAnthropicBridge {
 		var nativeResult executor.NativeResponseResult
 		var err error
-		if execution.RequireNativeResponses {
+		switch {
+		case execution.UseNativeAnthropicBridge:
+			nativeResult, err = h.Executor.NativeAnthropicResponsesNonStream(execution.Context, execution.Request, execution.NativeAnthropicRaw, execution.Prefer, execution.ProviderFilter)
+		case execution.RequireNativeResponses:
 			nativeResult, err = h.Executor.NativeResponsesNonStreamOnly(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
-		} else {
+		default:
 			nativeResult, err = h.Executor.NativeResponsesNonStream(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
 		}
 		if err == nil && nativeResult.FinishReason != "error" {
+			response := restoreNativeResponseJSON(nativeResult.Response, execution.ResponseToolNames)
+			if stateCtx != nil && stateCtx.Store != nil {
+				responseID, outputItems, parseErr := extractResponsesState(response)
+				if parseErr == nil && responseID != "" {
+					if saveErr := h.saveResponsesState(execution.Context, stateCtx, responseID, outputItems); saveErr != nil {
+						h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, saveErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+						WriteCapabilityError(w, saveErr)
+						return
+					}
+				}
+			}
 			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, responsesRequestStatus(nativeResult.FinishReason), 0, &StreamRelayStats{
 				PromptTokens: nativeResult.PromptTokens, CompletionTokens: nativeResult.OutputTokens, CachedTokens: nativeResult.CachedTokens,
 				FinishReason: nativeResult.FinishReason,
 			}, nil, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
-			response := restoreNativeResponseJSON(nativeResult.Response, execution.ResponseToolNames)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(response)
@@ -124,17 +174,36 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		// A translatable request may fall back to the translated chat non-stream
 		// path when the picked account used chat transport. A request that
 		// requires native Responses has no such fallback: its chat form is empty.
-		if execution.RequireNativeResponses || !errors.Is(err, providers.ErrUnsupported) {
+		if execution.RequireNativeResponses || execution.UseNativeAnthropicBridge || !errors.Is(err, providers.ErrUnsupported) {
 			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, err, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
-			writeCompatibilityOpenAIError(w, err)
+			WriteCapabilityError(w, err)
 			return
 		}
 	}
 	result, err := h.Executor.ChatNonStream(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
 	if err != nil {
 		h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusError, 0, nil, err, result.AttemptCount, result.ReasoningLevel)
-		writeCompatibilityOpenAIError(w, err)
+		WriteCapabilityError(w, err)
 		return
+	}
+	response := responsesResponse(
+		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), result.Content, result.Reasoning,
+		decodeOpenAIToolCalls(result.ToolCalls), result.PromptTokens, result.CompletionTokens, result.FinishReason,
+		result.CacheReadTokens, result.CacheWriteTokens, result.CachedTokens, nil,
+	)
+	translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
+	if stateCtx != nil && stateCtx.Store != nil {
+		responseBytes, marshalErr := json.Marshal(response)
+		if marshalErr == nil {
+			responseID, outputItems, parseErr := extractResponsesState(responseBytes)
+			if parseErr == nil && responseID != "" {
+				if saveErr := h.saveResponsesState(execution.Context, stateCtx, responseID, outputItems); saveErr != nil {
+					h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusError, 0, nil, saveErr, result.AttemptCount, result.ReasoningLevel)
+					WriteCapabilityError(w, saveErr)
+					return
+				}
+			}
+		}
 	}
 	requestStatus := responsesRequestStatus(result.FinishReason)
 	h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, requestStatus, 0, &StreamRelayStats{
@@ -143,16 +212,10 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		CachedTokens: result.CachedTokens, UsageSource: result.UsageSource, Credits: result.Credits,
 		ConsumedCredits: result.ConsumedCredits, Model: result.Model, FinishReason: result.FinishReason,
 	}, nil, result.AttemptCount, result.ReasoningLevel)
-	response := responsesResponse(
-		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), result.Content, result.Reasoning,
-		decodeOpenAIToolCalls(result.ToolCalls), result.PromptTokens, result.CompletionTokens, result.FinishReason,
-		result.CacheReadTokens, result.CacheWriteTokens, result.CachedTokens, nil,
-	)
-	translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
 	writeJSON(w, http.StatusOK, response)
 }
 
-func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, execution Execution) {
+func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, execution Execution, stateCtx *responseStateContext) {
 	routeHint := &executor.StreamRouteHint{}
 	execution.Context = executor.WithStreamRouteHint(execution.Context, routeHint)
 	setHeaders := func() {
@@ -165,9 +228,12 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 
 	var upstream executor.StreamResult
 	var err error
-	if execution.RequireNativeResponses {
+	switch {
+	case execution.UseNativeAnthropicBridge:
+		upstream, err = h.Executor.NativeAnthropicResponsesStream(execution.Context, execution.Request, execution.NativeAnthropicRaw, execution.Prefer, execution.ProviderFilter)
+	case execution.RequireNativeResponses:
 		upstream, err = h.Executor.ChatStreamProxyNativeOnly(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
-	} else {
+	default:
 		upstream, err = h.Executor.ChatStreamProxyNativeResponses(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
 	}
 	if err != nil {
@@ -184,7 +250,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusError, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
-		writeCompatibilityOpenAIError(w, err)
+		WriteCapabilityError(w, err)
 		return
 	}
 	committed := heartbeat.Adopt()
@@ -202,7 +268,8 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 		}
 		markCommitted()
 	}
-	writer := compatibilityStreamWriter(w)
+	capture := newResponseStateCaptureWriter(w)
+	writer := compatibilityStreamWriter(capture)
 	var stats StreamRelayStats
 	var relayErr error
 	if upstream.NativeResponses {
@@ -225,6 +292,21 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 		logErr = context.Canceled
 	case accounts.RequestStatusOK:
 		logErr = nil
+	}
+	if relayErr == nil && stateCtx != nil && stateCtx.Store != nil {
+		responseID, outputItems, ok := capture.Result()
+		if !ok {
+			log.Printf("streaming response state capture overflow; refusing partial state save")
+			status = accounts.RequestStatusError
+			logErr = &chatHTTPError{Status: http.StatusRequestEntityTooLarge, Code: "response_state_too_large", Message: "response state capture overflow"}
+		} else {
+			responseID = firstNonEmpty(responseID, "resp_"+execution.RequestID)
+			if saveErr := h.saveResponsesState(execution.Context, stateCtx, responseID, outputItems); saveErr != nil {
+				log.Printf("save streaming response state: %v", saveErr)
+				status = accounts.RequestStatusError
+				logErr = saveErr
+			}
+		}
 	}
 	h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, status, ttfb, &stats, logErr, upstream.AttemptCount, upstream.ReasoningLevel)
 	if relayErr == nil {
@@ -257,15 +339,6 @@ func restoreNativeResponseJSON(raw json.RawMessage, names map[string]translate.R
 		return raw
 	}
 	return encoded
-}
-
-func writeCompatibilityOpenAIError(w http.ResponseWriter, err error) {
-	var requestErr *chatHTTPError
-	if errors.As(err, &requestErr) {
-		writeErr(w, requestErr.Status, requestErr.Code, requestErr.Message)
-		return
-	}
-	WriteClassifiedErr(w, err)
 }
 
 type responsesTerminal struct {

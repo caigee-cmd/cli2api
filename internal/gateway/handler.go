@@ -4,8 +4,10 @@ import (
 	"context"
 	"net/http"
 	"sync/atomic"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/admission"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	applogs "github.com/caigee-cmd/cli2api/internal/logs"
 )
@@ -41,6 +43,10 @@ type Handler struct {
 	// of a valid inference request. Health checks and model-list reads do not
 	// call it; the idle self-test uses it to detect real traffic.
 	OnRequest func()
+	// Admission is the process-wide admission controller. When set it owns the
+	// global, API-key, provider and ingress-memory counters; KeyLimits is then
+	// ignored to avoid double counting.
+	Admission *admission.Controller
 	// KeyLimits caps concurrent chat requests per named API key. Nil means
 	// unlimited, which tests and the console chat path rely on.
 	KeyLimits *KeyInFlight
@@ -50,6 +56,13 @@ type Handler struct {
 	// MaxInflatedBodyBytes bounds the decompressed size of gzip bodies. Zero
 	// falls back to MaxRequestBodyBytes.
 	MaxInflatedBodyBytes int64
+	// ResponseStates is the optional encrypted response/conversation state
+	// store injected by app. Gateway never imports store; nil disables state
+	// persistence and makes stateful previous_response_id requests fail closed.
+	ResponseStates ResponseStateStore
+	// ResponseStateTTL caps persisted response state lifetime. Zero uses the
+	// default 24h bound.
+	ResponseStateTTL time.Duration
 }
 
 func (h *Handler) noteRequest() {

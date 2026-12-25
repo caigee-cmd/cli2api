@@ -13,20 +13,22 @@ package translate
 //   - Responses / Anthropic → OpenAI chat: RelayUpstreamStream
 //
 // Remaining gaps (still may double-hop via OpenAI chat deltas):
-//   - Anthropic client ← Responses upstream
-//   - Responses client ← Anthropic upstream
+//   - Anthropic client ← Responses upstream: ResponsesSSEToAnthropicSSE
+//   - Responses client ← Anthropic upstream: AnthropicSSEToResponsesSSE
 //   - Responses ↔ proprietary (cosy/solo/private) beyond rebuild
 
 // StreamHop names the single conversion a cross-protocol stream should use.
 type StreamHop string
 
 const (
-	StreamHopPassthrough       StreamHop = "passthrough"
-	StreamHopOpenAIToAnthropic StreamHop = "openai_to_anthropic"
-	StreamHopAnthropicToOpenAI StreamHop = "anthropic_to_openai"
-	StreamHopOpenAIToResponses StreamHop = "openai_to_responses"
-	StreamHopResponsesToOpenAI StreamHop = "responses_to_openai"
-	StreamHopViaOpenAI         StreamHop = "via_openai_chat" // documented gap / fallback
+	StreamHopPassthrough          StreamHop = "passthrough"
+	StreamHopOpenAIToAnthropic    StreamHop = "openai_to_anthropic"
+	StreamHopAnthropicToOpenAI    StreamHop = "anthropic_to_openai"
+	StreamHopOpenAIToResponses    StreamHop = "openai_to_responses"
+	StreamHopResponsesToOpenAI    StreamHop = "responses_to_openai"
+	StreamHopResponsesToAnthropic StreamHop = "responses_to_anthropic"
+	StreamHopAnthropicToResponses StreamHop = "anthropic_to_responses"
+	StreamHopViaOpenAI            StreamHop = "via_openai_chat" // documented gap / fallback
 )
 
 // SelectStreamHop picks the converter for one client entry × upstream SSE dialect.
@@ -45,6 +47,8 @@ func SelectStreamHop(clientProtocol string, upstream UpstreamProtocol) StreamHop
 			return StreamHopPassthrough
 		case UpstreamOpenAI:
 			return StreamHopOpenAIToAnthropic
+		case UpstreamResponses:
+			return StreamHopResponsesToAnthropic
 		default:
 			return StreamHopViaOpenAI
 		}
@@ -54,6 +58,8 @@ func SelectStreamHop(clientProtocol string, upstream UpstreamProtocol) StreamHop
 			return StreamHopPassthrough
 		case UpstreamOpenAI:
 			return StreamHopOpenAIToResponses
+		case UpstreamAnthropic:
+			return StreamHopAnthropicToResponses
 		default:
 			return StreamHopViaOpenAI
 		}

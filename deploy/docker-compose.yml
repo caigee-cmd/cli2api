@@ -11,6 +11,12 @@ services:
       HOST: "0.0.0.0"
       PORT: "3010"
       QODER_DATA_DIR: "/data"
+      # External AES-256-GCM master key (32 raw bytes, 64 hex chars, or base64).
+      # Provision a read-only file or Docker secret; startup fails closed when
+      # the key is absent. Never put the key bytes in this file or deploy/.env.
+      CLI2API_MASTER_KEY_FILE: "${CLI2API_MASTER_KEY_FILE:-/run/secrets/cli2api_master_key}"
+      CLI2API_MASTER_KEY_ID: "${CLI2API_MASTER_KEY_ID:-active}"
+      CLI2API_MASTER_KEY_ROTATION_FILES: "${CLI2API_MASTER_KEY_ROTATION_FILES:-}"
       QODER_RUNTIME_DIR: "/run/cli2api"
       QODER_SSE_DIAGNOSTIC_MODELS: "${QODER_SSE_DIAGNOSTIC_MODELS:-}"
       QODER_WORKER_BASE_PORT: "${QODER_WORKER_BASE_PORT:-32100}"
@@ -24,6 +30,8 @@ services:
       CLI2API_MAX_BODY_BYTES: "${CLI2API_MAX_BODY_BYTES:-67108864}"
       CLI2API_MAX_DECOMPRESSED_BODY_BYTES: "${CLI2API_MAX_DECOMPRESSED_BODY_BYTES:-67108864}"
       CLI2API_SHUTDOWN_TIMEOUT: "${CLI2API_SHUTDOWN_TIMEOUT:-5m}"
+      # Number of official pre-update SQLite snapshots retained in /data/backups.
+      CLI2API_BACKUP_RETENTION: "${CLI2API_BACKUP_RETENTION:-3}"
       CLI2API_READY_DRAIN_DELAY: "${CLI2API_READY_DRAIN_DELAY:-12s}"
       # Shared egress keep-alive pool.
       CLI2API_HTTP_MAX_IDLE_CONNS: "${CLI2API_HTTP_MAX_IDLE_CONNS:-256}"
@@ -54,6 +62,7 @@ services:
     volumes:
       - qoder-data:/data
       - "${CLI2API_UPDATER_SOCKET_DIR:-/tmp/cli2api-updater}:/run/cli2api-updater:ro"
+      - "${CLI2API_MASTER_KEY_HOST_PATH:?Set CLI2API_MASTER_KEY_HOST_PATH in deploy/.env to a read-only 32-byte master key file}:/run/secrets/cli2api_master_key:ro"
     tmpfs:
       - /run/cli2api:mode=0700
     ports:

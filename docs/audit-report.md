@@ -608,9 +608,9 @@ updater 现在在异步准备/apply 前持久化状态；重启时恢复 host �
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
-### 3.1 `checkin_records` 没有保留期（低）
+### 3.1 `checkin_records` 保留期（已修复，原审计结论已过时）
 
-唯一不会被清理的日志表。审计快照中 422 行、每天约 19 行，一年约 7k 行，量级可忽略。补清理会删除操作历史，收益不足。
+已实现 `PurgeCheckinRecords` 默认 730 天保留并在请求记录器维护循环中每日清理；账号最新签到状态仍保存在账号行中，不受历史明细清理影响。回归测试覆盖默认窗口与保留账号最新状态。
 
 ### 3.2 生产把 3010 直接发布在 0.0.0.0（部署事实，认证爆破已缓解）
 
@@ -676,3 +676,39 @@ updater 现在在异步准备/apply 前持久化状态；重启时恢复 host �
 ### 3.3 生产宿主机安全更新待维护窗口（高，环境事实）
 
 生产 ECS 当前为 Alibaba Cloud Linux 4，dnf updateinfo 显示 132 条可用安全更新，其中内核有 1 条 Critical；容器自身已运行最新应用镜像且健康，但宿主机内核/基础包更新需要维护窗口、数据库备份和重启验证。本轮先完成应用代码与容器内工具链修复，宿主机更新不在无确认的请求路径中自动执行。
+
+## 7. PLAN 根因治理验收（模拟证据 / 线上证据 / 未覆盖）
+
+本节对应 `C:\Users\guyu\Downloads\PLAN.md` 的七类根因治理，明确区分模拟证据、线上证据与仍无证据部分；不把单元测试绿灯等同于生产全量验收。
+
+### 7.1 已模拟验证（本地/CI 模拟证据）
+
+- 入口准入：`internal/core/admission` 覆盖全局、API Key、Provider 和渐进式内存预算；`internal/gateway` 覆盖认证后、读取 body 前获取许可，慢速/chunked/gzip bomb/超大 body、并发释放和 SSE 生命周期不占用总超时；`http.Server.ReadTimeout` 默认 90 秒（`CLI2API_BODY_READ_TIMEOUT`）。
+- 凭据安全：外部只读主密钥文件/Docker Secret、AES-256-GCM v2 envelope、AAD 绑定类别/账号/格式/密钥版本、当前与上一版本 key ring、迁移前 SQLite backup + `quick_check` + SHA-256、失败回滚和旧字段擦除；生产入口使用 `app.Open`/`OpenStoreWithSecrets`。
+- 账号状态：按账号串行化的 `AccountStateMachine`，状态版本、observed_at、source、epoch、不可变 `AccountSnapshot`、SQLite 恢复事实、legacy Qoder worker 与 in-process quota gate/cooldown parity 的模拟测试。
+- 请求生命周期：Start/Finish 队列压力下不丢失、终态单向且幂等、stale-open 周期收敛、detail expiry 不清空 `finished_at`、有界关闭 flush 与 `telemetry_flush_timeout` 计数/日志。
+- 路由可靠性：`AttemptPlan`、`AttemptOutcome`、`ReliabilityDecision`、默认 exhaustive 重试预算（每类失败均允许尝试全部合格候选，最大 256 上限）、客户端错误/模型不存在/TLS 校验/取消/参数错误不跨账号重试、SSE 响应头提交后禁止 failover、失败记录实际 `(account, model, member)`。
+- Provider/协议：OpenAI `/v1/embeddings` 能力声明路由、Gemini `generateContent`/`streamGenerateContent` 独立 IR、音频/视频 capability matrix 与 fail-closed 标准错误、Responses `previous_response_id`/conversation 状态按 API Key/session/response 隔离并加密、Anthropic ↔ Responses 单跳转换和字段级 capability error。
+- updater：宿主持久化 Job 为唯一事实源、revision/fencing token/artifact digest/backup path+hash/service instance ID、显式 transition table、下载 checksum/固定 digest/断点恢复、prepare/recreate/health/rollback 全程流量阻断、镜像+SQLite+updater binary 回滚、受认证 operator recovery、兼容性 floor、Linux/macOS/Windows 故障矩阵和 preflight 模拟测试。
+- 工程门禁：Go race、关键 fuzz、provider capability matrix 与 adapter 注册一致性、request ledger/stale-open 指标、updater fault-injection matrix、前端 DOM/ARIA/低宽度与渲染 smoke 测试、Playwright Chromium 浏览器门禁与定时 fuzz targets。
+
+### 7.2 线上/真实验证（已有证据）
+
+- 生产 Linux 固定版本刷新、备份与 updater 状态收敛已有运维记录（见本报告 §2.44、§2.63、§2.77）。
+- 生产前端 9 个主页面 × 深浅色 × 1280/768/420 视觉验收已有 Chromium 记录（见 §6）。
+- 生产容器日志已覆盖 WorkBuddy/Trae/CodeArts 的流量观察，但不足以替代所有 provider 的协议级在线断言。
+
+### 7.3 仍无证据或需真实环境补充
+
+- 未在真实 Linux 主机完成一次完整 apply → recreate → readiness 失败 → rollback（镜像 + SQLite + updater binary）验收；当前只有模拟 Docker runner 和故障注入。
+- macOS LaunchAgent、Windows Scheduled Task 的真实宿主端到端验收尚未执行；仅完成 asset matrix、脚本解析和模拟 runner 测试。
+- 真实 Docker/Compose 环境的 `docker cp` 恢复、真实 network/mount identity 校验尚未执行。
+- 所有当前启用账号的 Provider 尚未逐一完成真实请求的已声明协议入口矩阵；每个 Provider 仍需按 PLAN 的已模拟/已真实验证/部分验证/无证据四态分别记录，并遵守最低价模型与 0.10 美元等值预算。
+- 生产 3010 公网暴露、SSH root 密码登录、宿主机安全补丁更新属于运维状态，需在维护窗口完成实际端口/SSH/补丁 preflight 证据；代码 preflight 已实现但不能替代宿主机执行。
+
+### 7.4 证据边界与状态校正
+
+- 模拟证据仅代表本地/CI 测试、静态契约和故障注入；不把单元测试绿灯写为生产全量验收。
+- 凭据安全以外部只读主密钥文件 / Docker Secret 为启动前提：`CLI2API_MASTER_KEY_FILE`、`CLI2API_MASTER_KEY_ID` 与可选 `CLI2API_MASTER_KEY_ROTATION_FILES` 缺失或无效时 fail-closed，密钥字节不写入仓库或日志。官方启动脚本在首次运行时创建 32 字节宿主密钥，并把路径写入 `deploy/.env`；直接 Compose 运行需要操作者自行提供该密钥。
+- 宿主机安全补丁 preflight 不再仅凭包管理器索引 mtime 宣称已打补丁；待重启/未知应用状态报告 `unverified/unsafe` 或 fail-closed，真实补丁状态、公网暴露、SSH root 密码登录与回滚验收仍需外部宿主机证据。
+- 后续路由可靠性默认预算为 exhaustive（每类失败可遍历全部合格候选，受 256 上限与总超时约束），不是“默认 0 次重试”。

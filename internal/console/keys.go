@@ -174,6 +174,8 @@ func (h *Handler) HandleConsoleKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
 		writeJSON(w, http.StatusOK, consoleKeyView{
 			Prefix:  accounts.APIKeyPrefix(secret),
 			Hint:    "Store this value now. The console will ask for it on the next sign-in.",

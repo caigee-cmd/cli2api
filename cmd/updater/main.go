@@ -29,6 +29,7 @@ func main() {
 	var source string
 	var healthURL string
 	var healthTimeout time.Duration
+	var preflight bool
 	flag.StringVar(&socketPath, "socket", "/run/cli2api-updater/updater.sock", "Unix socket path")
 	flag.StringVar(&listenAddress, "listen", "", "loopback TCP listen address")
 	flag.StringVar(&authToken, "auth-token", "", "Bearer token required for TCP mode")
@@ -44,6 +45,7 @@ func main() {
 	flag.StringVar(&healthURL, "readiness-url", "http://127.0.0.1:3010/ready", "service readiness URL")
 	flag.StringVar(&healthURL, "health-url", "http://127.0.0.1:3010/ready", "deprecated alias for --readiness-url")
 	flag.DurationVar(&healthTimeout, "health-timeout", 120*time.Second, "versioned health-check timeout")
+	flag.BoolVar(&preflight, "preflight", false, "run host safety preflight checks and exit")
 	flag.Parse()
 	if _, err := control.NormalizeUpdateSource(source); err != nil {
 		log.Fatal(err)
@@ -54,6 +56,18 @@ func main() {
 			log.Fatal(err)
 		}
 		authToken = strings.TrimSpace(string(data))
+	}
+
+	if preflight {
+		report, err := updater.RunPreflight(context.Background(), updater.PreflightConfig{
+			EnvFile: envFile, ComposeFile: composeFile, ContainerName: containerName,
+			UpdaterListen: listenAddress,
+		})
+		_, _ = os.Stdout.WriteString(report.String())
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 
 	hostBinary, err := os.Executable()

@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
-    "test": "node --test scripts/schedule.test.ts scripts/apiVersion.test.ts scripts/accountImportDetect.test.ts scripts/mockInflight.test.ts scripts/accountState.test.ts scripts/quotaFormat.test.ts scripts/modelProbe.test.ts scripts/provider.test.ts",
+    "test": "node --test scripts/schedule.test.ts scripts/apiVersion.test.ts scripts/domAccessibility.test.ts scripts/renderSmoke.test.ts scripts/accountImportDetect.test.ts scripts/mockInflight.test.ts scripts/accountState.test.ts scripts/quotaFormat.test.ts scripts/modelProbe.test.ts scripts/provider.test.ts",
+    "test:browser": "node --test scripts/browserGate.test.ts",
     "preview": "vite preview",
     "sync": "npm run build && node ./scripts/sync-static.mjs"
   },
@@ -22,12 +23,14 @@
     "recharts": "^3.10.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.10.2",
     "@tailwindcss/vite": "^4.3.3",
     "@types/node": "^24.13.3",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.4",
     "oxlint": "^1.75.0",
+    "playwright": "^1.56.1",
     "tailwindcss": "^4.3.3",
     "typescript": "~6.0.2",
     "vite": "^8.2.0"

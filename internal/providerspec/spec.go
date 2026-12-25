@@ -129,6 +129,12 @@ type Capabilities struct {
 	BrowserLogin bool `yaml:"browser_login" json:"browser_login"`
 	PATLogin     bool `yaml:"pat_login" json:"pat_login"`
 	ImportExport bool `yaml:"import_export" json:"import_export"`
+	// Protocol and media capabilities mirror providers.CapabilityMatrix.
+	// Declaring them without a validated adapter implementation is invalid.
+	Embeddings bool `yaml:"embeddings,omitempty" json:"embeddings,omitempty"`
+	Gemini     bool `yaml:"gemini,omitempty" json:"gemini,omitempty"`
+	Audio      bool `yaml:"audio,omitempty" json:"audio,omitempty"`
+	Video      bool `yaml:"video,omitempty" json:"video,omitempty"`
 }
 
 type Region struct {
@@ -218,6 +224,9 @@ func (s Spec) Validate() error {
 	}
 	if s.Capabilities.Stream && !s.Capabilities.Chat {
 		return fmt.Errorf("spec.capabilities.stream requires chat")
+	}
+	if s.Capabilities.Embeddings || s.Capabilities.Gemini || s.Capabilities.Audio || s.Capabilities.Video {
+		return fmt.Errorf("spec declares protocol or media capability without a validated implementation")
 	}
 	if s.Capabilities.BrowserLogin && !s.Capabilities.Login {
 		return fmt.Errorf("spec.capabilities.browser_login requires login")

@@ -87,6 +87,8 @@ go test ./internal/translate -bench='BenchmarkSanitizeChatToolNames|BenchmarkNat
 
 # Console
 (cd frontend && npm ci && npm test && npm run build && npm run lint)
+# Browser gate (requires Playwright Chromium; runs after build)
+(cd frontend && npx playwright install --with-deps chromium && npm run test:browser)
 git diff --check
 ```
 
@@ -117,6 +119,7 @@ Do not create or push version tags by hand. The tag, GitHub Release, updater ass
 2. `changelog/unreleased/` has bilingual fragment files for every user-facing change on `main` since the last published tag. The workflow concatenates those files into the GitHub Release and the console System page. When a fixed-version refresh targets an already archived version, `extract-for-release` keeps that version's archived notes and appends the new fragments, de-duplicating identical bullets. `validate` allows an empty unreleased directory; `extract-for-release` fails if it is empty and the target version heading does not already exist.
 3. Do not archive fragments or edit `CHANGELOG.md` yourself before the run. The workflow reads `changelog/unreleased/` first; archive only after the tag is public, through the pull request the workflow opens.
 4. Do not ship a change that edits the SQL bytes of an already-applied SQLite migration. Existing databases panic on boot with `checksum mismatch`, and the host updater rolls back. Append a new numbered entry in `internal/store/migrations.go`; the public architecture map is in `docs/ARCHITECTURE_SUMMARY.md`.
+5. When a release first requires the external credential envelope, set the repository variable `CLI2API_MIN_COMPATIBLE_VERSION` to that release tag (for example `v0.8.21`) before dispatching the workflow. The release job embeds it as a compatibility floor so the updater refuses rollback to a build that cannot read migrated credentials.
 
 ```bash
 gh workflow run release.yml --ref main

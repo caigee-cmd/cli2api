@@ -231,6 +231,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           RELEASE_BUILD_TIME: ${{ needs.prepare.outputs.build_time }}
+          RELEASE_MIN_COMPATIBLE_VERSION: ${{ vars.CLI2API_MIN_COMPATIBLE_VERSION }}
         run: |
           set -euo pipefail
           python3 scripts/release-notes.py extract-for-release "$RELEASE_TAG" > release-notes.md
@@ -238,6 +239,9 @@ jobs:
             echo
             echo "<!-- cli2api-build-sha: $GITHUB_SHA -->"
             echo "<!-- cli2api-build-time: $RELEASE_BUILD_TIME -->"
+            if [[ -n "${RELEASE_MIN_COMPATIBLE_VERSION:-}" ]]; then
+              echo "<!-- cli2api-min-compatible-version: $RELEASE_MIN_COMPATIBLE_VERSION -->"
+            fi
           } >> release-notes.md
       - uses: actions/upload-artifact@v7
         with:
