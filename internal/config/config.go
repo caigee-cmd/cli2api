@@ -31,10 +31,24 @@ const (
 // generations that the former 10 second timeout cut off.
 const (
 	DefaultMaxRequestBodyBytes int64 = corepolicy.GatewayMaxBodyBytes
-	DefaultShutdownTimeout           = 5 * time.Minute
+	// DefaultBodyReadTimeout bounds reading the request headers/body without
+	// imposing a total timeout on long SSE responses.
+	DefaultBodyReadTimeout = 90 * time.Second
+	DefaultShutdownTimeout = 5 * time.Minute
 	// DefaultReadyDrainDelay sits above the Compose healthcheck interval so
 	// probes observe /ready=503 before the listener stops accepting.
 	DefaultReadyDrainDelay = 12 * time.Second
+)
+
+// Default admission limits protect the process and personal upstream accounts
+// from unbounded concurrent work. An explicitly configured zero disables the
+// corresponding layer.
+const (
+	DefaultAdmissionGlobalMaxInFlight   = 128
+	DefaultAdmissionAPIKeyMaxInFlight   = 16
+	DefaultAdmissionProviderMaxInFlight = 32
+	DefaultAdmissionMemoryBudgetBytes   = int64(268435456) // 256 MiB
+	DefaultAdmissionRetryAfter          = time.Second
 )
 
 type Config struct {
@@ -66,7 +80,10 @@ type Config struct {
 	IdleSelfTestAllowPaid bool
 	MaxRequestBodyBytes   int64
 	MaxInflatedBodyBytes  int64
-	ShutdownTimeout       time.Duration
+	// BodyReadTimeout is applied to http.Server.ReadTimeout. It covers only
+	// request ingress, never the lifetime of a streaming response.
+	BodyReadTimeout time.Duration
+	ShutdownTimeout time.Duration
 	// ReadyDrainDelay is how long to wait after flipping /ready to 503 before
 	// http.Server.Shutdown. Zero disables the wait (tests / emergency stop).
 	ReadyDrainDelay time.Duration
@@ -77,6 +94,18 @@ type Config struct {
 	// snapshots (remaining percent). Zero disables the percent gate; a
 	// per-account percent_floor overrides it when set.
 	PercentFloor float64
+	// External master-key keyring. Load only records these settings so it stays
+	// usable without host secret mounts; app.Open validates and loads them.
+	MasterKeyFile          string
+	MasterKeyID            string
+	MasterKeyRotationFiles string
+	// Admission limits are process-wide, per-API-key, and per-provider caps.
+	// Zero disables a layer; negative values make Load fail closed.
+	AdmissionGlobalMaxInFlight   int
+	AdmissionAPIKeyMaxInFlight   int
+	AdmissionProviderMaxInFlight int
+	AdmissionMemoryBudgetBytes   int64
+	AdmissionRetryAfter          time.Duration
 }
 
 func Load() (Config, error) {
@@ -85,6 +114,29 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	percentFloor, err := parseFloorEnv("CLI2API_PERCENT_FLOOR", os.Getenv("CLI2API_PERCENT_FLOOR"))
+	if err != nil {
+		return Config{}, err
+	}
+	masterKeyFile := strings.TrimSpace(os.Getenv("CLI2API_MASTER_KEY_FILE"))
+	masterKeyID := strings.TrimSpace(os.Getenv("CLI2API_MASTER_KEY_ID"))
+	masterKeyRotationFiles := strings.TrimSpace(os.Getenv("CLI2API_MASTER_KEY_ROTATION_FILES"))
+	admissionGlobalMaxInFlight, err := parseNonNegativeIntEnv("CLI2API_ADMISSION_GLOBAL_MAX_INFLIGHT", os.Getenv("CLI2API_ADMISSION_GLOBAL_MAX_INFLIGHT"), DefaultAdmissionGlobalMaxInFlight)
+	if err != nil {
+		return Config{}, err
+	}
+	admissionAPIKeyMaxInFlight, err := parseNonNegativeIntEnv("CLI2API_ADMISSION_API_KEY_MAX_INFLIGHT", os.Getenv("CLI2API_ADMISSION_API_KEY_MAX_INFLIGHT"), DefaultAdmissionAPIKeyMaxInFlight)
+	if err != nil {
+		return Config{}, err
+	}
+	admissionProviderMaxInFlight, err := parseNonNegativeIntEnv("CLI2API_ADMISSION_PROVIDER_MAX_INFLIGHT", os.Getenv("CLI2API_ADMISSION_PROVIDER_MAX_INFLIGHT"), DefaultAdmissionProviderMaxInFlight)
+	if err != nil {
+		return Config{}, err
+	}
+	admissionMemoryBudgetBytes, err := parseNonNegativeInt64Env("CLI2API_ADMISSION_MEMORY_BUDGET_BYTES", os.Getenv("CLI2API_ADMISSION_MEMORY_BUDGET_BYTES"), DefaultAdmissionMemoryBudgetBytes)
+	if err != nil {
+		return Config{}, err
+	}
+	admissionRetryAfter, err := parseDurationEnv("CLI2API_ADMISSION_RETRY_AFTER", os.Getenv("CLI2API_ADMISSION_RETRY_AFTER"), DefaultAdmissionRetryAfter)
 	if err != nil {
 		return Config{}, err
 	}
@@ -113,6 +165,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	maxInflated, err := parsePositiveInt64Env("CLI2API_MAX_DECOMPRESSED_BODY_BYTES", os.Getenv("CLI2API_MAX_DECOMPRESSED_BODY_BYTES"), maxBody)
+	if err != nil {
+		return Config{}, err
+	}
+	bodyReadTimeout, err := parseDurationEnv("CLI2API_BODY_READ_TIMEOUT", os.Getenv("CLI2API_BODY_READ_TIMEOUT"), DefaultBodyReadTimeout)
 	if err != nil {
 		return Config{}, err
 	}
@@ -146,7 +202,7 @@ func Load() (Config, error) {
 	}
 	// Zero means exhaustive failover: every account eligible for the model is
 	// tried before the request fails. A positive value is an explicit cap.
-	maxRetryAccounts := 4
+	maxRetryAccounts := 0
 	if v := strings.TrimSpace(os.Getenv("QODER_MAX_RETRY_ACCOUNTS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			maxRetryAccounts = n
@@ -168,36 +224,45 @@ func Load() (Config, error) {
 		runtimeDir = "/tmp/cli2api-runtime"
 	}
 	return Config{
-		Host:                   host,
-		Port:                   port,
-		ProxyAPIKey:            "",
-		ProxyURL:               strings.TrimSpace(os.Getenv("QODER_PROXY_URL")),
-		MaxRetryAccounts:       maxRetryAccounts,
-		QoderHome:              home,
-		DataDir:                dataDir,
-		RuntimeDir:             runtimeDir,
-		WorkerBasePort:         workerBasePort,
-		NodeBinary:             firstNonEmpty(os.Getenv("QODER_NODE_BINARY"), "node"),
-		WorkerDaemonPath:       firstNonEmpty(os.Getenv("QODER_WORKER_DAEMON"), "worker/src/daemon.mjs"),
-		QoderCLIPath:           firstNonEmpty(os.Getenv("QODERCLI_JS"), "/opt/qodercli.js"),
-		QoderCNCLIPath:         firstNonEmpty(os.Getenv("QODERCNCLI_JS"), "/opt/qoderclicn.js"),
-		PlainTemplatePath:      firstNonEmpty(os.Getenv("PLAIN_TEMPLATE_PATH"), "worker/last-plain.sample.json"),
-		UpdateSocketPath:       firstNonEmpty(os.Getenv("UPDATE_SOCKET_PATH"), "/run/cli2api-updater/updater.sock"),
-		UpdateAgentURL:         strings.TrimSpace(os.Getenv("UPDATE_AGENT_URL")),
-		UpdateAgentToken:       strings.TrimSpace(os.Getenv("UPDATE_AGENT_TOKEN")),
-		UpdateGitHubToken:      strings.TrimSpace(os.Getenv("UPDATE_GITHUB_TOKEN")),
-		CatalogRefreshInterval: catalogRefreshInterval(os.Getenv("CLI2API_CATALOG_REFRESH_INTERVAL")),
-		IdleSelfTestEnabled:    idleSelfTestEnabled,
-		IdleSelfTestIdleAfter:  idleSelfTestIdleAfter,
-		IdleSelfTestInterval:   idleSelfTestInterval,
-		IdleSelfTestDailyMax:   idleSelfTestDailyMax,
-		IdleSelfTestAllowPaid:  idleSelfTestAllowPaid,
-		MaxRequestBodyBytes:    maxBody,
-		MaxInflatedBodyBytes:   maxInflated,
-		ShutdownTimeout:        shutdownTimeout,
-		ReadyDrainDelay:        readyDrainDelay,
-		CreditFloor:            creditFloor,
-		PercentFloor:           percentFloor,
+		Host:                         host,
+		Port:                         port,
+		ProxyAPIKey:                  "",
+		ProxyURL:                     strings.TrimSpace(os.Getenv("QODER_PROXY_URL")),
+		MaxRetryAccounts:             maxRetryAccounts,
+		QoderHome:                    home,
+		DataDir:                      dataDir,
+		RuntimeDir:                   runtimeDir,
+		WorkerBasePort:               workerBasePort,
+		NodeBinary:                   firstNonEmpty(os.Getenv("QODER_NODE_BINARY"), "node"),
+		WorkerDaemonPath:             firstNonEmpty(os.Getenv("QODER_WORKER_DAEMON"), "worker/src/daemon.mjs"),
+		QoderCLIPath:                 firstNonEmpty(os.Getenv("QODERCLI_JS"), "/opt/qodercli.js"),
+		QoderCNCLIPath:               firstNonEmpty(os.Getenv("QODERCNCLI_JS"), "/opt/qoderclicn.js"),
+		PlainTemplatePath:            firstNonEmpty(os.Getenv("PLAIN_TEMPLATE_PATH"), "worker/last-plain.sample.json"),
+		UpdateSocketPath:             firstNonEmpty(os.Getenv("UPDATE_SOCKET_PATH"), "/run/cli2api-updater/updater.sock"),
+		UpdateAgentURL:               strings.TrimSpace(os.Getenv("UPDATE_AGENT_URL")),
+		UpdateAgentToken:             strings.TrimSpace(os.Getenv("UPDATE_AGENT_TOKEN")),
+		UpdateGitHubToken:            strings.TrimSpace(os.Getenv("UPDATE_GITHUB_TOKEN")),
+		CatalogRefreshInterval:       catalogRefreshInterval(os.Getenv("CLI2API_CATALOG_REFRESH_INTERVAL")),
+		IdleSelfTestEnabled:          idleSelfTestEnabled,
+		IdleSelfTestIdleAfter:        idleSelfTestIdleAfter,
+		IdleSelfTestInterval:         idleSelfTestInterval,
+		IdleSelfTestDailyMax:         idleSelfTestDailyMax,
+		IdleSelfTestAllowPaid:        idleSelfTestAllowPaid,
+		MaxRequestBodyBytes:          maxBody,
+		MaxInflatedBodyBytes:         maxInflated,
+		BodyReadTimeout:              bodyReadTimeout,
+		ShutdownTimeout:              shutdownTimeout,
+		ReadyDrainDelay:              readyDrainDelay,
+		CreditFloor:                  creditFloor,
+		PercentFloor:                 percentFloor,
+		MasterKeyFile:                masterKeyFile,
+		MasterKeyID:                  masterKeyID,
+		MasterKeyRotationFiles:       masterKeyRotationFiles,
+		AdmissionGlobalMaxInFlight:   admissionGlobalMaxInFlight,
+		AdmissionAPIKeyMaxInFlight:   admissionAPIKeyMaxInFlight,
+		AdmissionProviderMaxInFlight: admissionProviderMaxInFlight,
+		AdmissionMemoryBudgetBytes:   admissionMemoryBudgetBytes,
+		AdmissionRetryAfter:          admissionRetryAfter,
 	}, nil
 }
 
@@ -284,6 +349,20 @@ func parseNonNegativeIntEnv(name, raw string, fallback int) (int, error) {
 	n, err := strconv.Atoi(value)
 	if err != nil || n < 0 {
 		return 0, fmt.Errorf("%s must be a non-negative integer, got %q", name, raw)
+	}
+	return n, nil
+}
+
+// parseNonNegativeInt64Env parses byte sizes where an explicit zero disables a
+// cap. Unset keeps the fallback; malformed or negative values fail closed.
+func parseNonNegativeInt64Env(name, raw string, fallback int64) (int64, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return fallback, nil
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer, got %q", name, value)
 	}
 	return n, nil
 }

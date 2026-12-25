@@ -19,6 +19,7 @@ func (a *App) newGateway() *apigateway.Handler {
 		CrossProviderPool:    &a.CrossProviderModelPool,
 		MaxRequestBodyBytes:  a.Cfg.MaxRequestBodyBytes,
 		MaxInflatedBodyBytes: a.Cfg.MaxInflatedBodyBytes,
+		ResponseStates:       a.responseStates,
 		RequestedAccount:     a.RequestedAccount,
 		OnRequest:            a.noteGatewayRequest,
 		FilterModels:         a.filterModelsForIdentity,
@@ -64,7 +65,7 @@ func (a *App) newGateway() *apigateway.Handler {
 	if a.Recorder != nil {
 		h.Logs = a.Recorder
 	}
-	h.KeyLimits = &apigateway.KeyInFlight{}
+	h.Admission = a.Admission
 	return h
 }
 

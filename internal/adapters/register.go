@@ -100,6 +100,9 @@ func RegisterProviders(store any, qoderWire QoderWire) RuntimeProviders {
 			panic("adapters.RegisterProviders: missing provider " + id)
 		}
 	}
+	if err := reg.ValidateCapabilities(); err != nil {
+		panic("adapters.RegisterProviders: " + err.Error())
+	}
 
 	return RuntimeProviders{Registry: reg, WorkBuddy: wb}
 }

@@ -1,0 +1,50 @@
+name: Scheduled Fuzz
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Run key fuzz targets
+        run: |
+          mkdir -p "$RUNNER_TEMP/fuzz"
+          targets=(
+            "internal/gateway:FuzzDecodeRequestBody"
+            "internal/gateway:FuzzRelayAnthropicStream"
+            "internal/gateway:FuzzNativeAnthropicRelay"
+            "internal/translate:FuzzTranslateAnthropicMessages"
+            "internal/translate:FuzzBuildUpstreamBody"
+            "internal/translate:FuzzRewriteOpenAIChatBody"
+            "internal/translate:FuzzRewriteAnthropicMessagesBody"
+          )
+          for entry in "${targets[@]}"; do
+            pkg="${entry%%:*}"
+            target="${entry##*:}"
+            echo "::group::${pkg} ${target}"
+            go test "./${pkg}" -run="^$" -fuzz="^${target}$" \
+              -fuzztime=2m -fuzzcachedir="$RUNNER_TEMP/fuzz" -parallel=2
+            echo "::endgroup::"
+          done
+      - name: Upload fuzz failure corpus
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: fuzz-failures
+          path: ${{ runner.temp }}/fuzz
+          if-no-files-found: ignore

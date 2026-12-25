@@ -51,16 +51,34 @@ func (m *Manager) beginAccountRecovery(id string, startErr error) {
 	m.recoverDone.Add(1)
 	go m.recoverAccount(id, epoch, restarts, backoffLevel, message)
 	m.mu.Unlock()
+	m.applyHealthObservation(context.Background(), id, 0, AccountHealthObservation{
+		Restarts: restarts, LastError: message, Status: "dead", Kind: KindUnavailable,
+	})
 	m.setRecoveryState(id, epoch, "dead", time.Now().Add(m.restartDelay(backoffLevel)), backoffLevel, message)
 }
 
-// setRecoveryState writes pool recovery state only if no external start has
-// claimed the account since this recovery pass captured epoch.
+// setRecoveryState writes recovery state only if no external start has
+// claimed the account since this recovery pass captured epoch. The global
+// Manager lock is never held while the state machine / pool projection runs;
+// the state machine's epoch fence closes the check/apply race.
 func (m *Manager) setRecoveryState(id string, epoch uint64, state string, nextRestartAt time.Time, backoffLevel int, message string) bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.startEpoch[id] != epoch {
+	current := m.startEpoch[id] == epoch
+	m.mu.Unlock()
+	if !current {
 		return false
+	}
+	if m.accountState != nil {
+		_, accepted := m.accountState.Apply(context.Background(), AccountEvent{
+			AccountID: id,
+			Kind:      AccountEventWorker,
+			Epoch:     epoch,
+			Source:    AccountEventSourceWorker,
+			Worker: &AccountWorkerObservation{
+				State: state, NextRestartAt: nextRestartAt, BackoffLevel: backoffLevel, LastError: message,
+			},
+		})
+		return accepted
 	}
 	m.pool.SetRuntimeState(id, state, nextRestartAt, backoffLevel, message)
 	return true
@@ -236,6 +254,9 @@ func (m *Manager) watchAccount(id string, process ManagedProcess) {
 			delete(m.processes, id)
 			m.mu.Unlock()
 			m.pool.Remove(id)
+			m.applyWorkerObservation(context.Background(), id, m.currentStartEpoch(id), AccountWorkerObservation{
+				State: "stopped", LastError: fmt.Sprintf("worker startup timed out after %s", startupTimeout),
+			})
 			_ = process.Stop()
 			m.mu.Lock()
 			m.releasePortLocked(id)

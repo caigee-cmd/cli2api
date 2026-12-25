@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 // fefoBillingUTCOffsetSeconds is the credit-package billing calendar. WorkBuddy
@@ -59,6 +60,11 @@ func routeQuotaExceeded(item Item, q RouteQuery) bool {
 	// their existing scheduling behaviour. Floor <= 0 disables that unit's
 	// gate. Free models were already exempted above and never reach this point.
 	if item.Quota == nil {
+		return false
+	}
+	if item.Quota.Confidence == string(providers.QuotaConfidenceUnknown) {
+		// Unknown quota is never a confirmed zero balance. Only an explicit
+		// upstream Exceeded flag above may block it.
 		return false
 	}
 	var floor float64

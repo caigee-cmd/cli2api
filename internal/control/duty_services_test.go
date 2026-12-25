@@ -596,6 +596,7 @@ func TestAccountsLoginPATRecordsAuthType(t *testing.T) {
 // payload, not fail trying to read the (absent) legacy CLI blob.
 func TestAccountsExportQoderPATUsesPayload(t *testing.T) {
 	svc, _, store, _ := newTestServices()
+	svc.Accounts.Exporter = CredentialExportCodec{Ring: testKeyring(t)}
 	store.accounts["acc-1"] = accounts.Account{ID: "acc-1", Provider: "qoder", AuthType: "pat"}
 	store.payloads["acc-1"] = []byte("a-valid-pat-value-123456")
 	store.payloadFormats["acc-1"] = "qoder-pat-v1"
@@ -604,7 +605,8 @@ func TestAccountsExportQoderPATUsesPayload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("export err = %v", err)
 	}
-	if exported.Format != "qoder-pat-v1" || string(exported.Credential) != "a-valid-pat-value-123456" {
+	decoded, decodeErr := svc.Accounts.DecodeEncryptedExportCredential(exported.SourceAccountID, exported.Format, exported.Credential)
+	if decodeErr != nil || exported.Format != "qoder-pat-v1" || string(decoded) != "a-valid-pat-value-123456" {
 		t.Fatalf("export = %+v", exported)
 	}
 }

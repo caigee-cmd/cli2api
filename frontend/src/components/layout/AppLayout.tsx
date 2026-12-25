@@ -37,12 +37,12 @@ export function AppLayout() {
         <div className="relative z-10 flex min-h-0 min-w-0 flex-1">
           <AppSidebar mobileOpen={mobileOpen} onClose={closeMobile} />
           <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-            <AppHeader
-              title={copy.title}
-              desc={copy.desc}
-              wide={wide}
-              onMenu={() => setMobileOpen(true)}
-            />
+          <AppHeader
+            title={copy.title}
+            desc={copy.desc}
+            wide={wide}
+            onMenu={() => setMobileOpen(true)}
+          />
             <main className={wide ? 'min-h-0 flex-1 overflow-y-auto xl:overflow-hidden' : 'min-h-0 flex-1 overflow-y-auto'}>
               <div className={wide
                 ? 'flex w-full flex-col px-3 pb-6 sm:px-4 lg:px-5 xl:h-full xl:min-h-0 xl:overflow-hidden xl:pb-3'

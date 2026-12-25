@@ -13,12 +13,12 @@ func TestSelectStreamHopMatrix(t *testing.T) {
 	}{
 		{ClientProtocolAnthropic, UpstreamOpenAI, StreamHopOpenAIToAnthropic},
 		{ClientProtocolAnthropic, UpstreamAnthropic, StreamHopPassthrough},
-		{ClientProtocolAnthropic, UpstreamResponses, StreamHopViaOpenAI},
+		{ClientProtocolAnthropic, UpstreamResponses, StreamHopResponsesToAnthropic},
 		{ClientProtocolChat, UpstreamAnthropic, StreamHopAnthropicToOpenAI},
 		{ClientProtocolChat, UpstreamOpenAI, StreamHopPassthrough},
 		{ClientProtocolChat, UpstreamResponses, StreamHopResponsesToOpenAI},
 		{ClientProtocolResponses, UpstreamOpenAI, StreamHopOpenAIToResponses},
-		{ClientProtocolResponses, UpstreamAnthropic, StreamHopViaOpenAI},
+		{ClientProtocolResponses, UpstreamAnthropic, StreamHopAnthropicToResponses},
 		{"", "", StreamHopPassthrough},
 	}
 	for _, tc := range cases {

@@ -2,6 +2,7 @@ package logs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -180,12 +181,43 @@ type OpenRequest struct {
 	UpstreamAt time.Time
 }
 
+// RequestRecorder keeps request-log state in memory until the store confirms
+// it. Start and the first terminal Finish are never dropped because of
+// backpressure: they stay pending until accepted. Non-terminal request updates
+// are coalesced per request ID, while attempt/diagnostic/usage details use a
+// bounded auxiliary queue whose only loss mode is explicitly auxiliary detail.
 type RequestRecorder struct {
-	store        RequestPersister
-	queue        chan func()
-	mu           sync.Mutex
-	closed       bool
-	done         chan struct{}
+	store RequestPersister
+
+	pendingMu sync.Mutex
+	pending   map[string]*pendingRequest
+	// attempts is a keyed pending set, not a lossy channel: an attempt is the
+	// only record that a provider actually saw a request. It must survive
+	// diagnostic/usage backpressure and is retried independently.
+	attempts     map[string]pendingAttempt
+	attemptOrder []string
+	failures     []PersistFailure
+	// retryBacklog retains durable Start/terminal states that exhausted the
+	// bounded in-loop retry budget or arrived after Close. It is a bounded,
+	// keyed set (not a lossy channel) so a transiently unavailable store can
+	// recover the record on a later maintenance tick; when full, terminal
+	// states evict older non-terminal entries and every eviction is reported
+	// as a structured PersistFailure.
+	retryBacklog     map[string]*pendingRequest
+	retryOrder       []string
+	droppedAuxiliary uint64
+	droppedAttempts  uint64
+	flushTimeouts    uint64
+	wake             chan struct{}
+	extra            chan logTask
+	closed           bool
+	stop             chan struct{}
+	stopOnce         sync.Once
+
+	done        chan struct{}
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+
 	statsCacheMu sync.Mutex
 	statsCache   map[string]statsCacheEntry
 	usageCacheMu sync.Mutex
@@ -198,11 +230,94 @@ type RequestRecorder struct {
 	open         map[string]*OpenRequest
 }
 
+type pendingRequest struct {
+	start         accounts.RequestLog
+	startPending  bool
+	latest        accounts.RequestLog
+	latestPending bool
+	terminal      bool
+	startVersion  uint64
+	latestVersion uint64
+	retries       int
+	retryAt       time.Time
+}
+
+func (p *pendingRequest) retriesMaxed() bool {
+	return p.retries >= maxPersistRetries
+}
+
+type pendingAttempt struct {
+	attempt accounts.RequestAttempt
+	retries int
+	retryAt time.Time
+}
+
+// PersistFailure is the structured terminal diagnostic for a record that could
+// not be persisted after the bounded retry budget. Callers can expose this
+// through metrics/diagnostics without scraping the process log.
+type PersistFailure struct {
+	Kind      string
+	ID        string
+	RequestID string
+	Attempts  int
+	Err       error
+	At        time.Time
+}
+
+const (
+	defaultCloseTimeout = 15 * time.Second
+	// auxiliaryQueueSize bounds attempt/diagnostic/usage writes independently
+	// of the request row itself. These rows are valuable evidence but are not
+	// the only proof a request existed, so a saturated queue may drop them
+	// rather than block the stream path.
+	auxiliaryQueueSize = 1024
+	// maxPersistRetries is finite so a permanently failing store cannot keep
+	// the worker or Close pinned forever. On exhaustion the durable state moves
+	// to retryBacklog and a structured PersistFailure is recorded.
+	maxPersistRetries = 8
+	// maxPersistRetryDelay caps the per-entry backoff between retries.
+	maxPersistRetryDelay = time.Second
+	// persistRetryTick caps the shutdown wait for a deferred retry, so late
+	// Finish calls arriving after Close are picked up promptly.
+	persistRetryTick = 100 * time.Millisecond
+	// maxPersistBacklog bounds the durable retry/closed-write backlog. Durable
+	// Start/terminal states are never dropped silently: overflow evicts the
+	// oldest non-terminal entry first, or the oldest entry otherwise, and
+	// always records a structured PersistFailure for what was evicted.
+	maxPersistBacklog = 1024
+	// staleRequestScanInterval is the periodic reconcile cadence for abandoned
+	// request rows. Retention remains on its caller-supplied hourly cadence.
+	staleRequestScanInterval = time.Minute
+	staleRequestThreshold    = 6 * time.Hour
+)
+
+type logTask struct {
+	label string
+	fn    func(context.Context) error
+}
+
+// requestLogWriter is the optional stronger persistence contract. Store
+// implements it with INSERT OR IGNORE and a monotonic UPDATE that refuses to
+// move a terminal row back to an open state. Stub stores in tests may only
+// implement RequestPersister; the recorder then uses the legacy calls.
+type requestLogWriter interface {
+	InsertRequestLogIfAbsent(ctx context.Context, log accounts.RequestLog) (bool, error)
+	UpdateRequestLogMonotonic(ctx context.Context, log accounts.RequestLog) (bool, error)
+}
+
 func NewRequestRecorder(store RequestPersister) *RequestRecorder {
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	recorder := &RequestRecorder{
-		store: store,
-		queue: make(chan func(), 256),
-		done:  make(chan struct{}),
+		store:        store,
+		pending:      make(map[string]*pendingRequest),
+		retryBacklog: make(map[string]*pendingRequest),
+		attempts:     make(map[string]pendingAttempt),
+		wake:         make(chan struct{}, 1),
+		stop:         make(chan struct{}),
+		extra:        make(chan logTask, auxiliaryQueueSize),
+		done:         make(chan struct{}),
+		closeCtx:     closeCtx,
+		closeCancel:  closeCancel,
 	}
 	go recorder.loop()
 	return recorder
@@ -210,48 +325,298 @@ func NewRequestRecorder(store RequestPersister) *RequestRecorder {
 
 func (r *RequestRecorder) loop() {
 	defer close(r.done)
-	for fn := range r.queue {
-		fn()
+	retryTimer := time.NewTimer(time.Hour)
+	defer retryTimer.Stop()
+	retryTimer.Stop()
+	var retryC <-chan time.Time
+	for {
+		// Retry backoff is per-entry, so one failing row never blocks healthy
+		// writes or pins Close. Arm the timer for the earliest retryAt; a
+		// shorter new backoff re-arms it on the next iteration. When closed,
+		// cap the wait so late Finish calls arriving after Close are picked up.
+		delay := r.nextRetryDelay()
+		r.pendingMu.Lock()
+		closed := r.closed
+		r.pendingMu.Unlock()
+		if closed && delay > persistRetryTick {
+			delay = persistRetryTick
+		}
+		if delay == 0 || retryC == nil {
+			if retryC != nil && !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer.Reset(delay)
+			retryC = retryTimer.C
+		}
+		// Once shutdown's bounded context has expired, stop taking new queued
+		// details and let drainShutdown account for everything still queued.
+		if r.closeCtx.Err() != nil {
+			r.pendingMu.Lock()
+			closed := r.closed
+			r.pendingMu.Unlock()
+			if closed {
+				r.drainShutdown()
+				return
+			}
+		}
+		select {
+		case <-r.stop:
+			r.drainShutdown()
+			return
+		case <-r.wake:
+		case <-retryC:
+			retryC = nil
+		case task := <-r.extra:
+			r.runTask(task)
+		}
+		r.drainRequests()
+		r.drainAttempts()
+		// drainAttempts may defer a transiently failing attempt. Re-arm the
+		// single worker timer from the newly written retryAt so that deferred
+		// work wakes without waiting for another event.
+		if delay := r.nextRetryDelay(); delay != 0 {
+			if retryC != nil && !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			if delay > persistRetryTick {
+				delay = persistRetryTick
+			}
+			retryTimer.Reset(delay)
+			retryC = retryTimer.C
+		}
+		r.pendingMu.Lock()
+		closed = r.closed
+		pending := len(r.pending) + len(r.retryBacklog) + len(r.attempts)
+		r.pendingMu.Unlock()
+		if closed {
+			// Close owns the bounded shutdown drain. Anything that could not
+			// be persisted in that single pass is parked in the recoverable
+			// retry backlog by drainShutdown so Close never waits out the full
+			// per-entry backoff against a permanently failing store.
+			_ = pending
+			r.drainShutdown()
+			return
+		}
 	}
 }
 
-func (r *RequestRecorder) enqueue(fn func()) {
+func (r *RequestRecorder) notify() {
 	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
 		return
 	}
 	select {
-	case r.queue <- fn:
+	case r.wake <- struct{}{}:
 	default:
-		log.Printf("[logs] request recorder queue full, dropping write")
 	}
 }
 
+// Close uses a bounded default timeout so a wedged store can never hang app
+// shutdown. Use CloseContext to choose a different deadline.
 func (r *RequestRecorder) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultCloseTimeout)
+	defer cancel()
+	_ = r.CloseContext(ctx)
+}
+
+// CloseContext stops accepting writes and drains the pending request-log
+// state. If ctx is cancelled first, the worker's store calls are cancelled so
+// shutdown cannot hang forever on a wedged database.
+func (r *RequestRecorder) CloseContext(ctx context.Context) error {
 	if r == nil {
-		return
+		return nil
 	}
-	r.mu.Lock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.pendingMu.Lock()
 	if !r.closed {
 		r.closed = true
-		close(r.queue)
+		r.stopOnce.Do(func() { close(r.stop) })
+		r.notify()
 	}
-	r.mu.Unlock()
-	<-r.done
+	r.pendingMu.Unlock()
+	select {
+	case <-r.done:
+		return nil
+	case <-ctx.Done():
+		r.pendingMu.Lock()
+		r.flushTimeouts++
+		pendingRequests := len(r.pending)
+		pendingBacklog := len(r.retryBacklog)
+		pendingAttempts := len(r.attempts)
+		r.pendingMu.Unlock()
+		pendingDetails := r.extraCount()
+		logf("telemetry_flush_timeout pending_requests=%d pending_attempts=%d pending_details=%d",
+			pendingRequests, pendingAttempts, pendingDetails)
+		if pendingBacklog > 0 {
+			logf("telemetry_flush_timeout retry_backlog=%d", pendingBacklog)
+		}
+		r.closeCancel()
+		return ctx.Err()
+	}
 }
 
+// drainShutdown flushes request rows, attempts, and already-queued auxiliary
+// details until the queue is empty or the bounded close context is cancelled.
+// Anything still queued after cancellation is explicitly counted as dropped.
+func (r *RequestRecorder) drainShutdown() {
+	defer r.closeCancel()
+	defer r.parkRemainingForRecovery()
+	// One bounded flush pass; a permanently failing store or cancelled close
+	// context must never spin. Remaining durable states stay in retryBacklog
+	// and are exposed through PersistFailures.
+	if r.closeCtx.Err() == nil {
+		r.drainRequests()
+		r.drainAttempts()
+	}
+	for {
+		if r.closeCtx.Err() != nil {
+			for {
+				select {
+				case <-r.extra:
+					r.pendingMu.Lock()
+					r.droppedAuxiliary++
+					r.pendingMu.Unlock()
+				default:
+					return
+				}
+			}
+		}
+		select {
+		case task := <-r.extra:
+			r.runTask(task)
+			continue
+		default:
+			return
+		}
+	}
+}
+
+// parkRemainingForRecovery moves pending request rows into the durable retry
+// backlog after shutdown's bounded pass. Without this handoff, a Finish that
+// raced with Close and lost its single persistence attempt would remain in the
+// in-memory pending map with no worker left to retry it.
+func (r *RequestRecorder) parkRemainingForRecovery() {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	for id, state := range r.pending {
+		if state != nil && (state.startPending || state.latestPending) {
+			r.enqueueBacklogLocked(id, state)
+		}
+		delete(r.pending, id)
+	}
+	for _, state := range r.retryBacklog {
+		state.retries = 0
+		state.retryAt = time.Time{}
+	}
+}
+
+// StartDurable is the synchronous durable ledger entry point. A production
+// store completes the minimal Start row before Prepare returns; callers that
+// only implement RequestPersister keep the compatibility Start path.
+func (r *RequestRecorder) StartDurable(ctx context.Context, log accounts.RequestLog) error {
+	if r == nil {
+		return nil
+	}
+	id := strings.TrimSpace(log.ID)
+	if id == "" {
+		return fmt.Errorf("request log id required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if writer, ok := r.store.(interface {
+		StartRequestIfAbsent(ctx context.Context, log accounts.RequestLog) (bool, error)
+	}); ok {
+		// Register the pending start before the synchronous write so a
+		// concurrent Finish cannot be acknowledged before the Start row
+		// exists. StartRequestIfAbsent is an INSERT OR IGNORE, so an
+		// already-terminal row still wins.
+		r.pendingMu.Lock()
+		state := r.pending[id]
+		if state == nil {
+			state = &pendingRequest{}
+			r.pending[id] = state
+		}
+		if state.start.ID == "" {
+			state.start = log
+			state.startPending = true
+			state.startVersion++
+		}
+		r.pendingMu.Unlock()
+		_, err := writer.StartRequestIfAbsent(ctx, log)
+		if err != nil {
+			// StartDurable is synchronous and Prepare aborts the request on
+			// error, so no Finish will arrive for this ID. Keeping the pending
+			// marker forever would leak one pending entry per failed start.
+			// Clear only this start marker and surface a bounded diagnostic.
+			r.clearPending(id, state, state.startVersion, true)
+			r.recordFailure(PersistFailure{
+				Kind: "start_durable", ID: id, Attempts: 1, Err: err, At: time.Now().UTC(),
+			})
+			return err
+		}
+		r.clearPending(id, state, state.startVersion, true)
+		r.rateCounter().Add()
+		r.noteOpen(log)
+		return nil
+	}
+	if writer, ok := r.store.(interface {
+		StartRequest(ctx context.Context, log accounts.RequestLog) error
+	}); ok {
+		if err := writer.StartRequest(ctx, log); err != nil {
+			return err
+		}
+		r.rateCounter().Add()
+		r.noteOpen(log)
+		return nil
+	}
+	r.Start(log)
+	return nil
+}
 func (r *RequestRecorder) Start(log accounts.RequestLog) {
 	r.rateCounter().Add()
 	r.noteOpen(log)
-	r.enqueue(func() {
-		if err := r.store.InsertRequestLog(context.Background(), log); err != nil {
-			logf("insert request log: %v", err)
-		}
-	})
+	id := strings.TrimSpace(log.ID)
+	if id == "" {
+		return
+	}
+	r.pendingMu.Lock()
+	if r.closed {
+		r.enqueueBacklogLocked(id, &pendingRequest{
+			start: log, startPending: true, startVersion: 1,
+		})
+		r.pendingMu.Unlock()
+		r.notify()
+		return
+	}
+	state := r.pending[id]
+	if state == nil {
+		state = &pendingRequest{}
+		r.pending[id] = state
+	}
+	if state.start.ID == "" {
+		state.start = log
+		state.startPending = true
+		// The version belongs to the pending start write. Incrementing it on a
+		// duplicate Start would invalidate an in-flight insert's acknowledgement
+		// and leave startPending set forever.
+		state.startVersion++
+	} else if !state.terminal {
+		// A duplicate Start for an already persisted row is a non-terminal
+		// observation; coalesce it instead of attempting a conflicting insert.
+		state.latest = log
+		state.latestPending = true
+		state.latestVersion++
+	}
+	r.pendingMu.Unlock()
+	r.notify()
 }
 
 func (r *RequestRecorder) rateCounter() *RateCounter {
@@ -266,15 +631,615 @@ func (r *RequestRecorder) rateCounter() *RateCounter {
 func (r *RequestRecorder) RecentRequests() int { return r.rateCounter().Count() }
 
 func (r *RequestRecorder) Finish(log accounts.RequestLog) {
+	if terminalRequestStatus(log.Status) && log.FinishedAt == nil {
+		now := time.Now().UTC()
+		log.FinishedAt = &now
+	}
 	r.noteCompletion(log)
 	if terminalRequestStatus(log.Status) {
 		r.clearOpen(log.ID)
 	}
-	r.enqueue(func() {
-		if err := r.store.UpdateRequestLog(context.Background(), log); err != nil {
-			logf("update request log: %v", err)
-		}
+	id := strings.TrimSpace(log.ID)
+	if id == "" {
+		return
+	}
+	r.pendingMu.Lock()
+	if r.closed {
+		r.enqueueBacklogLocked(id, &pendingRequest{
+			start: log, startPending: true, startVersion: 1,
+			latest: log, latestPending: true, latestVersion: 1,
+			terminal: terminalRequestStatus(log.Status),
+		})
+		r.pendingMu.Unlock()
+		r.notify()
+		return
+	}
+	state := r.pending[id]
+	if state == nil {
+		// Finish without a live pending start is the normal case once the
+		// start row has already been acknowledged: clearPending removes the
+		// entry between Start and Finish. It is also the Finish-before-Start
+		// case. In both cases insert-if-absent *and* schedule an update, so an
+		// existing started row is advanced to the terminal state rather than
+		// being left open forever by an INSERT OR IGNORE no-op.
+		state = &pendingRequest{}
+		r.pending[id] = state
+		state.start = log
+		state.startPending = true
+		state.startVersion++
+		state.latest = log
+		state.latestPending = true
+		state.latestVersion++
+		state.terminal = terminalRequestStatus(log.Status)
+		r.pendingMu.Unlock()
+		r.notify()
+		return
+	}
+	if state.terminal {
+		// First terminal state wins. Late streaming updates from bypassed
+		// branches must not resurrect an open row or overwrite final usage.
+		r.pendingMu.Unlock()
+		return
+	}
+	if !state.retryAt.IsZero() && !state.retriesMaxed() {
+		// A new observation may have arrived while an earlier failure was
+		// backing off; retry it promptly instead of waiting out the old delay.
+		state.retryAt = time.Time{}
+	}
+	state.latest = log
+	state.latestPending = true
+	state.latestVersion++
+	if terminalRequestStatus(log.Status) {
+		state.terminal = true
+	}
+	r.pendingMu.Unlock()
+	r.notify()
+}
+
+// drain persists pending request states. A failed write is retried a bounded
+// number of times; the pending state is retained so a later write (for example
+// during Close) can still recover it, but the worker does not spin forever.
+func (r *RequestRecorder) drainRequests() {
+	r.drainRequestsWithContext(r.closeCtx)
+}
+
+func (r *RequestRecorder) drainRequestsWithContext(ctx context.Context) {
+	writer, _ := r.store.(requestLogWriter)
+	finisher, _ := r.store.(interface {
+		FinishRequestMonotonic(context.Context, accounts.RequestLog) (bool, error)
 	})
+	// Track backlog entries that already failed during this drain pass so a
+	// permanently wedged backlog item cannot block healthy pending rows behind
+	// it. Without this skip, a poison backlog head causes drainRequests to
+	// return early and Close to time out with unsaved requests.
+	failedBacklog := make(map[string]bool)
+	processed := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		now := time.Now().UTC()
+		r.pendingMu.Lock()
+		var id string
+		var state *pendingRequest
+		// The durable backlog has priority: it holds states that already
+		// exhausted their inline retry budget or arrived after Close.
+		for len(failedBacklog) < len(r.retryOrder) {
+			candidate := r.retryOrder[processed%len(r.retryOrder)]
+			if pending := r.retryBacklog[candidate]; pending != nil && !failedBacklog[candidate] {
+				id, state = candidate, r.retryBacklog[candidate]
+				processed++
+				break
+			}
+			processed++
+		}
+		if state == nil {
+			// Prefer terminal states so completed requests reach a terminal
+			// row with minimal latency under pressure.
+			for key, candidate := range r.pending {
+				if failedBacklog[key] || (!candidate.startPending && !candidate.latestPending) {
+					continue
+				}
+				if candidate.terminal {
+					id, state = key, candidate
+					break
+				}
+			}
+			if state == nil {
+				for key, candidate := range r.pending {
+					if failedBacklog[key] {
+						continue
+					}
+					if candidate.startPending || candidate.latestPending {
+						id, state = key, candidate
+						break
+					}
+				}
+			}
+		}
+		if state == nil {
+			r.pendingMu.Unlock()
+			return
+		}
+		start := state.start
+		startPending := state.startPending
+		startVersion := state.startVersion
+		latest := state.latest
+		latestPending := state.latestPending
+		latestVersion := state.latestVersion
+		retries := state.retries
+		retryAt := state.retryAt
+		backlog := r.retryBacklog[id] == state
+		r.pendingMu.Unlock()
+		if retries >= maxPersistRetries {
+			// Hot-loop budget exhausted: this state is retained in retryBacklog
+			// and only retried by explicit maintenance / Close recovery.
+			failedBacklog[id] = true
+			continue
+		}
+		if !backlog && now.Before(retryAt) {
+			// Deferred after an inline failure; wait for the per-entry timer.
+			failedBacklog[id] = true
+			continue
+		}
+
+		var err error
+		if finisher != nil && latestPending && terminalRequestStatus(latest.Status) {
+			// Terminal priority supersedes any earlier non-terminal state for
+			// the same request. One idempotent terminal UPSERT persists the row
+			// even when the async start insert was still pending.
+			_, err = finisher.FinishRequestMonotonic(ctx, latest)
+			if err == nil {
+				r.clearPending(id, state, latestVersion, false)
+				r.clearPending(id, state, startVersion, true)
+			}
+		} else if startPending {
+			if writer != nil {
+				_, err = writer.InsertRequestLogIfAbsent(ctx, start)
+			} else {
+				err = r.store.InsertRequestLog(ctx, start)
+			}
+			if err == nil {
+				r.clearPending(id, state, startVersion, true)
+			}
+		}
+		if err != nil {
+			retries++
+			logf("persist request log %s (attempt %d/%d): %v", id, retries, maxPersistRetries, err)
+			if retries >= maxPersistRetries {
+				r.recordFailure(PersistFailure{Kind: "request", ID: id, Attempts: retries, Err: err, At: time.Now().UTC()})
+				r.moveBacklog(id, state, retries, time.Time{}, err)
+				r.notify()
+				return
+			}
+			delay := time.Duration(retries) * 100 * time.Millisecond
+			if delay > maxPersistRetryDelay {
+				delay = maxPersistRetryDelay
+			}
+			// Defer this row without blocking other pending rows or Close.
+			r.setRetry(id, state, retries, time.Now().UTC().Add(delay))
+			failedBacklog[id] = true
+			continue
+		}
+		if err == nil && latestPending {
+			if writer != nil {
+				_, err = writer.UpdateRequestLogMonotonic(ctx, latest)
+				if errors.Is(err, accounts.ErrRequestLogNotFound) {
+					// A Finish-before-Start row that was evicted by retention
+					// is unrecoverable; do not spin on it.
+					err = nil
+				}
+			} else {
+				err = r.store.UpdateRequestLog(ctx, latest)
+			}
+			if err == nil {
+				r.clearPending(id, state, latestVersion, false)
+			}
+		}
+		if err != nil {
+			// A record already in the retry backlog has finished its inline
+			// retry budget. Do not retry it again in the tight worker loop;
+			// it stays durably queued for a later maintenance tick or when
+			// the store recovers, and its failure is already surfaced.
+			if backlog {
+				failedBacklog[id] = true
+				continue
+			}
+			logf("persist request log %s (attempt %d/%d): %v", id, retries, maxPersistRetries, err)
+			failedBacklog[id] = true
+			continue
+		}
+	}
+}
+
+func (r *RequestRecorder) setRetry(id string, state *pendingRequest, retries int, retryAt time.Time) {
+	r.pendingMu.Lock()
+	if r.pending[id] == state || r.retryBacklog[id] == state {
+		state.retries = retries
+		state.retryAt = retryAt
+	}
+	r.pendingMu.Unlock()
+}
+
+// nextRetryDelay returns how long until the earliest deferred durable state is
+// eligible for another attempt. Caller holds no lock.
+func (r *RequestRecorder) nextRetryDelay() time.Duration {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	var earliest time.Time
+	for _, state := range r.pending {
+		if state.startPending || state.latestPending {
+			if state.retryAt.IsZero() {
+				return 0
+			}
+			if earliest.IsZero() || state.retryAt.Before(earliest) {
+				earliest = state.retryAt
+			}
+		}
+	}
+	for _, state := range r.retryBacklog {
+		if state.startPending || state.latestPending {
+			if state.retryAt.IsZero() {
+				return 0
+			}
+			if earliest.IsZero() || state.retryAt.Before(earliest) {
+				earliest = state.retryAt
+			}
+		}
+	}
+	if earliest.IsZero() {
+		return time.Hour
+	}
+	delay := time.Until(earliest)
+	if delay < 0 {
+		return 0
+	}
+	return delay
+}
+
+// moveBacklog transfers an exhausted pending state into the bounded durable
+// retry backlog. Eviction from a full backlog is always reported as a
+// structured failure, never silent.
+func (r *RequestRecorder) moveBacklog(id string, state *pendingRequest, retries int, retryAt time.Time, cause error) {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	if r.pending[id] == state {
+		delete(r.pending, id)
+	}
+	if existing := r.retryBacklog[id]; existing != nil && existing != state {
+		if existing.startPending || existing.latestPending {
+			state.start = existing.start
+			state.startPending = state.startPending || existing.startPending
+			state.startVersion = existing.startVersion
+		}
+		if existing.latestPending {
+			state.latest = existing.latest
+			state.latestPending = true
+			state.latestVersion = existing.latestVersion
+			state.terminal = state.terminal || existing.terminal
+		}
+		state.retries = max(state.retries, existing.retries)
+		if existing.retryAt.Before(state.retryAt) || state.retryAt.IsZero() {
+			state.retryAt = existing.retryAt
+		}
+	}
+	state.retries = retries
+	state.retryAt = retryAt
+	if r.retryBacklog[id] == state {
+		return
+	}
+	if existing := r.retryBacklog[id]; existing != nil {
+		r.evictBacklogLocked(cause)
+	}
+	if len(r.retryOrder) >= maxPersistBacklog {
+		r.evictBacklogLocked(cause)
+	}
+	r.retryOrder = append(r.retryOrder, id)
+	r.retryBacklog[id] = state
+}
+
+// enqueueBacklogLocked stores a durable Start/Finish submitted after Close or
+// on a full retry budget. Caller holds pendingMu.
+func (r *RequestRecorder) enqueueBacklogLocked(id string, state *pendingRequest) {
+	if existing := r.retryBacklog[id]; existing != nil {
+		if existing.terminal && !state.terminal {
+			return
+		}
+		if state.startPending {
+			existing.start = state.start
+			existing.startPending = true
+			existing.startVersion++
+		}
+		if state.latestPending {
+			existing.latest = state.latest
+			existing.latestPending = true
+			existing.latestVersion++
+			existing.terminal = existing.terminal || state.terminal
+			if state.terminal {
+				// A terminal Finish arriving after Close supersedes a deferred
+				// non-terminal state and must be attempted promptly.
+				existing.retryAt = time.Time{}
+				existing.retries = 0
+			}
+		}
+		return
+	}
+	if len(r.retryOrder) >= maxPersistBacklog {
+		r.evictBacklogLocked(errors.New("request recorder retry backlog full"))
+	}
+	r.retryOrder = append(r.retryOrder, id)
+	r.retryBacklog[id] = state
+}
+
+// evictBacklogLocked drops the oldest non-terminal entry first, preserving
+// terminal finishes whenever possible, and records a structured failure for
+// whichever durable state could not be retained. Caller holds pendingMu.
+func (r *RequestRecorder) evictBacklogLocked(cause error) {
+	index := -1
+	for i, id := range r.retryOrder {
+		if state := r.retryBacklog[id]; state != nil && !state.terminal {
+			index = i
+			break
+		}
+	}
+	if index < 0 && len(r.retryOrder) > 0 {
+		index = 0
+	}
+	if index < 0 {
+		return
+	}
+	id := r.retryOrder[index]
+	state := r.retryBacklog[id]
+	r.retryOrder = append(r.retryOrder[:index], r.retryOrder[index+1:]...)
+	delete(r.retryBacklog, id)
+	if state == nil {
+		return
+	}
+	r.recordFailureLocked(PersistFailure{
+		Kind: "request", ID: id, Attempts: state.retries, Err: cause, At: time.Now().UTC(),
+	})
+}
+
+func (r *RequestRecorder) backlogCount() int {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	return len(r.retryBacklog)
+}
+
+// retryBacklogOnce makes one bounded persistence pass over the durable retry
+// backlog. It runs from the maintenance loop so a transient store outage can
+// heal without restarting the gateway.
+func (r *RequestRecorder) retryBacklogOnce() {
+	if r.backlogCount() == 0 {
+		return
+	}
+	// One pass per maintenance tick: retry a bounded set of entries without
+	// spinning on a permanently failing store.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	r.drainRequestsWithContext(ctx)
+	r.pendingMu.Lock()
+	for _, state := range r.retryBacklog {
+		state.retries = 0
+		state.retryAt = time.Time{}
+	}
+	r.pendingMu.Unlock()
+	r.notify()
+}
+
+// drainAttempts persists the keyed attempt set independently of the auxiliary
+// diagnostic/usage channel. A failed attempt is retained across retries and its
+// terminal failure is recorded without blocking the request row.
+func (r *RequestRecorder) drainAttempts() {
+	now := time.Now().UTC()
+	for {
+		select {
+		case <-r.closeCtx.Done():
+			return
+		default:
+		}
+		r.pendingMu.Lock()
+		var attemptID string
+		for _, id := range r.attemptOrder {
+			if entry, ok := r.attempts[id]; ok && !now.Before(entry.retryAt) {
+				attemptID = id
+				break
+			}
+		}
+		if attemptID == "" {
+			for _, id := range r.attemptOrder {
+				if _, ok := r.attempts[id]; !ok {
+					r.attemptOrder = r.attemptOrder[1:]
+					break
+				}
+			}
+			r.pendingMu.Unlock()
+			return
+		}
+		entry := r.attempts[attemptID]
+		r.pendingMu.Unlock()
+		attempt := entry.attempt
+		err := r.store.InsertRequestAttempt(r.closeCtx, attempt)
+		if err != nil {
+			retries := entry.retries + 1
+			logf("persist request attempt %s (attempt %d/%d): %v", attemptID, retries, maxPersistRetries, err)
+			if retries >= maxPersistRetries {
+				r.recordFailure(PersistFailure{
+					Kind: "attempt", ID: attemptID, RequestID: attempt.RequestID,
+					Attempts: retries, Err: err, At: time.Now().UTC(),
+				})
+				r.pendingMu.Lock()
+				delete(r.attempts, attemptID)
+				r.droppedAttempts++
+				r.pendingMu.Unlock()
+				r.removeAttemptOrder(attemptID)
+				continue
+			}
+			delay := time.Duration(retries) * 100 * time.Millisecond
+			if delay > maxPersistRetryDelay {
+				delay = maxPersistRetryDelay
+			}
+			r.pendingMu.Lock()
+			if current, exists := r.attempts[attemptID]; exists && current.attempt.ID == attempt.ID {
+				current.retries = retries
+				current.retryAt = now.Add(delay)
+				r.attempts[attemptID] = current
+			}
+			r.pendingMu.Unlock()
+			continue
+		}
+		r.pendingMu.Lock()
+		delete(r.attempts, attemptID)
+		r.pendingMu.Unlock()
+		r.removeAttemptOrder(attemptID)
+	}
+}
+
+func (r *RequestRecorder) removeAttemptOrder(attemptID string) {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	if len(r.attemptOrder) > 0 && r.attemptOrder[0] == attemptID {
+		r.attemptOrder = r.attemptOrder[1:]
+		return
+	}
+	for i, id := range r.attemptOrder {
+		if id == attemptID {
+			r.attemptOrder = append(r.attemptOrder[:i], r.attemptOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func (r *RequestRecorder) recordFailure(failure PersistFailure) {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	r.recordFailureLocked(failure)
+}
+
+func (r *RequestRecorder) recordFailureLocked(failure PersistFailure) {
+	const keep = 128
+	r.failures = append(r.failures, failure)
+	if len(r.failures) > keep {
+		r.failures = append([]PersistFailure(nil), r.failures[len(r.failures)-keep:]...)
+	}
+}
+
+// PersistFailures returns a snapshot of records that exhausted their retry
+// budget. It is intentionally bounded and safe to call during shutdown.
+func (r *RequestRecorder) PersistFailures() []PersistFailure {
+	if r == nil {
+		return nil
+	}
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	return append([]PersistFailure(nil), r.failures...)
+}
+
+// DroppedAuxiliaryDetails returns the number of stream diagnostics / usage
+// detail writes dropped because the bounded auxiliary queue was full. Start,
+// Finish and Attempt records are never counted here because they are not
+// droppable.
+func (r *RequestRecorder) DroppedAuxiliaryDetails() uint64 {
+	if r == nil {
+		return 0
+	}
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	return r.droppedAuxiliary
+}
+
+// DroppedAttempts returns attempts discarded after the bounded persistence
+// retry budget was exhausted. Attempts also remain in PersistFailures as
+// structured diagnostics; this counter makes the loss observable to metrics.
+func (r *RequestRecorder) DroppedAttempts() uint64 {
+	if r == nil {
+		return 0
+	}
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	return r.droppedAttempts
+}
+
+// FlushTimeouts returns the number of CloseContext calls that reached their
+// deadline before the bounded shutdown drain completed.
+func (r *RequestRecorder) FlushTimeouts() uint64 {
+	if r == nil {
+		return 0
+	}
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	return r.flushTimeouts
+}
+
+// clearPending acknowledges only the fields captured before the store call.
+// A newer update that arrived while the write was in flight keeps its own
+// pending bit, so it is not silently lost.
+func (r *RequestRecorder) clearPending(id string, state *pendingRequest, version uint64, start bool) {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	if r.pending[id] != state && r.retryBacklog[id] != state {
+		return
+	}
+	if start {
+		if state.startVersion != version {
+			return
+		}
+		state.startPending = false
+	} else {
+		if state.latestVersion != version {
+			return
+		}
+		state.latestPending = false
+	}
+	if !state.startPending && !state.latestPending {
+		if r.pending[id] == state {
+			delete(r.pending, id)
+		}
+		if r.retryBacklog[id] == state {
+			delete(r.retryBacklog, id)
+			for i, key := range r.retryOrder {
+				if key == id {
+					r.retryOrder = append(r.retryOrder[:i], r.retryOrder[i+1:]...)
+					break
+				}
+			}
+		}
+	}
+}
+
+func (r *RequestRecorder) extraCount() int {
+	return len(r.extra)
+}
+
+func (r *RequestRecorder) enqueueExtra(label string, fn func(context.Context) error) {
+	if r == nil {
+		return
+	}
+	r.pendingMu.Lock()
+	if r.closed {
+		r.droppedAuxiliary++
+		r.pendingMu.Unlock()
+		return
+	}
+	select {
+	case r.extra <- logTask{label: label, fn: fn}:
+		r.pendingMu.Unlock()
+	default:
+		r.droppedAuxiliary++
+		r.pendingMu.Unlock()
+		logf("request recorder auxiliary queue full, dropping %s", label)
+	}
+}
+
+func (r *RequestRecorder) runTask(task logTask) {
+	if task.fn == nil {
+		return
+	}
+	if err := task.fn(r.closeCtx); err != nil && !errors.Is(err, context.Canceled) {
+		logf("%s: %v", task.label, err)
+	}
 }
 
 func terminalRequestStatus(status string) bool {
@@ -534,46 +1499,119 @@ func (r *RequestRecorder) Attempt(attempt accounts.RequestAttempt) {
 		}
 		r.openMu.Unlock()
 	}
-	r.enqueue(func() {
-		if err := r.store.InsertRequestAttempt(context.Background(), attempt); err != nil {
-			logf("insert request attempt: %v", err)
+	if strings.TrimSpace(attempt.ID) == "" {
+		return
+	}
+	r.pendingMu.Lock()
+	now := time.Now().UTC()
+	if r.closed {
+		if _, exists := r.attempts[attempt.ID]; !exists {
+			r.attemptOrder = append(r.attemptOrder, attempt.ID)
 		}
-	})
+		r.attempts[attempt.ID] = pendingAttempt{attempt: attempt, retryAt: now}
+		r.pendingMu.Unlock()
+		r.notify()
+		return
+	}
+	if _, exists := r.attempts[attempt.ID]; !exists {
+		r.attemptOrder = append(r.attemptOrder, attempt.ID)
+	}
+	r.attempts[attempt.ID] = pendingAttempt{attempt: attempt, retryAt: now}
+	r.pendingMu.Unlock()
+	r.notify()
 }
 
 func (r *RequestRecorder) StreamDiagnostic(diagnostic accounts.RequestStreamDiagnostic) {
-	r.enqueue(func() {
-		if err := r.store.InsertRequestStreamDiagnostic(context.Background(), diagnostic); err != nil {
-			logf("insert request stream diagnostic: %v", err)
-		}
+	r.enqueueExtra("insert request stream diagnostic", func(ctx context.Context) error {
+		return r.store.InsertRequestStreamDiagnostic(ctx, diagnostic)
 	})
 }
 
 func (r *RequestRecorder) UsageDetail(detail accounts.RequestUsageDetail) {
-	r.enqueue(func() {
-		if err := r.store.InsertRequestUsageDetail(context.Background(), detail); err != nil {
-			logf("insert request usage detail: %v", err)
-		}
+	r.enqueueExtra("insert request usage detail", func(ctx context.Context) error {
+		return r.store.InsertRequestUsageDetail(ctx, detail)
 	})
 }
 
 func (r *RequestRecorder) PurgeLoop(stop <-chan struct{}, every time.Duration) {
+	r.MaintenanceLoop(stop, every)
+}
+
+// MaintenanceLoop is the periodic safety net around retention and abandoned
+// request rows. Startup reconcile alone cannot repair a lease lost by a worker
+// crash while the gateway keeps running. Retention uses the caller-supplied
+// cadence (normally hourly), while stale-open reconciliation runs at least
+// once per minute as required by the request-ledger contract. The stale window
+// is deliberately longer than any expected SSE; rows touched by a live handler
+// keep moving to streaming/terminal before it elapses.
+func (r *RequestRecorder) MaintenanceLoop(stop <-chan struct{}, every time.Duration) {
 	if r == nil {
 		return
 	}
 	if every <= 0 {
 		every = time.Hour
 	}
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
+	purgeTicker := time.NewTicker(every)
+	defer purgeTicker.Stop()
+	staleEvery := every
+	if staleEvery > staleRequestScanInterval {
+		staleEvery = staleRequestScanInterval
+	}
+	staleTicker := time.NewTicker(staleEvery)
+	defer staleTicker.Stop()
 	r.purgeOnce()
+	r.reconcileStaleOnce()
 	for {
 		select {
 		case <-stop:
 			return
-		case <-ticker.C:
+		case <-purgeTicker.C:
 			r.purgeOnce()
+		case <-staleTicker.C:
+			r.reconcileStaleOnce()
 		}
+	}
+}
+
+func (r *RequestRecorder) maintenanceOnce() {
+	r.retryBacklogOnce()
+	r.purgeOnce()
+	reconcileStaleOnceForStore(r.store, accounts.RequestErrorCodeGatewayRestart)
+}
+
+func (r *RequestRecorder) reconcileStaleOnce() {
+	reconcileStaleOnceForStore(r.store, "gateway_stale")
+}
+
+// reconcileStaleOnceForStore terminalizes abandoned rows through the same
+// lifecycle rules as startup reconcile, with an explicit reason code. The
+// at-most-once guard on terminal status keeps startup, periodic reconcile,
+// and detail expiry from conflicting with a real Finish.
+func reconcileStaleOnceForStore(store RequestPersister, reasonCode string) {
+	now := time.Now().UTC()
+	var (
+		n   int64
+		err error
+		ok  bool
+	)
+	if typed, found := store.(interface {
+		ReconcileStaleRequestLogsWithReason(context.Context, time.Time, time.Duration, string) (int64, error)
+	}); found {
+		n, err = typed.ReconcileStaleRequestLogsWithReason(context.Background(), now, staleRequestThreshold, reasonCode)
+		ok = true
+	} else if legacy, found := store.(interface {
+		ReconcileStaleRequestLogs(context.Context, time.Time, time.Duration) (int64, error)
+	}); found {
+		n, err = legacy.ReconcileStaleRequestLogs(context.Background(), now, staleRequestThreshold)
+		ok = true
+	}
+	if !ok {
+		return
+	}
+	if err != nil {
+		logf("reconcile stale request logs: %v", err)
+	} else if n > 0 {
+		logf("reconciled %d stale request log(s)", n)
 	}
 }
 
@@ -605,6 +1643,53 @@ func (r *RequestRecorder) purgeOnce() {
 	} else if affected > 0 {
 		changed = true
 		logf("purged or expired %d request log rows", affected)
+	}
+	// Check-in history has its own 730-day default and must not be shortened
+	// accidentally by a smaller request-log totals setting.
+	if purger, ok := r.store.(interface {
+		PurgeCheckinRecords(context.Context, time.Duration) (int64, error)
+	}); ok {
+		if purged, err := purger.PurgeCheckinRecords(ctx, 0); err != nil {
+			logf("purge checkin records: %v", err)
+		} else if purged > 0 {
+			changed = true
+			logf("purged %d check-in records", purged)
+		}
+	}
+	// Response/conversation state has an explicit TTL and must be reclaimed in
+	// production, not only lazily when a row happens to be read. State-event
+	// history is bounded similarly while retaining the newest version fence.
+	if purger, ok := r.store.(interface {
+		PurgeExpiredResponseStates(context.Context, time.Time) (int64, error)
+	}); ok {
+		if purged, err := purger.PurgeExpiredResponseStates(ctx, time.Now().UTC()); err != nil {
+			logf("purge expired response states: %v", err)
+		} else if purged > 0 {
+			changed = true
+			logf("purged %d expired response states", purged)
+		}
+	}
+	if pruner, ok := r.store.(interface {
+		PruneStateEvents(context.Context, time.Time) (int64, error)
+	}); ok {
+		if pruned, err := pruner.PruneStateEvents(ctx, time.Now().UTC().Add(-time.Duration(TotalsRetentionDays())*24*time.Hour)); err != nil {
+			logf("prune state events: %v", err)
+		} else if pruned > 0 {
+			changed = true
+			logf("pruned %d state events", pruned)
+		}
+	}
+	if pruner, ok := r.store.(interface {
+		PruneQuotaFacts(context.Context, time.Time) (int64, error)
+	}); ok {
+		// Keep 30 days of quota history for diagnostics while PruneQuotaFacts
+		// always preserves the newest fact (and its confidence floor) per account.
+		if pruned, err := pruner.PruneQuotaFacts(ctx, time.Now().UTC().Add(-30*24*time.Hour)); err != nil {
+			logf("prune quota facts: %v", err)
+		} else if pruned > 0 {
+			changed = true
+			logf("pruned %d old quota facts", pruned)
+		}
 	}
 	if !changed {
 		return

@@ -42,10 +42,16 @@ func TestCheckinStatusCannotOverwriteClaimAfterLastRead(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	manager := NewManager(ManagerConfig{DataDir: t.TempDir()}, store, nil)
 	t.Cleanup(func() { _ = manager.Close() })
+
+	claimStarted := make(chan struct{})
+	claimContinue := make(chan struct{})
+	claimDone := make(chan struct{})
 	registry := providers.NewRegistry()
 	registry.Register(providers.Adapter{
 		ID: "qoder",
 		Checkin: checkinFunc(func(context.Context, string) (providers.CheckinResult, error) {
+			close(claimStarted)
+			<-claimContinue
 			return providers.CheckinResult{Status: "success", Message: "claimed"}, nil
 		}),
 		CheckinStatus: checkinStatusFunc(func(context.Context, string) (providers.CheckinResult, error) {
@@ -72,10 +78,24 @@ func TestCheckinStatusCannotOverwriteClaimAfterLastRead(t *testing.T) {
 		t.Fatal("status probe did not reach its final account read")
 	}
 
-	if _, err := manager.CheckinAccount(context.Background(), account.ID); err != nil {
-		t.Fatal(err)
+	go func() {
+		defer close(claimDone)
+		if _, err := manager.CheckinAccount(context.Background(), account.ID); err != nil {
+			t.Errorf("check-in failed: %v", err)
+		}
+	}()
+	select {
+	case <-claimStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("claim did not start")
 	}
+	close(claimContinue)
 	close(store.release)
+	select {
+	case <-claimDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("claim did not commit")
+	}
 	select {
 	case <-statusDone:
 	case <-time.After(2 * time.Second):

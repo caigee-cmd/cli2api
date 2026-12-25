@@ -123,3 +123,16 @@ cmd/server
 
 详细 provider 协议、真实账号验收、部署主机信息和抓包记录属于本地资料，
 不作为本公共摘要的实现来源。
+
+## Admission and ingress budget
+
+- `internal/core/admission` owns the process-wide layers: global, per API key, per provider, and the progressive ingress memory budget. Account slots remain owned by `executor.Pool`.
+- Gateway endpoints take global/API-key admission after authentication and before reading the body. Request bodies are charged as they are read/decompressed through `BodyBudget`; wire and inflated byte ceilings still apply.
+- Defaults: 128 global, 16 per API key (a key's positive `max_inflight` overrides the default), 32 per provider, 256 MiB ingress budget, and a 90 second `http.Server.ReadTimeout` (`CLI2API_BODY_READ_TIMEOUT`). Streaming responses are not covered by a total request timeout.
+- Console identities are exempt from business admission so operator key rotation and recovery stay reachable during saturation.
+- Provider slots are acquired at attempt selection in `executor` and released on completion, failover, cancellation, or stream body close.
+
+## Credential keyring and admission evidence
+
+- Production startup (`app.Open`) requires an external operator-supplied AES-256-GCM master key: `CLI2API_MASTER_KEY_FILE`, `CLI2API_MASTER_KEY_ID`, and optional `CLI2API_MASTER_KEY_ROTATION_FILES`. A missing or invalid key fails closed; key bytes are never stored in SQLite or written to logs.
+- `internal/core/admission` and `internal/gateway` cover global, per-API-key, per-provider, and progressive ingress budgets; provider/account retry and failover decisions live in `executor` with an exhaustive default budget bounded by the route wall clock. These are code/contract guarantees, not live-host acceptance evidence.

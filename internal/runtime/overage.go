@@ -79,6 +79,18 @@ func cloneQuotaSnapshot(quota *accounts.QuotaSnapshot) *accounts.QuotaSnapshot {
 		return nil
 	}
 	copied := *quota
+	if quota.ExpiringSoonCredits != nil {
+		v := *quota.ExpiringSoonCredits
+		copied.ExpiringSoonCredits = &v
+	}
+	if quota.AddOnAvailable != nil {
+		v := *quota.AddOnAvailable
+		copied.AddOnAvailable = &v
+	}
+	if quota.ResourcePackageAvailable != nil {
+		v := *quota.ResourcePackageAvailable
+		copied.ResourcePackageAvailable = &v
+	}
 	copied.Windows = append([]accounts.QuotaWindow(nil), quota.Windows...)
 	copied.Packages = append([]accounts.QuotaPackage(nil), quota.Packages...)
 	return &copied

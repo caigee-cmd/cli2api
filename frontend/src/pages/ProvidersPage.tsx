@@ -738,7 +738,7 @@ export function ProvidersPage() {
               {busy ? t('refreshing') : t('refresh')}
             </Button>
             <Tooltip>
-              <Tooltip.Trigger>
+              <Tooltip.Trigger role="none" tabIndex={-1}>
                 <Button size="sm" variant="secondary" isPending={checking} isDisabled={busy || models.length === 0} onPress={() => void onCheckAllModels()}>
                   <Lightning size={14} />
                   {checking ? t('checkingModels') : t('checkAllModels')}

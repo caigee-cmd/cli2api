@@ -353,7 +353,7 @@ func TestServiceKeepsApplyFailClosedWhenRollbackFails(t *testing.T) {
 		Source:     control.UpdateSourceUpstream,
 	}
 	response := httptest.NewRecorder()
-	service.startApply(response, request, false)
+	service.startApply(response, httptest.NewRequest(http.MethodPost, "/admin/apply", nil), request, false)
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("apply status = %d body=%s", response.Code, response.Body.String())
 	}
@@ -430,7 +430,7 @@ func TestServiceKeepsMaintenanceBlockedWhenApplyProgressCannotBePersisted(t *tes
 		Source:     control.UpdateSourceUpstream,
 	}
 	response := httptest.NewRecorder()
-	service.startApply(response, request, false)
+	service.startApply(response, httptest.NewRequest(http.MethodPost, "/admin/apply", nil), request, false)
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("apply status = %d body=%s", response.Code, response.Body.String())
 	}

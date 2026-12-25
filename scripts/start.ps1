@@ -22,6 +22,55 @@ function Read-EnvValue {
     return ($Match -replace "^$([Regex]::Escape($Key))=", "").Trim()
 }
 
+function Ensure-MasterKey {
+    $KeyPath = $env:CLI2API_MASTER_KEY_HOST_PATH
+    if ([string]::IsNullOrWhiteSpace($KeyPath)) { $KeyPath = Read-EnvValue "CLI2API_MASTER_KEY_HOST_PATH" }
+    if ([string]::IsNullOrWhiteSpace($KeyPath)) {
+        $KeyPath = Join-Path $env:USERPROFILE ".cli2api\master.key"
+    }
+    $KeyId = $env:CLI2API_MASTER_KEY_ID
+    if ([string]::IsNullOrWhiteSpace($KeyId)) { $KeyId = Read-EnvValue "CLI2API_MASTER_KEY_ID" }
+    if ([string]::IsNullOrWhiteSpace($KeyId)) { $KeyId = "active" }
+    $KeyFile = $env:CLI2API_MASTER_KEY_FILE
+    if ([string]::IsNullOrWhiteSpace($KeyFile)) { $KeyFile = Read-EnvValue "CLI2API_MASTER_KEY_FILE" }
+    if ([string]::IsNullOrWhiteSpace($KeyFile)) {
+        $KeyFile = "/run/secrets/cli2api_master_key"
+        Set-EnvValue $EnvFile "CLI2API_MASTER_KEY_FILE" $KeyFile
+    }
+    if (-not (Test-Path $KeyPath)) {
+        $KeyDir = Split-Path -Parent $KeyPath
+        New-Item -ItemType Directory -Force -Path $KeyDir | Out-Null
+        $Bytes = New-Object byte[] 32
+        $Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $Rng.GetBytes($Bytes) } finally { $Rng.Dispose() }
+        [System.IO.File]::WriteAllText($KeyPath, [Convert]::ToHexString($Bytes), (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "Created a new 32-byte master key at $KeyPath. Back it up securely; losing it makes stored credentials unrecoverable."
+    }
+    $env:CLI2API_MASTER_KEY_HOST_PATH = $KeyPath
+    $env:CLI2API_MASTER_KEY_ID = $KeyId
+    $env:CLI2API_MASTER_KEY_FILE = $KeyFile
+    $Rotation = $env:CLI2API_MASTER_KEY_ROTATION_FILES
+    if ([string]::IsNullOrWhiteSpace($Rotation)) { $Rotation = Read-EnvValue "CLI2API_MASTER_KEY_ROTATION_FILES" }
+    if (-not [string]::IsNullOrWhiteSpace($Rotation)) { $env:CLI2API_MASTER_KEY_ROTATION_FILES = $Rotation }
+}
+
+function Set-EnvValue {
+    param([string]$Key, [string]$Value)
+
+    $Lines = @()
+    if (Test-Path $EnvFile) { $Lines = @(Get-Content $EnvFile) }
+    $Prefix = "$Key="
+    $Found = $false
+    for ($Index = 0; $Index -lt $Lines.Count; $Index++) {
+        if ($Lines[$Index].StartsWith($Prefix, [StringComparison]::Ordinal)) {
+            if (-not $Found) { $Lines[$Index] = "$Prefix$Value"; $Found = $true } else { $Lines[$Index] = $null }
+        }
+    }
+    $Lines = @($Lines | Where-Object { $null -ne $_ })
+    if (-not $Found) { $Lines += "$Prefix$Value" }
+    [System.IO.File]::WriteAllText($EnvFile, (($Lines -join [Environment]::NewLine) + [Environment]::NewLine), (New-Object System.Text.UTF8Encoding($false)))
+}
+
 function Apply-InitialImageSource {
     if (-not [string]::IsNullOrWhiteSpace($env:CLI2API_IMAGE)) { return }
     $Image = Read-EnvValue "CLI2API_IMAGE"
@@ -45,9 +94,10 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
 }
 if (-not (Test-Path $EnvFile)) {
     Copy-Item $EnvExample $EnvFile
-    Write-Host "Created $EnvFile; SQLite will generate the API key on first startup."
+    Write-Host "Created $EnvFile; the launcher will provision an external master key on first startup."
 }
 Apply-InitialImageSource
+Ensure-MasterKey
 & docker info *> $null
 if ($LASTEXITCODE -ne 0) {
     throw "Docker Desktop is not running."

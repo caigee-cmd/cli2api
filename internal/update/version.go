@@ -123,9 +123,25 @@ func SelectLatestRelease(current, currentCommit, currentBuildTime string, releas
 }
 
 const (
-	releaseBuildSHAComment  = "<!-- cli2api-build-sha:"
-	releaseBuildTimeComment = "<!-- cli2api-build-time:"
+	releaseBuildSHAComment      = "<!-- cli2api-build-sha:"
+	releaseBuildTimeComment     = "<!-- cli2api-build-time:"
+	releaseMinCompatibleComment = "<!-- cli2api-min-compatible-version:"
 )
+
+// ReleaseMinimumCompatibleVersion returns the credential/schema compatibility
+// floor declared by a release body. An absent marker means no floor was
+// declared; a present but malformed marker is rejected fail-closed.
+func ReleaseMinimumCompatibleVersion(release Release) (string, error) {
+	raw := releaseMarker(release.Body, releaseMinCompatibleComment)
+	if raw == "" {
+		return "", nil
+	}
+	version, err := ParseVersion(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid release minimum compatible version %q", raw)
+	}
+	return version.String(), nil
+}
 
 func releaseMarkerTimeValid(value string) bool {
 	_, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value))

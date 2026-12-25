@@ -410,7 +410,7 @@ export function AccountCard({
             // 不用再绕「更多」菜单；再点一次收起。保留 hover Tooltip 预览。
             // 用原生 button 保证键盘可达，aria-expanded / aria-controls 关联面板。
             <Tooltip>
-              <Tooltip.Trigger>
+              <Tooltip.Trigger role="none" tabIndex={-1}>
                 <button
                   type="button"
                   className="inline-flex cursor-pointer rounded-full outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-background"
@@ -702,7 +702,7 @@ export function AccountCard({
       <Card.Footer className={`flex flex-nowrap items-center gap-1 bg-surface-secondary px-2 py-2${onCheckin ? '' : ' mt-auto'}`}>
         {onRefresh ? (
           <Tooltip>
-            <Tooltip.Trigger>
+            <Tooltip.Trigger role="none" tabIndex={-1}>
               <Button isIconOnly size="sm" variant="ghost" isPending={busyKind === 'refresh'} onPress={onRefresh} aria-label={t('refreshAccount')}>
                 <ArrowClockwise size={15} />
               </Button>
@@ -711,7 +711,7 @@ export function AccountCard({
           </Tooltip>
         ) : null}
         <Tooltip>
-          <Tooltip.Trigger>
+          <Tooltip.Trigger role="none" tabIndex={-1}>
             <Button isIconOnly size="sm" variant={authPanelOpen ? 'secondary' : 'ghost'} isDisabled={!account.enabled} onPress={onToggleAuthPanel} aria-label={t('authentication')}>
               <Key size={15} />
             </Button>
@@ -719,7 +719,7 @@ export function AccountCard({
           <Tooltip.Content>{t('authentication')}</Tooltip.Content>
         </Tooltip>
         <Tooltip>
-          <Tooltip.Trigger>
+          <Tooltip.Trigger role="none" tabIndex={-1}>
             <Button isIconOnly size="sm" variant="ghost" onPress={onEdit} aria-label={t('editAccount')}>
               <PencilSimple size={15} />
             </Button>
@@ -728,7 +728,7 @@ export function AccountCard({
         </Tooltip>
         {onClaimStudentCredit ? (
           <Tooltip>
-            <Tooltip.Trigger>
+            <Tooltip.Trigger role="none" tabIndex={-1}>
               <Button isIconOnly size="sm" variant="ghost" isPending={busyKind === 'student-credit'} isDisabled={!account.enabled} onPress={onClaimStudentCredit} aria-label={t('claimStudentCredit')}>
                 <GraduationCap size={15} />
               </Button>
@@ -815,7 +815,7 @@ export function AccountCard({
                     <span className="mono text-warning">{cooldownLabel(until)}</span>
                     {onClearCooldown ? (
                       <Tooltip>
-                        <Tooltip.Trigger>
+                        <Tooltip.Trigger role="none" tabIndex={-1}>
                           <Button isIconOnly size="sm" variant="ghost" isDisabled={Boolean(busyKind)} onPress={() => onClearCooldown(model)} aria-label={t('clearModelCooldown', { model })}>
                             <ArrowCounterClockwise size={13} />
                           </Button>

@@ -86,7 +86,21 @@ type Manager struct {
 	// their observation. Guarded by mu.
 	checkinEpoch         map[string]uint64
 	checkinStatusRunning bool
-	mu                   sync.Mutex
+	// checkinCommitMu serializes per-account check-in claim/status SQLite
+	// commits without holding the global Manager lock across store I/O.
+	checkinCommitMu map[string]*sync.Mutex
+	// accountState is the per-account event-sourced state machine. It owns
+	// account state versions and provenance; the routing pool consumes
+	// immutable AccountSnapshot projections via projectAccountSnapshot.
+	accountState *AccountStateMachine
+	// poolObsMu guards the per-account pool-observer delivery fence and the
+	// short suppression window used when runtime itself mutates the pool (so a
+	// quota/check-in/operator cooldown clear is not misclassified as a request
+	// outcome).
+	poolObsMu           sync.Mutex
+	poolObsVersions     map[string]uint64
+	poolRequestSuppress map[string]int
+	mu                  sync.Mutex
 	// bgClosed/bgWG track auxiliary goroutines (check-in status sync, model
 	// catalog refresh) that touch the pool or store. Close stops new ones,
 	// cancels runCtx, and waits for them before the backing store closes so
@@ -270,11 +284,22 @@ func NewManager(config ManagerConfig, store AccountStore, starter ProcessStarter
 		catalogInflight:     map[string]*catalogAttempt{},
 		catalogClock:        time.Now,
 		events:              events.NewBus(),
+		checkinCommitMu:     map[string]*sync.Mutex{},
+		accountState:        NewAccountStateMachine(),
+		poolObsVersions:     map[string]uint64{},
+		poolRequestSuppress: map[string]int{},
+	}
+	manager.accountState.SetObserver(manager.projectAccountSnapshot)
+	if sink := adaptAccountStateEventStore(store); sink != nil {
+		manager.accountState.SetEventStore(sink)
 	}
 	manager.persistCond = sync.NewCond(&manager.persistMu)
 	manager.persistDone.Add(1)
 	go manager.drainCooldowns()
 	manager.pool.SetObserver(func(item Item) {
+		// Record the pool's immutable cooldown image in the account state
+		// machine before persistence/event fan-out.
+		manager.observePoolState(item)
 		// Merge into the per-account dirty set. The snapshot was cloned
 		// under p.mu and stamped with StateVersion there; the observer runs
 		// after p.mu is released, so two concurrent mutations can enqueue out
@@ -518,12 +543,16 @@ func (m *Manager) restoreCooldowns(ctx context.Context) {
 }
 
 func (m *Manager) restoreCooldownsAt(ctx context.Context, now time.Time) {
+	if m == nil || m.poolState == nil || m.pool == nil {
+		return
+	}
 	rows, err := m.poolState.LoadCooldowns(ctx)
 	if err != nil {
 		log.Printf("restore cooldowns: %v", err)
 		return
 	}
 	restored := 0
+	restoredItems := map[string]Item{}
 	for _, row := range rows {
 		item, ok := m.pool.ByID(row.AccountID)
 		if !ok {
@@ -600,7 +629,22 @@ func (m *Manager) restoreCooldownsAt(ctx context.Context, now time.Time) {
 			}
 		}
 		m.pool.Upsert(item)
+		restoredItems[item.ID] = item
 		restored++
+	}
+	if m.accountState != nil {
+		for id, item := range restoredItems {
+			// The state-event snapshot may carry the latest quota cooldown
+			// generation even though cooldown rows are authoritative for the
+			// clocks themselves.
+			if snap, ok := m.accountState.Snapshot(id); ok && snap.Cooldown != nil &&
+				snap.Cooldown.QuotaCooldownGeneration > item.QuotaCooldownGeneration {
+				item.QuotaCooldownGeneration = snap.Cooldown.QuotaCooldownGeneration
+				m.pool.Upsert(item)
+				restoredItems[id] = item
+			}
+			m.accountState.SeedCooldown(id, *accountCooldownObservationFromItem(item), now)
+		}
 	}
 	if restored > 0 {
 		log.Printf("restored %d cooldown(s) from SQLite", restored)
@@ -640,6 +684,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	m.seedAccountStates(ctx, accounts)
 	for _, account := range accounts {
 		if !account.Enabled {
 			continue

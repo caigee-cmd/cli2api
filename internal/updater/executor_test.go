@@ -2,6 +2,7 @@ package updater
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,7 +95,6 @@ func TestExecutorApplySuccess(t *testing.T) {
 	runner := &scriptedRunner{t: t, steps: []runnerStep{
 		{name: "docker", args: []string{"inspect", "qoder-api-proxy"}, output: inspectBefore},
 		{name: "docker", args: []string{"image", "tag", "sha256:old", currentImage}},
-		{name: "docker", args: []string{"run", "--rm", "-v", "qoder-data:/data", "-e", "BACKUP_PATH=" + backupPath, "--entrypoint", "/bin/sh", currentImage, "-c", `test -f "$BACKUP_PATH"`}},
 		{name: "docker", args: []string{"pull", targetImage}},
 		{name: "docker", args: []string{"image", "inspect", "--format", "{{.Id}}", targetImage}, output: []byte("sha256:new\n")},
 		{name: "docker", args: composeArgs(envPath, composePath, "up", "-d", "--no-deps", "--force-recreate", "qoder-api-proxy")},
@@ -107,6 +107,7 @@ func TestExecutorApplySuccess(t *testing.T) {
 		HealthURL: health.URL, HealthTimeout: time.Second,
 	})
 	executor.runner = runner
+	configureExecutorTestSeams(executor)
 
 	var states []string
 	rolledBack, err := executor.Apply(context.Background(), "job-success", ApplyRequest{
@@ -161,7 +162,6 @@ func TestExecutorApplyFixedVersionRefresh(t *testing.T) {
 			"deploy_default": {"qoder-api-proxy"},
 		})},
 		{name: "docker", args: []string{"image", "tag", "sha256:0123456789abcdef", rollback}},
-		{name: "docker", args: []string{"run", "--rm", "-v", "qoder-data:/data", "-e", "BACKUP_PATH=" + backupPath, "--entrypoint", "/bin/sh", rollback, "-c", `test -f "$BACKUP_PATH"`}},
 		{name: "docker", args: []string{"pull", image}},
 		{name: "docker", args: []string{"image", "inspect", "--format", "{{.Id}}", image}, output: []byte("sha256:new\n")},
 		{name: "docker", args: composeArgs(envPath, composePath, "up", "-d", "--no-deps", "--force-recreate", "qoder-api-proxy")},
@@ -175,6 +175,7 @@ func TestExecutorApplyFixedVersionRefresh(t *testing.T) {
 		HealthURL: health.URL, HealthTimeout: time.Second,
 	})
 	executor.runner = runner
+	configureExecutorTestSeams(executor)
 	rolledBack, err := executor.Apply(context.Background(), "job-fixed-refresh", ApplyRequest{
 		CurrentVersion: version, TargetVersion: version, BackupPath: backupPath, Source: "fork",
 	}, func(string) {})
@@ -229,7 +230,6 @@ func TestExecutorRollbackUsesFreshContextAndOldImage(t *testing.T) {
 			"sub2api-deploy_sub2api-network": {"qoder-api-proxy"},
 		})},
 		{name: "docker", args: []string{"image", "tag", "sha256:old", currentImage}},
-		{name: "docker", args: []string{"run", "--rm", "-v", "qoder-data:/data", "-e", "BACKUP_PATH=" + backupPath, "--entrypoint", "/bin/sh", currentImage, "-c", `test -f "$BACKUP_PATH"`}},
 		{name: "docker", args: []string{"pull", targetImage}},
 		{name: "docker", args: []string{"image", "inspect", "--format", "{{.Id}}", targetImage}, output: []byte("sha256:new\n")},
 		{name: "docker", args: composeArgs(envPath, composePath, "up", "-d", "--no-deps", "--force-recreate", "qoder-api-proxy"), err: errors.New("recreate failed"), beforeReturn: cancelApply},
@@ -247,6 +247,7 @@ func TestExecutorRollbackUsesFreshContextAndOldImage(t *testing.T) {
 		HealthURL: health.URL, HealthTimeout: time.Second,
 	})
 	executor.runner = runner
+	configureExecutorTestSeams(executor)
 
 	var states []string
 	rolledBack, err := executor.Apply(applyCtx, "job-rollback", ApplyRequest{
@@ -370,12 +371,12 @@ func TestExecutorRejectsFixedVersionRefreshWithSameImage(t *testing.T) {
 	runner := &scriptedRunner{t: t, steps: []runnerStep{
 		{name: "docker", args: []string{"inspect", "qoder-api-proxy"}, output: inspectOutputWithNetworks("sha256:0123456789abcdef", "qoder-data", nil)},
 		{name: "docker", args: []string{"image", "tag", "sha256:0123456789abcdef", rollback}},
-		{name: "docker", args: []string{"run", "--rm", "-v", "qoder-data:/data", "-e", "BACKUP_PATH=" + backupPath, "--entrypoint", "/bin/sh", rollback, "-c", `test -f "$BACKUP_PATH"`}},
 		{name: "docker", args: []string{"pull", image}},
 		{name: "docker", args: []string{"image", "inspect", "--format", "{{.Id}}", image}, output: []byte("sha256:0123456789abcdef\n")},
 	}}
 	executor := NewExecutor(ExecutorConfig{ComposeFile: composePath, EnvFile: envPath, ImageRepository: repository})
 	executor.runner = runner
+	configureExecutorTestSeams(executor)
 	rolledBack, err := executor.Apply(context.Background(), "job-noop", ApplyRequest{
 		CurrentVersion: version, TargetVersion: version, BackupPath: backupPath, Source: "fork",
 	}, func(string) {})
@@ -516,6 +517,7 @@ func TestValidateApplyRequestRejectsUnsafeInput(t *testing.T) {
 
 func inspectOutputWithNetworks(image, volume string, networks map[string][]string) []byte {
 	payload := []map[string]any{{
+		"Id":    "container-" + image,
 		"Image": image,
 		"Mounts": []map[string]string{{
 			"Type": "volume", "Name": volume,
@@ -551,4 +553,45 @@ chmod 600 /data/qoder.db.restore
 mv /data/qoder.db.restore /data/qoder.db
 rm -f /data/qoder.db-wal /data/qoder.db-shm /data/qoder.db-journal
 sync`
+}
+
+func configureExecutorTestSeams(executor *Executor) {
+	executor.verifyBackup = func(_ context.Context, _ dataMount, _ string, _ string, expected string) (string, error) {
+		if expected != "" {
+			return expected, nil
+		}
+		return strings.Repeat("a", 64), nil
+	}
+	executor.verifyRestoredSQLite = func(_ context.Context, _ dataMount, _ string, _ string, expected string) (control.BackupVerification, error) {
+		if expected == "" {
+			expected = strings.Repeat("a", 64)
+		}
+		return control.BackupVerification{SHA256: expected, QuickCheck: "ok"}, nil
+	}
+}
+
+func TestVerifyBackupCredentialCompatibilityUsesBackupPathNotFormatMarker(t *testing.T) {
+	directory := t.TempDir()
+	backupPath := filepath.Join(directory, "backup.db")
+	db, err := sql.Open("sqlite", backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE secret_migration_state (
+		id INTEGER PRIMARY KEY, master_key_id TEXT, completed_at TEXT,
+		backup_path TEXT, backup_sha256 TEXT, backup_quick_check TEXT,
+		backup_verified_at TEXT, min_compatible_version TEXT
+	); INSERT INTO secret_migration_state VALUES (1, 'k1', '2026-12-24T00:00:00Z', 'enc.db.enc', '` + strings.Repeat("a", 64) + `', 'ok', '2026-12-24T00:00:00Z', 'secret-envelope-v2');`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	executor := NewExecutor(ExecutorConfig{})
+	if err := executor.verifyBackupCredentialCompatibility(context.Background(), backupPath, "v0.9.0", "v0.8.19"); err != nil {
+		t.Fatalf("migrated backup with valid floor must pass compatibility check: %v", err)
+	}
+	if err := executor.verifyBackupCredentialCompatibility(context.Background(), backupPath, "v0.9.0", ""); err == nil {
+		t.Fatal("migrated backup with missing compatibility floor must fail closed")
+	}
 }

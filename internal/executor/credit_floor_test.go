@@ -32,6 +32,19 @@ func TestCreditFloorBlocksPaidModelButNotFreeModel(t *testing.T) {
 	}
 }
 
+func TestUnknownConfidenceQuotaDoesNotTriggerCreditFloor(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.SetDefaultCreditFloor(10)
+	pool.Upsert(Item{
+		ID: "acc-unknown", Provider: "custom", Region: "global",
+		Models: []string{"paid"},
+		Quota:  &QuotaSnapshot{Unit: "balance", Remaining: 0, Confidence: "unknown"},
+	})
+	if _, ok := pool.PickRoute(RouteQuery{PublicModel: "paid"}); !ok {
+		t.Fatal("unknown-confidence quota must not be treated as a confirmed zero balance")
+	}
+}
+
 // Per-account override wins over the global floor. A non-nil 0 disables the
 // floor for that account even when a global floor is set (option A semantics).
 func TestCreditFloorPerAccountOverride(t *testing.T) {

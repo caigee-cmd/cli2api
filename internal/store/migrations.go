@@ -343,6 +343,28 @@ ALTER TABLE request_logs ADD COLUMN upstream_start_ms INTEGER;`},
 ALTER TABLE request_attempts ADD COLUMN error_code TEXT NOT NULL DEFAULT '';
 ALTER TABLE request_attempts ADD COLUMN route_model TEXT NOT NULL DEFAULT '';`,
 		apply: ensureRequestAttemptDetailColumns},
+	{filename: "046_secret_migration_state.sql", sql: `
+CREATE TABLE IF NOT EXISTS secret_migration_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  master_key_id TEXT NOT NULL DEFAULT '',
+  completed_at TEXT NOT NULL DEFAULT ''
+);`},
+	{filename: "047_credential_payload_composite_key.sql", sql: `
+CREATE TABLE account_credential_payloads_v2 (
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  format TEXT NOT NULL,
+  payload BLOB NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (account_id, format)
+);
+INSERT OR REPLACE INTO account_credential_payloads_v2 (account_id, format, payload, updated_at)
+SELECT account_id, format, payload, updated_at
+FROM account_credential_payloads;
+DROP TABLE account_credential_payloads;
+ALTER TABLE account_credential_payloads_v2 RENAME TO account_credential_payloads;`,
+		apply: ensureCredentialPayloadCompositeKey},
+	{filename: requestLifecycleMigrationFilename, sql: requestLifecycleMigrationSQL, apply: applyRequestLifecycleMigration},
+	{filename: secretMigrationMetadataFilename, sql: secretMigrationMetadataSQL, apply: ensureSecretMigrationMetadataColumns},
 }
 
 const schemaMigrationsDDL = `
@@ -443,6 +465,65 @@ func ensureRequestAttemptDetailColumns(ctx context.Context, tx *sql.Tx) error {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE request_attempts ADD COLUMN `+column.definition); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureCredentialPayloadCompositeKey tolerates a pre-release database that
+// already has the composite (account_id, format) primary key without a
+// recorded migration row. The canonical SQL stays unchanged for checksums.
+func ensureCredentialPayloadCompositeKey(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(account_credential_payloads)`)
+	if err != nil {
+		return err
+	}
+	pk := make([]string, 0, 2)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			typ        string
+			notNull    int
+			defaultV   any
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultV, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		if primaryKey > 0 {
+			pk = append(pk, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(pk) == 2 && pk[0] == "account_id" && pk[1] == "format" {
+		return nil
+	}
+	statements := []string{
+		`DROP TABLE IF EXISTS account_credential_payloads_v2`,
+		`CREATE TABLE account_credential_payloads_v2 (
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  format TEXT NOT NULL,
+  payload BLOB NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (account_id, format)
+)`,
+		`INSERT OR REPLACE INTO account_credential_payloads_v2 (account_id, format, payload, updated_at)
+SELECT account_id, format, payload, updated_at
+FROM account_credential_payloads`,
+		`DROP TABLE account_credential_payloads`,
+		`ALTER TABLE account_credential_payloads_v2 RENAME TO account_credential_payloads`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return err
 		}
 	}

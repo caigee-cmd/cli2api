@@ -63,7 +63,15 @@ func (m *Manager) RemoveAccount(id string) error {
 	delete(m.inProcessRecovery, id)
 	delete(m.recoverPending, id)
 	delete(m.startEpoch, id)
+	delete(m.checkinCommitMu, id)
 	m.mu.Unlock()
+	m.poolObsMu.Lock()
+	delete(m.poolObsVersions, id)
+	delete(m.poolRequestSuppress, id)
+	m.poolObsMu.Unlock()
+	if m.accountState != nil {
+		m.accountState.Forget(id)
+	}
 	// Catalog bookkeeping lives under catalogMu, not m.mu.
 	m.forgetCatalogState(id)
 	runtimeDir := filepath.Join(m.config.DataDir, "runtime", id)
@@ -349,7 +357,10 @@ func (m *Manager) ClearCooldown(_ context.Context, id, model string) error {
 	if m == nil || m.pool == nil {
 		return fmt.Errorf("account manager not ready")
 	}
-	if !m.pool.ClearCooldown(id, model) {
+	release := m.suppressPoolRequestOutcomes(id)
+	defer release()
+	cleared := m.pool.ClearCooldown(id, model)
+	if !cleared {
 		return fmt.Errorf("account %s is not running", id)
 	}
 	return nil

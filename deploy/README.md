@@ -38,17 +38,38 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
 Add `--build` to build from the checked-out source. Only `127.0.0.1:3010` is
 published.
 
-The console key is written to `/data/admin-key.txt` (mode 0600) in the data
-volume on first start and refreshed after a rotation. It is never written to the
-container log. Read it with:
+On first start the console key is published once to `/data/admin-key.txt`
+(mode 0600) in the data volume and retired automatically after 5 minutes.
+It is never written to the container log. Read it during that bootstrap window with:
 
 ```bash
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec qoder-api-proxy cat /data/admin-key.txt
 ```
 
 Open `http://127.0.0.1:3010`, sign in with that key, and add an account.
+After sign-in, rotate the key in **System → Console key** and store the returned
+secret in your password manager; no plaintext sidecar is kept after rotation.
 Create a separate client key in **API keys** for applications; it only grants
 access to `/v1/*` and can be restricted by provider and region.
+
+
+### External master key
+
+Production startup requires an external 32-byte AES-256-GCM master key; there is
+no in-database key fallback. The supported launchers (`scripts/start.sh`,
+`scripts/start.ps1`, `deploy/install-updater.sh`, `deploy/install-updater.ps1`)
+create a 32-byte key on first run at `CLI2API_MASTER_KEY_HOST_PATH` (default
+`~/.cli2api/master.key`) and persist only the path and id in `deploy/.env`.
+Back up that file securely: losing it makes stored credentials unrecoverable.
+
+`deploy/docker-compose.yml` mounts the host file read-only at
+`/run/secrets/cli2api_master_key` and passes `CLI2API_MASTER_KEY_FILE`,
+`CLI2API_MASTER_KEY_ID`, and optional `CLI2API_MASTER_KEY_ROTATION_FILES`
+(`<id>=<path>` or `<path>` entries). For Docker Swarm, replace the bind mount
+with a Docker secret of the same target name. Never put key bytes in
+`deploy/.env`, compose files, container logs, or version control. Direct Compose
+runs without `CLI2API_MASTER_KEY_HOST_PATH` fail fast; startup also fails closed
+if the key file is missing, invalid, or writable by group/others.
 
 ## 2. Add accounts
 
@@ -275,9 +296,10 @@ chunked transfer, and extends read timeouts. Verify with
 and without the proxy. `X-Accel-Buffering: no` only covers the nginx layer; an
 outer CDN/load balancer must also disable response buffering.
 
-Messages / Responses are stateless compatibility APIs, not full official API
-implementations. They do not store server-side conversations or execute
-upstream-specific tools. Image input follows the upstream model catalog:
+Messages / Responses are compatibility APIs, not full official API
+implementations. Responses supports bounded, encrypted server-side response
+state for `previous_response_id` and `store`; Messages keeps no server-side
+conversation state. Neither executes upstream-specific tools. Image input follows the upstream model catalog:
 WorkBuddy's `supportsImages` models (DeepSeek V4 / V4.1, GLM, Kimi, and
 others), Qoder's vision models, QwenWork `is_vl` models, Kimi Code models that
 declare image input, Trae's measured vision-capable models, experimental Devin
@@ -324,7 +346,30 @@ above; do not skip updater installation.
 | Windows ARM64 | Docker Desktop Linux containers | `cli2api-updater_windows_arm64.exe` |
 
 Installers prefer checksum-verified release binaries and fall back to the
-running container's binary or a local Go build when needed.
+running container's binary or a local Go build when needed. Asset downloads are
+resumable, retry transient failures, and pin the resolved SHA-256 digest in the
+persisted updater job so a retry cannot switch artifacts mid-flight.
+
+Before installing or starting the updater, run the production preflight:
+
+```bash
+/usr/local/bin/cli2api-updater --preflight \
+  --compose-file /path/to/deploy/docker-compose.yml \
+  --env-file /path/to/deploy/.env \
+  --container qoder-api-proxy \
+  --listen 127.0.0.1:3011
+```
+
+The preflight fails closed when the application bind is not loopback-only, the
+updater TCP listener is not loopback-only, a compose port is published on a
+wildcard interface, backup retention is outside `1..20`, external master key
+provisioning is absent, Linux SSH permits root password login, a host reboot
+is pending, or the target container publishes a wildcard port. On macOS and
+Windows the installers pass the same loopback `--listen 127.0.0.1:3011` to
+preflight that the background service uses. Host patch application is never claimed from metadata mtime alone: unknown state is
+reported as `unverified/unsafe` for operator verification.
+Production Compose pins `127.0.0.1:3010:3010`; use a local reverse proxy instead
+of exposing the console directly. `CLI2API_BACKUP_RETENTION` defaults to `3`.
 
 The application container never receives the Docker socket. Linux uses a private
 Unix Socket. macOS runs a per-user LaunchAgent and Windows runs a current-user
@@ -332,27 +377,60 @@ Scheduled Task; both Docker Desktop platforms use an authenticated updater bound
 to `127.0.0.1` and reached through `host.docker.internal`.
 
 In **System**, download the latest stable update, then confirm installation.
-Confirmation pauses new API traffic, creates a SQLite snapshot, and replaces
-the container. Active connections may be interrupted; clients should retry.
-Development builds without a semantic version cannot use managed updates.
+Preparation and apply keep business traffic blocked through image download,
+SQLite backup verification, container recreation, readiness checks, and any
+rollback. Confirmation creates a SQLite snapshot, verifies `quick_check`,
+foreign keys, readability, and SHA-256, then replaces the container. Active
+connections may be interrupted; clients should retry. Development builds
+without a semantic version cannot use managed updates.
 
 Fixed-version releases are supported. The updater compares the running build
 commit with the release's commit, so a rebuilt `v0.8.19` can be offered even
 though the displayed version stays unchanged. Apply verifies that the recreated
-container uses the prepared target image, and keeps the old image under a
-separate rollback tag until the readiness check succeeds. After recreation, the
-host updater checks `/ready` and the expected version, including SQLite
-availability and maintenance state. Older installed launchers that pass
-`--health-url .../health` are normalized to the matching `/ready` endpoint.
+container uses the prepared target image and records the service instance ID,
+artifact digest, backup path/hash, and fencing token in the persistent job
+status. The old image stays under a separate rollback tag until the readiness
+check succeeds. After recreation, the host updater checks `/ready` and the
+expected version, including SQLite availability and maintenance state. Older
+installed launchers that pass `--health-url .../health` are normalized to the
+matching `/ready` endpoint.
 
 Updates jump directly to the latest stable release. The console shows skipped
 versions and offers rollback to one of the three previous stable releases.
 If an upgrade fails its health check or updater replacement, the updater restores
-the previous image and pre-update database snapshot. The three most recent
-official snapshots are retained in `/data/backups` (deploy cutover dumps are pruned).
+the previous image, pre-update SQLite snapshot, and host updater binary, then
+re-verifies the version, readiness, restored SQLite `quick_check`/hash, and the
+`/data` mount identity. `CLI2API_BACKUP_RETENTION` controls how many official
+snapshots are retained in `/data/backups` (deploy cutover dumps are pruned).
 
-The fixed-version upgrade flow was live-verified on Linux against the production-style host updater, including backup creation, container replacement, and post-update health checks. Live rollback acceptance and macOS/Windows host acceptance remain pending.
-Keep a separate database backup before upgrading.
+When the updater reports `unknown`, `interrupted`, or a rollback failure, use an
+authenticated operator recovery request against the host endpoint (Unix socket
+or loopback TCP with the updater bearer token):
+
+```bash
+curl --unix-socket /run/cli2api-updater/updater.sock \
+  -H 'Content-Type: application/json' \
+  -d '{"action":"retry_rollback"}' \
+  http://localhost/v1/recover
+```
+
+`retry_rollback` restores the persisted previous image/database/updater binary.
+For an untrusted state that cannot be rolled back, an operator may explicitly
+send `{"action":"mark_failed","confirm":true}` after manual recovery. Recovery
+operations are authenticated and refuse to guess a terminal state.
+
+After the credential-encryption migration, a release may declare a minimum
+compatible version with `<!-- cli2api-min-compatible-version: vX.Y.Z -->` in
+its release body. The updater persists that floor and rejects rollback targets
+below it instead of starting an incompatible old binary.
+
+The fixed-version upgrade flow was live-verified on Linux against the
+production-style host updater, including backup creation, container replacement,
+and post-update health checks. Live rollback acceptance and macOS/Windows host
+acceptance remain pending; the updater fault-injection matrix covers simulated
+Linux, macOS, and Windows runner paths, crash recovery, corrupt status, digest
+mismatch, download timeout/resume, and rollback failure/recovery. Keep a separate
+database backup before upgrading.
 
 Keep `deploy/.env` private: Docker Desktop mode stores an updater token there.
 Do not remove `qoder-data` or run `docker compose down -v` unless you intend to

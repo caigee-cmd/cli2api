@@ -41,6 +41,13 @@ type Executor struct {
 	client   *http.Client
 	download *http.Client
 	fetch    func(context.Context, string, string) ([]byte, error)
+	assetURL func(string, string, string) string
+
+	// Test seams. Production paths use the defaults implemented below.
+	verifyBackup          func(context.Context, dataMount, string, string, string) (string, error)
+	verifyRestoredSQLite  func(context.Context, dataMount, string, string, string) (control.BackupVerification, error)
+	copyFromContainerFile func(context.Context, dataMount, string, string, string) (string, func(), error)
+	readBackupMigration   func(context.Context, string) (control.CredentialMigrationState, error)
 }
 
 type commandRunner interface {
@@ -59,6 +66,7 @@ func (execCommandRunner) Run(ctx context.Context, name string, args ...string) (
 }
 
 type containerInspect struct {
+	ID     string `json:"Id"`
 	Image  string `json:"Image"`
 	Mounts []struct {
 		Type        string `json:"Type"`
@@ -181,12 +189,15 @@ func (e *Executor) Prepare(ctx context.Context, _ string, request control.Prepar
 		return err
 	}
 	targetImage := imageRepository + ":" + request.TargetVersion
-	progress("pulling")
+	progress(control.HostStatePulling)
 	if _, err := e.runner.Run(ctx, "docker", "pull", targetImage); err != nil {
 		return fmt.Errorf("pull target image: %w", err)
 	}
-	if err := e.stageHostBinaryFromRepo(ctx, githubRepository, request.TargetVersion, progress); err != nil {
+	prepareCtx := withExpectedHostBinaryDigest(ctx, request.HostBinaryDigest)
+	if err := e.stageHostBinaryFromRepo(prepareCtx, githubRepository, request.TargetVersion, progress); err != nil {
 		log.Printf("host updater asset unavailable during prepare; will use the verified image copy: %v", err)
+	} else if err := e.verifyStagedHostBinary(request.HostBinaryDigest); err != nil {
+		return err
 	}
 	return nil
 }
@@ -194,6 +205,12 @@ func (e *Executor) Prepare(ctx context.Context, _ string, request control.Prepar
 func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, progress func(string)) (bool, error) {
 	if err := e.validateConfig(); err != nil {
 		return false, err
+	}
+	if _, err := control.ParseVersion(request.CurrentVersion); err != nil {
+		return false, fmt.Errorf("invalid current version")
+	}
+	if _, err := control.ParseVersion(request.TargetVersion); err != nil {
+		return false, fmt.Errorf("invalid target version")
 	}
 	before, err := e.inspectContainer(ctx)
 	if err != nil {
@@ -207,6 +224,10 @@ func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, pr
 	if err != nil {
 		return false, err
 	}
+	previousHostDigest, err := hostBinaryDigestIfPresent(e.config.HostBinaryPath)
+	if err != nil {
+		return false, fmt.Errorf("hash current host updater: %w", err)
+	}
 
 	imageRepository, githubRepository, err := e.repositoryForSource(request.Source)
 	if err != nil {
@@ -214,21 +235,29 @@ func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, pr
 	}
 	currentImage := imageRepository + ":" + request.CurrentVersion
 	targetImage := imageRepository + ":" + request.TargetVersion
-	progress("preparing")
+	progress(control.HostStatePreparing)
 	rollbackImage, err := e.preserveCurrentImage(ctx, imageRepository, before.Image, currentImage, targetImage)
 	if err != nil {
 		return false, err
 	}
-	if err := e.verifyBackupExists(ctx, mount, rollbackImage, request.BackupPath); err != nil {
+	backupHash, err := e.verifyBackupArtifact(ctx, mount, rollbackImage, request.BackupPath, request.BackupHash, request.CurrentVersion, request.MinimumCompatibleVersion)
+	if err != nil {
 		return false, err
 	}
+
+	control.ReportJobMetadata(ctx, control.JobMetadata{
+		BackupHash: backupHash, PreviousVersion: request.CurrentVersion, PreviousImageID: before.Image,
+		RollbackImage: rollbackImage, TargetImage: targetImage, DataMountIdentity: mountIdentity(mount),
+		ServiceInstanceID: before.ID, PreviousNetworks: networksFromInspect(before),
+		PreviousHostBinaryDigest: previousHostDigest,
+	})
 	if request.SkipPull {
-		progress("image_ready")
+		progress(control.HostStateImageReady)
 		if _, err := e.runner.Run(ctx, "docker", "image", "inspect", targetImage); err != nil {
 			return false, fmt.Errorf("prepared image is unavailable: %w", err)
 		}
 	} else {
-		progress("pulling")
+		progress(control.HostStatePulling)
 		if _, err := e.runner.Run(ctx, "docker", "pull", targetImage); err != nil {
 			return false, err
 		}
@@ -237,13 +266,27 @@ func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, pr
 	// before the container is recreated. A transient GitHub download failure
 	// must not invalidate an otherwise prepared and verified image; Apply can
 	// copy the same updater binary from the recreated container instead.
-	if err := e.stageHostBinaryFromRepo(ctx, githubRepository, request.TargetVersion, progress); err != nil {
-		log.Printf("host updater asset unavailable during prepare; will use the verified image copy: %v", err)
+	downloadCtx := withExpectedHostBinaryDigest(ctx, request.HostBinaryDigest)
+	if err := e.stageHostBinaryFromRepo(downloadCtx, githubRepository, request.TargetVersion, progress); err != nil {
+		log.Printf("host updater asset unavailable during apply; will use the verified image copy: %v", err)
+	} else if err := e.verifyStagedHostBinary(request.HostBinaryDigest); err != nil {
+		return false, err
 	}
 	targetImageID, err := e.inspectImageID(ctx, targetImage)
 	if err != nil {
 		return false, err
 	}
+	if request.ArtifactDigest != "" {
+		expected, err := control.ValidateSHA256(request.ArtifactDigest)
+		if err != nil {
+			return false, fmt.Errorf("invalid artifact digest: %w", err)
+		}
+		actual, err := control.ValidateSHA256(targetImageID)
+		if err != nil || actual != expected {
+			return false, fmt.Errorf("target image digest mismatch: got %s, want %s", targetImageID, expected)
+		}
+	}
+	control.ReportJobMetadata(ctx, control.JobMetadata{ArtifactDigest: targetImageID, TargetImage: targetImage})
 	if currentImage == targetImage && targetImageID == before.Image {
 		return false, fmt.Errorf("fixed-version release does not contain a newer image")
 	}
@@ -251,46 +294,58 @@ func (e *Executor) Apply(ctx context.Context, _ string, request ApplyRequest, pr
 		return false, err
 	}
 
-	progress("recreating")
+	progress(control.HostStateRecreating)
 	if err := e.compose(ctx, "up", "-d", "--no-deps", "--force-recreate", e.config.ServiceName); err != nil {
-		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, backupHash, previousHostDigest, envMode, err, progress)
 	}
 	after, err := e.inspectContainer(ctx)
 	if err != nil {
-		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, backupHash, previousHostDigest, envMode, err, progress)
 	}
 	if after.Image != targetImageID {
-		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode,
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, backupHash, previousHostDigest, envMode,
 			fmt.Errorf("recreated container uses image %s, want %s", after.Image, targetImageID), progress)
 	}
-	if err := e.restoreNetworks(ctx, before, after); err != nil {
-		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
+	if strings.TrimSpace(after.ID) == "" {
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, backupHash, previousHostDigest, envMode,
+			fmt.Errorf("recreated container has no service instance id"), progress)
 	}
-	progress("checking")
+	if err := e.restoreNetworks(ctx, before, after); err != nil {
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, backupHash, previousHostDigest, envMode, err, progress)
+	}
+	progress(control.HostStateChecking)
 	if err := e.waitForVersion(ctx, request.TargetVersion); err != nil {
-		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, backupHash, previousHostDigest, envMode, err, progress)
 	}
 	afterMount, err := findDataMount(after)
 	if err != nil || mountIdentity(afterMount) != mountIdentity(mount) {
 		if err == nil {
 			err = fmt.Errorf("/data mount changed during update")
 		}
-		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, backupHash, previousHostDigest, envMode, err, progress)
 	}
-	if err := e.refreshStagedHostBinaryFromContainer(ctx); err != nil && strings.TrimSpace(e.config.HostBinaryPath) != "" {
-		if _, statErr := os.Stat(e.config.HostBinaryPath + ".new"); statErr != nil {
-			return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, fmt.Errorf("copy host updater from container: %w", err), progress)
+	control.ReportJobMetadata(ctx, control.JobMetadata{ServiceInstanceID: after.ID, DataMountIdentity: mountIdentity(afterMount)})
+	if hostPath := strings.TrimSpace(e.config.HostBinaryPath); hostPath != "" {
+		if _, statErr := os.Stat(hostPath + ".new"); os.IsNotExist(statErr) {
+			if err := e.refreshStagedHostBinaryFromContainer(ctx); err != nil {
+				return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, backupHash, previousHostDigest, envMode, fmt.Errorf("copy host updater from container: %w", err), progress)
+			}
+		} else if statErr != nil {
+			return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, backupHash, previousHostDigest, envMode, fmt.Errorf("inspect staged host updater: %w", statErr), progress)
 		}
 	}
-	if err := e.CommitHostBinary(); err != nil {
-		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, envMode, err, progress)
+	if err := e.verifyStagedHostBinary(request.HostBinaryDigest); err != nil {
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, backupHash, previousHostDigest, envMode, err, progress)
 	}
+	if err := e.CommitHostBinary(); err != nil {
+		return e.rollback(request, before, mount, rollbackImage, currentImage, targetImage, targetImageID, backupHash, previousHostDigest, envMode, err, progress)
+	}
+	e.clearHostBinaryBackup()
 	if rollbackImage != targetImage {
 		_, _ = e.runner.Run(ctx, "docker", "image", "rm", rollbackImage)
 	}
 	return false, nil
 }
-
 func (e *Executor) preserveCurrentImage(ctx context.Context, imageRepository, imageID, currentImage, targetImage string) (string, error) {
 	rollbackImage := currentImage
 	if currentImage == targetImage {
@@ -318,12 +373,19 @@ func (e *Executor) inspectImageID(ctx context.Context, image string) (string, er
 	return id, nil
 }
 
-func (e *Executor) rollback(request ApplyRequest, before containerInspect, mount dataMount, rollbackImage, canonicalCurrentImage, targetImage, targetImageID string, envMode os.FileMode, cause error, progress func(string)) (bool, error) {
+func (e *Executor) rollback(request ApplyRequest, before containerInspect, mount dataMount, rollbackImage, canonicalCurrentImage, targetImage, targetImageID, backupHash, previousHostDigest string, envMode os.FileMode, cause error, progress func(string)) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	progress("rolling_back")
+	progress(control.HostStateRollingBack)
 	e.discardStagedHostBinary()
+	verifiedHash, err := e.verifyBackupArtifact(ctx, mount, rollbackImage, request.BackupPath, backupHash, request.CurrentVersion, request.MinimumCompatibleVersion)
+	if err != nil {
+		return false, rollbackFailed(cause, err)
+	}
+	if backupHash == "" {
+		backupHash = verifiedHash
+	}
 	if err := e.compose(ctx, "stop", e.config.ServiceName); err != nil {
 		return false, rollbackFailed(cause, err)
 	}
@@ -331,6 +393,15 @@ func (e *Executor) rollback(request ApplyRequest, before containerInspect, mount
 		return false, rollbackFailed(cause, err)
 	}
 	if err := e.restoreSQLite(ctx, mount, rollbackImage, request.BackupPath); err != nil {
+		return false, rollbackFailed(cause, err)
+	}
+	if _, err := e.verifyRestoredSQLiteArtifact(ctx, mount, rollbackImage, e.config.ContainerName, backupHash); err != nil {
+		return false, rollbackFailed(cause, err)
+	}
+	if _, err := e.restoreHostBinary(previousHostDigest); err != nil {
+		return false, rollbackFailed(cause, err)
+	}
+	if err := e.verifyHostBinaryDigest(previousHostDigest); err != nil {
 		return false, rollbackFailed(cause, err)
 	}
 	if err := e.compose(ctx, "up", "-d", "--no-deps", "--force-recreate", e.config.ServiceName); err != nil {
@@ -343,12 +414,23 @@ func (e *Executor) rollback(request ApplyRequest, before containerInspect, mount
 	if after.Image != before.Image {
 		return false, rollbackFailed(cause, fmt.Errorf("rolled-back container uses image %s, want %s", after.Image, before.Image))
 	}
+	if strings.TrimSpace(after.ID) == "" {
+		return false, rollbackFailed(cause, fmt.Errorf("rolled-back container has no service instance id"))
+	}
 	if err := e.restoreNetworks(ctx, before, after); err != nil {
 		return false, rollbackFailed(cause, err)
 	}
 	if err := e.waitForVersion(ctx, request.CurrentVersion); err != nil {
 		return false, rollbackFailed(cause, err)
 	}
+	afterMount, err := findDataMount(after)
+	if err != nil || mountIdentity(afterMount) != mountIdentity(mount) {
+		if err == nil {
+			err = fmt.Errorf("/data mount changed during rollback")
+		}
+		return false, rollbackFailed(cause, err)
+	}
+	control.ReportJobMetadata(ctx, control.JobMetadata{ServiceInstanceID: after.ID, DataMountIdentity: mountIdentity(afterMount), BackupHash: backupHash})
 	if rollbackImage != canonicalCurrentImage {
 		if _, err := e.runner.Run(ctx, "docker", "image", "tag", before.Image, canonicalCurrentImage); err != nil {
 			return false, rollbackFailed(cause, fmt.Errorf("restore current image tag: %w", err))
@@ -368,16 +450,267 @@ func (e *Executor) rollback(request ApplyRequest, before containerInspect, mount
 	return true, fmt.Errorf("update failed and was rolled back: %w", cause)
 }
 
-func rollbackFailed(cause, rollbackErr error) error {
-	return fmt.Errorf("update failed: %v; rollback failed: %w", cause, rollbackErr)
+// Recover performs an authenticated operator recovery from persisted rollback
+// metadata. It restores the previous image, SQLite snapshot, and updater
+// binary, then verifies version, readiness, database readability, and mount
+// identity before reporting rolled_back.
+func (e *Executor) Recover(ctx context.Context, _ string, request control.RecoveryRequest, progress func(string)) (string, error) {
+	if request.Action != control.RecoveryActionRetryRollback {
+		return "", fmt.Errorf("unsupported recovery action %q", request.Action)
+	}
+	if err := e.validateConfig(); err != nil {
+		return "", err
+	}
+	if request.BackupPath == "" || request.RollbackImage == "" || request.PreviousVersion == "" || request.PreviousImageID == "" {
+		return "", fmt.Errorf("rollback snapshot is incomplete")
+	}
+	current, err := e.inspectContainer(ctx)
+	if err != nil {
+		return "", err
+	}
+	mount, err := findDataMount(current)
+	if err != nil {
+		return "", err
+	}
+	if request.DataMountIdentity != "" && mountIdentity(mount) != request.DataMountIdentity {
+		return "", fmt.Errorf("data mount identity changed: got %s, want %s", mountIdentity(mount), request.DataMountIdentity)
+	}
+	_, envMode, err := readEnvFile(e.config.EnvFile)
+	if err != nil {
+		return "", err
+	}
+	backupHash, err := e.verifyBackupArtifact(ctx, mount, request.RollbackImage, request.BackupPath, request.BackupHash, request.PreviousVersion, request.MinimumCompatibleVersion)
+	if err != nil {
+		return "", err
+	}
+
+	if request.BackupHash == "" {
+		request.BackupHash = backupHash
+	}
+	e.discardStagedHostBinary()
+	progress(control.HostStateRollingBack)
+	if err := e.compose(ctx, "stop", e.config.ServiceName); err != nil {
+		return "", err
+	}
+	if err := setEnvValueAtomic(e.config.EnvFile, envMode, "CLI2API_IMAGE", request.RollbackImage); err != nil {
+		return "", err
+	}
+	if err := e.restoreSQLite(ctx, mount, request.RollbackImage, request.BackupPath); err != nil {
+		return "", err
+	}
+	if _, err := e.verifyRestoredSQLiteArtifact(ctx, mount, request.RollbackImage, e.config.ContainerName, request.BackupHash); err != nil {
+		return "", err
+	}
+	if _, err := e.restoreHostBinary(request.PreviousHostBinaryDigest); err != nil {
+		return "", err
+	}
+	if err := e.verifyHostBinaryDigest(request.PreviousHostBinaryDigest); err != nil {
+		return "", err
+	}
+	if err := e.compose(ctx, "up", "-d", "--no-deps", "--force-recreate", e.config.ServiceName); err != nil {
+		return "", err
+	}
+	after, err := e.inspectContainer(ctx)
+	if err != nil {
+		return "", err
+	}
+	if after.Image != request.PreviousImageID {
+		return "", fmt.Errorf("recovered container uses image %s, want %s", after.Image, request.PreviousImageID)
+	}
+	if strings.TrimSpace(after.ID) == "" {
+		return "", fmt.Errorf("recovered container has no service instance id")
+	}
+	before := current
+	if len(request.PreviousNetworks) > 0 {
+		before = containerInspect{NetworkSettings: containerInspect{}.NetworkSettings}
+		before.NetworkSettings.Networks = make(map[string]struct {
+			Aliases []string `json:"Aliases"`
+		}, len(request.PreviousNetworks))
+		for name, aliases := range request.PreviousNetworks {
+			before.NetworkSettings.Networks[name] = struct {
+				Aliases []string `json:"Aliases"`
+			}{Aliases: append([]string(nil), aliases...)}
+		}
+	}
+	if err := e.restoreNetworks(ctx, before, after); err != nil {
+		return "", err
+	}
+	progress(control.HostStateChecking)
+	if err := e.waitForVersion(ctx, request.PreviousVersion); err != nil {
+		return "", err
+	}
+	afterMount, err := findDataMount(after)
+	if err != nil || mountIdentity(afterMount) != mountIdentity(mount) {
+		if err == nil {
+			err = fmt.Errorf("/data mount changed during recovery")
+		}
+		return "", err
+	}
+	imageRepository, _, err := e.repositoryForSource(request.Source)
+	if err != nil {
+		return "", err
+	}
+	canonicalCurrentImage := imageRepository + ":" + request.PreviousVersion
+	if request.RollbackImage != canonicalCurrentImage {
+		if _, err := e.runner.Run(ctx, "docker", "image", "tag", after.Image, canonicalCurrentImage); err != nil {
+			return "", fmt.Errorf("restore current image tag: %w", err)
+		}
+		if err := setEnvValueAtomic(e.config.EnvFile, envMode, "CLI2API_IMAGE", canonicalCurrentImage); err != nil {
+			return "", err
+		}
+		_, _ = e.runner.Run(ctx, "docker", "image", "rm", request.RollbackImage)
+	}
+	if request.TargetImage != "" && request.TargetImage != canonicalCurrentImage {
+		_, _ = e.runner.Run(ctx, "docker", "image", "rm", request.TargetImage)
+	}
+	control.ReportJobMetadata(ctx, control.JobMetadata{ServiceInstanceID: after.ID, DataMountIdentity: mountIdentity(afterMount), BackupHash: request.BackupHash})
+	return control.HostStateRolledBack, nil
 }
 
-func (e *Executor) verifyBackupExists(ctx context.Context, mount dataMount, image, backupPath string) error {
-	_, err := e.runner.Run(ctx, "docker", "run", "--rm", "-v", dockerMountArg(mount), "-e", "BACKUP_PATH="+backupPath, "--entrypoint", "/bin/sh", image, "-c", `test -f "$BACKUP_PATH"`)
+func (e *Executor) verifyBackupArtifact(ctx context.Context, mount dataMount, image, backupPath, expectedHash, target, floorVersion string) (string, error) {
+	expected := ""
+	if strings.TrimSpace(expectedHash) != "" {
+		normalized, err := control.ValidateSHA256(expectedHash)
+		if err != nil {
+			return "", fmt.Errorf("invalid backup hash: %w", err)
+		}
+		expected = normalized
+	}
+	if e.verifyBackup != nil {
+		hash, err := e.verifyBackup(ctx, mount, image, backupPath, expected)
+		if err != nil {
+			return "", err
+		}
+		normalized, err := control.ValidateSHA256(hash)
+		if err != nil {
+			return "", fmt.Errorf("verify sqlite backup: %w", err)
+		}
+		if expected != "" && normalized != expected {
+			return "", fmt.Errorf("sqlite backup hash mismatch: got %s, want %s", normalized, expected)
+		}
+		return normalized, nil
+	}
+	copied, cleanup, err := e.copyContainerFile(ctx, mount, image, e.config.ContainerName, backupPath)
 	if err != nil {
-		return fmt.Errorf("verify sqlite backup exists: %w", err)
+		return "", fmt.Errorf("copy sqlite backup: %w", err)
+	}
+	defer cleanup()
+	verification, err := control.VerifySQLiteBackup(ctx, copied)
+	if err != nil {
+		return "", err
+	}
+	if expected != "" && verification.SHA256 != expected {
+		return "", fmt.Errorf("sqlite backup hash mismatch: got %s, want %s", verification.SHA256, expected)
+	}
+	if compatErr := e.verifyBackupCredentialCompatibility(ctx, copied, target, floorVersion); compatErr != nil {
+		return "", compatErr
+	}
+	return verification.SHA256, nil
+}
+
+// verifyBackupCredentialCompatibility binds the store's credential-envelope
+// migration fact to the verified SQLite backup that rollback would restore.
+// It never decrypts credentials and fails closed on incomplete migration
+// evidence or a missing rollback compatibility floor.
+func (e *Executor) verifyBackupCredentialCompatibility(ctx context.Context, copied, target, floorVersion string) error {
+	readState := e.readBackupMigration
+	if readState == nil {
+		readState = control.ReadCredentialMigrationState
+	}
+	state, err := readState(ctx, copied)
+	if err != nil {
+		return err
+	}
+	if !state.Completed && strings.TrimSpace(state.MinCompatibleVersion) == "" {
+		return nil
+	}
+	if err := control.ValidateCredentialMigrationState(state); err != nil {
+		return err
+	}
+	// Pass the verified SQLite backup path (not the envelope format marker
+	// "secret-envelope-v2") so the compatibility check can read the migration
+	// record from the database it is about to restore.
+	if err := control.ValidateCredentialEnvelopeCompatibility(ctx, target, floorVersion, copied); err != nil {
+		return err
+	}
+	if strings.TrimSpace(floorVersion) == "" {
+		return fmt.Errorf("rollback target %s is incompatible with migrated credential envelope %s: updater compatibility floor is missing", target, state.MinCompatibleVersion)
 	}
 	return nil
+}
+
+func (e *Executor) verifyRestoredSQLiteArtifact(ctx context.Context, mount dataMount, image, containerName, expectedHash string) (control.BackupVerification, error) {
+	expected := ""
+	if strings.TrimSpace(expectedHash) != "" {
+		normalized, err := control.ValidateSHA256(expectedHash)
+		if err != nil {
+			return control.BackupVerification{}, fmt.Errorf("invalid backup hash: %w", err)
+		}
+		expected = normalized
+	}
+	if e.verifyRestoredSQLite != nil {
+		verification, err := e.verifyRestoredSQLite(ctx, mount, image, containerName, expected)
+		if err != nil {
+			return control.BackupVerification{}, err
+		}
+		if expected != "" && verification.SHA256 != expected {
+			return control.BackupVerification{}, fmt.Errorf("restored sqlite hash mismatch: got %s, want %s", verification.SHA256, expected)
+		}
+		return verification, nil
+	}
+	copied, cleanup, err := e.copyContainerFile(ctx, mount, image, containerName, "/data/qoder.db")
+	if err != nil {
+		return control.BackupVerification{}, fmt.Errorf("copy restored sqlite database: %w", err)
+	}
+	defer cleanup()
+	verification, err := control.VerifySQLiteBackup(ctx, copied)
+	if err != nil {
+		return control.BackupVerification{}, fmt.Errorf("verify restored sqlite database: %w", err)
+	}
+	if expected != "" && verification.SHA256 != expected {
+		return control.BackupVerification{}, fmt.Errorf("restored sqlite hash mismatch: got %s, want %s", verification.SHA256, expected)
+	}
+	return verification, nil
+}
+
+func (e *Executor) copyContainerFile(ctx context.Context, mount dataMount, image, containerName, containerPath string) (string, func(), error) {
+	if e.copyFromContainerFile != nil {
+		return e.copyFromContainerFile(ctx, mount, image, containerName, containerPath)
+	}
+	directory, err := os.MkdirTemp("", "cli2api-updater-verify-*")
+	if err != nil {
+		return "", func() {}, err
+	}
+	cleanup := func() { _ = os.RemoveAll(directory) }
+	destination := filepath.Join(directory, "artifact.db")
+	if _, err := e.runner.Run(ctx, "docker", "cp", containerName+":"+containerPath, destination); err != nil {
+		tempName := fmt.Sprintf("cli2api-verify-%d", time.Now().UnixNano())
+		if _, createErr := e.runner.Run(ctx, "docker", "create", "--name", tempName, "-v", dockerMountArg(mount), "--entrypoint", "/bin/true", image); createErr != nil {
+			cleanup()
+			return "", func() {}, fmt.Errorf("docker cp failed (%v) and temp container create failed: %w", err, createErr)
+		}
+		_, copyErr := e.runner.Run(ctx, "docker", "cp", tempName+":"+containerPath, destination)
+		_, _ = e.runner.Run(ctx, "docker", "rm", "-f", tempName)
+		if copyErr != nil {
+			cleanup()
+			return "", func() {}, copyErr
+		}
+	}
+	return destination, cleanup, nil
+}
+
+func networksFromInspect(container containerInspect) map[string][]string {
+	if len(container.NetworkSettings.Networks) == 0 {
+		return nil
+	}
+	networks := make(map[string][]string, len(container.NetworkSettings.Networks))
+	for name, network := range container.NetworkSettings.Networks {
+		networks[name] = append([]string(nil), network.Aliases...)
+	}
+	return networks
+}
+func rollbackFailed(cause, rollbackErr error) error {
+	return fmt.Errorf("update failed: %v; rollback failed: %w", cause, rollbackErr)
 }
 
 func (e *Executor) restoreSQLite(ctx context.Context, mount dataMount, image, backupPath string) error {

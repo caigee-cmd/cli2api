@@ -64,6 +64,18 @@ func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 			models = control.PrefixModelEntries(models)
 		}
 	}
+	for _, entry := range models {
+		caps := h.advertisedModelCapabilities(entry)
+		for key, value := range caps {
+			entry[key] = value
+		}
+		for _, key := range []string{"supports_embeddings", "supports_gemini", "supports_audio", "supports_video"} {
+			if _, ok := caps[key]; !ok {
+				delete(entry, key)
+			}
+		}
+	}
+
 	body := map[string]any{
 		"object": "list",
 		"data":   models,

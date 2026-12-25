@@ -90,8 +90,32 @@ func validateNativeResponsesFields(fields map[string]json.RawMessage) (string, b
 			return "", false, errors.New("stream must be a boolean")
 		}
 	}
-	if previous, _ := rawJSONString(fields["previous_response_id"]); strings.TrimSpace(previous) != "" || !emptyJSON(fields["conversation"]) {
-		return "", false, errors.New("previous_response_id and conversation are not supported; send the complete conversation in input")
+	if value, present := fields["previous_response_id"]; present && !isJSONNull(value) {
+		previous, ok := rawJSONString(value)
+		if !ok {
+			return "", false, errors.New("previous_response_id must be a string")
+		}
+		if strings.TrimSpace(previous) == "" {
+			return "", false, errors.New("previous_response_id must not be empty")
+		}
+	}
+	if value, present := fields["conversation"]; present && !isJSONNull(value) {
+		switch jsonKind(value) {
+		case '"':
+			if id, _ := rawJSONString(value); strings.TrimSpace(id) == "" {
+				return "", false, errors.New("conversation must not be empty")
+			}
+		case '{':
+			var conversation map[string]json.RawMessage
+			if json.Unmarshal(value, &conversation) != nil {
+				return "", false, errors.New("conversation must be an object with an id")
+			}
+			if id, ok := rawJSONString(conversation["id"]); !ok || strings.TrimSpace(id) == "" {
+				return "", false, errors.New("conversation.id required")
+			}
+		default:
+			return "", false, errors.New("conversation must be a string or object")
+		}
 	}
 	switch jsonKind(fields["input"]) {
 	case '"':
@@ -236,6 +260,42 @@ func (r *NativeResponsesRequest) Model() string { return r.model }
 // Stream is the client's requested output mode, independent of how the
 // upstream transports the response.
 func (r *NativeResponsesRequest) Stream() bool { return r.stream }
+
+// PreviousResponseID returns the client-supplied previous response id. The
+// gateway resolves it against the encrypted response-state store before the
+// request reaches an upstream; an unresolved value must not be forwarded.
+func (r *NativeResponsesRequest) PreviousResponseID() string {
+	if r == nil {
+		return ""
+	}
+	value, _ := rawJSONString(r.fields["previous_response_id"])
+	return strings.TrimSpace(value)
+}
+
+// ConversationID returns the conversation/session id carried by the Responses
+// `conversation` member. Both a bare string and {"id":"..."} are accepted.
+func (r *NativeResponsesRequest) ConversationID() string {
+	if r == nil {
+		return ""
+	}
+	raw := r.fields["conversation"]
+	if text, ok := rawJSONString(raw); ok {
+		return strings.TrimSpace(text)
+	}
+	var conversation struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &conversation) == nil {
+		return strings.TrimSpace(conversation.ID)
+	}
+	return ""
+}
+
+// HasServerState reports whether the request references gateway-managed
+// response or conversation state.
+func (r *NativeResponsesRequest) HasServerState() bool {
+	return r != nil && (r.PreviousResponseID() != "" || r.ConversationID() != "")
+}
 
 // Fields returns a private copy of the top-level members for one attempt. The
 // map and every value slice are fresh, so the caller may rewrite them freely.

@@ -20,12 +20,14 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/config"
 	appconsole "github.com/caigee-cmd/cli2api/internal/console"
 	appsvc "github.com/caigee-cmd/cli2api/internal/control"
+	"github.com/caigee-cmd/cli2api/internal/core/admission"
 	coreregistry "github.com/caigee-cmd/cli2api/internal/core/registry"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	apigateway "github.com/caigee-cmd/cli2api/internal/gateway"
 	applogs "github.com/caigee-cmd/cli2api/internal/logs"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	accountruntime "github.com/caigee-cmd/cli2api/internal/runtime"
+	"github.com/caigee-cmd/cli2api/internal/secrets"
 	httpserver "github.com/caigee-cmd/cli2api/internal/server"
 	sqlstore "github.com/caigee-cmd/cli2api/internal/store"
 	appupdate "github.com/caigee-cmd/cli2api/internal/update"
@@ -52,7 +54,9 @@ type App struct {
 	initialRefreshWG       sync.WaitGroup
 	SettingsMu             sync.Mutex
 	CrossProviderModelPool atomic.Bool
+	Admission              *admission.Controller
 	Gateway                *apigateway.Handler
+	responseStates         apigateway.ResponseStateStore
 	Console                *appconsole.Handler
 	Update                 *appupdate.Coordinator
 	idleSelfTest           *idleSelfTest
@@ -61,19 +65,93 @@ type App struct {
 	store *sqlstore.Store
 }
 
+// New opens the historical store-only assembly. It exists for tests and the
+// internal/api compatibility facade; production startup must use Open so the
+// external master key and fail-closed migrations are always enforced.
 func New(cfg config.Config) *App {
-	dataDir := cfg.DataDir
-	if dataDir == "" {
-		dataDir = filepath.Join(cfg.QoderHome, ".proxy-data")
-	}
+	dataDir := resolveDataDir(cfg)
 	cfg.DataDir = dataDir
 	store, err := sqlstore.OpenStore(filepath.Join(dataDir, "qoder.db"))
 	if err != nil {
 		panic(err)
 	}
+	a, err := buildApp(cfg, store, nil)
+	if err != nil {
+		_ = store.Close()
+		panic(err)
+	}
+	return a
+}
+
+// Open is the production constructor. It loads the operator-supplied master
+// key ring, opens SQLite through the secure store (including the verified
+// backup and legacy credential migration), injects the external API-key codec,
+// and returns any initialization error instead of panicking. A missing or bad
+// key, failed migration, or failed component startup fails closed.
+func Open(cfg config.Config) (*App, error) {
+	dataDir := resolveDataDir(cfg)
+	cfg.DataDir = dataDir
+	keyring, err := secrets.Load(cfg.MasterKeyFile, cfg.MasterKeyID, cfg.MasterKeyRotationFiles)
+	if err != nil {
+		return nil, fmt.Errorf("load external master key: %w", err)
+	}
+	store, err := sqlstore.OpenStoreWithSecrets(context.Background(), filepath.Join(dataDir, "qoder.db"), keyring, filepath.Join(dataDir, "backups"))
+	if err != nil {
+		return nil, fmt.Errorf("open secure sqlite store: %w", err)
+	}
+	a, err := buildApp(cfg, store, keyring)
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	return a, nil
+}
+
+func resolveDataDir(cfg config.Config) string {
+	dataDir := cfg.DataDir
+	if dataDir == "" {
+		dataDir = filepath.Join(cfg.QoderHome, ".proxy-data")
+	}
+	return dataDir
+}
+
+// storeAPIKeyCodec adapts the store's purpose-bound API-key envelope to the
+// control-facing codec interface. It never falls back to the historical
+// in-database key even when the store was opened without an external keyring.
+type storeAPIKeyCodec struct{ store *sqlstore.Store }
+
+func (c storeAPIKeyCodec) SealAPIKey(plaintext string) (string, error) {
+	if c.store == nil {
+		return "", fmt.Errorf("api key codec store unavailable")
+	}
+	return c.store.SealAPIKeySecret(plaintext)
+}
+
+func (c storeAPIKeyCodec) OpenAPIKey(ciphertext string) (string, error) {
+	if c.store == nil {
+		return "", fmt.Errorf("api key codec store unavailable")
+	}
+	return c.store.OpenAPIKeySecret(ciphertext)
+}
+
+func buildApp(cfg config.Config, store *sqlstore.Store, keyring *secrets.Keyring) (*App, error) {
+	if store == nil {
+		return nil, fmt.Errorf("sqlite store required")
+	}
+	var manager *accountruntime.Manager
+	var recorder *applogs.RequestRecorder
+	fail := func(err error) (*App, error) {
+		if recorder != nil {
+			recorder.Close()
+		}
+		if manager != nil {
+			_ = manager.Close()
+		}
+		return nil, err
+	}
 	proxyAPIKey, initialized, err := EnsureProxyAPIKey(context.Background(), store, cfg.ProxyAPIKey)
 	if err != nil {
-		panic(err)
+		return fail(fmt.Errorf("initialize console api key: %w", err))
 	}
 	// Publish the console key where the operator can retrieve it without the
 	// secret ever reaching the log. Printing the key in full is unsafe (logs
@@ -84,32 +162,32 @@ func New(cfg config.Config) *App {
 	publishConsoleKey(cfg.DataDir, proxyAPIKey, initialized)
 	proxyURL, err := EnsureProxyURL(context.Background(), store, cfg.ProxyURL)
 	if err != nil {
-		panic(err)
+		return fail(fmt.Errorf("initialize proxy URL: %w", err))
 	}
 	crossProviderModelPool, err := EnsureCrossProviderModelPool(context.Background(), store)
 	if err != nil {
-		panic(err)
+		return fail(fmt.Errorf("initialize cross-provider model pool: %w", err))
 	}
 	routingStrategy, err := EnsureRoutingStrategy(context.Background(), store)
 	if err != nil {
-		panic(err)
+		return fail(fmt.Errorf("initialize routing strategy: %w", err))
 	}
 	if _, err := appsvc.MigrateAggregationStrategies(context.Background(), store); err != nil {
-		panic(err)
+		return fail(fmt.Errorf("migrate aggregation strategies: %w", err))
 	}
 	aggregationStrategyOverride, err := EnsureAggregationStrategyOverride(context.Background(), store)
 	if err != nil {
-		panic(err)
+		return fail(fmt.Errorf("initialize aggregation strategy override: %w", err))
 	}
 	if _, err := EnsureWorkBuddyCheckinTime(context.Background(), store); err != nil {
-		panic(err)
+		return fail(fmt.Errorf("initialize WorkBuddy check-in time: %w", err))
 	}
 	if _, err := EnsureCheckinDisabledAccounts(context.Background(), store); err != nil {
-		panic(err)
+		return fail(fmt.Errorf("initialize disabled check-in accounts: %w", err))
 	}
 	reliabilitySettings, err := EnsureReliabilitySettings(context.Background(), store)
 	if err != nil {
-		panic(err)
+		return fail(fmt.Errorf("initialize reliability settings: %w", err))
 	}
 	cfg.ProxyAPIKey = proxyAPIKey
 	runtimeDir := cfg.RuntimeDir
@@ -134,7 +212,7 @@ func New(cfg config.Config) *App {
 	} else if reconciled > 0 {
 		log.Printf("reconciled %d abandoned request log(s) from previous process", reconciled)
 	}
-	manager := accountruntime.NewManager(accountruntime.ManagerConfig{
+	manager = accountruntime.NewManager(accountruntime.ManagerConfig{
 		DataDir: runtimeDir, BasePort: cfg.WorkerBasePort, NodeBinary: cfg.NodeBinary,
 		DaemonPath: cfg.WorkerDaemonPath, QoderCLIPath: cfg.QoderCLIPath, QoderCNCLIPath: cfg.QoderCNCLIPath,
 		TemplatePath: cfg.PlainTemplatePath, ProxyAPIKey: proxyAPIKey, ProxyURL: proxyURL,
@@ -150,7 +228,7 @@ func New(cfg config.Config) *App {
 		log.Printf("[provider-settings] reconcile account proxies: %v", err)
 	}
 	if err := manager.Start(context.Background()); err != nil {
-		panic(err)
+		return fail(fmt.Errorf("start account manager: %w", err))
 	}
 	pool := manager.Pool()
 	pool.SetRoutingStrategy(routingStrategy)
@@ -161,7 +239,7 @@ func New(cfg config.Config) *App {
 	// seams before any chat request. CLI2API_ENGINE is a ModeV2 no-op.
 	specReg := coreregistry.New()
 	if err := adapters.LoadBuiltins(specReg); err != nil {
-		panic(err)
+		return fail(fmt.Errorf("load provider builtins: %w", err))
 	}
 	regionOf := func(ctx context.Context, accountID string) (string, error) {
 		account, err := store.Get(ctx, accountID)
@@ -180,16 +258,39 @@ func New(cfg config.Config) *App {
 	providerReg := built.Registry
 	manager.SetProviders(providerReg)
 	manager.SetWorkBuddy(built.WorkBuddy)
-	recorder := applogs.NewRequestRecorder(store)
+	recorder = applogs.NewRequestRecorder(store)
 	stopLogs := make(chan struct{})
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer func() {
+		// Until ownership of bgCancel is transferred to the returned App (at
+		// the end of buildApp), any failure path must cancel the background
+		// context instead of leaking it.
+		if bgCancel != nil {
+			bgCancel()
+		}
+	}()
 	checker := appupdate.NewChecker(buildinfo.Version, appupdate.NewGitHubReleaseSource("caigee-cmd/cli2api", cfg.UpdateGitHubToken), buildinfo.Commit, buildinfo.BuildTime)
 	var agent appupdate.Agent = appupdate.NewUnixAgentClient(cfg.UpdateSocketPath)
 	if strings.TrimSpace(cfg.UpdateAgentURL) != "" {
 		agent = appupdate.NewHTTPAgentClient(cfg.UpdateAgentURL, cfg.UpdateAgentToken)
 	}
+	// Account capacity remains owned by the executor Pool, but admission owns
+	// the attempt-time provider+account lease through this callback adapter.
+	// Executor detects the adapter and avoids a second Pool.Acquire.
+	accountAdmission := admission.NewAccountCallbacks(pool.Acquire, pool.Release)
+	admissionController, err := admission.New(admission.Config{
+		GlobalMaxInFlight:   cfg.AdmissionGlobalMaxInFlight,
+		APIKeyMaxInFlight:   cfg.AdmissionAPIKeyMaxInFlight,
+		ProviderMaxInFlight: cfg.AdmissionProviderMaxInFlight,
+		MemoryBudgetBytes:   cfg.AdmissionMemoryBudgetBytes,
+		RetryAfter:          cfg.AdmissionRetryAfter,
+	}, accountAdmission)
+	if err != nil {
+		return fail(fmt.Errorf("initialize admission controller: %w", err))
+	}
 	chatExecutor := executor.NewChatExecutor(pool, proxyAPIKey)
 	chatExecutor.MaxAttempts = cfg.MaxRetryAccounts
+	chatExecutor.Admission = admissionController
 	chatExecutor.Providers = providerReg
 	chatExecutor.OnAttempt = recorder.Attempt
 	chatExecutor.OnInFlightAcquire = recorder.BindAccount
@@ -202,20 +303,25 @@ func New(cfg config.Config) *App {
 	// The pointer is shared with the value copies the gateway and console hold.
 	chatExecutor.Reliability = &executor.ReliabilityState{}
 	chatExecutor.ApplyReliabilitySettings(reliabilitySettings)
+	var responseStates apigateway.ResponseStateStore
+	if keyring != nil {
+		responseStates = gatewayResponseStateStore{store: store}
+	}
 	a := &App{
-		Cfg:          cfg,
-		Auth:         auth.NewVerifier(proxyAPIKey, store),
-		Executor:     chatExecutor,
-		Pool:         pool,
-		Manager:      manager,
-		Control:      appsvc.New(manager),
-		Providers:    providerReg,
-		SpecRegistry: specReg,
-		Recorder:     recorder,
-		Ring:         ring,
-		stopLogs:     stopLogs,
-		bgCancel:     bgCancel,
-		store:        store,
+		Cfg:            cfg,
+		responseStates: responseStates,
+		Auth:           auth.NewVerifier(proxyAPIKey, store),
+		Executor:       chatExecutor,
+		Pool:           pool,
+		Manager:        manager,
+		Control:        buildControl(manager, store, keyring),
+		Providers:      providerReg,
+		SpecRegistry:   specReg,
+		Recorder:       recorder,
+		Ring:           ring,
+		stopLogs:       stopLogs,
+		bgCancel:       bgCancel,
+		store:          store,
 	}
 	a.CrossProviderModelPool.Store(crossProviderModelPool)
 	a.Control.Catalog = appsvc.NewCatalog(a.accountCatalogSnapshot, a.refreshCatalogL0, a.Pool.CatalogGeneration)
@@ -236,7 +342,7 @@ func New(cfg config.Config) *App {
 		// inside RefreshAll and surfaced through account health.
 		_ = manager.RefreshAll(bgCtx, false)
 	})
-	a.goBackground(func() { recorder.PurgeLoop(stopLogs, time.Hour) })
+	a.goBackground(func() { recorder.MaintenanceLoop(stopLogs, time.Hour) })
 	a.goBackground(func() { manager.RunMaintenanceLoop(stopLogs) })
 	// Fill L0 from upstream using the current catalog client identity. This is
 	// an automatic startup fill: it coalesces with RefreshAll and respects the
@@ -261,7 +367,19 @@ func New(cfg config.Config) *App {
 	a.Console = a.newConsole()
 	a.Console.Update = a.Update
 	a.HTTP = a.newHTTP()
-	return a
+	if keyring != nil && a.Control != nil && a.Control.Accounts != nil {
+		a.Control.Accounts.Exporter = appsvc.CredentialExportCodec{Ring: keyring}
+	}
+	bgCancel = nil
+	return a, nil
+}
+
+func buildControl(manager *accountruntime.Manager, store *sqlstore.Store, keyring *secrets.Keyring) *appsvc.Services {
+	if keyring == nil {
+		return appsvc.New(manager)
+	}
+	keys := appsvc.NewKeysWithCodec(store, storeAPIKeyCodec{store: store})
+	return appsvc.NewWithKeys(manager, keys)
 }
 
 func (a *App) Close() error {
@@ -359,6 +477,9 @@ func (a *App) RebuildHTTP() {
 		a.Gateway.Pool = a.Pool
 		a.Gateway.Recorder = a.Recorder
 		a.Gateway.CrossProviderPool = &a.CrossProviderModelPool
+		a.Gateway.Admission = a.Admission
+		a.Gateway.ResponseStates = a.responseStates
+		a.Gateway.ResponseStateTTL = defaultGatewayResponseStateTTL
 		if a.Control != nil {
 			a.Gateway.ModelContexts = a.Control.Settings
 		}

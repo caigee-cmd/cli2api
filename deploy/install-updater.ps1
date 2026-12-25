@@ -90,6 +90,34 @@ function Apply-RepositorySource {
     }
 }
 
+function Ensure-MasterKey {
+    $KeyPath = $env:CLI2API_MASTER_KEY_HOST_PATH
+    if ([string]::IsNullOrWhiteSpace($KeyPath)) { $KeyPath = Read-EnvValue $EnvFile "CLI2API_MASTER_KEY_HOST_PATH" }
+    if ([string]::IsNullOrWhiteSpace($KeyPath)) {
+        $KeyPath = Join-Path $env:USERPROFILE ".cli2api\master.key"
+    }
+    $KeyId = $env:CLI2API_MASTER_KEY_ID
+    if ([string]::IsNullOrWhiteSpace($KeyId)) { $KeyId = Read-EnvValue $EnvFile "CLI2API_MASTER_KEY_ID" }
+    if ([string]::IsNullOrWhiteSpace($KeyId)) { $KeyId = "active" }
+    $KeyFile = $env:CLI2API_MASTER_KEY_FILE
+    if ([string]::IsNullOrWhiteSpace($KeyFile)) { $KeyFile = Read-EnvValue $EnvFile "CLI2API_MASTER_KEY_FILE" }
+    if ([string]::IsNullOrWhiteSpace($KeyFile)) {
+        $KeyFile = "/run/secrets/cli2api_master_key"
+        Set-EnvValue $EnvFile "CLI2API_MASTER_KEY_FILE" $KeyFile
+    }
+    if (-not (Test-Path $KeyPath)) {
+        $KeyDir = Split-Path -Parent $KeyPath
+        New-Item -ItemType Directory -Force -Path $KeyDir | Out-Null
+        $Bytes = New-Object byte[] 32
+        $Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $Rng.GetBytes($Bytes) } finally { $Rng.Dispose() }
+        [System.IO.File]::WriteAllText($KeyPath, [Convert]::ToHexString($Bytes), (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "Created a new 32-byte master key at $KeyPath. Back it up securely; losing it makes stored credentials unrecoverable."
+    }
+    Set-EnvValue $EnvFile "CLI2API_MASTER_KEY_HOST_PATH" $KeyPath
+    Set-EnvValue $EnvFile "CLI2API_MASTER_KEY_ID" $KeyId
+}
+
 function Set-EnvValue {
     param([string]$Path, [string]$Key, [string]$Value)
 
@@ -278,6 +306,7 @@ if (Test-Path $EnvFile) {
 if (-not (Test-Path $EnvFile)) {
     Copy-Item $EnvExample $EnvFile
 }
+Ensure-MasterKey
 Apply-RepositorySource
 New-Item -ItemType Directory -Force -Path $InstallDir, $SocketPlaceholder | Out-Null
 
@@ -304,6 +333,15 @@ if (-not (Install-ReleasedUpdater $CandidateBinary)) {
     } finally {
         Pop-Location
     }
+}
+
+$PreflightOutput = & $CandidateBinary --preflight `
+    --compose-file $ComposeFile `
+    --env-file $EnvFile `
+    --container $ContainerName `
+    --listen $ListenAddress 2>&1
+if ($LASTEXITCODE -ne 0) {
+    throw "Host safety preflight failed:`n$($PreflightOutput -join [Environment]::NewLine)"
 }
 
 $ExistingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue

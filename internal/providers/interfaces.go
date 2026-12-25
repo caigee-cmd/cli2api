@@ -304,7 +304,11 @@ type QuotaInfo struct {
 	Unit                string
 	Exceeded            bool
 	FetchedAt           string
-	Windows             []QuotaWindow
+	// RemainingReported marks that the upstream explicitly supplied a
+	// remaining balance, including an explicit zero. False means remaining is
+	// unknown rather than zero.
+	RemainingReported bool
+	Windows           []QuotaWindow
 	// ProviderID identifies which adapter produced this info. Callers use it
 	// to gate provider-specific fields (e.g. package expiry) instead of
 	// trusting that every adapter populates them.
@@ -485,6 +489,17 @@ type Adapter struct {
 	// capability. When set, /v1/messages with stream=false returns the upstream
 	// Anthropic message JSON instead of rebuilding it from ChatOutcome.
 	NativeAnthropicNonStream NativeAnthropicNonStreamer
+	// Embeddings is the optional provider-neutral embeddings capability. A nil
+	// slot means the adapter does not support /v1/embeddings; callers must not
+	// infer support from Chat or from a model catalog entry.
+	Embeddings EmbeddingsProvider
+	// Gemini is the optional provider-neutral Gemini generateContent capability.
+	// A nil slot means the adapter does not support Gemini routes.
+	Gemini GeminiProvider
+	// DeclaredCapabilities is used only for unregistered adapters (tests or
+	// custom extensions). Registered adapters derive feature flags from their
+	// ProviderDescriptor; protocol bits are always constrained by real slots.
+	DeclaredCapabilities CapabilityMatrix
 }
 
 // Dialect returns the upstream wire, defaulting to private when unset.
@@ -564,15 +579,11 @@ func (a Adapter) IsProprietaryRebuild() bool {
 }
 
 func (a Adapter) Supports(capability string) bool {
-	switch capability {
+	switch normalizeCapabilityName(capability) {
 	case "credential":
 		return a.Credential != nil
 	case "login":
 		return a.Login != nil
-	case "chat":
-		return a.Chat != nil
-	case "models":
-		return a.Models != nil
 	case "classifier":
 		return a.Classifier != nil
 	case "import_export":
@@ -597,6 +608,20 @@ func (a Adapter) Supports(capability string) bool {
 		return a.NativeAnthropic != nil
 	case "native_anthropic_non_stream":
 		return a.NativeAnthropicNonStream != nil
+	case "chat", "chat_completions", "chat_completion",
+		"messages", "message", "anthropic", "anthropic_messages",
+		"responses", "response", "openai_responses",
+		"embeddings", "embedding",
+		"gemini", "gemini_generate_content", "gemini_stream_generate_content",
+		"generate_content", "stream_generate_content",
+		"audio", "audio_input", "audio_output",
+		"video", "video_input", "video_output",
+		"stream", "streaming",
+		"models", "model", "model_catalog",
+		"tools", "tool", "reasoning", "reason",
+		"multimodal", "image", "images", "vision",
+		"usage", "token_usage":
+		return a.CapabilityMatrix().Supports(capability)
 	default:
 		return false
 	}

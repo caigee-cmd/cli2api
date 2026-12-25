@@ -86,6 +86,7 @@ func TestBuiltinSpecRuntimeParity(t *testing.T) {
 		}
 		t.Run(id, func(t *testing.T) {
 			checkSpecDescriptor(t, spec, descriptor)
+			checkSpecCapabilityMatrix(t, spec, descriptor, adapter)
 			checkSpecAdapter(t, spec, adapter)
 		})
 	}
@@ -145,6 +146,20 @@ func checkSpecDescriptor(t *testing.T, spec providerspec.Spec, d providers.Provi
 	}
 }
 
+func checkSpecCapabilityMatrix(t *testing.T, spec providerspec.Spec, d providers.ProviderDescriptor, adapter providers.Adapter) {
+	t.Helper()
+	want := d.CapabilityMatrix()
+	got := adapter.CapabilityMatrix()
+	if !got.Equal(want) {
+		t.Errorf("capability matrix adapter=%+v descriptor=%+v", got, want)
+	}
+	if spec.Capabilities.Embeddings != want.Embeddings || spec.Capabilities.Gemini != want.Gemini || spec.Capabilities.Audio != want.Audio || spec.Capabilities.Video != want.Video {
+		t.Errorf("spec protocol/media capabilities=%+v matrix=%+v", spec.Capabilities, want)
+	}
+	if want.Embeddings || want.Gemini || want.Audio || want.Video {
+		t.Errorf("production provider claims unimplemented capability: %+v", want)
+	}
+}
 func checkSpecAdapter(t *testing.T, spec providerspec.Spec, adapter providers.Adapter) {
 	t.Helper()
 	wantDialect := runtimeDialectToSpec(adapter.Dialect())

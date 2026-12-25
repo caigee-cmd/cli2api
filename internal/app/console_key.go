@@ -5,20 +5,24 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
-// consoleKeyFileName is where the live console key is published next to the
-// SQLite database.
+// consoleKeyFileName is where the first-start bootstrap console key is written
+// next to the SQLite database, with 0600 permissions on Unix.
 const consoleKeyFileName = "admin-key.txt"
 
-// publishConsoleKey writes the current console key to <dataDir>/admin-key.txt so
-// an operator can retrieve it without the secret appearing in the log. It never
-// logs the key itself, only the path and whether the file changed.
-//
-// The file is created 0600 in the data directory, which already holds the same
-// value inside SQLite, so it does not widen the trust boundary. It is rewritten
-// when the stored key differs, so a key rotated from the console stays
-// retrievable after the next start.
+// consoleBootstrapWindow bounds how long a first-start plaintext sidecar stays
+// available. The operator reads it once, then the key lives only in SQLite and
+// the console rotation response.
+const consoleBootstrapWindow = 5 * time.Minute
+
+var consoleNow = time.Now
+
+// publishConsoleKey writes the console key only on first creation and removes
+// the sidecar after a short bootstrap window, or immediately on rotation. It
+// never leaves a permanently retrievable plaintext copy in the data directory.
+// The key is never logged, only the path and whether it was created.
 func publishConsoleKey(dataDir, key string, initialized bool) {
 	key = strings.TrimSpace(key)
 	if key == "" {
@@ -29,7 +33,31 @@ func publishConsoleKey(dataDir, key string, initialized bool) {
 		return
 	}
 	path := filepath.Join(dir, consoleKeyFileName)
-	if existing, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(existing)) == key {
+	if existing, err := os.ReadFile(path); err == nil {
+		trimmed := strings.TrimSpace(string(existing))
+		if trimmed == key {
+			// Let the operator read it once within the bootstrap window, then
+			// retire the sidecar. Subsequent boots do not rewrite it.
+			if info, statErr := os.Stat(path); statErr == nil {
+				age := consoleNow().Sub(info.ModTime())
+				// A future mtime (clock skew, archive extraction, or tampering)
+				// must never extend the plaintext sidecar beyond the bootstrap
+				// window. Clock skew over one minute retires immediately.
+				if age < -time.Minute || age >= consoleBootstrapWindow {
+					_ = os.Remove(path)
+				}
+			}
+			return
+		}
+		if trimmed != key {
+			// Rotation or a stale sidecar: never leave the old key on disk.
+			_ = os.Remove(path)
+		}
+		if !initialized {
+			return
+		}
+	}
+	if !initialized {
 		return
 	}
 	if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
@@ -41,9 +69,18 @@ func publishConsoleKey(dataDir, key string, initialized bool) {
 		// support chmod, so this must not hide the successful write.
 		_ = err
 	}
-	if initialized {
-		log.Printf("[security] generated the console key; read it from %s (never logged)", path)
+	log.Printf("[security] generated the console key; read it from %s within %s (never logged)", path, consoleBootstrapWindow)
+}
+
+// retireConsoleKeyFile removes the first-start sidecar after a successful
+// rotation. It is safe to call when the file does not exist.
+func retireConsoleKeyFile(dataDir string) {
+	dir := strings.TrimSpace(dataDir)
+	if dir == "" {
 		return
 	}
-	log.Printf("[security] published the current console key to %s (never logged)", path)
+	path := filepath.Join(dir, consoleKeyFileName)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		log.Printf("[security] could not remove console key bootstrap file %s: %v", path, err)
+	}
 }

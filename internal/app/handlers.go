@@ -45,8 +45,11 @@ func (a *App) newConsole() *appconsole.Handler {
 		}
 	}
 	h := &appconsole.Handler{
-		System:            &control.System{Settings: settings, Accounts: accounts, Pool: a.Pool, Executor: &a.Executor, CrossProviderPool: &a.CrossProviderModelPool, Mu: &a.SettingsMu},
-		KeyRotation:       &control.KeyRotation{Keys: keys, Accounts: accounts, Mu: &a.SettingsMu, Generate: control.GenerateAPIKey, Publish: a.Auth.SetConsoleKey},
+		System: &control.System{Settings: settings, Accounts: accounts, Pool: a.Pool, Executor: &a.Executor, CrossProviderPool: &a.CrossProviderModelPool, Mu: &a.SettingsMu},
+		KeyRotation: &control.KeyRotation{Keys: keys, Accounts: accounts, Mu: &a.SettingsMu, Generate: control.GenerateAPIKey, Publish: func(secret string) {
+			a.Auth.SetConsoleKey(secret)
+			retireConsoleKeyFile(a.Cfg.DataDir)
+		}},
 		Control:           a.Control,
 		Cfg:               &a.Cfg,
 		Executor:          &a.Executor,

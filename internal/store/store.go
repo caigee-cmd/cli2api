@@ -17,10 +17,14 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/proxy"
+	"github.com/caigee-cmd/cli2api/internal/secrets"
 	_ "modernc.org/sqlite"
 )
 
 type Store struct {
+	// path is the on-disk SQLite path. It is used by the verified secret
+	// migration restore path; :memory: stores leave it empty.
+	path string
 	// db is the single writer pool. Keeping it at one connection serializes
 	// write transactions at database/sql instead of relying on SQLITE_BUSY.
 	db *sql.DB
@@ -37,6 +41,12 @@ type Store struct {
 	// SaveProviderPolicy so two concurrent console saves for different
 	// provider regions cannot overwrite each other's policy entry.
 	providerPolicySave sync.Mutex
+	// secrets is the optional external master-key ring. A nil ring preserves
+	// the legacy plaintext behavior used by tests and tools that open a store
+	// directly; production startup installs it through OpenStoreWithSecrets.
+	secrets          *secrets.Keyring
+	schemaBackupDir  string
+	lastSchemaBackup sqliteBackupEvidence
 }
 
 // sqliteDSN turns a database path into the driver DSN.
@@ -82,6 +92,14 @@ func sqliteReadDSN(path string) string {
 }
 
 func OpenStore(path string) (*Store, error) {
+	return openStore(path, nil)
+}
+
+// openStore opens SQLite with the optional external keyring already installed
+// before schema migrations run. Production startup must pass a non-nil keyring
+// so a legacy database upgrade never writes an unencrypted pre-migration
+// SQLite snapshot into <data>/backups.
+func openStore(path string, keyring *secrets.Keyring) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("sqlite path required")
 	}
@@ -97,8 +115,8 @@ func OpenStore(path string) (*Store, error) {
 	// foreign_keys and busy_timeout are applied per connection from sqliteDSN
 	// at open time; do not rely on a one-shot Exec here, which would only cover
 	// whichever pooled connection it happened to run on.
-	store := &Store{db: db}
-	if err := store.migrate(context.Background()); err != nil {
+	store := &Store{db: db, path: path, secrets: keyring}
+	if err := store.runMigrationsWithBackup(context.Background()); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -123,6 +141,7 @@ func (s *Store) Close() error {
 	if s == nil {
 		return nil
 	}
+	forgetResponseStateConfig(s)
 	var errs []error
 	if s.readDB != nil && s.readDB != s.db {
 		if err := s.readDB.Close(); err != nil {
@@ -195,10 +214,6 @@ func (s *Store) ReplaceDB(db *sql.DB) {
 	s.readDB = nil
 	s.db = db
 	s.invalidateProviderPolicyCache()
-}
-
-func (s *Store) migrate(ctx context.Context) error {
-	return s.runMigrations(ctx)
 }
 
 func validateAccountProxy(providerID, region, raw string) error {
@@ -971,7 +986,11 @@ func (s *Store) GetSecret(ctx context.Context, name string) (string, bool, error
 	if err != nil {
 		return "", false, fmt.Errorf("get secret: %w", err)
 	}
-	return value, true, nil
+	plaintext, err := s.openSecretString(appSecretPurpose(name), value)
+	if err != nil {
+		return "", false, fmt.Errorf("decrypt secret %q: %w", name, err)
+	}
+	return plaintext, true, nil
 }
 
 func (s *Store) SetSecret(ctx context.Context, name, value string) error {
@@ -983,11 +1002,15 @@ func (s *Store) SetSecret(ctx context.Context, name, value string) error {
 	if value == "" {
 		return fmt.Errorf("secret value required")
 	}
+	sealed, err := s.sealSecretString(appSecretPurpose(name), value)
+	if err != nil {
+		return fmt.Errorf("encrypt secret %q: %w", name, err)
+	}
 	now := formatTime(time.Now().UTC())
-	_, err := s.db.ExecContext(ctx, `
+	_, err = s.db.ExecContext(ctx, `
 INSERT INTO app_secrets (name, value, created_at, updated_at) VALUES (?, ?, ?, ?)
 ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
-		name, value, now, now)
+		name, sealed, now, now)
 	if err != nil {
 		return fmt.Errorf("save secret: %w", err)
 	}
@@ -1007,11 +1030,15 @@ func (s *Store) SetSecretOrEmpty(ctx context.Context, name, value string) error 
 	if name == "" {
 		return fmt.Errorf("secret name required")
 	}
+	sealed, err := s.sealSecretString(appSecretPurpose(name), value)
+	if err != nil {
+		return fmt.Errorf("encrypt secret %q: %w", name, err)
+	}
 	now := formatTime(time.Now().UTC())
-	_, err := s.db.ExecContext(ctx, `
+	_, err = s.db.ExecContext(ctx, `
 INSERT INTO app_secrets (name, value, created_at, updated_at) VALUES (?, ?, ?, ?)
 ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
-		name, value, now, now)
+		name, sealed, now, now)
 	if err != nil {
 		return fmt.Errorf("save secret: %w", err)
 	}
@@ -1039,6 +1066,10 @@ func (s *Store) SaveCredential(ctx context.Context, accountID, authType string, 
 	if len(credential.UserBlob) == 0 || strings.TrimSpace(credential.MachineID) == "" {
 		return fmt.Errorf("native credential requires user blob and machine id")
 	}
+	sealedBlob, err := s.sealSecretBytes(accountCredentialPurpose(accountID), credential.UserBlob)
+	if err != nil {
+		return fmt.Errorf("encrypt credential for %q: %w", accountID, err)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1049,7 +1080,7 @@ func (s *Store) SaveCredential(ctx context.Context, accountID, authType string, 
 INSERT INTO account_credentials (account_id, user_blob, machine_id, updated_at)
 VALUES (?, ?, ?, ?)
 ON CONFLICT(account_id) DO UPDATE SET user_blob=excluded.user_blob, machine_id=excluded.machine_id, updated_at=excluded.updated_at`,
-		accountID, credential.UserBlob, strings.TrimSpace(credential.MachineID), now); err != nil {
+		accountID, sealedBlob, strings.TrimSpace(credential.MachineID), now); err != nil {
 		return fmt.Errorf("save credential: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE accounts SET auth_type = ?, updated_at = ? WHERE id = ?`, authType, now, accountID); err != nil {
@@ -1060,15 +1091,21 @@ ON CONFLICT(account_id) DO UPDATE SET user_blob=excluded.user_blob, machine_id=e
 
 func (s *Store) LoadCredential(ctx context.Context, accountID string) (accounts.NativeCredential, error) {
 	var credential accounts.NativeCredential
+	var sealedBlob []byte
 	err := s.db.QueryRowContext(ctx, `
 SELECT user_blob, machine_id FROM account_credentials WHERE account_id = ?`, accountID).
-		Scan(&credential.UserBlob, &credential.MachineID)
+		Scan(&sealedBlob, &credential.MachineID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return accounts.NativeCredential{}, accounts.ErrAccountNotFound
 	}
 	if err != nil {
 		return accounts.NativeCredential{}, fmt.Errorf("load credential: %w", err)
 	}
+	plaintext, err := s.openSecretBytes(accountCredentialPurpose(accountID), sealedBlob)
+	if err != nil {
+		return accounts.NativeCredential{}, fmt.Errorf("decrypt credential for %q: %w", accountID, err)
+	}
+	credential.UserBlob = plaintext
 	return credential, nil
 }
 
@@ -1083,12 +1120,16 @@ func (s *Store) SaveCredentialPayload(ctx context.Context, accountID, format str
 	if err := providers.ValidateCredentialFormat(account.Provider, format); err != nil {
 		return err
 	}
+	sealedPayload, err := s.sealSecretBytes(credentialPayloadPurpose(accountID, format), payload)
+	if err != nil {
+		return fmt.Errorf("encrypt credential payload for %q: %w", accountID, err)
+	}
 	now := formatTime(time.Now().UTC())
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO account_credential_payloads (account_id, format, payload, updated_at)
 VALUES (?, ?, ?, ?)
-ON CONFLICT(account_id) DO UPDATE SET format=excluded.format, payload=excluded.payload, updated_at=excluded.updated_at`,
-		accountID, format, payload, now)
+ON CONFLICT(account_id, format) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
+		accountID, format, sealedPayload, now)
 	if err != nil {
 		return fmt.Errorf("save credential payload: %w", err)
 	}
@@ -1113,19 +1154,60 @@ func (s *Store) SetCredentialAuthType(ctx context.Context, accountID, authType s
 	return nil
 }
 
+// LoadCredentialPayload returns the account's current credential payload.
+// The schema permits one payload per format, but this compatibility interface
+// has no format selector. Callers therefore receive the most recently updated
+// row, with format as a deterministic tie-breaker. A future caller that needs
+// to address a non-current format directly should use a format-specific loader.
 func (s *Store) LoadCredentialPayload(ctx context.Context, accountID string) (string, []byte, error) {
 	var format string
-	var payload []byte
+	var sealedPayload []byte
 	err := s.db.QueryRowContext(ctx, `
-SELECT format, payload FROM account_credential_payloads WHERE account_id = ?`, accountID).
-		Scan(&format, &payload)
+SELECT format, payload FROM account_credential_payloads
+WHERE account_id = ?
+ORDER BY updated_at DESC, format ASC
+LIMIT 1`, accountID).
+		Scan(&format, &sealedPayload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil, accounts.ErrAccountNotFound
 	}
 	if err != nil {
 		return "", nil, fmt.Errorf("load credential payload: %w", err)
 	}
+	payload, err := s.openSecretBytes(credentialPayloadPurpose(accountID, format), sealedPayload)
+	if err != nil {
+		return "", nil, fmt.Errorf("decrypt credential payload for %q: %w", accountID, err)
+	}
 	return format, payload, nil
+}
+
+// SealAPIKeySecret encrypts a console API-key secret with the store's
+// external keyring under the dedicated API-key purpose. A store opened without
+// a keyring keeps the legacy plaintext behavior for tests and tools; production
+// startup uses OpenStoreWithSecrets so this method never persists plaintext.
+func (s *Store) SealAPIKeySecret(plaintext string) (string, error) {
+	if s == nil {
+		return "", fmt.Errorf("sqlite store unavailable")
+	}
+	sealed, err := s.sealSecretString(secretPurposeAPIKey, plaintext)
+	if err != nil {
+		return "", fmt.Errorf("seal API key secret: %w", err)
+	}
+	return sealed, nil
+}
+
+// OpenAPIKeySecret decrypts a console API-key secret sealed by
+// SealAPIKeySecret. With a configured keyring it fails closed on plaintext,
+// corrupt ciphertext, or a key that does not match the envelope.
+func (s *Store) OpenAPIKeySecret(ciphertext string) (string, error) {
+	if s == nil {
+		return "", fmt.Errorf("sqlite store unavailable")
+	}
+	plaintext, err := s.openSecretString(secretPurposeAPIKey, ciphertext)
+	if err != nil {
+		return "", fmt.Errorf("open API key secret: %w", err)
+	}
+	return plaintext, nil
 }
 
 func (s *Store) SaveQuota(ctx context.Context, id string, quota *accounts.QuotaSnapshot) error {
@@ -1206,25 +1288,73 @@ func newCheckinRecordID() string {
 	return "checkin_" + hex.EncodeToString(raw)
 }
 
+// RecordCheckin keeps the legacy signature. It only writes last_checkin_at for
+// confirmed success (the historical callers' contract); every other status is
+// stored as a claim attempt without fabricating a claim timestamp.
 func (s *Store) RecordCheckin(ctx context.Context, id, status, msg string, at time.Time) error {
-	if at.IsZero() {
-		at = time.Now().UTC()
-	}
-	accountID := strings.TrimSpace(id)
 	status = strings.TrimSpace(status)
 	if status == "" {
 		status = "success"
 	}
-	message := strings.TrimSpace(msg)
+	return s.RecordCheckinWithContract(ctx, id, accounts.CheckinContractRecord{
+		Status:            status,
+		Message:           msg,
+		At:                at,
+		CanWriteClaimTime: status == "success",
+	})
+}
+
+// RecordCheckinWithContract persists one check-in claim with provider-neutral
+// contract evidence. Only a verified success/already contract with
+// CanWriteClaimTime() updates accounts.last_checkin_at; error, pending,
+// pending_verification and status-only observations never move claim time.
+func (s *Store) RecordCheckinWithContract(ctx context.Context, id string, record accounts.CheckinContractRecord) error {
+	if record.At.IsZero() {
+		record.At = time.Now().UTC()
+	} else {
+		record.At = record.At.UTC()
+	}
+	accountID := strings.TrimSpace(id)
+	status := strings.TrimSpace(record.Status)
+	if status == "" {
+		status = "error"
+		record.FailureReason = func() string {
+			if s := strings.TrimSpace(record.FailureReason); s != "" {
+				return s
+			}
+			return "missing checkin status"
+		}()
+	}
+	message := strings.TrimSpace(record.Message)
+	source := strings.TrimSpace(record.Source)
+	if source == "" {
+		source = "local"
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin record checkin: %w", err)
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `
-UPDATE accounts SET last_checkin_at = ?, last_checkin_msg = ?, last_checkin_status = ?,
-       last_checkin_source = 'local', last_checkin_synced_at = ?, updated_at = ?
-WHERE id = ?`, formatTime(at), message, status, formatTime(at), formatTime(time.Now().UTC()), accountID)
+	now := formatTime(time.Now().UTC())
+	claimTime := ""
+	if record.CanWriteClaimTime {
+		if strings.TrimSpace(record.VerifiedAt) != "" {
+			claimTime = strings.TrimSpace(record.VerifiedAt)
+		} else {
+			claimTime = formatTime(record.At)
+		}
+	}
+	query := `
+UPDATE accounts SET last_checkin_msg = ?, last_checkin_status = ?,
+       last_checkin_source = ?, last_checkin_synced_at = ?, updated_at = ?`
+	args := []any{message, status, source, now, now}
+	if claimTime != "" {
+		query += `, last_checkin_at = ?`
+		args = append(args, claimTime)
+	}
+	query += ` WHERE id = ?`
+	args = append(args, accountID)
+	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("record checkin: %w", err)
 	}
@@ -1233,8 +1363,12 @@ WHERE id = ?`, formatTime(at), message, status, formatTime(at), formatTime(time.
 		return accounts.ErrAccountNotFound
 	}
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO checkin_records (id, account_id, status, message, created_at) VALUES (?, ?, ?, ?, ?)`,
-		newCheckinRecordID(), accountID, status, message, formatTime(at)); err != nil {
+INSERT INTO checkin_records (
+  id, account_id, status, message, created_at, provider_request_id, reward, verified_at, failure_reason
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		newCheckinRecordID(), accountID, status, message, formatTime(record.At),
+		strings.TrimSpace(record.ProviderRequestID), nullableFloat(record.Reward),
+		strings.TrimSpace(record.VerifiedAt), strings.TrimSpace(record.FailureReason)); err != nil {
 		return fmt.Errorf("insert checkin record: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -1301,7 +1435,7 @@ func (s *Store) ListCheckinRecords(ctx context.Context, accountID string, limit 
 		limit = 50
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, account_id, status, message, created_at
+SELECT id, account_id, status, message, created_at, provider_request_id, reward, verified_at, failure_reason
 FROM checkin_records WHERE account_id = ?
 ORDER BY created_at DESC, id DESC LIMIT ?`, strings.TrimSpace(accountID), limit)
 	if err != nil {
@@ -1312,10 +1446,16 @@ ORDER BY created_at DESC, id DESC LIMIT ?`, strings.TrimSpace(accountID), limit)
 	for rows.Next() {
 		var record accounts.CheckinRecord
 		var created string
-		if err := rows.Scan(&record.ID, &record.AccountID, &record.Status, &record.Message, &created); err != nil {
+		var reward sql.NullFloat64
+		if err := rows.Scan(&record.ID, &record.AccountID, &record.Status, &record.Message, &created,
+			&record.ProviderRequestID, &reward, &record.VerifiedAt, &record.FailureReason); err != nil {
 			return nil, fmt.Errorf("scan checkin record: %w", err)
 		}
 		record.CreatedAt = parseTime(created)
+		if reward.Valid {
+			value := reward.Float64
+			record.Reward = &value
+		}
 		records = append(records, record)
 	}
 	return records, rows.Err()

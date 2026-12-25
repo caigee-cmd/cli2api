@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"fmt"
 	"sync"
 )
 
@@ -30,7 +31,9 @@ func (s *KeyRotation) Rotate(ctx context.Context) (string, error) {
 	}
 	if err = s.Keys.SetConsoleSecret(ctx, proxyAPIKeySecret, secret); err != nil {
 		if hadPrevious {
-			_ = s.Accounts.ReplaceProxyAPIKey(ctx, previous)
+			if rollbackErr := s.Accounts.ReplaceProxyAPIKey(ctx, previous); rollbackErr != nil {
+				return "", fmt.Errorf("persist rotated console key: %w (runtime rollback failed: %v)", err, rollbackErr)
+			}
 		}
 		return "", err
 	}

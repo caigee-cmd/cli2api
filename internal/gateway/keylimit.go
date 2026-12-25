@@ -54,6 +54,11 @@ func (k *KeyInFlight) release(identity auth.Identity) {
 // is a 429 the caller should write and return from. The returned function
 // releases the slot and is safe to call when nothing was reserved.
 func (h *Handler) reserveKeySlot(r *http.Request) (func(), bool) {
+	if h != nil && h.Admission != nil {
+		// AdmissionController already owns the per-key counter when enabled;
+		// never double-count through the legacy in-flight map.
+		return func() {}, true
+	}
 	identity := h.requestIdentity(r)
 	if h == nil || h.KeyLimits == nil || !h.KeyLimits.acquire(identity) {
 		if h == nil || h.KeyLimits == nil {

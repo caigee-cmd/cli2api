@@ -20,6 +20,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/system/update/apply", s.withConsoleKey(s.consoleHandler().HandleSystemUpdateConfirm))
 	s.mux.HandleFunc("/api/system/update/cancel", s.withConsoleKey(s.consoleHandler().HandleSystemUpdateCancel))
 	s.mux.HandleFunc("/api/system/update/rollback", s.withConsoleKey(s.consoleHandler().HandleSystemUpdateRollback))
+	s.mux.HandleFunc("/api/system/update/recover", s.withConsoleKey(s.consoleHandler().HandleSystemUpdateRecover))
 	s.mux.HandleFunc("/api/system/update/source", s.withConsoleKey(s.consoleHandler().HandleSystemUpdateSource))
 	s.mux.HandleFunc("/api/system/settings", s.withConsoleKey(s.consoleHandler().HandleSystemSettings))
 	s.mux.HandleFunc("/api/system/resources", s.withConsoleKey(s.consoleHandler().HandleSystemResources))
@@ -53,6 +54,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc(endpoint.ChatCompletionsPath, s.withAPIKey(s.gatewayHandler().HandleChatCompletions))
 	s.mux.HandleFunc(endpoint.MessagesPath, s.withAPIKey(s.gatewayHandler().HandleAnthropicMessages))
 	s.mux.HandleFunc(endpoint.ResponsesPath, s.withAPIKey(s.gatewayHandler().HandleResponses))
+	s.mux.HandleFunc(endpoint.EmbeddingsPath, s.withAPIKey(s.gatewayHandler().HandleEmbeddings))
+	s.mux.HandleFunc(endpoint.GeminiModelsPath, s.withAPIKey(s.gatewayHandler().HandleGeminiModels))
+	s.mux.HandleFunc(endpoint.GeminiModelsPath+"/", s.withAPIKey(s.handleGeminiRoute))
 	// Any other /v1 path is a client bug, not a console navigation. Answer with
 	// the same JSON error envelope the SDKs parse instead of the SPA 404 text,
 	// which left callers with "404 page not found" and no error code.

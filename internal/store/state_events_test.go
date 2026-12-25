@@ -1,0 +1,169 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestStateEventStoreOrdersVersionsAndRejectsStale(t *testing.T) {
+	ctx := context.Background()
+	store := openLifecycleTestStore(t)
+	base := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+
+	applied, err := store.AppendStateEvent(ctx, StateEvent{
+		Scope: "account", EntityID: "acc-1", ObservedAt: base, Source: "probe", Epoch: 1,
+		EventType: "quota", Payload: []byte(`{"remaining":10}`),
+	})
+	if err != nil || !applied {
+		t.Fatalf("append auto version applied=%v err=%v", applied, err)
+	}
+	version, err := store.LatestStateVersion(ctx, "account", "acc-1")
+	if err != nil || version != 1 {
+		t.Fatalf("latest version = %d err=%v", version, err)
+	}
+
+	applied, err = store.AppendStateEvent(ctx, StateEvent{
+		AccountID: "acc-1", StateVersion: 2, ObservedAt: base.Add(time.Second), Source: "checkin", Epoch: 2,
+		EventType: "checkin", Payload: []byte("second"),
+	})
+	if err != nil || !applied {
+		t.Fatalf("append explicit version applied=%v err=%v", applied, err)
+	}
+	// Stale and duplicate versions are ignored, not errors.
+	applied, err = store.AppendStateEvent(ctx, StateEvent{
+		Scope: "account", EntityID: "acc-1", StateVersion: 1, ObservedAt: base.Add(2 * time.Second),
+		Source: "late", EventType: "quota",
+	})
+	if err != nil || applied {
+		t.Fatalf("stale append applied=%v err=%v", applied, err)
+	}
+	applied, err = store.AppendStateEvent(ctx, StateEvent{
+		Scope: "account", EntityID: "acc-1", StateVersion: 2, ObservedAt: base.Add(3 * time.Second),
+		Source: "duplicate", EventType: "quota",
+	})
+	if err != nil || applied {
+		t.Fatalf("duplicate append applied=%v err=%v", applied, err)
+	}
+	applied, err = store.AppendStateEvent(ctx, StateEvent{
+		Scope: "account", EntityID: "acc-1", ObservedAt: base.Add(4 * time.Second),
+		Source: "probe", Epoch: 3, EventType: "health",
+	})
+	if err != nil || !applied {
+		t.Fatalf("auto third append applied=%v err=%v", applied, err)
+	}
+
+	events, err := store.ListStateEvents(ctx, "account", "acc-1", 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("events = %d, want 3", len(events))
+	}
+	for i, event := range events {
+		if event.StateVersion != uint64(i+1) {
+			t.Fatalf("events[%d].version = %d", i, event.StateVersion)
+		}
+		if event.AccountID != "acc-1" {
+			t.Fatalf("events[%d].account_id = %q", i, event.AccountID)
+		}
+	}
+	if !bytes.Equal(events[0].Payload, []byte(`{"remaining":10}`)) || events[0].Source != "probe" || events[0].Epoch != 1 {
+		t.Fatalf("first event = %+v", events[0])
+	}
+	after, err := store.ListStateEvents(ctx, "account", "acc-1", 1, 1)
+	if err != nil || len(after) != 1 || after[0].StateVersion != 2 {
+		t.Fatalf("after version 1 = %+v err=%v", after, err)
+	}
+	latest, err := store.LatestStateEvent(ctx, "account", "acc-1")
+	if err != nil || latest.StateVersion != 3 || latest.EventType != "health" {
+		t.Fatalf("latest = %+v err=%v", latest, err)
+	}
+	if _, err := store.LatestStateEvent(ctx, "account", "missing"); !errors.Is(err, ErrStateEventNotFound) {
+		t.Fatalf("missing latest error = %v", err)
+	}
+
+	// Other entities are isolated.
+	if _, err := store.LatestStateVersion(ctx, "account", "acc-2"); err != nil {
+		t.Fatal(err)
+	}
+	if version, _ := store.LatestStateVersion(ctx, "account", "acc-2"); version != 0 {
+		t.Fatalf("acc-2 version = %d", version)
+	}
+}
+
+func TestStateEventPruneKeepsNewerObservations(t *testing.T) {
+	ctx := context.Background()
+	store := openLifecycleTestStore(t)
+	base := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	for i, observed := range []time.Time{base.Add(-2 * time.Hour), base.Add(-time.Hour), base} {
+		if err := store.SaveStateEvent(ctx, StateEvent{
+			Scope: "account", EntityID: "acc", StateVersion: uint64(i + 1), ObservedAt: observed,
+			Source: "probe", EventType: "quota",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleted, err := store.PruneStateEvents(ctx, base.Add(-30*time.Minute))
+	if err != nil || deleted != 2 {
+		t.Fatalf("prune deleted=%d err=%v", deleted, err)
+	}
+	events, err := store.ListStateEvents(ctx, "account", "acc", 0, 10)
+	if err != nil || len(events) != 1 || events[0].StateVersion != 3 {
+		t.Fatalf("remaining events = %+v err=%v", events, err)
+	}
+	if version, err := store.LatestStateVersion(ctx, "account", "acc"); err != nil || version != 3 {
+		t.Fatalf("latest version after prune = %d err=%v", version, err)
+	}
+}
+
+func TestStateEventPrunePreservesHighWaterVersionWhenAllRowsAreOld(t *testing.T) {
+	ctx := context.Background()
+	store := openLifecycleTestStore(t)
+	base := time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC)
+	for i, version := range []uint64{1, 2, 5} {
+		if err := store.SaveStateEvent(ctx, StateEvent{
+			Scope: "account", EntityID: "acc-old", StateVersion: version,
+			ObservedAt: base.Add(-time.Duration(3-i) * time.Hour), Source: "probe", EventType: "quota",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.SaveStateEvent(ctx, StateEvent{
+		Scope: "account", EntityID: "acc-other", StateVersion: 9,
+		ObservedAt: base.Add(-4 * time.Hour), Source: "probe", EventType: "health",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := store.PruneStateEvents(ctx, base.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 2 {
+		t.Fatalf("prune deleted = %d, want 2 older observations", deleted)
+	}
+	for entity, want := range map[string]uint64{"acc-old": 5, "acc-other": 9} {
+		version, err := store.LatestStateVersion(ctx, "account", entity)
+		if err != nil || version != want {
+			t.Fatalf("%s latest version = %d err=%v, want %d", entity, version, err, want)
+		}
+	}
+	applied, err := store.AppendStateEvent(ctx, StateEvent{
+		Scope: "account", EntityID: "acc-old", StateVersion: 4,
+		ObservedAt: base, Source: "late", EventType: "quota",
+	})
+	if err != nil || applied {
+		t.Fatalf("stale version after prune applied=%v err=%v", applied, err)
+	}
+	applied, err = store.AppendStateEvent(ctx, StateEvent{
+		Scope: "account", EntityID: "acc-old", ObservedAt: base.Add(time.Minute), Source: "probe", EventType: "quota",
+	})
+	if err != nil || !applied {
+		t.Fatalf("auto version after prune applied=%v err=%v", applied, err)
+	}
+	if version, err := store.LatestStateVersion(ctx, "account", "acc-old"); err != nil || version != 6 {
+		t.Fatalf("latest version after auto append = %d err=%v, want 6", version, err)
+	}
+}

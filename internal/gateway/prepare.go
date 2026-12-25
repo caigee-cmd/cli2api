@@ -39,9 +39,17 @@ type Execution struct {
 	// RequireNativeResponses marks a Responses request whose body the chat form
 	// cannot carry. Only then may native capability restrict routing candidates.
 	RequireNativeResponses bool
-	PublicModel            string
-	ProviderFilter         string
-	Prefer                 string
+	// UseNativeResponsesBridge marks an Anthropic request converted directly to
+	// a Responses request. The executor uses NativeResponsesNonStreamOnly /
+	// ChatStreamProxyNativeOnly with NativeRequest; it never falls back to chat.
+	UseNativeResponsesBridge bool
+	// UseNativeAnthropicBridge marks a Responses request converted directly to
+	// an Anthropic Messages request. NativeAnthropicRaw is the converted body.
+	UseNativeAnthropicBridge bool
+	NativeAnthropicRaw       []byte
+	PublicModel              string
+	ProviderFilter           string
+	Prefer                   string
 	// ResponseToolNames restores namespaced Responses tool identities on the
 	// reply. Gateway-local: it is never handed to the executor or a provider.
 	ResponseToolNames map[string]translate.ResponseToolName

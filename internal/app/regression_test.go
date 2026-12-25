@@ -50,6 +50,9 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 		if w.Code != 200 {
 			t.Fatalf("rotation: %d %s", w.Code, w.Body.String())
 		}
+		if !strings.Contains(w.Header().Get("Cache-Control"), "no-store") || w.Header().Get("Pragma") != "no-cache" {
+			t.Fatalf("console key rotation response cache headers = %+v", w.Header())
+		}
 		var result struct {
 			Secret string `json:"secret"`
 		}

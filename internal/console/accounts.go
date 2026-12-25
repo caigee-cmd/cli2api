@@ -150,10 +150,18 @@ func (h *Handler) HandleAccountBundleExport(w http.ResponseWriter, r *http.Reque
 	}
 	bundle, err := h.Control.Accounts.ExportBundle(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "account_export_failed", err.Error())
+		code := "account_export_failed"
+		status := http.StatusInternalServerError
+		if strings.Contains(err.Error(), "credential_export_unavailable") || strings.Contains(err.Error(), "master keyring") {
+			code = "credential_export_unavailable"
+			status = http.StatusServiceUnavailable
+		}
+		writeErr(w, status, code, err.Error())
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	writeJSON(w, http.StatusOK, bundle)
 }
 
@@ -327,19 +335,26 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 		}
 		exported, err := h.Control.Accounts.Export(r.Context(), accountID)
 		if err != nil {
+			if strings.Contains(err.Error(), "credential_export_unavailable") || strings.Contains(err.Error(), "master keyring") {
+				writeErr(w, http.StatusServiceUnavailable, "credential_export_unavailable", err.Error())
+				return
+			}
 			writeErr(w, http.StatusNotFound, "credential_not_found", err.Error())
 			return
 		}
 		payload := map[string]any{"format": exported.Format, "name": exported.Name}
+		payload["encrypted"] = true
 		if exported.Format == "qoder-native-v1" {
 			payload["provider"] = exported.Provider
 			payload["region"] = exported.Region
 			payload["user_blob"] = exported.UserBlob
 			payload["machine_id"] = exported.MachineID
 		} else {
-			payload["credential"] = json.RawMessage(exported.Credential)
+			payload["credential"] = exported.Credential
 		}
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		writeJSON(w, http.StatusOK, payload)
 		return
 	}

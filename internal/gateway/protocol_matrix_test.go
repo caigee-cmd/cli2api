@@ -382,7 +382,14 @@ func TestGatewayProtocolMatrixMalformedAndUpstreamErrors(t *testing.T) {
 	for _, tc := range malformed {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := runMatrixGateway(t, adapter, tc.path, tc.body)
-			if rec.Code != http.StatusBadRequest {
+			want := http.StatusBadRequest
+			if tc.name == "responses previous_response_id" {
+				// The Responses state feature is now explicit: without an injected
+				// response-state store the field is a typed capability error (501)
+				// rather than a generic malformed-request rejection.
+				want = http.StatusNotImplemented
+			}
+			if rec.Code != want {
 				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 			}
 			var body map[string]any
