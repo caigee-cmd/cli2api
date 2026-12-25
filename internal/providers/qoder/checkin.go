@@ -110,6 +110,7 @@ func (c *Client) workerCheckin(ctx context.Context, accountID string) (providers
 // status paths. The returned bearer pointer lets the caller switch to the COSY
 // fallback token without rebuilding the closure.
 func (b *Bridge) checkinDoer(ctx context.Context) (checkinRequester, *string, error) {
+	ctx = b.proxyCtx(ctx)
 	if err := b.EnsureFreshSession(ctx); err != nil {
 		return nil, nil, fmt.Errorf("qoder check-in: session: %w", err)
 	}
@@ -149,7 +150,8 @@ func (b *Bridge) checkinDoer(ctx context.Context) (checkinRequester, *string, er
 			return nil, 0, fmt.Errorf("qoder check-in: request failed: %w", err)
 		}
 		if resp.StatusCode == http.StatusUnauthorized && !refreshed {
-			io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+			// Best-effort drain so the connection can be reused before close.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 			resp.Body.Close()
 			if b.Region != nil && b.Region.NeedsOpenAPIToken {
 				b.invalidateOpenAPIBearer()
@@ -184,6 +186,7 @@ var errCheckinUnavailable = errors.New("qoder check-in: activity unavailable")
 // means the account still has today's grant available; a CLAIMED grant inside
 // its window means the current window was already collected.
 func (b *Bridge) CheckinStatus(ctx context.Context) (providers.CheckinResult, error) {
+	ctx = b.proxyCtx(ctx)
 	doRequest, bearer, err := b.checkinDoer(ctx)
 	if err != nil {
 		if errors.Is(err, errCheckinUnavailable) {
@@ -294,6 +297,7 @@ func qoderEarliestClock(items []campaign) string {
 // It is a method on Bridge so the per-account session, machine identity, and
 // token-rotation state are all reused across catalog/quota/checkin.
 func (b *Bridge) Checkin(ctx context.Context) (providers.CheckinResult, error) {
+	ctx = b.proxyCtx(ctx)
 	doRequest, bearer, err := b.checkinDoer(ctx)
 	if err != nil {
 		if errors.Is(err, errCheckinUnavailable) {
@@ -329,7 +333,6 @@ func (b *Bridge) Checkin(ctx context.Context) (providers.CheckinResult, error) {
 			*bearer = cosyFallback
 			cosyFallback = ""
 			listRaw, _, err = doRequest(checkinCampaignsPath, http.MethodGet, false)
-			items = campaignListFrom(listRaw, err)
 		}
 		if err != nil {
 			// 404 means the credit campaign is not open today; surface as skipped
@@ -490,13 +493,10 @@ type checkinRequester func(path, method string, refreshed bool) (map[string]any,
 // checkinHTTPClient is dedicated to OpenAPI calls so a slow campaigns
 // endpoint does not pin a chat-stream transport. It is unexported so tests
 // can swap it via a package var if needed (mirrors qauth.SetStreamTimeouts).
-var checkinHTTPClient = &http.Client{
-	Timeout: 15 * time.Second,
-	CheckRedirect: func(*http.Request, []*http.Request) error {
-		// redirect: manual — see doRequest.
-		return http.ErrUseLastResponse
-	},
-}
+var checkinHTTPClient = providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(15*time.Second, func(*http.Request, []*http.Request) error {
+	// redirect: manual — see doRequest.
+	return http.ErrUseLastResponse
+}))
 
 const checkinCampaignsPath = "/sash/api/v1/me/campaigns"
 

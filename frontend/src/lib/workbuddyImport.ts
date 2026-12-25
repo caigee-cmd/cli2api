@@ -15,7 +15,6 @@ export type WorkbuddyImportOptions = {
   enabled?: boolean
   max_inflight?: number
   priority?: number
-  drop_system_prompt?: boolean
   proxy_url?: string
 }
 
@@ -43,7 +42,6 @@ export function normalizeWorkbuddyImportBundle(
     region: options.region,
     max_inflight: options.max_inflight ?? 4,
     priority: options.priority ?? 50,
-    drop_system_prompt: options.drop_system_prompt ?? true,
     ...(options.proxy_url != null && options.proxy_url !== ''
       ? { proxy_url: options.proxy_url }
       : {}),

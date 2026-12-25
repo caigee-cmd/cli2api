@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers/qoder/qauth"
@@ -160,9 +161,21 @@ func (s *Session) Sign(body, rawURL string, now time.Time) (headers map[string]s
 		return nil, err
 	}
 	date := fmt.Sprintf("%d", now.Unix())
-	raw := payload + "\n" + s.cosyKey + "\n" + date + "\n" + body + "\n" + path
-	sum := md5.Sum([]byte(raw))
-	bearer := "Bearer COSY." + payload + "." + hex.EncodeToString(sum[:])
+	// Hash the parts directly: concatenating payload + key + body + path copies
+	// the whole request body twice per attempt, and chat bodies are routinely
+	// 10-200 KB.
+	h := md5.New()
+	h.Write([]byte(payload))
+	h.Write([]byte("\n"))
+	h.Write([]byte(s.cosyKey))
+	h.Write([]byte("\n"))
+	h.Write([]byte(date))
+	h.Write([]byte("\n"))
+	h.Write([]byte(body))
+	h.Write([]byte("\n"))
+	h.Write([]byte(path))
+	sum := h.Sum(nil)
+	bearer := "Bearer COSY." + payload + "." + hex.EncodeToString(sum)
 	return map[string]string{
 		"Accept":                "text/event-stream",
 		"Authorization":         bearer,
@@ -191,6 +204,22 @@ func (s *Session) Sign(body, rawURL string, now time.Time) (headers map[string]s
 	}, nil
 }
 
+// cosyAlphabetLUT maps a standard base64 byte to its Cosy substitute in one
+// indexed load. IndexByte over the 64-char alphabet cost a scan per output
+// byte on every chat request body; the table is built once from the same two
+// constants so the mapping cannot drift. Non-alphabet bytes map to themselves,
+// which keeps the previous pass-through behavior (including '=' -> '$').
+var cosyAlphabetLUT = func() (table [256]byte) {
+	for i := range table {
+		table[i] = byte(i)
+	}
+	for i := 0; i < len(cosyStdAlphabet); i++ {
+		table[cosyStdAlphabet[i]] = cosyCustomAlphabet[i]
+	}
+	table['='] = '$'
+	return table
+}()
+
 // EncodeBody is the custom base64 used when the chat URL carries Encode=1.
 func EncodeBody(plain []byte) string {
 	std := base64.StdEncoding.EncodeToString(plain)
@@ -198,43 +227,11 @@ func EncodeBody(plain []byte) string {
 	a := n / 3
 	rearranged := std[n-a:] + std[a:n-a] + std[:a]
 	var b strings.Builder
-	b.Grow(len(rearranged))
-	for i := 0; i < len(rearranged); i++ {
-		c := rearranged[i]
-		if c == '=' {
-			b.WriteByte('$')
-			continue
-		}
-		if idx := strings.IndexByte(cosyStdAlphabet, c); idx >= 0 {
-			b.WriteByte(cosyCustomAlphabet[idx])
-			continue
-		}
-		b.WriteByte(c)
+	b.Grow(n)
+	for i := 0; i < n; i++ {
+		b.WriteByte(cosyAlphabetLUT[rearranged[i]])
 	}
 	return b.String()
-}
-
-func DecodeBody(encoded string) ([]byte, error) {
-	var b strings.Builder
-	b.Grow(len(encoded))
-	for i := 0; i < len(encoded); i++ {
-		c := encoded[i]
-		if c == '$' {
-			b.WriteByte('=')
-			continue
-		}
-		if idx := strings.IndexByte(cosyCustomAlphabet, c); idx >= 0 {
-			b.WriteByte(cosyStdAlphabet[idx])
-			continue
-		}
-		b.WriteByte(c)
-	}
-	std := b.String()
-	n := len(std)
-	a := n / 3
-	r1, r2, r3 := std[:a], std[a:n-a], std[n-a:]
-	original := r3 + r2 + r1
-	return base64.StdEncoding.DecodeString(original)
 }
 
 // ChatEndpointHook replaces the signed chat URL in tests. Production leaves it nil.
@@ -260,9 +257,7 @@ func cosySignPath(rawURL string) string {
 		return "/"
 	}
 	path := parsed.Path
-	if strings.HasPrefix(path, "/algo") {
-		path = path[len("/algo"):]
-	}
+	path = strings.TrimPrefix(path, "/algo")
 	if path == "" {
 		return "/"
 	}
@@ -371,6 +366,18 @@ func randomUUID() (string, error) {
 }
 
 func rsaEncryptPKCS1(plain []byte) ([]byte, error) {
+	key, err := cosyServerPublicKey()
+	if err != nil {
+		return nil, err
+	}
+	//lint:ignore SA1019 the Qoder COSY auth protocol requires RSA PKCS#1 v1.5 encryption; OAEP is not accepted by the upstream endpoint.
+	return rsa.EncryptPKCS1v15(rand.Reader, key, plain)
+}
+
+// cosyServerPublicKey parses the pinned certificate once. Every chat prepare
+// used to PEM-decode and DER-parse it again, which is pure CPU on the request
+// path for a constant that never changes.
+var cosyServerPublicKey = sync.OnceValues(func() (*rsa.PublicKey, error) {
 	block, _ := pem.Decode([]byte(cosyServerPubKeyPEM))
 	if block == nil {
 		return nil, fmt.Errorf("decode qoder cosy public key")
@@ -383,8 +390,8 @@ func rsaEncryptPKCS1(plain []byte) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("qoder cosy public key is not RSA")
 	}
-	return rsa.EncryptPKCS1v15(rand.Reader, key, plain)
-}
+	return key, nil
+})
 
 func aesCBCEncrypt(plain, key, iv []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)

@@ -120,8 +120,8 @@ func TestExpireRequestLogDetailKeepsAggregatesExact(t *testing.T) {
 	if detail.ErrorMessage != "" || detail.ErrorCode != "" || detail.Routing != "" {
 		t.Fatalf("detail-only columns survived expiry: %+v", detail)
 	}
-	if detail.FinishedAt != nil {
-		t.Fatalf("finished_at should be cleared, got %v", detail.FinishedAt)
+	if detail.FinishedAt == nil {
+		t.Fatal("finished_at must survive detail expiry so the row stays terminal")
 	}
 	if len(detail.Attempts) != 0 || detail.UsageDetail != nil || detail.StreamDiagnostic != nil {
 		t.Fatal("child detail should be gone from the drill-down")

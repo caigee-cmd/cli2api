@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/app"
@@ -37,6 +38,7 @@ func serveRegression(h http.Handler, method, path, key, body string) *httptest.R
 
 func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T) {
 	a := regressionApp(t)
+	a.WaitForInitialRefreshForTest()
 	// Capture the production handler once, exactly as http.Server does.
 	h := a.Handler()
 	named, err := a.Control.Keys.Create(context.Background(), accounts.CreateAPIKey{Name: "rotation-test", Providers: []string{"qoder"}, Enabled: true})
@@ -48,6 +50,9 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 		w := serveRegression(h, "POST", "/api/system/console-key", currentKey, `{"rotate":true}`)
 		if w.Code != 200 {
 			t.Fatalf("rotation: %d %s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Header().Get("Cache-Control"), "no-store") || w.Header().Get("Pragma") != "no-cache" {
+			t.Fatalf("console key rotation response cache headers = %+v", w.Header())
 		}
 		var result struct {
 			Secret string `json:"secret"`
@@ -83,22 +88,45 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 	// never the console key that rotation just changed.
 	var calls atomic.Int32
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		if strings.Contains(r.Header.Get("Authorization"), currentKey) {
-			t.Error("upstream received the console key")
-			w.WriteHeader(401)
-			return
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true, "ready": true, "hot": true, "uid": "u-rotation",
+			})
+		case "/admin/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": "glm-5.2", "native_model": "glm-5.2"}},
+			})
+		case "/admin/quota":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"quota": map[string]any{
+					"isQuotaExceeded": false,
+					"fetchedAt":       "now",
+					"userQuota":       map[string]any{"total": 100.0, "used": 10.0, "remaining": 90.0, "unit": "credits"},
+				},
+			})
+		default:
+			calls.Add(1)
+			if strings.Contains(r.Header.Get("Authorization"), currentKey) {
+				t.Error("upstream received the console key")
+				w.WriteHeader(401)
+				return
+			}
+			if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer COSY.") {
+				t.Errorf("authorization = %q", r.Header.Get("Authorization"))
+				w.WriteHeader(401)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"body\":{\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}}\n\n")
 		}
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer COSY.") {
-			t.Errorf("authorization = %q", r.Header.Get("Authorization"))
-			w.WriteHeader(401)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: {\"body\":{\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}}\n\n")
 	}))
 	defer worker.Close()
-	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{Name: "fake-worker", Enabled: false})
+	// Point the pool at the fake worker so background recovery probes keep the
+	// enabled account routable throughout all protocol subtests.
+	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{
+		Name: "fake-worker", Provider: "qoder", Enabled: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +139,8 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 	original := qoder.ChatEndpointHook
 	qoder.ChatEndpointHook = func(string) string { return worker.URL + "/algo/api/v2/service/pro/sse/agent_chat_generation?Encode=1" }
 	t.Cleanup(func() { qoder.ChatEndpointHook = original })
-	a.Pool.Upsert(executor.Item{ID: account.ID, Provider: "qoder", Runtime: "child_process", URL: "http://127.0.0.1:1", Models: []string{"glm-5.2"}})
+	a.Pool.Upsert(executor.Item{ID: account.ID, Provider: "qoder", Runtime: "child_process", URL: worker.URL, Models: []string{"glm-5.2"}})
+	a.Pool.MergeHealth(account.ID, true, true, 0, 0, "")
 	// Catalog probing is tested separately; keep the fake worker deterministic.
 	a.Gateway.Catalogs = nil
 	for _, path := range []string{"/v1/chat/completions", "/api/chat", "/v1/messages", "/v1/responses"} {
@@ -137,21 +166,17 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 	}
 }
 
-func TestSaturatedPoolKeepsFiveSecondRetryAfter(t *testing.T) {
+func TestSaturatedPoolWaitsWithoutLocalRateLimit(t *testing.T) {
 	a := regressionApp(t)
 	h := a.Handler()
-	var calls atomic.Int32
-	worker := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		calls.Add(1)
-		t.Error("saturated pool must not call upstream")
-	}))
-	defer worker.Close()
-	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{Name: "saturated", Enabled: false})
+	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{
+		Name: "saturated", Provider: "qoder", Enabled: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	a.Pool.Upsert(executor.Item{
-		ID: account.ID, Provider: "qoder", Runtime: "child_process", URL: worker.URL,
+		ID: account.ID, Provider: "qoder", Runtime: "child_process",
 		Models: []string{"glm-5.2"}, MaxInFlight: 1,
 	})
 	a.Pool.MergeHealth(account.ID, true, true, 0, 0, "")
@@ -163,28 +188,33 @@ func TestSaturatedPoolKeepsFiveSecondRetryAfter(t *testing.T) {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%v", path, stream), func(t *testing.T) {
 				body := fmt.Sprintf(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hello"}],"max_tokens":32,"stream":%v}`, stream)
-				if path == "/v1/messages" {
-					body = fmt.Sprintf(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hello"}],"max_tokens":32,"stream":%v}`, stream)
-				}
 				if path == "/v1/responses" {
 					body = fmt.Sprintf(`{"model":"qoder/glm-5.2","input":"hello","stream":%v}`, stream)
 				}
-				got := serveRegression(h, "POST", path, "old-key", body)
-				if got.Code != http.StatusTooManyRequests {
-					t.Fatalf("status=%d body=%s", got.Code, got.Body.String())
+				ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+				defer cancel()
+				r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				r = r.WithContext(ctx)
+				r.Header.Set("Authorization", "Bearer old-key")
+				r.Header.Set("Content-Type", "application/json")
+				got := httptest.NewRecorder()
+				h.ServeHTTP(got, r)
+				if got.Code == http.StatusTooManyRequests {
+					t.Fatalf("saturated account produced local 429: body=%s", got.Body.String())
 				}
-				if got.Header().Get("Retry-After") != "5" {
-					t.Fatalf("Retry-After=%q want 5 body=%s", got.Header().Get("Retry-After"), got.Body.String())
+				if got.Header().Get("Retry-After") != "" {
+					t.Fatalf("saturated account produced synthetic Retry-After=%q", got.Header().Get("Retry-After"))
 				}
 				item, _ := a.Pool.ByID(account.ID)
 				if !item.DownUntil.IsZero() {
-					t.Fatalf("capacity error cooled account until %v", item.DownUntil)
+					t.Fatalf("waiting on account capacity cooled account until %v", item.DownUntil)
 				}
 			})
 		}
 	}
-	if calls.Load() != 0 {
-		t.Fatalf("upstream calls=%d", calls.Load())
+	a.Pool.Release(account.ID)
+	if item, _ := a.Pool.ByID(account.ID); item.InFlight != 0 {
+		t.Fatalf("account slot leaked: InFlight=%d", item.InFlight)
 	}
 }
 

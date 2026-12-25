@@ -6,6 +6,7 @@ import type { AccountQuota, AccountQuotaWindow } from '@/api/types'
 import {
   codexPlanLabel,
   formatQuotaAmount,
+  formatQuotaAmountExact,
   quotaExpiryLabel,
   quotaResetLabel,
   quotaTone,
@@ -51,11 +52,11 @@ function extraQuotaLines(quota: AccountQuota, remainingLabel: string, addOnLabel
 	  const unit = window.unit || 'credits'
 	  if (!Number.isFinite(total) || total <= 0) {
 	    if (!Number.isFinite(remaining) || remaining <= 0) return ''
-	    return `${remainingLabel} ${formatQuotaAmount(remaining)} ${unit}`
+	    return `${remainingLabel} ${formatQuotaAmountExact(remaining)} ${unit}`
 	  }
 	  const used = window.used ?? 0
 	  const left = window.remaining ?? Math.max(0, total - used)
-	  return `${remainingLabel} ${formatQuotaAmount(left)} · ${usedLabel} ${formatQuotaAmount(used)} / ${formatQuotaAmount(total)} ${unit}`
+	  return `${remainingLabel} ${formatQuotaAmountExact(left)} · ${usedLabel} ${formatQuotaAmountExact(used)} / ${formatQuotaAmountExact(total)} ${unit}`
 	}
 
 function WindowMeter({
@@ -180,7 +181,7 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
               t={t}
               resetAt={isCodeArts ? undefined : window.reset_at}
               extra={index === 0 ? extra : undefined}
-	              amountLine={provider === 'kiro' || provider === 'qwenwork' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
+	              amountLine={provider === 'kiro' || provider === 'qwenwork' || provider === 'deveco' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
             />
           </div>
         ))}

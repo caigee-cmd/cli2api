@@ -1,6 +1,7 @@
 package meta
 
 import (
+	"context"
 	"encoding/json"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -9,7 +10,7 @@ import (
 )
 
 // buildBody converts ChatRequest into a Meta Muse Responses payload.
-func buildBody(req translate.ChatRequest, caps providers.ModelCapabilities) ([]byte, providers.ResolvedChat, error) {
+func buildBody(ctx context.Context, accountID string, req translate.ChatRequest, caps providers.ModelCapabilities) ([]byte, providers.ResolvedChat, error) {
 	obj := map[string]any{
 		"model":  req.Model,
 		"stream": true,
@@ -24,8 +25,11 @@ func buildBody(req translate.ChatRequest, caps providers.ModelCapabilities) ([]b
 		var tools []json.RawMessage
 		if err := json.Unmarshal(req.Tools, &tools); err == nil && len(tools) > 0 {
 			obj["tools"] = normalizeTools(tools)
-			if req.ToolChoice != nil {
-				obj["tool_choice"] = normalizeToolChoice(req.ToolChoice)
+			// Pass-through: omit tool_choice when the client sent null/empty or
+			// a choice that normalizes to nothing (do not invent "" / null /
+			// {"type":"function","name":""}).
+			if choice, ok := normalizeToolChoice(req.ToolChoice); ok {
+				obj["tool_choice"] = choice
 			}
 			if req.ParallelToolCalls != nil {
 				obj["parallel_tool_calls"] = *req.ParallelToolCalls
@@ -40,6 +44,9 @@ func buildBody(req translate.ChatRequest, caps providers.ModelCapabilities) ([]b
 	if level := resolveReasoning(req, caps); level != "" {
 		obj["reasoning"] = map[string]any{"effort": level}
 		resolved.ReasoningLevel = level
+	}
+	if id := sessionIDFor(ctx, accountID); id != "" {
+		obj["prompt_cache_key"] = id
 	}
 
 	body, err := json.Marshal(obj)
@@ -209,22 +216,43 @@ func normalizeTools(raw []json.RawMessage) []any {
 	return out
 }
 
-func normalizeToolChoice(raw json.RawMessage) any {
+// normalizeToolChoice maps ChatRequest tool_choice onto Meta Muse Responses
+// form. ok is false when the field should be omitted (client omit/null, empty
+// string, nameless forced function, or unusable object).
+func normalizeToolChoice(raw json.RawMessage) (any, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, false
+	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return s
+		if s == "" {
+			return nil, false
+		}
+		return s, true
 	}
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(raw, &obj) != nil {
-		return nil
+		return nil, false
 	}
-	if rawMapString(obj, "type") == "function" {
+	switch typ := rawMapString(obj, "type"); typ {
+	case "auto", "none", "required":
+		return typ, true
+	case "function":
+		name := ""
 		var fn map[string]json.RawMessage
 		if json.Unmarshal(obj["function"], &fn) == nil {
-			return map[string]any{"type": "function", "name": rawMapString(fn, "name")}
+			name = rawMapString(fn, "name")
 		}
+		if name == "" {
+			name = rawMapString(obj, "name")
+		}
+		if name == "" {
+			return nil, false
+		}
+		return map[string]any{"type": "function", "name": name}, true
+	default:
+		return nil, false
 	}
-	return nil
 }
 
 func rawMapString(source map[string]json.RawMessage, key string) string {

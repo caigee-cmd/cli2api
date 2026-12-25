@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -12,6 +13,10 @@ import (
 // The developer role is folded into system because several OpenAI-compatible
 // upstreams (WorkBuddy, CodeArts) whitelist only system/user/assistant/tool.
 // This is an alias conversion, not a content rewrite.
+//
+// When model/stream already match and messages need no structural rewrite, the
+// original sanitized bytes are returned so the common native relay path skips
+// a second json.Marshal of the whole envelope.
 func RewriteOpenAIChatBody(raw []byte, model string, stream bool) ([]byte, error) {
 	raw, _ = SanitizeOpenAIChatBody(raw)
 	// Keep every top-level member as RawMessage. Decoding the whole envelope
@@ -22,25 +27,37 @@ func RewriteOpenAIChatBody(raw []byte, model string, stream bool) ([]byte, error
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, err
 	}
+	changed := false
 	if model != "" {
 		encoded, err := json.Marshal(model)
 		if err != nil {
 			return nil, err
 		}
-		envelope["model"] = encoded
+		if !bytes.Equal(bytes.TrimSpace(envelope["model"]), encoded) {
+			envelope["model"] = encoded
+			changed = true
+		}
 	}
+	wantStream := json.RawMessage("false")
 	if stream {
-		envelope["stream"] = json.RawMessage("true")
-	} else {
+		wantStream = json.RawMessage("true")
+	}
+	if !bytes.Equal(bytes.TrimSpace(envelope["stream"]), wantStream) {
+		envelope["stream"] = wantStream
+		changed = true
+	}
+	if !stream {
 		// stream_options is only valid on a streaming request; leaving the
 		// client's copy in place makes a native non-stream retry fail schema
 		// validation at providers that enforce the OpenAI contract.
-		envelope["stream"] = json.RawMessage("false")
-		delete(envelope, "stream_options")
+		if _, ok := envelope["stream_options"]; ok {
+			delete(envelope, "stream_options")
+			changed = true
+		}
 	}
 	if rawMessages, ok := envelope["messages"]; ok && len(rawMessages) > 0 {
 		var messages []any
-		if err := json.Unmarshal(rawMessages, &messages); err == nil {
+		if err := json.Unmarshal(rawMessages, &messages); err == nil && openAIWireMessagesNeedRewrite(messages) {
 			holder := map[string]any{"messages": messages}
 			for _, item := range messages {
 				message, ok := item.(map[string]any)
@@ -58,16 +75,57 @@ func RewriteOpenAIChatBody(raw []byte, model string, stream bool) ([]byte, error
 			if err != nil {
 				return nil, err
 			}
-			envelope["messages"] = encoded
+			if !bytes.Equal(encoded, rawMessages) {
+				envelope["messages"] = encoded
+				changed = true
+			}
 		}
 	}
+	if !changed {
+		return raw, nil
+	}
 	return json.Marshal(envelope)
+}
+
+// openAIWireMessagesNeedRewrite reports whether messages require a structural
+// pass (developer→system, tool-round repair, empty assistant drop, or tool
+// image sanitization). Plain system/user/assistant text turns skip the
+// map[string]any round-trip that would force a remarsal.
+func openAIWireMessagesNeedRewrite(messages []any) bool {
+	for _, item := range messages {
+		message, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		role := openAIWireRole(message)
+		switch role {
+		case "developer":
+			return true
+		case "tool", "function":
+			return true
+		case "assistant":
+			if len(openAIWireCalls(message)) > 0 || openAIWireContentEmpty(message) {
+				return true
+			}
+		}
+		if _, ok := message["tool_result_images"]; ok {
+			return true
+		}
+		if _, ok := message["tool_result_is_error"]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeOpenAIWireBody repairs tool-round shapes while preserving every
 // unknown member on the messages it keeps. The raw relay cannot reuse the
 // struct builder without dropping cache_control, annotations or future fields,
 // so this operates on decoded maps and only edits the tool sequence.
+//
+// Incomplete rounds keep assistant tool_calls and stub empty tool-role
+// messages for missing call ids. Converting the round into user prose would
+// erase the tool structure the model needs on the next turn.
 func normalizeOpenAIWireBody(body map[string]any) {
 	messages, ok := body["messages"].([]any)
 	if !ok || len(messages) == 0 {
@@ -94,23 +152,21 @@ func normalizeOpenAIWireBody(body map[string]any) {
 				results = append(results, next)
 				j++
 			}
-			if completeOpenAIWireRound(calls, results) {
-				message["tool_calls"] = canonicalOpenAIWireCalls(calls)
-				kept = append(kept, message)
-				for _, result := range results {
-					kept = append(kept, result)
-				}
-			} else {
+			canonical := canonicalOpenAIWireCalls(calls)
+			if len(canonical) == 0 {
+				// Pass-through: nameless tool_calls were dropped — omit the
+				// field and orphan results rather than inventing name "tool".
 				delete(message, "tool_calls")
-				if openAIWireContentEmpty(message) && len(calls) > 0 {
-					message["content"] = openAIWireCallText(calls)
-				}
 				if !openAIWireContentEmpty(message) {
 					kept = append(kept, message)
 				}
-				for _, result := range results {
-					kept = append(kept, openAIWireToolResult(result))
-				}
+				i = j
+				continue
+			}
+			message["tool_calls"] = canonical
+			kept = append(kept, message)
+			for _, result := range completeOrStubOpenAIWireResults(canonical, results) {
+				kept = append(kept, result)
 			}
 			i = j
 			continue
@@ -128,6 +184,50 @@ func normalizeOpenAIWireBody(body map[string]any) {
 		i++
 	}
 	body["messages"] = kept
+}
+
+// completeOrStubOpenAIWireResults keeps paired tool results and invents empty
+// tool-role stubs for call ids that never received a result. Results that do
+// not match any call id are dropped rather than rewritten as user prose.
+func completeOrStubOpenAIWireResults(canonicalCalls []any, results []map[string]any) []map[string]any {
+	callIDs := make([]string, 0, len(canonicalCalls))
+	for _, raw := range canonicalCalls {
+		call, _ := raw.(map[string]any)
+		callIDs = append(callIDs, openAIWireCallID(call))
+	}
+	byID := make(map[string]map[string]any, len(results))
+	for _, result := range results {
+		id, _ := result["tool_call_id"].(string)
+		if strings.TrimSpace(id) == "" {
+			id, _ = result["id"].(string)
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, exists := byID[id]; exists {
+			continue
+		}
+		byID[id] = result
+	}
+	out := make([]map[string]any, 0, len(callIDs))
+	for _, id := range callIDs {
+		if id == "" {
+			continue
+		}
+		if result, ok := byID[id]; ok {
+			result["role"] = "tool"
+			result["tool_call_id"] = id
+			out = append(out, result)
+			continue
+		}
+		out = append(out, map[string]any{
+			"role":         "tool",
+			"tool_call_id": id,
+			"content":      "",
+		})
+	}
+	return out
 }
 
 func openAIWireRole(message map[string]any) string {
@@ -157,36 +257,6 @@ func openAIWireCallID(call map[string]any) string {
 	return strings.TrimSpace(id)
 }
 
-func completeOpenAIWireRound(calls []map[string]any, results []map[string]any) bool {
-	if len(calls) == 0 || len(results) != len(calls) {
-		return false
-	}
-	callIDs := make(map[string]bool, len(calls))
-	for _, call := range calls {
-		id := openAIWireCallID(call)
-		if id == "" || callIDs[id] {
-			return false
-		}
-		callIDs[id] = true
-	}
-	answered := make(map[string]bool, len(results))
-	for _, result := range results {
-		id, _ := result["tool_call_id"].(string)
-		if id == "" {
-			id, _ = result["tool_call_id"].(string)
-		}
-		if strings.TrimSpace(id) == "" {
-			return false
-		}
-		id = strings.TrimSpace(id)
-		if !callIDs[id] || answered[id] {
-			return false
-		}
-		answered[id] = true
-	}
-	return len(answered) == len(callIDs)
-}
-
 func canonicalOpenAIWireCalls(calls []map[string]any) []any {
 	out := make([]any, 0, len(calls))
 	for _, call := range calls {
@@ -194,7 +264,7 @@ func canonicalOpenAIWireCalls(calls []map[string]any) []any {
 		if id == "" {
 			id = upstreamNewID("call_")
 		}
-		name := "tool"
+		name := ""
 		arguments := "{}"
 		if function, ok := call["function"].(map[string]any); ok {
 			if value, _ := function["name"].(string); strings.TrimSpace(value) != "" {
@@ -211,6 +281,10 @@ func canonicalOpenAIWireCalls(calls []map[string]any) []any {
 				}
 			}
 		}
+		if name == "" {
+			// Pass-through: drop nameless calls rather than inventing "tool".
+			continue
+		}
 		out = append(out, map[string]any{
 			"id":   id,
 			"type": "function",
@@ -221,25 +295,6 @@ func canonicalOpenAIWireCalls(calls []map[string]any) []any {
 		})
 	}
 	return out
-}
-
-func openAIWireCallText(calls []map[string]any) string {
-	parts := make([]string, 0, len(calls))
-	for _, call := range calls {
-		name := "tool"
-		if function, ok := call["function"].(map[string]any); ok {
-			if value, _ := function["name"].(string); strings.TrimSpace(value) != "" {
-				name = value
-			}
-		}
-		id := openAIWireCallID(call)
-		if id == "" {
-			parts = append(parts, name)
-			continue
-		}
-		parts = append(parts, name+"("+id+")")
-	}
-	return "[tool calls]\n" + strings.Join(parts, ", ")
 }
 
 func openAIWireContentEmpty(message map[string]any) bool {

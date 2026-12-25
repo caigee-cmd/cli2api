@@ -13,12 +13,16 @@ func (a *App) newGateway() *apigateway.Handler {
 		return &apigateway.Handler{}
 	}
 	h := &apigateway.Handler{
-		Executor:          a.Executor,
-		Pool:              a.Pool,
-		Recorder:          a.Recorder,
-		CrossProviderPool: &a.CrossProviderModelPool,
-		RequestedAccount:  a.RequestedAccount,
-		FilterModels:      a.filterModelsForIdentity,
+		Executor:             a.Executor,
+		Pool:                 a.Pool,
+		Recorder:             a.Recorder,
+		CrossProviderPool:    &a.CrossProviderModelPool,
+		MaxRequestBodyBytes:  a.Cfg.MaxRequestBodyBytes,
+		MaxInflatedBodyBytes: a.Cfg.MaxInflatedBodyBytes,
+		ResponseStates:       a.responseStates,
+		RequestedAccount:     a.RequestedAccount,
+		OnRequest:            a.noteGatewayRequest,
+		FilterModels:         a.filterModelsForIdentity,
 		DecorateModels: func(r *http.Request, models []map[string]any) []map[string]any {
 			ctx := context.Background()
 			if r != nil {
@@ -61,7 +65,7 @@ func (a *App) newGateway() *apigateway.Handler {
 	if a.Recorder != nil {
 		h.Logs = a.Recorder
 	}
-	h.KeyLimits = &apigateway.KeyInFlight{}
+	h.Admission = a.Admission
 	return h
 }
 

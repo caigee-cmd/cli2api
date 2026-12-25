@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,46 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
+func TestMain(m *testing.M) {
+	// Package tests drive Trae against httptest http origins.
+	acceptTestEndpoint = true
+	providers.CloudDialGuardExempt.Store(true)
+	os.Exit(m.Run())
+}
+
+func TestValidateCredentialRejectsMetadataAPIHost(t *testing.T) {
+	prev := acceptTestEndpoint
+	acceptTestEndpoint = false
+	t.Cleanup(func() { acceptTestEndpoint = prev })
+
+	for _, host := range []string{
+		"http://169.254.169.254",
+		"https://169.254.169.254/",
+		"https://metadata.google.internal/",
+		"https://127.0.0.1/",
+		"https://10.0.0.1/",
+		"https://[::1]/",
+		"https://localhost/",
+		"https://100.64.0.1/",
+	} {
+		raw := `{"refresh_token":"rt","uid":"u","api_host":"` + host + `"}`
+		if err := ValidateCredential([]byte(raw)); err == nil {
+			t.Fatalf("expected reject for api_host=%q", host)
+		}
+	}
+	if err := ValidateCredential([]byte(`{"refresh_token":"rt","uid":"u","api_host":"https://api.trae.com.cn"}`)); err != nil {
+		t.Fatalf("official host rejected: %v", err)
+	}
+	poisoned := Credential{RefreshToken: "rt", UID: "u", APIHost: "https://169.254.169.254/"}
+	if got := poisoned.AuthBase(); got != OAuthHost {
+		t.Fatalf("AuthBase must ignore poison, got %q", got)
+	}
+	loopback := Credential{RefreshToken: "rt", UID: "u", APIHost: "https://127.0.0.1/"}
+	if got := loopback.AuthBase(); got != OAuthHost {
+		t.Fatalf("AuthBase must ignore loopback, got %q", got)
+	}
+}
+
 type memStore struct {
 	// mu guards every field below. Redemption runs on a background goroutine
 	// after the loopback callback, so the store is reached concurrently.
@@ -26,6 +67,7 @@ type memStore struct {
 	region   string
 	settings map[string]accounts.ProviderModelSetting
 	lookups  []string
+	secrets  map[string]string
 
 	accountProxyURL string
 	secretValue     string
@@ -50,7 +92,21 @@ func (s *memStore) GetSecret(ctx context.Context, key string) (string, bool, err
 	if s.secretErr != nil {
 		return "", false, s.secretErr
 	}
+	if s.secrets != nil {
+		if value, ok := s.secrets[key]; ok {
+			return value, true, nil
+		}
+	}
 	return s.secretValue, s.secretFound, nil
+}
+func (s *memStore) SetSecret(ctx context.Context, key, value string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.secrets == nil {
+		s.secrets = map[string]string{}
+	}
+	s.secrets[key] = value
+	return nil
 }
 func (s *memStore) LoadCredentialPayload(ctx context.Context, accountID string) (string, []byte, error) {
 	s.mu.Lock()
@@ -781,6 +837,9 @@ func TestChatStreamQuotaErrorAfterContentIsReadable(t *testing.T) {
 	if !strings.Contains(string(body), "partial") {
 		t.Fatalf("buffered content must still reach the client: %s", body)
 	}
+	if !strings.Contains(string(body), `"code":4008`) {
+		t.Fatalf("terminal error frame lost the upstream code: %s", body)
+	}
 	var classified *providers.Error
 	if !errors.As(readErr, &classified) {
 		t.Fatalf("readErr=%v", readErr)
@@ -998,6 +1057,10 @@ func TestNormalizeFinishReason(t *testing.T) {
 	if got := normalizeFinishReason("stop", false); got != "stop" {
 		t.Fatalf("stop without tools=%q", got)
 	}
+	// Pass-through: upstream omit must not invent finish_reason "stop".
+	if got := normalizeFinishReason("", false); got != "" {
+		t.Fatalf("must not invent finish_reason: %q", got)
+	}
 }
 
 func TestChatStreamFirstErrorFailsBeforeOpenAIChunks(t *testing.T) {
@@ -1116,10 +1179,8 @@ func TestChatRequestFindsStoredMaxModeByCanonicalKey(t *testing.T) {
 		},
 	}
 	var got map[string]any
-	modelsServed := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == pathModels {
-			modelsServed = true
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"config_info_list": []map[string]any{{
 					"config_name":           "DeepSeek-V4-Pro-Official",
@@ -1138,22 +1199,15 @@ func TestChatRequestFindsStoredMaxModeByCanonicalKey(t *testing.T) {
 	client.http = server.Client()
 	client.http.Transport = rewriteTransport{server: server.URL, round: server.Client().Transport}
 
-	// No IsMaxMode in the request and no warm catalog: the stored setting
-	// must still turn on max mode, and the cold-catalog refresh must run so
-	// caps say the model supports it.
+	// Pass-through: console stored max_mode is not invented when the client
+	// omits IsMaxMode.
 	if _, err := client.ChatNonStream(context.Background(), "acc1", translate.ChatRequest{
 		Model: "DeepSeek-V4-Pro-Official",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got["is_max_mode"] != float64(1) {
-		t.Fatalf("stored max mode not applied: %v", got)
-	}
-	if len(store.lookups) == 0 || store.lookups[0] != "trae/deepseek-v4-pro-official" {
-		t.Fatalf("lookup key mismatch: %v", store.lookups)
-	}
-	if !modelsServed {
-		t.Fatal("cold catalog should be refreshed before deciding max mode")
+	if _, ok := got["is_max_mode"]; ok {
+		t.Fatalf("pass-through must not invent stored max mode: %v", got)
 	}
 }
 
@@ -1205,8 +1259,8 @@ func TestSettingModelKeyMatchesConsoleCanonicalForm(t *testing.T) {
 		"glm-5.2":                  "glm-5.2",
 	}
 	for input, want := range cases {
-		if got := settingModelKey(input); got != want {
-			t.Fatalf("settingModelKey(%q)=%q want %q", input, got, want)
+		if got := accounts.CanonicalModelID(input); got != want {
+			t.Fatalf("accounts.CanonicalModelID(%q)=%q want %q", input, got, want)
 		}
 	}
 }
@@ -1285,6 +1339,85 @@ func TestExtractCodeOmitsMissingAndNull(t *testing.T) {
 	}
 }
 
+func TestChatRequestWireMapPrepareBodyObjMatchesPrepareBody(t *testing.T) {
+	req := translate.ChatRequest{
+		Model:       "glm-5.3",
+		Messages:    []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:       json.RawMessage(`[{"type":"function","function":{"name":"t","parameters":{"type":"object"}}}]`),
+		ToolChoice:  json.RawMessage(`{"type":"function","function":{"name":"t"}}`),
+		Temperature: json.RawMessage(`0.2`),
+		TopP:        json.RawMessage(`0.55`),
+	}
+	req.Messages = translate.SanitizeChatMessages(req.Messages)
+	obj, err := chatRequestWireMap(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepareBodyObj(context.Background(), obj, PrimaryScene)
+	fromMap, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Byte PrepareBody path (adapters) must stay equivalent for the OpenAI subset.
+	legacySrc, _ := json.Marshal(map[string]any{
+		"model": "glm-5.3", "messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		"tools":       []any{map[string]any{"type": "function", "function": map[string]any{"name": "t", "parameters": map[string]any{"type": "object"}}}},
+		"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": "t"}},
+		"temperature": json.Number("0.2"), "top_p": json.Number("0.55"),
+	})
+	fromBytes := PrepareBody(legacySrc, PrimaryScene)
+	var want, got map[string]any
+	if err := json.Unmarshal(fromBytes, &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(fromMap, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"stream", "function", "config_name", "model", "tool_choice"} {
+		if got[key] != want[key] {
+			t.Fatalf("%s: got %#v want %#v", key, got[key], want[key])
+		}
+	}
+}
+
+func TestPrepareBodyInvalidJSONReturnsSrc(t *testing.T) {
+	src := []byte(`not-json`)
+	if out := PrepareBody(src, PrimaryScene); string(out) != string(src) {
+		t.Fatalf("invalid JSON must stay identity, got %q", out)
+	}
+}
+
+func TestPrepareBodyOmitsGatewayToolResultFields(t *testing.T) {
+	src, _ := json.Marshal(map[string]any{
+		"model": "glm-5.3",
+		"messages": []any{
+			map[string]any{
+				"role":         "tool",
+				"tool_call_id": "t1",
+				"content":      "caption",
+				"tool_result_images": []any{
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "https://example.com/a.png"}},
+				},
+				"tool_result_is_error": true,
+			},
+		},
+	})
+	out := PrepareBody(src, PrimaryScene)
+	if strings.Contains(string(out), "tool_result_images") || strings.Contains(string(out), "tool_result_is_error") {
+		t.Fatalf("gateway-only fields leaked: %s", out)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatal(err)
+	}
+	messages := body["messages"].([]any)
+	message := messages[0].(map[string]any)
+	parts, ok := message["content"].([]any)
+	if !ok || len(parts) < 2 {
+		t.Fatalf("vision tool image must fold into content parts: %#v", message["content"])
+	}
+}
+
 func TestPrepareBodyForcesSoloShape(t *testing.T) {
 	out := PrepareBody([]byte(`{"model":"glm-5.3","stream":false,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"t","parameters":{"type":"object"}}}],"tool_choice":{"type":"function","function":{"name":"t"}}}`), PrimaryScene)
 	var body map[string]any
@@ -1308,6 +1441,22 @@ func TestPrepareBodyForcesSoloShape(t *testing.T) {
 	fn, _ := tool["function"].(map[string]any)
 	if _, ok := fn["parameters"].(string); !ok {
 		t.Fatalf("parameters should be JSON string: %v", fn["parameters"])
+	}
+}
+
+func TestPrepareBodyEmptyFunctionToolChoiceOmits(t *testing.T) {
+	// Pass-through: nameless forced choice must not invent string "auto".
+	out := PrepareBody([]byte(`{"model":"glm-5.3","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"t","parameters":{"type":"object"}}}],"tool_choice":{"type":"function","function":{"name":""}}}`), PrimaryScene)
+	var body map[string]any
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["tool_choice"]; ok {
+		t.Fatalf("omit must not invent tool_choice: %#v", body["tool_choice"])
+	}
+	tools, _ := body["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("tools must stay when choice is omitted: %#v", body["tools"])
 	}
 }
 
@@ -1462,7 +1611,7 @@ func TestHTTPClientUsesGlobalProxyWhenAccountIsBlank(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport, ok := httpClient.Transport.(*http.Transport)
+	transport, ok := providers.UnwrapTransport(httpClient.Transport).(*http.Transport)
 	if !ok || transport == nil {
 		t.Fatalf("transport = %#v", httpClient.Transport)
 	}
@@ -1566,12 +1715,18 @@ func TestQuotaShowsOnlyGeneralBucket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Work bucket (600/600, exhausted) must NOT be shown.
+	// Primary meter stays General-only; Work is detail-only via HasAddOn.
 	if info.Total != 2000 || info.Remaining != 1500 || info.Used != 500 {
 		t.Fatalf("quota must be General-only: %+v", info)
 	}
 	if info.Exceeded || len(info.Windows) != 0 {
-		t.Fatalf("work bucket leaked: %+v", info)
+		t.Fatalf("work bucket leaked into primary meter: %+v", info)
+	}
+	if !info.HasAddOn || info.AddOnTotal != 600 || info.AddOnUsed != 600 || info.AddOnRemaining != 0 {
+		t.Fatalf("work bucket missing from HasAddOn: %+v", info)
+	}
+	if info.AddOnAvailable == nil || *info.AddOnAvailable {
+		t.Fatalf("exhausted work bucket must set AddOnAvailable=false: %+v", info)
 	}
 }
 
@@ -1625,5 +1780,15 @@ func TestChatRoutesByModelScene(t *testing.T) {
 	}
 	if captured["kimi-k2.6"]["function"] != SecondaryScene {
 		t.Fatalf("secondary-scene model function=%v", captured["kimi-k2.6"]["function"])
+	}
+}
+
+func TestClassifyRedactsCredentialShapesInMessage(t *testing.T) {
+	got := Classify(500, `upstream boom Authorization: Bearer sk-live-ABCDEFGHijklmnop`)
+	if strings.Contains(got.Message, "sk-live-ABCDEFGHijklmnop") {
+		t.Fatalf("Classify leaked credential: %q", got.Message)
+	}
+	if !strings.Contains(got.Message, "Bearer [redacted]") && !strings.Contains(got.Message, "sk-[redacted]") {
+		t.Fatalf("Classify missing redaction: %q", got.Message)
 	}
 }

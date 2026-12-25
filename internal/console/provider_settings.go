@@ -11,17 +11,15 @@ import (
 )
 
 type providerPolicyInput struct {
-	Provider         string            `json:"provider"`
-	Region           string            `json:"region"`
-	CreditFloor      *float64          `json:"credit_floor"`
-	PercentFloor     *float64          `json:"percent_floor"`
-	ProxyURL         string            `json:"proxy_url"`
-	DropSystemPrompt *bool             `json:"drop_system_prompt"`
-	ModelAliases     map[string]string `json:"model_aliases"`
-	EnabledModels    []string          `json:"enabled_models"`
-	ModelsRestricted bool              `json:"models_restricted"`
-	CheckinTime      string            `json:"checkin_time"`
-	CheckinAuto      *bool             `json:"checkin_auto"`
+	Provider         string   `json:"provider"`
+	Region           string   `json:"region"`
+	CreditFloor      *float64 `json:"credit_floor"`
+	PercentFloor     *float64 `json:"percent_floor"`
+	ProxyURL         string   `json:"proxy_url"`
+	EnabledModels    []string `json:"enabled_models"`
+	ModelsRestricted bool     `json:"models_restricted"`
+	CheckinTime      string   `json:"checkin_time"`
+	CheckinAuto      *bool    `json:"checkin_auto"`
 }
 
 func (input providerPolicyInput) policy() accounts.ProviderPolicy {
@@ -31,8 +29,6 @@ func (input providerPolicyInput) policy() accounts.ProviderPolicy {
 		CreditFloor:      input.CreditFloor,
 		PercentFloor:     input.PercentFloor,
 		ProxyURL:         input.ProxyURL,
-		DropSystemPrompt: input.DropSystemPrompt,
-		ModelAliases:     input.ModelAliases,
 		EnabledModels:    input.EnabledModels,
 		ModelsRestricted: input.ModelsRestricted,
 		CheckinTime:      input.CheckinTime,
@@ -73,9 +69,9 @@ func (h *Handler) HandleProviderSettings(w http.ResponseWriter, r *http.Request)
 	}
 }
 
-// HandleProviderCatalog returns the full model catalog for one provider
-// region, bypassing account-level filters so a newly restricted provider can
-// still be edited back open.
+// HandleProviderCatalog returns the upstream model catalog for one provider
+// region. It deliberately skips gateway-allowed filtering so a newly
+// restricted provider can still be edited back open from the full upstream list.
 func (h *Handler) HandleProviderCatalog(w http.ResponseWriter, r *http.Request) {
 	if h == nil {
 		writeErr(w, http.StatusServiceUnavailable, "catalog_unavailable", "model catalog is not configured")
@@ -87,6 +83,8 @@ func (h *Handler) HandleProviderCatalog(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid_provider", "provider is required")
 		return
 	}
+	// Upstream expand view: per-account provider catalogs merged with
+	// provider+region dedupe, before enabled_models filtering.
 	models, err := h.fetchDisplayModels(false, "", appsvc.CatalogModeExpand)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "catalog_failed", err.Error())

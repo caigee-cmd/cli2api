@@ -39,7 +39,12 @@ func ResolveStreamFirstByteTimeout() time.Duration {
 	if value := durationFromEnv("CLI2API_STREAM_TTFB_MS", 5*time.Second); value > 0 {
 		return value
 	}
-	return durationFromEnv("QODER_STREAM_TTFB_MS", 5*time.Second)
+	if value := durationFromEnv("QODER_STREAM_TTFB_MS", 5*time.Second); value > 0 {
+		return value
+	}
+	// Unset env must still bound a hung upstream so the route can fail over;
+	// zero remains available when callers set StreamFirstByte explicitly.
+	return DefaultStreamFirstByteTimeout
 }
 
 func ResolveStreamIdleTimeout() time.Duration {
@@ -192,20 +197,11 @@ func (g *HeadDeadline) Complete(resp *http.Response, err error) (*http.Response,
 	return resp, nil
 }
 
-func (g *HeadDeadline) TimedOut() bool {
-	if g == nil {
-		return false
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.state == headTimedOut
-}
-
 // DoWithFirstByteTimeout is the shared implementation for every adapter that
 // needs a bounded response-head wait without imposing a total stream timeout.
 func DoWithFirstByteTimeout(client *http.Client, req *http.Request, timeout time.Duration) (*http.Response, error) {
 	if client == nil {
-		client = http.DefaultClient
+		client = DefaultHTTPClient()
 	}
 	guard, ctx := NewHeadDeadline(req.Context(), timeout)
 	resp, err := client.Do(req.WithContext(ctx))
@@ -226,6 +222,26 @@ func (b *cancelOnCloseBody) Close() error {
 		}
 	})
 	return err
+}
+
+// CollectedBody applies the shared stream-idle guard to a response body that a
+// provider forces to SSE and collects inside ChatNonStream. A stalled body then
+// fails with ErrStreamIdle within the same idle window the streaming relay
+// uses, instead of waiting for the executor's much longer NonStreamTimeout. A
+// non-positive timeout resolves CLI2API_STREAM_IDLE_MS (default 90s); a nil
+// response or body is a no-op.
+func CollectedBody(resp *http.Response, timeout time.Duration) *http.Response {
+	if resp == nil || resp.Body == nil {
+		return resp
+	}
+	if timeout <= 0 {
+		timeout = ResolveStreamIdleTimeout()
+	}
+	if timeout <= 0 {
+		return resp
+	}
+	resp.Body = NewIdleBody(resp.Body, timeout)
+	return resp
 }
 
 // IdleBody turns a stream that stops producing bytes into ErrStreamIdle. The

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -327,7 +328,7 @@ func TestResolveMaxReasoningHonorsRequestedLevel(t *testing.T) {
 	if level != "max" {
 		t.Fatalf("resolved level = %q", level)
 	}
-	body, err := buildChatBody(translate.ChatRequest{
+	body, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
 		Model: "GLM-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
 	}, "GLM-5.2", level, caps.Images)
 	if err != nil {
@@ -335,6 +336,208 @@ func TestResolveMaxReasoningHonorsRequestedLevel(t *testing.T) {
 	}
 	if body["reasoning_effort"] != "max" {
 		t.Fatalf("body reasoning_effort = %#v", body["reasoning_effort"])
+	}
+	// Pass-through: plain text turns must not invent tool_stream.
+	if _, ok := body["tool_stream"]; ok {
+		t.Fatalf("omit tools must not invent tool_stream: %#v", body["tool_stream"])
+	}
+	if body["prompt_cache_key"] == nil || body["prompt_cache_key"] == "" {
+		t.Fatal("user-anchored turn must set prompt_cache_key")
+	}
+	if body["chat_id"] != body["prompt_cache_key"] {
+		t.Fatalf("chat_id=%v prompt_cache_key=%v", body["chat_id"], body["prompt_cache_key"])
+	}
+}
+
+func TestChatNonStreamOmitsInventedFinishReason(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != chatPath {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeSSE(t, w, map[string]any{"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "hi"}}}})
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	outcome, err := client.ChatNonStream(context.Background(), "acct-1", translate.ChatRequest{
+		Model:    "GLM-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Content != "hi" {
+		t.Fatalf("content = %q", outcome.Content)
+	}
+	// Pass-through: upstream omit must not invent finish_reason "stop"
+	// or usage source "upstream".
+	if outcome.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", outcome.FinishReason)
+	}
+	if outcome.UsageSource != "" || outcome.PromptTokens != 0 || outcome.CompletionTokens != 0 {
+		t.Fatalf("must not invent usage: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+}
+
+func TestBuildChatBodyOmitsToolStreamWithoutTools(t *testing.T) {
+	t.Setenv("CLI2API_SHADOW_INVENT", "1")
+	policy.RefreshShadowInvent()
+	policy.ResetInvent()
+	defer func() {
+		t.Setenv("CLI2API_SHADOW_INVENT", "")
+		policy.RefreshShadowInvent()
+	}()
+
+	withTools, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
+		Model:    "GLM-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "weather?"}},
+		Tools:    json.RawMessage(`[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]`),
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withTools["tool_stream"] != true {
+		t.Fatalf("tools present must set tool_stream, got %#v", withTools["tool_stream"])
+	}
+	// Protocol scaffolding on a rebuilt body: silent fill, no per-request invent.
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "codearts" && ev.Field == "tool_stream" {
+			t.Fatalf("tool_stream must not LogInvent on every tool turn, got %+v", policy.RecentInvent())
+		}
+	}
+	if _, ok := withTools["tools"]; !ok {
+		t.Fatal("tools missing")
+	}
+	// Pass-through: tools present + omitted tool_choice invents nothing.
+	if _, ok := withTools["tool_choice"]; ok {
+		t.Fatalf("omit must not invent tool_choice: %#v", withTools["tool_choice"])
+	}
+
+	explicitAuto, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
+		Model:      "GLM-5.2",
+		Messages:   []translate.ChatMessage{{Role: "user", Content: "weather?"}},
+		Tools:      json.RawMessage(`[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]`),
+		ToolChoice: json.RawMessage(`"auto"`),
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicitAuto["tool_choice"] != "auto" {
+		t.Fatalf("explicit auto lost: %#v", explicitAuto["tool_choice"])
+	}
+
+	objectAuto, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
+		Model:      "GLM-5.2",
+		Messages:   []translate.ChatMessage{{Role: "user", Content: "weather?"}},
+		Tools:      json.RawMessage(`[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]`),
+		ToolChoice: json.RawMessage(`{"type":"auto"}`),
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if objectAuto["tool_choice"] != "auto" {
+		t.Fatalf("object auto must pass through as string, got %#v", objectAuto["tool_choice"])
+	}
+
+	for _, malformed := range []json.RawMessage{
+		json.RawMessage(`"nonsense"`),
+		json.RawMessage(`{"type":"any"}`),
+		json.RawMessage(`{"type":"function","function":{"name":""}}`),
+		json.RawMessage(`{"type":"function","function":{}}`),
+		json.RawMessage(`[1]`),
+	} {
+		body, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
+			Model:      "GLM-5.2",
+			Messages:   []translate.ChatMessage{{Role: "user", Content: "weather?"}},
+			Tools:      json.RawMessage(`[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]`),
+			ToolChoice: malformed,
+		}, "GLM-5.2", "", false)
+		if err != nil {
+			t.Fatalf("malformed %s: %v", malformed, err)
+		}
+		if got, ok := body["tool_choice"]; ok {
+			t.Fatalf("malformed present tool_choice %s must omit, not invent: %#v", malformed, got)
+		}
+	}
+
+	// No user text → chatIDFor returns ""; omit invents neither cache key nor chat_id.
+	emptyAnchor, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
+		Model:    "GLM-5.2",
+		Messages: []translate.ChatMessage{{Role: "system", Content: "rules only"}},
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := emptyAnchor["prompt_cache_key"]; ok {
+		t.Fatalf("empty anchor must not invent prompt_cache_key: %#v", emptyAnchor["prompt_cache_key"])
+	}
+	if _, ok := emptyAnchor["chat_id"]; ok {
+		t.Fatalf("empty anchor must not invent chat_id: %#v", emptyAnchor["chat_id"])
+	}
+	if _, ok := emptyAnchor["tool_stream"]; ok {
+		t.Fatalf("no tools must not invent tool_stream: %#v", emptyAnchor["tool_stream"])
+	}
+}
+
+func TestChatIDForPrefersConversationOverFirstUser(t *testing.T) {
+	ctx := providers.WithConversation(context.Background(), "cc-thread-1")
+	first, err := buildChatBody(ctx, "acct-1", translate.ChatRequest{
+		Model:    "GLM-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "turn one"}},
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := buildChatBody(ctx, "acct-1", translate.ChatRequest{
+		Model: "GLM-5.2",
+		Messages: []translate.ChatMessage{
+			{Role: "user", Content: "turn one"},
+			{Role: "assistant", Content: "ok"},
+			{Role: "user", Content: "turn two"},
+		},
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first["prompt_cache_key"] == nil || first["prompt_cache_key"] == "" {
+		t.Fatal("conversation-scoped turn must set prompt_cache_key")
+	}
+	if first["prompt_cache_key"] != second["prompt_cache_key"] {
+		t.Fatalf("multi-turn cache key drifted: %#v vs %#v", first["prompt_cache_key"], second["prompt_cache_key"])
+	}
+	otherAcct, err := buildChatBody(ctx, "acct-2", translate.ChatRequest{
+		Model:    "GLM-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "turn one"}},
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherAcct["prompt_cache_key"] == first["prompt_cache_key"] {
+		t.Fatal("different accounts must not share prompt_cache_key")
+	}
+	// No conversation → first-user hash; must not equal conversation-scoped id.
+	noConv, err := buildChatBody(context.Background(), "acct-1", translate.ChatRequest{
+		Model:    "GLM-5.2",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "turn one"}},
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noConv["prompt_cache_key"] == first["prompt_cache_key"] {
+		t.Fatal("user-text fallback must differ from conversation-scoped key")
+	}
+	// System-only + conversation still gets a cache lane.
+	systemOnly, err := buildChatBody(ctx, "acct-1", translate.ChatRequest{
+		Model:    "GLM-5.2",
+		Messages: []translate.ChatMessage{{Role: "system", Content: "rules only"}},
+	}, "GLM-5.2", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if systemOnly["prompt_cache_key"] != first["prompt_cache_key"] {
+		t.Fatalf("conversation key must apply without user text: %#v", systemOnly["prompt_cache_key"])
 	}
 }
 
@@ -347,12 +550,14 @@ func TestResolveStoredMaxReasoningHonorsConsoleSetting(t *testing.T) {
 	client.rememberCatalog("acct-1", []providers.ModelInfo{{
 		NativeModel: "GLM-5.2", PublicModel: "GLM-5.2",
 		Capabilities: providers.ModelCapabilities{
-			ReasoningOptions: []string{"high", "max"}, ReasoningDefault: "high",
+			Reasoning: true, ReasoningOptions: []string{"high", "max"}, ReasoningDefault: "high",
+			CanDisableThinking: true,
 		},
 	}}, nil)
+	// Pass-through: console stored effort is not invented when the client omits it.
 	level, _ := client.resolveLevel(context.Background(), "acct-1", "GLM-5.2", "")
-	if level != "max" {
-		t.Fatalf("stored max resolved to %q", level)
+	if level != "" {
+		t.Fatalf("must not invent stored reasoning, got %q", level)
 	}
 }
 
@@ -540,7 +745,9 @@ func TestProbeAndCheckin(t *testing.T) {
 			_, _ = io.WriteString(w, `{"user_id":"probe-user","user_name":"probe","domain_id":"probe-domain"}`)
 		case creditDeliveryPath:
 			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[{"campaignId":1,"title":"Daily","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","benefitAmount":100,"pendingTotalAmount":100,"extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}]}}`)
-		case creditClaimPath, creditConfirmPath:
+		case creditClaimPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":"benefit-1","benefitAmount":100}}`)
+		case creditConfirmPath:
 			_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
 		default:
 			http.NotFound(w, r)
@@ -666,7 +873,7 @@ func TestCheckinClaimsOnlyAutomaticCampaigns(t *testing.T) {
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			claimBodies = append(claimBodies, body)
-			_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":"benefit-daily","benefitAmount":100}}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -842,6 +1049,133 @@ func TestCheckinConfirmsBenefitWhenClaimReturnsID(t *testing.T) {
 	}
 }
 
+func TestCheckinNewUserOnlyIsNotDailySuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case creditDeliveryPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[
+				{"campaignId":4,"type":"NEW_USER_REGISTER","title":"New user","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","benefitAmount":100,"extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}
+			]}}`)
+		case creditClaimPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":"new-user-benefit","benefitAmount":100}}`)
+		case creditConfirmPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+	result, err := client.Checkin(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "skipped" || result.RewardCredits != 100 {
+		t.Fatalf("new-user reward must not be reported as daily success: %+v", result)
+	}
+}
+
+func TestCheckinStatusClaimableNewUserDoesNotMakeDailyPending(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != creditDeliveryPath {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"code":0,"data":{"items":[
+			{"campaignId":1,"type":"USER_LOGIN","title":"Daily","status":"CONFIRMED","claimable":false,"benefitUnit":"CREDIT","extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}},
+			{"campaignId":4,"type":"NEW_USER_REGISTER","title":"New user","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}
+		]}}`)
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+	result, err := client.CheckinStatus(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "already" {
+		t.Fatalf("claimable new-user reward changed daily status: %+v", result)
+	}
+}
+
+func TestCheckinConfirmFailureIsNotSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case creditDeliveryPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[
+				{"campaignId":1,"type":"USER_LOGIN","title":"Daily","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","benefitAmount":100,"extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}
+			]}}`)
+		case creditClaimPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":42,"benefitAmount":100}}`)
+		case creditConfirmPath:
+			http.Error(w, "confirm unavailable", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+	result, err := client.Checkin(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "error" || result.RewardCredits != 0 || !strings.Contains(result.Message, "confirmation failed") {
+		t.Fatalf("confirm failure was reported as success: %+v", result)
+	}
+}
+
+func TestCheckinConfirmBenefitNotFoundIsNotSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case creditDeliveryPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[
+				{"campaignId":1,"type":"USER_LOGIN","title":"Daily","status":"ELIGIBLE","claimable":true,"benefitUnit":"CREDIT","benefitAmount":100,"extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}
+			]}}`)
+		case creditClaimPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"id":42,"benefitAmount":100}}`)
+		case creditConfirmPath:
+			http.Error(w, "benefit not found", http.StatusNotFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+	result, err := client.Checkin(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "error" || result.RewardCredits != 0 || !strings.Contains(result.Message, "confirmation failed") {
+		t.Fatalf("missing benefit was reported as success: %+v", result)
+	}
+}
+func TestCheckinClaimedEmptyResponseDoesNotInventReward(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case creditDeliveryPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{"items":[
+				{"campaignId":1,"type":"USER_LOGIN","title":"Daily","status":"CLAIMED","claimable":false,"benefitUnit":"CREDIT","benefitAmount":100,"extra":{"startTime":"2026-01-01T00:00:00Z","endTime":"2027-01-01T00:00:00Z"}}
+			]}}`)
+		case creditClaimPath:
+			_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	client.nowFn = func() time.Time { return time.Date(2026, 11, 24, 4, 0, 0, 0, time.UTC) }
+	result, err := client.Checkin(context.Background(), "acct-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != "already" || result.RewardCredits != 0 {
+		t.Fatalf("claimed row invented a new reward: %+v", result)
+	}
+}
 func TestImporterAndClassifier(t *testing.T) {
 	credential, _ := testCredential().Encode()
 	imported, err := PrepareImport(credential)
@@ -1048,3 +1382,33 @@ func TestPreflightSSEEmbeddedImageRejectionIsInvalidRequest(t *testing.T) {
 		t.Fatalf("preflight err = %#v", err)
 	}
 }
+
+func TestForceRefreshReusesPeerRotatedSecurityToken(t *testing.T) {
+	rotated := Credential{
+		Format: CredentialFormat, AccessKeyID: "AK2", SecretAccessKey: "SK2",
+		SecurityToken: "STS2", RefreshToken: "refresh-2",
+		ExpiresAt:    time.Now().Add(time.Hour).Format(time.RFC3339Nano),
+		CodeVerifier: "verifier", ClientID: "client",
+	}
+	payload, err := rotated.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &memoryStore{payload: payload}
+	client := NewClient(store)
+	client.http = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("refresh must not run when peer already rotated the security token")
+		return nil, fmt.Errorf("unreachable")
+	})}
+	got, err := client.forceRefresh(context.Background(), "acc", "STS-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SecurityToken != "STS2" || got.RefreshToken != "refresh-2" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

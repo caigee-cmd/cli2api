@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface the adapter needs. It mirrors the Devin
@@ -33,25 +33,24 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	transports proxyutil.TransportCache
-
 	baseURL string
 
 	mu        sync.Mutex
 	catalog   []providers.ModelInfo
 	catalogAt time.Time
+	// streamIdleTimeout bounds silence while ChatNonStream collects the
+	// forced NDJSON stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 120 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		baseURL: BaseURL,
+		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		baseURL:           BaseURL,
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -106,15 +105,11 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
@@ -132,11 +127,12 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	return cred, nil
 }
 
-// endpointBase is the base used for outbound calls: the credential's origin when
-// set, otherwise the client default (BaseURL, or a SetBase override in tests).
+// endpointBase is the base used for outbound calls: a validated credential
+// origin when set, otherwise the client default (BaseURL, or a SetBase
+// override in tests). Poisoned overrides fall through to the official origin.
 func (c *Client) endpointBase(credential Credential) string {
-	if strings.TrimSpace(credential.BaseURL) != "" {
-		return strings.TrimRight(strings.TrimSpace(credential.BaseURL), "/")
+	if base, ok, err := credential.explicitBase(); err == nil && ok {
+		return base
 	}
 	if strings.TrimSpace(c.baseURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(c.baseURL), "/")
@@ -173,13 +169,14 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 // the existing paste-key tab.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           "command",
-		Credential:   credentialCodec{},
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{},
-		Prober:       c,
+		ID:              "command",
+		Credential:      credentialCodec{},
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{},
+		Prober:          c,
+		UpstreamDialect: providers.DialectPrivate,
 	}
 }
 

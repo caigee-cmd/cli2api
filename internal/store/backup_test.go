@@ -1,14 +1,17 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,6 +76,22 @@ func TestStoreBackupCreatesConsistentSQLiteSnapshot(t *testing.T) {
 	if secret != "secret-value" {
 		t.Fatalf("secret = %q", secret)
 	}
+
+	verification, err := verifySQLiteBackupDetailed(ctx, backup.Path)
+	if err != nil {
+		t.Fatalf("verify backup: %v", err)
+	}
+	raw, err := os.ReadFile(backup.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(raw)
+	if verification.SHA256 != hex.EncodeToString(digest[:]) {
+		t.Fatalf("backup sha256 = %q, want %x", verification.SHA256, digest)
+	}
+	if verification.QuickCheck != "ok" || verification.Size != int64(len(raw)) {
+		t.Fatalf("backup verification = %+v, size=%d", verification, len(raw))
+	}
 }
 
 func TestPublishedMigrationsKeepOrderedFilenameAndSQLDigest(t *testing.T) {
@@ -117,6 +136,20 @@ func TestPublishedMigrationsKeepOrderedFilenameAndSQLDigest(t *testing.T) {
 		{"035_aggregation_document.sql", "50fde5d314590553cf82caf1b593d807c92a569eaec54bd552caabdbc9be3f39"},
 		{"036_account_no_cooldown.sql", "a5264b3fb42bf194fbd9c86983658dec113f064b01b86cf3f9a53528ab81894e"},
 		{"037_api_key_secret.sql", "485696401f5eacbeb0a556f1c6ec936ae215d1d1ea248d8790331c2a97565b8f"},
+		{"038_account_cooldown_source.sql", "abf2195241b1319514edab6c7c009104dec75978bde17e322e5f530160e3cf77"},
+		{"039_drop_account_model_aliases.sql", "f71883ff60e5913ee32f71d7fadb425b07ebcd41195296d488d2ced9a8b44e71"},
+		{"040_account_available_window.sql", "873d9f5bd64fc99b430a4cb5de4ea635eed3a049b535bb5f3ba0a414dde15d05"},
+		{"041_account_available_schedule.sql", "707a9e41adc4526d9296b26772aae50104afe5b449fca03b27710d059e92ff30"},
+		{"042_request_logs_created_id.sql", "b7675a7820d3e845cda11338272d977de502f2251c5987a0f951177b7f2a8bc3"},
+		{"043_drop_unused_request_log_indexes.sql", "4a7a0e4164913055984bfca4bf94f8de682fcd70f71c87597433b299419701e1"},
+		{"044_request_log_gateway_timing.sql", "95c6ecc91a5415d0d79cc08eab6d7630e841156233708282e4fe0e5a64f6f7e1"},
+		{"045_request_attempt_details.sql", "4cc7b8dca5318a513272d2ad20c763919903f4cd6e0f274b8acea88867444617"},
+		{"046_secret_migration_state.sql", "6469afa1302110de71a443de2103351b3a2fb9f6655dc068c755b219ceeda688"},
+		{"047_credential_payload_composite_key.sql", "90fe800990e62a541b3a73c07217ae4981eb6cd7f433211f14c1e5fa84d3a521"},
+		{"048_request_lifecycle_response_state.sql", "f9b1c71c83b282475a8b2581e9f69c507d51a15519c415ea08917f677e0514d3"},
+		{"049_secret_migration_backup.sql", "0dd4c14704e12a422fa916e83912627881ed25fe0787f69cec195368fb7909a2"},
+		{"050_quota_facts.sql", "e9de61180ceae7f5da5258d9cd75758cee1dbe422360eeb3e91ee9c0ac0a9c95"},
+		{"051_usage_provenance_checkin_contract.sql", "de0c2d3d91d9040a4980523da89e7efd0aca445a8802d2d8bba91571dd72cafc"},
 	}
 	if len(sqliteMigrations) != len(want) {
 		t.Fatalf("migration count = %d, want %d", len(sqliteMigrations), len(want))
@@ -180,6 +213,37 @@ func TestStoreBackupPrunesOlderSnapshots(t *testing.T) {
 	}
 	if backups != 2 {
 		t.Fatalf("kept %d backups, want 2 (%v)", backups, entries)
+	}
+}
+
+func TestPruneSQLiteBackupsRemovesDeployCutoverResidue(t *testing.T) {
+	dir := t.TempDir()
+	keepName := "qoder-20261220T010203.000000000Z.db"
+	dropName := "qoder.db.pre-v0821-20261220-132613"
+	for _, name := range []string{keepName, dropName, "qoder.db.pre-old.db-wal", "operator-notes.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pruneSQLiteBackups(dir, 3); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, entry := range entries {
+		got[entry.Name()] = true
+	}
+	if !got[keepName] {
+		t.Fatalf("missing official backup %s (%v)", keepName, got)
+	}
+	if !got["operator-notes.txt"] {
+		t.Fatalf("pruned unrelated operator file (%v)", got)
+	}
+	if got[dropName] || got["qoder.db.pre-old.db-wal"] {
+		t.Fatalf("deploy residue still present (%v)", got)
 	}
 }
 
@@ -334,4 +398,131 @@ func TestStoreOpensDatabaseWithRetabbedProviderModelSettingsChecksum(t *testing.
 		t.Fatal(err)
 	}
 	reopened.Close()
+}
+
+func TestOpenStoreFailsClosedOnCorruptExistingDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "corrupt.db")
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) < 128 {
+		t.Fatalf("sqlite file too small: %d", len(raw))
+	}
+	for i := 100; i < 140; i++ {
+		raw[i] = 0xAB
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenStore(path); err == nil || !strings.Contains(err.Error(), "quick_check") {
+		t.Fatalf("corrupt database open error = %v, want quick_check failure", err)
+	}
+}
+
+func seedDatabaseBeforeQuotaFactsMigration(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &Store{db: db, path: path}
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatal(err)
+	}
+	for _, migration := range sqliteMigrations {
+		if migration.filename == quotaFactsMigrationFilename {
+			break
+		}
+		if err := store.applyMigration(ctx, migration); err != nil {
+			t.Fatalf("apply %s: %v", migration.filename, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO accounts (id, name, created_at, updated_at) VALUES ('acc', 'primary', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSchemaMigrationCreatesVerifiedEncryptedBackupWithKeyring(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	path := filepath.Join(root, "qoder.db")
+	backupDir := filepath.Join(root, "backups")
+	seedDatabaseBeforeQuotaFactsMigration(t, path)
+	ring := testKeyring(t, "master-1", testMasterKey(1), nil)
+	db, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	store := &Store{db: db, path: path, secrets: ring, schemaBackupDir: backupDir}
+	if err := store.runMigrationsWithBackup(ctx); err != nil {
+		t.Fatalf("runMigrationsWithBackup: %v", err)
+	}
+	defer store.Close()
+	evidence := store.lastSchemaBackup
+	if evidence.Path == "" || !evidence.Encrypted || evidence.QuickCheck != "ok" ||
+		len(evidence.SHA256) != 64 || evidence.SHA256 == "" || evidence.Size <= 0 {
+		t.Fatalf("schema migration backup evidence = %+v", evidence)
+	}
+	if !strings.HasSuffix(evidence.Name, sqliteEncryptedBackupSuffix) {
+		t.Fatalf("backup name = %q, want encrypted suffix", evidence.Name)
+	}
+	raw, err := os.ReadFile(evidence.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("SQLite format 3")) || bytes.Contains(raw, []byte("primary")) {
+		t.Fatal("encrypted schema migration backup retained plaintext SQLite bytes")
+	}
+	verified, err := verifyEncryptedSchemaMigrationBackup(ctx, evidence.Path, ring, schemaMigrationBackupPurpose(path))
+	if err != nil || verified.SHA256 != evidence.SHA256 || verified.QuickCheck != "ok" {
+		t.Fatalf("verify encrypted backup = %+v err=%v", verified, err)
+	}
+	if _, err := store.LatestQuotaFact(ctx, "acc"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("quota_facts table missing: %v", err)
+	}
+	wrongRing := testKeyring(t, "master-1", testMasterKey(2), nil)
+	if _, err := verifyEncryptedSchemaMigrationBackup(ctx, evidence.Path, wrongRing, schemaMigrationBackupPurpose(path)); err == nil {
+		t.Fatal("wrong master key decrypted encrypted schema migration backup")
+	}
+}
+
+func TestSchemaMigrationBackupFailsClosedWhenDirectoryUnwritable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "qoder.db")
+	seedDatabaseBeforeQuotaFactsMigration(t, path)
+	backupDir := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(backupDir, []byte("not-a-directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	store := &Store{db: db, path: path, schemaBackupDir: backupDir}
+	if err := store.runMigrationsWithBackup(context.Background()); err == nil {
+		t.Fatal("pending migration succeeded without verified backup")
+	}
+	var applied int
+	if err := store.DB().QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE filename = ?`, quotaFactsMigrationFilename).Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied != 0 {
+		t.Fatal("pending migration was recorded despite backup failure")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -1,16 +1,15 @@
 import { useEffect, useSyncExternalStore } from 'react'
 import { fetchLive, liveFrameKey, type LiveSnapshot } from '@/api/live'
 
-export const LIVE_POLL_MS = 2500
+export const LIVE_POLL_MS = 3000
 /** Samples kept client-side for the ~60s concurrency sparkline. */
 export const LIVE_SAMPLES = Math.round(60_000 / LIVE_POLL_MS)
 
 export type LiveSample = { at: number; value: number }
 
-/** Faster poll while InflightLiveCard is expanded. 800ms still gives two
- *  samples across the ~1.6s select-dwell window without paying for 150
- *  account-list reads per minute. */
-export const LIVE_POLL_EXPANDED_MS = 800
+/** Faster poll while InflightLiveCard is expanded. 1s still gives two
+ *  samples across the ~1.6s select-dwell window without hammering /api/live. */
+export const LIVE_POLL_EXPANDED_MS = 1000
 
 let liveFrame: LiveSnapshot | null = null
 let liveFrameToken = ''
@@ -69,10 +68,12 @@ export function useLive(opts?: { intervalMs?: number }) {
 
   useEffect(() => {
     let cancelled = false
+    let inflight = false
     let timer: ReturnType<typeof setInterval> | null = null
     const keep = Math.max(LIVE_SAMPLES, Math.round(60_000 / intervalMs))
     const tick = () => {
-      if (document.hidden) return
+      if (document.hidden || inflight) return
+      inflight = true
       void fetchLive()
         .then((data) => {
           if (cancelled) return
@@ -80,6 +81,7 @@ export function useLive(opts?: { intervalMs?: number }) {
           publishSample(data.in_flight, keep)
         })
         .catch(() => { /* keep last good snapshot */ })
+        .finally(() => { inflight = false })
     }
     const start = () => {
       if (timer || document.hidden) return

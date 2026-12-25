@@ -15,6 +15,7 @@ H3_RE = re.compile(r"^###\s+(.+?)\s*$")
 BULLET_RE = re.compile(r"^[-*]\s+\S")
 VERSION_RE = re.compile(r"^v?(\d+\.\d+\.\d+)(?:\s+-\s+\d{4}-\d{2}-\d{2})?$", re.IGNORECASE)
 FRAGMENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\.md$")
+BUILD_MARKER_RE = re.compile(r"^[ \t]*<!--\s*cli2api-(?:build-(?:sha|time)|min-compatible-version):.*?-->[ \t]*\r?\n?", re.MULTILINE)
 
 LANG_ALIASES = {
     "english": "English",
@@ -160,6 +161,10 @@ def render_notes(notes: dict[str, str]) -> str:
 
 
 def parse_rendered_notes(text: str) -> dict[str, str]:
+    # Release workflow appends private build metadata after the bilingual
+    # notes. It is part of the GitHub Release body so the updater can detect a
+    # fixed-version rebuild, but it must never leak into CHANGELOG.md.
+    text = BUILD_MARKER_RE.sub("", text)
     blocks = {
         LANG_ALIASES.get(title.strip().lower(), title): "\n".join(body).strip()
         for title, body in parse_h2(text)
@@ -201,6 +206,36 @@ def insert_version_section(original: str, title: str, notes: dict[str, str]) -> 
         return original.rstrip() + "\n\n" + section
     start = match.start()
     return original[:start].rstrip() + "\n\n" + section + "\n" + original[start:]
+
+
+def replace_version_section(original: str, version: str, title: str, notes: dict[str, str]) -> str:
+    """Rewrite one version section in place with fresh published notes.
+
+    The GitHub Release body is authoritative once a tag is public. Re-publishing
+    the same version (a rerun after a failed pre-publication job, or a re-tag)
+    can leave the archived section behind that body; the archive job updates the
+    section instead of failing the whole release run.
+    """
+    section = render_version_section(title, notes).rstrip()
+    lines = original.splitlines()
+    start: int | None = None
+    end = len(lines)
+    for index, line in enumerate(lines):
+        match = H2_RE.match(line)
+        if not match:
+            continue
+        if start is None:
+            if section_heading_version(match.group(1).strip()) == version:
+                start = index
+            continue
+        end = index
+        break
+    if start is None:
+        raise ChangelogError(f"CHANGELOG.md has no {version} section")
+    head = "\n".join(lines[:start]).rstrip()
+    tail = "\n".join(lines[end:]).rstrip()
+    parts = [part for part in (head, section, tail) if part]
+    return "\n\n".join(parts) + "\n"
 
 
 def load_changelog(path: Path) -> list[tuple[str, list[str]]]:
@@ -259,6 +294,22 @@ def merge_notes(items: list[dict[str, str]]) -> dict[str, str]:
     return merged
 
 
+def merge_note_texts(blocks: list[str]) -> str:
+    """Merge note blocks while keeping identical bullet items once."""
+    seen: set[str] = set()
+    lines: list[str] = []
+    for block in blocks:
+        for line in block.strip().splitlines():
+            stripped = line.strip()
+            if BULLET_RE.match(stripped):
+                item = re.sub(r"^[-*]\s+", "", stripped)
+                if item in seen:
+                    continue
+                seen.add(item)
+            lines.append(line.rstrip())
+    return "\n".join(lines).strip()
+
+
 def extract_unreleased(unreleased_dir: Path) -> str:
     fragments = load_fragments(unreleased_dir)
     if not fragments:
@@ -275,18 +326,34 @@ def extract(changelog: Path, unreleased_dir: Path, version: str) -> str:
 
 
 def extract_for_release(changelog: Path, unreleased_dir: Path, version: str) -> str:
-    fragments = load_fragments(unreleased_dir)
-    if fragments:
-        return render_notes(merge_notes([notes for _, notes in fragments]))
-
     wanted = normalize_version(version)
-    try:
-        title, body = find_section(load_changelog(changelog), wanted)
-    except ChangelogError as exc:
+    archived: dict[str, str] | None = None
+    for title, notes in validate_changelog(changelog):
+        if section_heading_version(title) == wanted:
+            archived = notes
+            break
+
+    fragments = load_fragments(unreleased_dir)
+    if not fragments:
+        if archived is not None:
+            return render_notes(archived)
         raise ChangelogError(
             f"add bilingual files in changelog/unreleased/ before releasing {wanted}"
-        ) from exc
-    return render_notes(notes_from_section(body, title))
+        )
+
+    fresh = merge_notes([notes for _, notes in fragments])
+    if archived is None:
+        return render_notes(fresh)
+
+    # Fixed-version refreshes publish the same version more than once. Keep
+    # the previously archived notes and append the new fragments instead of
+    # replacing the release body and CHANGELOG section.
+    combined = {
+        lang: merge_note_texts([archived[lang], fresh[lang]])
+        for lang in ("English", "中文")
+    }
+    combined = require_notes(combined, f"{wanted} release notes")
+    return render_notes(combined)
 
 
 def validate_changelog(path: Path) -> list[tuple[str, dict[str, str]]]:
@@ -355,19 +422,21 @@ def consume(
 
     published = parse_rendered_notes(notes_text)
     original = changelog.read_text(encoding="utf-8")
-    found = False
+    archived: dict[str, str] | None = None
     for title, notes in validate_changelog(changelog):
-        existing = section_heading_version(title)
-        if existing != version:
+        if section_heading_version(title) != version:
             continue
-        if notes != published:
-            raise ChangelogError(f"{version} already exists with different notes")
-        found = True
+        archived = notes
         break
 
     rewritten = original
-    if not found:
+    if archived is None:
         rewritten = insert_version_section(original, f"{version} - {date}", published)
+    elif archived != published:
+        # The GitHub Release body wins: re-publishing a version can differ from
+        # the section an earlier archive run wrote. Update the archive so the
+        # job succeeds after `publish` instead of failing the whole run.
+        rewritten = replace_version_section(original, version, f"{version} - {date}", published)
     if not rewritten.startswith("# Changelog"):
         rewritten = CHANGELOG_INTRO + "\n" + rewritten.lstrip()
 
@@ -453,6 +522,103 @@ Published user-facing notes.
         assert "Keep leftover work" in remaining
         assert "Add host updater" not in remaining
         assert consume(changelog, unreleased, "0.1.1", "2026-08-24", notes, ["host-updater.md"]) is False
+
+    with _temp_tree() as (root, changelog, unreleased):
+        changelog.write_text(sample_archive, encoding="utf-8")
+        marked = notes + "\n<!-- cli2api-build-sha: " + "a" * 40 + " -->\n<!-- cli2api-build-time: 2026-08-24T01:02:03Z -->\n"
+        assert consume(changelog, unreleased, "0.1.1", "2026-08-24", marked, []) is True
+        archived = changelog.read_text(encoding="utf-8")
+        assert "cli2api-build-" not in archived
+        assert "- Add host updater" in archived
+
+    with _temp_tree() as (root, changelog, unreleased):
+        # A rerun/re-tag publishes a different body for a version whose section
+        # an earlier archive run already wrote. The archive job must update the
+        # section from the published release body, not fail after the tag.
+        changelog.write_text(
+            sample_archive
+            + """
+## 0.1.1 - 2026-08-23
+
+### English
+
+- Old archived body
+
+### 中文
+
+- 旧归档内容
+""",
+            encoding="utf-8",
+        )
+        (unreleased / "host-updater.md").write_text(
+            """### English
+
+- Add host updater
+
+### 中文
+
+- 增加本机更新器
+""",
+            encoding="utf-8",
+        )
+        notes = extract_for_release(changelog, unreleased, "v0.1.1")
+        assert "- Old archived body" in notes
+        assert "- Add host updater" in notes
+        assert "- 旧归档内容" in notes
+        assert "- 增加本机更新器" in notes
+        assert consume(changelog, unreleased, "0.1.1", "2026-08-24", notes, ["host-updater.md"]) is True
+        replay = changelog.read_text(encoding="utf-8")
+        assert "## 0.1.1 - 2026-08-24" in replay
+        assert "- Add host updater" in replay
+        assert "- Old archived body" in replay
+        assert replay.count("## 0.1.1") == 1
+        assert "\n\n## 0.1.0 - 2026-08-22\n" in replay
+        assert not (unreleased / "host-updater.md").exists()
+        # A second identical run is a no-op.
+        assert consume(changelog, unreleased, "0.1.1", "2026-08-24", notes, ["host-updater.md"]) is False
+
+    with _temp_tree() as (root, changelog, unreleased):
+        changelog.write_text(sample_archive, encoding="utf-8")
+        marked = notes + "\n<!-- cli2api-build-sha: " + "a" * 40 + " -->\n<!-- cli2api-build-time: 2026-08-24T01:02:03Z -->\n"
+        assert consume(changelog, unreleased, "0.1.1", "2026-08-24", marked, []) is True
+        archived = changelog.read_text(encoding="utf-8")
+        assert "cli2api-build-" not in archived
+        assert "- Add host updater" in archived
+
+    with _temp_tree() as (root, changelog, unreleased):
+        changelog.write_text(
+            sample_archive
+            + """
+## 0.1.1 - 2026-08-23
+
+### English
+
+- Keep existing release note
+
+### 中文
+
+- 保留已有发布说明
+""",
+            encoding="utf-8",
+        )
+        (unreleased / "same-note.md").write_text(
+            """### English
+
+- Keep existing release note
+- Add a second note
+
+### 中文
+
+- 保留已有发布说明
+- 增加第二条说明
+""",
+            encoding="utf-8",
+        )
+        notes = extract_for_release(changelog, unreleased, "v0.1.1")
+        assert notes.count("- Keep existing release note") == 1
+        assert notes.count("- 保留已有发布说明") == 1
+        assert "- Add a second note" in notes
+        assert "- 增加第二条说明" in notes
 
     with _temp_tree() as (root, changelog, unreleased):
         changelog.write_text(sample_archive, encoding="utf-8")

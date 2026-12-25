@@ -215,7 +215,7 @@ func (c *Client) quotaRequest(ctx context.Context, accountID string, method, pat
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
-		refreshed, refreshErr := c.forceRefresh(ctx, accountID)
+		refreshed, refreshErr := c.forceRefresh(ctx, accountID, credential.AccessToken)
 		if refreshErr != nil {
 			return nil, resp.StatusCode, refreshErr
 		}

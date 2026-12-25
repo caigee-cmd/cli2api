@@ -89,7 +89,9 @@ func SetSOLOHeaders(header http.Header, credential Credential, stream bool) {
 	header.Set("X-App-Version-Code", IdeVersionCode)
 	header.Set("X-Ide-Version-Type", "stable")
 	header.Set("X-Device-Type", "windows")
+	header.Set("X-Device-Cpu", DeviceCPU)
 	header.Set("X-OS-Version", OSVersion)
+	header.Set("X-System-Type", DeviceOSInfo)
 	header.Set("X-Device-Brand", DeviceBrand)
 	header.Set("Request-Traffic-Type", "prod")
 	if credential.MachineID != "" {
@@ -102,6 +104,14 @@ func SetSOLOHeaders(header http.Header, credential Credential, stream bool) {
 
 func SetChatHeaders(header http.Header, credential Credential) {
 	SetSOLOHeaders(header, credential, true)
+}
+
+// SetSessionUsageHeaders mirrors the authenticated Solo request identity for
+// the post-stream session billing lookup. The endpoint lives on the same host
+// as llm_utils_chat and accepts the IDE auth headers with a JSON Accept.
+func SetSessionUsageHeaders(header http.Header, credential Credential) {
+	SetSOLOHeaders(header, credential, false)
+	header.Set("X-Request-Id", newRequestUUID())
 }
 
 func SetCatalogHeaders(header http.Header, credential Credential) {

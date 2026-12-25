@@ -2,7 +2,10 @@ package deveco
 
 import (
 	"encoding/json"
+	"io"
 	"strings"
+
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 )
 
 // DevEco reports context overflow in its own dialect: streaming turns end
@@ -22,6 +25,22 @@ var overflowTextPatterns = []string{
 	"context length exceeded",
 	"context_length_exceeded",
 	"request entity too large",
+}
+
+// overflowPayloadMaybe is the cheap gate before a full map unmarshal. Ordinary
+// chat deltas never mention these markers; only overflow / context-limit
+// frames need the rewrite path.
+func overflowPayloadMaybe(text string) bool {
+	if strings.Contains(text, "OverLimitRequestBody") {
+		return true
+	}
+	lower := strings.ToLower(text)
+	for _, pattern := range overflowTextPatterns {
+		if strings.Contains(lower, strings.ToLower(pattern)) {
+			return true
+		}
+	}
+	return false
 }
 
 func isContextOverflowPayload(payload map[string]any) bool {
@@ -105,6 +124,37 @@ func normalizeContextOverflowPayload(payload map[string]any) map[string]any {
 	}
 }
 
+// wrapOverflowSSE rewrites overflow-shaped SSE frames to OpenAI-compatible
+// context_length_exceeded errors while the stream is relayed (HTTP 200 path).
+func wrapOverflowSSE(body io.ReadCloser) io.ReadCloser {
+	if body == nil {
+		return nil
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		defer body.Close()
+		scanner, release := stream.NewScanner(body, 8*1024*1024)
+		defer release()
+		var writeErr error
+		for scanner.Scan() {
+			line := rewriteContextOverflowSseLine(scanner.Text())
+			if _, writeErr = io.WriteString(pw, line+"\n"); writeErr != nil {
+				break
+			}
+		}
+		if writeErr != nil {
+			_ = pw.CloseWithError(writeErr)
+			return
+		}
+		if err := scanner.Err(); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		_ = pw.Close()
+	}()
+	return pr
+}
+
 // rewriteContextOverflowSseLine rewrites one SSE `data:` line carrying a
 // DevEco overflow error.
 func rewriteContextOverflowSseLine(line string) string {
@@ -122,6 +172,9 @@ func rewriteContextOverflowSseLine(line string) string {
 	if payloadText == "" || payloadText == "[DONE]" {
 		return line + carriage
 	}
+	if !overflowPayloadMaybe(payloadText) {
+		return line + carriage
+	}
 	var payload map[string]any
 	if json.Unmarshal([]byte(payloadText), &payload) != nil {
 		return line + carriage
@@ -137,29 +190,15 @@ func rewriteContextOverflowSseLine(line string) string {
 	return line[:idx] + prefix + " " + string(encoded) + carriage
 }
 
-// rewriteContextOverflowBody rewrites a whole non-stream JSON overflow body;
-// empty string when it is not an overflow.
-func rewriteContextOverflowBody(text string) string {
-	var payload map[string]any
-	if json.Unmarshal([]byte(strings.TrimSpace(text)), &payload) != nil {
-		return ""
-	}
-	normalized := normalizeContextOverflowPayload(payload)
-	if normalized == nil {
-		return ""
-	}
-	encoded, err := json.Marshal(normalized)
-	if err != nil {
-		return ""
-	}
-	return string(encoded)
-}
-
 // contextOverflowMessageFromBody returns the overflow message for a raw body,
 // or "" when it is not a context overflow.
 func contextOverflowMessageFromBody(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if !overflowPayloadMaybe(trimmed) {
+		return ""
+	}
 	var payload map[string]any
-	if json.Unmarshal([]byte(strings.TrimSpace(text)), &payload) != nil {
+	if json.Unmarshal([]byte(trimmed), &payload) != nil {
 		return ""
 	}
 	if !isContextOverflowPayload(payload) {

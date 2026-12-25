@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
@@ -23,6 +23,7 @@ const versionChannel = "opencode"
 func init() {
 	versionfeed.Register(versionChannel, ClientVersion, versionfeed.NPMSource{
 		Package: "opencode-ai",
+		Client:  providers.NewVersionFeedHTTPClient(),
 	})
 }
 
@@ -50,22 +51,21 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	transports proxyutil.TransportCache
-
 	mu       sync.Mutex
 	catalogs map[string]catalogCache
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 0,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		catalogs: map[string]catalogCache{},
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		catalogs:          map[string]catalogCache{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -103,15 +103,11 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
@@ -172,13 +168,16 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 // pasted API key, exposed through the PAT tab.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           ProviderID,
-		Credential:   credentialCodec{},
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{},
-		Prober:       c,
+		ID:              ProviderID,
+		Credential:      credentialCodec{},
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{},
+		Prober:          c,
+		UpstreamDialect: providers.DialectOpenAIChat,
+		NativeEntries:   []providers.NativeEntry{providers.NativeEntryChat},
+		NativeChat:      c,
 	}
 }
 
@@ -222,17 +221,27 @@ func catalogUserAgent() (version, agent string, explicit bool) {
 }
 
 // sessionID is stable for one account and one transcript so upstream prompt
-// cache can stick to the conversation.
-func sessionID(accountID string, req *translate.ChatRequest) string {
-	sum := sha256.New()
-	_, _ = sum.Write([]byte(strings.TrimSpace(accountID)))
-	if req != nil {
-		for _, message := range req.Messages {
-			_, _ = sum.Write([]byte{0})
-			_, _ = sum.Write([]byte(message.Role))
-			_, _ = sum.Write([]byte{0})
-			_, _ = sum.Write([]byte(translate.ContentToString(message.Content)))
-		}
+// cache can stick to the conversation. It anchors on the gateway conversation
+// key (header/body session id); when the client sends none it falls back to a
+// stable content seed (model + tools + system prefix + first user turn).
+// Hashing the whole history here would rotate the id on every appended turn
+// and split the cache lane, which is what this replaces.
+func sessionID(ctx context.Context, accountID string, req *translate.ChatRequest) string {
+	owner := strings.TrimSpace(accountID)
+	if conv := strings.TrimSpace(providers.ConversationFromContext(ctx)); conv != "" {
+		return hashSession(owner, conv)
 	}
-	return hex.EncodeToString(sum.Sum(nil))[:32]
+	seed := ""
+	if req != nil {
+		seed = translate.ContentSessionSeed(*req)
+	}
+	if seed == "" {
+		return hashSession(owner, owner)
+	}
+	return hashSession(owner, seed)
+}
+
+func hashSession(owner, seed string) string {
+	sum := sha256.Sum256([]byte("opencode-session|" + owner + "|" + seed))
+	return hex.EncodeToString(sum[:])[:32]
 }

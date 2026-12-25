@@ -743,6 +743,54 @@ func TestChatStreamRewritesWrappedFrames(t *testing.T) {
 	}
 }
 
+func TestOutcomeFromUpstreamSSEOmitsInventedFinishAndUsageSource(t *testing.T) {
+	raw := []byte(wrapChunk(`{"choices":[{"delta":{"content":"hi"}}]}`, 200))
+	out, err := outcomeFromUpstreamSSE("qwork-advanced", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Content != "hi" {
+		t.Fatalf("content = %q", out.Content)
+	}
+	// Pass-through: upstream omit must not invent finish_reason "stop" or
+	// usage source "estimate".
+	if out.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", out.FinishReason)
+	}
+	if out.UsageSource != "" {
+		t.Fatalf("must not invent usage source: %q", out.UsageSource)
+	}
+}
+
+func TestParseUpstreamLineTypedUnwrap(t *testing.T) {
+	// Typed outer unwrap must still surface the inner OpenAI chunk and status.
+	body, status, ok := parseUpstreamLine(`{"headers":{},"body":"{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}","statusCodeValue":200}`)
+	if !ok || status != 200 {
+		t.Fatalf("ok=%v status=%d", ok, status)
+	}
+	choices, _ := body["choices"].([]any)
+	if len(choices) != 1 {
+		t.Fatalf("choices = %#v", body["choices"])
+	}
+	// Empty / DONE nested bodies stay non-ok (heartbeat).
+	if _, _, ok := parseUpstreamLine(`{"headers":{},"body":"{}","statusCodeValue":200}`); ok {
+		t.Fatal("empty body must not be meaningful")
+	}
+	if _, _, ok := parseUpstreamLine(`{"headers":{},"body":"[DONE]","statusCodeValue":200}`); ok {
+		t.Fatal("[DONE] body must not be meaningful")
+	}
+	// Object body form (rare) still unwraps.
+	body, status, ok = parseUpstreamLine(`{"body":{"choices":[{"delta":{"content":"x"}}]},"statusCodeValue":201}`)
+	if !ok || status != 201 || body["choices"] == nil {
+		t.Fatalf("object body unwrap: ok=%v status=%d body=%#v", ok, status, body)
+	}
+	// Wrapper-only 4xx (no nested body) still surfaces as an error frame.
+	body, status, ok = parseUpstreamLine(`{"headers":{},"statusCodeValue":401}`)
+	if !ok || status != 401 || body["message"] == nil {
+		t.Fatalf("wrapper-only error: ok=%v status=%d body=%#v", ok, status, body)
+	}
+}
+
 func TestChatNonStreamAggregatesContentToolsReasoningUsage(t *testing.T) {
 	payload, _ := readyCredential().Encode()
 	store := &memStore{region: "global", items: map[string][]byte{"acc1": payload}}
@@ -1218,6 +1266,36 @@ func TestChatStreamSurfacesTrailingErrorAfterContent(t *testing.T) {
 	}
 }
 
+func TestWriteOpenAIChunksOmitsInventedStopOnTruncatedStream(t *testing.T) {
+	var out strings.Builder
+	stream := wrapChunk(`{"choices":[{"delta":{"content":"partial"}}]}`, 200)
+	if err := writeOpenAIChunks(&out, strings.NewReader(stream), "qwork-advanced"); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	if !strings.Contains(text, `"content":"partial"`) {
+		t.Fatalf("missing partial content:\n%s", text)
+	}
+	if strings.Contains(text, `"finish_reason":"stop"`) {
+		t.Fatalf("must not invent finish_reason stop:\n%s", text)
+	}
+	if !strings.Contains(text, "data: [DONE]") {
+		t.Fatalf("missing terminal [DONE]:\n%s", text)
+	}
+}
+
+func TestWriteOpenAIChunksSalvagesTruncatedToolCalls(t *testing.T) {
+	var out strings.Builder
+	stream := wrapChunk(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_time","arguments":"{}"}}]}}]}`, 200)
+	if err := writeOpenAIChunks(&out, strings.NewReader(stream), "qwork-advanced"); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	if !strings.Contains(text, `"finish_reason":"tool_calls"`) {
+		t.Fatalf("missing tool_calls finish_reason:\n%s", text)
+	}
+}
+
 func TestAdapterBundle(t *testing.T) {
 	adapter := NewClient(&memStore{}).Adapter()
 	if adapter.ID != "qwenwork" {
@@ -1244,10 +1322,10 @@ func TestStaleCallerReusesRotatedCredential(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"token": "at2", "refresh_token": "rt2", "expires_in": 7200})
 	}))
 	stale, _ := DecodeCredential(payload)
-	if _, err := client.singleFlightRefresh(context.Background(), "acc1", stale); err != nil {
+	if _, err := client.singleFlightRefresh(context.Background(), "acc1", stale, false); err != nil {
 		t.Fatal(err)
 	}
-	second, err := client.singleFlightRefresh(context.Background(), "acc1", stale)
+	second, err := client.singleFlightRefresh(context.Background(), "acc1", stale, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1271,7 +1349,7 @@ func TestRefreshSurvivesCancelledCaller(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		_ = json.NewEncoder(w).Encode(map[string]any{"token": "at2", "refresh_token": "rt2", "expires_in": 7200})
 	}))
-	if _, err := client.singleFlightRefresh(ctx, "acc1", expiring); err != nil {
+	if _, err := client.singleFlightRefresh(ctx, "acc1", expiring, false); err != nil {
 		t.Fatal(err)
 	}
 	saved, _ := client.loadCredential(context.Background(), "acc1")
@@ -1391,10 +1469,89 @@ func TestChatBodyClampsMaxTokensToCatalog(t *testing.T) {
 	body := buildChatBody(translate.ChatRequest{
 		Messages:  []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		MaxTokens: json.RawMessage(`100000`),
-	}, "qwork-advanced", 32768)
+	}, "qwork-advanced", 32768, providers.ModelCapabilities{}, false, "")
 	parameters, _ := body["parameters"].(map[string]any)
 	if parameters["max_tokens"] != 32768 {
 		t.Fatalf("max_tokens=%v", parameters["max_tokens"])
+	}
+}
+
+func TestChatBodyOmitsEmptyTools(t *testing.T) {
+	omit := buildChatBody(translate.ChatRequest{
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false, "")
+	if _, ok := omit["tools"]; ok {
+		t.Fatalf("omit must not invent tools:[]: %#v", omit["tools"])
+	}
+
+	empty := buildChatBody(translate.ChatRequest{
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:    json.RawMessage(`[]`),
+	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false, "")
+	if _, ok := empty["tools"]; ok {
+		t.Fatalf("empty tools:[] must be omitted: %#v", empty["tools"])
+	}
+
+	none := buildChatBody(translate.ChatRequest{
+		Messages:   []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:      json.RawMessage(`[{"type":"function","function":{"name":"lookup"}}]`),
+		ToolChoice: json.RawMessage(`"none"`),
+	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false, "")
+	if _, ok := none["tools"]; ok {
+		t.Fatalf("tool_choice=none must omit tools: %#v", none["tools"])
+	}
+
+	present := buildChatBody(translate.ChatRequest{
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:    json.RawMessage(`[{"type":"function","function":{"name":"lookup"}}]`),
+	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false, "")
+	if _, ok := present["tools"]; !ok {
+		t.Fatal("non-empty tools must be kept")
+	}
+}
+
+func TestChatBodyOmitsInventedReasoningAndVL(t *testing.T) {
+	omit := buildChatBody(translate.ChatRequest{
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "qwork-advanced", 0, providers.ModelCapabilities{}, false, "")
+	cfg, _ := omit["model_config"].(map[string]any)
+	if _, ok := cfg["is_reasoning"]; ok {
+		t.Fatalf("omit must not invent is_reasoning: %#v", cfg["is_reasoning"])
+	}
+	if _, ok := cfg["is_vl"]; ok {
+		t.Fatalf("unknown catalog must not invent is_vl: %#v", cfg["is_vl"])
+	}
+	extra, _ := omit["chat_context"].(map[string]any)
+	extraMap, _ := extra["extra"].(map[string]any)
+	modelCfg, _ := extraMap["modelConfig"].(map[string]any)
+	if _, ok := modelCfg["is_reasoning"]; ok {
+		t.Fatalf("chat_context omit must not invent is_reasoning: %#v", modelCfg["is_reasoning"])
+	}
+
+	on := true
+	enabled := buildChatBody(translate.ChatRequest{
+		Messages:       []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		EnableThinking: &on,
+	}, "qwork-advanced", 0, providers.ModelCapabilities{Images: true}, true, "")
+	cfg, _ = enabled["model_config"].(map[string]any)
+	if cfg["is_reasoning"] != true {
+		t.Fatalf("explicit thinking must set is_reasoning true, got %#v", cfg["is_reasoning"])
+	}
+	if cfg["is_vl"] != true {
+		t.Fatalf("known catalog Images must set is_vl, got %#v", cfg["is_vl"])
+	}
+
+	off := false
+	disabled := buildChatBody(translate.ChatRequest{
+		Messages:       []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		EnableThinking: &off,
+	}, "qwork-text", 0, providers.ModelCapabilities{Images: false}, true, "")
+	cfg, _ = disabled["model_config"].(map[string]any)
+	if cfg["is_reasoning"] != false {
+		t.Fatalf("explicit off must set is_reasoning false, got %#v", cfg["is_reasoning"])
+	}
+	if cfg["is_vl"] != false {
+		t.Fatalf("known non-VL catalog must set is_vl false, got %#v", cfg["is_vl"])
 	}
 }
 

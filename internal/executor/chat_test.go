@@ -41,6 +41,25 @@ func TestDecodeChatResultPreservesPromptCacheUsage(t *testing.T) {
 	}
 }
 
+func TestDecodeChatResultOmitsInventedFinishAndUsageSource(t *testing.T) {
+	result, err := decodeChatResult(translate.ChatRequest{Model: "m"}, []byte(`{
+		"model":"m",
+		"choices":[{"message":{"content":"OK"}}],
+		"usage":{"prompt_tokens":1,"completion_tokens":1}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: upstream omit must not invent finish_reason "stop" or
+	// usage source "estimate".
+	if result.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", result.FinishReason)
+	}
+	if result.UsageSource != "" {
+		t.Fatalf("must not invent usage source: %q", result.UsageSource)
+	}
+}
+
 func TestDecodeChatResultFallsBackToPromptCacheHitTokens(t *testing.T) {
 	result, err := decodeChatResult(translate.ChatRequest{Model: "deepseek-v4.1"}, []byte(`{
 			"model":"deepseek-v4.1",
@@ -237,6 +256,62 @@ func TestChatNonStreamCrossProviderFailoverReleasesRegionPin(t *testing.T) {
 	}
 }
 
+func TestChatNonStreamBareModelStickyQuotaEscapesToAnotherProvider(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"model":"shared","choices":[{"message":{"content":"OK-W"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
+	}))
+	defer other.Close()
+
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "q1", URL: "http://127.0.0.1:1", Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"shared"}})
+	pool.Upsert(Item{ID: "w1", URL: other.URL, Provider: "workbuddy", Region: "cn", Runtime: "child_process", Models: []string{"shared"}})
+	pool.MergeQuota("q1", &accounts.QuotaSnapshot{
+		Used: 100, Total: 100, Remaining: 0, Percentage: 100, Unit: "credits", Exceeded: true,
+	})
+
+	ex := NewChatExecutor(pool, "")
+	ex.HTTPClient = other.Client()
+	ex.SessionAffinity.Bind("session-quota-escape", "q1")
+
+	got, err := ex.ChatNonStream(WithSessionKey(context.Background(), "session-quota-escape"), translate.ChatRequest{
+		Model: "shared", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AccountID != "w1" || got.Provider != "workbuddy" {
+		t.Fatalf("got %+v, want bare cross-provider quota failover to w1", got)
+	}
+	if bound, ok := ex.SessionAffinity.Get("session-quota-escape"); !ok || bound != "w1" {
+		t.Fatalf("session binding = %q, %v; want w1", bound, ok)
+	}
+}
+
+func TestChatNonStreamExplicitProviderStickyKeepsQuotaTerminal(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("explicit provider scope must not escape to another provider")
+	}))
+	defer other.Close()
+
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{ID: "q1", URL: "http://127.0.0.1:1", Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"shared"}})
+	pool.Upsert(Item{ID: "w1", URL: other.URL, Provider: "workbuddy", Region: "cn", Runtime: "child_process", Models: []string{"shared"}})
+	pool.MergeQuota("q1", &accounts.QuotaSnapshot{
+		Used: 100, Total: 100, Remaining: 0, Percentage: 100, Unit: "credits", Exceeded: true,
+	})
+
+	ex := NewChatExecutor(pool, "")
+	ex.SessionAffinity.Bind("session-explicit-quota", "q1")
+	ctx := withProviderScope(WithSessionKey(context.Background(), "session-explicit-quota"), true)
+	_, err := ex.ChatNonStream(ctx, translate.ChatRequest{
+		Model: "shared", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "", "qoder")
+	var execution *ExecutionError
+	if !errors.As(err, &execution) || execution.Classified.Kind != accounts.KindQuota {
+		t.Fatalf("err = %v, want terminal quota error for explicit provider scope", err)
+	}
+}
+
 func TestChatNonStreamPinnedCNDoesNotEscapeToGlobal(t *testing.T) {
 	cn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Qoder-Account", "c1")
@@ -349,6 +424,14 @@ func TestRouteFailoverKeepsAttemptBudgetAndCrossesRegion(t *testing.T) {
 }
 
 func TestRouteLazyCatalogRefreshResolvesNewModel(t *testing.T) {
+	// The lazy-refresh gate is process-global so concurrent requests for one
+	// model share a single refresh. Reset it here: a repeated run in one
+	// `go test -count=N` process would otherwise be deduped for the fixed
+	// "new-model" key and skip the refresh against a freshly built pool.
+	lazyCatalogRefreshMu.Lock()
+	lazyCatalogRefreshAt = map[string]time.Time{}
+	lazyCatalogRefreshMu.Unlock()
+
 	p := NewPool(nil, nil)
 	p.Upsert(Item{ID: "a", Provider: "workbuddy", Region: "global", Models: []string{"old-model"}})
 	e := ChatExecutor{Pool: p}
@@ -469,31 +552,141 @@ func TestNewChatExecutorUsesProxyKeyForInternalDaemon(t *testing.T) {
 	}
 }
 
-// P1#4: when every eligible account is concurrency-saturated, pick must
-// return a rate-limit error (429) so the client gets a clean Retry-After
-// rather than a round-trip into the worker's own 429.
-func TestChatNonStreamAllSaturatedReturnsRateLimit(t *testing.T) {
-	pool := NewPool([]string{"http://127.0.0.1:1", "http://127.0.0.1:2"}, []string{"a", "b"})
-	pool.Upsert(Item{ID: "a", URL: "http://127.0.0.1:1", MaxInFlight: 1})
-	pool.Upsert(Item{ID: "b", URL: "http://127.0.0.1:2", MaxInFlight: 1})
-	pool.MergeHealth("a", true, false, 0, 0, "")
-	pool.MergeHealth("b", true, false, 0, 0, "")
-	if !pool.Acquire("a") || !pool.Acquire("b") {
-		t.Fatal("acquire a/b")
+// Account MaxInFlight constrains dispatch; it is not a gateway rate limiter.
+// A request that finds the account at its slot limit waits for release rather
+// than being rejected locally with 429.
+func TestChatNonStreamWaitsForSaturatedAccountSlot(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, `{"model":"glm-5.3","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
+	}))
+	defer upstream.Close()
+
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{
+		ID: "a", URL: upstream.URL, Provider: "qoder", Region: "global",
+		Runtime: "child_process", MaxInFlight: 1,
+	})
+	if !pool.Acquire("a") {
+		t.Fatal("acquire account slot")
 	}
 	ex := NewChatExecutor(pool, "")
-	_, err := ex.ChatNonStream(context.Background(), translate.ChatRequest{
-		Model: "glm-5.3", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
-	}, "", "")
-	if err == nil {
-		t.Fatal("expected a rate-limit error when all accounts are saturated")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	type outcome struct {
+		result ChatResult
+		err    error
 	}
-	var classified *ExecutionError
-	if !errors.As(err, &classified) || classified.Classified.Kind != accounts.KindRateLimit || classified.Classified.Status != 429 {
-		t.Fatalf("expected *ExecutionError{rate_limit,429}, got %#v", err)
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := ex.ChatNonStream(ctx, translate.ChatRequest{
+			Model: "glm-5.3", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		}, "", "")
+		done <- outcome{result: result, err: err}
+	}()
+	select {
+	case got := <-done:
+		t.Fatalf("request returned before account slot release: result=%+v err=%v", got.result, got.err)
+	case <-time.After(100 * time.Millisecond):
 	}
-	if classified.Classified.RetryAfter != 5*time.Second {
-		t.Fatalf("capacity retry-after=%s", classified.Classified.RetryAfter)
+	if hits.Load() != 0 {
+		t.Fatalf("upstream hits while account saturated = %d, want 0", hits.Load())
+	}
+	pool.Release("a")
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("queued request failed after slot release: %v", got.err)
+		}
+		if got.result.AccountID != "a" || hits.Load() != 1 {
+			t.Fatalf("queued result=%+v hits=%d, want account a and one upstream call", got.result, hits.Load())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued request did not resume after slot release")
+	}
+}
+
+// Two requests can both select the last idle account before either calls
+// Pool.Acquire. The loser must not consume its only attempt; it waits for the
+// account slot and can select the same account once the winner releases it.
+func TestRouteLoopAcquireRaceWaitsWithoutConsumingAttempt(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{
+		ID: "solo", Provider: "qoder", Region: "global", Runtime: "child_process",
+		Models: []string{"shared"}, MaxInFlight: 1,
+	})
+	executor := NewChatExecutor(pool, "")
+	loopA := executor.newRouteLoop(context.Background(), "", "", translate.ChatRequest{Model: "shared"})
+	loopB := executor.newRouteLoop(context.Background(), "", "", translate.ChatRequest{Model: "shared"})
+	loops := []*routeLoop{&loopA, &loopB}
+	type selection struct {
+		loop *routeLoop
+		item Item
+		err  error
+	}
+	start := make(chan struct{})
+	picked := make(chan selection, len(loops))
+	for _, loop := range loops {
+		go func(loop *routeLoop) {
+			<-start
+			item, err := loop.selectNext(executor, "shared")
+			picked <- selection{loop: loop, item: item, err: err}
+		}(loop)
+	}
+	close(start)
+
+	selections := make([]selection, len(loops))
+	for i := range selections {
+		selections[i] = <-picked
+		if selections[i].err != nil {
+			t.Fatalf("selection %d: %v", i, selections[i].err)
+		}
+		if selections[i].item.ID != "solo" || selections[i].loop.index != 0 {
+			t.Fatalf("selection %d = item:%+v index:%d, want solo at attempt 0", i, selections[i].item, selections[i].loop.index)
+		}
+	}
+
+	winner, loser := selections[0], selections[1]
+	if !executor.acquireInFlight("", winner.item.ID) {
+		t.Fatal("first contender should acquire the idle slot")
+	}
+	defer executor.releaseInFlight("", winner.item.ID)
+	if winner.loop.beginAttempt(executor, winner.item, "shared") != 0 || winner.loop.index != 1 {
+		t.Fatalf("winner attempt index=%d, want 1", winner.loop.index)
+	}
+	if executor.acquireInFlight("", loser.item.ID) {
+		executor.releaseInFlight("", loser.item.ID)
+		t.Fatal("second contender unexpectedly acquired a full slot")
+	}
+	if loser.loop.index != 0 {
+		t.Fatalf("lost Acquire consumed attempt: index=%d", loser.loop.index)
+	}
+	type retryPick struct {
+		item Item
+		err  error
+	}
+	pickedAgain := make(chan retryPick, 1)
+	go func() {
+		item, err := loser.loop.selectNext(executor, "shared")
+		pickedAgain <- retryPick{item: item, err: err}
+	}()
+	select {
+	case got := <-pickedAgain:
+		t.Fatalf("saturated re-pick returned before release: item=%+v err=%v", got.item, got.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	executor.releaseInFlight("", winner.item.ID)
+	select {
+	case got := <-pickedAgain:
+		if got.err != nil || got.item.ID != "solo" {
+			t.Fatalf("re-pick after release = item:%+v err:%v, want solo", got.item, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("saturated re-pick did not wake after release")
+	}
+	if loser.loop.index != 0 {
+		t.Fatalf("waiting re-pick consumed attempt: index=%d", loser.loop.index)
 	}
 }
 
@@ -643,6 +836,90 @@ func TestChatStreamProxyFailsOverEmptyFirstStream(t *testing.T) {
 	}
 }
 
+// Once the gateway heartbeat has flushed SSE headers, ChatStreamProxy must not
+// start another account: that would be a from-scratch retry on a committed
+// response (wrong X-CLI2API-Account, mixed tokens).
+func TestChatStreamProxyStopsFailoverAfterHeadersCommitted(t *testing.T) {
+	var aHits, bHits atomic.Int32
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aHits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		// Empty body: probe fails and would normally failover.
+	}))
+	defer a.Close()
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bHits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer b.Close()
+
+	pool := NewPool([]string{a.URL, b.URL}, []string{"a", "b"})
+	ex := NewChatExecutor(pool, "")
+	ex.HTTPClient = a.Client()
+
+	hint := &StreamRouteHint{}
+	hint.MarkHeadersCommitted()
+	ctx := WithStreamRouteHint(context.Background(), hint)
+
+	_, err := ex.ChatStreamProxy(ctx, translate.ChatRequest{
+		Model:    "minimax-m3",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "a", "")
+	if err == nil {
+		t.Fatal("expected error when failover is blocked after headers commit")
+	}
+	if aHits.Load() != 1 || bHits.Load() != 0 {
+		t.Fatalf("aHits=%d bHits=%d: must not attempt account b after headers commit", aHits.Load(), bHits.Load())
+	}
+}
+
+// If headers commit while the failing first attempt is still in flight, both
+// the continue-site guard and the post-pick re-check must keep account B idle,
+// and the route hint must stay frozen on A.
+func TestChatStreamProxyFreezesHintWhenCommitDuringFirstAttempt(t *testing.T) {
+	var aHits, bHits atomic.Int32
+	hint := &StreamRouteHint{}
+	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		aHits.Add(1)
+		hint.Set("a", "qoder")
+		hint.MarkHeadersCommitted()
+		http.Error(w, `{"error":{"message":"upstream boom"}}`, http.StatusBadGateway)
+	}))
+	defer a.Close()
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bHits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer b.Close()
+
+	pool := NewPool([]string{a.URL, b.URL}, []string{"a", "b"})
+	ex := NewChatExecutor(pool, "")
+	ex.HTTPClient = a.Client()
+	ctx := WithStreamRouteHint(context.Background(), hint)
+
+	_, err := ex.ChatStreamProxy(ctx, translate.ChatRequest{
+		Model:    "minimax-m3",
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "a", "")
+	if err == nil {
+		t.Fatal("expected error when headers commit during the first attempt")
+	}
+	if aHits.Load() != 1 || bHits.Load() != 0 {
+		t.Fatalf("aHits=%d bHits=%d: must not start B after headers commit", aHits.Load(), bHits.Load())
+	}
+	accountID, provider := hint.Get()
+	if accountID != "a" || provider != "qoder" {
+		t.Fatalf("hint = %s/%s after freeze; want a/qoder", accountID, provider)
+	}
+}
+
 // The worker turns an upstream failure before the first token into a structured
 // SSE error event. That event arrives before anything reaches the client, so it
 // must trigger a retry on another account instead of ending the stream.
@@ -706,6 +983,9 @@ func TestChatStreamProxyProbeCancelDoesNotMarkAccountHealthy(t *testing.T) {
 	pool := NewPool([]string{srv.URL}, []string{"a"})
 	ex := NewChatExecutor(pool, "")
 	ex.HTTPClient = srv.Client()
+	// Keep the probe idle-guard off so this case exercises the relay handoff
+	// when the client cancels after headers, not the first-byte deadline path.
+	ex.StreamFirstByte = 0
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -743,7 +1023,7 @@ func TestObserveStreamFailureCoolsDownQuotaAccount(t *testing.T) {
 	pool.Upsert(Item{ID: "acc-quota"})
 	ex := NewChatExecutor(pool, "")
 
-	ex.ObserveStreamFailure("acc-quota", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "acc-quota", &providers.Error{
 		Kind:    accounts.KindQuota,
 		Status:  429,
 		Message: "Your requests have exceeded the quota.",
@@ -893,7 +1173,7 @@ func TestObserveStreamFailureDropsProvenModel(t *testing.T) {
 	}
 
 	ex := NewChatExecutor(pool, "")
-	ex.ObserveStreamFailure("ready", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "ready", &providers.Error{
 		Kind:    accounts.KindModelNotAvailable,
 		Status:  400,
 		Message: "model not available",
@@ -917,7 +1197,7 @@ func TestObserveStreamCatalogUnavailablePreservesModel(t *testing.T) {
 	pool.MergeModels("ready", []string{"deepseek-v4-flash"})
 
 	ex := NewChatExecutor(pool, "")
-	ex.ObserveStreamFailure("ready", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "ready", &providers.Error{
 		Kind:    accounts.KindModelNotAvailable,
 		Status:  503,
 		Code:    "model_catalog_unavailable",
@@ -941,7 +1221,7 @@ func TestObserveStreamFailureWithoutModelTakesAccountDown(t *testing.T) {
 	pool.Upsert(Item{ID: "acc-quota"})
 	ex := NewChatExecutor(pool, "")
 
-	ex.ObserveStreamFailure("acc-quota", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "acc-quota", &providers.Error{
 		Kind:    accounts.KindQuota,
 		Status:  429,
 		Message: "Your requests have exceeded the quota.",
@@ -966,7 +1246,7 @@ func TestObserveStreamFailureUsesStrippedModel(t *testing.T) {
 
 	// Simulate the chat handler passing the bare model (req.Model after
 	// resolveProviderFilter), not the prefixed publicModel.
-	ex.ObserveStreamFailure("a", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "a", &providers.Error{
 		Kind:    accounts.KindRateLimit,
 		Status:  429,
 		Message: "too many requests",
@@ -1017,7 +1297,7 @@ func TestObserveStreamFailureScopesAutoModel(t *testing.T) {
 	})
 	ex := NewChatExecutor(pool, "")
 
-	ex.ObserveStreamFailure("a", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "a", &providers.Error{
 		Kind:    accounts.KindRateLimit,
 		Status:  429,
 		Message: "too many requests",
@@ -1042,14 +1322,14 @@ func TestObserveStreamFailureLeavesHealthyAccountAlone(t *testing.T) {
 
 	// The request body was rejected; retrying elsewhere cannot help and the
 	// account is not at fault, so it must stay schedulable.
-	ex.ObserveStreamFailure("acc-ok", &providers.Error{
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "acc-ok", &providers.Error{
 		Kind:    accounts.KindInvalidRequest,
 		Status:  400,
 		Message: "a message has empty content",
 	}, "glm-5.3")
 	// No error at all also means no state change.
-	ex.ObserveStreamFailure("acc-ok", nil, "glm-5.3")
-	ex.ObserveStreamFailure("", &providers.Error{Kind: accounts.KindQuota}, "glm-5.3")
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "acc-ok", nil, "glm-5.3")
+	ex.ObserveStreamFailure(context.Background(), translate.ChatRequest{}, "", &providers.Error{Kind: accounts.KindQuota}, "glm-5.3")
 
 	item, _ := pool.ByID("acc-ok")
 	if item.LastKind != "" || !item.DownUntil.IsZero() {
@@ -1057,70 +1337,23 @@ func TestObserveStreamFailureLeavesHealthyAccountAlone(t *testing.T) {
 	}
 }
 
-// Legacy child-process accounts still send the worker payload through HTTP.
-// Account aliases and native model spellings must be applied on that path too;
-// otherwise the worker receives the public alias verbatim and the alias is
-// silently ignored.
-func TestChatNonStreamWorkerAppliesAccountAlias(t *testing.T) {
-	var seen atomic.Value
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Model string `json:"model"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		seen.Store(body.Model)
-		_, _ = io.WriteString(w, `{"model":"model-a","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
-	}))
-	defer server.Close()
+func TestObserveStreamFailureForgetsStickyBinding(t *testing.T) {
+	pool := NewPool([]string{"http://127.0.0.1:1"}, []string{"acc-quota"})
+	pool.Upsert(Item{ID: "acc-quota", Provider: "qoder", Region: "global", Models: []string{"glm-5.3"}})
+	ex := NewChatExecutor(pool, "")
+	ex.SessionAffinity = NewSessionAffinity(time.Hour, 16)
+	ex.SessionAffinity.Bind("sess-midstream", "acc-quota")
 
-	pool := NewPool(nil, nil)
-	pool.Upsert(Item{
-		ID: "a", URL: server.URL, Provider: "qoder", Region: "global", Runtime: "child_process",
-		Models: []string{"model-a"}, ModelAliases: map[string]string{"model-b": "model-a"},
-	})
-	executor := NewChatExecutor(pool, "")
-	result, err := executor.ChatNonStream(context.Background(), translate.ChatRequest{
-		Model: "model-b", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
-	}, "", "")
-	if err != nil || result.AccountID != "a" {
-		t.Fatalf("result = %+v, err=%v", result, err)
-	}
-	if got := seen.Load(); got != "model-a" {
-		t.Fatalf("worker model = %v want model-a", got)
-	}
-}
+	ctx := WithSessionKey(context.Background(), "sess-midstream")
+	ex.ObserveStreamFailure(ctx, translate.ChatRequest{Model: "glm-5.3"}, "acc-quota", &providers.Error{
+		Kind: accounts.KindQuota, Status: 429, Message: "quota exhausted",
+	}, "glm-5.3")
 
-func TestChatStreamProxyWorkerAppliesAccountAlias(t *testing.T) {
-	var seen atomic.Value
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Model string `json:"model"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		seen.Store(body.Model)
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-	}))
-	defer server.Close()
-
-	pool := NewPool(nil, nil)
-	pool.Upsert(Item{
-		ID: "a", URL: server.URL, Provider: "qoder", Region: "global", Runtime: "child_process",
-		Models: []string{"model-a"}, ModelAliases: map[string]string{"model-b": "model-a"},
-	})
-	executor := NewChatExecutor(pool, "")
-	result, err := executor.ChatStreamProxy(context.Background(), translate.ChatRequest{
-		Model: "model-b", Stream: true, Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
-	}, "", "")
-	if err != nil || result.AccountID != "a" {
-		t.Fatalf("result = %+v, err=%v", result, err)
+	if _, ok := ex.SessionAffinity.Get("sess-midstream"); ok {
+		t.Fatal("mid-stream quota failure must Forget the sticky binding")
 	}
-	if _, err := io.ReadAll(result.Response.Body); err != nil {
-		t.Fatal(err)
-	}
-	result.Response.Body.Close()
-	if got := seen.Load(); got != "model-a" {
-		t.Fatalf("worker model = %v want model-a", got)
+	if item, _ := pool.ByID("acc-quota"); item.DownUntil.IsZero() {
+		t.Fatal("quota failure must still cool the account")
 	}
 }
 
@@ -1151,6 +1384,7 @@ func TestAggregatePriorityFallsThroughToNextProvider(t *testing.T) {
 	defer w1.Close()
 
 	pool := NewPool(nil, nil)
+	pool.SetAggregationStrategyOverride(true)
 	pool.Upsert(Item{ID: "a-q1", URL: q1.URL, Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"model-a"}})
 	pool.Upsert(Item{ID: "b-q2", URL: q2.URL, Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"model-a"}})
 	pool.Upsert(Item{ID: "z-w1", URL: w1.URL, Provider: "workbuddy", Region: "cn", Runtime: "child_process", Models: []string{"model-b"}})
@@ -1201,6 +1435,7 @@ func TestAggregatePinnedMemberFailsOverToNextProvider(t *testing.T) {
 	defer w1.Close()
 
 	pool := NewPool(nil, nil)
+	pool.SetAggregationStrategyOverride(true)
 	pool.Upsert(Item{ID: "a-q1", URL: q1.URL, Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"model-a"}})
 	pool.Upsert(Item{ID: "b-q2", URL: q2.URL, Provider: "qoder", Region: "global", Runtime: "child_process", Models: []string{"model-a"}})
 	pool.Upsert(Item{ID: "z-w1", URL: w1.URL, Provider: "workbuddy", Region: "cn", Runtime: "child_process", Models: []string{"model-b"}})
@@ -1240,5 +1475,29 @@ func TestAttemptsForHonorsRetryBudget(t *testing.T) {
 	ex.MaxAttempts = 0
 	if got := ex.attemptsFor("qoder", "global", "", nil, nil); got != 8 {
 		t.Fatalf("exhaustive attempt budget = %d, want 8", got)
+	}
+}
+
+func TestAttemptsForCapsExhaustivePool(t *testing.T) {
+	pool := NewPool(nil, nil)
+	for i := 0; i < maxExhaustiveAttempts+24; i++ {
+		pool.Upsert(Item{ID: fmt.Sprintf("e%d", i), Provider: "qoder", Region: "global", Runtime: "child_process"})
+	}
+	ex := NewChatExecutor(pool, "")
+	ex.MaxAttempts = 0
+	if got := ex.attemptsFor("qoder", "global", "", nil, nil); got != maxExhaustiveAttempts {
+		t.Fatalf("exhaustive attempt budget = %d, want %d", got, maxExhaustiveAttempts)
+	}
+	ex.MaxAttempts = -1
+	if got := ex.attemptsFor("qoder", "global", "", nil, nil); got != maxExhaustiveAttempts {
+		t.Fatalf("negative attempt budget = %d, want %d", got, maxExhaustiveAttempts)
+	}
+	ex.MaxAttempts = maxExhaustiveAttempts + 10
+	if got := ex.attemptsFor("qoder", "global", "", nil, nil); got != maxExhaustiveAttempts {
+		t.Fatalf("oversized attempt budget = %d, want %d", got, maxExhaustiveAttempts)
+	}
+	ex.MaxAttempts = 5
+	if got := ex.attemptsFor("qoder", "global", "", nil, nil); got != 5 {
+		t.Fatalf("explicit attempt budget = %d, want 5", got)
 	}
 }

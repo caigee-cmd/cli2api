@@ -10,55 +10,76 @@ import (
 // buildBody converts the provider-neutral ChatRequest into a codex Responses
 // payload. Upstream is the ChatGPT backend Responses endpoint, so messages map
 // to `input` items and most chat-completions fields carry over directly.
-func buildBody(req translate.ChatRequest, caps providers.ModelCapabilities) ([]byte, providers.ResolvedChat, error) {
-	obj := map[string]any{
-		"model":  req.Model,
-		"stream": true,
-		// The codex backend requires instructions present; empty when the caller
-		// did not provide a system turn (mirrors CLIProxyAPI normalizeCodexInstructions).
-		"instructions": "",
+//
+// Fields are assembled as json.RawMessage once so normalizeCodexUpstream can
+// edit them without a full marshal→unmarshal round trip of the body.
+func buildBody(req translate.ChatRequest, caps providers.ModelCapabilities, sessionID string) ([]byte, providers.ResolvedChat, error) {
+	// Pass-through: omit instructions when chat has no top-level value.
+	// Non-ChatGPT still needs the member; chatRequest / ResponsesStream call
+	// ensureCodexInstructions (LogInvent) before the wire call.
+	fields := map[string]json.RawMessage{
+		"model":  mustJSON(req.Model),
+		"stream": json.RawMessage(`true`),
 	}
 
 	input, err := buildInput(req)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	obj["input"] = input
+	inputRaw, err := json.Marshal(input)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	fields["input"] = inputRaw
 
 	if len(req.Tools) > 0 {
 		var tools []json.RawMessage
 		if err := json.Unmarshal(req.Tools, &tools); err == nil && len(tools) > 0 {
-			obj["tools"] = normalizeTools(tools)
+			toolsRaw, err := json.Marshal(normalizeTools(tools))
+			if err != nil {
+				return nil, providers.ResolvedChat{}, err
+			}
+			fields["tools"] = toolsRaw
 			if req.ToolChoice != nil {
-				obj["tool_choice"] = normalizeToolChoice(req.ToolChoice)
+				if choice := normalizeToolChoice(req.ToolChoice); choice != nil {
+					choiceRaw, err := json.Marshal(choice)
+					if err != nil {
+						return nil, providers.ResolvedChat{}, err
+					}
+					fields["tool_choice"] = choiceRaw
+				}
 			}
 			if req.ParallelToolCalls != nil {
-				obj["parallel_tool_calls"] = *req.ParallelToolCalls
+				if *req.ParallelToolCalls {
+					fields["parallel_tool_calls"] = json.RawMessage(`true`)
+				} else {
+					fields["parallel_tool_calls"] = json.RawMessage(`false`)
+				}
 			}
 		}
 	}
 	if len(req.ResponseFormat) > 0 && string(req.ResponseFormat) != "null" {
-		obj["text"] = map[string]any{"format": req.ResponseFormat}
+		textRaw, err := json.Marshal(map[string]any{"format": json.RawMessage(req.ResponseFormat)})
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		fields["text"] = textRaw
 	}
 
 	resolved := providers.ResolvedChat{}
 	if level := resolveReasoning(req, caps); level != "" {
-		obj["reasoning"] = map[string]any{"effort": level}
+		reasoningRaw, err := json.Marshal(map[string]any{"effort": level})
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		fields["reasoning"] = reasoningRaw
 		resolved.ReasoningLevel = level
 	}
 
-	encoded, err := json.Marshal(obj)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(encoded, &fields); err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
 	// Chat and Messages both arrive here already translated. The Codex backend
 	// constraints are the same ones the native Responses path applies, so a
 	// translated request is not a looser shape than a native one.
-	if err := normalizeCodexUpstream(fields, req.Model, usesResponsesLite(req.Model), ""); err != nil {
+	if err := normalizeCodexUpstream(fields, req.Model, usesResponsesLite(req.Model), sessionID); err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	body, err := json.Marshal(fields)
@@ -66,7 +87,7 @@ func buildBody(req translate.ChatRequest, caps providers.ModelCapabilities) ([]b
 }
 
 // resolveReasoning maps the client value through the shared clamp: catalog
-// options win, unknown/empty falls back to the model default.
+// options win; empty stays empty unless onlyReasoning locks.
 func resolveReasoning(req translate.ChatRequest, caps providers.ModelCapabilities) string {
 	intent := providers.ParseReasoningIntent(req)
 	if intent.Disabled {
@@ -75,7 +96,11 @@ func resolveReasoning(req translate.ChatRequest, caps providers.ModelCapabilitie
 		}
 		return ""
 	}
-	return providers.ResolveReasoningLevel(intent.Level, caps)
+	level := intent.Level
+	if level == "" {
+		level = providers.LockedReasoningDefault(caps)
+	}
+	return providers.ResolveReasoningLevel(level, caps)
 }
 
 // buildInput converts chat messages into Responses input items.

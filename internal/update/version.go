@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Version struct {
@@ -52,13 +53,152 @@ func (v Version) Compare(other Version) int {
 }
 
 type Release struct {
-	TagName     string `json:"tag_name"`
-	Name        string `json:"name"`
-	Body        string `json:"body"`
-	PublishedAt string `json:"published_at"`
-	HTMLURL     string `json:"html_url"`
-	Draft       bool   `json:"draft"`
-	Prerelease  bool   `json:"prerelease"`
+	TagName         string `json:"tag_name"`
+	Name            string `json:"name"`
+	Body            string `json:"body"`
+	TargetCommitish string `json:"target_commitish"`
+	PublishedAt     string `json:"published_at"`
+	HTMLURL         string `json:"html_url"`
+	Draft           bool   `json:"draft"`
+	Prerelease      bool   `json:"prerelease"`
+}
+
+// SelectLatestRelease returns the highest stable release that is either newer
+// than current or the same version built from a different commit. Same-version
+// selection is required by fixed-version downstream releases: the tag may be
+// force-updated after new fixes while the user-visible version stays stable.
+func SelectLatestRelease(current, currentCommit, currentBuildTime string, releases []Release) (Release, bool, bool) {
+	currentVersion, err := ParseVersion(current)
+	if err != nil {
+		return Release{}, false, false
+	}
+	var latest Release
+	var latestVersion Version
+	found := false
+	for _, release := range releases {
+		if release.Draft || release.Prerelease {
+			continue
+		}
+		version, err := ParseVersion(release.TagName)
+		if err != nil || version.Compare(currentVersion) < 0 {
+			continue
+		}
+		if !found || version.Compare(latestVersion) > 0 {
+			release.TagName = version.String()
+			latest = release
+			latestVersion = version
+			found = true
+		}
+	}
+	if !found {
+		return Release{}, false, false
+	}
+	if latestVersion.Compare(currentVersion) > 0 {
+		return latest, true, false
+	}
+	// Fixed-version rebuilds keep the same tag and published_at, so the release
+	// body carries an explicit build marker. It is written only after the new
+	// image and updater assets are ready. Legacy releases without a marker fall
+	// back to target_commitish/published_at.
+	if markedCommit := releaseMarker(latest.Body, releaseBuildSHAComment); validReleaseCommit(markedCommit) {
+		if sameReleaseCommit(currentCommit, markedCommit) {
+			return Release{}, false, false
+		}
+		// A fixed-version refresh can keep the same tag and published_at.
+		// When both sides carry an explicit build time, never offer an older
+		// rebuild as an "update" (which would downgrade a newer local build).
+		markedTime := releaseMarker(latest.Body, releaseBuildTimeComment)
+		if validReleaseCommit(markedCommit) && releaseMarkerTimeValid(markedTime) && releaseMarkerTimeValid(currentBuildTime) && !releaseIsNewerThanBuild(markedTime, currentBuildTime) {
+			return Release{}, false, false
+		}
+		return latest, true, true
+	}
+	if sameReleaseCommit(currentCommit, latest.TargetCommitish) {
+		return Release{}, false, false
+	}
+	if validReleaseCommit(latest.TargetCommitish) && releaseIsNewerThanBuild(latest.PublishedAt, currentBuildTime) {
+		return latest, true, true
+	}
+	return Release{}, false, false
+}
+
+const (
+	releaseBuildSHAComment      = "<!-- cli2api-build-sha:"
+	releaseBuildTimeComment     = "<!-- cli2api-build-time:"
+	releaseMinCompatibleComment = "<!-- cli2api-min-compatible-version:"
+)
+
+// ReleaseMinimumCompatibleVersion returns the credential/schema compatibility
+// floor declared by a release body. An absent marker means no floor was
+// declared; a present but malformed marker is rejected fail-closed.
+func ReleaseMinimumCompatibleVersion(release Release) (string, error) {
+	raw := releaseMarker(release.Body, releaseMinCompatibleComment)
+	if raw == "" {
+		return "", nil
+	}
+	version, err := ParseVersion(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid release minimum compatible version %q", raw)
+	}
+	return version.String(), nil
+}
+
+func releaseMarkerTimeValid(value string) bool {
+	_, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
+	return err == nil
+}
+
+func releaseMarker(body, prefix string) string {
+	start := strings.Index(body, prefix)
+	if start < 0 {
+		return ""
+	}
+	value := body[start+len(prefix):]
+	if end := strings.Index(value, "-->"); end >= 0 {
+		value = value[:end]
+	}
+	return strings.TrimSpace(value)
+}
+
+func releaseIsNewerThanBuild(publishedAt, buildTime string) bool {
+	published, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(publishedAt))
+	if err != nil {
+		return false
+	}
+	build, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(buildTime))
+	if err != nil {
+		return false
+	}
+	return published.After(build)
+}
+
+func validReleaseCommit(value string) bool {
+	value = strings.TrimSpace(value)
+	if len(value) < 7 || len(value) > 64 {
+		return false
+	}
+	for _, char := range value {
+		if (char < '0' || char > '9') && (char < 'a' || char > 'f') && (char < 'A' || char > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func sameReleaseCommit(current, target string) bool {
+	current = strings.ToLower(strings.TrimSpace(current))
+	target = strings.ToLower(strings.TrimSpace(target))
+	if !validReleaseCommit(current) || !validReleaseCommit(target) {
+		return false
+	}
+	shorter := len(current)
+	if len(target) < shorter {
+		shorter = len(target)
+	}
+	if shorter < 7 {
+		return false
+	}
+	return current[:shorter] == target[:shorter]
 }
 
 func SelectNextRelease(current string, releases []Release) (Release, bool) {

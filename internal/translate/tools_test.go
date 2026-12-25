@@ -99,6 +99,21 @@ func TestRestoreToolCallNamesKeepsUnknownMembers(t *testing.T) {
 	}
 }
 
+func TestRestoreToolCallNamesSkipsRemarshalWhenUnchanged(t *testing.T) {
+	// Full chat.completion bodies must not pay a second Marshal when no
+	// top-level tool name needs rewriting (gateway native relay path).
+	raw := json.RawMessage(`{"id":"chatcmpl_1","model":"m","choices":[{"message":{"content":"hi"}}]}`)
+	got := RestoreToolCallNames(raw, map[string]string{"foo_bar": "foo.bar"})
+	if string(got) != string(raw) {
+		t.Fatalf("unchanged completion must keep original bytes, got %s", got)
+	}
+	calls := json.RawMessage(`[{"id":"call_1","type":"function","function":{"name":"other","arguments":"{}"}}]`)
+	got = RestoreToolCallNames(calls, map[string]string{"foo_bar": "foo.bar"})
+	if string(got) != string(calls) {
+		t.Fatalf("unchanged tool_calls must keep original bytes, got %s", got)
+	}
+}
+
 func TestResponsesNamespaceMappingMatchesNormalization(t *testing.T) {
 	for _, raw := range []string{
 		`[{"type":" NAMESPACE ","name":" mcp__fastctx ","tools":[{"type":" FUNCTION ","function":{"name":"glob"}}]}]`,
@@ -196,12 +211,18 @@ func TestRestoreNamespaceUsesDeclarationsOnly(t *testing.T) {
 	}
 	for _, name := range []string{"one__lookup", "two__lookup", "mcp__flat__glob"} {
 		item := map[string]any{"type": "function_call", "name": name, "arguments": `{"name":"one__lookup"}`}
-		RestoreResponseToolNames(item, names)
+		changed := RestoreResponseToolNames(item, names)
 		if identity, ok := names[name]; ok {
+			if !changed {
+				t.Fatalf("expected changed=true for %s", name)
+			}
 			if item["name"] != identity.Name || item["namespace"] != identity.Namespace {
 				t.Fatal(item)
 			}
-		} else if item["name"] != name || item["namespace"] != nil {
+			if RestoreResponseToolNames(item, names) {
+				t.Fatal("already-restored name must report changed=false")
+			}
+		} else if changed || item["name"] != name || item["namespace"] != nil {
 			t.Fatal(item)
 		}
 		if item["arguments"] != `{"name":"one__lookup"}` {

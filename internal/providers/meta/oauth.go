@@ -229,7 +229,7 @@ func applyLoginBundle(token tokenPayload, minted mintedKeyResponse, now time.Tim
 		TokenType:    firstNonEmpty(token.TokenType, "Bearer"),
 		ExpiresIn:    token.ExpiresIn,
 		APIKey:       strings.TrimSpace(minted.APIKey),
-		BaseURL:      normalizeBase(minted.BaseURL),
+		BaseURL:      safeMintBase(minted.BaseURL),
 		Email:        strings.TrimSpace(minted.UserEmail),
 		Name:         strings.TrimSpace(minted.UserFullName),
 		SubsTierName: strings.TrimSpace(minted.SubsTierName),

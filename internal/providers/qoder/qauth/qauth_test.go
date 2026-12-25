@@ -1,7 +1,6 @@
 // Package qauth tests cover the core paths a PR reviewer asked for: custom
-// base64 round-trip, COSY signing, AES/RSA encryption, region selection,
-// PAT->jobToken exchange and refresh, busy/auth/gateway error taxonomy, and
-// the SSE stream reader. All upstreams are httptest fakes; no real network.
+// base64 round-trip, COSY signing, AES/RSA encryption, region selection, and
+// PAT->jobToken exchange and refresh. All upstreams are httptest fakes; no real network.
 package qauth
 
 import (
@@ -10,6 +9,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	cosySignatureHash "crypto/md5"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -47,7 +47,7 @@ func TestEncodeDecodeRoundtrip(t *testing.T) {
 			if len(tc.in) > 0 && enc == "" {
 				t.Fatalf("Encode returned empty string for non-empty input")
 			}
-			out, err := Decode(enc)
+			out, err := decodeForTest(enc)
 			if err != nil {
 				t.Fatalf("Decode err = %v", err)
 			}
@@ -68,7 +68,7 @@ func TestDecodeInvalidChar(t *testing.T) {
 		"back`tick",
 	}
 	for _, in := range cases {
-		if _, err := Decode(in); err == nil {
+		if _, err := decodeForTest(in); err == nil {
 			t.Fatalf("Decode(%q) = nil err, want error", in)
 		}
 	}
@@ -229,30 +229,10 @@ func TestRegionByName(t *testing.T) {
 	}
 }
 
-func TestNormalizeRegion(t *testing.T) {
-	cases := map[string]string{
-		"":              "cn",
-		"cn":            "cn",
-		"CN":            "cn",
-		"global":        "global",
-		"INTL":          "global",
-		"International": "global",
-		"unknown":       "cn",
-	}
-	for in, want := range cases {
-		if got := NormalizeRegion(in); got != want {
-			t.Fatalf("NormalizeRegion(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 func TestRegionURLs(t *testing.T) {
 	// CN / Global real configs.
 	if got := AuthURL(CN, "/p"); got != "https://gateway.qoder.com.cn/p" {
 		t.Fatalf("AuthURL(CN) = %q", got)
-	}
-	if got := ChatURL(CN); !strings.HasPrefix(got, "https://gateway.qoder.com.cn/algo/api/v2/service/pro/sse/agent_chat_generation") {
-		t.Fatalf("ChatURL(CN) = %q", got)
 	}
 	if got := ModelListURL(CN); got != "https://gateway.qoder.com.cn/algo/api/v2/model/list?Encode=1" {
 		t.Fatalf("ModelListURL(CN) = %q", got)
@@ -300,7 +280,7 @@ func jobTokenTestServer(t *testing.T, status int, respBody []byte, got *jobToken
 			t.Errorf("read body err = %v", err)
 			return
 		}
-		plain, err := Decode(string(body))
+		plain, err := decodeForTest(string(body))
 		if err != nil {
 			t.Errorf("Decode request body err = %v", err)
 			return
@@ -617,166 +597,7 @@ func TestRedactJSONValueTruncatedValue(t *testing.T) {
 }
 
 // =============================================================================
-// 7b. In-stream error detection helpers
-// =============================================================================
-
-func TestIsDoneLine(t *testing.T) {
-	cases := []struct {
-		line string
-		want bool
-	}{
-		{"data: [DONE]", true},
-		{"data:[DONE]", true},
-		{`data: {"body":"[DONE]"}`, true},
-		{"data: hello", false},
-		{"event: finish", false},
-		{"", false},
-	}
-	for _, tc := range cases {
-		if got := isDoneLine(tc.line); got != tc.want {
-			t.Fatalf("isDoneLine(%q) = %v, want %v", tc.line, got, tc.want)
-		}
-	}
-}
-
-func TestIsFinishEvent(t *testing.T) {
-	cases := []struct {
-		line string
-		want bool
-	}{
-		{"event:finish", true},
-		{"event: finish", true},
-		{"event:error", false},
-		{"event: done", false},
-		{"data: [DONE]", false},
-	}
-	for _, tc := range cases {
-		if got := isFinishEvent(tc.line); got != tc.want {
-			t.Fatalf("isFinishEvent(%q) = %v, want %v", tc.line, got, tc.want)
-		}
-	}
-}
-
-func TestDetectInStreamBusyError(t *testing.T) {
-	// Build a busy frame: outer envelope with statusCodeValue=401, body is a
-	// JSON string carrying code 10605 and retryAfterSeconds.
-	innerMsg, _ := json.Marshal(map[string]any{"retryAfterSeconds": 4, "isQueued": false})
-	innerBody, _ := json.Marshal(map[string]any{"code": "10605", "message": string(innerMsg)})
-	frame, _ := json.Marshal(map[string]any{
-		"body":            string(innerBody),
-		"statusCodeValue": 401,
-	})
-	line := "data: " + string(frame)
-	busy := detectInStreamBusyError(line)
-	if busy == nil {
-		t.Fatal("detectInStreamBusyError = nil, want BusyError")
-	}
-	if busy.Code != QoderBusyCode {
-		t.Fatalf("Code = %q, want %q", busy.Code, QoderBusyCode)
-	}
-	if busy.RetryAfter != 4*time.Second {
-		t.Fatalf("RetryAfter = %s, want 4s", busy.RetryAfter)
-	}
-	if busy.StatusCode != 401 {
-		t.Fatalf("StatusCode = %d, want 401", busy.StatusCode)
-	}
-
-	// Non-busy content frames must not trigger.
-	if detectInStreamBusyError("data: {\"body\":\"hello\"}") != nil {
-		t.Fatal("content frame misclassified as busy")
-	}
-	// Plain text is not busy.
-	if detectInStreamBusyError("data: plain text") != nil {
-		t.Fatal("plain text misclassified as busy")
-	}
-}
-
-func TestDetectInStreamAuthError(t *testing.T) {
-	// 401 envelope without 10605 -> auth error.
-	innerBody, _ := json.Marshal(map[string]any{"code": "105", "message": "login expired"})
-	frame, _ := json.Marshal(map[string]any{
-		"body":            string(innerBody),
-		"statusCodeValue": 401,
-	})
-	ok, detail := detectInStreamAuthError("data: " + string(frame))
-	if !ok {
-		t.Fatal("detectInStreamAuthError = false for 401 frame")
-	}
-	if !strings.Contains(detail, "login expired") {
-		t.Fatalf("detail = %q, want to mention 'login expired'", detail)
-	}
-
-	// 10605 busy frame must NOT be an auth error.
-	busyInner, _ := json.Marshal(map[string]any{"code": "10605"})
-	busyFrame, _ := json.Marshal(map[string]any{
-		"body":            string(busyInner),
-		"statusCodeValue": 403,
-	})
-	ok, _ = detectInStreamAuthError("data: " + string(busyFrame))
-	if ok {
-		t.Fatal("10605 frame misclassified as auth error")
-	}
-
-	// Normal content frame -> not auth error.
-	if ok, _ := detectInStreamAuthError(`data: {"body":"hello"}`); ok {
-		t.Fatal("content frame misclassified as auth error")
-	}
-}
-
-func TestDetectInStreamGatewayError(t *testing.T) {
-	t.Run("envelope 429 provider outage", func(t *testing.T) {
-		innerBody, _ := json.Marshal(map[string]any{"code": "provider_error", "message": "All backends failed"})
-		frame, _ := json.Marshal(map[string]any{
-			"body":            string(innerBody),
-			"statusCodeValue": 429,
-			"statusCode":      "TOO_MANY_REQUESTS",
-		})
-		e := detectInStreamGatewayError("data: " + string(frame))
-		if e == nil {
-			t.Fatal("detectInStreamGatewayError = nil, want InStreamError")
-		}
-		if e.Status != 429 {
-			t.Fatalf("Status = %d, want 429", e.Status)
-		}
-		if !strings.Contains(e.Detail, "provider_error") || !strings.Contains(e.Detail, "All backends failed") {
-			t.Fatalf("Detail = %q, want provider_error: All backends failed", e.Detail)
-		}
-	})
-	t.Run("bare success:false gateway error", func(t *testing.T) {
-		frame, _ := json.Marshal(map[string]any{
-			"success": false,
-			"msgCode": 500,
-			"message": "Internal Server Error",
-		})
-		e := detectInStreamGatewayError("data: " + string(frame))
-		if e == nil {
-			t.Fatal("detectInStreamGatewayError = nil for bare success:false")
-		}
-		if e.Status != 500 {
-			t.Fatalf("Status = %d, want 500", e.Status)
-		}
-		if !strings.Contains(e.Detail, "Internal Server Error") {
-			t.Fatalf("Detail = %q, want Internal Server Error", e.Detail)
-		}
-	})
-	t.Run("normal 200 envelope returns nil", func(t *testing.T) {
-		frame, _ := json.Marshal(map[string]any{
-			"body":            "hello world",
-			"statusCodeValue": 200,
-		})
-		if e := detectInStreamGatewayError("data: " + string(frame)); e != nil {
-			t.Fatalf("normal frame misclassified: %+v", e)
-		}
-	})
-	t.Run("plain text returns nil", func(t *testing.T) {
-		if e := detectInStreamGatewayError("data: plain"); e != nil {
-			t.Fatalf("plain text misclassified: %+v", e)
-		}
-	})
-}
-
-// =============================================================================
-// 8. SSE stream reader (OpenStreamLines)
+// helpers
 // =============================================================================
 
 func newTestSession(t *testing.T) *SessionContext {
@@ -788,120 +609,28 @@ func newTestSession(t *testing.T) *SessionContext {
 	}, "mid-test", "mtok-test", "mac-test")
 }
 
-func TestOpenStreamLinesHappyPath(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(200)
-		fmt.Fprint(w, "data: {\"body\":\"hello\"}\n\n")
-		fmt.Fprint(w, "data: {\"body\":\"world\"}\n\n")
-		fmt.Fprint(w, "data: {\"body\":\"[DONE]\"}\n\n")
-	}))
-	defer srv.Close()
-
-	sess := newTestSession(t)
-	var lines []string
-	cb := func(line string) error {
-		lines = append(lines, line)
-		return nil
+// decodeForTest reverses Encode. Production only ever encodes COSY request
+// bodies, so the inverse lives here to keep the encoder round-trip covered.
+func decodeForTest(encoded string) ([]byte, error) {
+	mapped := make([]byte, len(encoded))
+	for i := 0; i < len(encoded); i++ {
+		c := encoded[i]
+		if c == '$' {
+			mapped[i] = '='
+			continue
+		}
+		idx := strings.IndexByte(customAlphabet, c)
+		if idx < 0 {
+			return nil, fmt.Errorf("char out of custom alphabet: %q", c)
+		}
+		mapped[i] = stdAlphabet[idx]
 	}
-	err := OpenStreamLines(context.Background(), sess, ChatURL(sessRegion(srv.URL)), []byte(`{"prompt":"hi"}`), nil, cb)
-	if err != nil {
-		t.Fatalf("OpenStreamLines err = %v", err)
-	}
-	if len(lines) != 3 {
-		t.Fatalf("callback lines = %d, want 3", len(lines))
-	}
-	if !strings.Contains(lines[0], "hello") {
-		t.Fatalf("line[0] = %q", lines[0])
-	}
-}
-
-func TestOpenStreamLinesBareDoneTerminates(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(200)
-		fmt.Fprint(w, "data: hello\n\n")
-		fmt.Fprint(w, "data: [DONE]\n\n")
-	}))
-	defer srv.Close()
-
-	sess := newTestSession(t)
-	var n int
-	cb := func(line string) error {
-		n++
-		return nil
-	}
-	if err := OpenStreamLines(context.Background(), sess, ChatURL(sessRegion(srv.URL)), []byte(`{}`), nil, cb); err != nil {
-		t.Fatalf("OpenStreamLines err = %v", err)
-	}
-	if n != 2 {
-		t.Fatalf("lines = %d, want 2", n)
-	}
-}
-
-func TestOpenStreamLinesBusyError(t *testing.T) {
-	innerMsg, _ := json.Marshal(map[string]any{"retryAfterSeconds": 2})
-	innerBody, _ := json.Marshal(map[string]any{"code": "10605", "message": string(innerMsg)})
-	frame, _ := json.Marshal(map[string]any{
-		"body":            string(innerBody),
-		"statusCodeValue": 401,
-	})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(200)
-		fmt.Fprintf(w, "data: %s\n\n", frame)
-	}))
-	defer srv.Close()
-
-	sess := newTestSession(t)
-	cb := func(line string) error {
-		t.Errorf("callback should not fire for a busy frame, got %q", line)
-		return nil
-	}
-	err := OpenStreamLines(context.Background(), sess, ChatURL(sessRegion(srv.URL)), []byte(`{}`), nil, cb)
-	if err == nil {
-		t.Fatal("OpenStreamLines err = nil, want BusyError")
-	}
-	var busy *BusyError
-	if !errorsAsBusy(err, &busy) {
-		t.Fatalf("err type = %T, want *BusyError", err)
-	}
-	if busy.Code != QoderBusyCode {
-		t.Fatalf("Code = %q, want %q", busy.Code, QoderBusyCode)
-	}
-	if busy.RetryAfter != 2*time.Second {
-		t.Fatalf("RetryAfter = %s, want 2s", busy.RetryAfter)
-	}
-}
-
-func TestOpenStreamLinesTruncatedStream(t *testing.T) {
-	// Stream ends without a [DONE] marker -> the reader surfaces a truncation
-	// error rather than silently succeeding.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.WriteHeader(200)
-		fmt.Fprint(w, "data: partial\n\n")
-	}))
-	defer srv.Close()
-
-	sess := newTestSession(t)
-	err := OpenStreamLines(context.Background(), sess, ChatURL(sessRegion(srv.URL)), []byte(`{}`), nil, func(line string) error { return nil })
-	if err == nil {
-		t.Fatal("OpenStreamLines err = nil, want truncation error")
-	}
-	if !strings.Contains(err.Error(), "without [DONE]") {
-		t.Fatalf("err = %v, want 'without [DONE]'", err)
-	}
-}
-
-// =============================================================================
-// helpers
-// =============================================================================
-
-// sessRegion builds a RegionConfig whose ChatBase points at the httptest
-// server, so ChatURL composes an in-process URL.
-func sessRegion(base string) *RegionConfig {
-	return &RegionConfig{Name: "test", ChatBase: base}
+	a := len(mapped) / 3
+	std := make([]byte, len(mapped))
+	copy(std[:a], mapped[len(mapped)-a:])
+	copy(std[a:len(mapped)-a], mapped[a:len(mapped)-a])
+	copy(std[len(mapped)-a:], mapped[:a])
+	return base64.StdEncoding.DecodeString(string(std))
 }
 
 // errorsAsBusy is a tiny shim over errors.As so the test does not need to import

@@ -58,6 +58,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	upstream = providers.CollectedBody(upstream, c.streamIdleTimeout)
 	defer upstream.Body.Close()
 	completion, err := aggregateRaw(upstream.Body)
 	if err != nil {
@@ -71,7 +72,6 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		Content:        completion.Content,
 		Reasoning:      completion.Reasoning,
 		FinishReason:   completion.Finish,
-		UsageSource:    "upstream",
 		ReasoningLevel: level,
 	}
 	if len(completion.ToolCalls) > 0 {
@@ -83,6 +83,8 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		outcome.ToolCalls = raw
 	}
 	if completion.Usage != nil {
+		// Pass-through: only label usage.source when upstream actually sent usage.
+		outcome.UsageSource = "upstream"
 		outcome.PromptTokens = int(numberFrom(completion.Usage, "prompt_tokens"))
 		outcome.CompletionTokens = int(numberFrom(completion.Usage, "completion_tokens"))
 		if details, ok := completion.Usage["prompt_tokens_details"].(map[string]any); ok {
@@ -91,12 +93,9 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 				outcome.CacheReadTokens = &value
 			}
 		}
-	} else {
-		outcome.UsageSource = ""
 	}
-	if outcome.FinishReason == "" {
-		outcome.FinishReason = "stop"
-	}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it
+	// (tool_calls still derived above when tool payloads are present).
 	return outcome, nil
 }
 
@@ -144,7 +143,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if providers.RequestsDisabledThinking(req) {
 		level = "none"
 	}
-	body, err := buildChatBody(req, model, level, caps.Images)
+	body, err := buildChatBody(ctx, accountID, req, model, level, caps.Images)
 	if err != nil {
 		return nil, "", err
 	}
@@ -163,7 +162,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 			c.markModelUnusable(accountID, model)
 			return nil, "", newProviderError(resp.StatusCode, string(payload))
 		}
-		refreshed, refreshErr := c.forceRefresh(ctx, accountID)
+		refreshed, refreshErr := c.forceRefresh(ctx, accountID, credential.SecurityToken)
 		if refreshErr != nil {
 			return nil, "", refreshErr
 		}
@@ -268,7 +267,7 @@ func (c *Client) resolveLevel(ctx context.Context, accountID, model, requested s
 	caps := c.modelCapabilities(accountID, model)
 	level := requested
 	if level == "" {
-		level = c.storedReasoning(ctx, model)
+		level = providers.LockedReasoningDefault(caps)
 	}
 	return providers.ResolveReasoningLevel(level, caps), caps
 }
@@ -290,24 +289,6 @@ func requestedLevel(req translate.ChatRequest) string {
 		return "none"
 	}
 	return intent.Level
-}
-
-// ModelSettingReader is optional. Missing it means the console reasoning
-// default is skipped and the catalog default is used.
-type ModelSettingReader interface {
-	GetProviderModelSetting(context.Context, string, string) (accounts.ProviderModelSetting, error)
-}
-
-func (c *Client) storedReasoning(ctx context.Context, model string) string {
-	reader, ok := c.store.(ModelSettingReader)
-	if !ok {
-		return ""
-	}
-	stored, err := reader.GetProviderModelSetting(ctx, ProviderID, accounts.CanonicalModelID(model))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(stored.ReasoningEffort)
 }
 
 func numberFrom(values map[string]any, key string) float64 {

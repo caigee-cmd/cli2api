@@ -1,7 +1,6 @@
 package workbuddy
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -9,24 +8,41 @@ import (
 	"net/http"
 	"sort"
 	"strings"
-	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 )
 
-// Aggregate converts an upstream SSE stream into one Chat Completions object,
+// chatAggregate is the typed non-stream fold of a WorkBuddy SSE. Callers map
+// it to ChatOutcome without Marshal→Unmarshal through an OpenAI-shaped map.
+type chatAggregate struct {
+	ID           string
+	Model        string
+	Created      int64
+	Role         string
+	Content      string
+	Reasoning    string
+	ToolCalls    json.RawMessage
+	FinishReason string
+	Usage        json.RawMessage
+	HasID        bool
+	HasCreated   bool
+	HasUsage     bool
+}
+
+// Aggregate converts an upstream SSE stream into a typed completion fold,
 // merging tool_calls by index and preserving reasoning_content.
-func Aggregate(reader io.Reader) (map[string]any, error) {
-	result := map[string]any{
-		"object": "chat.completion",
-	}
-	message := map[string]any{"role": "assistant"}
+func Aggregate(reader io.Reader) (chatAggregate, error) {
 	toolCalls := map[int]map[string]any{}
-	finishReason := "stop"
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
+	finishReason := ""
+	role := "assistant"
 	var content, reasoning strings.Builder
 	var order []int
 	sawDone := false
+	var agg chatAggregate
 
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	scanner, release := stream.NewScanner(reader, 16*1024*1024)
+	defer release()
 	for scanner.Scan() {
 		line := strings.TrimSuffix(scanner.Text(), "\r")
 		if !strings.HasPrefix(line, "data:") {
@@ -41,10 +57,10 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 			break
 		}
 		var chunk struct {
-			ID      string `json:"id"`
-			Model   string `json:"model"`
-			Created int64  `json:"created"`
-			Usage   any    `json:"usage"`
+			ID      string          `json:"id"`
+			Model   string          `json:"model"`
+			Created int64           `json:"created"`
+			Usage   json.RawMessage `json:"usage"`
 			Choices []struct {
 				FinishReason string `json:"finish_reason"`
 				Delta        struct {
@@ -53,23 +69,25 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 					ReasoningContent string          `json:"reasoning_content"`
 					ToolCalls        json.RawMessage `json:"tool_calls"`
 				} `json:"delta"`
-				Message json.RawMessage `json:"message"`
 			} `json:"choices"`
 		}
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			continue
 		}
 		if chunk.ID != "" {
-			result["id"] = chunk.ID
+			agg.ID = chunk.ID
+			agg.HasID = true
 		}
 		if chunk.Model != "" {
-			result["model"] = chunk.Model
+			agg.Model = chunk.Model
 		}
 		if chunk.Created != 0 {
-			result["created"] = chunk.Created
+			agg.Created = chunk.Created
+			agg.HasCreated = true
 		}
-		if chunk.Usage != nil {
-			result["usage"] = chunk.Usage
+		if len(chunk.Usage) > 0 && string(chunk.Usage) != "null" {
+			agg.Usage = chunk.Usage
+			agg.HasUsage = true
 		}
 		if len(chunk.Choices) == 0 {
 			continue
@@ -79,7 +97,7 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 			finishReason = choice.FinishReason
 		}
 		if choice.Delta.Role != "" {
-			message["role"] = choice.Delta.Role
+			role = choice.Delta.Role
 		}
 		content.WriteString(choice.Delta.Content)
 		reasoning.WriteString(choice.Delta.ReasoningContent)
@@ -88,36 +106,30 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return chatAggregate{}, err
 	}
 	if !sawDone {
-		return nil, fmt.Errorf("workbuddy stream ended before [DONE]")
+		return chatAggregate{}, fmt.Errorf("workbuddy stream ended before [DONE]")
 	}
 
-	message["content"] = content.String()
-	if reasoning.Len() > 0 {
-		message["reasoning_content"] = reasoning.String()
-	}
+	agg.Role = role
+	agg.Content = content.String()
+	agg.Reasoning = reasoning.String()
 	if len(toolCalls) > 0 {
 		sort.Ints(order)
 		calls := make([]any, 0, len(order))
 		for _, index := range order {
 			calls = append(calls, toolCalls[index])
 		}
-		message["tool_calls"] = calls
+		if raw, err := json.Marshal(calls); err == nil {
+			agg.ToolCalls = raw
+		}
+		if finishReason == "" || finishReason == "stop" {
+			finishReason = "tool_calls"
+		}
 	}
-	if result["id"] == nil {
-		result["id"] = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
-	}
-	if result["created"] == nil {
-		result["created"] = time.Now().Unix()
-	}
-	result["choices"] = []map[string]any{{
-		"index":         0,
-		"message":       message,
-		"finish_reason": finishReason,
-	}}
-	return result, nil
+	agg.FinishReason = finishReason
+	return agg, nil
 }
 
 func mergeToolCalls(merged map[int]map[string]any, order *[]int, raw json.RawMessage) {
@@ -189,8 +201,8 @@ func rewriteChatStream(resp *http.Response) *http.Response {
 }
 
 func copySanitizedSSE(src io.Reader, dst io.Writer) error {
-	scanner := bufio.NewScanner(src)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	scanner, release := stream.NewScanner(src, 16*1024*1024)
+	defer release()
 	sentRole := false
 	for scanner.Scan() {
 		line := strings.TrimSuffix(scanner.Text(), "\r")
@@ -218,8 +230,46 @@ func copySanitizedSSE(src io.Reader, dst io.Writer) error {
 	return scanner.Err()
 }
 
+// ssePayloadNeedsSanitize is the cheap gate before decoding a WorkBuddy SSE
+// data payload. Clean content/reasoning deltas stay verbatim; frames with the
+// empty/null junk WorkBuddy emits, usage (cache aliases), or a duplicate role
+// still enter sanitize + remarsal.
+func ssePayloadNeedsSanitize(payload string, stripRole bool) bool {
+	if stripRole && strings.Contains(payload, `"role"`) {
+		return true
+	}
+	if strings.Contains(payload, `"usage"`) {
+		return true
+	}
+	markers := []string{
+		`"content":""`, `"content": ""`,
+		`"reasoning_content":""`, `"reasoning_content": ""`,
+		`"refusal":""`, `"refusal": ""`,
+		`"tool_calls":[]`, `"tool_calls": []`,
+		`"tool_calls":null`, `"tool_calls": null`,
+		`"function_call":null`, `"function_call": null`,
+		`"function_call":{"name":""`, `"function_call": {"name": ""`,
+		`"extra_fields":null`, `"extra_fields": null`,
+		`"finish_reason":""`, `"finish_reason": ""`,
+		`"finish_reason":null`, `"finish_reason": null`,
+	}
+	for _, marker := range markers {
+		if strings.Contains(payload, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func sanitizeSSEPayload(payload string, sentRole *bool) (string, bool) {
 	if payload == "[DONE]" {
+		return payload, true
+	}
+	stripRole := sentRole != nil && *sentRole
+	if !ssePayloadNeedsSanitize(payload, stripRole) {
+		if sentRole != nil && !*sentRole && strings.Contains(payload, `"role"`) {
+			*sentRole = true
+		}
 		return payload, true
 	}
 	decoder := json.NewDecoder(bytes.NewReader([]byte(payload)))

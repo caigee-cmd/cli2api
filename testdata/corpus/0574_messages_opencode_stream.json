@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "opencode", "live": false, "body": {"model": "opencode-m4", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-574"}], "stream": true}}

@@ -1,5 +1,7 @@
 package gateway
 
+import "encoding/json"
+
 // Upstream usage arrives in OpenAI form, where prompt_tokens includes the
 // cached share. Anthropic splits it: input_tokens counts only the uncached
 // part, and cache_read_input_tokens / cache_creation_input_tokens carry the
@@ -28,4 +30,21 @@ func anthropicUsage(promptTokens, completionTokens int, cacheReadTokens, cacheWr
 		usage["cache_creation_input_tokens"] = *cacheWriteTokens
 	}
 	return usage
+}
+
+// nativeAnthropicUsage reads the usage object of a buffered Messages reply and
+// returns OpenAI-style totals (prompt includes the cached share), matching the
+// convention used by anthropicUsage's inverse above.
+func nativeAnthropicUsage(raw []byte) (prompt, completion int, cacheRead, cacheWrite *int, ok bool) {
+	var body struct {
+		Usage *anthropicSSEUsage `json:"usage"`
+	}
+	if json.Unmarshal(raw, &body) != nil || body.Usage == nil {
+		return 0, 0, nil, nil, false
+	}
+	usage := body.Usage
+	cacheRead = usage.CacheReadInputTokens
+	cacheWrite = usage.CacheCreationInputTokens
+	prompt = usage.InputTokens + derefInt(cacheRead) + derefInt(cacheWrite)
+	return prompt, usage.OutputTokens, cacheRead, cacheWrite, true
 }

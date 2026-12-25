@@ -5,10 +5,18 @@ services:
       dockerfile: deploy/Dockerfile
     image: "${CLI2API_IMAGE:-ghcr.io/caigee-cmd/cli2api:latest}"
     container_name: qoder-api-proxy
+    # Container logs and SQLite timestamps use the operator's timezone.
     environment:
+      TZ: "${TZ:-Asia/Shanghai}"
       HOST: "0.0.0.0"
       PORT: "3010"
       QODER_DATA_DIR: "/data"
+      # External AES-256-GCM master key (32 raw bytes, 64 hex chars, or base64).
+      # Provision a read-only file or Docker secret; startup fails closed when
+      # the key is absent. Never put the key bytes in this file or deploy/.env.
+      CLI2API_MASTER_KEY_FILE: "${CLI2API_MASTER_KEY_FILE:-/run/secrets/cli2api_master_key}"
+      CLI2API_MASTER_KEY_ID: "${CLI2API_MASTER_KEY_ID:-active}"
+      CLI2API_MASTER_KEY_ROTATION_FILES: "${CLI2API_MASTER_KEY_ROTATION_FILES:-}"
       QODER_RUNTIME_DIR: "/run/cli2api"
       QODER_SSE_DIAGNOSTIC_MODELS: "${QODER_SSE_DIAGNOSTIC_MODELS:-}"
       QODER_WORKER_BASE_PORT: "${QODER_WORKER_BASE_PORT:-32100}"
@@ -17,6 +25,24 @@ services:
       UPDATE_AGENT_URL: "${UPDATE_AGENT_URL:-}"
       UPDATE_AGENT_TOKEN: "${UPDATE_AGENT_TOKEN:-}"
       UPDATE_GITHUB_TOKEN: "${UPDATE_GITHUB_TOKEN:-}"
+      # Inbound body limits (wire bytes / decompressed gzip bytes) and graceful
+      # shutdown drain window. Defaults: 64 MiB / 64 MiB / 5m.
+      CLI2API_MAX_BODY_BYTES: "${CLI2API_MAX_BODY_BYTES:-67108864}"
+      CLI2API_MAX_DECOMPRESSED_BODY_BYTES: "${CLI2API_MAX_DECOMPRESSED_BODY_BYTES:-67108864}"
+      CLI2API_SHUTDOWN_TIMEOUT: "${CLI2API_SHUTDOWN_TIMEOUT:-5m}"
+      # Number of official pre-update SQLite snapshots retained in /data/backups.
+      CLI2API_BACKUP_RETENTION: "${CLI2API_BACKUP_RETENTION:-3}"
+      CLI2API_READY_DRAIN_DELAY: "${CLI2API_READY_DRAIN_DELAY:-12s}"
+      # Shared egress keep-alive pool.
+      CLI2API_HTTP_MAX_IDLE_CONNS: "${CLI2API_HTTP_MAX_IDLE_CONNS:-256}"
+      CLI2API_HTTP_MAX_IDLE_CONNS_PER_HOST: "${CLI2API_HTTP_MAX_IDLE_CONNS_PER_HOST:-64}"
+      CLI2API_HTTP_MAX_CONNS_PER_HOST: "${CLI2API_HTTP_MAX_CONNS_PER_HOST:-128}"
+      CLI2API_HTTP_IDLE_CONN_TIMEOUT: "${CLI2API_HTTP_IDLE_CONN_TIMEOUT:-90s}"
+      # Client-supplied remote image URLs (CodeArts inlining): public addresses only by default.
+      CLI2API_IMAGE_FETCH_ALLOW_PRIVATE: "${CLI2API_IMAGE_FETCH_ALLOW_PRIVATE:-0}"
+      # Trae CN session cache backfill from the billing API (bounded, fail-closed).
+      CLI2API_TRAE_CACHE_ENRICH: "${CLI2API_TRAE_CACHE_ENRICH:-1}"
+      CLI2API_TRAE_CACHE_ENRICH_DEBUG: "${CLI2API_TRAE_CACHE_ENRICH_DEBUG:-0}"
       # Request-log retention: default 7 days / 20k rows. Raise both when the
       # usage/cost panel needs a longer history (~0.7 KB/row; ~150 MB at 90d @ 1.5k rows/day).
       CLI2API_LOG_RETENTION_DAYS: "${CLI2API_LOG_RETENTION_DAYS:-7}"
@@ -25,20 +51,37 @@ services:
       # per-request detail by default: the aggregates are ~200 bytes a row and
       # cannot be reconstructed once deleted.
       CLI2API_LOG_TOTALS_RETENTION_DAYS: "${CLI2API_LOG_TOTALS_RETENTION_DAYS:-730}"
+      # Idle self-test: after a long quiet period, exercise one cheap
+      # one-token request against a confirmed free model. Paid fallback stays
+      # opt-in so this feature cannot silently spend credits.
+      CLI2API_IDLE_SELF_TEST: "${CLI2API_IDLE_SELF_TEST:-1}"
+      CLI2API_IDLE_SELF_TEST_IDLE_AFTER: "${CLI2API_IDLE_SELF_TEST_IDLE_AFTER:-30m}"
+      CLI2API_IDLE_SELF_TEST_INTERVAL: "${CLI2API_IDLE_SELF_TEST_INTERVAL:-1h}"
+      CLI2API_IDLE_SELF_TEST_DAILY_MAX: "${CLI2API_IDLE_SELF_TEST_DAILY_MAX:-24}"
+      CLI2API_IDLE_SELF_TEST_ALLOW_PAID: "${CLI2API_IDLE_SELF_TEST_ALLOW_PAID:-0}"
     volumes:
       - qoder-data:/data
       - "${CLI2API_UPDATER_SOCKET_DIR:-/tmp/cli2api-updater}:/run/cli2api-updater:ro"
+      - "${CLI2API_MASTER_KEY_HOST_PATH:?Set CLI2API_MASTER_KEY_HOST_PATH in deploy/.env to a read-only 32-byte master key file}:/run/secrets/cli2api_master_key:ro"
     tmpfs:
       - /run/cli2api:mode=0700
     ports:
-      - "127.0.0.1:3010:3010"
+      - "${CLI2API_HOST_BIND:-127.0.0.1}:3010:3010"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3010/health"]
+      # /ready checks SQLite and flips to 503 during graceful drain; /health
+      # remains liveness-only and stays 200 while draining.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3010/ready"]
       interval: 10s
       timeout: 3s
       retries: 12
       start_period: 30s
+    # Must exceed CLI2API_READY_DRAIN_DELAY + CLI2API_SHUTDOWN_TIMEOUT so
+    # readiness probes observe 503 and in-flight SSE streams drain before
+    # Docker sends SIGKILL.
+    stop_grace_period: 5m30s
     restart: unless-stopped
 
 volumes:
   qoder-data:
+    # Keep the historical standalone deployment volume name stable.
+    name: qoder-data

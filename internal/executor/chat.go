@@ -11,11 +11,15 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/admission"
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
+	corestream "github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -40,6 +44,14 @@ type ChatExecutor struct {
 	StreamFirstByte  time.Duration
 	StreamIdle       time.Duration
 	NonStreamTimeout time.Duration
+	// RetryPolicy caps peer hops per failure kind. Zero fields use DefaultRetryPolicy.
+	RetryPolicy RetryPolicy
+	// RouteWallClock caps the whole failover walk. Zero derives from StreamFirstByte.
+	RouteWallClock time.Duration
+	// Reliability, when set, carries the live retry / wall-clock shared by
+	// executor copies. App installs one pointer on the constructed executor so
+	// console changes reach the value copy the gateway serves from.
+	Reliability *ReliabilityState
 	// OnInFlightAcquire/Release mirror Pool.Acquire/Release onto RequestRecorder
 	// open-request tracking (same plane as recent_completions). Optional.
 	OnInFlightAcquire func(requestID, accountID string)
@@ -49,6 +61,10 @@ type ChatExecutor struct {
 	// miss and re-picks, so a model added upstream within the catalog TTL is not
 	// reported as model_not_available on the first request.
 	CatalogRefresher func(ctx context.Context, accountIDs []string)
+	// Admission is retained for source compatibility with older wiring and is
+	// intentionally ignored for concurrency. Account MaxInFlight in Pool is the
+	// sole request concurrency limit.
+	Admission *admission.Controller
 }
 
 // lazyCatalogRefresh coordinates one forced catalog refresh per logical model
@@ -107,8 +123,15 @@ type StreamResult struct {
 	// PoolAccountID is the pool routing key for AccountID. A worker may
 	// rewrite the response account label, but session affinity and cooldown
 	// bookkeeping must always address the pool item.
-	PoolAccountID  string
-	Provider       string
+	PoolAccountID string
+	Provider      string
+	// AttemptedModel is the concrete provider model used by the successful
+	// attempt. Late stream failures happen after chat dispatch has returned, so
+	// gateway bookkeeping cannot recover this from an aggregate public model.
+	AttemptedModel string
+	// UsageSource labels streamed usage frames that carry accounting but omit
+	// source. Empty preserves sourceless (e.g. locally estimated) usage.
+	UsageSource    string
 	AttemptCount   int
 	TTFBMs         int
 	Routing        string
@@ -119,6 +142,11 @@ type StreamResult struct {
 	// NativeAnthropic marks the body as an upstream Anthropic SSE stream that
 	// /v1/messages can relay verbatim instead of translating through chat.
 	NativeAnthropic bool
+	// StreamFormat is the SSE dialect of Response.Body when not using a Native*
+	// flag. Empty means OpenAI chat-completions deltas. "anthropic" means the
+	// body is already Anthropic Messages SSE (single-hop for /v1/messages;
+	// /v1/chat/completions converts once via translate.AnthropicSSEToOpenAIChat).
+	StreamFormat string
 }
 
 type NativeResponseResult struct {
@@ -134,21 +162,14 @@ type NativeResponseResult struct {
 	CachedTokens   *int
 }
 
-type requestIDKey struct{}
-
+// WithRequestID stores the request id on ctx for logging and for engine.Select /
+// prepare seams (CLI2API_ENGINE_PCT hashing).
 func WithRequestID(ctx context.Context, id string) context.Context {
-	if strings.TrimSpace(id) == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, requestIDKey{}, id)
+	return engine.WithRequestID(ctx, id)
 }
 
 func RequestIDFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	id, _ := ctx.Value(requestIDKey{}).(string)
-	return id
+	return engine.RequestIDFromContext(ctx)
 }
 
 type allowedProvidersKey struct{}
@@ -215,6 +236,14 @@ type routingPlan struct {
 	SessionKey   string
 	BoundAccount string
 	PublicModel  string
+	// ProviderScoped records that the caller explicitly selected one upstream
+	// provider. A bare cross-provider model can still carry a provider filter
+	// after session affinity is resolved, but that filter is an internal hint
+	// and must not stop quota failover to another provider.
+	ProviderScoped bool
+	// agg is the immutable aggregate plan for this request, used only to label
+	// why a sticky pin was overridden by canvas priority. Nil for plain routes.
+	agg *AggregatePlan
 }
 
 func (e ChatExecutor) bindSession(plan routingPlan, accountID string) {
@@ -233,11 +262,11 @@ func (e ChatExecutor) observeRouting(plan *routingPlan, accountID string) {
 	}
 	plan.Source = routingStickyEscape
 	if e.SessionAffinity != nil {
-		e.SessionAffinity.RecordEscape(e.stickyEscapeReason(plan))
+		e.SessionAffinity.RecordEscape(e.stickyEscapeReason(plan, accountID))
 	}
 }
 
-func (e ChatExecutor) stickyEscapeReason(plan *routingPlan) string {
+func (e ChatExecutor) stickyEscapeReason(plan *routingPlan, pickedID string) string {
 	if plan == nil || e.Pool == nil {
 		return "upstream_failover"
 	}
@@ -260,7 +289,36 @@ func (e ChatExecutor) stickyEscapeReason(plan *routingPlan) string {
 	if item.MaxInFlight > 0 && item.InFlight >= item.MaxInFlight {
 		return "concurrency_saturated"
 	}
+	// The bound account is healthy, so the switch is order enforcement rather
+	// than an upstream failure: a higher-priority canvas seat won the pick.
+	if reason, ok := e.priorityPreemptReason(plan, pickedID); ok {
+		return reason
+	}
 	return "upstream_failover"
+}
+
+// priorityPreemptReason reports whether a sticky pin was overridden because the
+// actually picked account belongs to a higher-priority canvas tier than the
+// bound account. It returns ("", false) for non-priority routes, missing plan
+// data, or when the bound account is itself the higher tier (a normal failover).
+func (e ChatExecutor) priorityPreemptReason(plan *routingPlan, pickedID string) (string, bool) {
+	if plan == nil || plan.agg == nil || strings.TrimSpace(pickedID) == "" || e.Pool == nil {
+		return "", false
+	}
+	if e.effectivePlanStrategy(plan.agg) != accounts.AggregationPriority {
+		return "", false
+	}
+	bound, okBound := e.Pool.ByID(plan.BoundAccount)
+	picked, okPicked := e.Pool.ByID(pickedID)
+	if !okBound || !okPicked {
+		return "", false
+	}
+	boundPriority, okBoundP := plan.agg.Priority(bound)
+	pickedPriority, okPickedP := plan.agg.Priority(picked)
+	if !okBoundP || !okPickedP || pickedPriority >= boundPriority {
+		return "", false
+	}
+	return "priority_preempted", true
 }
 
 // CommitSession binds a successfully completed stream. The executor cannot know
@@ -298,12 +356,18 @@ func stickyAccountCanServeModel(item Item, publicModel string) bool {
 func (e ChatExecutor) prepareRouting(ctx context.Context, prefer, providerFilter string, req translate.ChatRequest, plan *AggregatePlan) (string, string, string, routingPlan) {
 	prefer = strings.TrimSpace(prefer)
 	providerFilter = strings.ToLower(strings.TrimSpace(providerFilter))
+	providerScoped, scopeKnown := providerScopeFromContext(ctx)
+	if !scopeKnown {
+		// Direct executor callers have no Prepare context; a non-empty
+		// providerFilter is their explicit scope.
+		providerScoped = providerFilter != ""
+	}
 	publicModel := req.Model
 	if prefer != "" {
-		return prefer, providerFilter, "", routingPlan{Source: routingPin, PublicModel: publicModel}
+		return prefer, providerFilter, "", routingPlan{Source: routingPin, PublicModel: publicModel, ProviderScoped: providerScoped}
 	}
 
-	planRoute := routingPlan{Source: routingPool, SessionKey: resolveSessionKey(ctx, req), PublicModel: publicModel}
+	planRoute := routingPlan{Source: routingPool, SessionKey: resolveSessionKey(ctx, req), PublicModel: publicModel, agg: plan}
 	if planRoute.SessionKey == "" || e.SessionAffinity == nil || e.Pool == nil {
 		return "", providerFilter, "", planRoute
 	}
@@ -321,6 +385,16 @@ func (e ChatExecutor) prepareRouting(ctx context.Context, prefer, providerFilter
 		e.SessionAffinity.RecordEscape("provider_mismatch")
 		return "", providerFilter, "", planRoute
 	}
+	regionFilter := regionFilterFromContext(ctx)
+	if regionFilter == "" && providerFilter != "" {
+		if granted, narrowed := keyGrantedSingleRegion(providerFilter, allowedProvidersFrom(ctx)); narrowed {
+			regionFilter = granted
+		}
+	}
+	if regionFilter != "" && accounts.NormalizeRegion(item.Region) != regionFilter {
+		e.SessionAffinity.RecordEscape("region_mismatch")
+		return "", providerFilter, "", planRoute
+	}
 	if !accounts.ProviderRegionAllowed(itemProvider(item), accounts.NormalizeRegion(item.Region), allowedProvidersFrom(ctx)) {
 		e.SessionAffinity.RecordEscape("provider_not_allowed")
 		return "", providerFilter, "", planRoute
@@ -336,6 +410,7 @@ func (e ChatExecutor) prepareRouting(ctx context.Context, prefer, providerFilter
 	}
 	return item.ID, itemProvider(item), accounts.NormalizeRegion(item.Region), routingPlan{
 		Source: routingSticky, SessionKey: planRoute.SessionKey, BoundAccount: item.ID, PublicModel: publicModel,
+		ProviderScoped: providerScoped, agg: plan,
 	}
 }
 
@@ -355,16 +430,19 @@ func NewChatExecutor(pool *Pool, workerKey string) ChatExecutor {
 		StreamFirstByte:  providers.ResolveStreamFirstByteTimeout(),
 		StreamIdle:       providers.ResolveStreamIdleTimeout(),
 		NonStreamTimeout: providers.ResolveNonStreamTimeout(),
-		HTTPClient: &http.Client{
-			Timeout: 0,
-		},
+		HTTPClient:       newExecutorHTTPClient(),
 	}
 }
 
+// newExecutorHTTPClient keeps a warm connection pool for worker and in-process
+// upstream hops. Go's default MaxIdleConnsPerHost is 2; a personal multi-account
+// gateway otherwise opens a new TCP/TLS session on almost every concurrent turn.
+func newExecutorHTTPClient() *http.Client {
+	return providers.NewHTTPClient(0)
+}
+
 // capacityError reports the pick result for a route whose accounts all sit
-// at their concurrency cap. Cooldown and quota results are not this error:
-// those stay pinned so failover does not change for a provider that is
-// waiting rather than full.
+// at their concurrency cap.
 func capacityError(err error) bool {
 	var execution *ExecutionError
 	if !errors.As(err, &execution) {
@@ -373,27 +451,61 @@ func capacityError(err error) bool {
 	return execution.Classified.Code == "rate_limit" && execution.Classified.Message == "all accounts at capacity"
 }
 
-// providerHasCapacity reports whether any provider other than the pinned one
-// can take this model right now. The caller's own provider filter is a
-// constraint, so saturation inside it is not a reason to leave.
-func (e ChatExecutor) providerHasCapacity(pinnedProvider, pinnedRegion, publicModel string, allowed []string, eligible func(Item) bool) bool {
-	if e.Pool == nil || pinnedProvider == "" {
+type stickyEscapeScope uint8
+
+const (
+	stickyEscapeNone stickyEscapeScope = iota
+	// Capacity is local to one provider deployment. A busy account may move
+	// to a ready sibling, but must not move Qoder global traffic to Qoder CN or
+	// silently change provider family.
+	stickyEscapeSameProviderRegion
+	// Cooling is not a prompt-cache escape: keep the bound region, while a bare
+	// cross-provider model may still use another provider's healthy seat there.
+	stickyEscapeSameRegion
+	// Quota escape is already provider-aware at the call site. Bare models may
+	// cross regions because the selected provider has no usable balance left.
+	stickyEscapeAny
+)
+
+// stickyPinnedProviderExhausted reports the narrowest legitimate scope for a
+// sticky first pick that cannot serve under the bound provider/region pin:
+// concurrency saturation, cooling with no ready sibling, zero matching
+// accounts, or (for a failover-enabled aggregate) an exhausted quota. Plain
+// provider-pinned routes keep quota terminal so an explicit provider choice is
+// never silently changed.
+func stickyPinnedProviderExhausted(err error, allowQuotaEscape bool) (stickyEscapeScope, string) {
+	if capacityError(err) {
+		return stickyEscapeSameProviderRegion, "concurrency_saturated"
+	}
+	var execution *ExecutionError
+	if !errors.As(err, &execution) || execution == nil {
+		return stickyEscapeNone, ""
+	}
+	c := execution.Classified
+	switch {
+	case c.Code == "no_accounts":
+		return stickyEscapeSameRegion, "provider_exhausted"
+	case allowQuotaEscape && (c.Kind == accounts.KindQuota || c.Code == "insufficient_quota"):
+		// An exhausted provider account must not pin a cross-provider
+		// aggregate forever. The caller verifies that another member has a
+		// ready account before dropping the sticky pin.
+		return stickyEscapeAny, "provider_quota_exhausted"
+	case c.Code == "rate_limit" && (c.Message == "all accounts are cooling down" ||
+		strings.Contains(c.Message, "cooling down on all available accounts")):
+		return stickyEscapeSameRegion, "account_cooldown"
+	default:
+		return stickyEscapeNone, ""
+	}
+}
+
+// scopeHasCapacity reports whether the proposed sticky-escape scope can take
+// this model right now. The query is authoritative for provider, region,
+// model-scoped cooldown, concurrency capacity, and aggregate member resolution.
+func (e ChatExecutor) scopeHasCapacity(providerFilter, regionFilter, publicModel string, allowed []string, eligible func(Item) bool, plan *AggregatePlan) bool {
+	if e.Pool == nil {
 		return false
 	}
-	query := e.routeQuery("", "", "", publicModel, allowed, nil, func(item Item) bool {
-		if itemProvider(item) == pinnedProvider && (pinnedRegion == "" || accounts.NormalizeRegion(item.Region) == pinnedRegion) {
-			return false
-		}
-		// A cooling account is not a free slot. HasCapacity also rejects one,
-		// but only after routeMatches, and a model-scoped cooldown would
-		// otherwise look like capacity and make a full provider leave for an
-		// account the next pick cannot dispatch.
-		now := time.Now()
-		if itemDown(item, now) || itemModelDown(item, RouteQuery{PublicModel: publicModel}, now) {
-			return false
-		}
-		return eligible == nil || eligible(item)
-	})
+	query := e.routeQuery("", providerFilter, regionFilter, publicModel, allowed, nil, eligible, plan)
 	return e.Pool.HasCapacity(query)
 }
 
@@ -409,21 +521,93 @@ func (e ChatExecutor) routeQuery(prefer, providerFilter, regionFilter, publicMod
 	}
 	if len(plan) > 0 && plan[0] != nil {
 		p := plan[0]
-		q.ModelResolver = p.resolver()
-		q.StrategyOverride = string(p.Strategy)
-		if p.Strategy == accounts.AggregationPriority {
-			q.PriorityResolver = p.priorityResolver()
+		now := time.Now()
+		q.ModelResolver = p.resolverAt(now, nil)
+		// Member weights always travel with the plan so a global fill-first /
+		// weighted strategy can still rank deployments. StrategyOverride is
+		// only set when the operator opted into per-model strategies.
+		q.WeightResolver = p.weightResolverAt(now, nil)
+		strategy := e.effectivePlanStrategy(p)
+		if e.Pool != nil && e.Pool.AggregationStrategyOverride() {
+			q.StrategyOverride = string(strategy)
 		}
-		q.WeightResolver = p.weightResolver()
+		if strategy == accounts.AggregationPriority {
+			q.PriorityResolver = p.priorityResolverAt(now, nil)
+		}
 	}
 	return q
 }
 
-func (e ChatExecutor) pick(requestID, prefer, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, plan *AggregatePlan) (Item, error) {
-	if plan != nil && len(plan.Seats) > 0 {
-		return e.pickSeats(requestID, prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan)
+// routeQueryWithSkip builds an aggregate query whose resolver ignores members
+// already attempted by this request on the same account. This is what lets a
+// single account fail over from model A to model B without retrying A.
+func (e ChatExecutor) routeQueryWithSkip(prefer, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, plan *AggregatePlan, skip aggregateMemberSkip) RouteQuery {
+	q := e.routeQuery(prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan)
+	if plan == nil || skip == nil {
+		return q
 	}
-	query := e.routeQuery(prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan)
+	now := time.Now()
+	q.ModelResolver = plan.resolverAt(now, skip)
+	q.WeightResolver = plan.weightResolverAt(now, skip)
+	if q.PriorityResolver != nil {
+		q.PriorityResolver = plan.priorityResolverAt(now, skip)
+	}
+	return q
+}
+
+// applyFirstSeatLock narrows a flat aggregate route to the first canvas seat
+// card when failover is disabled. It wraps the member resolver so accounts
+// belonging to a later seat resolve to no model and are filtered out by
+// routeMatches, without mutating the pool. The lock is a per-request query
+// constraint only; the pool keeps its full candidate set for other requests.
+func applyFirstSeatLock(q RouteQuery, plan *AggregatePlan, skips ...aggregateMemberSkip) RouteQuery {
+	if plan == nil || plan.lockSeatGroup == 0 {
+		return q
+	}
+	group := plan.lockSeatGroup
+	var skip aggregateMemberSkip
+	if len(skips) > 0 {
+		skip = skips[0]
+	}
+	now := time.Now()
+	q.ModelResolver = func(item Item) string {
+		member, ok := plan.matchMemberAt(item, now, skip)
+		if !ok || member.SeatGroup != group {
+			return ""
+		}
+		return member.Model
+	}
+	return q
+}
+
+// effectivePlanStrategy is the strategy PickRoute / seat ordering must obey
+// for one aggregate request. When the override switch is off, the global pool
+// strategy wins and the model's stored Strategy is ignored.
+func (e ChatExecutor) effectivePlanStrategy(plan *AggregatePlan) accounts.AggregationStrategy {
+	if plan == nil {
+		return accounts.AggregationWeightedRoundRobin
+	}
+	if e.Pool != nil && e.Pool.AggregationStrategyOverride() {
+		return accounts.NormalizeAggregationStrategy(string(plan.Strategy))
+	}
+	if e.Pool == nil {
+		return accounts.AggregationWeightedRoundRobin
+	}
+	return accounts.NormalizeAggregationStrategy(e.Pool.RoutingStrategy())
+}
+
+func (e ChatExecutor) pick(requestID, prefer, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool, plan *AggregatePlan, skips ...aggregateMemberSkip) (Item, error) {
+	var skip aggregateMemberSkip
+	if len(skips) > 0 {
+		skip = skips[0]
+	}
+	if plan != nil && len(plan.Seats) > 0 {
+		return e.pickSeats(requestID, prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan, skip)
+	}
+	query := e.routeQueryWithSkip(prefer, providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan, skip)
+	if plan != nil && plan.lockSeatGroup > 0 {
+		query = applyFirstSeatLock(query, plan, skip)
+	}
 	if e.Pool != nil {
 		if item, ok := e.Pool.PickRoute(query); ok {
 			if retryAfter := e.Pool.RetryAfter(item, publicModel, query.ModelResolver); retryAfter > 0 {
@@ -439,6 +623,21 @@ func (e ChatExecutor) pick(requestID, prefer, providerFilter, regionFilter, publ
 		// clean Retry-After. This must precede the model_not_available
 		// check: saturated means the model IS served, just at capacity.
 		if e.Pool.LenRoute(query) > 0 {
+			// A known pin whose account cannot serve this model is a model
+			// availability failure for that pin, not pool capacity. Returning
+			// 429 here would make clients retry a request that can never
+			// succeed while the pinned account lacks the model.
+			if query.PreferAccount != "" {
+				if pinned, ok := e.Pool.ByID(query.PreferAccount); ok &&
+					routeModel(query.PublicModel) != "" &&
+					!itemCouldServeModel(pinned, effectiveModel(pinned, query)) {
+					return Item{}, NewExecutionError(Classified{
+						Kind: accounts.KindModelNotAvailable, Status: http.StatusBadRequest,
+						Code: "model_not_available", Type: "invalid_request_error", Failover: false,
+						Message: fmt.Sprintf("model_not_available: %s is not available on pinned account %s", publicModel, query.PreferAccount),
+					}, nil)
+				}
+			}
 			return Item{}, NewExecutionError(Classified{
 				Kind: accounts.KindRateLimit, Status: 429, Code: "rate_limit",
 				Type: "api_error", Message: "all accounts at capacity",
@@ -538,9 +737,11 @@ func (e ChatExecutor) logModelRouteMiss(requestID string, query RouteQuery) {
 	}
 	sort.Strings(excluded)
 	summaries := make([]string, 0, e.Pool.Len())
-	for _, item := range e.Pool.Items() {
+	// Diagnostic only: summarize under the pool lock without Items() clones.
+	e.Pool.ForEach(func(item Item) bool {
 		summaries = append(summaries, modelRouteAccountSummary(item, query.PublicModel, query.Excluded))
-	}
+		return true
+	})
 	log.Printf("model route unavailable request_id=%q model=%q provider=%q region=%q prefer=%q allowed=%q excluded=%q accounts=[%s]",
 		requestID, query.PublicModel, query.ProviderFilter, query.RegionFilter, query.PreferAccount,
 		strings.Join(allowed, ","), strings.Join(excluded, ","), strings.Join(summaries, " "))
@@ -610,7 +811,7 @@ func coolingPickError(item Item, publicModel string, retryAfter time.Duration) e
 	code := "rate_limit"
 	typ := "api_error"
 	message := "all accounts are cooling down"
-	if !item.DownUntil.IsZero() && time.Now().Before(item.DownUntil) && item.LastKind == accounts.KindQuota {
+	if item.AccountUpstreamQuotaCooling(time.Now()) {
 		kind = accounts.KindQuota
 		code = "insufficient_quota"
 		typ = "insufficient_quota"
@@ -655,7 +856,12 @@ func (e ChatExecutor) attemptsFor(providerFilter, regionFilter, publicModel stri
 		query.ModelResolver = resolve
 		if n := e.Pool.LenRoute(query); n > 0 {
 			if maxAttempts <= 0 || n < maxAttempts {
-				return n
+				maxAttempts = n
+			}
+			// The exhaustive policy is capped too: LenRoute may report an
+			// arbitrarily large pool, and one request must never walk it all.
+			if maxAttempts > maxExhaustiveAttempts {
+				return maxExhaustiveAttempts
 			}
 			return maxAttempts
 		}
@@ -718,9 +924,13 @@ func isInProcessItem(item Item) bool {
 // after the executor already returned a successful StreamResult; the relay
 // error is the first place the failure is observable. Same-account retry is
 // impossible at that point (bytes are on the wire), so this only records the
-// classified state for the next request's scheduling.
-func (e ChatExecutor) ObserveStreamFailure(accountID string, err error, model string) {
-	if e.Pool == nil || accountID == "" || err == nil || requestContextDone(nil, err) {
+// classified state for the next request's scheduling. Failover-class failures
+// also drop the sticky binding so the next turn rebinds instead of PreferAccount
+// thrashing against a cooled account (mirrors routeLoop.failover).
+func (e ChatExecutor) ObserveStreamFailure(ctx context.Context, req translate.ChatRequest, accountID string, err error, model string) {
+	// Use the request ctx so client cancel/deadline matches requestContextDone;
+	// context.Background() here was a no-op (Err always nil) and skipped that gate.
+	if e.Pool == nil || accountID == "" || err == nil || requestContextDone(ctx, err) {
 		return
 	}
 	classified := e.classifyInProcessError(err)
@@ -731,23 +941,55 @@ func (e ChatExecutor) ObserveStreamFailure(accountID string, err error, model st
 		// The request body was rejected; the account itself is healthy.
 		return
 	}
+	forgetSticky := func() {
+		if e.SessionAffinity == nil {
+			return
+		}
+		if key := resolveSessionKey(ctx, req); key != "" {
+			e.SessionAffinity.Forget(key)
+		}
+	}
 	if classified.Kind == accounts.KindModelNotAvailable {
 		e.handleModelAvailabilityFailure("", "stream_body", accountID, model, classified)
+		forgetSticky()
 		return
 	}
 	if classified.Kind == accounts.KindQuota && classified.Cooldown <= 0 {
 		// The response already went out with 200, so there is no other account
 		// to fail over to. Still cool this one down, or the next request picks
-		// it again and fails the same way.
+		// it again and fails the same way. This is a post-stream observation,
+		// never a failover verdict: the client response is already committed.
 		classified.Cooldown = NextLocalMidnightCooldown()
 	}
-	e.markClassified(accountID, classified, model)
+	plan := AttemptPlan{AllowFallbacks: true, CooldownScope: coolScopeFor(classified)}
+	outcome := AttemptOutcome{
+		Stage: AttemptStageStream, AccountID: accountID, Model: model,
+		ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorSource: classified.Source,
+		ErrorMessage: classified.Message, Status: classified.Status, Type: classified.Type,
+		FailoverAllowed: false, ClientResponseCommitted: true,
+		Cooldown: classified.Cooldown, RetryAfter: classified.RetryAfter,
+	}
+	decision := DecideAttempt(plan, outcome)
+	if decision.Cool && decision.Scope != CoolScopeNone && decision.Duration > 0 {
+		e.Pool.MarkClassifiedDecision(accountID, classified, decision)
+	} else {
+		e.Pool.MarkClassified(accountID, Classified{
+			Kind: classified.Kind, Model: classified.Model, Message: classified.Message,
+			Source: classified.Source, Code: classified.Code, Status: classified.Status, Type: classified.Type,
+		})
+	}
+	forgetSticky()
 }
 
 // errEmptyStream means the upstream answered 200 and then closed the body
 // before sending a single SSE line. Historically quota-exhausted accounts did
 // this and the executor recorded it as a success.
-var errEmptyStream = errors.New("upstream answered 200 but the stream was empty before the first event")
+var (
+	errEmptyStream = errors.New("upstream answered 200 but the stream was empty before the first event")
+	// errStreamHeadersCommitted is returned when a failover hop would start
+	// after the gateway already flushed SSE headers for a prior attempt.
+	errStreamHeadersCommitted = errors.New("stream headers already committed; refusing further failover")
+)
 
 // replayReadCloser replays the bytes consumed by the probe and then continues
 // reading from the live upstream body.
@@ -802,32 +1044,82 @@ func probeStreamBodyInline(ctx context.Context, body io.ReadCloser) (io.ReadClos
 	if body == nil {
 		return nil, Classify(0, errEmptyStream.Error(), "", accounts.KindUnavailable, ""), errEmptyStream
 	}
-	reader := bufio.NewReaderSize(body, 64*1024)
+	// 4KiB, not 64KiB: this reader is allocated per streaming request and stays
+	// alive for the whole relay, so the buffer is pure per-request footprint.
+	// ReadString accumulates across fills, so the size is a performance knob
+	// only — a first frame larger than the buffer is still read whole. The
+	// upstream body is already buffered by net/http, so extra fills are memory
+	// copies, not syscalls. Measured (i5-12500, 300x x3): 2.8-4.4us/op and
+	// 5.9KB/op vs 9.8-15.7us/op and 67.5KB/op at 64KiB; on a ~430KB stream
+	// 7.0-7.7us/op vs 22.6-28.6us/op.
+	reader := bufio.NewReaderSize(body, 4*1024)
 	var consumed bytes.Buffer
-	eventName := ""
+	frameLines := make([]string, 0, 4)
+	finishFrame := func(force bool) (io.ReadCloser, Classified, error, bool) {
+		if len(frameLines) == 0 {
+			return nil, Classified{}, nil, false
+		}
+		eventName, data := corestream.ParseFrame(frameLines)
+		if data == "" && !force {
+			return nil, Classified{}, nil, false
+		}
+		trimmedData := strings.TrimSpace(data)
+		if trimmedData != "" && !force && trimmedData != "[DONE]" && !json.Valid([]byte(data)) {
+			switch trimmedData[0] {
+			case '{', '[', '"':
+				// A data field may be one line of a multi-line JSON event. Wait
+				// for the rest instead of classifying the truncated payload.
+				return nil, Classified{}, nil, false
+			}
+		}
+		if classified, failed := probeFrameFailure(eventName, data); failed {
+			_ = body.Close()
+			return nil, classified, fmt.Errorf("upstream stream failed before the first event: %s", classified.Message), true
+		}
+		if data != "" {
+			return &replayReadCloser{Reader: io.MultiReader(&consumed, reader), Closer: body}, Classified{}, nil, true
+		}
+		frameLines = frameLines[:0]
+		return nil, Classified{}, nil, false
+	}
 	for {
 		line, err := reader.ReadString('\n')
 		if line != "" {
 			consumed.WriteString(line)
 			text := strings.TrimSpace(strings.TrimRight(line, "\r\n"))
 			switch {
-			case text == "", strings.HasPrefix(text, ":"):
-				// Frame separator or keep-alive comment: keep waiting.
-			case strings.HasPrefix(text, "event:"):
-				eventName = strings.TrimSpace(strings.TrimPrefix(text, "event:"))
-			case strings.HasPrefix(text, "data:"):
-				data := strings.TrimSpace(strings.TrimPrefix(text, "data:"))
-				if classified, failed := probeFrameFailure(eventName, data); failed {
-					body.Close()
-					return nil, classified, fmt.Errorf("upstream stream failed before the first event: %s", classified.Message)
+			case text == "":
+				// SSE dispatches an event only after the blank-line separator.
+				// Parsing here preserves every data line in the frame.
+				if probed, classified, probeErr, handled := finishFrame(true); handled {
+					return probed, classified, probeErr
 				}
-				return &replayReadCloser{Reader: io.MultiReader(&consumed, reader), Closer: body}, Classified{}, nil
+			case strings.HasPrefix(text, ":"):
+				// Keep-alive comment: keep waiting for a data-bearing frame.
+			case strings.HasPrefix(text, "event:"), strings.HasPrefix(text, "id:"), strings.HasPrefix(text, "retry:"):
+				frameLines = append(frameLines, text)
+			case strings.HasPrefix(text, "data:"):
+				frameLines = append(frameLines, text)
+				if probed, classified, probeErr, handled := finishFrame(false); handled {
+					return probed, classified, probeErr
+				}
+			case text == "event", text == "id", text == "retry":
+				// SSE permits a field name without a colon, meaning an empty value.
+				frameLines = append(frameLines, text+":")
+			case text == "data":
+				frameLines = append(frameLines, "data:")
 			default:
+				if probed, classified, probeErr, handled := finishFrame(true); handled {
+					return probed, classified, probeErr
+				}
 				// Non-SSE payload: let the relay surface it unchanged.
 				return &replayReadCloser{Reader: io.MultiReader(&consumed, reader), Closer: body}, Classified{}, nil
 			}
 		}
 		if err != nil {
+			if probed, classified, probeErr, handled := finishFrame(true); handled {
+				return probed, classified, probeErr
+			}
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				// A context error is not an account failure. Hand back what was
 				// already read and let the relay decide: a canceled request is
@@ -849,24 +1141,66 @@ func probeStreamBodyInline(ctx context.Context, body io.ReadCloser) (io.ReadClos
 // "event: error" the worker emits when the upstream dies before streaming any
 // token. Content frames (the ones carrying choices) are not failures.
 func probeFrameFailure(eventName, data string) (Classified, bool) {
+	data = strings.TrimSpace(data)
 	if data == "" {
+		if strings.EqualFold(eventName, "error") || strings.EqualFold(eventName, "response.failed") {
+			return Classify(0, "upstream stream error", "", "", ""), true
+		}
 		return Classified{}, false
 	}
 	var payload map[string]any
 	if json.Unmarshal([]byte(data), &payload) != nil {
+		// Some workers/adapters encode the frame as a JSON string. Recursively
+		// inspect that form too, then fall back to the event name for plain-text
+		// error envelopes.
+		var nested string
+		if json.Unmarshal([]byte(data), &nested) == nil {
+			return probeFrameFailure(eventName, nested)
+		}
+		if strings.EqualFold(eventName, "error") || strings.EqualFold(eventName, "response.failed") {
+			return Classify(0, data, "", "", ""), true
+		}
 		return Classified{}, false
 	}
-	if _, ok := payload["choices"]; ok {
-		return Classified{}, false
-	}
+	_, hasChoices := payload["choices"]
 	status := 0
 	if value, ok := payload["status"].(float64); ok {
 		status = int(value)
 	}
-	if _, ok := payload["error"]; ok {
+	errorValuePresent := func(value any) bool {
+		switch typed := value.(type) {
+		case nil:
+			return false
+		case string:
+			return strings.TrimSpace(typed) != ""
+		case map[string]any:
+			return len(typed) > 0
+		default:
+			return true
+		}
+	}
+	eventError := strings.EqualFold(eventName, "error") || strings.EqualFold(eventName, "response.failed")
+	typeName, _ := payload["type"].(string)
+	typeError := strings.EqualFold(strings.TrimSpace(typeName), "error") ||
+		strings.EqualFold(strings.TrimSpace(typeName), "response.failed")
+	topLevelError := errorValuePresent(payload["error"])
+	responseError := false
+	if response, ok := payload["response"].(map[string]any); ok {
+		responseError = errorValuePresent(response["error"])
+	}
+	hasCode := errorValuePresent(payload["code"])
+	hasMsgCode := errorValuePresent(payload["msgCode"])
+	hasKind := errorValuePresent(payload["kind"])
+	message, _ := payload["message"].(string)
+	statusError := status >= 400
+	if eventError || typeError || topLevelError || responseError || statusError || hasCode || hasMsgCode || hasKind {
 		return Classify(status, data, "", "", ""), true
 	}
-	if strings.EqualFold(eventName, "error") {
+	// A chunk may legitimately contain a nested content field named message.
+	// Treat the weak top-level message signal as an error only when choices do
+	// not already establish that this is a content frame. Strong error markers
+	// above still win when a nonconforming upstream includes both.
+	if !hasChoices && strings.TrimSpace(message) != "" && !strings.EqualFold(strings.TrimSpace(typeName), "message") {
 		return Classify(status, data, "", "", ""), true
 	}
 	return Classified{}, false
@@ -880,12 +1214,22 @@ func (e ChatExecutor) handleModelAvailabilityFailure(requestID, source, accountI
 	action := "preserve_catalog"
 	if shouldEvictUnavailableModel(classified) {
 		e.Pool.RemoveModel(accountID, model)
+		// Some providers keep advertising a model that their chat endpoint
+		// rejects as unconfigured (WorkBuddy 11102). Hold the model briefly so
+		// the immediate stale-catalog refresh cannot put it back and make every
+		// subsequent request probe the same dead deployment again.
+		e.Pool.HoldModel(accountID, model, modelUnavailableHoldoff)
 		action = "evict_model"
 	}
-	log.Printf("model route account failure request_id=%q source=%q account=%q provider=%q region=%q model=%q kind=%q code=%q status=%d action=%q message=%q account_state=%s",
+	// This is a routing decision, not a terminal request error: the request
+	// continues on the next account/member. Keep the line actionable without
+	// making a successful failover look like a gateway failure in the console.
+	log.Printf("model route account unavailable request_id=%q source=%q account=%q provider=%q region=%q model=%q kind=%q code=%q status=%d action=%q message=%q account_state=%s",
 		requestID, source, accountID, item.Provider, item.Region, model, classified.Kind, classified.Code,
 		classified.Status, action, truncateLogValue(classified.Message, 300), modelRouteAccountSummary(item, model, nil))
 }
+
+const modelUnavailableHoldoff = 15 * time.Minute
 
 func shouldEvictUnavailableModel(classified Classified) bool {
 	if classified.Kind != accounts.KindModelNotAvailable {
@@ -917,17 +1261,41 @@ func (e ChatExecutor) markClassified(id string, c Classified, model string) {
 	if c.Model == "" && modelScopedCooldown(c.Kind) {
 		c.Model = e.cooldownModel(id, model)
 	}
-	e.Pool.MarkClassified(id, c)
+	// Every executor failure passes through the unified reliability decision
+	// before the pool is mutated. The decision is the sole authority for scope
+	// and cooldown; Pool.MarkClassifiedDecision writes exactly that verdict.
+	plan := AttemptPlan{AllowFallbacks: true, CooldownScope: coolScopeFor(c)}
+	provider := ""
+	if current, ok := e.Pool.ByID(id); ok {
+		provider = current.Provider
+	}
+	outcome := AttemptOutcome{
+		Stage: AttemptStageDispatch, AccountID: id, Provider: provider,
+		Model: firstNonEmpty(c.Model, model), ErrorKind: c.Kind, ErrorCode: c.Code,
+		ErrorSource: c.Source, ErrorMessage: c.Message, Status: c.Status, Type: c.Type,
+		FailoverAllowed: c.Failover, Cooldown: c.Cooldown, RetryAfter: c.RetryAfter,
+	}
+	decision := DecideAttempt(plan, outcome)
+	if !decision.Cool || decision.Scope == CoolScopeNone || decision.Duration <= 0 {
+		// Still record the terminal diagnosis for console visibility, but do not
+		// write any cooldown clock when the unified decision says not to cool.
+		e.Pool.MarkClassified(id, Classified{
+			Kind: c.Kind, Model: c.Model, Message: c.Message, Source: c.Source,
+			Code: c.Code, Status: c.Status, Type: c.Type,
+		})
+		return
+	}
+	e.Pool.MarkClassifiedDecision(id, c, decision)
 }
-
-// markOK records a success scoped to the requested public model so a 200
-// on one model does not discard a cooldown recorded for another. Pass an
-// empty model for a true account-level recovery.
-func (e ChatExecutor) markOK(id, model string) {
+func (e ChatExecutor) markOKLatency(id, model string, ttfbMs int) {
 	if e.Pool == nil {
 		return
 	}
-	e.Pool.MarkOK(id, e.cooldownModel(id, model))
+	scoped := e.cooldownModel(id, model)
+	e.Pool.MarkOK(id, scoped)
+	if ttfbMs > 0 {
+		e.Pool.ObserveAdaptiveLatency(id, scoped, ttfbMs)
+	}
 }
 
 // cooldownModel records the account's real catalog model when the client
@@ -1035,10 +1403,19 @@ type routeLoop struct {
 	attempts       int
 	pinned         string
 	index          int
+	// attemptPlan freezes the routing/reliability policy for this logical
+	// request. Every failover decision (non-stream, stream, native bridge,
+	// embeddings and Gemini) consults it through canFailover instead of
+	// re-deriving policy from mutable loop fields.
+	attemptPlan AttemptPlan
 	// regionPinned records that this request chose its region implicitly from
 	// the first picked account (not from a model prefix, grant, or explicit
 	// pin). A later failure releases that pin so failover can cross regions.
 	regionPinned bool
+	// pendingEscapeReason is committed only when a selected candidate wins the
+	// Pool.Acquire race. Losing that race is not a routing escape and must not
+	// publish affinity statistics or consume an attempt.
+	pendingEscapeReason string
 	// eligible narrows candidates to one protocol capability; nil admits all.
 	eligible func(Item) bool
 	// resolver maps an item to its concrete aggregated model. Nil for normal
@@ -1047,6 +1424,18 @@ type routeLoop struct {
 	// plan is the immutable per-request aggregate plan; nil for normal routes.
 	// It carries the per-model strategy/weights used by Pool.PickRoute.
 	plan *AggregatePlan
+	// attempted remembers concrete (account, model) pairs already tried by
+	// this request. A failed member stays skipped even when a soft circuit did
+	// not write a cooldown, while another member on the same account can still
+	// be selected.
+	attempted map[string]map[string]struct{}
+	// currentItemID/currentModel/currentTier snapshot the member actually
+	// picked for the current attempt. Failure accounting must use this snapshot
+	// instead of re-resolving after the failed model enters cooldown.
+	currentItemID string
+	currentModel  string
+	currentTier   int
+	currentTierOK bool
 	// tierAttempts and tierBudget apply only to priority aggregation. Each
 	// priority tier gets its own budget, so sibling accounts of the first
 	// provider cannot consume every retry before a lower-priority provider is
@@ -1059,6 +1448,78 @@ type routeLoop struct {
 	// path disabled in that case.
 	ctx       context.Context
 	refreshed bool
+	// kindBudget is the per-kind peer-hop budget (LiteLLM retry_policy).
+	kindBudget *KindBudget
+	// deadline is the wall-clock budget for the whole failover walk. Zero means
+	// no wall-clock cap (tests / zero-value loops).
+	deadline time.Time
+}
+
+// aggregateAttemptBudget counts concrete member attempts, not just accounts.
+// One account can expose several members of a logical model, and each member
+// failure consumes a distinct attempt before the loop gives up.
+func (e ChatExecutor) aggregateAttemptBudget(plan *AggregatePlan, providerFilter, regionFilter, publicModel string, allowed []string, excluded map[string]struct{}, eligible func(Item) bool) (int, int) {
+	if plan == nil {
+		return 0, 0
+	}
+	if !plan.AllowFallbacks {
+		return 1, 0
+	}
+	pairs := 0
+	if e.Pool != nil {
+		query := e.routeQuery("", providerFilter, regionFilter, publicModel, allowed, excluded, eligible, plan)
+		pairs = e.Pool.AggregateCandidateCount(query, plan)
+	}
+	maxAttempts := plan.MaxAttempts
+	strategy := e.effectivePlanStrategy(plan)
+	if maxAttempts <= 0 {
+		attempts := pairs
+		if attempts < 1 {
+			attempts = 1
+		}
+		if strategy == accounts.AggregationPriority {
+			return attempts, attempts
+		}
+		return attempts, 0
+	}
+	attempts := maxAttempts
+	tierBudget := 0
+	if strategy == accounts.AggregationPriority {
+		// LiteLLM-style ordered fallback: each order tier gets its own retry
+		// budget before escalating to the next tier.
+		tierBudget = maxAttempts
+		attempts = maxAttempts * plan.PriorityTierCount()
+	}
+	if pairs > 0 && pairs < attempts {
+		attempts = pairs
+	}
+	if attempts < 1 {
+		attempts = 1
+	}
+	if tierBudget > attempts {
+		tierBudget = attempts
+	}
+	return attempts, tierBudget
+}
+
+func (e ChatExecutor) applyAggregateAttemptBudget(loop *routeLoop, publicModel string) {
+	if loop == nil || loop.plan == nil {
+		return
+	}
+	loop.attempts, loop.tierBudget = e.aggregateAttemptBudget(
+		loop.plan, loop.providerFilter, loop.regionFilter, publicModel, loop.allowed, loop.excluded, loop.eligible,
+	)
+	if loop.attempts > maxExhaustiveAttempts {
+		loop.attempts = maxExhaustiveAttempts
+	}
+	if loop.tierBudget > loop.attempts {
+		loop.tierBudget = loop.attempts
+	}
+	if loop.tierBudget > 0 {
+		loop.tierAttempts = make(map[int]int)
+	} else {
+		loop.tierAttempts = nil
+	}
 }
 
 func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter string, req translate.ChatRequest) routeLoop {
@@ -1116,56 +1577,22 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 		}
 	}
 	// Per-model failover settings win over the executor global attempt budget.
-	// AllowFallbacks=false means the single best account only; MaxAttempts caps
-	// how many distinct accounts/members may be tried for one logical model.
-	//
-	// Keep aggregated routes at the same single candidate scan as normal routes:
-	// attemptsFor already does that scan, so a plan must not call attemptsFor and
-	// then LenRoute again. Only count candidates here when failover is possible.
+	// Aggregated routes count concrete (account, member) pairs because one
+	// account may expose multiple models behind one logical ID.
 	var attempts int
 	var tierBudget int
 	if aggPlan != nil {
-		attempts = aggPlan.MaxAttempts
-		if !aggPlan.AllowFallbacks {
-			attempts = 1
-		} else if attempts <= 0 {
-			// Zero is the exhaustive policy: try every account that can serve
-			// this logical route. It is the default for new dispatch groups.
-			attempts = 1
-			if e.Pool != nil {
-				query := e.routeQuery("", providerFilter, regionFilter, req.Model, allowed, nil, nil, aggPlan)
-				if n := e.Pool.LenRoute(query); n > 0 {
-					attempts = n
-				}
-			}
-			if aggPlan.Strategy == accounts.AggregationPriority {
-				// Do not exclude sibling accounts inside a tier before the
-				// overall exhaustive budget is spent; the route may still be
-				// refused by every member and only then should it fail.
-				tierBudget = attempts
-			}
-		} else if aggPlan.Strategy == accounts.AggregationPriority {
-			// LiteLLM-style ordered fallback: each order tier gets its own
-			// retry budget before escalating to the next tier. A global budget
-			// would otherwise be spent entirely on sibling accounts of the
-			// first provider when MaxAttempts is smaller than that provider's
-			// account count.
-			tierBudget = attempts
-			attempts *= aggPlan.PriorityTierCount()
-			if e.Pool != nil {
-				query := e.routeQuery("", providerFilter, regionFilter, req.Model, allowed, nil, nil, aggPlan)
-				if n := e.Pool.LenRoute(query); n > 0 && n < attempts {
-					attempts = n
-				}
-			}
-		} else if e.Pool != nil {
-			query := e.routeQuery("", providerFilter, regionFilter, req.Model, allowed, nil, nil, aggPlan)
-			if n := e.Pool.LenRoute(query); n > 0 && n < attempts {
-				attempts = n
-			}
-		}
+		attempts, tierBudget = e.aggregateAttemptBudget(aggPlan, providerFilter, regionFilter, req.Model, allowed, nil, nil)
 	} else {
 		attempts = e.attemptsFor(providerFilter, regionFilter, req.Model, allowed, nil)
+	} // Applies to aggregated routes as well: exhaustive (MaxAttempts=0) and
+	// priority-tier multiplication both walk candidates, so they share the
+	// same per-request cap as plain routes.
+	if attempts > maxExhaustiveAttempts {
+		attempts = maxExhaustiveAttempts
+	}
+	if tierBudget > attempts {
+		tierBudget = attempts
 	}
 	loop := routeLoop{
 		requestID:      RequestIDFromContext(ctx),
@@ -1177,8 +1604,11 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 		allowed:        allowed,
 		resolver:       resolver,
 		plan:           aggPlan,
+		attempted:      map[string]map[string]struct{}{},
 		attempts:       attempts,
 		ctx:            ctx,
+		kindBudget:     NewKindBudget(e.effectiveRetryPolicy()),
+		deadline:       time.Now().Add(e.routeWallClockBudget()),
 	}
 	if tierBudget > 0 {
 		loop.tierAttempts = make(map[int]int)
@@ -1187,6 +1617,90 @@ func (e ChatExecutor) newRouteLoop(ctx context.Context, prefer, providerFilter s
 	if routing.Source == routingPin {
 		loop.pinned = prefer
 	}
+	// Freeze the candidate snapshot, protocol requirement and budgets before
+	// the first attempt. Later picks may consume candidates, but they must not
+	// rewrite the policy under which an in-flight attempt is judged.
+	var frozenCandidates []AttemptCandidate
+	if e.Pool != nil {
+		limit := attempts
+		if limit < 1 {
+			limit = e.Pool.Len()
+		}
+		query := e.routeQuery(prefer, providerFilter, regionFilter, req.Model, allowed, nil, nil, aggPlan)
+		if aggPlan == nil {
+			for _, candidate := range e.Pool.ReadyItems(query) {
+				if len(frozenCandidates) >= limit {
+					break
+				}
+				frozenCandidates = append(frozenCandidates, AttemptCandidate{
+					AccountID: candidate.ID, Provider: candidate.Provider, Region: candidate.Region,
+					Model: req.Model,
+				})
+			}
+		} else {
+			// An aggregate logical model is virtual: freeze each reachable
+			// concrete member/model pair, not the virtual ID, so failure
+			// accounting and cooldown decisions keep the member identity.
+			members := aggPlan.routingMembers()
+			for _, candidate := range e.Pool.ReadyItems(query) {
+				for _, member := range members {
+					if len(frozenCandidates) >= limit {
+						break
+					}
+					if member.AccountID != "" && member.AccountID != candidate.ID {
+						continue
+					}
+					if member.Region != "" && NormalizeRegion(member.Region) != NormalizeRegion(candidate.Region) {
+						continue
+					}
+					if aggregateMemberProvider(member.Provider) != aggregateMemberProvider(candidate.Provider) {
+						continue
+					}
+					if !itemHasModel(candidate, member.Model) {
+						continue
+					}
+					memberQuery := query
+					memberQuery.PublicModel = member.Model
+					memberQuery.ModelResolver = nil
+					memberQuery.PriorityResolver = nil
+					memberQuery.WeightResolver = nil
+					if !routeMatches(candidate, memberQuery) {
+						continue
+					}
+					memberID := member.Model
+					if member.ID != 0 {
+						memberID = strconv.FormatInt(member.ID, 10)
+					} else if member.AccountID != "" {
+						memberID = member.AccountID + ":" + member.Model
+					}
+					frozenCandidates = append(frozenCandidates, AttemptCandidate{
+						AccountID: candidate.ID, Provider: candidate.Provider, Region: candidate.Region,
+						Model: member.Model, Member: memberID,
+					})
+				}
+			}
+		}
+	}
+	allowFallbacks := true
+	if aggPlan != nil {
+		allowFallbacks = aggPlan.AllowFallbacks
+	}
+	loop.attemptPlan = AttemptPlan{
+		RequestID:      loop.requestID,
+		Deadline:       loop.deadline,
+		Candidates:     frozenCandidates,
+		Protocol:       rawProtocolFromContext(ctx),
+		Capability:     rawCapabilityFromContext(ctx),
+		AllowFallbacks: allowFallbacks,
+		MemberBudget:   loop.attempts,
+		AccountBudget:  loop.attempts,
+		RetryBudget:    e.effectiveRetryPolicy(),
+		SessionKey:     loop.routing.SessionKey,
+		PinFirstSeat:   loop.routing.Source == routingPin || loop.routing.Source == routingSticky,
+		CooldownScope:  CoolScopeAccount,
+	}
+	// Keep legacy fields in sync with the frozen plan.
+	loop.attemptPlan.KindBudgetLeft = 1
 	return loop
 }
 
@@ -1206,24 +1720,26 @@ func (l *routeLoop) tryLazyCatalogRefresh(e ChatExecutor, publicModel string, pi
 	}
 	l.refreshed = true
 	ids := make([]string, 0, 8)
-	for _, item := range e.Pool.Items() {
+	// Failover refresh only needs identity filters — avoid Items() clones.
+	e.Pool.ForEach(func(item Item) bool {
 		if _, skip := l.excluded[item.ID]; skip {
-			continue
+			return true
 		}
 		if l.providerFilter != "" && itemProvider(item) != l.providerFilter {
-			continue
+			return true
 		}
 		if l.regionFilter != "" && accounts.NormalizeRegion(item.Region) != l.regionFilter {
-			continue
+			return true
 		}
 		if !providerAllowed(itemProvider(item), item.Region, l.allowed) {
-			continue
+			return true
 		}
 		if l.eligible != nil && !l.eligible(item) {
-			continue
+			return true
 		}
 		ids = append(ids, item.ID)
-	}
+		return true
+	})
 	if len(ids) == 0 {
 		return false
 	}
@@ -1236,38 +1752,117 @@ func (l *routeLoop) tryLazyCatalogRefresh(e ChatExecutor, publicModel string, pi
 	return true
 }
 
-func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, error) {
-	item, err := e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan)
+// selectNext chooses a candidate without consuming an attempt. MaxInFlight is
+// an account scheduling constraint, not a gateway rate limiter: when every
+// eligible account is saturated, the request waits for a pool slot/state
+// change and re-picks instead of returning a synthetic local 429.
+func (l *routeLoop) selectNext(e ChatExecutor, publicModel string) (Item, error) {
+	waitCtx := l.ctx
+	if waitCtx == nil {
+		waitCtx = context.Background()
+	}
+	for {
+		// Snapshot before scanning: a release between PickRoute and the wait
+		// closes this channel and turns the wait into an immediate re-pick.
+		var changed <-chan struct{}
+		if e.Pool != nil {
+			changed = e.Pool.StateChanged()
+		}
+		item, err := l.selectNextAttempt(e, publicModel)
+		if err == nil || !capacityError(err) || changed == nil {
+			return item, err
+		}
+		select {
+		case <-changed:
+			continue
+		case <-waitCtx.Done():
+			return Item{}, NewExecutionError(routeDeadlineClassified(), waitCtx.Err())
+		}
+	}
+}
+
+// selectNextAttempt performs one candidate scan, including lazy catalog
+// refresh and the sticky-session escape scope. It never sleeps.
+func (l *routeLoop) selectNextAttempt(e ChatExecutor, publicModel string) (Item, error) {
+	if l.wallClockExpired() {
+		return Item{}, NewExecutionError(routeDeadlineClassified(), nil)
+	}
+	item, err := e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan, l.skipAttempted)
 	// A model that appeared upstream after the last catalog snapshot looks
 	// exactly like a permanently missing model. Refresh the candidate accounts
 	// once, then re-pick against the new snapshots. The gate keeps a stream of
 	// typo'd requests from probing every account on every attempt.
 	if err != nil && l.tryLazyCatalogRefresh(e, publicModel, err) {
-		item, err = e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan)
+		item, err = e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan, l.skipAttempted)
 	}
 	if err != nil {
 		// Sticky routing pins the bound provider and region before this pick.
-		// A capacity check made before the pick races the slot: another request
-		// can fill the last one in between, and the pin then turns a full
-		// provider into rate_limit while another provider still has room.
-		// Drop the pin only after the pick itself reports saturation, and only
-		// when this request did not ask for that provider.
-		if l.routing.Source == routingSticky && l.index == 0 && l.pinned == "" && capacityError(err) && e.providerHasCapacity(l.providerFilter, l.regionFilter, publicModel, l.allowed, l.eligible) {
-			if e.SessionAffinity != nil {
-				e.SessionAffinity.RecordEscape("concurrency_saturated")
+		// When that pin has no ready seat, widen only as far as the failure
+		// permits: capacity stays inside the same provider deployment, cooling
+		// stays inside the same region, and a bare-model quota escape may cross
+		// both. The widened scope is provisional until Pool.Acquire succeeds.
+		if l.routing.Source == routingSticky && l.index == 0 && l.pinned == "" && (l.plan == nil || l.plan.AllowFallbacks) {
+			pinnedProvider, pinnedRegion := l.providerFilter, l.regionFilter
+			if pinnedProvider == "" && l.plan != nil && l.routing.BoundAccount != "" && e.Pool != nil {
+				if pinned, ok := e.Pool.ByID(l.routing.BoundAccount); ok {
+					pinnedProvider = itemProvider(pinned)
+					pinnedRegion = accounts.NormalizeRegion(pinned.Region)
+				}
 			}
-			l.routing.Source = routingPool
-			l.prefer = ""
-			l.providerFilter = ""
-			l.regionFilter = ""
-			l.regionPinned = false
-			l.attempts = e.attemptsFor(l.providerFilter, l.regionFilter, publicModel, l.allowed, l.eligible, l.resolver)
-			item, err = e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan)
+			allowQuotaEscape := (l.plan != nil && l.plan.AllowFallbacks) || (l.plan == nil && !l.routing.ProviderScoped)
+			scope, escapeReason := stickyPinnedProviderExhausted(err, allowQuotaEscape)
+			if scope == stickyEscapeSameRegion && l.routing.ProviderScoped {
+				scope = stickyEscapeSameProviderRegion
+			}
+			if scope == stickyEscapeSameProviderRegion && pinnedProvider == "" {
+				scope = stickyEscapeNone
+			}
+			providerFilter, regionFilter := "", ""
+			switch scope {
+			case stickyEscapeSameProviderRegion:
+				providerFilter = pinnedProvider
+				regionFilter = pinnedRegion
+			case stickyEscapeSameRegion:
+				regionFilter = pinnedRegion
+			case stickyEscapeAny:
+				// Leave both filters empty.
+			}
+			if scope != stickyEscapeNone &&
+				e.scopeHasCapacity(providerFilter, regionFilter, publicModel, l.allowed, l.eligible, l.plan) {
+				// Commit the escape reason only after a slot is acquired. A
+				// concurrent loser must not look like it actually left the pin.
+				l.pendingEscapeReason = escapeReason
+				l.prefer = ""
+				l.providerFilter = providerFilter
+				l.regionFilter = regionFilter
+				l.regionPinned = false
+				if l.plan != nil {
+					e.applyAggregateAttemptBudget(l, publicModel)
+				} else {
+					l.attempts = e.attemptsFor(l.providerFilter, l.regionFilter, publicModel, l.allowed, l.eligible, l.resolver)
+				}
+				item, err = e.pick(l.requestID, l.prefer, l.providerFilter, l.regionFilter, publicModel, l.allowed, l.excluded, l.eligible, l.plan, l.skipAttempted)
+			}
 		}
 		if err != nil {
-			return Item{}, l.index, err
+			return Item{}, err
 		}
 	}
+	return item, nil
+}
+
+// beginAttempt commits a selected candidate after its in-flight slot was
+// acquired. Attempt indexes, routing observations, region pinning, and escape
+// statistics all move here so a lost Acquire race consumes none of them.
+func (l *routeLoop) beginAttempt(e ChatExecutor, item Item, publicModel string) int {
+	if l.pendingEscapeReason != "" {
+		l.routing.Source = routingPool
+		if e.SessionAffinity != nil {
+			e.SessionAffinity.RecordEscape(l.pendingEscapeReason)
+		}
+		l.pendingEscapeReason = ""
+	}
+	l.rememberPickedAttempt(item, publicModel)
 	attemptIndex := l.index
 	e.observeRouting(&l.routing, item.ID)
 	l.prefer = ""
@@ -1282,14 +1877,71 @@ func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, err
 		l.regionPinned = true
 	}
 	l.index++
-	return item, attemptIndex, nil
+	return attemptIndex
 }
 
-// attemptModel returns the concrete model used for this item. It is the
-// resolved real model for aggregated requests, otherwise the public model.
-// Cooldowns must be recorded against this value so different providers/models
-// behind one virtual ID do not share a cooldown.
+// pickNext preserves the synchronous select+begin contract used by route tests
+// and direct callers that do not reserve a Pool slot themselves. Production
+// request loops use selectNext, Acquire, then beginAttempt.
+func (l *routeLoop) pickNext(e ChatExecutor, publicModel string) (Item, int, error) {
+	item, err := l.selectNext(e, publicModel)
+	if err != nil {
+		return Item{}, l.index, err
+	}
+	return item, l.beginAttempt(e, item, publicModel), nil
+}
+
+func (l *routeLoop) skipAttempted(item Item, model string) bool {
+	if l == nil || len(l.attempted) == 0 || strings.TrimSpace(model) == "" {
+		return false
+	}
+	_, ok := l.attempted[item.ID][CanonicalModelID(model)]
+	return ok
+}
+
+func (l *routeLoop) rememberPickedAttempt(item Item, fallbackModel string) {
+	if l == nil || l.plan == nil {
+		return
+	}
+	model := fallbackModel
+	if resolved := l.plan.resolverAt(time.Now(), l.skipAttempted)(item); resolved != "" {
+		model = resolved
+	}
+	l.currentItemID = item.ID
+	l.currentModel = model
+	l.currentTier, l.currentTierOK = l.plan.PriorityForModel(item, model)
+}
+
+func (l *routeLoop) rememberFailedAttempt(item Item) {
+	if l == nil || l.plan == nil {
+		return
+	}
+	model := ""
+	if l.currentItemID == item.ID {
+		model = l.currentModel
+	}
+	if model == "" && l.resolver != nil {
+		model = l.resolver(item)
+	}
+	if model == "" {
+		return
+	}
+	if l.attempted == nil {
+		l.attempted = map[string]map[string]struct{}{}
+	}
+	if l.attempted[item.ID] == nil {
+		l.attempted[item.ID] = map[string]struct{}{}
+	}
+	l.attempted[item.ID][CanonicalModelID(model)] = struct{}{}
+}
+
+// attemptModel returns the concrete model used for this item. It snapshots
+// the member chosen before dispatch so a post-failure resolver cannot report
+// a different live member as the one that failed.
 func (l routeLoop) attemptModel(item Item, req translate.ChatRequest) string {
+	if l.currentModel != "" && (l.currentItemID == "" || l.currentItemID == item.ID) {
+		return l.currentModel
+	}
 	if l.resolver != nil {
 		if model := l.resolver(item); model != "" {
 			return model
@@ -1306,8 +1958,177 @@ func (l routeLoop) dispatchRequest(item Item, req translate.ChatRequest) transla
 	return req
 }
 
-func (l routeLoop) canFailover(classified Classified) bool {
-	return classified.Failover && l.index < l.attempts
+func (l *routeLoop) attemptIdentity(classified Classified) AttemptCandidate {
+	if l == nil {
+		return AttemptCandidate{}
+	}
+	itemID := strings.TrimSpace(l.currentItemID)
+	provider := strings.TrimSpace(l.providerFilter)
+	if candidate, ok := l.attemptPlan.CandidateFor(itemID); ok {
+		if candidate.Provider != "" {
+			provider = candidate.Provider
+		}
+	}
+	model := strings.TrimSpace(classified.Model)
+	if model == "" {
+		model = strings.TrimSpace(l.currentModel)
+	}
+	return AttemptCandidate{
+		AccountID: itemID, Provider: provider, Region: l.regionFilter,
+		Model: model, Member: strings.TrimSpace(l.currentModel),
+	}
+}
+
+func (l *routeLoop) canFailover(classified Classified) bool {
+	if l == nil || !classified.Failover || l.index >= l.attempts {
+		return false
+	}
+	if l.wallClockExpired() {
+		return false
+	}
+	plan := l.attemptPlan
+	if plan.RequestID == "" && plan.Deadline.IsZero() && plan.CandidateCount() == 0 && plan.AccountBudget == 0 {
+		// Direct routeLoop tests construct a minimal loop without newRouteLoop.
+		plan = AttemptPlan{
+			AllowFallbacks: true, Deadline: l.deadline, AccountBudget: l.attempts,
+			RetryBudget: DefaultRetryPolicy(), CooldownScope: coolScopeFor(classified),
+		}
+	}
+	key := budgetKey(classified)
+	kindLeft := 1
+	if l.kindBudget != nil {
+		kindLeft = l.kindBudget.remaining(key)
+	}
+	identity := l.attemptIdentity(classified)
+	committed := streamHeadersCommitted(l.ctx)
+	plan = plan.WithAttemptState(AttemptState{
+		HasPeer: l.index < l.attempts, KindBudgetLeft: kindLeft,
+		StreamHeadersCommitted: committed, CooldownScope: coolScopeFor(classified),
+	})
+	outcome := AttemptOutcome{
+		Stage: AttemptStageDispatch, AccountID: identity.AccountID, Provider: identity.Provider,
+		Model: firstNonEmpty(classified.Model, identity.Model), Member: identity.Member,
+		ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorSource: classified.Source,
+		ErrorMessage: classified.Message, Status: classified.Status, Type: classified.Type,
+		FailoverAllowed: classified.Failover, Cooldown: classified.Cooldown,
+		RetryAfter: classified.RetryAfter, ClientResponseCommitted: committed,
+	}
+	decision := DecideAttempt(plan, outcome)
+	if decision.Action == ActionTerminal {
+		return false
+	}
+	// Consume the kind budget only when we will actually hop.
+	if l.kindBudget != nil && !l.kindBudget.Consume(key) {
+		return false
+	}
+	return true
+}
+
+func (l *routeLoop) wallClockExpired() bool {
+	return l != nil && !l.deadline.IsZero() && time.Now().After(l.deadline)
+}
+
+func routeDeadlineClassified() Classified {
+	return Classified{
+		Kind: accounts.KindUnavailable, Status: http.StatusGatewayTimeout,
+		Code: "route_deadline", Type: "api_error", Message: "route wall-clock budget exhausted",
+	}
+}
+
+// routeWallClockBudget caps the entire failover walk so stacked first-byte
+// timeouts cannot hold a personal client for many minutes. An explicit
+// RouteWallClock wins; otherwise derive 3× first-byte (floor 2m, cap 5m).
+func (e ChatExecutor) routeWallClockBudget() time.Duration {
+	wall := e.RouteWallClock
+	if _, live, ok := e.reliabilitySnapshot(); ok {
+		wall = live
+	}
+	if wall > 0 {
+		return wall
+	}
+	fb := e.StreamFirstByte
+	if fb <= 0 {
+		fb = 90 * time.Second
+	}
+	budget := 3 * fb
+	if budget < 2*time.Minute {
+		budget = 2 * time.Minute
+	}
+	if budget > 5*time.Minute {
+		budget = 5 * time.Minute
+	}
+	return budget
+}
+
+func (e ChatExecutor) reliabilitySnapshot() (RetryPolicy, time.Duration, bool) {
+	if e.Reliability == nil {
+		return RetryPolicy{}, 0, false
+	}
+	return e.Reliability.Snapshot()
+}
+
+func (e ChatExecutor) effectiveRetryPolicy() RetryPolicy {
+	policy := e.RetryPolicy
+	if live, _, ok := e.reliabilitySnapshot(); ok {
+		policy = live
+	}
+	normalized, err := NormalizeReliabilitySettings(ReliabilitySettings{Retry: policy})
+	if err != nil {
+		return DefaultRetryPolicy()
+	}
+	return normalized.Retry
+}
+
+// ApplyReliabilitySettings installs circuit / retry / wall-clock onto the
+// live pool and executor.
+func (e *ChatExecutor) ApplyReliabilitySettings(settings ReliabilitySettings) {
+	if e == nil {
+		return
+	}
+	normalized, err := NormalizeReliabilitySettings(settings)
+	if err != nil {
+		normalized = PersonalReliabilitySettings()
+	}
+	if e.Pool != nil {
+		e.Pool.SetCircuitPolicy(normalized.Circuit)
+	}
+	e.RetryPolicy = normalized.Retry
+	if normalized.WallClockSeconds > 0 {
+		e.RouteWallClock = time.Duration(normalized.WallClockSeconds) * time.Second
+	} else {
+		e.RouteWallClock = 0
+	}
+	// Copies of this executor (gateway handler, console snapshot) read the
+	// shared pointer, so publish there as well.
+	e.Reliability.Set(normalized.Retry, e.RouteWallClock)
+}
+
+// RoutingHealth builds a console snapshot of reliability + adaptive state.
+func (e ChatExecutor) RoutingHealth() RoutingHealth {
+	settings := PersonalReliabilitySettings()
+	settings.Retry = e.effectiveRetryPolicy()
+	wall := e.RouteWallClock
+	if _, live, ok := e.reliabilitySnapshot(); ok {
+		wall = live
+	}
+	if wall > 0 {
+		settings.WallClockSeconds = int(wall / time.Second)
+	}
+	health := RoutingHealth{
+		RetryPolicy:  settings.Retry,
+		WallClockSec: settings.WallClockSeconds,
+	}
+	if e.Pool != nil {
+		circuit := e.Pool.CircuitPolicySnapshot()
+		health.CircuitPolicy = CircuitPolicyView{
+			Auth: circuit.Auth, Quota: circuit.Quota, NotReady: circuit.NotReady,
+			RateLimit: circuit.RateLimit, Unavailable: circuit.Unavailable, Default: circuit.Default,
+			WindowSeconds: int(circuit.Window / time.Second),
+		}
+		health.Adaptive = e.Pool.AdaptiveViews()
+		health.Circuits = e.Pool.CircuitCountViews()
+	}
+	return health
 }
 
 func (l *routeLoop) exclude(item Item) {
@@ -1338,8 +2159,15 @@ func (l *routeLoop) exclude(item Item) {
 // mirrors mature gateways' session affinity: sticky on the cache-hit path,
 // failover invalidates the binding.
 func (l *routeLoop) failover(e ChatExecutor, item Item) {
-	l.exclude(item)
+	l.rememberFailedAttempt(item)
 	l.noteTierFailure(e, item)
+	// For an aggregate route, the failed unit is a concrete member, not the
+	// whole account. If another member on the same account is still live,
+	// leave the account eligible so the next pick can resolve that member.
+	if _, alreadyExcluded := l.excluded[item.ID]; !alreadyExcluded && l.canServeAnotherMember(e, item) {
+		return
+	}
+	l.exclude(item)
 	// Any non-pin route that already carries a session key can have a stale
 	// binding (including a sticky-escape that started on another account).
 	// Invalidate it so the next turn does not retry the failed account first.
@@ -1348,15 +2176,29 @@ func (l *routeLoop) failover(e ChatExecutor, item Item) {
 	}
 }
 
+func (l *routeLoop) canServeAnotherMember(e ChatExecutor, item Item) bool {
+	if l == nil || l.plan == nil || e.Pool == nil {
+		return false
+	}
+	current, ok := e.Pool.ByID(item.ID)
+	return ok && l.plan.CanServeAccountAt(current, time.Now(), l.skipAttempted)
+}
+
 // noteTierFailure gives each priority tier its own retry budget. Once the
 // budget is consumed, the remaining accounts in that tier are excluded so the
 // next pick can reach a lower-priority provider instead of retrying every
 // sibling account of the same provider.
 func (l *routeLoop) noteTierFailure(e ChatExecutor, item Item) {
-	if l.plan == nil || l.plan.Strategy != accounts.AggregationPriority || l.tierAttempts == nil || e.Pool == nil {
+	if l.plan == nil || e.effectivePlanStrategy(l.plan) != accounts.AggregationPriority || l.tierAttempts == nil || e.Pool == nil {
 		return
 	}
-	tier, ok := l.plan.Priority(item)
+	tier, ok := 0, false
+	if l.currentTierOK && (l.currentItemID == "" || l.currentItemID == item.ID) {
+		tier, ok = l.currentTier, true
+	}
+	if !ok {
+		tier, ok = l.plan.Priority(item)
+	}
 	if !ok {
 		return
 	}
@@ -1364,11 +2206,13 @@ func (l *routeLoop) noteTierFailure(e ChatExecutor, item Item) {
 	if l.tierAttempts[tier] < l.tierBudget {
 		return
 	}
-	for _, candidate := range e.Pool.Items() {
+	// Priority only reads provider/region/Models membership; skip Items() clones.
+	e.Pool.ForEach(func(candidate Item) bool {
 		if candidateTier, ok := l.plan.Priority(candidate); ok && candidateTier == tier {
 			l.excluded[candidate.ID] = struct{}{}
 		}
-	}
+		return true
+	})
 }
 
 func (l routeLoop) headerAccount(item Item, attemptIndex int) string {
@@ -1430,6 +2274,38 @@ func (e ChatExecutor) releaseInFlight(requestID, id string) {
 	}
 }
 
+// acquireAttemptSlot acquires the pool account slot for one concrete attempt.
+// The returned release function is idempotent. admitted=false with err=nil
+// means the account lost a pre-dispatch race or is at its MaxInFlight limit;
+// the caller should re-pick without consuming an attempt.
+func (e ChatExecutor) acquireAttemptSlot(ctx context.Context, requestID, poolID, provider string) (release func(), admitted bool, err error) {
+	_ = ctx
+	_ = provider
+	if !e.acquireInFlight(requestID, poolID) {
+		return func() {}, false, nil
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.releaseInFlight(requestID, poolID)
+		})
+	}, true, nil
+}
+
+// excludeProvider removes every account of a saturated provider from this
+// request's candidate set so a later provider can still serve it.
+func (l *routeLoop) excludeProvider(e ChatExecutor, provider string) {
+	if l == nil || e.Pool == nil || strings.TrimSpace(provider) == "" {
+		return
+	}
+	e.Pool.ForEach(func(candidate Item) bool {
+		if itemProvider(candidate) == provider {
+			l.excluded[candidate.ID] = struct{}{}
+		}
+		return true
+	})
+}
+
 // attachInFlightRelease transfers an acquired slot to the response body.
 // Close releases the pool id that was Acquired (not a rewritten account id).
 func (e ChatExecutor) attachInFlightRelease(resp *http.Response, requestID, poolID string) *http.Response {
@@ -1442,10 +2318,18 @@ func (e ChatExecutor) attachInFlightRelease(resp *http.Response, requestID, pool
 }
 
 func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) (result ChatResult, returnErr error) {
-	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	requestCtx := ctx
+	routeDeadline := time.Now().Add(e.routeWallClockBudget())
+	routeCtx, cancelRoute := context.WithDeadline(ctx, routeDeadline)
+	defer cancelRoute()
+	loop := e.newRouteLoop(routeCtx, prefer, providerFilter, req)
+	loop.deadline = routeDeadline
 	defer func() { result.Routing = loop.routing.Source }()
 	for loop.index < loop.attempts {
-		item, i, err := loop.pickNext(e, req.Model)
+		item, err := loop.selectNext(e, req.Model)
 		if err != nil {
 			attempts, accountID, provider, pickErr := loop.pickFailure(err)
 			if loop.lastErr != nil {
@@ -1454,14 +2338,27 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 			return ChatResult{}, pickErr
 		}
 		// Acquire with the pool id before any rewrite of item.ID (X-Qoder-Account).
+		// A stale selection that loses this race has not consumed an upstream
+		// attempt; re-pick so the full account is skipped naturally or capacity
+		// 429 is surfaced when no eligible seat remains.
 		poolID := item.ID
-		if !e.acquireInFlight(loop.requestID, poolID) {
-			loop.exclude(item)
+		release, admitted, admissionErr := e.acquireAttemptSlot(loop.ctx, loop.requestID, poolID, item.Provider)
+		if admissionErr != nil {
+			loop.lastErr = NewExecutionError(ClassifyError(admissionErr), admissionErr)
+			loop.excludeProvider(e, item.Provider)
 			continue
 		}
-		release := func() { e.releaseInFlight(loop.requestID, poolID) }
+		if !admitted {
+			// Lost a pre-dispatch race: InFlight already reflects the winner.
+			// Do not exclude or consume an attempt. The next pick skips the
+			// now-full account and either tries a sibling or returns 429 when the
+			// whole eligible scope is saturated.
+			continue
+		}
+		i := loop.beginAttempt(e, item, req.Model)
 		if isInProcessItem(item) || e.qoderDirect(item) {
-			result, classified, err := e.chatInProcessNonStreamAttempt(ctx, item, loop.dispatchRequest(item, req), i)
+			failedOver := false
+			result, _, err := e.chatInProcessNonStreamAttempt(routeCtx, requestCtx, item, loop.dispatchRequest(item, req), i, loop.canFailover, &failedOver)
 			if err == nil {
 				result.AttemptCount = i + 1
 				e.observeRouting(&loop.routing, poolID)
@@ -1477,7 +2374,7 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 				release()
 				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
 			}
-			if loop.canFailover(classified) {
+			if failedOver {
 				release()
 				loop.failover(e, item)
 				continue
@@ -1491,44 +2388,63 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 			return ChatResult{}, err
 		}
 		headerAccount := loop.headerAccount(item, i)
-		httpReq, err := e.newWorkerRequest(ctx, item, payload, headerAccount)
+		httpReq, err := e.newWorkerRequest(routeCtx, item, payload, headerAccount)
 		if err != nil {
 			release()
 			return ChatResult{}, err
 		}
 		started := time.Now()
-		attemptCtx := ctx
+		attemptCtx := routeCtx
 		cancelAttempt := func() {}
 		if e.NonStreamTimeout > 0 {
-			attemptCtx, cancelAttempt = context.WithTimeout(ctx, e.NonStreamTimeout)
+			attemptCtx, cancelAttempt = context.WithTimeout(routeCtx, e.NonStreamTimeout)
 		}
 		httpReq = httpReq.WithContext(attemptCtx)
 		resp, err := e.HTTPClient.Do(httpReq)
-		if err != nil && ctx.Err() == nil && attemptCtx.Err() != nil &&
+		if err != nil && routeCtx.Err() == nil && attemptCtx.Err() != nil &&
 			(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			err = fmt.Errorf("%w: worker did not finish within %s", providers.ErrNonStreamTimeout, e.NonStreamTimeout)
 		}
 		if err != nil {
 			cancelAttempt()
-			if requestContextDone(ctx, err) {
-				latency := int(time.Since(started).Milliseconds())
+			finished := time.Now().UTC()
+			latency := int(finished.Sub(started).Milliseconds())
+			if requestCtx.Err() == nil && errors.Is(routeCtx.Err(), context.DeadlineExceeded) {
+				classified := routeDeadlineClassified()
 				e.recordAttempt(ctx, accounts.RequestAttempt{
-					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
-					Status: accounts.AttemptStatusError, ErrorKind: accounts.KindUnavailable, ErrorMessage: err.Error(), LatencyMs: &latency,
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code,
+					ErrorMessage: classified.Message, LatencyMs: &latency,
+				})
+				release()
+				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, NewExecutionError(classified, routeCtx.Err())
+			}
+			if requestContextDone(ctx, err) {
+				classified := ClassifyError(err)
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
 				})
 				release()
 				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
 			}
-			classified := Classify(0, err.Error(), "", accounts.KindUnavailable, "")
-			if errors.Is(err, providers.ErrNonStreamTimeout) {
-				classified = ClassifyError(err)
+			classified := ClassifyError(err)
+			if classified.Kind == "" {
+				classified = Classify(0, err.Error(), "", accounts.KindUnavailable, "")
 			}
 			loop.lastErr = NewExecutionError(classified, fmt.Errorf("worker %s request failed: %w", item.ID, err))
 			e.markClassified(item.ID, classified, loop.attemptModel(item, req))
-			latency := int(time.Since(started).Milliseconds())
+			if !loop.canFailover(classified) {
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(loop.lastErr.Error()), LatencyMs: &latency,
+				})
+				release()
+				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, loop.lastErr
+			}
 			e.recordAttempt(ctx, accounts.RequestAttempt{
-				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
-				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorMessage: loop.lastErr.Error(), LatencyMs: &latency,
+				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(loop.lastErr.Error()), LatencyMs: &latency,
 			})
 			release()
 			loop.failover(e, item)
@@ -1542,15 +2458,44 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 		resp.Body.Close()
 		cancelAttempt()
 		if readErr != nil {
-			classified := Classify(0, readErr.Error(), "", accounts.KindUnavailable, "")
-			if errors.Is(readErr, providers.ErrStreamIdle) || errors.Is(readErr, providers.ErrNonStreamTimeout) {
-				classified = ClassifyError(readErr)
+			finished := time.Now().UTC()
+			latency := int(finished.Sub(started).Milliseconds())
+			if requestCtx.Err() == nil && errors.Is(routeCtx.Err(), context.DeadlineExceeded) {
+				classified := routeDeadlineClassified()
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code,
+					ErrorMessage: classified.Message, LatencyMs: &latency,
+				})
+				release()
+				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, NewExecutionError(classified, routeCtx.Err())
+			}
+			if requestContextDone(ctx, readErr) {
+				classified := ClassifyError(readErr)
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(readErr.Error()), LatencyMs: &latency,
+				})
+				release()
+				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, NewExecutionError(classified, readErr)
+			}
+			classified := ClassifyError(readErr)
+			if classified.Kind == "" {
+				classified = Classify(0, readErr.Error(), "", accounts.KindUnavailable, "")
 			}
 			loop.lastErr = NewExecutionError(classified, fmt.Errorf("worker %s response read failed: %w", item.ID, readErr))
 			e.markClassified(item.ID, classified, loop.attemptModel(item, req))
+			if !loop.canFailover(classified) {
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(readErr.Error()), LatencyMs: &latency,
+				})
+				release()
+				return ChatResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, loop.lastErr
+			}
 			e.recordAttempt(ctx, accounts.RequestAttempt{
-				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
-				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorMessage: truncateErr(readErr.Error()), LatencyMs: ptrInt(int(time.Since(started).Milliseconds())),
+				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(readErr.Error()), LatencyMs: &latency,
 			})
 			release()
 			loop.failover(e, item)
@@ -1576,16 +2521,16 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 				status = accounts.AttemptStatusFailover
 				loop.failover(e, poolItem)
 				e.recordAttempt(ctx, accounts.RequestAttempt{
-					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
-					Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind,
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind, ErrorCode: classified.Code,
 					ErrorMessage: truncateErr(msg), LatencyMs: &latency,
 				})
 				release()
 				continue
 			}
 			e.recordAttempt(ctx, accounts.RequestAttempt{
-				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
-				Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind,
+				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+				Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind, ErrorCode: classified.Code,
 				ErrorMessage: truncateErr(msg), LatencyMs: &latency,
 			})
 			release()
@@ -1594,7 +2539,7 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 		result, err := decodeChatResult(req, body)
 		if err != nil {
 			e.recordAttempt(ctx, accounts.RequestAttempt{
-				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
 				Status: accounts.AttemptStatusError, HTTPStatus: ptrInt(resp.StatusCode),
 				ErrorKind: accounts.KindUnavailable, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
 			})
@@ -1610,9 +2555,9 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 		}
 		e.observeRouting(&loop.routing, poolID)
 		e.bindSession(loop.routing, poolID)
-		e.markOK(poolID, loop.attemptModel(item, req))
+		e.markOKLatency(poolID, loop.attemptModel(item, req), latency)
 		e.recordAttempt(ctx, accounts.RequestAttempt{
-			AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+			AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
 			Status: accounts.AttemptStatusOK, HTTPStatus: ptrInt(resp.StatusCode), LatencyMs: &latency,
 			PromptTokens: ptrInt(result.PromptTokens), CompletionTokens: ptrInt(result.CompletionTokens),
 			UsageSource: result.UsageSource,
@@ -1628,21 +2573,18 @@ func (e ChatExecutor) ChatNonStream(ctx context.Context, req translate.ChatReque
 
 // sanitizeForItem applies the account-level system-prompt policy. Provider
 // families with upstream content screening (WorkBuddy) strip caller system
-// prompts when the account opts in; Qoder workers intentionally preserve them.
-// WorkBuddy still needs a leading system slot after the strip (code 11128);
-// the adapter inserts an empty placeholder, this helper only drops caller text.
+// prompts. caller/harness system text always
+// passes through. WorkBuddy still needs a leading system slot when the body
+// has none (code 11128); that placeholder is added in the adapter, not here.
 func sanitizeForItem(item Item, req translate.ChatRequest) translate.ChatRequest {
 	req.Model = AccountModelID(item, req.Model)
 	if native := NativeModelID(item, req.Model); native != "" {
 		req.Model = native
 	}
-	if item.DropSystemPrompt && itemProvider(item) != "qoder" {
-		return translate.DropSystemMessages(req)
-	}
 	return req
 }
 
-func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, attemptIndex int) (out ChatResult, class Classified, returnErr error) {
+func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx, requestCtx context.Context, item Item, req translate.ChatRequest, attemptIndex int, canFailover func(Classified) bool, failedOver *bool) (out ChatResult, class Classified, returnErr error) {
 	// A provider adapter is third-party-facing code. A panic there must become
 	// one failed account attempt, not a broken HTTP handler that the client
 	// experiences as a silent hang. The route loop can then fail over to the
@@ -1657,6 +2599,9 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 			}
 			returnErr = NewExecutionError(class, fmt.Errorf("provider %s panic: %v", item.Provider, recovered))
 			out = ChatResult{AccountID: item.ID, Provider: item.Provider}
+			if canFailover != nil && canFailover(class) && failedOver != nil {
+				*failedOver = true
+			}
 		}
 	}()
 	adapter, _ := e.Providers.Get(itemProvider(item))
@@ -1679,30 +2624,38 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 	if req.Protocol == translate.ClientProtocolAnthropic && adapter.NativeAnthropicNonStream != nil {
 		if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
 			options := providers.RequestOptions{
-				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+				Model: NativeModelID(item, AccountModelID(item, req.Model)),
 			}
 			nativeJSON, resolved, err = adapter.NativeAnthropicNonStream.MessagesNonStreamRaw(attemptCtx, item.ID, raw, req, options)
 			if errors.Is(err, providers.ErrUnsupported) {
 				nativeJSON = nil
-				outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
+				// PreferNativeAnthropic + non-custom: capability miss, no ChatRequest rebuild.
+				// custom keeps fallback for multi-protocol accounts.
+				if !(adapter.PreferNativeAnthropic() && adapter.ID != "custom") {
+					outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
+				}
 			} else if err == nil {
 				nativeProtocol = translate.ClientProtocolAnthropic
 			}
 		} else {
 			outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
 		}
-	} else if raw := rawChatBodyFromContext(ctx); len(raw) > 0 && adapter.NativeChatNonStream != nil {
-		options := providers.RequestOptions{
-			Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-			DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
-		}
-		nativeJSON, resolved, err = adapter.NativeChatNonStream.ChatNonStreamRaw(attemptCtx, item.ID, raw, req, options)
-		if errors.Is(err, providers.ErrUnsupported) {
-			nativeJSON = nil
+	} else if adapter.PreferNativeChatNonStream() {
+		if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
+			options := providers.RequestOptions{
+				Model: NativeModelID(item, AccountModelID(item, req.Model)),
+			}
+			nativeJSON, resolved, err = adapter.NativeChatNonStream.ChatNonStreamRaw(attemptCtx, item.ID, raw, req, options)
+			if errors.Is(err, providers.ErrUnsupported) {
+				nativeJSON = nil
+				if adapter.ID == "custom" {
+					outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
+				}
+			} else if err == nil {
+				nativeProtocol = translate.ClientProtocolChat
+			}
+		} else {
 			outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
-		} else if err == nil {
-			nativeProtocol = translate.ClientProtocolChat
 		}
 	} else {
 		outcome, err = chatNonStreamFallback(attemptCtx, adapter, item, req)
@@ -1717,27 +2670,55 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 		logResolvedReasoning(ctx, "chat_non_stream", item, req.Model, outcome.ReasoningLevel)
 	}
 	if err != nil {
+		if requestCtx.Err() == nil && errors.Is(parent.Err(), context.DeadlineExceeded) {
+			classified := routeDeadlineClassified()
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()), RouteModel: req.Model,
+				Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code,
+				ErrorMessage: classified.Message,
+			})
+			return ChatResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, parent.Err())
+		}
 		if requestContextDone(ctx, err) {
-			return ChatResult{AccountID: item.ID, Provider: item.Provider}, Classified{Kind: accounts.KindUnavailable, Message: err.Error()}, err
+			classified := ClassifyError(err)
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: req.Model,
+				Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code,
+				ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+			})
+			return ChatResult{AccountID: item.ID, Provider: item.Provider}, Classified{Kind: accounts.KindCanceled, Message: err.Error()}, err
 		}
 		classified := e.classifyInProcessError(err)
+		if classified.Kind == accounts.KindCanceled {
+			// Upstream 499/canceled is not account health; record the attempt
+			// for observability but never cool, demote, or rotate the account.
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: req.Model,
+				Status: accounts.AttemptStatusError, ErrorKind: accounts.KindCanceled, ErrorCode: classified.Code,
+				ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+			})
+			return ChatResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, err)
+		}
 		if classified.Kind == accounts.KindModelNotAvailable {
 			e.handleModelAvailabilityFailure(RequestIDFromContext(ctx), "provider_non_stream", item.ID, req.Model, classified)
 		}
 		e.markClassified(item.ID, classified, req.Model)
 		status := accounts.AttemptStatusError
-		if classified.Failover {
+		if canFailover != nil && canFailover(classified) {
 			status = accounts.AttemptStatusFailover
+			if failedOver != nil {
+				*failedOver = true
+			}
 		}
 		e.recordAttempt(ctx, accounts.RequestAttempt{
-			AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
-			Status: status, ErrorKind: classified.Kind, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+			AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: req.Model,
+			Status: status, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
 		})
 		return ChatResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, err)
 	}
-	e.markOK(item.ID, req.Model)
+	e.markOKLatency(item.ID, req.Model, latency)
 	e.recordAttempt(ctx, accounts.RequestAttempt{
-		AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
+		AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: req.Model,
 		Status: accounts.AttemptStatusOK, LatencyMs: &latency,
 		PromptTokens: ptrInt(outcome.PromptTokens), CompletionTokens: ptrInt(outcome.CompletionTokens),
 		UsageSource: outcome.UsageSource,
@@ -1773,7 +2754,7 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx context.Context, item It
 	}, Classified{}, nil
 }
 
-func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, native *translate.NativeResponsesRequest, attemptIndex int, preferNativeResponses bool) (out StreamResult, class Classified, returnErr error) {
+func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item, req translate.ChatRequest, native *translate.NativeResponsesRequest, attemptIndex int, nativeMode nativeResponsesMode, canFailover func(Classified) bool, failedOver *bool) (out StreamResult, class Classified, returnErr error) {
 	// Keep a provider panic inside one attempt so it is classified and failed
 	// over instead of escaping the handler mid-stream.
 	defer func() {
@@ -1789,17 +2770,27 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 				_ = out.Response.Body.Close()
 			}
 			out = StreamResult{AccountID: item.ID, Provider: item.Provider}
+			if canFailover != nil && canFailover(class) && failedOver != nil {
+				*failedOver = true
+			}
 		}
 	}()
 	adapter, ok := e.Providers.Get(itemProvider(item))
 	if !ok {
 		return StreamResult{}, Classified{}, fmt.Errorf("provider %s is not registered", item.Provider)
 	}
-	if !preferNativeResponses && adapter.Chat == nil && adapter.NativeAnthropic == nil {
-		return StreamResult{}, Classified{}, fmt.Errorf("provider %s does not implement chat", item.Provider)
+	// Native Responses is a transport capability negotiated per attempt, never
+	// a routing eligibility filter. In preferred mode an adapter without the
+	// native surface simply uses the regular chat dispatch chain below; in
+	// required mode (non-translatable Responses request) it is a hard miss.
+	if nativeMode == nativeResponsesPreferred && native != nil && adapter.NativeResponses == nil {
+		nativeMode = nativeResponsesOff
 	}
-	if preferNativeResponses && native != nil && adapter.NativeResponses == nil {
+	if nativeMode == nativeResponsesRequired && native != nil && adapter.NativeResponses == nil {
 		return StreamResult{}, Classified{}, providers.ErrUnsupported
+	}
+	if nativeMode == nativeResponsesOff && adapter.Chat == nil && adapter.NativeAnthropic == nil {
+		return StreamResult{}, Classified{}, fmt.Errorf("provider %s does not implement chat", item.Provider)
 	}
 	// One head deadline covers the whole attempt, including a capability miss
 	// and its translated fallback. The same guard maps a timer race to
@@ -1811,42 +2802,71 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 	var err error
 	nativeResponses := false
 	nativeAnthropic := false
-	if preferNativeResponses && native != nil && adapter.NativeResponses != nil {
+	useChatDispatch := true
+	if nativeMode != nativeResponsesOff && native != nil && adapter.NativeResponses != nil {
 		options := providers.RequestOptions{
-			Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-			DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+			Model: NativeModelID(item, AccountModelID(item, req.Model)),
 		}
 		resp, resolved, err = adapter.NativeResponses.ResponsesStream(headCtx, item.ID, native, options)
-		nativeResponses = err == nil
-	} else if !preferNativeResponses && req.Protocol == translate.ClientProtocolAnthropic &&
-		adapter.NativeAnthropic != nil {
-		if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
-			options := providers.RequestOptions{
-				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
-			}
-			resp, resolved, err = adapter.NativeAnthropic.MessagesStreamRaw(headCtx, item.ID, raw, req, options)
-			if !errors.Is(err, providers.ErrUnsupported) {
-				nativeAnthropic = err == nil
+		if err == nil {
+			nativeResponses = true
+			useChatDispatch = false
+		} else if errors.Is(err, providers.ErrUnsupported) && nativeMode == nativeResponsesPreferred && adapter.Chat != nil {
+			// Multi-protocol adapters (custom openai/anthropic credentials or a
+			// partial native surface) cannot speak Responses for this account.
+			// Keep the picked account and fall through to the regular chat
+			// dispatch chain in this same attempt; routing is never re-decided.
+			resp, resolved, err = nil, providers.ResolvedChat{}, nil
+		} else {
+			useChatDispatch = false
+		}
+	}
+	if useChatDispatch {
+		if req.Protocol == translate.ClientProtocolAnthropic && adapter.NativeAnthropic != nil {
+			if raw := rawAnthropicBodyFromContext(ctx); len(raw) > 0 {
+				options := providers.RequestOptions{
+					Model: NativeModelID(item, AccountModelID(item, req.Model)),
+				}
+				resp, resolved, err = adapter.NativeAnthropic.MessagesStreamRaw(headCtx, item.ID, raw, req, options)
+				if errors.Is(err, providers.ErrUnsupported) {
+					// PreferNativeAnthropic + non-custom: capability miss, no ChatRequest rebuild.
+					// custom keeps fallback for multi-protocol accounts.
+					if !(adapter.PreferNativeAnthropic() && adapter.ID != "custom") {
+						resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
+					}
+				} else {
+					nativeAnthropic = err == nil
+				}
 			} else {
 				resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 			}
-		} else {
-			resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
-		}
-	} else {
-		// The client body is already the OpenAI chat wire. Relaying it avoids
-		// rebuilding messages/tools and losing fields the internal ChatRequest
-		// does not model. Providers that cannot relay this dialect return
-		// ErrUnsupported; that is a capability miss, not a failed attempt, so
-		// fall through to the shared form without burning an account hop.
-		if raw := rawChatBodyFromContext(ctx); len(raw) > 0 && adapter.NativeChat != nil {
-			options := providers.RequestOptions{
-				Model:            NativeModelID(item, AccountModelID(item, req.Model)),
-				DropSystemPrompt: item.DropSystemPrompt && itemProvider(item) != "qoder",
+		} else if adapter.PreferNativeChat() {
+			// Prefer native OpenAI chat passthrough when dialect matches. ErrUnsupported
+			// with a raw body is a hard miss except for custom (multi-protocol).
+			if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
+				options := providers.RequestOptions{
+					Model: NativeModelID(item, AccountModelID(item, req.Model)),
+				}
+				resp, resolved, err = adapter.NativeChat.ChatStreamRaw(headCtx, item.ID, raw, req, options)
+				if errors.Is(err, providers.ErrUnsupported) && adapter.ID == "custom" {
+					resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
+				}
+			} else {
+				resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 			}
-			resp, resolved, err = adapter.NativeChat.ChatStreamRaw(headCtx, item.ID, raw, req, options)
-			if errors.Is(err, providers.ErrUnsupported) {
+		} else if adapter.NativeChat != nil && adapter.IsProprietaryRebuild() {
+			// Proprietary raw-ish rebuild (Solo/COSY/private): map on the client
+			// JSON when available so top_p/stop/unknown members survive. ErrUnsupported
+			// falls back to the slim ChatRequest path.
+			if raw := rawChatBodyFromContext(ctx); len(raw) > 0 {
+				options := providers.RequestOptions{
+					Model: NativeModelID(item, AccountModelID(item, req.Model)),
+				}
+				resp, resolved, err = adapter.NativeChat.ChatStreamRaw(headCtx, item.ID, raw, req, options)
+				if errors.Is(err, providers.ErrUnsupported) {
+					resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
+				}
+			} else {
 				resp, resolved, err = chatStreamFallback(headCtx, adapter, item, req)
 			}
 		} else {
@@ -1865,21 +2885,35 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 			return StreamResult{AccountID: item.ID, Provider: item.Provider}, Classified{Kind: accounts.KindInvalidRequest, Message: err.Error()}, err
 		}
 		if requestContextDone(ctx, err) {
-
-			return StreamResult{AccountID: item.ID, Provider: item.Provider}, Classified{Kind: accounts.KindUnavailable, Message: err.Error()}, err
+			classified := ClassifyError(err)
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: req.Model,
+				Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+			})
+			return StreamResult{AccountID: item.ID, Provider: item.Provider}, classified, err
 		}
 		classified := e.classifyInProcessError(err)
+		if classified.Kind == accounts.KindCanceled {
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: req.Model,
+				Status: accounts.AttemptStatusError, ErrorKind: accounts.KindCanceled, ErrorCode: classified.Code, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+			})
+			return StreamResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, err)
+		}
 		if classified.Kind == accounts.KindModelNotAvailable {
 			e.handleModelAvailabilityFailure(RequestIDFromContext(ctx), "provider_stream", item.ID, req.Model, classified)
 		}
 		e.markClassified(item.ID, classified, req.Model)
 		status := accounts.AttemptStatusError
-		if classified.Failover {
+		if canFailover != nil && canFailover(classified) {
 			status = accounts.AttemptStatusFailover
+			if failedOver != nil {
+				*failedOver = true
+			}
 		}
 		e.recordAttempt(ctx, accounts.RequestAttempt{
-			AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
-			Status: status, ErrorKind: classified.Kind, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
+			AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: req.Model,
+			Status: status, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
 		})
 		return StreamResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, err)
 	}
@@ -1891,32 +2925,60 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 			// The client went away before the first event. Report the
 			// cancellation and leave the account's cooldown untouched.
 			classified := ClassifyError(probeErr)
+			e.recordAttempt(ctx, accounts.RequestAttempt{
+				AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: req.Model,
+				Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(probeErr.Error()), LatencyMs: &latency,
+			})
 			return StreamResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, probeErr)
 		}
 		classified := probeClassified
 		if classified.Kind == "" {
 			classified = Classify(0, probeErr.Error(), "", accounts.KindUnavailable, "")
 		}
-		e.markClassified(item.ID, classified, req.Model)
+		if classified.Kind == accounts.KindModelNotAvailable {
+			e.handleModelAvailabilityFailure(RequestIDFromContext(ctx), "provider_stream_probe", item.ID, req.Model, classified)
+		}
+		if classified.Kind != accounts.KindCanceled {
+			e.markClassified(item.ID, classified, req.Model)
+		}
 		status := accounts.AttemptStatusError
-		if classified.Failover {
+		if canFailover != nil && canFailover(classified) {
 			status = accounts.AttemptStatusFailover
+			if failedOver != nil {
+				*failedOver = true
+			}
 		}
 		e.recordAttempt(ctx, accounts.RequestAttempt{
-			AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
-			Status: status, ErrorKind: classified.Kind, ErrorMessage: truncateErr(probeErr.Error()), LatencyMs: &latency,
+			AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: req.Model,
+			Status: status, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(probeErr.Error()), LatencyMs: &latency,
 		})
 		return StreamResult{AccountID: item.ID, Provider: item.Provider}, classified, NewExecutionError(classified, probeErr)
 	}
 	resp.Body = probed
-	e.markOK(item.ID, req.Model)
 	ttfb := int(time.Since(started).Milliseconds())
+	e.markOKLatency(item.ID, req.Model, ttfb)
 	headerAt := time.Now().UTC()
 	e.recordAttempt(ctx, accounts.RequestAttempt{
-		AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &headerAt,
+		AttemptIndex: attemptIndex, AccountID: item.ID, StartedAt: started, FinishedAt: &headerAt, RouteModel: req.Model,
 		Status: accounts.AttemptStatusOK, HTTPStatus: ptrInt(http.StatusOK), LatencyMs: &ttfb,
 	})
-	return StreamResult{Response: resp, AccountID: item.ID, PoolAccountID: item.ID, Provider: item.Provider, TTFBMs: ttfb, ReasoningLevel: resolved.ReasoningLevel, NativeResponses: nativeResponses, NativeAnthropic: nativeAnthropic}, Classified{}, nil
+	// Prefer the per-response header: multi-protocol adapters (and Anthropic
+	// dialect providers that still emit OpenAI deltas for chat clients) only
+	// mark Anthropic SSE when the body really is Messages events.
+	streamFormat := ""
+	if resp != nil {
+		streamFormat = strings.TrimSpace(resp.Header.Get(translate.HeaderStreamFormat))
+	}
+	if streamFormat == "" && !nativeAnthropic && !nativeResponses {
+		streamFormat = adapter.StreamFormat
+	}
+	return StreamResult{
+		Response: resp, AccountID: item.ID, PoolAccountID: item.ID, Provider: item.Provider,
+		AttemptedModel: req.Model, UsageSource: adapter.DefaultStreamUsageSource(),
+		TTFBMs: ttfb, ReasoningLevel: resolved.ReasoningLevel,
+		NativeResponses: nativeResponses, NativeAnthropic: nativeAnthropic,
+		StreamFormat: streamFormat,
+	}, Classified{}, nil
 }
 
 func (e ChatExecutor) classifyInProcessError(err error) Classified { return ClassifyError(err) }
@@ -2012,7 +3074,9 @@ func decodeChatResult(req translate.ChatRequest, body []byte) (ChatResult, error
 	content := ""
 	reasoning := ""
 	var toolCalls json.RawMessage
-	finishReason := "stop"
+	// Pass-through: do not invent finish_reason "stop" when upstream omits it.
+	// tool_calls is derived only when the payload already carries tool calls.
+	finishReason := ""
 	if len(parsed.Choices) > 0 {
 		content = parsed.Choices[0].Message.Content
 		reasoning = parsed.Choices[0].Message.ReasoningContent
@@ -2027,10 +3091,8 @@ func decodeChatResult(req translate.ChatRequest, body []byte) (ChatResult, error
 	if model == "" {
 		model = req.Model
 	}
+	// Pass-through: do not invent usage source "estimate" when upstream omits it.
 	source := parsed.Usage.Source
-	if source == "" {
-		source = "estimate"
-	}
 	cacheRead := firstIntPtr(
 		parsed.Usage.CacheReadTokens,
 		parsed.Usage.CacheReadInputTokens,
@@ -2065,7 +3127,7 @@ func decodeChatResult(req translate.ChatRequest, body []byte) (ChatResult, error
 func (e ChatExecutor) streamHTTPClient() *http.Client {
 	client := e.HTTPClient
 	if client == nil {
-		return http.DefaultClient
+		return providers.DefaultHTTPClient()
 	}
 	if client.Timeout > 0 {
 		streamClient := *client
@@ -2075,23 +3137,80 @@ func (e ChatExecutor) streamHTTPClient() *http.Client {
 	return client
 }
 
-func (e ChatExecutor) ChatStreamProxy(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) (result StreamResult, returnErr error) {
-	return e.chatStreamProxy(ctx, req, nil, prefer, providerFilter, false)
+// nativeResponsesMode separates routing from transport negotiation.
+//
+//   - off: regular chat entry.
+//   - preferred: Responses requests that can be expressed as ChatRequest. Native
+//     Responses is tried on the selected account when its adapter supports it;
+//     otherwise the same picked account uses the regular chat dispatch chain.
+//     Routing candidates and retry budgets are never filtered by this mode.
+//   - required: Responses requests that the chat form cannot carry. Only
+//     native-capable in-process accounts are candidates, still ordered by the
+//     plan's strategy and seat priority.
+type nativeResponsesMode uint8
+
+const (
+	nativeResponsesOff nativeResponsesMode = iota
+	nativeResponsesPreferred
+	nativeResponsesRequired
+)
+
+// nativeResponsesCapable reports whether one pool item can speak native
+// Responses in the current process. Legacy worker items only relay chat.
+func (e ChatExecutor) nativeResponsesCapable(ctx context.Context, item Item, model string) bool {
+	if e.Providers == nil || !isInProcessItem(item) {
+		return false
+	}
+	adapter, ok := e.Providers.Get(itemProvider(item))
+	if !ok || adapter.NativeResponses == nil {
+		return false
+	}
+	return nativeGateAllows(ctx, item.ID, providers.NativeEntryResponses, model, adapter.NativeResponses)
 }
 
-// ChatStreamProxyNativeResponses sends the original Responses request to a
-// native-capable adapter. Once this path starts, retries remain native-only.
+func (e ChatExecutor) ChatStreamProxy(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) (result StreamResult, returnErr error) {
+	return e.chatStreamProxy(ctx, req, nil, prefer, providerFilter, nativeResponsesOff)
+}
+
+// ChatStreamProxyNativeResponses negotiates native Responses per attempt for
+// Responses requests that are translatable to ChatRequest. It never narrows
+// routing candidates: a seat without a native adapter falls back to the regular
+// chat dispatch chain so priority order and session affinity stay intact.
 func (e ChatExecutor) ChatStreamProxyNativeResponses(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string) (result StreamResult, returnErr error) {
-	return e.chatStreamProxy(ctx, req, native, prefer, providerFilter, true)
+	return e.chatStreamProxy(ctx, req, native, prefer, providerFilter, nativeResponsesPreferred)
+}
+
+// ChatStreamProxyNativeOnly is the strict native path for Responses requests
+// that the chat form cannot carry. Candidates are restricted to native-capable
+// in-process accounts, still ordered by the plan's strategy and priorities.
+func (e ChatExecutor) ChatStreamProxyNativeOnly(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string) (result StreamResult, returnErr error) {
+	return e.chatStreamProxy(ctx, req, native, prefer, providerFilter, nativeResponsesRequired)
 }
 
 func (e ChatExecutor) NativeResponsesNonStream(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string) (result NativeResponseResult, returnErr error) {
-	upstream, err := e.ChatStreamProxyNativeResponses(ctx, req, native, prefer, providerFilter)
+	return e.nativeResponsesNonStream(ctx, req, native, prefer, providerFilter, nativeResponsesPreferred)
+}
+
+// NativeResponsesNonStreamOnly is the strict non-stream companion of
+// ChatStreamProxyNativeOnly for non-translatable Responses requests.
+func (e ChatExecutor) NativeResponsesNonStreamOnly(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string) (result NativeResponseResult, returnErr error) {
+	return e.nativeResponsesNonStream(ctx, req, native, prefer, providerFilter, nativeResponsesRequired)
+}
+
+func (e ChatExecutor) nativeResponsesNonStream(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string, nativeMode nativeResponsesMode) (result NativeResponseResult, returnErr error) {
+	upstream, err := e.chatStreamProxy(ctx, req, native, prefer, providerFilter, nativeMode)
 	if err != nil {
 		return NativeResponseResult{AccountID: upstream.AccountID, Provider: upstream.Provider, AttemptCount: upstream.AttemptCount, Routing: upstream.Routing, ReasoningLevel: upstream.ReasoningLevel}, err
 	}
 	if upstream.Response == nil || upstream.Response.Body == nil {
 		return NativeResponseResult{AccountID: upstream.AccountID, Provider: upstream.Provider, AttemptCount: upstream.AttemptCount, Routing: upstream.Routing, ReasoningLevel: upstream.ReasoningLevel}, fmt.Errorf("native responses upstream returned no body")
+	}
+	if !upstream.NativeResponses {
+		// The picked account used the translated chat fallback. Close and signal
+		// the gateway to use the ChatNonStream translate path instead of parsing
+		// Responses events from a chat body.
+		_ = upstream.Response.Body.Close()
+		return NativeResponseResult{AccountID: upstream.AccountID, Provider: upstream.Provider, AttemptCount: upstream.AttemptCount, Routing: upstream.Routing, ReasoningLevel: upstream.ReasoningLevel}, providers.ErrUnsupported
 	}
 	defer upstream.Response.Body.Close()
 	collected, err := translate.CollectResponses(upstream.Response.Body)
@@ -2102,7 +3221,7 @@ func (e ChatExecutor) NativeResponsesNonStream(ctx context.Context, req translat
 		OutputTokens: collected.OutputTokens, CachedTokens: collected.CachedTokens,
 	}
 	if err != nil {
-		e.ObserveStreamFailure(poolAccountID(upstream), err, req.Model)
+		e.ObserveStreamFailure(ctx, req, poolAccountID(upstream), err, firstNonEmpty(upstream.AttemptedModel, req.Model))
 		return result, err
 	}
 	e.CommitSession(ctx, req, upstream.Routing, poolAccountID(upstream))
@@ -2116,38 +3235,87 @@ func poolAccountID(result StreamResult) string {
 	return result.AccountID
 }
 
+// HasNativeResponsesRoute reports whether any ready native-capable account can
+// serve a non-translatable Responses request. It is only used for the strict
+// required path; routable translated Responses traffic must never consult it.
 func (e ChatExecutor) HasNativeResponsesRoute(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) bool {
-	if e.Providers == nil {
+	if e.Providers == nil || e.Pool == nil {
 		return false
 	}
 	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
-	loop.eligible = func(item Item) bool {
-		adapter, ok := e.Providers.Get(itemProvider(item))
-		return ok && adapter.NativeResponses != nil
-	}
-	if e.Pool == nil {
-		return false
-	}
+	loop.eligible = func(item Item) bool { return e.nativeResponsesCapable(ctx, item, req.Model) }
 	query := e.routeQuery(loop.prefer, loop.providerFilter, loop.regionFilter, req.Model, loop.allowed, nil, loop.eligible, loop.plan)
+	if loop.plan != nil && loop.plan.lockSeatGroup > 0 {
+		query = applyFirstSeatLock(query, loop.plan)
+	}
 	return e.Pool.LenRoute(query) > 0
 }
 
-func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string, preferNativeResponses bool) (result StreamResult, returnErr error) {
+// PrefersNativeResponses is a non-stream optimization hint for translatable
+// Responses requests: true when the current top priority tier has a
+// native-capable ready account. A wrong hint can only cost one extra attempt;
+// it never decides routing, because the preferred executor path re-negotiates
+// transport per picked account and falls back to ChatNonStream on ErrUnsupported.
+func (e ChatExecutor) PrefersNativeResponses(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) bool {
+	if e.Providers == nil || e.Pool == nil {
+		return false
+	}
 	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
-	if preferNativeResponses && native != nil && e.Providers == nil {
+	query := e.routeQuery(loop.prefer, loop.providerFilter, loop.regionFilter, req.Model, loop.allowed, nil, nil, loop.plan)
+	if loop.plan != nil && loop.plan.lockSeatGroup > 0 {
+		query = applyFirstSeatLock(query, loop.plan)
+	}
+	items := e.Pool.ReadyItems(query)
+	if len(items) == 0 {
+		return false
+	}
+	if loop.plan != nil && e.effectivePlanStrategy(loop.plan) == accounts.AggregationPriority && query.PriorityResolver != nil {
+		top := query.PriorityResolver(items[0])
+		for _, item := range items[1:] {
+			if p := query.PriorityResolver(item); p < top {
+				top = p
+			}
+		}
+		for _, item := range items {
+			if query.PriorityResolver(item) == top && e.nativeResponsesCapable(ctx, item, req.Model) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, item := range items {
+		if e.nativeResponsesCapable(ctx, item, req.Model) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatRequest, native *translate.NativeResponsesRequest, prefer, providerFilter string, nativeMode nativeResponsesMode) (result StreamResult, returnErr error) {
+	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
+	// Native transport only needs a native request body. A missing provider
+	// registry is not fatal here: preferred mode still lets legacy worker
+	// accounts serve the request through the regular chat dispatch chain, and
+	// required mode filters every account out through nativeResponsesCapable.
+	if nativeMode != nativeResponsesOff && native == nil {
 		return StreamResult{}, providers.ErrUnsupported
 	}
-	if preferNativeResponses && native != nil {
-		loop.eligible = func(item Item) bool {
-			adapter, ok := e.Providers.Get(itemProvider(item))
-			return ok && adapter.NativeResponses != nil
+	// Only a hard native requirement may restrict candidates. Translatable
+	// Responses requests keep the full strategy-ordered candidate set so a
+	// native-capable lower seat (typically custom) can never displace an
+	// earlier seat that can serve the request through the chat path.
+	if nativeMode == nativeResponsesRequired {
+		loop.eligible = func(item Item) bool { return e.nativeResponsesCapable(ctx, item, req.Model) }
+		if loop.plan != nil {
+			e.applyAggregateAttemptBudget(&loop, req.Model)
+		} else {
+			loop.attempts = e.attemptsFor(loop.providerFilter, loop.regionFilter, req.Model, loop.allowed, loop.eligible, loop.resolver)
 		}
-		loop.attempts = e.attemptsFor(loop.providerFilter, loop.regionFilter, req.Model, loop.allowed, loop.eligible, loop.resolver)
 	}
 	defer func() { result.Routing = loop.routing.Source }()
 	startedAll := time.Now()
 	for loop.index < loop.attempts {
-		item, i, err := loop.pickNext(e, req.Model)
+		item, err := loop.selectNext(e, req.Model)
 		if err != nil {
 			attempts, accountID, provider, pickErr := loop.pickFailure(err)
 			if loop.lastErr != nil {
@@ -2155,18 +3323,40 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			}
 			return StreamResult{}, pickErr
 		}
-		noteStreamRoute(ctx, item.ID, loop.resultProvider(item))
+		// Re-check after selection: the heartbeat can MarkHeadersCommitted in
+		// the window between a prior failover continue and this new attempt.
+		// Starting account B under account A's already-flushed headers is
+		// forbidden. A stale selection that loses Acquire has not begun an
+		// attempt and therefore does not advance this index.
+		if loop.index > 0 && streamHeadersCommitted(ctx) {
+			if loop.lastErr != nil {
+				return StreamResult{AttemptCount: loop.index, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
+			}
+			return StreamResult{AttemptCount: loop.index, AccountID: item.ID, Provider: loop.resultProvider(item)}, errStreamHeadersCommitted
+		}
 		poolID := item.ID
-		if !e.acquireInFlight(loop.requestID, poolID) {
-			loop.exclude(item)
+		release, admitted, admissionErr := e.acquireAttemptSlot(ctx, loop.requestID, poolID, item.Provider)
+		if admissionErr != nil {
+			loop.lastErr = NewExecutionError(ClassifyError(admissionErr), admissionErr)
+			loop.excludeProvider(e, item.Provider)
 			continue
 		}
-		release := func() { e.releaseInFlight(loop.requestID, poolID) }
-		if isInProcessItem(item) || (e.qoderDirect(item) && !(preferNativeResponses && native != nil)) {
-			result, classified, err := e.chatInProcessStreamAttempt(ctx, item, loop.dispatchRequest(item, req), native, i, preferNativeResponses)
+		if !admitted {
+			// Lost a pre-dispatch race: InFlight already reflects the winner.
+			// Do not exclude or consume an attempt. The next pick skips the
+			// now-full account and either tries a sibling or returns 429 when the
+			// whole eligible scope is saturated.
+			continue
+		}
+		i := loop.beginAttempt(e, item, req.Model)
+		noteStreamRoute(ctx, item.ID, loop.resultProvider(item))
+		if isInProcessItem(item) || e.qoderDirect(item) {
+			failedOver := false
+			result, _, err := e.chatInProcessStreamAttempt(ctx, item, loop.dispatchRequest(item, req), native, i, nativeMode, loop.canFailover, &failedOver)
 
 			if err == nil {
 				result.AttemptCount = i + 1
+				result.TTFBMs = int(time.Since(startedAll).Milliseconds())
 				e.observeRouting(&loop.routing, poolID)
 				// Bind at response headers, not after the stream body ends. A
 				// follow-up turn can start while the first stream is still
@@ -2182,7 +3372,15 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 				release()
 				return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
 			}
-			if loop.canFailover(classified) {
+			if failedOver {
+				if streamHeadersCommitted(ctx) {
+					// Heartbeat already flushed 200 to the client; a fresh
+					// account attempt would be a from-scratch retry on a
+					// committed SSE response.
+					loop.failover(e, item)
+					release()
+					return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
+				}
 				release()
 				loop.failover(e, item)
 				continue
@@ -2210,28 +3408,40 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			resp.Body = providers.NewIdleBody(resp.Body, e.StreamIdle)
 		}
 		if err != nil {
+			finished := time.Now().UTC()
+			latency := int(finished.Sub(started).Milliseconds())
 			if requestContextDone(ctx, err) {
-				latency := int(time.Since(started).Milliseconds())
+				classified := ClassifyError(err)
 				e.recordAttempt(ctx, accounts.RequestAttempt{
-					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
-					Status: accounts.AttemptStatusError, ErrorKind: accounts.KindUnavailable, ErrorMessage: err.Error(), LatencyMs: &latency,
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(err.Error()), LatencyMs: &latency,
 				})
 				release()
 				return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, err
 			}
-			classified := Classify(0, err.Error(), "", accounts.KindUnavailable, "")
-			if errors.Is(err, providers.ErrFirstByteTimeout) || errors.Is(err, providers.ErrStreamIdle) {
-				classified = ClassifyError(err)
+			classified := ClassifyError(err)
+			if classified.Kind == "" {
+				classified = Classify(0, err.Error(), "", accounts.KindUnavailable, "")
 			}
 			loop.lastErr = NewExecutionError(classified, fmt.Errorf("worker %s stream request failed: %w", item.ID, err))
 			e.markClassified(item.ID, classified, loop.attemptModel(item, req))
-			latency := int(time.Since(started).Milliseconds())
+			if !loop.canFailover(classified) {
+				e.recordAttempt(ctx, accounts.RequestAttempt{
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(loop.lastErr.Error()), LatencyMs: &latency,
+				})
+				release()
+				return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, loop.lastErr
+			}
 			e.recordAttempt(ctx, accounts.RequestAttempt{
-				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
-				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorMessage: loop.lastErr.Error(), LatencyMs: &latency,
+				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+				Status: accounts.AttemptStatusFailover, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(loop.lastErr.Error()), LatencyMs: &latency,
 			})
-			release()
 			loop.failover(e, item)
+			release()
+			if streamHeadersCommitted(ctx) {
+				return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, loop.lastErr
+			}
 			continue
 		}
 		if account := resp.Header.Get("X-Qoder-Account"); account != "" {
@@ -2257,16 +3467,19 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 				status = accounts.AttemptStatusFailover
 				loop.failover(e, poolItem)
 				e.recordAttempt(ctx, accounts.RequestAttempt{
-					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
-					Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind,
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind, ErrorCode: classified.Code,
 					ErrorMessage: truncateErr(msg), LatencyMs: &latency,
 				})
 				release()
+				if streamHeadersCommitted(ctx) {
+					return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
+				}
 				continue
 			}
 			e.recordAttempt(ctx, accounts.RequestAttempt{
-				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
-				Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind,
+				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+				Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind, ErrorCode: classified.Code,
 				ErrorMessage: truncateErr(msg), LatencyMs: &latency,
 			})
 			release()
@@ -2280,8 +3493,8 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 				classified := ClassifyError(probeErr)
 				latency := int(time.Since(started).Milliseconds())
 				e.recordAttempt(ctx, accounts.RequestAttempt{
-					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()),
-					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorMessage: probeErr.Error(), LatencyMs: &latency,
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: ptrTime(time.Now().UTC()), RouteModel: loop.attemptModel(item, req),
+					Status: accounts.AttemptStatusError, ErrorKind: classified.Kind, ErrorCode: classified.Code, ErrorMessage: truncateErr(probeErr.Error()), LatencyMs: &latency,
 				})
 				release()
 				return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: item.Provider}, NewExecutionError(classified, probeErr)
@@ -2298,29 +3511,33 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			if loop.canFailover(classified) {
 				status = accounts.AttemptStatusFailover
 				e.recordAttempt(ctx, accounts.RequestAttempt{
-					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
-					Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind,
+					AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+					Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind, ErrorCode: classified.Code,
 					ErrorMessage: truncateErr(probeErr.Error()), LatencyMs: &latency,
 				})
 				loop.failover(e, poolItem)
 				release()
+				if streamHeadersCommitted(ctx) {
+					return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
+				}
 				continue
 			}
 			e.recordAttempt(ctx, accounts.RequestAttempt{
-				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished,
-				Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind,
+				AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &finished, RouteModel: loop.attemptModel(item, req),
+				Status: status, HTTPStatus: ptrInt(resp.StatusCode), ErrorKind: classified.Kind, ErrorCode: classified.Code,
 				ErrorMessage: truncateErr(probeErr.Error()), LatencyMs: &latency,
 			})
 			release()
 			return StreamResult{AttemptCount: i + 1, AccountID: item.ID, Provider: loop.resultProvider(item)}, loop.lastErr
 		}
 		resp.Body = probed
-		e.markOK(poolID, loop.attemptModel(item, req))
+		attemptLatency := int(time.Since(started).Milliseconds())
 		ttfb := int(time.Since(startedAll).Milliseconds())
+		e.markOKLatency(poolID, loop.attemptModel(item, req), attemptLatency)
 		headerAt := time.Now().UTC()
 		e.recordAttempt(ctx, accounts.RequestAttempt{
-			AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &headerAt,
-			Status: accounts.AttemptStatusOK, HTTPStatus: ptrInt(resp.StatusCode), LatencyMs: &ttfb,
+			AttemptIndex: i, AccountID: item.ID, StartedAt: started, FinishedAt: &headerAt, RouteModel: loop.attemptModel(item, req),
+			Status: accounts.AttemptStatusOK, HTTPStatus: ptrInt(resp.StatusCode), LatencyMs: &attemptLatency,
 		})
 		e.observeRouting(&loop.routing, poolID)
 		e.bindSession(loop.routing, poolID)
@@ -2334,6 +3551,8 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 			AccountID:      item.ID,
 			PoolAccountID:  poolID,
 			Provider:       loop.resultProvider(item),
+			AttemptedModel: loop.attemptModel(item, req),
+			UsageSource:    "upstream",
 			AttemptCount:   i + 1,
 			TTFBMs:         ttfb,
 			ReasoningLevel: resolved,
@@ -2350,18 +3569,17 @@ func ptrInt(value int) *int { return &value }
 func ptrTime(value time.Time) *time.Time { return &value }
 
 func truncateErr(msg string) string {
-	msg = strings.TrimSpace(msg)
-	if len(msg) <= 500 {
-		return msg
-	}
-	return msg[:500]
+	// Redact credential shapes before truncating so attempt logs never keep a
+	// Bearer/sk-/pat_/JWT prefix that happened to sit in the first 500 bytes.
+	return providers.RedactUpstreamBody(msg, 500)
 }
 
 // logResolvedReasoning emits one line per successful chat attempt showing the
 // reasoning level actually sent upstream. Empty levels are omitted to keep
-// noise down for providers that do not accept a reasoning knob.
+// noise down for providers that do not accept a reasoning knob, and the line is
+// opt-in because the resolved level is already recorded in the request log.
 func logResolvedReasoning(ctx context.Context, source string, item Item, model, level string) {
-	if level == "" {
+	if level == "" || !reasoningDebugOn() {
 		return
 	}
 	log.Printf("chat reasoning resolved request_id=%q source=%q account=%q provider=%q model=%q level=%q",

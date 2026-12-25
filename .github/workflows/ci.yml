@@ -17,16 +17,47 @@ jobs:
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Import constraints
         run: go test ./internal/app -run TestImportConstraints -count=1
+      - name: v2 depguard
+        run: bash ./scripts/check-depguard.sh
+      - name: v2 contract freeze
+        run: go test ./internal/contract ./internal/core/... ./internal/providerspec ./internal/conformance -count=1
       - run: go test ./...
       - run: go vet ./...
+      - name: Staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          "$(go env GOPATH)/bin/staticcheck" ./...
+      - name: Go vulnerability check
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Formatting
+        run: |
+          unformatted="$(gofmt -l cmd internal)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt would rewrite these files:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
       - name: Go race tests
         run: go test -race ./...
+      - name: Updater fault-injection matrix
+        run: |
+          go test ./internal/update ./internal/updater -count=1
+      - name: Provider capability matrix consistency
+        run: go test ./internal/adapters -run TestRegisteredAdapterCapabilityMatrixMatchesInterfaces -count=1
+      - name: Admission memory, goroutine and request-ledger metrics
+        run: |
+          go test ./internal/core/admission -run 'Test(AdmissionMetrics|MemoryBudgetMetrics)' -count=1
+          go test ./internal/logs -run 'TestRequestLedgerMetrics' -count=1
+      - name: Benchstat hot-path regression check (>10%)
+        run: bash ./scripts/check-benchstat.sh
       - name: Validate bilingual changelog
         run: |
           python3 scripts/release-notes.py self-test
@@ -38,8 +69,10 @@ jobs:
     timeout-minutes: 30
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Build Windows host binaries
@@ -73,10 +106,12 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "22"
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: worker
       - run: npm test
         working-directory: worker
 
@@ -84,18 +119,31 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
         working-directory: frontend
+      - run: npm audit --audit-level=high
+        working-directory: frontend
       - run: npm run lint
+        working-directory: frontend
+      - run: npm test
         working-directory: frontend
       - name: Build and sync embedded console assets
         run: npm run sync
+        working-directory: frontend
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Check browser gate has built console assets
+        run: test -f dist/index.html
+        working-directory: frontend
+      - name: Browser DOM, ARIA and low-width gate
+        run: npm run test:browser
         working-directory: frontend
       - name: Check internal/webui/static is up to date
         run: git diff --exit-code --stat internal/webui/static && test -z "$(git status --porcelain internal/webui/static)"
@@ -104,21 +152,26 @@ jobs:
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Validate Compose configuration
         working-directory: deploy
         env:
-          PROXY_API_KEY: ci-placeholder-key
+          CLI2API_MASTER_KEY_HOST_PATH: /dev/null
+          CLI2API_MASTER_KEY_ID: ci-placeholder
         run: docker compose config --quiet
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
       - name: Build multi-platform container image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: false
+          build-args: |
+            APP_VERSION=ci
+            APP_COMMIT=${{ github.sha }}
+            APP_BUILD_TIME=${{ github.run_started_at }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -126,7 +179,7 @@ jobs:
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Install gitleaks

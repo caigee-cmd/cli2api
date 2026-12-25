@@ -30,7 +30,7 @@ func TestRelayOpenAIStreamDoneSurvivesUsageReplacement(t *testing.T) {
 }
 
 func TestStreamLogStatusKeepsCompletedDisconnectSuccessful(t *testing.T) {
-	disconnect := &StreamRelayWriteError{err: errors.New("client closed")}
+	disconnect := newStreamWriteError(errors.New("client closed"))
 	if got := streamLogStatus(disconnect, true, true); got != accounts.RequestStatusOK {
 		t.Fatalf("completed disconnect status=%s", got)
 	}
@@ -172,6 +172,34 @@ func TestRelayOpenAIStreamSalvagesFinishReasonWithoutDone(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "data: [DONE]") {
 		t.Fatalf("expected data: [DONE] in output: %s", rec.Body.String())
+	}
+}
+
+// A final chunk that carries both finish_reason and usage is legal for an
+// OpenAI-compatible upstream. Parsing usage used to clear the finish reason
+// that the same chunk had just reported, so a turn without a trailing [DONE]
+// was reported to the client as an incomplete stream (502) instead of a clean
+// completion.
+func TestRelayOpenAIStreamKeepsFinishReasonWhenUsageSharesTheChunk(t *testing.T) {
+	stream := "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}\n\n"
+	rec := httptest.NewRecorder()
+	stats, err := RelayOpenAIStream(rec, strings.NewReader(stream))
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if stats.FinishReason != "stop" {
+		t.Fatalf("finish reason = %q, want stop", stats.FinishReason)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("expected salvaged data: [DONE] in output: %s", body)
+	}
+	if strings.Contains(body, "upstream_stream_incomplete") {
+		t.Fatalf("complete turn reported as incomplete: %s", body)
+	}
+	if stats.PromptTokens == nil || *stats.PromptTokens != 11 {
+		t.Fatalf("usage not merged: %+v", stats)
 	}
 }
 

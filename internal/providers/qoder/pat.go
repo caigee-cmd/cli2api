@@ -13,6 +13,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/providers/qoder/qauth"
+	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // PATCredentialFormat is the stored-credential format identifier for a Qoder
@@ -140,6 +141,22 @@ func patSignature(pat, region string) string {
 	return region + ":" + pat
 }
 
+func (c *Client) resolveEffectiveProxy(ctx context.Context, accountID string) string {
+	store, ok := any(c.patStore).(accountProxyLookup)
+	if !ok || store == nil {
+		return ""
+	}
+	account, err := store.Get(ctx, accountID)
+	if err != nil {
+		return ""
+	}
+	global := ""
+	if value, found, err := store.GetSecret(ctx, "proxy_url"); err == nil && found {
+		global = strings.TrimSpace(value)
+	}
+	return proxyutil.Effective(account.ProxyURL, global)
+}
+
 // Bridge resolves the in-process Bridge for an account. It loads the stored
 // PAT, derives the device identity, and returns the cached Bridge (building
 // one on miss). Returns ErrPATRequired when the account predates the PAT
@@ -180,11 +197,14 @@ func (c *Client) Bridge(ctx context.Context, accountID string) (*Bridge, error) 
 	sig := patSignature(pat, region)
 	c.bridgesMu.Lock()
 	defer c.bridgesMu.Unlock()
+	proxyURL := c.resolveEffectiveProxy(ctx, accountID)
 	if cached, ok := c.bridges[accountID]; ok && cached.patSig == sig {
+		cached.bridge.ProxyURL = proxyURL
 		return cached.bridge, nil
 	}
 	machineID, machineToken, machineType := deriveMachineIdentity(pat)
 	b := NewBridge(pat, qauth.RegionByName(region), machineID, machineToken, machineType)
+	b.ProxyURL = proxyURL
 	if c.bridges == nil {
 		c.bridges = make(map[string]*cachedBridge)
 	}

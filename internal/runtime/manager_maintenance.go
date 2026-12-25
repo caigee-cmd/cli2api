@@ -14,17 +14,56 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 )
 
 func (manager *Manager) CheckinAccount(ctx context.Context, accountID string) (Account, error) {
 	return manager.checkinAccount(ctx, accountID, false, false)
 }
 
+// accountCheckinCommitLock returns the per-account mutex that serializes
+// check-in claim and status SQLite commits. It replaces holding the global
+// Manager lock across store I/O while preserving claim-wins ordering.
+func (manager *Manager) accountCheckinCommitLock(accountID string) *sync.Mutex {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if manager.checkinCommitMu == nil {
+		manager.checkinCommitMu = map[string]*sync.Mutex{}
+	}
+	lock := manager.checkinCommitMu[accountID]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		manager.checkinCommitMu[accountID] = lock
+	}
+	return lock
+}
+
 func (manager *Manager) ClaimStudentCredit(ctx context.Context, accountID string) (providers.CheckinResult, error) {
 	if manager == nil {
 		return providers.CheckinResult{}, fmt.Errorf("account manager unavailable")
 	}
+	// Student benefit is a monthly campaign claim, distinct from the daily
+	// check-in calendar: it must never write last_checkin_at. It still shares
+	// the per-account busy flag and epoch fence so a concurrent status sync or
+	// daily claim cannot overwrite its state mid-flight.
+	manager.mu.Lock()
+	if manager.checkinRunning == nil {
+		manager.checkinRunning = make(map[string]bool)
+	}
+	if manager.checkinRunning[accountID] {
+		manager.mu.Unlock()
+		return providers.CheckinResult{}, fmt.Errorf("check-in is already running for this account")
+	}
+	manager.checkinRunning[accountID] = true
+	if manager.checkinEpoch == nil {
+		manager.checkinEpoch = map[string]uint64{}
+	}
+	manager.checkinEpoch[accountID]++
+	manager.mu.Unlock()
+	defer func() {
+		manager.mu.Lock()
+		delete(manager.checkinRunning, accountID)
+		manager.mu.Unlock()
+	}()
 	account, err := manager.store.Get(ctx, accountID)
 	if err != nil {
 		return providers.CheckinResult{}, err
@@ -42,7 +81,9 @@ func (manager *Manager) ClaimStudentCredit(ctx context.Context, accountID string
 		err = fmt.Errorf("provider returned an invalid student-credit result")
 	}
 	if err == nil && result.Status == "success" {
-		manager.refreshCheckinQuota(claimCtx, accountID, adapter)
+		refreshCtx, cancelRefresh := manager.checkinRefreshContext(claimCtx)
+		manager.refreshCheckinQuota(refreshCtx, accountID, adapter)
+		cancelRefresh()
 	}
 	return result, err
 }
@@ -116,11 +157,52 @@ loop:
 	}
 	// Verify the claims against upstream after the pass; this refreshes the
 	// true today flag and the derived auto schedule without delaying the UI.
-	syncCtx := context.WithoutCancel(ctx)
-	go manager.SyncCheckinStatuses(syncCtx)
+	syncCtx, cancelSync := context.WithCancel(context.WithoutCancel(ctx))
+	stopSync := context.AfterFunc(manager.runCtx, cancelSync)
+	manager.goBackground(func() {
+		defer stopSync()
+		defer cancelSync()
+		manager.SyncCheckinStatuses(syncCtx)
+	})
 	return results, nil
 }
 
+// checkinContractFromClaim adapts a legacy provider result into the explicit
+// check-in contract. A real success is authoritative; only an "already" answer
+// around the provider day rollover is provisional because it can still describe
+// yesterday's claim. Pending/error states carry a failure reason instead of
+// fake claim time.
+func (manager *Manager) checkinContractFromClaim(result providers.CheckinResult, claimErr error, claimedAt time.Time) providers.CheckinContract {
+	contract := providers.CheckinContractFromResult(result, providers.CheckinSourceClaim)
+	if claimErr != nil {
+		contract.Status = providers.CheckinStatusError
+		contract.FailureReason = claimErr.Error()
+		if contract.Message == "" {
+			contract.Message = claimErr.Error()
+		}
+	}
+	switch contract.Status {
+	case providers.CheckinStatusSuccess:
+		contract.VerifiedAt = claimedAt.UTC().Format(time.RFC3339Nano)
+	case providers.CheckinStatusAlready:
+		if providers.CheckinClaimProvisional(claimedAt) {
+			contract.FailureReason = firstNonEmptyString(contract.FailureReason, "claim provisional around provider day rollover")
+		} else {
+			contract.VerifiedAt = claimedAt.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	if contract.Status == providers.CheckinStatusError && contract.FailureReason == "" {
+		contract.FailureReason = contract.Message
+	}
+	return contract
+}
+
+func (manager *Manager) checkinRewardPtr(reward float64) *float64 {
+	if reward == 0 {
+		return nil
+	}
+	return &reward
+}
 func (manager *Manager) checkinAccount(ctx context.Context, accountID string, allowDisabled, force bool) (Account, error) {
 	if manager == nil {
 		return Account{}, fmt.Errorf("account manager unavailable")
@@ -134,6 +216,10 @@ func (manager *Manager) checkinAccount(ctx context.Context, accountID string, al
 		return Account{}, fmt.Errorf("check-in is already running for this account")
 	}
 	manager.checkinRunning[accountID] = true
+	if manager.checkinEpoch == nil {
+		manager.checkinEpoch = map[string]uint64{}
+	}
+	manager.checkinEpoch[accountID]++
 	manager.mu.Unlock()
 	defer func() {
 		manager.mu.Lock()
@@ -160,15 +246,21 @@ func (manager *Manager) checkinAccount(ctx context.Context, accountID string, al
 	defer cancel()
 	stop := context.AfterFunc(manager.runCtx, cancel)
 	defer stop()
-	if !force && CheckedInLocalDay(account.LastCheckinAt, account.LastCheckinStatus, time.Now().In(location)) {
+	now := time.Now().In(location)
+	if !force && (CheckedInLocalDay(account.LastCheckinAt, account.LastCheckinStatus, now) ||
+		checkedInUpstreamLocalDay(account.LastCheckinStatus, account.LastCheckinSource, account.LastCheckinSyncedAt, now) ||
+		checkedInClaimLocalDay(account.LastCheckinStatus, account.LastCheckinSource, account.LastCheckinSyncedAt, now)) {
 		if account.Provider == "workbuddy" {
 			if err := manager.clearCheckinCooldown(ctx, accountID); err != nil {
 				return account, fmt.Errorf("clear cooldown after check-in: %w", err)
 			}
 		}
-		manager.refreshCheckinQuota(ctx, accountID, adapter)
+		refreshCtx, cancelRefresh := manager.checkinRefreshContext(ctx)
+		manager.refreshCheckinQuota(refreshCtx, accountID, adapter)
+		cancelRefresh()
 		return manager.store.Get(ctx, accountID)
 	}
+	claimVersion := manager.nextAccountObservation(accountID, AccountEventCheckin)
 	result, checkErr := adapter.Checkin.Checkin(ctx, accountID)
 	if checkErr == nil && !result.Valid() {
 		checkErr = fmt.Errorf("provider returned an invalid check-in result")
@@ -177,9 +269,40 @@ func (manager *Manager) checkinAccount(ctx context.Context, accountID string, al
 		result = providers.CheckinResult{Status: "error", Message: checkErr.Error()}
 	}
 	claimedAt := time.Now().UTC()
+	contract := manager.checkinContractFromClaim(result, checkErr, claimedAt)
+	commit := manager.accountCheckinCommitLock(accountID)
+	commit.Lock()
 	recordCtx, stopRecording := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	recordErr := manager.store.RecordCheckin(recordCtx, accountID, result.Status, result.Message, claimedAt)
+	recordErr := manager.store.RecordCheckinWithContract(recordCtx, accountID, accounts.CheckinContractRecord{
+		Status:            string(contract.Status),
+		Message:           contract.Message,
+		At:                claimedAt,
+		ProviderRequestID: contract.ProviderRequestID,
+		Reward:            manager.checkinRewardPtr(contract.Reward),
+		VerifiedAt:        contract.VerifiedAt,
+		FailureReason:     contract.FailureReason,
+		Source:            "local",
+		CanWriteClaimTime: contract.CanWriteClaimTime(),
+	})
+	if recordErr == nil {
+		checkinAt := ""
+		if contract.CanWriteClaimTime() {
+			checkinAt = firstNonEmptyString(contract.VerifiedAt, claimedAt.Format(time.RFC3339Nano))
+		}
+		manager.applyCheckinObservation(recordCtx, accountID, AccountEventCheckin, claimVersion, AccountCheckinObservation{
+			Status:        string(contract.Status),
+			Message:       contract.Message,
+			Source:        "local",
+			At:            claimedAt,
+			SyncedAt:      claimedAt,
+			CheckinAt:     checkinAt,
+			RewardCredits: contract.Reward,
+			Streak:        result.Streak,
+			Contract:      &contract,
+		}, claimedAt)
+	}
 	stopRecording()
+	commit.Unlock()
 	if recordErr == nil && manager.events != nil {
 		manager.events.Publish(events.TypeCheckin, accountID, "", events.CheckinState{
 			AccountID:     accountID,
@@ -198,12 +321,30 @@ func (manager *Manager) checkinAccount(ctx context.Context, accountID string, al
 		}
 	}
 	if result.Status != "skipped" {
-		manager.refreshCheckinQuota(ctx, accountID, adapter)
+		refreshCtx, cancelRefresh := manager.checkinRefreshContext(ctx)
+		manager.refreshCheckinQuota(refreshCtx, accountID, adapter)
+		cancelRefresh()
 	}
 	readCtx, stopReading := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer stopReading()
 	updated, err := manager.store.Get(readCtx, accountID)
 	return updated, errors.Join(checkErr, err)
+}
+
+// checkinRefreshContext detaches post-claim work from the client request. A
+// successful claim is durable even when the console tab closes or the HTTP
+// request is canceled; quota/catalog refresh must still run so the account
+// card reflects the newly granted credits promptly.
+func (manager *Manager) checkinRefreshContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+	if manager == nil || manager.runCtx == nil {
+		return refreshCtx, cancel
+	}
+	stop := context.AfterFunc(manager.runCtx, cancel)
+	return refreshCtx, func() {
+		stop()
+		cancel()
+	}
 }
 
 const (
@@ -275,6 +416,7 @@ func (manager *Manager) SyncCheckinStatuses(ctx context.Context) {
 func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) {
 	manager.mu.Lock()
 	busy := manager.checkinRunning[account.ID]
+	checkinEpoch := manager.checkinEpoch[account.ID]
 	manager.mu.Unlock()
 	if busy {
 		return
@@ -295,21 +437,34 @@ func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) 
 	defer cancel()
 	stop := context.AfterFunc(manager.runCtx, cancel)
 	defer stop()
+	statusVersion := manager.nextAccountObservation(account.ID, AccountEventCheckinStatus)
+
+	// Observe the upstream before taking the final local snapshot. The final
+	// snapshot happens under the per-account commit lock together with the
+	// epoch fence and write; a claim can therefore either finish before this
+	// snapshot (and wins) or start after it (and advances checkinEpoch).
 	result, readErr := adapter.CheckinStatus.CheckinStatus(syncCtx, account.ID)
 	now := time.Now().UTC()
-	// A manual/scheduled check-in can finish while the read-only probe is in
-	// flight. Re-read the account before deciding, so the slower probe cannot
-	// overwrite a fresh success with the state that preceded it.
+	// Read the latest local snapshot before acquiring the per-account commit
+	// lock. A concurrent manual claim either completed before this read (and
+	// its local state wins below) or starts after it (and advances
+	// checkinEpoch, which the epoch fence below rejects).
 	current, currentErr := manager.store.Get(ctx, account.ID)
 	if currentErr != nil {
 		log.Printf("checkin status account=%s refresh: %v", account.ID, currentErr)
 		return
 	}
 	account = current
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelPersist()
+	commit := manager.accountCheckinCommitLock(account.ID)
+	commit.Lock()
+	defer commit.Unlock()
 	manager.mu.Lock()
-	busy = manager.checkinRunning[account.ID]
+	epochChanged := manager.checkinEpoch[account.ID] != checkinEpoch
+	running := manager.checkinRunning[account.ID]
 	manager.mu.Unlock()
-	if busy {
+	if running || epochChanged {
 		return
 	}
 	earliest := strings.TrimSpace(result.EarliestCheckin)
@@ -331,9 +486,6 @@ func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) 
 			update.Message = strings.TrimSpace(result.Message)
 			if update.Message == "" {
 				update.Message = "上游显示今日已签到"
-			}
-			if !CheckedInLocalDay(account.LastCheckinAt, account.LastCheckinStatus, now.In(location)) {
-				update.CheckinAt = now.Format(time.RFC3339Nano)
 			}
 		case "pending":
 			update.Status = "pending"
@@ -371,9 +523,18 @@ func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) 
 			}
 		}
 	}
-	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancelPersist()
-	if err := manager.store.RecordCheckinStatus(persistCtx, account.ID, update); err != nil {
+	err = manager.store.RecordCheckinStatus(persistCtx, account.ID, update)
+	if err == nil {
+		manager.applyCheckinObservation(persistCtx, account.ID, AccountEventCheckinStatus, statusVersion, AccountCheckinObservation{
+			Status:    update.Status,
+			Message:   update.Message,
+			Source:    update.Source,
+			SyncedAt:  update.SyncedAt,
+			CheckinAt: update.CheckinAt,
+			AutoTime:  update.AutoTime,
+		}, now)
+	}
+	if err != nil {
 		log.Printf("checkin status account=%s: %v", account.ID, err)
 		return
 	}
@@ -390,7 +551,9 @@ func (manager *Manager) syncCheckinStatus(ctx context.Context, account Account) 
 func (manager *Manager) clearCheckinCooldown(ctx context.Context, accountID string) error {
 	if manager.pool != nil {
 		if _, ok := manager.pool.ByID(accountID); ok {
-			manager.pool.MarkOK(accountID, "")
+			release := manager.suppressPoolRequestOutcomes(accountID)
+			manager.pool.ClearAccountAuthCooldown(accountID)
+			release()
 			manager.Flush()
 			return nil
 		}
@@ -398,10 +561,30 @@ func (manager *Manager) clearCheckinCooldown(ctx context.Context, accountID stri
 
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := manager.poolState.RecordPoolState(persistCtx, accounts.PoolState{ID: accountID}); err != nil {
+	rows, err := manager.poolState.LoadCooldowns(persistCtx)
+	if err != nil {
 		return err
 	}
-	return manager.poolState.SaveCooldowns(persistCtx, accountID, nil)
+	kept := make([]accounts.CooldownRow, 0, len(rows))
+	state := accounts.PoolState{ID: accountID}
+	for _, row := range rows {
+		if row.AccountID != accountID {
+			continue
+		}
+		if row.Model == "" && accounts.NormalizeCooldownSource(row.Source) == accounts.CooldownSourceUpstream && row.Kind == accounts.KindAuth {
+			continue
+		}
+		kept = append(kept, row)
+		if row.Model == "" && (state.DownUntil.IsZero() || row.DownUntil.After(state.DownUntil)) {
+			state.DownUntil = row.DownUntil
+			state.LastError = row.Message
+			state.LastErrorKind = row.Kind
+		}
+	}
+	if err := manager.poolState.RecordPoolState(persistCtx, state); err != nil {
+		return err
+	}
+	return manager.poolState.SaveCooldowns(persistCtx, accountID, kept)
 }
 
 func (manager *Manager) refreshCheckinQuota(ctx context.Context, accountID string, adapter providers.Adapter) {
@@ -419,13 +602,13 @@ func (manager *Manager) refreshCheckinQuota(ctx context.Context, accountID strin
 		return
 	}
 	// Qoder check-in lands its reward in the OpenAPI add-on bucket. Refresh the
-	// real upstream OpenAPI quota in-process explicitly (the same force path the
-	// adapter Prober uses) so the grant shows up even if the generic probe ever
-	// changes shape.
+	// real upstream OpenAPI quota in-process without type-asserting
+	// *qoder.Client. The forced fetch joins the normal quota gate, then reads
+	// after any older sample so the grant cannot be overwritten by stale data.
 	if account.Provider == "qoder" {
 		if registered, ok := manager.providers.Get(account.Provider); ok {
-			if q, ok := registered.Chat.(*qoder.Client); ok {
-				manager.refreshQoderQuota(ctx, accountID, q)
+			if snapper, ok := registered.Chat.(forcedQuotaSnapshotter); ok {
+				manager.refreshForcedQuotaSnapshot(ctx, accountID, snapper)
 				return
 			}
 		}
@@ -433,7 +616,8 @@ func (manager *Manager) refreshCheckinQuota(ctx context.Context, accountID strin
 	if adapter.Prober != nil {
 		manager.fetchProviderQuota(ctx, accountID, adapter.Prober)
 	} else if workerURL, found := manager.AccountURL(accountID); found {
-		manager.fetchQuota(ctx, accountID, workerURL, true)
+		// Background check-in refresh; quota errors are recorded on the account.
+		_ = manager.fetchQuota(ctx, accountID, workerURL, true)
 	}
 }
 
@@ -448,22 +632,71 @@ func (manager *Manager) refreshCheckinCatalog(ctx context.Context, accountID str
 	if !ok {
 		return
 	}
-	manager.fetchAccountModels(ctx, item)
+	// Catalog failures are recorded on the account; the check-in path only
+	// needs the best-effort refresh.
+	_ = manager.refreshAccountModels(ctx, item)
 }
 
-// refreshQoderQuota pulls the real upstream OpenAPI quota (which includes the
-// daily check-in add-on grant) and persists it. It never synthesizes a number.
-func (manager *Manager) refreshQoderQuota(ctx context.Context, accountID string, client *qoder.Client) {
-	// quotaSnapshot already refreshes upstream itself; do not take the shared
-	// quota-fetch gate here, or a concurrent fetchProviderQuotaErr (manual
-	// refresh) would deadlock until this returns.
-	snapshot, err := client.QuotaSnapshot(ctx, accountID, true)
-	if err != nil || snapshot == nil {
+// forcedQuotaSnapshotter is the ungated force-refresh surface used after
+// Qoder check-in. *qoder.Client satisfies it; runtime must not import the
+// concrete type just to pull add-on credits.
+type forcedQuotaSnapshotter interface {
+	QuotaSnapshot(ctx context.Context, accountID string, force bool) (*accounts.QuotaSnapshot, error)
+}
+
+// refreshForcedQuotaSnapshot pulls a forced upstream quota snapshot and
+// persists it. It never synthesizes a number. It uses the same gate ->
+// generation -> fetch -> validity -> persist -> recovery order as every other
+// quota source, so an older in-flight sample cannot land after the post-check-in
+// grant snapshot and a forced sample can clear a recovered cooldown.
+func (manager *Manager) refreshForcedQuotaSnapshot(ctx context.Context, accountID string, client forcedQuotaSnapshotter) {
+	if client == nil {
 		return
 	}
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	manager.persistQuota(persistCtx, accountID, snapshot)
+	// The forced post-check-in sample uses the same canonical pipeline as
+	// prober and worker samples: gate -> generation/version -> fetch ->
+	// validity -> state machine -> pool -> store -> cooldown recovery.
+	// fetchQuotaSample owns the per-account gate; acquiring it here as well
+	// would self-deadlock because the gate is deliberately non-reentrant.
+	_, _ = manager.fetchQuotaSample(ctx, accountID, forcedQuotaSnapshotFetcher{client: client}, true)
+}
+
+// snapshotRecoveryInfo projects a persisted snapshot onto the narrow facts the
+// cooldown-recovery decision reads. It does not invent a provider identity.
+func snapshotRecoveryInfo(snapshot *QuotaSnapshot) *providers.QuotaInfo {
+	if snapshot == nil {
+		return nil
+	}
+	return &providers.QuotaInfo{
+		Used:       snapshot.Used,
+		Total:      snapshot.Total,
+		Remaining:  snapshot.Remaining,
+		Percentage: snapshot.Percentage,
+		Unit:       snapshot.Unit,
+		Exceeded:   snapshot.Exceeded,
+		Windows:    quotaInfoWindowsFromSnapshot(snapshot.Windows),
+	}
+}
+
+func quotaInfoWindowsFromSnapshot(windows []accounts.QuotaWindow) []providers.QuotaWindow {
+	if len(windows) == 0 {
+		return nil
+	}
+	out := make([]providers.QuotaWindow, 0, len(windows))
+	for _, window := range windows {
+		out = append(out, providers.QuotaWindow{
+			ID:         window.ID,
+			Label:      window.Label,
+			Used:       window.Used,
+			Total:      window.Total,
+			Remaining:  window.Remaining,
+			Percentage: window.Percentage,
+			Unit:       window.Unit,
+			ResetAt:    window.ResetAt,
+			Exceeded:   window.Exceeded,
+		})
+	}
+	return out
 }
 
 func CheckedInLocalDay(at, status string, now time.Time) bool {
@@ -471,6 +704,18 @@ func CheckedInLocalDay(at, status string, now time.Time) bool {
 		return false
 	}
 	return recordedToday(at, now)
+}
+
+func checkedInUpstreamLocalDay(status, source, syncedAt string, now time.Time) bool {
+	return status == "already" && source == "upstream" && recordedToday(syncedAt, now)
+}
+
+// checkedInClaimLocalDay recognizes a local "already" claim answer that was
+// too early to stamp LastCheckinAt (provider day rollover). It suppresses
+// duplicate claim calls in that provider day while preserving the provisional
+// state for the 02:05 settled recheck.
+func checkedInClaimLocalDay(status, source, syncedAt string, now time.Time) bool {
+	return status == "already" && source == "local" && recordedToday(syncedAt, now)
 }
 
 func recordedToday(at string, now time.Time) bool {
@@ -530,10 +775,6 @@ func checkinSlot(value, accountID string, now time.Time) (time.Time, error) {
 	return time.Date(now.Year(), now.Month(), now.Day(), parsed.Hour(), parsed.Minute(), int(hash.Sum32()%60), 0, now.Location()), nil
 }
 
-func checkinDue(account Account, configuredTime string, now time.Time) bool {
-	return checkinDueFor(account, configuredTime, now, false)
-}
-
 func checkinDueFor(account Account, configuredTime string, now time.Time, allowDisabled bool) bool {
 	if (!account.Enabled && !allowDisabled) || !account.AutoCheckin {
 		return false
@@ -541,6 +782,17 @@ func checkinDueFor(account Account, configuredTime string, now time.Time, allowD
 	if recordedToday(account.LastCheckinAt, now) &&
 		(account.LastCheckinStatus == "success" || account.LastCheckinStatus == "already") {
 		return false
+	}
+	if checkedInUpstreamLocalDay(account.LastCheckinStatus, account.LastCheckinSource, account.LastCheckinSyncedAt, now) {
+		return false
+	}
+	if checkedInClaimLocalDay(account.LastCheckinStatus, account.LastCheckinSource, account.LastCheckinSyncedAt, now) {
+		// A provisional "already" from the 01:00 slot is recomputed at 02:05
+		// once the provider's day rollover has settled.
+		retry, err := checkinSlot("02:05", account.ID, now)
+		if err != nil || now.Before(retry) {
+			return false
+		}
 	}
 	due, err := checkinSlot(configuredTime, account.ID, now)
 	if err != nil || now.Before(due) {
@@ -733,7 +985,7 @@ func (manager *Manager) RunMaintenanceLoop(stop <-chan struct{}) {
 		now := time.Now()
 		if now.Sub(lastCheckinStatusSync) >= checkinStatusInterval {
 			lastCheckinStatusSync = now
-			go manager.SyncCheckinStatuses(ctx)
+			manager.goBackground(func() { manager.SyncCheckinStatuses(ctx) })
 		}
 		manager.runScheduledCheckins(ctx, now)
 		day := now.Format("2006-01-02")
@@ -756,6 +1008,7 @@ func (manager *Manager) RunMaintenanceLoop(stop <-chan struct{}) {
 			manager.probeWorkerLiveness(ctx)
 			lastLiveness = now
 		}
+		manager.recoverUnreadyInProcess(ctx, now)
 		if now.Sub(lastStaleQuota) >= staleQuotaInterval {
 			manager.refreshStaleQuota(ctx)
 			lastStaleQuota = now
@@ -771,7 +1024,13 @@ func (manager *Manager) RunMaintenanceLoop(stop <-chan struct{}) {
 // staleQuotaInterval is how often the maintenance loop considers exhausted
 // accounts. It is only the sweep cadence: the per-account backoff below
 // decides whether a given account is actually re-fetched on that sweep.
-const staleQuotaInterval = 5 * time.Minute
+const (
+	staleQuotaInterval = 5 * time.Minute
+	// healthyQuotaRefreshInterval re-samples non-exhausted balances often enough
+	// to catch upstream depletion without turning every healthy account into a
+	// five-minute quota poller.
+	healthyQuotaRefreshInterval = 30 * time.Minute
+)
 
 // quotaProbeBackoff is the per-account wait between consecutive quota probes
 // while an account keeps reporting Exceeded, indexed by the number of
@@ -825,17 +1084,21 @@ func quotaSnapshotStale(q *QuotaSnapshot, now time.Time, delay time.Duration) bo
 }
 
 // quotaNeedsRevalidation reports whether an account's quota should be
-// re-probed: its snapshot says Exceeded, or (Devin) a chat-path daily/weekly
-// quota 429 put the whole account in cooldown while the cached snapshot still
-// looks healthy. Without the second case the early release in
-// clearRecoveredDevinQuota could only happen after a manual refresh
-// (CLIProxyAPI b946d54e / #6690).
+// re-probed: its snapshot says Exceeded, or a chat-path daily/weekly quota 429
+// put the whole account in cooldown while the cached snapshot still looks
+// healthy. Without the second case a quota-cooled account could only be
+// re-probed after a manual refresh, so its card kept a stale snapshot for the
+// whole cool-down window (up to 24h) and nothing self-healed.
+//
+// This used to apply to Devin only. Any provider that parks an account on a
+// quota classification needs the same refresh: the probe is read-only, it is
+// rate-limited by the per-account probe ladder, and an operator who wants the
+// account back needs current numbers to decide.
 func quotaNeedsRevalidation(item Item, now time.Time) bool {
 	if item.Quota != nil && item.Quota.Exceeded {
 		return true
 	}
-	return item.Provider == "devin" && item.LastKind == accounts.KindQuota &&
-		!item.DownUntil.IsZero() && now.Before(item.DownUntil)
+	return item.AccountUpstreamQuotaCooling(now)
 }
 
 // quotaNeedsRevalidationFor adds the FEFO-only case: a trustworthy package set
@@ -847,6 +1110,17 @@ func (manager *Manager) quotaNeedsRevalidationFor(item Item, now time.Time) bool
 		return true
 	}
 	return manager != nil && manager.pool != nil && manager.pool.FEFOQuotaDepleted(item.ID)
+}
+
+func (manager *Manager) quotaNeedsPeriodicRefresh(item Item, now time.Time) bool {
+	if manager == nil || manager.providers == nil || item.Quota == nil || item.Quota.Exceeded {
+		return false
+	}
+	adapter, ok := manager.providers.Get(item.Provider)
+	if !ok || adapter.Prober == nil || !providers.QuotaSupported(adapter.Prober) {
+		return false
+	}
+	return quotaSnapshotStale(item.Quota, now, healthyQuotaRefreshInterval)
 }
 
 // refreshStaleQuota re-fetches quota for accounts whose cached snapshot still
@@ -868,22 +1142,46 @@ func (manager *Manager) refreshStaleQuota(ctx context.Context) {
 	}
 	now := time.Now()
 	seen := make(map[string]struct{})
-	for _, item := range manager.pool.Items() {
+	// Collect lightweight snaps under the pool lock. quotaNeedsRevalidationFor
+	// may call FEFOQuotaDepleted (which re-locks), so decisions run outside.
+	type snap struct {
+		item  Item
+		quota *QuotaSnapshot
+	}
+	candidates := make([]snap, 0, manager.pool.Counts().Items)
+	manager.pool.ForEach(func(item Item) bool {
+		seen[item.ID] = struct{}{}
+		if item.RuntimeState == "dead" {
+			return true
+		}
+		s := snap{item: quotaSweepTarget(item)}
+		if item.Quota != nil {
+			q := *item.Quota
+			s.quota = &q
+			s.item.Quota = s.quota
+		}
+		candidates = append(candidates, s)
+		return true
+	})
+	for _, candidate := range candidates {
 		if ctx.Err() != nil {
 			return
 		}
-		seen[item.ID] = struct{}{}
-		if item.RuntimeState == "dead" {
-			continue
-		}
-		if !manager.quotaNeedsRevalidationFor(item, now) {
+		item := candidate.item
+		revalidate := manager.quotaNeedsRevalidationFor(item, now)
+		periodic := manager.quotaNeedsPeriodicRefresh(item, now)
+		if !revalidate && !periodic {
 			// Recovered (or never exhausted): the next exhaustion is a new
 			// episode and starts from the 5-minute probes again.
 			manager.resetQuotaProbeLevel(item.ID)
 			continue
 		}
 		level := manager.quotaProbeLevel(item.ID)
-		if item.Quota != nil && !quotaSnapshotStale(item.Quota, now, quotaProbeDelay(level)) {
+		delay := quotaProbeDelay(level)
+		if !revalidate {
+			delay = healthyQuotaRefreshInterval
+		}
+		if item.Quota != nil && !quotaSnapshotStale(item.Quota, now, delay) {
 			continue
 		}
 		before := ""
@@ -907,6 +1205,22 @@ func (manager *Manager) refreshStaleQuota(ctx context.Context) {
 		}
 	}
 	manager.pruneQuotaProbeLevels(seen)
+}
+
+// quotaSweepTarget keeps the scalars refreshQuotaOnly / quotaNeedsRevalidation
+// read after ForEach returns. Cooldown maps and catalogs stay on the live entry.
+func quotaSweepTarget(item Item) Item {
+	return Item{
+		ID:                item.ID,
+		Provider:          item.Provider,
+		URL:               item.URL,
+		RuntimeState:      item.RuntimeState,
+		DownUntil:         item.DownUntil,
+		UpstreamDownUntil: item.UpstreamDownUntil,
+		GatewayDownUntil:  item.GatewayDownUntil,
+		LastKind:          item.LastKind,
+		UpstreamKind:      item.UpstreamKind,
+	}
 }
 
 // refreshQuotaOnly fetches quota for one account without a health probe or
@@ -980,8 +1294,22 @@ const workerLivenessThreshold = 3
 // In-process accounts are skipped by probeHealthOnly and never enter the
 // failure counter, so WorkBuddy / Trae / Devin are unaffected.
 func (manager *Manager) probeWorkerLiveness(ctx context.Context) {
-	for _, item := range manager.pool.Items() {
+	if manager == nil || manager.pool == nil {
+		return
+	}
+	// Identity-only scan first; ByID clones outside the pool lock and skips
+	// dead accounts that Items() would still deep-copy.
+	ids := make([]string, 0, manager.pool.Counts().Items)
+	manager.pool.ForEach(func(item Item) bool {
 		if item.RuntimeState == "dead" {
+			return true
+		}
+		ids = append(ids, item.ID)
+		return true
+	})
+	for _, id := range ids {
+		item, ok := manager.pool.ByID(id)
+		if !ok {
 			continue
 		}
 		ready, err := manager.probeHealthOnly(ctx, item)
@@ -1090,11 +1418,17 @@ func (manager *Manager) restartStuckWorker(id string, probeErr error) {
 	delete(manager.processes, id)
 	manager.mu.Unlock()
 	manager.pool.Remove(id)
+	manager.applyWorkerObservation(context.Background(), id, manager.currentStartEpoch(id), AccountWorkerObservation{
+		State: "stopped", LastError: "worker liveness probe failed",
+	})
 	if process != nil {
 		if perr := process.Stop(); perr != nil {
 			log.Printf("worker liveness: stop %s failed: %v", id, perr)
 		}
 	}
+	manager.mu.Lock()
+	manager.releasePortLocked(id)
+	manager.mu.Unlock()
 	reason := "worker liveness probe failed"
 	if probeErr != nil {
 		reason = "worker liveness probe failed: " + probeErr.Error()

@@ -96,6 +96,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
+	resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 	defer resp.Body.Close()
 	outcome, err := collectChatOutcome(resp.Body, req.Model)
 	if err != nil {
@@ -125,9 +126,6 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 		model = bundle.model
 	}
 	bundle.model = model
-	if options.DropSystemPrompt {
-		dropSystemMessages(obj)
-	}
 	for _, key := range gatewayOnlyFields {
 		delete(obj, key)
 	}
@@ -135,24 +133,6 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	obj["stream"] = true
 	bundle.level = normalizeDevecoBody(obj, bundle.caps)
 	return c.doSingleChat(ctx, accountID, bundle, obj)
-}
-
-func dropSystemMessages(obj map[string]any) {
-	messages, ok := obj["messages"].([]any)
-	if !ok {
-		return
-	}
-	kept := make([]any, 0, len(messages))
-	for _, item := range messages {
-		if m, ok := item.(map[string]any); ok {
-			role, _ := m["role"].(string)
-			if strings.EqualFold(role, "system") || strings.EqualFold(role, "developer") {
-				continue
-			}
-		}
-		kept = append(kept, item)
-	}
-	obj["messages"] = kept
 }
 
 // doSingleChat runs the gate, the upstream call (with one 401 refresh retry),
@@ -198,10 +178,13 @@ func (c *Client) doSingleChat(ctx context.Context, accountID string, bundle chat
 		release()
 		return nil, providers.ResolvedChat{}, err
 	}
-	// One refresh+retry on 401, same as the reference proxy.
+	// One refresh+retry on 401, same as the reference proxy. Route through
+	// singleFlightRefresh(force) so concurrent 401s share one exchange and a
+	// peer-rotated access/JWT is reused instead of double-hitting the JWT
+	// refresh endpoint.
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
-		if refreshed, rerr := c.Refresh(ctx, accountID, bundle.credential); rerr == nil && refreshed.AccessToken != "" {
+		if refreshed, rerr := c.singleFlightRefresh(ctx, accountID, bundle.credential, true); rerr == nil && refreshed.AccessToken != "" {
 			bundle.credential = refreshed
 			if httpReq2, berr := build(refreshed); berr == nil {
 				if resp2, derr := client.Do(httpReq2); derr == nil {
@@ -227,7 +210,7 @@ func (c *Client) doSingleChat(ctx context.Context, accountID string, bundle chat
 		}
 		return nil, providers.ResolvedChat{}, &providers.Error{Kind: accounts.KindUnavailable, Status: http.StatusBadGateway, Message: "deveco upstream error"}
 	}
-	resp.Body = c.wrapExitQueue(resp.Body, accountID, bundle, release)
+	resp.Body = wrapOverflowSSE(c.wrapExitQueue(resp.Body, accountID, bundle, release))
 	return resp, providers.ResolvedChat{ReasoningLevel: bundle.level}, nil
 }
 
@@ -357,6 +340,17 @@ func collectChatOutcome(r io.Reader, model string) (providers.ChatOutcome, error
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "" || data == "[DONE]" {
 			continue
+		}
+		if overflowPayloadMaybe(data) {
+			var payload map[string]any
+			if json.Unmarshal([]byte(data), &payload) == nil {
+				if normalized := normalizeContextOverflowPayload(payload); normalized != nil {
+					return providers.ChatOutcome{}, &providers.Error{
+						Kind: accounts.KindInvalidRequest, Status: http.StatusBadRequest,
+						Code: "context_length_exceeded", Message: overflowMessage(payload),
+					}
+				}
+			}
 		}
 		var chunk struct {
 			Choices []struct {

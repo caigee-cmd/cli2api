@@ -110,3 +110,64 @@ func TestIdleBodyCloseIsIdempotent(t *testing.T) {
 	}
 	_ = pw.Close()
 }
+
+func TestCollectedBodyStalledStreamFailsIdle(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+
+	resp, err := server.Client().Get(server.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	resp = CollectedBody(resp, 50*time.Millisecond)
+	started := time.Now()
+	_, err = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if !errors.Is(err, ErrStreamIdle) {
+		t.Fatalf("err=%v, want ErrStreamIdle", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("stalled collected body took %s; idle guard did not fire", elapsed)
+	}
+}
+
+func TestCollectedBodyProgressingLongStreamSucceeds(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		for i := 0; i < 6; i++ {
+			_, _ = io.WriteString(w, "data: chunk\n\n")
+			flusher.Flush()
+			time.Sleep(20 * time.Millisecond)
+		}
+	}))
+	defer server.Close()
+
+	resp, err := server.Client().Get(server.URL)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	// Total duration (~120ms) exceeds the 50ms idle timeout, but every gap is
+	// below it, so the collected response must complete.
+	resp = CollectedBody(resp, 50*time.Millisecond)
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("progressing stream was cut off: %v", err)
+	}
+	if strings.Count(string(body), "data: chunk") != 6 {
+		t.Fatalf("body=%q", body)
+	}
+}

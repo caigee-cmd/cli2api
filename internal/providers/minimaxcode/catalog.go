@@ -44,7 +44,7 @@ func (c *Client) fetchCatalogModels(ctx context.Context, accountID string) ([]pr
 		// The catalog is also the probe endpoint. A rotated/revoked bearer must
 		// recover here instead of leaving the account marked unhealthy until a
 		// chat or check-in happens to refresh it.
-		refreshed, refreshErr := c.forceRefresh(ctx, accountID)
+		refreshed, refreshErr := c.forceRefresh(ctx, accountID, credential.AccessToken)
 		if refreshErr != nil {
 			return nil, refreshErr
 		}

@@ -3,15 +3,91 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.20 - 2026-12-25
+
+### English
+
+- Account-level `MaxInFlight` is now the only request concurrency limit. The former global (128), per-API-key (16), and per-provider (32) admission caps no longer reject gateway requests, so a provider can serve bursts larger than 32 concurrent attempts without returning artificial capacity errors.
+- Real upstream HTTP 429 responses keep their upstream classification, while account-slot exhaustion is reported as account capacity, making log triage unambiguous.
+- The API key editor no longer offers a concurrency field; stored legacy values are ignored at runtime. Account `MaxInFlight` settings (0 = unlimited, positive = per-account cap) remain fully effective and release slots on success, failure, cancellation, or SSE disconnect.
+- Added a unified admission layer with global, per-API-key, per-provider and progressive ingress memory budgets, plus a 90-second body read timeout that does not cap long-lived streaming responses.
+- Hardened credential storage with an external AES-256-GCM key ring, verified encrypted migrations, durable request lifecycle/response state, and fail-closed startup checks.
+- Added the gateway protocol surfaces and independent IRs for `/v1/embeddings` and Gemini `generateContent`, encrypted Responses `previous_response_id`/conversation state, and Anthropic ↔ Responses single-hop bridges with field-level capability errors. Providers without an explicit Embeddings or Gemini adapter slot return standard `unsupported_capability` errors rather than falling back to chat; current production providers do not yet declare Embeddings or Gemini slots.
+- Unified provider/account reliability decisions and persistent updater state, including verified backups, rollback recovery, operator recovery and deployment preflight checks.
+- Hardened managed updates with persisted fencing/revision metadata, pinned and resumable updater downloads, verified SQLite backups (`quick_check`, hash, readability), fail-closed traffic gating, full image/database/updater-binary rollback, authenticated operator recovery, rollback compatibility floors, and host preflight checks for loopback binding, SSH root-password login, host patches, published ports, and backup retention.
+- Keep updater preparation and apply status visible when a later status-file write fails, and stop unsafe work when its progress cannot be recorded.
+- Keep business traffic blocked during managed updates while allowing the host updater's readiness probe to verify the recreated container, preventing same-version update and rollback deadlocks without accepting writes that a rollback could discard.
+- Route custom accounts through the translated chat path when the account credential speaks OpenAI instead of sending `/v1/messages` and `/v1/responses` into a native bridge that can only return 400; Anthropic- and Responses-protocol custom accounts keep their native passthrough.
+- Release the account concurrency slot when a Gemini stream aborts after the SSE headers were already committed, and make the stream heartbeat handoff atomic so a keepalive timer cannot take over the writer mid-handoff.
+- Keep two distinct tool calls apart when an OpenAI-compatible upstream reuses a non-zero tool-call index in an Anthropic-compatible stream.
+- Stop `/api/logs/usage` from pre-allocating a Series slice sized by the requested window in hours.
+- Reject non-POST calls to the update prepare/apply endpoints and non-GET calls to the console models list; account `rewarm` and `login/pat` actions now require POST.
+- Estimate streamed worker completion tokens from the generated text and decode non-stream worker bodies with a streaming UTF-8 decoder.
+- Anthropic-compatible stream conversion writes content deltas directly into a reused buffer instead of re-marshaling every chunk, and OpenAI SSE relays no longer validate each payload twice or rebuild per-frame slices.
+- Tool-name sanitization decodes only the name-bearing fields, and route selection avoids per-candidate provider/region normalization, redundant region scans, and reflection-based sorting.
+- The account pool indexes accounts by ID, turning in-flight slot acquire/release, success/failure bookkeeping, and catalog/quota updates into constant-time lookups instead of full-pool scans.
+
+### 中文
+
+- 账号级 `MaxInFlight` 成为唯一的请求并发上限。原先的全局（128）、单 API Key（16）和单 Provider（32）准入上限不再拒绝网关请求，单个 Provider 可以承接超过 32 并发的突发请求，不再产生人为的容量错误。
+- 上游真实 HTTP 429 响应保留 upstream 分类，账号槽位耗尽则明确报告为账号容量，日志排障不再混淆两类原因。
+- API Key 编辑页不再提供并发字段；历史存量配置在运行时不再生效。账号 `MaxInFlight` 设置（0 = 不限制，正数 = 仅限制该账号）完全保留，并在请求成功、失败、取消或 SSE 断开时正确释放槽位。
+- 新增统一入口准入层，覆盖全局、API Key、Provider 和渐进式请求体内存预算，并增加不限定长连接流式响应的 90 秒请求体读取超时。
+- 强化凭据存储：外部 AES-256-GCM 密钥环、带校验与备份的加密迁移、持久化请求生命周期/响应状态以及 fail-closed 启动检查。
+- 新增 `/v1/embeddings` 与 Gemini `generateContent` 网关入口及独立 IR、加密的 Responses `previous_response_id`/conversation 状态，以及 Anthropic ↔ Responses 单跳桥接和字段级能力错误。未显式提供 Embeddings 或 Gemini adapter 槽位的 Provider 返回标准 `unsupported_capability` 错误，绝不回退到 chat；当前生产 Provider 尚未声明 Embeddings 或 Gemini 槽位。
+- 统一 Provider/账号可靠性决策与持久化更新器状态，加入备份校验、回滚恢复、运维恢复和部署安全 preflight。
+- 强化托管更新：持久化 fencing/revision 元数据、固定摘要与断点续传的更新器下载、经过 `quick_check`/哈希/可读性校验的 SQLite 备份、全程 fail-closed 流量门禁、镜像/数据库/更新器二进制完整回滚、受认证的运维恢复、回滚兼容性下限，以及覆盖回环绑定、SSH root 密码登录、宿主补丁、端口暴露和备份保留策略的启动前 preflight。
+- updater 后续状态文件写入失败时会明确显示失败状态，并在进度无法持久化时停止不安全的更新操作。
+- 托管更新期间继续拦截业务流量，仅允许宿主更新器通过就绪探测校验重建后的容器，既避免同版本更新与回滚互锁，也不会接收可能被回滚丢弃的写入。
+- custom 账号凭据为 OpenAI 协议时，`/v1/messages` 与 `/v1/responses` 改走翻译后的 chat 路径，不再进入必然返回 400 的原生桥接；Anthropic / Responses 协议的 custom 账号仍保留原生透传。
+- Gemini 流式在已提交 SSE 响应头后中止时会归还账号并发槽位；流式心跳交接改为原子操作，保活定时器不会再在交接过程中抢占 writer。
+- OpenAI 兼容上游在 Anthropic 兼容流中复用非零 tool-call index 时，两个不同的工具调用不再被合并。
+- `/api/logs/usage` 不再按请求窗口的小时数预分配 Series 切片。
+- 更新 prepare/apply 接口仅接受 POST，控制台模型列表仅接受 GET/HEAD；账号 `rewarm` 与 `login/pat` 操作要求 POST。
+- worker 流式完成 token 估算改为基于实际生成文本，非流式响应体使用流式 UTF-8 解码器。
+- Anthropic 兼容流转换直接把内容增量写入复用缓冲，不再对每个分片重复 marshal；OpenAI SSE 转发不再对每个载荷做两次校验，也不再逐帧重建切片。
+- 工具名净化只解码包含名称的字段；路由选择不再逐候选重复规范化 provider/region、重复扫描 region，也不再使用基于反射的排序。
+- 账号池按 ID 建立索引，在途槽位的获取/释放、成功/失败记账以及目录/额度更新由全池扫描变为常数时间查找。
+
+## 0.8.19 - 2026-12-22
+
+### English
+
+- DevEco quota windows now show exact grouped token counts, such as `500,000,000`, instead of awkward compact values such as `500000k`.
+- Preserve provider/region/model identity in aggregation members, allow failover across multiple members on the same account, and charge priority failures to the member actually attempted.
+- Keep confirmed free models routable after paid quota exhaustion while still blocking paid models, and parse zero-price metadata conservatively for Qoder, QwenWork, and Trae.
+- Verify CodeArts and WorkBuddy check-ins against upstream state, refresh real quota and billing caches after claims, and clear only auth cooldowns after a successful check-in.
+- Coalesce catalog refresh fan-out to avoid per-request goroutine churn, and make fixed-version release refreshes carry build markers with safe rollback capability negotiation.
+- Ship the gateway and updater with Go 1.26.12 and the current patched HTTP dependencies, removing all vulnerabilities reachable from the production paths.
+- Upgrade the worker and console dependency trees to their patched releases, with dependency audits enforced in CI.
+- Verify WorkBuddy check-ins against the upstream day flag before reporting success and invalidate the pre-claim balance cache so the card shows the post-check-in credits.
+- Reject account-pinned aggregation members whose model is excluded by that account's own model allowlist, preventing logical models from mapping to unusable accounts.
+
+### 中文
+
+- DevEco 额度窗口现在显示完整的千分位 Token 数量，例如 `500,000,000`，不再显示 `500000k` 这类不自然的压缩格式。
+- 聚合成员保留供应商/区域/模型真实身份，支持同一账号内多成员故障切换，并把优先级失败记到实际尝试的成员。
+- 付费额度耗尽后仍可路由已确认的免费模型，同时继续拦截付费模型，并对 Qoder、QwenWork、Trae 的零价元数据做保守解析。
+- CodeArts 与 WorkBuddy 签到按上游状态核实，领取后刷新真实额度与计费缓存，签到成功只清除认证冷却。
+- 合并模型目录刷新扇出，避免每个请求制造额外 goroutine，并让固定版本发布刷新携带构建标记与安全的回滚能力协商。
+- 网关与更新器升级到 Go 1.26.12 和当前已修复的 HTTP 依赖，清除生产路径上所有可达漏洞。
+- Worker 与控制台依赖升级到已修复版本，并在 CI 中强制依赖审计。
+- WorkBuddy 签到成功后按上游当日状态再次核实，并使签到前的余额缓存失效，账号卡直接显示签到后的真实积分。
+- 拒绝账号白名单未启用的账号级聚合成员，避免逻辑模型映射到实际不可用的账号。
+
 ## 0.8.18 - 2026-12-16
 
 ### English
 
-- DevEco Code browser login now completes when the authorization page returns its callback as an `application/x-www-form-urlencoded` POST form body. Previously only the query string was read, so the `tempToken` / `siteId` / `code` fields were dropped and the login failed with a code mismatch.
+- Split the model catalog into an upstream list and a gateway-allowed list (`catalog=upstream|allowed`); account model views and provider pickers use upstream, while `/v1/models` and other console lists stay gateway-allowed.
+- Replace Accounts “Refresh credits” with “Update account status”, which refreshes quota and upstream catalogs then rebuilds the shared display catalog.
+- Tag account cooldowns as upstream or gateway and show both clocks on the account card.
 
 ### 中文
 
-- DevEco Code 浏览器登录现在能处理授权页以 `application/x-www-form-urlencoded` 表单 POST 提交的回调。此前只读取 query string，`tempToken` / `siteId` / `code` 这些表单字段会被丢掉，登录报 code mismatch。
+- 模型目录拆成上游可用与网关允许（`catalog=upstream|allowed`）；账号模型与供应商勾选用上游，`/v1/models` 与其它控制台列表用网关允许。
+- 账号页「刷新积分」改为「更新账号状态」：刷新积分与上游目录后重建展示目录。
+- 账号冷却区分上游 / 网关，并在账号卡分别展示。
 
 ## 0.8.17 - 2026-12-16
 

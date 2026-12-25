@@ -1,9 +1,12 @@
 package executor
 
 import (
+	"math"
+	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 // fefoBillingUTCOffsetSeconds is the credit-package billing calendar. WorkBuddy
@@ -11,15 +14,10 @@ import (
 // billing day share one priority batch even when their timestamps differ.
 const fefoBillingUTCOffsetSeconds = 8 * 60 * 60
 
-// effectiveCreditModel resolves an account alias to the model whose pricing
-// actually applies. A free alias must stay free, and an empty/auto model must
-// not pretend to spend credits.
-func effectiveCreditModel(item Item, publicModel string) string {
-	model := routeModel(publicModel)
-	if target := item.ModelAliases[model]; target != "" {
-		model = routeModel(target)
-	}
-	return model
+// effectiveCreditModel returns the catalog model whose pricing applies for
+// this request. Empty/auto models must not pretend to spend credits.
+func effectiveCreditModel(_ Item, publicModel string) string {
+	return routeModel(publicModel)
 }
 
 // routeQuotaExceeded is the single quota gate for routing. The historical
@@ -27,16 +25,32 @@ func effectiveCreditModel(item Item, publicModel string) string {
 // trustworthy package set with no live positive balance as exhausted, because
 // an expired package can leave Exceeded false until the next quota refresh.
 func routeQuotaExceeded(item Item, q RouteQuery) bool {
-	// An aggregated virtual ID must not be used to decide free/paid or to look
-	// up credit pricing: each member may resolve to a different real model
-	// with a different price. Resolve first so FEFO gates the concrete model.
 	model := effectiveModel(item, q)
+	return routeQuotaExceededPre(item, q, model, routeModel(model), isAutoModelName(model))
+}
+
+// routeQuotaExceededPre is routeQuotaExceeded with the model's normalized
+// spellings already computed, so per-candidate scans do not re-normalize the
+// same query model for every account.
+func routeQuotaExceededPre(item Item, q RouteQuery, model, want string, auto bool) bool {
 	if !q.fefoNow.IsZero() {
 		model = effectiveCreditModel(item, model)
+		want = routeModel(model)
+		auto = isAutoModelName(model)
 	}
-	if itemServesFreeModel(item, model) {
+	if itemServesFreeModelNorm(item, want) {
 		return false
 	}
+	if auto && item.ModelsRestricted &&
+		restrictedAutoFreeModel(item, restrictedAutoModelCandidates(item, true), time.Now()) != "" {
+		return false
+	}
+	return routeQuotaExceededRemaining(item, q, model)
+}
+
+// routeQuotaExceededRemaining is the quota gate after the free-model and auto
+// exemptions have been evaluated for model.
+func routeQuotaExceededRemaining(item Item, q RouteQuery, model string) bool {
 	if item.Quota != nil && item.Quota.Exceeded {
 		return true
 	}
@@ -58,6 +72,11 @@ func routeQuotaExceeded(item Item, q RouteQuery) bool {
 	// their existing scheduling behaviour. Floor <= 0 disables that unit's
 	// gate. Free models were already exempted above and never reach this point.
 	if item.Quota == nil {
+		return false
+	}
+	if item.Quota.Confidence == string(providers.QuotaConfidenceUnknown) {
+		// Unknown quota is never a confirmed zero balance. Only an explicit
+		// upstream Exceeded flag above may block it.
 		return false
 	}
 	var floor float64
@@ -140,16 +159,16 @@ func fefoCreditDay(expiry int64) int64 {
 	return (expiry + fefoBillingUTCOffsetSeconds) / (24 * 60 * 60)
 }
 
-// fefoCandidates narrows the already healthy/model/region/concurrency-filtered
-// pool to each provider's earliest billing day. Providers are grouped by family
-// so a Qoder or Kimi account never has to compete with a WorkBuddy expiry, and
-// the existing ID-cursor round-robin still distributes that day's requests.
-// A provider with no usable dates keeps all of its accounts; inside a provider
-// that has dated accounts, unknown-date accounts are fallback candidates that
-// rejoin as soon as no dated account is available.
-func fefoCandidates(available []Item, publicModel string, now time.Time, resolver func(Item) string) []Item {
-	if len(available) < 2 {
-		return available
+// fefoCandidateIdx narrows already healthy/model/region/concurrency-filtered
+// candidate indices to each provider's earliest billing day, then applies a
+// fully-observed quota-window reset tie-break.
+func fefoCandidateIdx(items []Item, cand []int, publicModel string, now time.Time, resolver func(Item) string) []int {
+	return fefoResetCandidateIdx(items, fefoDayCandidateIdx(items, cand, publicModel, now, resolver), now)
+}
+
+func fefoDayCandidateIdx(items []Item, cand []int, publicModel string, now time.Time, resolver func(Item) string) []int {
+	if len(cand) < 2 {
+		return cand
 	}
 	resolved := func(item Item) string {
 		if resolver != nil {
@@ -161,7 +180,8 @@ func fefoCandidates(available []Item, publicModel string, now time.Time, resolve
 	}
 	minDay := make(map[string]int64, 4)
 	known := make(map[string]bool, 4)
-	for _, item := range available {
+	for _, idx := range cand {
+		item := items[idx]
 		expiry, _ := fefoExpiry(item, resolved(item), now)
 		if expiry <= 0 {
 			continue
@@ -174,25 +194,142 @@ func fefoCandidates(available []Item, publicModel string, now time.Time, resolve
 		}
 	}
 	if len(known) == 0 {
-		return available
+		return cand
 	}
-	out := make([]Item, 0, len(available))
-	for _, item := range available {
+	keep := func(idx int) bool {
+		item := items[idx]
 		family := accounts.NormalizeProviderFamily(item.Provider)
 		if !known[family] {
-			out = append(out, item)
-			continue
+			return true
 		}
 		expiry, _ := fefoExpiry(item, resolved(item), now)
-		if expiry <= 0 || fefoCreditDay(expiry) != minDay[family] {
+		return expiry > 0 && fefoCreditDay(expiry) == minDay[family]
+	}
+	return filterFEFOIndices(cand, keep)
+}
+
+func fefoQuotaRemaining(item Item) (float64, bool) {
+	quota := item.Quota
+	if quota == nil || strings.TrimSpace(quota.FetchedAt) == "" {
+		return 0, false
+	}
+	value := quota.Remaining
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, false
+	}
+	return value, true
+}
+
+func fefoQuotaResetAt(item Item, now time.Time) int64 {
+	quota := item.Quota
+	if quota == nil {
+		return 0
+	}
+	var earliest int64
+	for _, window := range quota.Windows {
+		raw := strings.TrimSpace(window.ResetAt)
+		if raw == "" {
 			continue
 		}
-		out = append(out, item)
+		reset, err := time.Parse(time.RFC3339, raw)
+		if err != nil || !reset.After(now) {
+			continue
+		}
+		unix := reset.Unix()
+		if earliest == 0 || unix < earliest {
+			earliest = unix
+		}
 	}
-	if len(out) == 0 {
-		return available
+	return earliest
+}
+
+type fefoResetIndexGroup struct {
+	remaining      float64
+	remainingKnown bool
+	equalRemaining bool
+	resetKnown     bool
+	minReset       int64
+	changed        bool
+}
+
+func fefoResetCandidateIdx(items []Item, cand []int, now time.Time) []int {
+	if len(cand) < 2 {
+		return cand
 	}
-	return out
+	groups := make(map[string]*fefoResetIndexGroup, 4)
+	for _, idx := range cand {
+		item := items[idx]
+		family := accounts.NormalizeProviderFamily(item.Provider)
+		remaining, remainingKnown := fefoQuotaRemaining(item)
+		resetAt := fefoQuotaResetAt(item, now)
+		g := groups[family]
+		if g == nil {
+			g = &fefoResetIndexGroup{
+				remaining:      remaining,
+				remainingKnown: remainingKnown,
+				equalRemaining: true,
+				resetKnown:     resetAt > 0,
+				minReset:       resetAt,
+			}
+			groups[family] = g
+			continue
+		}
+		if !remainingKnown || !g.remainingKnown || !sameFEFOQuota(g.remaining, remaining) {
+			g.equalRemaining = false
+		}
+		if resetAt <= 0 {
+			g.resetKnown = false
+		} else if g.minReset == 0 {
+			g.minReset = resetAt
+		} else if resetAt < g.minReset {
+			g.minReset = resetAt
+			g.changed = true
+		} else if resetAt > g.minReset {
+			g.changed = true
+		}
+	}
+	eligible := make(map[string]bool, len(groups))
+	for family, g := range groups {
+		if g.remainingKnown && g.equalRemaining && g.resetKnown && g.changed && g.minReset > 0 {
+			eligible[family] = true
+		}
+	}
+	if len(eligible) == 0 {
+		return cand
+	}
+	return filterFEFOIndices(cand, func(idx int) bool {
+		item := items[idx]
+		family := accounts.NormalizeProviderFamily(item.Provider)
+		return !eligible[family] || fefoQuotaResetAt(item, now) == groups[family].minReset
+	})
+}
+
+func filterFEFOIndices(cand []int, keep func(int) bool) []int {
+	n := 0
+	for _, idx := range cand {
+		if keep(idx) {
+			n++
+		}
+	}
+	if n == 0 {
+		return cand
+	}
+	w := 0
+	for _, idx := range cand {
+		if keep(idx) {
+			cand[w] = idx
+			w++
+		}
+	}
+	return cand[:w]
+}
+
+func sameFEFOQuota(a, b float64) bool {
+	if math.IsNaN(a) || math.IsNaN(b) || math.IsInf(a, 0) || math.IsInf(b, 0) {
+		return false
+	}
+	scale := math.Max(1, math.Max(math.Abs(a), math.Abs(b)))
+	return math.Abs(a-b) <= 1e-9*scale
 }
 
 // HasFEFOQuota reports whether a completed request could have consumed a
@@ -204,7 +341,10 @@ func (p *Pool) HasFEFOQuota(accountID, publicModel string) bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.routingStrategy != RoutingStrategyFEFO {
+	// Global FEFO always refreshes. When aggregation override is on, a model
+	// may pick FEFO even if the pool default is not — still refresh when the
+	// account carries a tracked package (otherwise a no-op).
+	if p.routingStrategy != RoutingStrategyFEFO && !p.aggregationStrategyOverride {
 		return false
 	}
 	for _, item := range p.items {

@@ -3,7 +3,10 @@ import { Alert, Button, Chip, Form, Input, Modal, NumberField } from '@heroui/re
 import { X } from '@phosphor-icons/react'
 import { fetchUsageQuery, saveUsageQuery } from '@/api/overview'
 import { ProviderMark } from '@/components/ProviderMark'
-import { UsageQueryFields, emptyUsageQuery, usageQueryPayload } from '@/components/account/UsageQueryFields'
+import { UsageQueryFields } from '@/components/account/UsageQueryFields'
+import { emptyUsageQuery, usageQueryPayload } from '@/components/account/usageQuery'
+import { AvailabilityScheduleFields } from '@/components/account/AvailabilityScheduleFields'
+import { draftFromAccount, schedulePayload, validateSchedule, type AvailabilityScheduleDraft } from '@/components/account/availabilitySchedule'
 import { FormRow } from '@/components/ui/FormRow'
 import { CompactSwitch } from '@/components/ui/CompactSwitch'
 import type { AccountRow } from '@/lib/account'
@@ -16,7 +19,17 @@ type Props = {
   busy: boolean
   t: Translate
   onClose: () => void
-  onSave: (input: { name: string; max_inflight: number; priority: number; proxy_url: string; no_cooldown: boolean }) => Promise<void>
+  onSave: (input: {
+    name: string
+    max_inflight: number
+    priority: number
+    proxy_url: string
+    no_cooldown: boolean
+    available_start: string
+    available_end: string
+    available_timezone: string
+    available_days: string
+  }) => Promise<void>
 }
 
 export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
@@ -25,6 +38,7 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
   const [priority, setPriority] = useState<number>(account?.priority ?? 50)
   const [proxyUrl, setProxyUrl] = useState(account?.proxy_url || '')
   const [noCooldown, setNoCooldown] = useState(Boolean(account?.no_cooldown))
+  const [schedule, setSchedule] = useState<AvailabilityScheduleDraft>(() => draftFromAccount(account))
   const [usage, setUsage] = useState(emptyUsageQuery)
   const [error, setError] = useState('')
   const custom = isCustomProvider(account?.provider)
@@ -69,10 +83,22 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
       setError(t('customUsageScript'))
       return
     }
+    const scheduleError = validateSchedule(schedule, t)
+    if (scheduleError) {
+      setError(scheduleError)
+      return
+    }
     setError('')
     try {
       if (custom && account) await saveUsageQuery(account.id, usageQueryPayload(usage))
-      await onSave({ name: trimmed, max_inflight: maxInFlight, priority, proxy_url: proxyUrl.trim(), no_cooldown: noCooldown })
+      await onSave({
+        name: trimmed,
+        max_inflight: maxInFlight,
+        priority,
+        proxy_url: proxyUrl.trim(),
+        no_cooldown: noCooldown,
+        ...schedulePayload(schedule),
+      })
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -179,6 +205,7 @@ export function EditAccountModal({ account, busy, t, onClose, onSave }: Props) {
                     onChange={setNoCooldown}
                   />
                 </FormRow>
+                <AvailabilityScheduleFields value={schedule} onChange={setSchedule} t={t} disabled={busy} />
               </Form>
             </Modal.Body>
             <Modal.Footer className="justify-end gap-2 px-6 pb-6">

@@ -32,8 +32,9 @@ func TestRelayNativeResponsesStreamPassthrough(t *testing.T) {
 	if !strings.Contains(out.String(), `response.completed`) {
 		t.Fatalf("missing terminal passthrough:\n%s", out.String())
 	}
-	if stats.FinishReason != "stop" {
-		t.Fatalf("finish %q", stats.FinishReason)
+	// Pass-through: response.completed is terminal but must not invent finish_reason "stop".
+	if stats.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", stats.FinishReason)
 	}
 	if stats.PromptTokens == nil || *stats.PromptTokens != 12 || stats.CompletionTokens == nil || *stats.CompletionTokens != 3 {
 		t.Fatalf("usage %+v", stats)
@@ -127,5 +128,23 @@ func TestRelayNativeResponsesStreamWithoutNamesIsVerbatim(t *testing.T) {
 	}
 	if out.String() != "event: response.completed\n"+frame+"\n\n" {
 		t.Fatalf("frame not verbatim:\n%q", out.String())
+	}
+}
+
+func TestRelayNativeResponsesStreamSkipsRemarsalWhenNameOnlyInArguments(t *testing.T) {
+	// Flat name appears only inside tool arguments (user content). Restore must
+	// report no-op and leave that frame's bytes untouched.
+	delta := `data: {"type":"response.function_call_arguments.delta","delta":"{\"pattern\":\"mcp__fastctx__glob\"}"}`
+	done := `data: {"type":"response.completed","response":{"status":"completed"}}`
+	names := map[string]translate.ResponseToolName{"mcp__fastctx__glob": {Namespace: "mcp__fastctx", Name: "glob"}}
+	upstream := "event: response.function_call_arguments.delta\n" + delta + "\n\n" +
+		"event: response.completed\n" + done + "\n\n"
+	var out bytes.Buffer
+	if _, err := RelayNativeResponsesStream(&out, strings.NewReader(upstream), names); err != nil {
+		t.Fatal(err)
+	}
+	wantPrefix := "event: response.function_call_arguments.delta\n" + delta + "\n\n"
+	if !strings.HasPrefix(out.String(), wantPrefix) {
+		t.Fatalf("arguments-only mention must stay verbatim:\n%q", out.String())
 	}
 }

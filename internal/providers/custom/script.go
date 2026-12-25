@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/core/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/dop251/goja"
 )
@@ -252,8 +253,25 @@ type usageProgram struct {
 	extractor    goja.Callable
 }
 
+const (
+	maxUsageResponseBytes = 1 << 20
+	usageScriptMaxStack   = 1024
+)
+
+// usageScriptTimeout bounds both compile-time evaluation and extractor calls.
+// The goja runtime exposes no host objects (no filesystem, process, timers or
+// network), so a script can only consume CPU; Interrupt stops even a tight
+// infinite loop.
+var usageScriptTimeout = 2 * time.Second
+
+func newUsageRuntime() *goja.Runtime {
+	vm := goja.New()
+	vm.SetMaxCallStackSize(usageScriptMaxStack)
+	return vm
+}
+
 func (p usageProgram) extract(primary, usage []byte, quotaPerUnit float64) (usageExtraction, error) {
-	timer := time.AfterFunc(2*time.Second, func() { p.vm.Interrupt("usage extractor timed out") })
+	timer := time.AfterFunc(usageScriptTimeout, func() { p.vm.Interrupt("usage extractor timed out") })
 	defer timer.Stop()
 	if err := p.vm.Set("quotaPerUnit", quotaPerUnit); err != nil {
 		return usageExtraction{}, err
@@ -273,8 +291,8 @@ func (p usageProgram) extract(primary, usage []byte, quotaPerUnit float64) (usag
 }
 
 func compileUsageProgram(source string) (usageProgram, error) {
-	vm := goja.New()
-	timer := time.AfterFunc(2*time.Second, func() { vm.Interrupt("usage script timed out") })
+	vm := newUsageRuntime()
+	timer := time.AfterFunc(usageScriptTimeout, func() { vm.Interrupt("usage script timed out") })
 	defer timer.Stop()
 	value, err := vm.RunString("var __usageSpec = (" + source + "); __usageSpec")
 	if err != nil {
@@ -354,7 +372,7 @@ func validateUsageURL(raw string) error {
 	case "http":
 		// A saved key travels in the request headers, so cleartext is only
 		// acceptable when the request never leaves the host.
-		if !isLoopbackHost(parsed.Hostname()) {
+		if !policy.IsLoopbackHost(parsed.Hostname()) {
 			return fmt.Errorf("custom usage request url must use https unless it targets localhost")
 		}
 	default:
@@ -363,16 +381,16 @@ func validateUsageURL(raw string) error {
 	if parsed.User != nil {
 		return fmt.Errorf("custom usage request url must not carry credentials")
 	}
-	return nil
-}
-
-func isLoopbackHost(host string) bool {
-	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
-	if host == "localhost" {
-		return true
+	// Reject non-public IP literals early (metadata / RFC1918). Hostname DNS
+	// and dial-time rebinding checks run in usageSend so offline template
+	// validation does not depend on network resolution.
+	host := parsed.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		if err := checkUsageHost(context.Background(), host, usageFetchAllowsPrivateHosts()); err != nil {
+			return err
+		}
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return nil
 }
 
 type usageHTTPResult struct {
@@ -382,6 +400,9 @@ type usageHTTPResult struct {
 }
 
 func usageSend(ctx context.Context, client *http.Client, request usageRequest) (usageHTTPResult, error) {
+	if err := validateUsageURL(request.URL); err != nil {
+		return usageHTTPResult{}, err
+	}
 	var payload io.Reader
 	if request.Body != "" {
 		payload = strings.NewReader(request.Body)
@@ -400,14 +421,23 @@ func usageSend(ctx context.Context, client *http.Client, request usageRequest) (
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
 	httpReq.Header.Set("User-Agent", UserAgent)
-	resp, err := client.Do(httpReq)
+	allowPrivate := usageFetchAllowsPrivateHosts()
+	if err := checkUsageHost(ctx, httpReq.URL.Hostname(), allowPrivate); err != nil {
+		return usageHTTPResult{}, err
+	}
+	guarded, cleanup := usageGuardedClient(ctx, client, httpReq, allowPrivate)
+	defer cleanup()
+	resp, err := guarded.Do(httpReq)
 	if err != nil {
 		return usageHTTPResult{}, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxUsageResponseBytes+1))
 	if err != nil {
 		return usageHTTPResult{}, err
+	}
+	if len(raw) > maxUsageResponseBytes {
+		return usageHTTPResult{}, fmt.Errorf("custom usage response exceeds %d bytes", maxUsageResponseBytes)
 	}
 	return usageHTTPResult{status: resp.StatusCode, statusText: http.StatusText(resp.StatusCode), body: raw}, nil
 }
@@ -452,6 +482,7 @@ type usageExtraction struct {
 	invalidMessage  string
 	hasNumbers      bool
 	hasTotal        bool
+	hasRemaining    bool
 	remaining       float64
 	used            float64
 	total           float64
@@ -472,6 +503,7 @@ func readExtraction(object map[string]any) usageExtraction {
 	remaining, hasRemaining := floatField(object, "remaining")
 	used, hasUsed := floatField(object, "used")
 	total, hasTotal := floatField(object, "total")
+	out.hasRemaining = hasRemaining
 	out.hasNumbers = hasRemaining || hasUsed || hasTotal
 	out.hasTotal = hasTotal
 	out.remaining, out.used, out.total = remaining, used, total
@@ -494,7 +526,6 @@ func (e usageExtraction) quota(now time.Time) *providers.QuotaInfo {
 	if e.planName != "" && !e.hasNumbers {
 		return &providers.QuotaInfo{
 			Unit: "balance", Plan: e.planName, FetchedAt: now.UTC().Format(time.RFC3339), ProviderID: ProviderID,
-			Windows: []providers.QuotaWindow{{ID: "balance", Label: e.planName, Unit: "balance"}},
 		}
 	}
 	if !e.hasNumbers {
@@ -505,11 +536,12 @@ func (e usageExtraction) quota(now time.Time) *providers.QuotaInfo {
 	if !e.hasTotal {
 		exceeded := e.remaining <= 0
 		return &providers.QuotaInfo{
-			Remaining: e.remaining, Unit: "balance", Exceeded: exceeded,
+			Remaining: e.remaining, RemainingReported: e.hasRemaining, Unit: "balance", Exceeded: exceeded,
 			Plan: e.planName, FetchedAt: now.UTC().Format(time.RFC3339), ProviderID: ProviderID,
 		}
 	}
 	info := creditInfo(e.used, e.total, e.remaining, false, now)
+	info.RemainingReported = true
 	info.Unit = "balance"
 	info.Plan = e.planName
 	return info

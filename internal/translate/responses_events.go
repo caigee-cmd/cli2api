@@ -13,7 +13,13 @@ type ResponsesEvent struct {
 	// Terminal marks response.completed / response.incomplete /
 	// response.failed and bare error events.
 	Terminal bool
-	// FinishReason is "stop", "length" (incomplete), or "error".
+	// FinishReason is empty on response.completed (prefer omit over inventing
+	// "stop"), "length" on incomplete, or "error" on failed/error events.
+	//
+	// incomplete→"length" is an intentional Responses↔Chat Completions
+	// semantic map (not invent-on-omit): truncated Responses streams emit
+	// response.incomplete; Chat clients expect finish_reason "length". The
+	// gateway maps "length" back to response.incomplete + max_output_tokens.
 	FinishReason string
 	// Response is the full response object carried by a terminal success
 	// event, verbatim.
@@ -50,8 +56,11 @@ func ParseResponsesEvent(data string) (ResponsesEvent, bool) {
 	event := ResponsesEvent{Type: envelope.Type, FirstToken: isOutputTextDelta(envelope.Type)}
 	switch envelope.Type {
 	case "response.completed":
-		event.Terminal, event.FinishReason = true, "stop"
+		// Pass-through: completed is terminal but carries no OpenAI finish_reason.
+		// Prefer omit over inventing "stop"; callers use Terminal / status.
+		event.Terminal = true
 	case "response.incomplete":
+		// Intentional semantic map: Responses incomplete ↔ Chat "length".
 		event.Terminal, event.FinishReason = true, "length"
 	case "response.failed", "error":
 		event.Terminal, event.FinishReason = true, "error"

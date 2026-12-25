@@ -166,8 +166,9 @@ func rewriteImagePartURL(block map[string]any, dataURL string) {
 }
 
 // inlineImageURL returns a data: URL for the given image reference. data: URLs
-// pass through untouched; http(s) URLs are downloaded through the provided
-// client and base64-encoded with a sniffed or declared MIME type.
+// pass through untouched; http(s) URLs are validated (scheme/host, public
+// addresses, redirect hops) and downloaded through a guarded client, then
+// base64-encoded with a sniffed or declared MIME type.
 func inlineImageURL(ctx context.Context, client *http.Client, cache *imageCache, rawURL string) (string, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" || strings.HasPrefix(rawURL, "data:") || !isRemoteImageURL(rawURL) {
@@ -186,18 +187,28 @@ func inlineImageURL(ctx context.Context, client *http.Client, cache *imageCache,
 			Message: "codearts image part is a remote URL but no HTTP client is available to inline it",
 		}
 	}
-	downloadCtx, cancel := context.WithTimeout(ctx, imageDownloadTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, rawURL, nil)
+	parsed, err := validateImageFetchURL(rawURL)
 	if err != nil {
 		return "", wrapImageError(rawURL, err)
 	}
-	resp, err := client.Do(req)
+	allowPrivate := imageFetchAllowsPrivateHosts()
+	downloadCtx, cancel := context.WithTimeout(ctx, imageDownloadTimeout)
+	defer cancel()
+	if err := checkImageHost(downloadCtx, parsed.Hostname(), allowPrivate); err != nil {
+		return "", wrapImageError(rawURL, err)
+	}
+	req, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, parsed.String(), nil)
+	if err != nil {
+		return "", wrapImageError(rawURL, err)
+	}
+	fetchClient, cleanup := imageFetchClient(downloadCtx, client, req, allowPrivate)
+	defer cleanup()
+	resp, err := fetchClient.Do(req)
 	if err != nil {
 		return "", wrapImageError(rawURL, err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", wrapImageError(rawURL, fmt.Errorf("download returned %s", resp.Status))
 	}
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, imageMaxBytes+1))
@@ -207,11 +218,23 @@ func inlineImageURL(ctx context.Context, client *http.Client, cache *imageCache,
 	if len(payload) > imageMaxBytes {
 		return "", wrapImageError(rawURL, fmt.Errorf("image exceeds %d bytes", imageMaxBytes))
 	}
-	dataURL := "data:" + imageMimeType(resp, req.URL.Path, payload) + ";base64," + base64.StdEncoding.EncodeToString(payload)
+	if !looksLikeImage(resp, payload) {
+		return "", wrapImageError(rawURL, fmt.Errorf("remote resource is not an image (content-type %q)", strings.TrimSpace(resp.Header.Get("Content-Type"))))
+	}
+	dataURL := "data:" + imageMimeType(resp, parsed.Path, payload) + ";base64," + base64.StdEncoding.EncodeToString(payload)
 	if cache != nil {
 		cache.put(rawURL, dataURL, now)
 	}
 	return dataURL, nil
+}
+
+// looksLikeImage rejects HTML/JSON/error pages masquerading as attachments.
+// A declared image/* type is trusted; otherwise the payload must sniff as one.
+func looksLikeImage(resp *http.Response, payload []byte) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))), "image/") {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(http.DetectContentType(payload)), "image/")
 }
 
 // imageMimeType prefers the served Content-Type, then content sniffing, then

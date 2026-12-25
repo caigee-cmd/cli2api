@@ -103,7 +103,6 @@ export type ModelCoverageAccount = {
   catalog_models?: number
   proven_models?: number
   enabled_models?: number
-  dangling_aliases?: string[]
   missing_enabled?: string[]
   empty_catalog?: boolean
   unknown_catalog?: boolean
@@ -115,7 +114,6 @@ export type ModelCoverageReport = {
   generated_at?: string
   model_count?: number
   account_count?: number
-  dangling_aliases?: number
   missing_enabled?: number
   empty_catalogs?: number
   unknown_catalogs?: number
@@ -186,9 +184,11 @@ export type Overview = {
     priority?: number
     credit_floor?: number | null
     percent_floor?: number | null
-    drop_system_prompt?: boolean
     no_cooldown?: boolean
-    model_aliases?: Record<string, string>
+    available_start?: string
+    available_end?: string
+    available_timezone?: string
+    available_days?: string
     enabled_models?: string[]
     models_restricted?: boolean
     workbuddy_auto_checkin?: boolean
@@ -210,7 +210,10 @@ export type Overview = {
     restart_backoff_level?: number
     kind?: string
     down_until?: string | null
+    upstream_down_until?: string | null
+    gateway_down_until?: string | null
     model_cooldowns?: Record<string, string>
+    model_cooldown_sources?: Record<string, string>
     last_error?: string
     lastError?: string
     last_error_kind?: string
@@ -221,6 +224,7 @@ export type Overview = {
     last_checkin_synced_at?: string
     checkin_auto_time?: string
     quota?: AccountQuota
+    quota_supported?: boolean
     overage_writable?: boolean
     created_at?: string
     updated_at?: string

@@ -31,6 +31,20 @@ func TestRingKeepsLatestAndRedactsSecrets(t *testing.T) {
 	}
 }
 
+func TestRingRedactsBareKeyShapes(t *testing.T) {
+	ring := NewRing(5)
+	ring.Append(`upstream said invalid api key sk-proj-abc123456789 and pat_ABCDEFGH12345678 and user_abcdef123456`)
+	ring.Append(`jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature`)
+	entries := ring.Latest(5)
+	for _, entry := range entries {
+		for _, leak := range []string{"sk-proj-abc123456789", "pat_ABCDEFGH12345678", "user_abcdef123456", "eyJhbGciOiJIUzI1NiJ9"} {
+			if strings.Contains(entry.Message, leak) {
+				t.Fatalf("leaked %q in %q", leak, entry.Message)
+			}
+		}
+	}
+}
+
 func TestRingSnapshotFilters(t *testing.T) {
 	ring := NewRing(10)
 	ring.Append("ok line")
@@ -43,6 +57,29 @@ func TestRingSnapshotFilters(t *testing.T) {
 	byAccount, accountTotal := ring.Snapshot(0, 10, 0, "", "", "acc_1")
 	if accountTotal != 1 || len(byAccount) != 1 || byAccount[0].AccountID != "acc_1" {
 		t.Fatalf("account filter=%+v total=%d", byAccount, accountTotal)
+	}
+}
+
+func TestRingWrapKeepsNewestInOrder(t *testing.T) {
+	ring := NewRing(3)
+	for i := 1; i <= 7; i++ {
+		ring.Append(fmt.Sprintf("line %d", i))
+	}
+	entries := ring.Latest(10)
+	if len(entries) != 3 {
+		t.Fatalf("len=%d entries=%+v", len(entries), entries)
+	}
+	for i, want := range []string{"line 7", "line 6", "line 5"} {
+		if !strings.Contains(entries[i].Message, want) {
+			t.Fatalf("entry %d = %q, want %s", i, entries[i].Message, want)
+		}
+	}
+	if entries[0].ID <= entries[1].ID || entries[1].ID <= entries[2].ID {
+		t.Fatalf("ids not newest-first: %+v", entries)
+	}
+	page, total := ring.Snapshot(entries[1].ID, 10, 0, "", "", "")
+	if total != 1 || len(page) != 1 || !strings.Contains(page[0].Message, "line 7") {
+		t.Fatalf("afterID page=%+v total=%d", page, total)
 	}
 }
 

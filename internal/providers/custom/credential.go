@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	corepolicy "github.com/caigee-cmd/cli2api/internal/core/policy"
 )
 
 // Credential is the canonical storage payload for provider=custom.
@@ -155,18 +157,8 @@ func NormalizeModels(raw []string) []string {
 	return out
 }
 
-// acceptBaseURL allows http for local gateways (Ollama, LM Studio, a LAN
-// relay) and rejects credentials, queries, and fragments in the address.
-var acceptBaseURL = func(parsed *url.URL) bool {
-	if parsed == nil || parsed.Host == "" {
-		return false
-	}
-	switch strings.ToLower(parsed.Scheme) {
-	case "http", "https":
-		return true
-	default:
-		return false
-	}
+func rejectCustomBaseHost(host string) error {
+	return corepolicy.ValidateLANHost(host, "custom base_url")
 }
 
 // BaseURL validates and returns the endpoint root. It is a base address, not
@@ -177,8 +169,19 @@ func (c Credential) BaseURLValue() (string, error) {
 		return "", fmt.Errorf("custom credential requires a base url")
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || !acceptBaseURL(parsed) {
+	if err != nil || parsed == nil {
 		return "", fmt.Errorf("custom base_url must be an http or https URL")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https":
+	default:
+		return "", fmt.Errorf("custom base_url must be an http or https URL")
+	}
+	if parsed.Host == "" {
+		return "", fmt.Errorf("custom base_url must be an http or https URL")
+	}
+	if err := rejectCustomBaseHost(parsed.Hostname()); err != nil {
+		return "", err
 	}
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", fmt.Errorf("custom base_url must not carry credentials, a query, or a fragment")

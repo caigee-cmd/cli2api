@@ -17,6 +17,9 @@ const (
 	exitQueuePath = "/sse/codeGenie/exitSessionQueue"
 	// modelConfigPath reads the dynamic model catalog.
 	modelConfigPath = "/codeGenie/modelConfig"
+	// usageQuotaPath reads the account-level shared token pool. DevEco exposes
+	// hourly, weekly and monthly windows through the same endpoint.
+	usageQuotaPath = "/sse/codeGenie/queryUsageQuota"
 
 	// Login endpoints (same host).
 	authApplyPath     = "/console/DevEcoIDE/apply"
@@ -57,8 +60,6 @@ const (
 	// catalogRetryCooldown is how long a failed refresh keeps the last
 	// successful catalog before the next attempt.
 	catalogRetryCooldown = 30 * time.Second
-	// catalogTimeout bounds one modelConfig fetch.
-	catalogTimeout = 15 * time.Second
 
 	// maxChatBody bounds a buffered non-stream upstream body.
 	maxChatBody = 16 << 20

@@ -13,8 +13,43 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
+
+func init() {
+	providers.CloudDialGuardExempt.Store(true)
+}
+
+func TestValidateEndpointsRejectsMetadataHosts(t *testing.T) {
+	prev := acceptTestEndpoint
+	acceptTestEndpoint = false
+	t.Cleanup(func() { acceptTestEndpoint = prev })
+
+	for _, pair := range [][2]string{
+		{"https://169.254.169.254/", ""},
+		{"", "https://169.254.169.254/"},
+		{"https://metadata.google.internal/", ""},
+		{"", "https://metadata.google.internal/"},
+	} {
+		if err := ValidateEndpoints(pair[0], pair[1]); err == nil {
+			t.Fatalf("expected reject for account=%q agent=%q", pair[0], pair[1])
+		}
+	}
+	if err := ValidateEndpoints(sites["cn"].Account, sites["cn"].Agent); err != nil {
+		t.Fatalf("official endpoints rejected: %v", err)
+	}
+	poisoned := Credential{
+		AccessToken: "tok", Site: "cn",
+		AccountBase: "https://169.254.169.254/", AgentBase: "https://metadata.google.internal/",
+	}
+	if got := poisoned.accountBase(); got != sites["cn"].Account {
+		t.Fatalf("accountBase must fall back, got %q", got)
+	}
+	if got := poisoned.agentBase(); got != sites["cn"].Agent {
+		t.Fatalf("agentBase must fall back, got %q", got)
+	}
+}
 
 type memoryStore struct {
 	mu         sync.Mutex
@@ -242,6 +277,53 @@ func TestChatStreamNativeModelAndUsage(t *testing.T) {
 	}
 }
 
+func TestChatStreamOmitsInventedFinishReason(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case modelsPath:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[{"id":"MiniMax-M3","name":"MiniMax M3"}]}`)
+		case messagesPath:
+			w.Header().Set("Content-Type", "text/event-stream")
+			// Content + message_stop only — no stop_reason on message_delta.
+			_, _ = io.WriteString(w, strings.Join([]string{
+				"event: message_start",
+				`data: {"type":"message_start","message":{"usage":{"input_tokens":1}}}`,
+				"",
+				"event: content_block_delta",
+				`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}`,
+				"",
+				"event: message_stop",
+				`data: {"type":"message_stop"}`,
+				"",
+			}, "\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, _ := newTestClient(t, server.URL, server.URL)
+	req := translate.ChatRequest{Model: "minimaxcode/MiniMax-M3", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}}
+	resp, _, err := client.ChatStream(context.Background(), "acct-1", req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, `"content":"hi"`) {
+		t.Fatalf("missing content: %s", text)
+	}
+	// Pass-through: upstream omit must not invent finish_reason "stop".
+	if strings.Contains(text, `"finish_reason"`) {
+		t.Fatalf("must not invent finish_reason: %s", text)
+	}
+}
+
 func TestChatStreamPropagatesErrorEvent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -363,6 +445,110 @@ func TestBuildChatBodyCarriesSamplingAndToolChoice(t *testing.T) {
 	}
 }
 
+func TestBuildChatBodyDropsEmptyToolUseName(t *testing.T) {
+	req := translate.ChatRequest{
+		Model: "MiniMax-M3",
+		Messages: []translate.ChatMessage{
+			{Role: "user", Content: "run"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"call_1","function":{"name":"","arguments":"{}"}},{"id":"call_2","function":{"name":"lookup","arguments":"{}"}}]`)},
+		},
+	}
+	body, err := buildChatBody(req, "MiniMax-M3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages, _ := body["messages"].([]any)
+	var assistant map[string]any
+	for _, raw := range messages {
+		msg, _ := raw.(map[string]any)
+		if msg["role"] == "assistant" {
+			assistant = msg
+			break
+		}
+	}
+	if assistant == nil {
+		t.Fatalf("assistant missing: %#v", body["messages"])
+	}
+	blocks, _ := assistant["content"].([]any)
+	if len(blocks) != 1 {
+		t.Fatalf("want one named tool_use, got %#v", blocks)
+	}
+	block, _ := blocks[0].(map[string]any)
+	if block["type"] != "tool_use" || block["name"] != "lookup" {
+		t.Fatalf("empty name must be dropped, not invented: %#v", block)
+	}
+}
+
+func TestAnthropicDecoderTextDeltaGateAndNamelessToolUse(t *testing.T) {
+	dec := newAnthropicDecoder()
+	deltas, done, err := dec.frame("content_block_delta", `{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}`)
+	if err != nil || done || len(deltas) != 1 || deltas[0].Content != "hi" {
+		t.Fatalf("text delta gate: deltas=%+v done=%v err=%v", deltas, done, err)
+	}
+	deltas, done, err = dec.frame("content_block_delta", `{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"plan"}}`)
+	if err != nil || done || len(deltas) != 1 || deltas[0].Reasoning != "plan" {
+		t.Fatalf("thinking delta gate: deltas=%+v done=%v err=%v", deltas, done, err)
+	}
+	// Pass-through: nameless tool_use is dropped (no invented name/id).
+	deltas, done, err = dec.frame("content_block_start", `{"type":"content_block_start","content_block":{"type":"tool_use","id":"call_x","name":""}}`)
+	if err != nil || done || len(deltas) != 0 {
+		t.Fatalf("nameless tool_use must drop: deltas=%+v done=%v err=%v", deltas, done, err)
+	}
+}
+
+func TestBuildChatBodyDropsEmptyToolResultID(t *testing.T) {
+	req := translate.ChatRequest{
+		Model: "MiniMax-M3",
+		Messages: []translate.ChatMessage{
+			{Role: "user", Content: "run"},
+			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"call_2","function":{"name":"lookup","arguments":"{}"}}]`)},
+			{Role: "tool", Content: "orphan-no-id"},
+			{Role: "tool", ToolCallID: "call_2", Content: "done"},
+		},
+	}
+	body, err := buildChatBody(req, "MiniMax-M3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(body)
+	if strings.Contains(string(raw), `"tool_use_id":"tool"`) || strings.Contains(string(raw), "orphan-no-id") {
+		t.Fatalf("must drop id-less tool_result, not invent id tool: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"tool_use_id":"call_2"`) {
+		t.Fatalf("named tool_result must survive: %s", raw)
+	}
+}
+
+func TestAnthropicToolChoiceOmitInventsNothing(t *testing.T) {
+	req := translate.ChatRequest{
+		Model:             "MiniMax-M3",
+		Messages:          []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:             json.RawMessage(`[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]`),
+		ParallelToolCalls: boolPtr(false),
+	}
+	body, err := buildChatBody(req, "MiniMax-M3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: omit tool_choice invents neither type:"auto" nor
+	// disable_parallel_tool_use when the client only set parallel=false.
+	if _, ok := body["tool_choice"]; ok {
+		t.Fatalf("omit must not invent tool_choice: %#v", body["tool_choice"])
+	}
+	if _, ok := body["tools"]; !ok {
+		t.Fatal("tools must still be forwarded")
+	}
+	req.ToolChoice = json.RawMessage(`"auto"`)
+	body, err = buildChatBody(req, "MiniMax-M3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	choice, _ := body["tool_choice"].(map[string]any)
+	if choice["type"] != "auto" || choice["disable_parallel_tool_use"] != true {
+		t.Fatalf("explicit auto+parallel=false = %#v", choice)
+	}
+}
+
 func TestPollDeviceTokenHandlesRFCErrorCodes(t *testing.T) {
 	cases := map[string]pollKind{
 		"authorization_pending": pollPending,
@@ -438,11 +624,22 @@ func TestChatNonStream(t *testing.T) {
 	if outcome.Content != "hello" {
 		t.Fatalf("content = %q", outcome.Content)
 	}
-	if outcome.PromptTokens != 3 || outcome.CompletionTokens != 2 {
+	if outcome.UsageSource != "upstream" || outcome.PromptTokens != 3 || outcome.CompletionTokens != 2 {
 		t.Fatalf("usage = %+v", outcome)
 	}
 	if outcome.CacheReadTokens == nil || *outcome.CacheReadTokens != 7 || outcome.CacheWriteTokens == nil || *outcome.CacheWriteTokens != 4 {
 		t.Fatalf("cache usage = %+v", outcome)
+	}
+}
+
+func TestParseNonStreamOmitsInventedUsageSource(t *testing.T) {
+	outcome, err := parseNonStream([]byte(`{"id":"msg-1","model":"MiniMax-M3","stop_reason":"end_turn","content":[{"type":"text","text":"hi"}]}`), "MiniMax-M3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: omit invented usage.source when upstream sent no usage.
+	if outcome.UsageSource != "" || outcome.PromptTokens != 0 || outcome.CompletionTokens != 0 {
+		t.Fatalf("must not invent usage: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
 	}
 }
 
@@ -529,10 +726,10 @@ func TestApplyReasoning(t *testing.T) {
 		wantThink  string
 		wantEffort string
 	}{
-		{name: "M3 default off", model: "MiniMax-M3", wantLevel: "none", wantThink: "disabled"},
+		{name: "M3 omit invents nothing", model: "MiniMax-M3", wantLevel: "", wantThink: ""},
 		{name: "M3 depth request becomes adaptive", model: "MiniMax-M3", req: translate.ChatRequest{ReasoningEffort: json.RawMessage(`"high"`)}, wantLevel: "medium", wantThink: "adaptive"},
 		{name: "M3 explicit off", model: "MiniMax-M3", req: translate.ChatRequest{ReasoningEffort: json.RawMessage(`"none"`)}, wantLevel: "none", wantThink: "disabled"},
-		{name: "Flash default max", model: "MiniMax-M3.1-Flash", wantLevel: "max", wantThink: "adaptive", wantEffort: "max"},
+		{name: "Flash onlyReasoning locks max", model: "MiniMax-M3.1-Flash", wantLevel: "max", wantThink: "adaptive", wantEffort: "max"},
 		{name: "Flash low", model: "MiniMax-M3.1-Flash", req: translate.ChatRequest{ReasoningEffort: json.RawMessage(`"low"`)}, wantLevel: "low", wantThink: "adaptive", wantEffort: "low"},
 		{name: "Flash none clamps to low", model: "MiniMax-M3.1-Flash", req: translate.ChatRequest{ReasoningEffort: json.RawMessage(`"none"`)}, wantLevel: "low", wantThink: "adaptive", wantEffort: "low"},
 		{name: "Flash thinking budget", model: "MiniMax-M3.1-Flash", req: translate.ChatRequest{Thinking: json.RawMessage(`{"type":"enabled","budget_tokens":16384}`)}, wantLevel: "high", wantThink: "adaptive", wantEffort: "high"},
@@ -551,7 +748,11 @@ func TestApplyReasoning(t *testing.T) {
 				t.Fatalf("level = %q want %q body=%#v", level, tc.wantLevel, body)
 			}
 			thinking, _ := body["thinking"].(map[string]any)
-			if thinking["type"] != tc.wantThink {
+			if tc.wantThink == "" {
+				if _, ok := body["thinking"]; ok {
+					t.Fatalf("pass-through must omit thinking, got %#v", body["thinking"])
+				}
+			} else if thinking["type"] != tc.wantThink {
 				t.Fatalf("thinking = %#v", body["thinking"])
 			}
 			if tc.wantEffort != "" {
@@ -984,3 +1185,92 @@ func TestAdapterExposesCheckin(t *testing.T) {
 		t.Fatal("minimaxcode adapter must expose Checkin")
 	}
 }
+
+func TestSessionIDForStableAcrossTurns(t *testing.T) {
+	first := sessionIDFor("acct-1", "claude-session")
+	second := sessionIDFor("acct-1", "claude-session")
+	if first == "" || first != second {
+		t.Fatalf("stable session = %q / %q", first, second)
+	}
+	if sessionIDFor("acct-2", "claude-session") == first {
+		t.Fatal("different accounts must not share session ids")
+	}
+	if sessionIDFor("acct-1", "other") == first {
+		t.Fatal("different conversations must not share session ids")
+	}
+	if sessionIDFor("acct-1", "") != "" || sessionIDFor("acct-1", "  ") != "" {
+		t.Fatal("empty conversation must not invent a session id")
+	}
+}
+
+func TestChatStreamReusesStableMavisSession(t *testing.T) {
+	var sessions []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case modelsPath:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[{"id":"MiniMax-M3","name":"MiniMax M3","tool_call":true}]}`)
+		case messagesPath:
+			sessions = append(sessions, r.Header.Get("X-Mavis-Session-Id"))
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, _ := newTestClient(t, server.URL, server.URL)
+	ctx := providers.WithConversation(context.Background(), "cc-turn-1")
+	req := translate.ChatRequest{Model: "MiniMax-M3", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}}}
+	for i := 0; i < 2; i++ {
+		resp, _, err := client.ChatStream(ctx, "acct-1", req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	if len(sessions) != 2 || sessions[0] == "" || sessions[0] != sessions[1] {
+		t.Fatalf("session headers = %#v", sessions)
+	}
+	want := sessionIDFor("acct-1", "cc-turn-1")
+	if sessions[0] != want {
+		t.Fatalf("session = %q want %q", sessions[0], want)
+	}
+
+	raw := json.RawMessage(`{"model":"MiniMax-M3","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	resp, _, err := client.MessagesStreamRaw(ctx, "acct-1", raw, req, providers.RequestOptions{Model: "MiniMax-M3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(sessions) != 3 || sessions[2] != want {
+		t.Fatalf("native session headers = %#v want %q", sessions, want)
+	}
+}
+
+func TestForceRefreshReusesPeerRotatedAccessToken(t *testing.T) {
+	store := &memoryStore{account: accounts.Account{Enabled: true}}
+	rotated := Credential{
+		Format: CredentialFormat, AccessToken: "access-2", RefreshToken: "refresh-2",
+		Site: "cn", Region: "cn", ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	}
+	payload, _ := rotated.Encode()
+	store.payload = payload
+	client := NewClient(store)
+	client.http = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("refresh must not run when peer already rotated the access token")
+		return nil, fmt.Errorf("unreachable")
+	})}
+	got, err := client.forceRefresh(context.Background(), "acc", "access-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.AccessToken != "access-2" || got.RefreshToken != "refresh-2" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

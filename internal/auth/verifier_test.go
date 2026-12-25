@@ -29,14 +29,14 @@ func TestVerifierAcceptsConfiguredAPIKeyHeaders(t *testing.T) {
 	}
 }
 
-func TestVerifierRejectsInvalidKeyAndAllowsDisabledGate(t *testing.T) {
+func TestVerifierRejectsInvalidKeyAndFailsClosedWithoutConfiguration(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/overview", nil)
 	req.Header.Set("Authorization", "Bearer wrong")
 	if _, ok := NewVerifier("secret", nil).Authenticate(context.Background(), req); ok {
 		t.Fatal("invalid key was accepted")
 	}
-	if identity, ok := NewVerifier("", nil).Authenticate(context.Background(), req); !ok || identity.Kind != KindNone {
-		t.Fatal("disabled gate rejected request")
+	if _, ok := NewVerifier("", nil).Authenticate(context.Background(), req); ok {
+		t.Fatal("unconfigured verifier must fail closed")
 	}
 }
 

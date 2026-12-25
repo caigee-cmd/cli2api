@@ -11,12 +11,15 @@ import { FilterToggle } from '@/components/ui/FilterToggle'
 import { FormRow } from '@/components/ui/FormRow'
 import { OptionTiles } from '@/components/ui/OptionTiles'
 import { ProviderTileWall, ProviderTileWallSkeleton } from '@/components/account/ProviderTileWall'
-import { UsageQueryFields, emptyUsageQuery, usageQueryPayload } from '@/components/account/UsageQueryFields'
+import { UsageQueryFields } from '@/components/account/UsageQueryFields'
+import { emptyUsageQuery, usageQueryPayload } from '@/components/account/usageQuery'
+import { AvailabilityScheduleFields } from '@/components/account/AvailabilityScheduleFields'
+import { emptyAvailabilitySchedule, schedulePayload, type AvailabilityScheduleDraft } from '@/components/account/availabilitySchedule'
 import { useI18n } from '@/hooks/useI18n'
 import {
   createAccount,
   fetchLoginStatus,
-  fetchProviders,
+  fetchProvidersCached,
   importAccount,
   loginWithPat,
   completeLoginCallback,
@@ -69,14 +72,13 @@ const labelKeys: Record<string, string> = {
   'qwenwork-cn': 'accountTypeQwenworkCN',
   'kimi-cn': 'accountTypeKimiCN',
   'codearts-cn-north-4': 'accountTypeCodeArtsCN',
-  'doubaowork-cn': 'accountTypeDoubaoworkCN',
   'kiro-us-east-1': 'accountTypeKiroUS',
   'kiro-eu-central-1': 'accountTypeKiroEU',
   'meta-global': 'accountTypeMetaGlobal',
   'minimaxcode-cn': 'accountTypeMiniMaxCodeCN',
   'minimaxcode-global': 'accountTypeMiniMaxCodeGlobal',
-  'opencode-go': 'accountTypeOpenCode',
-  'opencode-zen': 'accountTypeOpenCode',
+  'opencode-go': 'accountTypeOpenCodeGo',
+  'opencode-zen': 'accountTypeOpenCodeZen',
   'custom-api': 'accountTypeCustomAPI',
   'freemilk-global': 'accountTypeFreeMilk',
   'deveco-cn': 'accountTypeDevecoCN',
@@ -96,7 +98,6 @@ const hintKeys: Record<string, string> = {
   'qwenwork-cn': 'accountTypeQwenworkCNHint',
   'kimi-cn': 'accountTypeKimiCNHint',
   'codearts-cn-north-4': 'accountTypeCodeArtsCNHint',
-  'doubaowork-cn': 'accountTypeDoubaoworkCNHint',
   'kiro-us-east-1': 'accountTypeKiroUSHint',
   'kiro-eu-central-1': 'accountTypeKiroEUHint',
   'meta-global': 'accountTypeMetaGlobalHint',
@@ -110,7 +111,7 @@ const hintKeys: Record<string, string> = {
 }
 
 async function loadProviderOptions(): Promise<ProviderOption[]> {
-  const output = await fetchProviders().catch(() => null)
+  const output = await fetchProvidersCached().catch(() => null)
   const descriptors = output?.data || []
   const options: ProviderOption[] = []
   for (const descriptor of descriptors) {
@@ -163,13 +164,13 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   const [maxInFlight, setMaxInFlight] = useState(4)
   const [priority, setPriority] = useState(50)
   const [proxyUrl, setProxyUrl] = useState('')
+  const [schedule, setSchedule] = useState<AvailabilityScheduleDraft>(() => emptyAvailabilitySchedule())
   const [pat, setPat] = useState('')
   const [json, setJson] = useState('')
   const [zhipuMode, setZhipuMode] = useState<'payg' | 'coding'>('payg')
   const [zhipuKey, setZhipuKey] = useState('')
   const [zhipuOrganization, setZhipuOrganization] = useState('')
   const [zhipuProject, setZhipuProject] = useState('')
-  const [doubaoCookies, setDoubaoCookies] = useState('')
   const [customBaseURL, setCustomBaseURL] = useState('')
   const [customKey, setCustomKey] = useState('')
   const [customProtocol, setCustomProtocol] = useState<'openai' | 'anthropic' | 'responses'>('openai')
@@ -229,7 +230,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   // Command Code has no browser login (a pasted user_… key is the only auth),
   // so the wizard opens on the PAT tab instead of the browser tab.
   const hasBrowserLogin = activeOption?.descriptor.capabilities?.browser_login !== false
-  const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts' || activeOption?.provider === 'freemilk' || activeOption?.provider === 'deveco'
+  const showCallbackPaste = activeOption?.provider === 'trae' || activeOption?.provider === 'devin' || activeOption?.provider === 'codex' || activeOption?.provider === 'codearts' || activeOption?.provider === 'kiro' || activeOption?.provider === 'freemilk' || activeOption?.provider === 'deveco'
   const callbackLeadKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackLead' : activeOption?.provider === 'deveco' ? 'devecoCallbackLead' : 'wizardCallbackLead'
   const callbackPhKey = activeOption?.provider === 'freemilk' ? 'freemilkCallbackPh' : activeOption?.provider === 'deveco' ? 'devecoCallbackPh' : 'wizardCallbackPh'
   const busy = phase === 'busy' || phase === 'polling'
@@ -261,10 +262,12 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   }
 
   function accountOptions() {
+    const window = schedulePayload(schedule)
     return {
       max_inflight: parsedMaxInFlight(),
       priority: parsedPriority(),
       ...(proxyUrl.trim() ? { proxy_url: proxyUrl.trim() } : {}),
+      ...((!schedule.alwaysOn || window.available_timezone || window.available_days) ? window : {}),
     }
   }
 
@@ -279,13 +282,13 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
     setMaxInFlight(4)
     setPriority(50)
     setProxyUrl('')
+    setSchedule(emptyAvailabilitySchedule())
     setPat('')
     setJson('')
     setZhipuMode('payg')
     setZhipuKey('')
     setZhipuOrganization('')
     setZhipuProject('')
-    setDoubaoCookies('')
     setCustomBaseURL('')
     setCustomKey('')
     setCustomProtocol('openai')
@@ -348,7 +351,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
     if (busy || !typesReady) return
     const option = providerOptions.find((item) => item.id === next)
     setAccountType(next)
-    setTab(option?.provider === 'zhipu' || option?.provider === 'doubaowork' ? 'pat' : 'browser')
+    setTab(option?.provider === 'zhipu' ? 'pat' : 'browser')
     setMessage('')
     setStep('login')
   }
@@ -417,7 +420,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
       onAdded()
       window.setTimeout(finishAndClose, 900)
     } catch (error) {
-      setPhase('polling')
+      setPhase('idle')
       setMessage(error instanceof Error ? error.message : String(error))
     }
   }
@@ -503,34 +506,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
       setMessage(t('wizardAccountReady'))
       onAdded()
       window.setTimeout(finishAndClose, 700)
-    } catch (error) {
-      setPhase('idle')
-      setMessage(error instanceof Error ? error.message : String(error))
-    }
-  }
-
-  async function runDoubao() {
-    const cookie = doubaoCookies.trim()
-    if (!cookie) { setMessage(t('doubaoCookieRequired')); return }
-    if (!activeOption) { setMessage(t('accountTypeHint')); return }
-    setMessage('')
-    try {
-      setPhase('busy')
-      const options = accountOptions()
-      await importAccount({
-        format: 'doubaowork-cookie-v1',
-        cookie,
-        name: name.trim() || t('accountTypeDoubaoworkCN'),
-        enabled: true,
-        provider: activeOption.provider,
-        region: activeOption.region,
-        max_inflight: options.max_inflight,
-        priority: options.priority,
-      })
-      setPhase('done')
-      setMessage(t('wizardAccountReady'))
-      onAdded()
-      window.setTimeout(finishAndClose, 900)
     } catch (error) {
       setPhase('idle')
       setMessage(error instanceof Error ? error.message : String(error))
@@ -649,7 +624,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
 
   const tabPending = (key: TabKey) => busy && tab === key
   const isZhipu = activeOption?.provider === 'zhipu'
-  const isDoubao = activeOption?.provider === 'doubaowork'
   const isCustom = activeOption?.provider === 'custom'
   const methodOptions = [
     activeOption?.descriptor.capabilities?.browser_login !== false
@@ -805,6 +779,13 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                           />
                           <Description className="text-caption leading-5 text-muted">{t('accountProxyUrlHint')}</Description>
                         </div>
+                        <AvailabilityScheduleFields
+                          value={schedule}
+                          onChange={setSchedule}
+                          t={t}
+                          disabled={settingsLocked}
+                          compact
+                        />
                       </div>
                     ) : null}
                   </div>
@@ -837,18 +818,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                           </FormRow>
                         </>
                       ) : null}
-                      {message ? (
-                        <p className="flex items-center gap-2 rounded-lg bg-surface-secondary px-3 py-2 text-caption">{isDone ? <CheckCircle size={14} className="shrink-0 text-success" /> : null}<span className={isDone ? 'font-medium text-foreground' : 'text-muted'}>{message}</span></p>
-                      ) : null}
-                    </div>
-                  ) : null}
-
-                  {isDoubao ? (
-                    <div className="mt-4 flex flex-col gap-4">
-                      <p className="rounded-lg bg-surface-secondary/45 px-3.5 py-3 text-caption leading-5 text-muted">{t('doubaoCookieLead')}</p>
-                      <FormRow label={t('doubaoCookieLabel')}>
-                        <TextArea className="min-h-28 font-mono text-caption leading-5" value={doubaoCookies} onChange={(event) => setDoubaoCookies(event.target.value)} placeholder={t('doubaoCookiePh')} aria-label={t('doubaoCookieLabel')} disabled={busy} />
-                      </FormRow>
                       {message ? (
                         <p className="flex items-center gap-2 rounded-lg bg-surface-secondary px-3 py-2 text-caption">{isDone ? <CheckCircle size={14} className="shrink-0 text-success" /> : null}<span className={isDone ? 'font-medium text-foreground' : 'text-muted'}>{message}</span></p>
                       ) : null}
@@ -892,7 +861,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                     </div>
                   ) : null}
 
-                  {isZhipu || isDoubao || isCustom ? null : (
+                  {isZhipu || isCustom ? null : (
                     <>
                   <FilterToggle
                     className="mt-3"
@@ -1041,27 +1010,22 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                   {isDone ? <><CheckCircle size={15} />{t('wizardAccountReady')}</> : <><Key size={15} />{t('zhipuCreate')}</>}
                 </Button>
               ) : null}
-              {step === 'login' && isDoubao ? (
-                <Button isPending={phase === 'busy'} onPress={() => void runDoubao()} isDisabled={isDone}>
-                  {isDone ? <><CheckCircle size={15} />{t('wizardAccountReady')}</> : <><Key size={15} />{t('doubaoImport')}</>}
-                </Button>
-              ) : null}
               {step === 'login' && isCustom ? (
                 <Button isPending={phase === 'busy'} onPress={() => void runCustom()} isDisabled={isDone}>
                   {isDone ? <><CheckCircle size={15} />{t('wizardAccountReady')}</> : <><Key size={15} />{t('customCreate')}</>}
                 </Button>
               ) : null}
-              {step === 'login' && !isZhipu && !isDoubao && !isCustom && tab === 'browser' ? (
+              {step === 'login' && !isZhipu && !isCustom && tab === 'browser' ? (
                 <Button isPending={tabPending('browser')} onPress={() => void runBrowser()} isDisabled={isDone}>
                   {isDone ? <><CheckCircle size={15} />{t('wizardAccountReady')}</> : <><ShieldCheck size={15} />{t('wizardStartBrowser')}</>}
                 </Button>
               ) : null}
-              {step === 'login' && !isZhipu && !isDoubao && !isCustom && tab === 'pat' ? (
+              {step === 'login' && !isZhipu && !isCustom && tab === 'pat' ? (
                 <Button isPending={tabPending('pat')} onPress={() => void runPat()} isDisabled={isDone}>
                   {isDone ? <><CheckCircle size={15} />{t('patDone')}</> : <><Key size={15} />{t('wizardCreateAndLogin')}</>}
                 </Button>
               ) : null}
-              {step === 'login' && !isZhipu && !isDoubao && !isCustom && tab === 'import' ? (
+              {step === 'login' && !isZhipu && !isCustom && tab === 'import' ? (
                 <Button isPending={tabPending('import')} onPress={() => void runImport()} isDisabled={isDone}>
                   {isDone ? <><CheckCircle size={15} />{t('accountImported')}</> : <><FileCode size={15} />{t('importCredential')}</>}
                 </Button>

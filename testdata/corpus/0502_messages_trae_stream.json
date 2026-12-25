@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "trae", "live": false, "body": {"model": "trae-m2", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-502"}], "stream": true}}

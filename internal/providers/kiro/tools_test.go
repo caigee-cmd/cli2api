@@ -294,6 +294,45 @@ func TestLongToolNameIsMappedBack(t *testing.T) {
 	}
 }
 
+func TestToolChoiceOmitInventsNothing(t *testing.T) {
+	req := translate.ChatRequest{
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		Tools:    json.RawMessage(`[{"type":"function","function":{"name":"Read","parameters":{"type":"object"}}}]`),
+	}
+	conv, err := buildConversation(req, Credential{}, "claude-sonnet-4.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: omit invents neither "auto" nor a required-tool directive.
+	if conv.ToolChoice != "" {
+		t.Fatalf("omit must not invent tool_choice: %q", conv.ToolChoice)
+	}
+	if strings.Contains(conv.Current.Text, "requires a tool call") || strings.Contains(conv.Current.Text, "requires the tool") {
+		t.Fatalf("omit must not invent a tool directive: %q", conv.Current.Text)
+	}
+	kind, name := openAIToolChoice(nil)
+	if kind != "" || name != "" {
+		t.Fatalf("openAIToolChoice(nil) = %q %q", kind, name)
+	}
+	kind, name = openAIToolChoice(json.RawMessage(`"nonsense"`))
+	if kind != "" || name != "" {
+		t.Fatalf("unknown text invents %q %q", kind, name)
+	}
+	kind, name = openAIToolChoice(json.RawMessage(`{"type":"any"}`))
+	if kind != "any" || name != "" {
+		t.Fatalf("type any = %q %q", kind, name)
+	}
+	// Pass-through: nameless forced choice must not invent a tool directive.
+	kind, name = openAIToolChoice(json.RawMessage(`{"type":"function","function":{"name":""}}`))
+	if kind != "" || name != "" {
+		t.Fatalf("nameless function invents %q %q", kind, name)
+	}
+	kind, name = openAIToolChoice(json.RawMessage(`{"type":"tool"}`))
+	if kind != "" || name != "" {
+		t.Fatalf("nameless tool invents %q %q", kind, name)
+	}
+}
+
 func TestToolChoiceNamesUndeclaredTool(t *testing.T) {
 	req := translate.ChatRequest{
 		Messages:   []translate.ChatMessage{{Role: "user", Content: "go"}},
@@ -553,5 +592,24 @@ func TestUniqueToolNameCutKeepsValidUTF8(t *testing.T) {
 	got := uniqueToolName(name, used)
 	if !utf8.ValidString(got) || len(got) > maxToolNameLen || !strings.HasSuffix(got, "2") {
 		t.Fatalf("unique name = %q (%d bytes)", got, len(got))
+	}
+}
+
+func TestToolsFromDropsEmptyToolName(t *testing.T) {
+	tools, err := toolsFrom(json.RawMessage(`[
+		{"type":"function","function":{"name":"","parameters":{"type":"object"}}},
+		{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}
+	]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tools) != 1 || tools[0].Name != "read" {
+		t.Fatalf("empty name must be dropped, got %+v", tools)
+	}
+	if got := kiroToolName(""); got != "" {
+		t.Fatalf("must not invent tool name: %q", got)
+	}
+	if got := uniqueToolName("", map[string]bool{}); got != "" {
+		t.Fatalf("must not invent unique tool name: %q", got)
 	}
 }

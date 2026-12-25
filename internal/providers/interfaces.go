@@ -21,6 +21,52 @@ var ErrOverageUnavailable = errors.New("overage switch unavailable")
 // implicit support.
 var ErrUnsupported = errors.New("provider capability unsupported")
 
+// UpstreamDialect names the wire the adapter speaks when sending chat.
+// Executor uses it with NativeEntries to decide native passthrough vs translate
+// vs proprietary rebuild (LiteLLM/NewAPI-style same-dialect prefer).
+type UpstreamDialect string
+
+const (
+	DialectOpenAIChat        UpstreamDialect = "openai_chat"
+	DialectAnthropicMessages UpstreamDialect = "anthropic_messages"
+	DialectOpenAIResponses   UpstreamDialect = "openai_responses"
+	DialectGeminiNative      UpstreamDialect = "gemini_native"
+	DialectCOSY              UpstreamDialect = "cosy"
+	DialectSolo              UpstreamDialect = "solo"
+	DialectPrivate           UpstreamDialect = "private"
+)
+
+// UpstreamRoute is one concrete upstream wire + model candidate resolved for
+// a single account attempt. Dynamic providers (Custom multi-protocol) return
+// an ordered candidate list; static adapters resolve to their Dialect().
+type UpstreamRoute struct {
+	Dialect UpstreamDialect
+	Model   string
+}
+
+// UpstreamRouteResolver is the optional per-attempt route resolver. It is
+// consulted for every selected account so a retry never reuses the previous
+// account's dialect or model mapping.
+type UpstreamRouteResolver interface {
+	ResolveUpstreamRoutes(
+		ctx context.Context,
+		accountID string,
+		region string,
+		model string,
+		clientProtocol string,
+	) ([]UpstreamRoute, error)
+}
+
+// NativeEntry is a public client protocol the adapter can relay without
+// rebuilding through ChatRequest.
+type NativeEntry string
+
+const (
+	NativeEntryChat      NativeEntry = "chat"
+	NativeEntryMessages  NativeEntry = "messages"
+	NativeEntryResponses NativeEntry = "responses"
+)
+
 // ErrFirstByteTimeout is returned by streaming chat adapters when the upstream
 // did not send the response head (headers + first byte) within the TTFB
 // deadline. The executor classifies it as upstream_unavailable with failover so
@@ -140,11 +186,12 @@ type ProviderChat interface {
 	ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, ResolvedChat, error)
 }
 
-// StreamFormatNames the SSE dialect a ProviderChat.ChatStream body speaks.
-// Empty means OpenAI chat-completions deltas (the shared internal contract);
-// "responses" means the upstream already emits OpenAI Responses events and the
-// /v1/responses endpoint can relay them without translation.
-const StreamFormatResponses = "responses"
+// StreamFormat names the SSE dialect a ProviderChat.ChatStream body speaks.
+// Empty means OpenAI chat-completions deltas (the shared internal contract).
+const (
+	StreamFormatResponses = "responses"
+	StreamFormatAnthropic = "anthropic"
+)
 
 // RequestOptions are the per-attempt execution decisions the executor makes
 // for one picked account. They travel explicitly, never through ctx, and are
@@ -153,9 +200,9 @@ type RequestOptions struct {
 	// Model is the upstream model id resolved for this account (its catalog
 	// spelling), not the public id the client sent.
 	Model string
-	// DropSystemPrompt removes caller system/developer prompts before send
-	// (account policy for upstreams with content screening).
-	DropSystemPrompt bool
+	// Dialect is the per-attempt upstream wire chosen by the route resolver.
+	// Empty keeps the adapter's static Dialect() behavior.
+	Dialect UpstreamDialect
 }
 
 // NativeChatStreamer is the optional native OpenAI chat-completions capability.
@@ -206,6 +253,17 @@ type NativeAnthropicStreamer interface {
 // from ChatOutcome. Adapters without it use ChatNonStream.
 type NativeAnthropicNonStreamer interface {
 	MessagesNonStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options RequestOptions) (json.RawMessage, ResolvedChat, error)
+}
+
+// AccountNativeGate lets a multi-protocol adapter narrow native passthrough to
+// the accounts whose credential actually speaks that wire. Adapter-level native
+// slots (NativeAnthropic, NativeResponses) describe the provider surface, while
+// adapters like custom pin one protocol per account and return ErrUnsupported
+// from the slot for accounts on another wire. Route hints ask the gate first so
+// an account on a different wire takes the translated chat path instead of a
+// native-only path that can only fail.
+type AccountNativeGate interface {
+	SupportsNativeEntry(ctx context.Context, accountID string, entry NativeEntry, model string) bool
 }
 
 // ModelCatalogProvider lists models an account can currently serve.
@@ -282,7 +340,11 @@ type QuotaInfo struct {
 	Unit                string
 	Exceeded            bool
 	FetchedAt           string
-	Windows             []QuotaWindow
+	// RemainingReported marks that the upstream explicitly supplied a
+	// remaining balance, including an explicit zero. False means remaining is
+	// unknown rather than zero.
+	RemainingReported bool
+	Windows           []QuotaWindow
 	// ProviderID identifies which adapter produced this info. Callers use it
 	// to gate provider-specific fields (e.g. package expiry) instead of
 	// trusting that every adapter populates them.
@@ -371,6 +433,24 @@ type AccountProber interface {
 	Quota(ctx context.Context, accountID string) (*QuotaInfo, error)
 }
 
+// AccountQuotaCapability is implemented by adapters that can prove whether a
+// provider has a real quota/balance surface. Adapters that omit it are treated
+// as quota-capable; a nil Quota response still means "unknown", never a fake
+// zero balance.
+type AccountQuotaCapability interface {
+	QuotaSupported() bool
+}
+
+func QuotaSupported(prober AccountProber) bool {
+	if prober == nil {
+		return false
+	}
+	if capability, ok := prober.(AccountQuotaCapability); ok {
+		return capability.QuotaSupported()
+	}
+	return true
+}
+
 // Error is the in-process adapter error the executor classifies for
 // cooldown and failover. Kind must be an accounts taxonomy value.
 type Error struct {
@@ -407,9 +487,28 @@ type Adapter struct {
 	CheckinStatus AccountCheckinStatusReader
 	StudentCredit AccountStudentCreditClaimer
 	Overage       AccountOverageController
+	// Worker is the optional seam for providers that spawn a per-account
+	// legacy child-process worker (Qoder native-v1 accounts). Nil for
+	// in-process providers.
+	Worker WorkerRuntime
 	// StreamFormat declares the SSE dialect ChatStream returns (see
 	// StreamFormat* constants). Empty means chat-completions deltas.
 	StreamFormat string
+	// LocalUsageEstimate marks an adapter whose OpenAI SSE usage frames may
+	// contain locally estimated counts. Frames that omit source stay sourceless
+	// instead of being labeled upstream; stated upstream counts should carry an
+	// explicit source.
+	LocalUsageEstimate bool
+	// UpstreamDialect is the wire this adapter speaks. Empty defaults to
+	// DialectPrivate (always rebuild via ChatRequest).
+	UpstreamDialect UpstreamDialect
+	// RouteResolver optionally resolves a concrete route per account attempt.
+	// Nil keeps static UpstreamDialect behavior.
+	RouteResolver UpstreamRouteResolver
+	// NativeEntries lists client entries this adapter can passthrough when the
+	// corresponding Native* slot is set. Empty means derive from which Native*
+	// fields are non-nil.
+	NativeEntries []NativeEntry
 	// NativeResponses is the optional native Responses capability. When set,
 	// /v1/responses requests routed to this adapter skip the chat form.
 	NativeResponses NativeResponsesStreamer
@@ -429,18 +528,101 @@ type Adapter struct {
 	// capability. When set, /v1/messages with stream=false returns the upstream
 	// Anthropic message JSON instead of rebuilding it from ChatOutcome.
 	NativeAnthropicNonStream NativeAnthropicNonStreamer
+	// Embeddings is the optional provider-neutral embeddings capability. A nil
+	// slot means the adapter does not support /v1/embeddings; callers must not
+	// infer support from Chat or from a model catalog entry.
+	Embeddings EmbeddingsProvider
+	// Gemini is the optional provider-neutral Gemini generateContent capability.
+	// A nil slot means the adapter does not support Gemini routes.
+	Gemini GeminiProvider
+	// DeclaredCapabilities is used only for unregistered adapters (tests or
+	// custom extensions). Registered adapters derive feature flags from their
+	// ProviderDescriptor; protocol bits are always constrained by real slots.
+	DeclaredCapabilities CapabilityMatrix
+}
+
+// Dialect returns the upstream wire, defaulting to private when unset.
+func (a Adapter) Dialect() UpstreamDialect {
+	if a.UpstreamDialect == "" {
+		return DialectPrivate
+	}
+	return a.UpstreamDialect
+}
+
+// DefaultStreamUsageSource is the source label for an OpenAI SSE usage frame
+// that carries token accounting but omits source. Locally estimating adapters
+// keep it empty so estimated counts retain their sourceless semantics.
+func (a Adapter) DefaultStreamUsageSource() string {
+	if a.LocalUsageEstimate {
+		return ""
+	}
+	return "upstream"
+}
+
+// AllowsNativeEntry reports whether this adapter may passthrough the given
+// client entry. When NativeEntries is empty, capability is inferred from the
+// Native* slots.
+func (a Adapter) AllowsNativeEntry(entry NativeEntry) bool {
+	if len(a.NativeEntries) > 0 {
+		for _, item := range a.NativeEntries {
+			if item == entry {
+				return true
+			}
+		}
+		return false
+	}
+	switch entry {
+	case NativeEntryChat:
+		return a.NativeChat != nil || a.NativeChatNonStream != nil
+	case NativeEntryMessages:
+		return a.NativeAnthropic != nil || a.NativeAnthropicNonStream != nil
+	case NativeEntryResponses:
+		return a.NativeResponses != nil
+	default:
+		return false
+	}
+}
+
+// PreferNativeChat is true when the client chat entry should use NativeChat
+// rather than ChatRequest rebuild: upstream is OpenAI chat and the adapter
+// declares chat passthrough.
+func (a Adapter) PreferNativeChat() bool {
+	return a.Dialect() == DialectOpenAIChat && a.AllowsNativeEntry(NativeEntryChat) && a.NativeChat != nil
+}
+
+// PreferNativeChatNonStream mirrors PreferNativeChat for stream=false.
+func (a Adapter) PreferNativeChatNonStream() bool {
+	return a.Dialect() == DialectOpenAIChat && a.AllowsNativeEntry(NativeEntryChat) && a.NativeChatNonStream != nil
+}
+
+// PreferNativeAnthropic is true when /v1/messages should use NativeAnthropic.
+func (a Adapter) PreferNativeAnthropic() bool {
+	return a.Dialect() == DialectAnthropicMessages && a.AllowsNativeEntry(NativeEntryMessages) &&
+		(a.NativeAnthropic != nil || a.NativeAnthropicNonStream != nil)
+}
+
+// PreferNativeResponses is true when /v1/responses should use NativeResponses.
+func (a Adapter) PreferNativeResponses() bool {
+	return a.Dialect() == DialectOpenAIResponses && a.AllowsNativeEntry(NativeEntryResponses) && a.NativeResponses != nil
+}
+
+// IsProprietaryRebuild is true when the upstream is not an OpenAI/Anthropic
+// public dialect and must rebuild from ChatRequest (COSY, Solo, private).
+func (a Adapter) IsProprietaryRebuild() bool {
+	switch a.Dialect() {
+	case DialectOpenAIChat, DialectAnthropicMessages, DialectOpenAIResponses:
+		return false
+	default:
+		return true
+	}
 }
 
 func (a Adapter) Supports(capability string) bool {
-	switch capability {
+	switch normalizeCapabilityName(capability) {
 	case "credential":
 		return a.Credential != nil
 	case "login":
 		return a.Login != nil
-	case "chat":
-		return a.Chat != nil
-	case "models":
-		return a.Models != nil
 	case "classifier":
 		return a.Classifier != nil
 	case "import_export":
@@ -465,6 +647,20 @@ func (a Adapter) Supports(capability string) bool {
 		return a.NativeAnthropic != nil
 	case "native_anthropic_non_stream":
 		return a.NativeAnthropicNonStream != nil
+	case "chat", "chat_completions", "chat_completion",
+		"messages", "message", "anthropic", "anthropic_messages",
+		"responses", "response", "openai_responses",
+		"embeddings", "embedding",
+		"gemini", "gemini_generate_content", "gemini_stream_generate_content",
+		"generate_content", "stream_generate_content",
+		"audio", "audio_input", "audio_output",
+		"video", "video_input", "video_output",
+		"stream", "streaming",
+		"models", "model", "model_catalog",
+		"tools", "tool", "reasoning", "reason",
+		"multimodal", "image", "images", "vision",
+		"usage", "token_usage":
+		return a.CapabilityMatrix().Supports(capability)
 	default:
 		return false
 	}

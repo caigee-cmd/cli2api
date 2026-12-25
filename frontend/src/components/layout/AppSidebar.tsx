@@ -9,6 +9,7 @@ import { pressScale } from '@/hooks/useGsapReveal'
 import { useI18n } from '@/hooks/useI18n'
 import { useOverview } from '@/hooks/useOverview'
 import { useCrossProviderPool } from '@/hooks/useCrossProviderPool'
+import { useLiveFrame } from '@/hooks/useLive'
 
 const nav = [
   { to: '/', key: 'navOverview', icon: Gauge, section: 'workspace', end: true },
@@ -130,7 +131,10 @@ function SidebarStatusSkeleton({ label }: { label: string }) {
  */
 function InFlightIndicator({ initial, collapsed }: { initial: number; collapsed: boolean }) {
   const { t } = useI18n()
-  const value = initial
+  // Reuse the shared live snapshot when the Overview page is polling; other
+  // pages keep the overview summary count without starting another request.
+  const live = useLiveFrame()
+  const value = live?.in_flight ?? initial
 
   const label = t('sidebarInFlight', { count: value })
   return (
@@ -153,7 +157,13 @@ function InFlightIndicator({ initial, collapsed }: { initial: number; collapsed:
 export function AppSidebar({ mobileOpen, onClose }: Props) {
   const { t } = useI18n()
   const { overview, loading } = useOverview()
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem(COLLAPSE_KEY) === '1')
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem(COLLAPSE_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
   const proxyOk = Boolean(overview?.proxy?.ok)
   const workerOk = Boolean(overview?.worker?.ok)
   const healthy = proxyOk && workerOk
@@ -164,7 +174,11 @@ export function AppSidebar({ mobileOpen, onClose }: Props) {
   function toggleCollapsed() {
     setCollapsed((current) => {
       const next = !current
-      localStorage.setItem(COLLAPSE_KEY, next ? '1' : '0')
+      try {
+        localStorage.setItem(COLLAPSE_KEY, next ? '1' : '0')
+      } catch {
+        /* storage disabled: keep the in-memory state */
+      }
       return next
     })
   }
@@ -202,7 +216,7 @@ export function AppSidebar({ mobileOpen, onClose }: Props) {
       {collapsed ? (
         <div className="flex justify-center">
         <Tooltip>
-          <Tooltip.Trigger>
+          <Tooltip.Trigger role="none" tabIndex={-1}>
             <Button isIconOnly size="sm" variant="ghost" aria-label={t('runtimeSnapshot')}>
               {showStatusSkeleton ? <SkeletonBlock className="size-2" /> : <span className="status-dot" data-state={healthy ? 'ok' : 'danger'} />}
             </Button>
@@ -221,7 +235,7 @@ export function AppSidebar({ mobileOpen, onClose }: Props) {
 
   return (
     <>
-      <aside className={`hidden h-dvh shrink-0 flex-col bg-surface-secondary text-foreground transition-[width] duration-300 ease-out md:flex ${collapsed ? 'w-[76px] px-2.5 py-5' : 'w-[260px] px-4 py-5'}`}>
+      <aside data-mobile-open={mobileOpen ? 'true' : 'false'} className={`hidden h-dvh shrink-0 flex-col bg-surface-secondary text-foreground transition-[width] duration-300 ease-out md:flex ${collapsed ? 'w-[76px] px-2.5 py-5' : 'w-[260px] px-4 py-5'}`}>
         <div className={`flex shrink-0 ${collapsed ? 'flex-col items-center gap-3' : 'h-12 items-center justify-between gap-2'}`}>
           <Brand compact={collapsed} />
           {toggle}
@@ -230,12 +244,14 @@ export function AppSidebar({ mobileOpen, onClose }: Props) {
         {footer}
       </aside>
       <Drawer isOpen={mobileOpen} onOpenChange={(open) => { if (!open) onClose() }}>
-        <Drawer.Content placement="left">
-          <Drawer.Dialog className="w-72 bg-surface-secondary px-4 py-5 text-foreground">
-            <div className="flex h-12 items-center justify-between"><Brand /><Button isIconOnly size="sm" variant="ghost" onPress={onClose} aria-label={t('close')}><X size={16} /></Button></div>
-            <Drawer.Body className="mt-5 px-0"><NavList collapsed={false} onNavigate={onClose} /></Drawer.Body>
-          </Drawer.Dialog>
-        </Drawer.Content>
+        <Drawer.Backdrop>
+          <Drawer.Content placement="left">
+            <Drawer.Dialog aria-label={t('menu')} className="w-72 bg-surface-secondary px-4 py-5 text-foreground">
+              <div className="flex h-12 items-center justify-between"><Brand /><Button isIconOnly size="sm" variant="ghost" onPress={onClose} aria-label={t('close')}><X size={16} /></Button></div>
+              <Drawer.Body className="mt-5 px-0"><NavList collapsed={false} onNavigate={onClose} /></Drawer.Body>
+            </Drawer.Dialog>
+          </Drawer.Content>
+        </Drawer.Backdrop>
       </Drawer>
     </>
   )

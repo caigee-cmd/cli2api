@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	corepolicy "github.com/caigee-cmd/cli2api/internal/core/policy"
 )
 
 // Credential is the canonical storage payload for provider=kimi.
@@ -122,14 +124,30 @@ func (c Credential) NeedsRefresh(now time.Time) bool {
 	return now.Add(refreshLead).Unix() >= c.ExpiresAt
 }
 
-// AuthHost returns the OAuth host the credential's tokens belong to.
+// AuthHost returns the OAuth host the credential's tokens belong to. A
+// poisoned override is ignored (empty) so callers fall back to CNOAuthHost.
 func (c Credential) AuthHost() string {
-	return normalizeHost(c.OAuthHost)
+	raw := normalizeHost(c.OAuthHost)
+	if raw == "" {
+		return ""
+	}
+	if err := validateEndpointURL(raw); err != nil {
+		return ""
+	}
+	return raw
 }
 
-// ChatBase returns the managed API base the credential's tokens belong to.
+// ChatBase returns the managed API base the credential's tokens belong to. A
+// poisoned override is ignored (empty) so apiBase falls back to CNBaseURL.
 func (c Credential) ChatBase() string {
-	return normalizeBase(c.BaseURL)
+	raw := normalizeBase(c.BaseURL)
+	if raw == "" {
+		return ""
+	}
+	if err := validateEndpointURL(raw); err != nil {
+		return ""
+	}
+	return raw
 }
 
 // DeviceIDOr returns the stored device identity, minting a placeholder when the
@@ -165,28 +183,43 @@ func ValidateCredential(payload []byte) error {
 	if !credential.Ready() {
 		return errNoAccessToken
 	}
-	return ValidateEndpoints(credential.AuthHost(), credential.ChatBase())
+	// Validate raw stored overrides (not AuthHost/ChatBase, which ignore poison).
+	return ValidateEndpoints(normalizeHost(credential.OAuthHost), normalizeBase(credential.BaseURL))
 }
 
-// ValidateEndpoints rejects non-https or malformed endpoint overrides. An empty
-// value means "use the China-region default".
+// ValidateEndpoints rejects non-https, malformed, or metadata/link-local
+// endpoint overrides. An empty value means "use the China-region default".
 func ValidateEndpoints(oauthHost, baseURL string) error {
 	for _, raw := range []string{oauthHost, baseURL} {
 		if raw == "" {
 			continue
 		}
-		parsed, err := url.Parse(raw)
-		if err != nil || parsed.Host == "" {
-			return fmt.Errorf("kimi endpoint must be an absolute URL")
-		}
-		if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-			return fmt.Errorf("kimi endpoint must not carry credentials, a query, or a fragment")
-		}
-		if !strings.EqualFold(parsed.Scheme, "https") && !acceptTestEndpoint {
-			return fmt.Errorf("kimi endpoint must be an https URL")
+		if err := validateEndpointURL(raw); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func validateEndpointURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("kimi endpoint must be an absolute URL")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("kimi endpoint must not carry credentials, a query, or a fragment")
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") && !acceptTestEndpoint {
+		return fmt.Errorf("kimi endpoint must be an https URL")
+	}
+	if acceptTestEndpoint && (parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost") {
+		return nil
+	}
+	return rejectOverrideHost(parsed.Hostname())
+}
+
+func rejectOverrideHost(host string) error {
+	return corepolicy.ValidatePublicHost(host, "kimi endpoint")
 }
 
 // acceptTestEndpoint lets package tests drive the adapter against an httptest

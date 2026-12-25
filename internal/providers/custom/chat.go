@@ -12,6 +12,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/providers/openaicompat"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -38,8 +39,14 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	if protocol != translate.UpstreamOpenAI {
 		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
 	}
-	raw, _ = translate.SanitizeOpenAIChatBody(raw)
-	return c.chatStreamBody(ctx, accountID, req, raw, options.Model)
+	// PrepareChatBody applies invent-omit strips; doChat still rewrites
+	// model/stream for the resolved upstream id.
+	prepared, err := openaicompat.PrepareChatBody(raw, "", true)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	prepared = openaicompat.PrepareLive(ctx, prepared)
+	return c.chatStreamBody(ctx, accountID, req, prepared, options.Model)
 }
 
 // ChatNonStreamRaw relays the client's original OpenAI chat body with
@@ -59,8 +66,12 @@ func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw jso
 	if protocol != translate.UpstreamOpenAI {
 		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
 	}
-	raw, _ = translate.SanitizeOpenAIChatBody(raw)
-	upstream, _, _, err := c.doChat(ctx, accountID, req, raw, options.Model, false)
+	prepared, err := openaicompat.PrepareChatBody(raw, "", false)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
+	prepared = openaicompat.PrepareLive(ctx, prepared)
+	upstream, _, _, err := c.doChat(ctx, accountID, req, prepared, options.Model, false)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -170,6 +181,15 @@ func (c *Client) chatStreamBody(ctx context.Context, accountID string, req trans
 		}
 		return normalized, providers.ResolvedChat{}, nil
 	}
+	// Anthropic client + Anthropic upstream: keep Messages SSE so gateway can
+	// native-relay. Other client entries convert once to OpenAI chat deltas.
+	if protocol == translate.UpstreamAnthropic && req.Protocol == translate.ClientProtocolAnthropic {
+		if upstream.Header == nil {
+			upstream.Header = http.Header{}
+		}
+		upstream.Header.Set(translate.HeaderStreamFormat, translate.StreamFormatAnthropic)
+		return upstream, providers.ResolvedChat{}, nil
+	}
 	pr, pw := io.Pipe()
 	go func() {
 		defer upstream.Body.Close()
@@ -237,7 +257,6 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		}
 		return providers.ChatOutcome{}, err
 	}
-	outcome.UsageSource = "upstream"
 	return outcome, nil
 }
 

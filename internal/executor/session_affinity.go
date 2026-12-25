@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -34,12 +35,16 @@ func sessionKeyFromContext(ctx context.Context) string {
 	return strings.TrimSpace(key)
 }
 
-func contentSessionKey(req translate.ChatRequest) string {
+func contentSessionKey(identity auth.Identity, req translate.ChatRequest) string {
 	seed := translate.ContentSessionSeed(req)
 	if seed == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte("content\x00" + seed))
+	namespace := "console"
+	if identity.Kind == auth.KindKey && identity.KeyID != "" {
+		namespace = "key:" + identity.KeyID
+	}
+	sum := sha256.Sum256([]byte(namespace + "\x00content\x00" + seed))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -47,7 +52,8 @@ func resolveSessionKey(ctx context.Context, req translate.ChatRequest) string {
 	if key := sessionKeyFromContext(ctx); key != "" {
 		return key
 	}
-	return contentSessionKey(req)
+	identity, _ := auth.IdentityFrom(ctx)
+	return contentSessionKey(identity, req)
 }
 
 type sessionBinding struct {
@@ -76,6 +82,7 @@ type SessionAffinity struct {
 	mu               sync.Mutex
 	ttl              time.Duration
 	capacity         int
+	now              func() time.Time
 	entries          map[string]*list.Element
 	lru              *list.List
 	hits             uint64
@@ -97,9 +104,17 @@ func NewSessionAffinity(ttl time.Duration, capacity int) *SessionAffinity {
 	return &SessionAffinity{
 		ttl:      ttl,
 		capacity: capacity,
+		now:      time.Now,
 		entries:  make(map[string]*list.Element, capacity),
 		lru:      list.New(),
 	}
+}
+
+func (a *SessionAffinity) currentTime() time.Time {
+	if a != nil && a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }
 
 func (a *SessionAffinity) Get(key string) (string, bool) {
@@ -119,7 +134,7 @@ func (a *SessionAffinity) Get(key string) (string, bool) {
 		return "", false
 	}
 	binding := element.Value.(sessionBinding)
-	if !binding.expiresAt.After(time.Now()) {
+	if !binding.expiresAt.After(a.currentTime()) {
 		a.remove(element)
 		a.misses++
 		a.lastMissReason = "expired"
@@ -146,11 +161,11 @@ func (a *SessionAffinity) Bind(key, accountID string) {
 		if previous.accountID != accountID {
 			a.rebindings++
 		}
-		element.Value = sessionBinding{key: key, accountID: accountID, expiresAt: time.Now().Add(a.ttl)}
+		element.Value = sessionBinding{key: key, accountID: accountID, expiresAt: a.currentTime().Add(a.ttl)}
 		a.lru.MoveToFront(element)
 		return
 	}
-	element := a.lru.PushFront(sessionBinding{key: key, accountID: accountID, expiresAt: time.Now().Add(a.ttl)})
+	element := a.lru.PushFront(sessionBinding{key: key, accountID: accountID, expiresAt: a.currentTime().Add(a.ttl)})
 	a.entries[key] = element
 	for a.lru.Len() > a.capacity {
 		a.remove(a.lru.Back())
@@ -163,7 +178,7 @@ func (a *SessionAffinity) RecordEscape(reason string) {
 	}
 	a.mu.Lock()
 	a.escapes++
-	a.lastEscapeAt = time.Now().UTC()
+	a.lastEscapeAt = a.currentTime().UTC()
 	a.lastEscapeReason = strings.TrimSpace(reason)
 	a.mu.Unlock()
 }

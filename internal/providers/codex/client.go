@@ -20,8 +20,8 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -60,14 +60,15 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	transports proxyutil.TransportCache
-
 	mu            sync.Mutex
 	pending       map[string]*loginPending
 	pendingStates map[string]string // oauth state → accountID
 	listener      net.Listener
 	refresh       map[string]*refreshCall
 	quotaCache    map[string]*providers.QuotaInfo
+	// streamIdleTimeout bounds silence while ChatNonStream collects the
+	// Responses stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 // refreshCall singleflights token refresh by account so concurrent requests
@@ -79,20 +80,16 @@ type refreshCall struct {
 	err  error
 }
 
-const catalogTimeout = 15 * time.Second
-
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 120 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		pending:       map[string]*loginPending{},
-		pendingStates: map[string]string{},
-		refresh:       map[string]*refreshCall{},
+		http: providers.NewHTTPClientWithRedirect(120*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		pending:           map[string]*loginPending{},
+		pendingStates:     map[string]string{},
+		refresh:           map[string]*refreshCall{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -139,15 +136,11 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) do(ctx context.Context, accountID, method, rawURL string, body []byte, setHeaders func(http.Header)) ([]byte, int, error) {
@@ -647,20 +640,120 @@ func (c *Client) refreshCredential(ctx context.Context, accountID string, stored
 	c.refresh[flightKey] = call
 	c.mu.Unlock()
 
-	refreshed, err := c.refreshTokens(ctx, accountID, stored, effective)
-	if err == nil {
-		if encoded, encErr := refreshed.Encode(); encErr == nil {
-			_ = c.store.SaveCredentialPayload(ctx, accountID, CredentialFormat, encoded)
-		}
-	} else {
-		_ = c.store.Observe(ctx, accountID, stored.AccountID, "login_required", err.Error(), accounts.KindAuth)
-	}
-	call.cred, call.err = refreshed, err
+	cred, err := c.leadRefreshCredential(ctx, accountID, stored, effective)
+	call.cred, call.err = cred, err
 	close(call.done)
 	c.mu.Lock()
 	delete(c.refresh, flightKey)
 	c.mu.Unlock()
-	return refreshed, err
+	return cred, err
+}
+
+// leadRefreshCredential is the singleflight leader path: reload before exchange
+// so a peer that already rotated this partition does not burn the refresh token,
+// merge the other partition on save so SIWC/Outer flights cannot clobber each
+// other, and only mark login_required on real auth denials.
+func (c *Client) leadRefreshCredential(ctx context.Context, accountID string, stored, effective Credential) (Credential, error) {
+	latest, err := c.loadStoredCredential(ctx, accountID)
+	if err != nil {
+		latest = stored
+	}
+	if partitionAlreadyRotated(latest, effective) {
+		return latest, nil
+	}
+	refreshed, err := c.refreshTokens(ctx, accountID, latest, effective)
+	if err != nil {
+		if isRefreshAuthDenial(err) {
+			_ = c.store.Observe(ctx, accountID, latest.AccountID, "login_required", err.Error(), accounts.KindAuth)
+		}
+		return latest, err
+	}
+	merged, err := c.mergeRefreshedCredential(ctx, accountID, refreshed, effective.refreshingOuter())
+	if err != nil {
+		return latest, err
+	}
+	return merged, nil
+}
+
+func (c *Client) loadStoredCredential(ctx context.Context, accountID string) (Credential, error) {
+	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
+	if err != nil {
+		return Credential{}, err
+	}
+	return DecodeCredential(payload)
+}
+
+// partitionAlreadyRotated reports that the store already moved past the
+// refresh/access pair the caller intended to exchange.
+func partitionAlreadyRotated(latest, effective Credential) bool {
+	if effective.refreshingOuter() {
+		if latest.Outer == nil {
+			return false
+		}
+		if effective.AccessToken != "" && latest.Outer.AccessToken != "" && latest.Outer.AccessToken != effective.AccessToken {
+			return true
+		}
+		if effective.RefreshToken != "" && latest.Outer.RefreshToken != "" && latest.Outer.RefreshToken != effective.RefreshToken {
+			return true
+		}
+		return false
+	}
+	if effective.AccessToken != "" && latest.AccessToken != "" && latest.AccessToken != effective.AccessToken {
+		return true
+	}
+	if effective.RefreshToken != "" && latest.RefreshToken != "" && latest.RefreshToken != effective.RefreshToken {
+		return true
+	}
+	return false
+}
+
+// mergeRefreshedCredential reloads before save so a concurrent SIWC/Outer flight
+// cannot overwrite the other partition's rotated tokens.
+func (c *Client) mergeRefreshedCredential(ctx context.Context, accountID string, refreshed Credential, outer bool) (Credential, error) {
+	current, err := c.loadStoredCredential(ctx, accountID)
+	if err != nil {
+		current = refreshed
+	}
+	var out Credential
+	if outer {
+		out = current
+		if refreshed.Outer != nil {
+			out.Outer = refreshed.Outer
+		}
+	} else {
+		out = refreshed
+		if current.UseSIWC || refreshed.UseSIWC {
+			out.UseSIWC = true
+			out.Outer = current.Outer
+		}
+	}
+	encoded, err := out.Encode()
+	if err != nil {
+		return current, fmt.Errorf("encode refreshed codex credential: %w", err)
+	}
+	if err := c.store.SaveCredentialPayload(ctx, accountID, CredentialFormat, encoded); err != nil {
+		return current, fmt.Errorf("persist refreshed codex credential: %w", err)
+	}
+	return out, nil
+}
+
+func isRefreshAuthDenial(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "refresh_token_reused"),
+		strings.Contains(msg, "invalid_grant"),
+		strings.Contains(msg, "login_required"),
+		strings.Contains(msg, "no refresh_token"),
+		strings.Contains(msg, "token refresh failed with status 400"),
+		strings.Contains(msg, "token refresh failed with status 401"),
+		strings.Contains(msg, "token refresh failed with status 403"):
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Client) refreshTokens(ctx context.Context, accountID string, stored, effective Credential) (Credential, error) {
@@ -741,24 +834,21 @@ func (c *Client) refreshTokens(ctx context.Context, accountID string, stored, ef
 // ---------------------------------------------------------------------------
 
 func (c *Client) chatRequest(ctx context.Context, credential Credential, req translate.ChatRequest, accountID string) (*http.Request, providers.ResolvedChat, error) {
-	body, resolved, err := buildBody(req, reasoningCaps(req.Model))
+	// prompt_cache_key / Session-Id: prefer the gateway conversation key so
+	// multi-turn Codex harness prefixes stay warm on one cache lane; fall back
+	// to a stable account-scoped id when the request has no conversation.
+	sessionID := sessionIDFor(ctx, accountID)
+	if credential.UsesChatGPT() {
+		sessionID = ""
+	}
+	body, resolved, err := buildBody(req, reasoningCaps(req.Model), sessionID)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	// A per-account prompt_cache_key keeps the upstream session cache warm and
-	// satisfies the codex backend's Session-Id expectation (CLIProxyAPI sends a
-	// session UUID; a stable account-scoped id is equivalent here because one
-	// account is one upstream identity).
-	sessionID := sessionIDFor(accountID)
 	if credential.UsesChatGPT() {
 		body = applyChatGPTBody(body)
-		sessionID = ""
-	} else if sessionID != "" {
-		var obj map[string]any
-		if json.Unmarshal(body, &obj) == nil {
-			obj["prompt_cache_key"] = sessionID
-			body, _ = json.Marshal(obj)
-		}
+	} else {
+		body = ensureCodexInstructions(body)
 	}
 	base := ChatBase
 	if credential.UsesChatGPT() {
@@ -776,11 +866,24 @@ func (c *Client) chatRequest(ctx context.Context, credential Credential, req tra
 	return httpReq, resolved, nil
 }
 
-// sessionIDFor derives a deterministic UUID-shaped session id from the account
-// id, matching the upstream's prompt_cache_key/Session-Id convention.
-func sessionIDFor(accountID string) string {
+// sessionIDFor derives a deterministic UUID-shaped session id for Codex
+// prompt_cache_key / Session-Id. Conversation-scoped when the gateway has a
+// sticky key; otherwise account-scoped so one-shot traffic still caches.
+func sessionIDFor(ctx context.Context, accountID string) string {
+	accountID = strings.TrimSpace(accountID)
+	if conv := strings.TrimSpace(providers.ConversationFromContext(ctx)); conv != "" {
+		sum := sha256.Sum256([]byte("cli2api:codex:" + accountID + "|" + conv))
+		return uuidFromSum(sum[:])
+	}
 	sum := sha256.Sum256([]byte("cli2api:codex:" + accountID))
-	hexSum := hex.EncodeToString(sum[:])
+	return uuidFromSum(sum[:])
+}
+
+func uuidFromSum(sum []byte) string {
+	if len(sum) < 16 {
+		sum = append(sum, make([]byte, 16-len(sum))...)
+	}
+	hexSum := hex.EncodeToString(sum[:16])
 	return fmt.Sprintf("%s-%s-%s-%s-%s", hexSum[0:8], hexSum[8:12], hexSum[12:16], hexSum[16:20], hexSum[20:32])
 }
 
@@ -808,6 +911,7 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
 	}
+	resp = providers.CollectedBody(resp, c.streamIdleTimeout)
 	outcome, err := aggregate(resp.Body, req.Model)
 	if err != nil {
 		return providers.ChatOutcome{}, err
@@ -951,6 +1055,8 @@ func (c *Client) Adapter() providers.Adapter {
 		ImportExport:    importer{},
 		Prober:          c,
 		StreamFormat:    providers.StreamFormatResponses,
+		UpstreamDialect: providers.DialectOpenAIResponses,
+		NativeEntries:   []providers.NativeEntry{providers.NativeEntryResponses},
 		NativeResponses: c,
 	}
 }

@@ -15,8 +15,9 @@ import { ProviderMark } from '@/components/ProviderMark'
 import { FilterSearchSelect } from '@/components/ui/FilterSearchSelect'
 import { PageAlert } from '@/components/ui/PageAlert'
 import { SkeletonBlock } from '@/components/ui/PageSkeletons'
-import type { DateRangeValue } from '@/components/ui/TimeRangePicker'
+import type { DateRangeValue } from '@/components/ui/timeRange'
 import { useI18n } from '@/hooks/useI18n'
+import { useMediaQuery } from '@/hooks/useMediaQuery'
 import { useApiKeyOptions } from '@/hooks/useApiKeyOptions'
 import { formatCompact, formatCredits, formatLatency, formatPercent } from '@/lib/format'
 import { logsHref } from '@/lib/logsLink'
@@ -107,6 +108,7 @@ export function UsagePage() {
   const [loading, setLoading] = useState(true)
   const [frameKey, setFrameKey] = useState('loading')
   const [shownDim, setShownDim] = useState<RequestStatsDim>('model')
+  const [shownRequestKey, setShownRequestKey] = useState('')
   const [shareActive, setShareActive] = useState<string | null>(null)
   const [providerBreakdown, setProviderBreakdown] = useState<{ modelLabel: string; rows: ProviderCreditRow[] } | null>(null)
   const [error, setError] = useState('')
@@ -116,6 +118,10 @@ export function UsagePage() {
   const [apiKeyFilter, setApiKeyFilter] = useState(() => new URLSearchParams(window.location.search).get('api_key') ?? '')
   const { options: apiKeyOptions } = useApiKeyOptions()
   const requestRef = useRef(0)
+  // Only one of the two row layouts is mounted: with the server cap at 500
+  // rows, keeping the desktop table and the mobile cards alive together made
+  // every hover on the share bar re-render 1000 rows.
+  const isDesktop = useMediaQuery('(min-width: 768px)')
 
   // The key filter lives in the URL so a refresh or a shared link keeps it.
   // Only api_key is mirrored; the window and dimension stay page state.
@@ -141,6 +147,7 @@ export function UsagePage() {
 
   const customFrom = customRange?.start?.toString() ?? ''
   const customTo = customRange?.end?.toString() ?? ''
+  const requestKey = [dim, statsWindow, customFrom, customTo, apiKeyFilter].join('\0')
   useEffect(() => {
     const query = statsQuery(statsWindow, customRange)
     if (!query) {
@@ -150,6 +157,8 @@ export function UsagePage() {
     const version = ++requestRef.current
     const nextKey = `${statsWindow}|${customFrom}|${customTo}`
     const nextDim = dim
+    const nextRequestKey = requestKey
+    setLoading(true)
     void fetchRequestStats({ ...query, dim: [dim], limit: USAGE_LIMIT, api_key: apiKeyFilter || undefined })
       .then((data) => {
         if (version !== requestRef.current) return
@@ -157,6 +166,7 @@ export function UsagePage() {
         setError('')
         setFrameKey(nextKey)
         setShownDim(nextDim)
+        setShownRequestKey(nextRequestKey)
       })
       .catch((err) => {
         if (version !== requestRef.current) return
@@ -166,7 +176,7 @@ export function UsagePage() {
       .finally(() => { if (version === requestRef.current) setLoading(false) })
     // customRange is tracked through its string form.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dim, statsWindow, customFrom, customTo, apiKeyFilter])
+  }, [dim, statsWindow, customFrom, customTo, apiKeyFilter, requestKey])
 
   const rows = useMemo(() => {
     const names = new Map(accounts.map((account) => [account.id, account.name || account.id]))
@@ -197,6 +207,10 @@ export function UsagePage() {
 
   const totals = stats?.totals
   const tokens = stats?.tokens
+  // A selection change renders once before the effect sets `loading`; treat
+  // stats from a different dim/window/key as pending so old rows never flash
+  // under the new selection (and dim=model responses lack the other lists).
+  const pending = loading || (stats !== null && shownRequestKey !== requestKey)
 
   /**
    * Drill-down from a usage row to the logs list for the same window. The
@@ -227,7 +241,7 @@ export function UsagePage() {
           onChange={setStatsWindow}
           custom={customRange}
           onCustomChange={setCustomRange}
-          onBusy={() => { if (!stats) setLoading(true) }}
+          onBusy={() => setLoading(true)}
           t={t}
         />
       </section>
@@ -246,9 +260,9 @@ export function UsagePage() {
           <Card key={item.label} className="gap-0 p-4">
             <div className="text-body text-muted">{item.label}</div>
             <div className="tabular mt-1.5 text-section font-semibold">
-              {!stats ? <SkeletonBlock className="h-5 w-16" /> : item.roll ? <CountUp value={item.roll.value} kind={item.roll.kind} /> : item.text}
+              {!stats || pending ? <SkeletonBlock className="h-5 w-16" /> : item.roll ? <CountUp value={item.roll.value} kind={item.roll.kind} /> : item.text}
             </div>
-            <div className="mono mt-1 truncate text-caption text-muted">{!stats ? <SkeletonBlock className="h-3 w-24" /> : item.detail || '\u00a0'}</div>
+            <div className="mono mt-1 truncate text-caption text-muted">{!stats || pending ? <SkeletonBlock className="h-3 w-24" /> : item.detail || '\u00a0'}</div>
           </Card>
         ))}
       </section>
@@ -259,15 +273,15 @@ export function UsagePage() {
           <Tabs selectedKey={dim} onSelectionChange={(key) => setDim(String(key) as RequestStatsDim)}>
             <Tabs.ListContainer className="w-fit">
               <Tabs.List aria-label={t('usageTitle')}>
-                <Tab id="model" className="gap-1.5 whitespace-nowrap"><Tabs.Indicator className="transition-none" /><Cube size={14} />{t('usageByModel')}</Tab>
-                <Tab id="account" className="gap-1.5 whitespace-nowrap"><Tabs.Indicator className="transition-none" /><UsersThree size={14} />{t('usageByAccount')}</Tab>
-                <Tab id="provider" className="gap-1.5 whitespace-nowrap"><Tabs.Indicator className="transition-none" /><Stack size={14} />{t('usageByProvider')}</Tab>
+                <Tab id="model" className="gap-1.5 whitespace-nowrap"><Cube size={14} />{t('usageByModel')}</Tab>
+                <Tab id="account" className="gap-1.5 whitespace-nowrap"><UsersThree size={14} />{t('usageByAccount')}</Tab>
+                <Tab id="provider" className="gap-1.5 whitespace-nowrap"><Stack size={14} />{t('usageByProvider')}</Tab>
               </Tabs.List>
             </Tabs.ListContainer>
           </Tabs>
-          <span className="mono text-caption text-muted">{!stats ? '' : t('usageRowCount', { count: rows.length })}</span>
+          <span className="mono text-caption text-muted">{!stats || pending ? '' : t('usageRowCount', { count: rows.length })}</span>
         </div>
-        {rows.some((row) => row.count > 0) ? (
+        {!pending && rows.some((row) => row.count > 0) ? (
           <div className="border-b border-separator">
             <BlurCrossfade id={shownDim}>
               <UsageShare
@@ -284,7 +298,7 @@ export function UsagePage() {
             </BlurCrossfade>
           </div>
         ) : null}
-        {loading && !stats ? (
+        {pending ? (
           <>
             <div className="divide-y divide-separator md:hidden" aria-busy="true">
               {Array.from({ length: 4 }, (_, index) => (
@@ -315,7 +329,7 @@ export function UsagePage() {
           <div className="flex items-center gap-2 px-5 py-10 text-body text-muted"><ChartBar size={16} />{t('usageEmpty')}</div>
         ) : (
           <>
-            <div className="divide-y divide-separator md:hidden">
+            {isDesktop ? null : <div className="divide-y divide-separator md:hidden">
               {rows.map((row) => {
                 const clickable = Boolean(row.filter && stats)
                 const creditNeedsBreakdown = dim === 'model' && (row.providerCredits?.length ?? 0) > 1
@@ -376,8 +390,8 @@ export function UsagePage() {
                   </article>
                 )
               })}
-            </div>
-            <Table className="usage-table hidden md:block">
+            </div>}
+            {isDesktop ? <Table className="usage-table hidden md:block">
               <Table.ScrollContainer className="min-w-0 overflow-x-auto">
                 <Table.Content
                   aria-label={t('usageTitle')}
@@ -446,7 +460,7 @@ export function UsagePage() {
                   </Table.Body>
                 </Table.Content>
               </Table.ScrollContainer>
-            </Table>
+            </Table> : null}
           </>
         )}
       </Card>
@@ -481,11 +495,9 @@ export function UsagePage() {
         <Tabs.ListContainer className="w-fit">
           <Tabs.List aria-label={t('usageTitle')}>
             <Tab id="stats" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               {t('usageStatsTab')}
             </Tab>
             <Tab id="cost" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               {t('usageCostTab')}
             </Tab>
           </Tabs.List>

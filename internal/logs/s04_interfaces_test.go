@@ -2,6 +2,7 @@ package logs
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,4 +38,40 @@ func TestRequestRecorderStoreRequiresQuerySurface(t *testing.T) {
 	if recorder.Store() != nil {
 		t.Fatal("persist-only recorder should not advertise RequestQuery")
 	}
+}
+
+type collectingPersister struct {
+	persistOnly
+	mu       sync.Mutex
+	release  chan struct{}
+	starts   int
+	finishes int
+}
+
+func (p *collectingPersister) InsertRequestLog(_ context.Context, log accounts.RequestLog) error {
+	<-p.release
+	p.mu.Lock()
+	p.starts++
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *collectingPersister) UpdateRequestLog(_ context.Context, log accounts.RequestLog) error {
+	<-p.release
+	p.mu.Lock()
+	p.finishes++
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *collectingPersister) startCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.starts
+}
+
+func (p *collectingPersister) finishCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.finishes
 }

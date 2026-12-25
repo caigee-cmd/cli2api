@@ -51,7 +51,7 @@ export function HoldToConfirm({
 
   return (
     <Tooltip delay={300}>
-      <Tooltip.Trigger>
+      <Tooltip.Trigger role="none" tabIndex={-1}>
         <Button
           isIconOnly
           size="sm"

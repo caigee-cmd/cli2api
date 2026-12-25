@@ -232,19 +232,36 @@ func TestRewriteOpenAIChatBodyRepairsIncompleteRound(t *testing.T) {
 		t.Fatal(err)
 	}
 	messages, _ := body["messages"].([]any)
+	toolIDs := map[string]string{}
+	sawCalls := false
 	for _, item := range messages {
 		message, _ := item.(map[string]any)
-		if message["role"] == "tool" {
-			t.Fatalf("incomplete round kept tool role: %s", out)
-		}
-		if message["role"] == "assistant" {
-			if calls, ok := message["tool_calls"].([]any); ok && len(calls) > 0 {
-				t.Fatalf("incomplete round kept tool_calls: %s", out)
+		switch message["role"] {
+		case "assistant":
+			calls, _ := message["tool_calls"].([]any)
+			if len(calls) != 2 {
+				t.Fatalf("incomplete round must keep tool_calls: %s", out)
+			}
+			sawCalls = true
+		case "tool":
+			id, _ := message["tool_call_id"].(string)
+			content, _ := message["content"].(string)
+			toolIDs[id] = content
+		case "user":
+			content, _ := message["content"].(string)
+			if strings.Contains(content, "[tool result") {
+				t.Fatalf("incomplete round must not flatten to user prose: %s", out)
 			}
 		}
 	}
-	if !strings.Contains(string(out), "first") {
-		t.Fatalf("tool output lost: %s", out)
+	if !sawCalls {
+		t.Fatalf("assistant tool_calls missing: %s", out)
+	}
+	if toolIDs["t1"] != "first" {
+		t.Fatalf("existing tool output lost: %v in %s", toolIDs, out)
+	}
+	if _, ok := toolIDs["t2"]; !ok {
+		t.Fatalf("missing tool result was not stubbed: %v in %s", toolIDs, out)
 	}
 }
 
@@ -287,6 +304,28 @@ func TestRewriteJSONModelPreservesUnknownMembers(t *testing.T) {
 		if _, ok := object[key]; !ok {
 			t.Fatalf("rewrite dropped %q: %s", key, out)
 		}
+	}
+}
+
+func TestRewriteJSONModelSkipsRemarshalWhenUnchanged(t *testing.T) {
+	raw := []byte(`{"id":"chatcmpl_1","model":"public-model","choices":[{"message":{"content":"hi"}}]}`)
+	out, err := RewriteJSONModel(raw, "public-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != string(raw) {
+		t.Fatalf("matching model must keep original bytes, got %s", out)
+	}
+}
+
+func TestRewriteOpenAIChatBodySkipsRemarshalWhenUnchanged(t *testing.T) {
+	raw := []byte(`{"model":"upstream","stream":true,"messages":[{"role":"user","content":"hi"}],"x_keep":1}`)
+	out, err := RewriteOpenAIChatBody(raw, "upstream", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != string(raw) {
+		t.Fatalf("no-op rewrite must keep original bytes, got %s", out)
 	}
 }
 

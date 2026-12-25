@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "command", "live": false, "body": {"model": "command-m6", "messages": [{"role": "user", "content": "hi-699"}], "stream": false}}

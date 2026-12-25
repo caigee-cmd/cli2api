@@ -23,6 +23,7 @@ $ServiceName = "qoder-api-proxy"
 $ImageRepository = "ghcr.io/caigee-cmd/cli2api"
 $ListenAddress = "127.0.0.1:3011"
 $GitHubRepository = "caigee-cmd/cli2api"
+$UpdateSource = "upstream"
 
 function Require-Command {
     param([string]$Name)
@@ -43,6 +44,78 @@ function Read-EnvValue {
         return ""
     }
     return ($Match -replace "^$([Regex]::Escape($Key))=", "").Trim()
+}
+
+function Apply-RepositorySource {
+    $Source = $env:CLI2API_UPDATE_SOURCE
+    if ([string]::IsNullOrWhiteSpace($Source)) {
+        $Source = Read-EnvValue $EnvFile "CLI2API_UPDATE_SOURCE"
+    }
+    if ([string]::IsNullOrWhiteSpace($Source)) {
+        $Source = "upstream"
+    }
+    switch ($Source.ToLowerInvariant()) {
+        "upstream" {
+            $DefaultImage = "ghcr.io/caigee-cmd/cli2api"
+            $DefaultGitHub = "caigee-cmd/cli2api"
+        }
+        "fork" {
+            $DefaultImage = "ghcr.io/guyu233/cli2api"
+            $DefaultGitHub = "guyu233/cli2api"
+        }
+        "guyu" {
+            $Source = "fork"
+            $DefaultImage = "ghcr.io/guyu233/cli2api"
+            $DefaultGitHub = "guyu233/cli2api"
+        }
+        default {
+            throw "CLI2API_UPDATE_SOURCE must be upstream or fork, got '$Source'."
+        }
+    }
+    $ImageOverride = $env:CLI2API_IMAGE_REPOSITORY
+    if ([string]::IsNullOrWhiteSpace($ImageOverride)) {
+        $ImageOverride = Read-EnvValue $EnvFile "CLI2API_IMAGE_REPOSITORY"
+    }
+    $GitHubOverride = $env:CLI2API_GITHUB_REPOSITORY
+    if ([string]::IsNullOrWhiteSpace($GitHubOverride)) {
+        $GitHubOverride = Read-EnvValue $EnvFile "CLI2API_GITHUB_REPOSITORY"
+    }
+    $ResolvedImage = if ([string]::IsNullOrWhiteSpace($ImageOverride)) { $DefaultImage } else { $ImageOverride }
+    Set-Variable -Scope Script -Name ImageRepository -Value $ResolvedImage
+    Set-Variable -Scope Script -Name GitHubRepository -Value $(if ([string]::IsNullOrWhiteSpace($GitHubOverride)) { $DefaultGitHub } else { $GitHubOverride })
+    Set-Variable -Scope Script -Name UpdateSource -Value $Source
+    # Persist the selected repository before the first Compose recreation.
+    if ([string]::IsNullOrWhiteSpace((Read-EnvValue $EnvFile "CLI2API_IMAGE"))) {
+        Set-EnvValue $EnvFile "CLI2API_IMAGE" "$ResolvedImage`:latest"
+    }
+}
+
+function Ensure-MasterKey {
+    $KeyPath = $env:CLI2API_MASTER_KEY_HOST_PATH
+    if ([string]::IsNullOrWhiteSpace($KeyPath)) { $KeyPath = Read-EnvValue $EnvFile "CLI2API_MASTER_KEY_HOST_PATH" }
+    if ([string]::IsNullOrWhiteSpace($KeyPath)) {
+        $KeyPath = Join-Path $env:USERPROFILE ".cli2api\master.key"
+    }
+    $KeyId = $env:CLI2API_MASTER_KEY_ID
+    if ([string]::IsNullOrWhiteSpace($KeyId)) { $KeyId = Read-EnvValue $EnvFile "CLI2API_MASTER_KEY_ID" }
+    if ([string]::IsNullOrWhiteSpace($KeyId)) { $KeyId = "active" }
+    $KeyFile = $env:CLI2API_MASTER_KEY_FILE
+    if ([string]::IsNullOrWhiteSpace($KeyFile)) { $KeyFile = Read-EnvValue $EnvFile "CLI2API_MASTER_KEY_FILE" }
+    if ([string]::IsNullOrWhiteSpace($KeyFile)) {
+        $KeyFile = "/run/secrets/cli2api_master_key"
+        Set-EnvValue $EnvFile "CLI2API_MASTER_KEY_FILE" $KeyFile
+    }
+    if (-not (Test-Path $KeyPath)) {
+        $KeyDir = Split-Path -Parent $KeyPath
+        New-Item -ItemType Directory -Force -Path $KeyDir | Out-Null
+        $Bytes = New-Object byte[] 32
+        $Rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $Rng.GetBytes($Bytes) } finally { $Rng.Dispose() }
+        [System.IO.File]::WriteAllText($KeyPath, [Convert]::ToHexString($Bytes), (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "Created a new 32-byte master key at $KeyPath. Back it up securely; losing it makes stored credentials unrecoverable."
+    }
+    Set-EnvValue $EnvFile "CLI2API_MASTER_KEY_HOST_PATH" $KeyPath
+    Set-EnvValue $EnvFile "CLI2API_MASTER_KEY_ID" $KeyId
 }
 
 function Set-EnvValue {
@@ -185,6 +258,20 @@ function Install-ReleasedUpdater {
     }
 }
 
+function Test-UpdaterSupportsFixedVersionRefresh {
+    param([string]$Token)
+    & docker container inspect $ContainerName *> $null
+    if ($LASTEXITCODE -ne 0) {
+        return $false
+    }
+    $Status = & docker exec $ContainerName curl --silent --fail `
+        -H "Authorization: Bearer $Token" `
+        "http://host.docker.internal:3011/v1/status" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return $false
+    }
+    return (($Status -join "`n") -match '"same_version_refresh"\s*:\s*true')
+}
 $DockerCommand = Require-Command "docker"
 [void](Require-Command "Register-ScheduledTask")
 [void](Require-Command "New-ScheduledTaskAction")
@@ -198,9 +285,29 @@ if ($LASTEXITCODE -ne 0) {
     throw "Start Docker Desktop before installing the managed updater."
 }
 
+if (Test-Path $EnvFile) {
+    $ExistingToken = Read-EnvValue $EnvFile "UPDATE_AGENT_TOKEN"
+    $ExistingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($ExistingTask -and [string]$ExistingTask.State -eq "Running" -and
+        -not [string]::IsNullOrWhiteSpace($ExistingToken)) {
+        & docker exec $ContainerName curl --silent --fail `
+            -H "Authorization: Bearer $ExistingToken" `
+            "http://host.docker.internal:3011/health" *> $null
+        if ($LASTEXITCODE -eq 0) {
+            if (Test-UpdaterSupportsFixedVersionRefresh $ExistingToken) {
+                Write-Host "Managed updater is already installed and supports fixed-version refresh."
+                return
+            }
+            Write-Host "Managed updater binary lacks fixed-version refresh support; refreshing it."
+        }
+    }
+}
+
 if (-not (Test-Path $EnvFile)) {
     Copy-Item $EnvExample $EnvFile
 }
+Ensure-MasterKey
+Apply-RepositorySource
 New-Item -ItemType Directory -Force -Path $InstallDir, $SocketPlaceholder | Out-Null
 
 $Token = Read-EnvValue $EnvFile "UPDATE_AGENT_TOKEN"
@@ -226,6 +333,15 @@ if (-not (Install-ReleasedUpdater $CandidateBinary)) {
     } finally {
         Pop-Location
     }
+}
+
+$PreflightOutput = & $CandidateBinary --preflight `
+    --compose-file $ComposeFile `
+    --env-file $EnvFile `
+    --container $ContainerName `
+    --listen $ListenAddress 2>&1
+if ($LASTEXITCODE -ne 0) {
+    throw "Host safety preflight failed:`n$($PreflightOutput -join [Environment]::NewLine)"
 }
 
 $ExistingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -273,7 +389,9 @@ Set-StrictMode -Version Latest
     "--service", "$ServiceName",
     "--container", "$ContainerName",
     "--image-repository", "$ImageRepository",
-    "--health-url", "http://127.0.0.1:3010/health"
+    "--github-repository", "$GitHubRepository",
+    "--source", "$UpdateSource",
+    "--readiness-url", "http://127.0.0.1:3010/ready"
 )
 & "$Binary" `$UpdaterArguments 1>> "$StdoutLog" 2>> "$StderrLog"
 exit `$LASTEXITCODE
@@ -322,5 +440,31 @@ if ($ContainerExists) {
 }
 
 Write-Host "Managed updater installed as the current-user scheduled task '$TaskName'."
-Write-Host "Recreate qoder-api-proxy once so it can use the updater channel:"
-Write-Host "docker compose --env-file `"$EnvFile`" -f `"$ComposeFile`" up -d --force-recreate qoder-api-proxy"
+if (-not (Invoke-Compose up -d --force-recreate $ServiceName)) {
+    throw "Failed to recreate CLI2API with the managed updater configuration."
+}
+
+$ApplicationReady = $false
+for ($Attempt = 0; $Attempt -lt 60; $Attempt++) {
+    try {
+        $Health = Invoke-RestMethod -Uri "http://127.0.0.1:3010/health" -TimeoutSec 2
+        if ($Health.ok) {
+            $ApplicationReady = $true
+            break
+        }
+    } catch {
+    }
+    Start-Sleep -Seconds 1
+}
+if (-not $ApplicationReady) {
+    throw "CLI2API did not become healthy after updater setup."
+}
+
+& docker exec $ContainerName curl --silent --fail `
+    -H "Authorization: Bearer $Token" `
+    "http://host.docker.internal:3011/health" *> $null
+if ($LASTEXITCODE -ne 0) {
+    throw "CLI2API cannot reach the managed updater from its container."
+}
+
+Write-Host "Managed updater is installed and verified."

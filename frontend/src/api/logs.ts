@@ -10,7 +10,9 @@ export type RequestAttempt = {
   status: string
   http_status?: number | null
   error_kind?: string
+  error_code?: string
   error_message?: string
+  route_model?: string
   latency_ms?: number | null
   prompt_tokens?: number | null
   completion_tokens?: number | null
@@ -64,6 +66,8 @@ export type RequestLog = {
   credits?: number | null
   latency_ms?: number | null
   ttfb_ms?: number | null
+  parse_ms?: number | null
+  upstream_start_ms?: number | null
   error_kind?: string
   error_code?: string
   error_message?: string
@@ -124,6 +128,15 @@ export type RequestStatsLatency = {
   ttfb_avg_ms?: number | null
 }
 
+export type RequestStatsGateway = {
+  parse_avg_ms?: number | null
+  parse_p50_ms?: number | null
+  parse_p95_ms?: number | null
+  upstream_start_avg_ms?: number | null
+  upstream_start_p50_ms?: number | null
+  upstream_start_p95_ms?: number | null
+}
+
 export type RequestStatsTokens = {
   prompt: number
   completion: number
@@ -169,6 +182,7 @@ export type RequestStats = {
   window: RequestStatsWindow
   totals: RequestStatsTotals
   latency: RequestStatsLatency
+  gateway: RequestStatsGateway
   tokens: RequestStatsTokens
   status: RequestStatsBucket[]
   errors: RequestStatsBucket[]

@@ -30,6 +30,7 @@ const catalogTTL = 30 * time.Minute
 // ParseCatalogJSON maps the upstream model list onto ModelInfo. Public and
 // native ids stay equal; the control plane adds the custom/ route prefix.
 func ParseCatalogJSON(raw []byte) ([]providers.ModelInfo, error) {
+	raw = providers.NormalizeJSONBody(raw)
 	var entries []CatalogEntry
 	var envelope catalogEnvelope
 	if err := json.Unmarshal(raw, &envelope); err == nil && len(envelope.Data) > 0 {
@@ -37,6 +38,13 @@ func ParseCatalogJSON(raw []byte) ([]providers.ModelInfo, error) {
 	} else {
 		var bare []CatalogEntry
 		if err := json.Unmarshal(raw, &bare); err != nil {
+			// Many OpenAI-compatible relays return a structured error object
+			// instead of a catalog. Preserve its code/message as a typed
+			// provider error so the runtime reports the real outage and the
+			// executor can fail over instead of treating it as malformed JSON.
+			if code, message := errorFields(string(raw)); code != "" || message != "" {
+				return nil, newProviderError(http.StatusServiceUnavailable, string(raw))
+			}
 			return nil, fmt.Errorf("custom catalog: %w", err)
 		}
 		entries = bare
@@ -132,6 +140,7 @@ func (c *Client) fetchCatalog(ctx context.Context, accountID string, credential 
 	if err != nil {
 		return nil, err
 	}
+	body = providers.NormalizeJSONBody(body)
 	if resp.StatusCode >= 300 {
 		return nil, newProviderError(resp.StatusCode, string(body))
 	}

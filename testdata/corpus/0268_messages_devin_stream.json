@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "devin", "live": false, "body": {"model": "devin-m3", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-268"}], "stream": true}}

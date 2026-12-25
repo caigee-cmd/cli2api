@@ -37,7 +37,8 @@ func (credentialCodec) PrepareImport(payload []byte) (providers.CredentialImport
 	if !credential.Ready() {
 		return providers.CredentialImport{}, errNoAccessToken
 	}
-	if err := ValidateEndpoints(credential.AuthHost(), credential.ChatBase()); err != nil {
+	// Validate raw stored overrides (not AuthHost/ChatBase, which ignore poison).
+	if err := ValidateEndpoints(normalizeHost(credential.OAuthHost), normalizeBase(credential.BaseURL)); err != nil {
 		return providers.CredentialImport{}, err
 	}
 	if credential.DeviceID == "" {

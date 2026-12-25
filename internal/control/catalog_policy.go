@@ -288,22 +288,22 @@ func ProviderModelEntry(model providers.ModelInfo, provider string) map[string]a
 // AccountModelAllow is one account's contribution to the public model list.
 // A restricted account contributes only EnabledModels; an unrestricted one
 // contributes every model of its provider and region. Enabled IDs are the
-// canonical form stored by NormalizeAccountRouting.
+// canonical form stored by NormalizeEnabledModels.
 type AccountModelAllow struct {
 	AccountID        string
 	Provider         string
 	Region           string
 	ModelsRestricted bool
 	EnabledModels    []string
-	// Models is the last successful account catalog snapshot. Nil means
+	// Catalog is the rich L0 upstream snapshot. When non-nil, display
+	// projections prefer it over reconstructing entries from Models.
+	Catalog []providers.ModelInfo
+	// CatalogClientVersion is the client identity that produced Catalog.
+	CatalogClientVersion string
+	// Models is the routing ID slice derived from Catalog. Nil means
 	// unknown (fail open); a non-nil empty slice means a known empty catalog.
 	Models   []string
 	ModelsAt time.Time
-	// Aliases maps a client-facing canonical name onto the canonical catalog
-	// model this account rewrites it to. A configured alias stays on the public
-	// list even when its target is absent from the available-model selection;
-	// the selection still gates a direct request for that target.
-	Aliases map[string]string
 	// ProvenModels are models this account has actually served. They stay
 	// discoverable when the provider's next catalog snapshot is incomplete.
 	ProvenModels []string
@@ -317,10 +317,9 @@ type AccountModelAllow struct {
 // An empty account list keeps the catalog unchanged: tests and a pool that has
 // not reported routing yet must not blank /v1/models. A model stays listed when
 // any granted account can serve it — either because that account is
-// unrestricted, because the model is in its enabled set, or because the name
-// is an alias the account configured. Region-qualified entries ("workbuddy-cn/…") only consult
-// accounts of that region; a merged entry stays when any of its regions has a
-// serving account.
+// unrestricted or because the model is in its enabled set. Region-qualified
+// entries ("workbuddy-cn/…") only consult accounts of that region; a merged
+// entry stays when any of its regions has a serving account.
 func ModelServedByAccounts(entry map[string]any, identity auth.Identity, pool []AccountModelAllow) bool {
 	if len(pool) == 0 {
 		return true
@@ -430,91 +429,17 @@ func EnsureProvenModels(models []map[string]any, pool []AccountModelAllow) []map
 	return out
 }
 
-// ExpandModelAliases appends one public entry for every account alias whose
-// target is present in the current catalog. Routing already rewrites an alias
-// per account; without this entry a client only discovers the alias by
-// guessing its name. Existing ids win, so an alias never shadows a real model.
-func ExpandModelAliases(models []map[string]any, pool []AccountModelAllow) []map[string]any {
-	if len(models) == 0 || len(pool) == 0 {
-		return models
-	}
-	byTarget := make(map[string]map[string]any, len(models)*2)
-	existing := make(map[string]bool, len(models))
-	for _, model := range models {
-		id, _ := model["id"].(string)
-		key := modelAllowKey(id)
-		if key == "" {
-			continue
-		}
-		existing[key] = true
-		provider := modelEntryProvider(model)
-		if provider != "" {
-			byTarget[provider+"@"+key] = model
-		}
-		if _, ok := byTarget["@"+key]; !ok {
-			byTarget["@"+key] = model
-		}
-	}
-	extra := make([]map[string]any, 0)
-	seen := make(map[string]bool)
-	for _, account := range pool {
-		provider := accounts.NormalizeProviderFamily(account.Provider)
-		if provider == "" {
-			continue
-		}
-		for alias, target := range account.Aliases {
-			aliasKey := modelAllowKey(alias)
-			targetKey := modelAllowKey(target)
-			if aliasKey == "" || aliasKey == "auto" || targetKey == "" || targetKey == "auto" || aliasKey == targetKey {
-				continue
-			}
-			if existing[aliasKey] {
-				continue
-			}
-			// The alias is published from the operator's mapping. Unchecking
-			// the target must not drop the name the client is meant to call.
-			if !accountServesModel(account, aliasKey) {
-				continue
-			}
-			base := byTarget[provider+"@"+targetKey]
-			if base == nil {
-				base = byTarget["@"+targetKey]
-			}
-			if base == nil || !accountServesRegion(account.Region, EntryModelRegions(base)) {
-				continue
-			}
-			dedupeKey := provider + "@" + aliasKey
-			if seen[dedupeKey] {
-				continue
-			}
-			seen[dedupeKey] = true
-			entry := CloneModelEntry(base)
-			entry["id"] = aliasKey
-			entry["display_name"] = aliasKey
-			entry["alias_of"] = targetKey
-			extra = append(extra, entry)
-		}
-	}
-	if len(extra) == 0 {
-		return models
-	}
-	out := make([]map[string]any, 0, len(models)+len(extra))
-	out = append(out, models...)
-	out = append(out, extra...)
-	return out
-}
-
 // DedupeModelEntries is the final console/gateway list normalization. The
 // catalog source already merges live upstream rows by public id, but proven
-// fallback expansion, alias clones, cached snapshots and per-region fetches can
-// still leave two maps advertising the same provider, region and public id
-// (for example a live WorkBuddy row and a proven copy of a dated SKU).
+// fallback expansion, cached snapshots and per-region fetches can still leave
+// two maps advertising the same provider, region and public id (for example a
+// live WorkBuddy row and a proven copy of a dated SKU).
 //
 // In merge mode rows for the same provider+id collapse across regions and their
 // region lists are unioned. In expand mode one row per region is intentional, so
-// the region stays part of the key. A real catalog row wins over an explicit
-// alias clone, which wins over a proven-only fallback; capabilities and
-// pricing fold with the same conservative rules as cross-account merges.
+// the region stays part of the key. A real catalog row wins over a proven-only
+// fallback; capabilities and pricing fold with the same conservative rules as
+// cross-account merges.
 func DedupeModelEntries(models []map[string]any, expandRegions bool) []map[string]any {
 	if len(models) < 2 {
 		return models
@@ -554,13 +479,10 @@ func DedupeModelEntries(models []map[string]any, expandRegions bool) []map[strin
 }
 
 // modelEntryRank orders duplicate representatives: live catalog data first,
-// explicit alias clones next, and proven-only fallback rows last.
+// proven-only fallback rows last.
 func modelEntryRank(entry map[string]any) int {
-	if aliasOf, _ := entry["alias_of"].(string); strings.TrimSpace(aliasOf) != "" {
-		return 1
-	}
 	if proven, _ := entry["proven"].(bool); proven {
-		return 2
+		return 1
 	}
 	return 0
 }
@@ -605,7 +527,6 @@ func mergeDuplicateModelEntry(dst, src map[string]any, expandRegions bool) {
 	// leave a folded fallback's synthetic markers on it.
 	if modelEntryRank(dst) == 0 {
 		delete(dst, "proven")
-		delete(dst, "alias_of")
 	}
 }
 
@@ -616,7 +537,7 @@ func entryString(value any) string {
 
 // mergeDuplicatePricing folds two rows for the same logical model. Unlike
 // MergeModelEntryPricing (which also merges distinct regions/accounts where a
-// missing price means "unknown pricing policy"), a proven/alias duplicate often
+// missing price means "unknown pricing policy"), a proven duplicate often
 // simply carries no price at all: an absent value must not erase a known one.
 // Only two explicitly different credits/free claims invalidate the field.
 func mergeDuplicatePricing(dst, src map[string]any) {
@@ -637,85 +558,6 @@ func mergeDuplicatePricing(dst, src map[string]any) {
 	} else if !dstHasFree && srcHasFree {
 		dst["free"] = srcFree
 	}
-}
-
-// AggregateModelEntries is the model-list view for a key that enabled
-// cross-provider aggregation. It walks the accounts the key may reach, keeps
-// their public aliases, and folds same-name aliases from different providers
-// into one provider-neutral entry. Routing is untouched: the gateway still
-// resolves the alias through the account pool, so the response never claims a
-// provider.
-func AggregateModelEntries(models []map[string]any, identity auth.Identity, pool []AccountModelAllow) []map[string]any {
-	if !identity.ModelAggregation {
-		return models
-	}
-	byTarget := make(map[string][]map[string]any, len(models))
-	realIDs := make(map[string]bool, len(models))
-	for _, model := range models {
-		id, _ := model["id"].(string)
-		key := modelAllowKey(id)
-		if key == "" {
-			continue
-		}
-		byTarget[key] = append(byTarget[key], model)
-		if aliasOf, _ := model["alias_of"].(string); strings.TrimSpace(aliasOf) == "" {
-			realIDs[key] = true
-		}
-	}
-	seen := make(map[string]bool, len(models))
-	out := make([]map[string]any, 0, len(models))
-	for _, account := range pool {
-		provider := accounts.NormalizeProviderFamily(account.Provider)
-		if !identity.AllowsProvider(provider) || !identity.AllowsProviderRegion(provider, account.Region) {
-			continue
-		}
-		for alias, target := range account.Aliases {
-			aliasKey := modelAllowKey(alias)
-			targetKey := modelAllowKey(target)
-			if aliasKey == "" || aliasKey == "auto" || targetKey == "" || targetKey == "auto" || aliasKey == targetKey {
-				continue
-			}
-			if realIDs[aliasKey] || seen[aliasKey] || !accountServesModel(account, aliasKey) {
-				continue
-			}
-			base := aliasBaseEntry(byTarget[targetKey], provider, account.Region)
-			if base == nil {
-				continue
-			}
-			seen[aliasKey] = true
-			entry := CloneModelEntry(base)
-			entry["id"] = aliasKey
-			entry["display_name"] = aliasKey
-			entry["owned_by"] = "aggregate"
-			// alias_of and provider metadata describe how one account serves
-			// the name; an aggregate key must not see either.
-			for _, field := range []string{
-				"alias_of", "provider", "native_model", "region", "regions", "credits", "free",
-			} {
-				delete(entry, field)
-			}
-			out = append(out, entry)
-		}
-	}
-	return out
-}
-
-// aliasBaseEntry picks the catalog entry an account actually serves for the
-// alias target, preferring the same provider. A target id can exist in several
-// regions, and blindly taking the first entry would drop a valid alias whose
-// account lives in another region.
-func aliasBaseEntry(candidates []map[string]any, provider, region string) map[string]any {
-	for _, candidate := range candidates {
-		if modelEntryProvider(candidate) == provider && accountServesRegion(region, EntryModelRegions(candidate)) {
-			return candidate
-		}
-	}
-	for _, candidate := range candidates {
-		if accountServesRegion(region, EntryModelRegions(candidate)) {
-			return candidate
-		}
-	}
-	return nil
 }
 
 func modelEntryProvider(model map[string]any) string {
@@ -759,37 +601,7 @@ func accountServesModel(account AccountModelAllow, modelKey string) bool {
 	if !account.ModelsRestricted {
 		return true
 	}
-	target, hasAlias := account.Aliases[modelKey]
-	if hasAlias && strings.TrimSpace(target) != "" {
-		targetID := accounts.CanonicalModelID(target)
-		// A configured alias stays listed after its target is unchecked, but
-		// only when this account's catalog really contains that target. A
-		// dangling alias must not keep a native id the account cannot serve.
-		if targetID != "" && targetID != "auto" && targetID != accounts.CanonicalModelID(modelKey) && aliasTargetExists(account, targetID) {
-			return true
-		}
-	}
 	return accountCanServeID(account, modelKey)
-}
-
-// aliasTargetExists reports whether the catalog snapshot actually contains
-// the alias target. An unknown snapshot stays fail-open, matching routing;
-// a known snapshot that lacks the target is a dangling alias.
-func aliasTargetExists(account AccountModelAllow, targetID string) bool {
-	if account.Models == nil {
-		return true
-	}
-	for _, model := range account.Models {
-		if accounts.CanonicalModelID(model) == targetID {
-			return true
-		}
-	}
-	for _, proven := range account.ProvenModels {
-		if accounts.CanonicalModelID(proven) == targetID {
-			return true
-		}
-	}
-	return false
 }
 
 // accountCanServeID is the model-list counterpart of the executor's catalog
@@ -833,10 +645,37 @@ func accountCanServeID(account AccountModelAllow, id string) bool {
 // empty/unparseable id bypasses the allowlist.
 func modelAllowKey(id string) string {
 	id = strings.TrimSpace(id)
-	if slash := strings.LastIndex(id, "/"); slash >= 0 {
-		id = id[slash+1:]
+	if first, rest, ok := strings.Cut(id, "/"); ok && routeProviderSegment(first) {
+		id = rest
 	}
-	return accounts.CanonicalModelID(id)
+	return accounts.NormalizeModelName(id)
+}
+
+func routeProviderSegment(segment string) bool {
+	segment = strings.ToLower(strings.TrimSpace(segment))
+	if segment == "" {
+		return false
+	}
+	for _, descriptor := range providers.List() {
+		names := []string{strings.ToLower(descriptor.ID)}
+		if descriptor.ID == "meta" {
+			names = append(names, "muse")
+		}
+		for _, name := range names {
+			if segment == name {
+				return true
+			}
+			for _, region := range descriptor.Regions {
+				if segment == name+"-"+strings.ToLower(region.ID) {
+					return true
+				}
+				if strings.EqualFold(region.ID, "global") && segment == name+"-gl" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // FilterModelsForIdentity applies grants after loading the shared catalog.
@@ -949,7 +788,10 @@ func catalogInt(value any) (int, bool) {
 	}
 }
 
-func decorateProviderSettings(ctx context.Context, settings *Settings, item map[string]any, provider, settingsKey string) {
+// decorateProviderSettings advertises catalog capabilities only. Console-stored
+// max_mode / reasoning_effort no longer overlay the display or chat path;
+// harnesses send effort/max explicitly and ResolveReasoningLevel maps them.
+func decorateProviderSettings(_ context.Context, _ *Settings, item map[string]any, provider, _ string) {
 	dev, _ := catalogInt(item["catalog_context_length"])
 	max, _ := catalogInt(item["catalog_context_length_max"])
 	// A Trae model truly supports max mode only when it declares a second
@@ -965,75 +807,41 @@ func decorateProviderSettings(ctx context.Context, settings *Settings, item map[
 	if provider == "trae" {
 		item["supports_max_mode"] = supportsMax
 	}
-	var setting accounts.ProviderModelSetting
-	if settings != nil {
-		setting, _ = settings.GetProviderModelSetting(ctx, provider, settingsKey)
-	}
-	maxMode := setting.MaxMode && supportsMax && provider == "trae"
-	item["max_mode"] = maxMode
-	window := dev
-	if maxMode && max > 0 {
-		window = max
-	}
-	if window > 0 {
-		item["context_length"] = window
+	item["max_mode"] = false
+	if dev > 0 {
+		item["context_length"] = dev
 		item["default_context_length"] = dev
 	}
-	// The prompt/output ceilings deliberately stay at the default tier here. The
-	// console selects the Max tier from prompt_max_tokens_max / max_output_tokens_max
-	// at render time based on the toggle, so turning max mode off always restores
-	// the default tier instead of leaving the mutated Max value in place.
-	defaultLevel, _ := item["reasoning_default"].(string)
-	selected := defaultLevel
-	if setting.ReasoningEffort != "" {
-		selected = setting.ReasoningEffort
+	if defaultLevel, _ := item["reasoning_default"].(string); defaultLevel != "" {
+		item["reasoning_effort"] = defaultLevel
 	}
-	if selected != "" {
-		item["reasoning_effort"] = selected
-	}
-	item["context_custom"] = maxMode || (setting.ReasoningEffort != "" && setting.ReasoningEffort != defaultLevel)
+	item["context_custom"] = false
 }
 
-// DecorateModelsWithContext applies console settings without mutating the
-// shared catalog snapshot.
-// decorateQoderContext presents Qoder's context like Trae's Max-context switch:
-// a default window and a larger selectable window, with a boolean toggle. Qoder
-// has no is_max_mode flag upstream, so the toggle maps onto the numeric window
-// the adapter already forwards: on stores the larger window, off clears it and
-// the request falls back to the model's default. An explicitly stored window
-// still wins for display so the settings PATCH round-trips. `supports_max_mode`
-// is true only when the catalog advertises a strictly larger window.
-func decorateQoderContext(settings *Settings, item map[string]any, settingsKey string, stored int, hasStored bool) {
+// DecorateModelsWithContext copies catalog capability ads onto the console
+// model list without mutating the shared snapshot. Operator overlays (stored
+// context windows / max_mode / reasoning_effort) are ignored: they do not
+// affect chat, and the console no longer edits them.
+//
+// decorateQoderContext advertises default vs Max window tiers from the
+// upstream catalog. Qoder has no is_max_mode flag upstream; clients that want
+// the larger window send it themselves.
+func decorateQoderContext(settings *Settings, item map[string]any, settingsKey string, _ int, _ bool) {
 	dev, _ := catalogInt(item["catalog_context_length"])
 	if dev <= 0 && settings != nil {
 		dev = settings.DefaultContextLength(settingsKey)
 	}
 	maxWindow, _ := catalogInt(item["catalog_context_length_max"])
-	supportsMax := maxWindow > dev
-	item["supports_max_mode"] = supportsMax
-	maxMode := supportsMax && hasStored && stored >= maxWindow
-	item["max_mode"] = maxMode
-	window := dev
-	if hasStored && stored > 0 {
-		window = stored
-	}
-	if window > 0 {
-		item["context_length"] = window
-	}
+	item["supports_max_mode"] = maxWindow > dev
+	item["max_mode"] = false
 	if dev > 0 {
+		item["context_length"] = dev
 		item["default_context_length"] = dev
 	}
-	item["context_custom"] = hasStored
+	item["context_custom"] = false
 }
 
 func DecorateModelsWithContext(ctx context.Context, settings *Settings, models []map[string]any) []map[string]any {
-	configured := map[string]int{}
-	if settings != nil {
-		listed, err := settings.ListModelContexts(ctx)
-		if err == nil {
-			configured = listed
-		}
-	}
 	decorated := make([]map[string]any, 0, len(models))
 	for _, model := range models {
 		item := make(map[string]any, len(model)+4)
@@ -1048,7 +856,7 @@ func DecorateModelsWithContext(ctx context.Context, settings *Settings, models [
 		provider = strings.ToLower(strings.TrimSpace(provider))
 		settingsKey := ModelContextKey(id)
 		item["settings_key"] = settingsKey
-		item["context_editable"] = provider == "" || provider == "qoder"
+		item["context_editable"] = false
 		if catalogWindow, ok := catalogInt(item["catalog_context_length"]); ok && catalogWindow > 0 {
 			item["catalog_context_length"] = catalogWindow
 		}
@@ -1056,8 +864,7 @@ func DecorateModelsWithContext(ctx context.Context, settings *Settings, models [
 		case "trae", "workbuddy", "kimi", "codearts":
 			decorateProviderSettings(ctx, settings, item, provider, settingsKey)
 		case "qoder":
-			stored, hasStored := configured[settingsKey]
-			decorateQoderContext(settings, item, settingsKey, stored, hasStored)
+			decorateQoderContext(settings, item, settingsKey, 0, false)
 		default:
 			// Prefer the window the provider actually reports for this model over
 			// the hardcoded fallback, so the console never mis-sizes a model.
@@ -1067,13 +874,9 @@ func DecorateModelsWithContext(ctx context.Context, settings *Settings, models [
 			} else if settings != nil {
 				defaultValue = settings.DefaultContextLength(settingsKey)
 			}
-			value, custom := configured[settingsKey]
-			if !custom {
-				value = defaultValue
-			}
-			item["context_length"] = value
+			item["context_length"] = defaultValue
 			item["default_context_length"] = defaultValue
-			item["context_custom"] = custom
+			item["context_custom"] = false
 		}
 		decorated = append(decorated, item)
 	}

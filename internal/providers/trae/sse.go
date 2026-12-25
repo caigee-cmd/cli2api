@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 )
 
 type soloEvent struct {
@@ -22,6 +24,29 @@ type soloEvent struct {
 type streamError struct {
 	Code    any    `json:"code"`
 	Message string `json:"message"`
+}
+
+// openAIStreamChunk / streamDelta are the typed Solo→OpenAI SSE wire forms.
+// omitempty keeps empty content/tool deltas as `{}` without map builds.
+type openAIStreamChunk struct {
+	ID      string               `json:"id"`
+	Object  string               `json:"object"`
+	Created int64                `json:"created"`
+	Model   string               `json:"model"`
+	Choices []openAIStreamChoice `json:"choices"`
+	Usage   any                  `json:"usage,omitempty"`
+}
+
+type openAIStreamChoice struct {
+	Index        int         `json:"index"`
+	Delta        streamDelta `json:"delta"`
+	FinishReason string      `json:"finish_reason,omitempty"`
+}
+
+type streamDelta struct {
+	Content          string `json:"content,omitempty"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
+	ToolCalls        any    `json:"tool_calls,omitempty"`
 }
 
 func (e streamError) Error() string {
@@ -43,9 +68,17 @@ func normalizeTraeUsage(raw []byte) any {
 	if len(raw) == 0 {
 		return nil
 	}
+	m, ok := normalizeTraeUsageMap(raw)
+	if !ok {
+		return json.RawMessage(raw)
+	}
+	return m
+}
+
+func normalizeTraeUsageMap(raw []byte) (map[string]any, bool) {
 	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return json.RawMessage(raw)
+		return nil, false
 	}
 	var cachedTokens any
 	for _, key := range []string{"cache_read_tokens", "cache_read_input_tokens", "prompt_cache_hit_tokens", "cached_tokens", "cached_content_token_count"} {
@@ -92,30 +125,86 @@ func normalizeTraeUsage(raw []byte) any {
 		ct, _ := m["completion_tokens"].(float64)
 		m["total_tokens"] = int(pt + ct)
 	}
-	return m
+	return m, true
 }
 
-// Aggregate converts a Solo SSE stream into one OpenAI chat.completion object.
-func Aggregate(reader io.Reader) (map[string]any, error) {
-	result := map[string]any{"object": "chat.completion"}
-	message := map[string]any{"role": "assistant"}
+func parseSoloUsage(raw []byte) *soloUsage {
+	m, ok := normalizeTraeUsageMap(raw)
+	if !ok || m == nil {
+		return nil
+	}
+	return soloUsageFromMap(m)
+}
+
+func intFromAny(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case json.Number:
+		i, _ := n.Int64()
+		return int(i)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+// soloAggregate is the typed non-stream fold of a Solo SSE. Callers map it to
+// ChatOutcome without Marshal→Unmarshal through an OpenAI-shaped map.
+type soloAggregate struct {
+	Model        string
+	Content      string
+	Reasoning    string
+	ToolCalls    json.RawMessage
+	FinishReason string
+	Usage        *soloUsage
+	// SessionID is the upstream Solo metadata.session_id; session cache
+	// enrichment must query billing with this exact id.
+	SessionID string
+	// UsageSource overrides the default "upstream" label when the usage was
+	// enriched from the session billing endpoint.
+	UsageSource string
+}
+
+// soloUsage holds the cache-normalized token counts from a Solo token_usage
+// event. Pointers stay nil when upstream omitted the field.
+type soloUsage struct {
+	PromptTokens         int
+	CompletionTokens     int
+	CacheReadTokens      *int
+	CacheWriteTokens     *int
+	PromptCacheHitTokens *int
+	CachedTokensDetails  *int
+	Credits              *float64
+}
+
+// Aggregate converts a Solo SSE stream into a typed completion fold.
+func Aggregate(reader io.Reader) (soloAggregate, error) {
 	toolCalls := map[int]map[string]any{}
-	finishReason := "stop"
+	finishReason := ""
 	var content, reasoning strings.Builder
 	var order []int
 	sawDone := false
-	var usage any
+	var usage *soloUsage
 	model := ""
+	sessionID := ""
 
 	if err := scanSolo(reader, func(ev soloEvent) error {
 		switch ev.Name {
 		case "metadata":
 			var meta struct {
-				Model string `json:"model"`
+				Model     string `json:"model"`
+				SessionID string `json:"session_id"`
 			}
 			_ = json.Unmarshal(ev.Data, &meta)
 			if meta.Model != "" {
 				model = meta.Model
+			}
+			if sid := strings.TrimSpace(meta.SessionID); sid != "" {
+				sessionID = sid
 			}
 		case "output":
 			var out struct {
@@ -134,7 +223,7 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 			}
 			mergeSoloToolCalls(toolCalls, &order, out.ToolCalls)
 		case "token_usage":
-			usage = normalizeTraeUsage(ev.Data)
+			usage = parseSoloUsage(ev.Data)
 		case "done":
 			sawDone = true
 			var done struct {
@@ -153,14 +242,18 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 		}
 		return nil
 	}); err != nil {
-		return nil, err
+		return soloAggregate{}, err
 	}
 	if !sawDone {
-		return nil, fmt.Errorf("trae stream ended before done")
+		return soloAggregate{}, fmt.Errorf("trae stream ended before done")
 	}
-	message["content"] = content.String()
-	if reasoning.Len() > 0 {
-		message["reasoning_content"] = reasoning.String()
+	agg := soloAggregate{
+		Model:        model,
+		Content:      content.String(),
+		Reasoning:    reasoning.String(),
+		FinishReason: normalizeFinishReason(finishReason, len(toolCalls) > 0),
+		Usage:        usage,
+		SessionID:    sessionID,
 	}
 	if len(toolCalls) > 0 {
 		sort.Ints(order)
@@ -168,25 +261,14 @@ func Aggregate(reader io.Reader) (map[string]any, error) {
 		for _, index := range order {
 			calls = append(calls, toolCalls[index])
 		}
-		message["tool_calls"] = calls
+		if raw, err := json.Marshal(calls); err == nil {
+			agg.ToolCalls = raw
+		}
 	}
-	if model != "" {
-		result["model"] = model
-	}
-	if usage != nil {
-		result["usage"] = usage
-	}
-	result["id"] = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
-	result["created"] = time.Now().Unix()
-	result["choices"] = []map[string]any{{
-		"index":         0,
-		"message":       message,
-		"finish_reason": normalizeFinishReason(finishReason, len(toolCalls) > 0),
-	}}
-	return result, nil
+	return agg, nil
 }
 
-func rewriteSoloStream(src io.ReadCloser, model string) (*http.Response, error) {
+func rewriteSoloStream(src io.ReadCloser, model string, enricher *sessionUsageEnricher) (*http.Response, error) {
 	buf := bufio.NewReader(src)
 	var replay []byte
 	for i := 0; i < 16; i++ {
@@ -212,18 +294,18 @@ func rewriteSoloStream(src io.ReadCloser, model string) (*http.Response, error) 
 			continue
 		default:
 			rest := io.NopCloser(io.MultiReader(bytes.NewReader(replay), buf))
-			return wrapSoloStream(rest, src, model), nil
+			return wrapSoloStream(rest, src, model, enricher), nil
 		}
 	}
 	rest := io.NopCloser(io.MultiReader(bytes.NewReader(replay), buf))
-	return wrapSoloStream(rest, src, model), nil
+	return wrapSoloStream(rest, src, model, enricher), nil
 }
 
 // wrapSoloStream starts the rewrite and attaches the deferred terminal-error
 // probe so a Solo `error` event arriving after the first content event is
 // still reported once the body is drained.
-func wrapSoloStream(rest io.ReadCloser, upstream io.Closer, model string) *http.Response {
-	resp, drainErr := startSoloRewrite(rest, upstream, model)
+func wrapSoloStream(rest io.ReadCloser, upstream io.Closer, model string, enricher *sessionUsageEnricher) *http.Response {
+	resp, drainErr := startSoloRewrite(rest, upstream, model, enricher)
 	if drainErr == nil {
 		return resp
 	}
@@ -254,7 +336,7 @@ func (s *streamErrorResponse) Close() error {
 	return s.resp.Body.Close()
 }
 
-func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*http.Response, func() error) {
+func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string, enricher *sessionUsageEnricher) (*http.Response, func() error) {
 	pr, pw := io.Pipe()
 	// Solo emits upstream 200 headers first and may deliver a terminal `error`
 	// event after content has already flowed. The caller cannot retry on a
@@ -267,26 +349,25 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 		defer pw.Close()
 		id := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 		created := time.Now().Unix()
-		var pendingUsage any
+		fallbackModel := model
 		var lastUsage any
+		var soloFinish string
+		var sessionID string
 		ended := false
 		hasToolCalls := false
-		writeChunk := func(delta map[string]any, finish string, usage any) error {
-			chunk := map[string]any{
-				"id":      id,
-				"object":  "chat.completion.chunk",
-				"created": created,
-				"model":   model,
-				"choices": []map[string]any{{
-					"index": 0,
-					"delta": delta,
-				}},
+		wroteFinish := false
+		writeChunk := func(delta streamDelta, finish string, usage any) error {
+			chunk := openAIStreamChunk{
+				ID:      id,
+				Object:  "chat.completion.chunk",
+				Created: created,
+				Model:   model,
+				Choices: []openAIStreamChoice{{Index: 0, Delta: delta}},
+				Usage:   usage,
 			}
 			if finish != "" {
-				chunk["choices"].([]map[string]any)[0]["finish_reason"] = finish
-			}
-			if usage != nil {
-				chunk["usage"] = usage
+				chunk.Choices[0].FinishReason = finish
+				wroteFinish = true
 			}
 			encoded, err := json.Marshal(chunk)
 			if err != nil {
@@ -299,56 +380,64 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 			switch ev.Name {
 			case "metadata":
 				var meta struct {
-					Model string `json:"model"`
+					Model     string `json:"model"`
+					SessionID string `json:"session_id"`
 				}
 				_ = json.Unmarshal(ev.Data, &meta)
 				if meta.Model != "" {
+					// Prefer Solo's model over the request fallback.
 					model = meta.Model
+				}
+				if sid := strings.TrimSpace(meta.SessionID); sid != "" {
+					sessionID = sid
 				}
 			case "output":
 				var out struct {
 					Response         string          `json:"response"`
 					ReasoningContent string          `json:"reasoning_content"`
+					FinishReason     string          `json:"finish_reason"`
 					ToolCalls        json.RawMessage `json:"tool_calls"`
 				}
 				if json.Unmarshal(ev.Data, &out) != nil {
 					return nil
 				}
-				delta := map[string]any{}
-				if out.Response != "" {
-					delta["content"] = out.Response
+				if out.FinishReason != "" {
+					soloFinish = out.FinishReason
 				}
-				if out.ReasoningContent != "" {
-					delta["reasoning_content"] = out.ReasoningContent
+				delta := streamDelta{
+					Content:          out.Response,
+					ReasoningContent: out.ReasoningContent,
 				}
 				if len(out.ToolCalls) > 0 && string(out.ToolCalls) != "null" {
 					if remapped := remapToolCallsJSON(out.ToolCalls); remapped != nil {
-						delta["tool_calls"] = remapped
+						delta.ToolCalls = remapped
 						hasToolCalls = true
 					}
 				}
-				if len(delta) == 0 {
+				if delta.Content == "" && delta.ReasoningContent == "" && delta.ToolCalls == nil {
 					return nil
 				}
-				usage := pendingUsage
-				pendingUsage = nil
-				return writeChunk(delta, "", usage)
+				// Usage rides on the terminal frame after the upstream stream
+				// ends, so cache enrichment can run first without a duplicate
+				// usage frame on content deltas.
+				return writeChunk(delta, "", nil)
 			case "token_usage":
 				lastUsage = normalizeTraeUsage(ev.Data)
-				pendingUsage = lastUsage
 			case "done":
 				ended = true
 				var done struct {
 					FinishReason string `json:"finish_reason"`
 				}
 				_ = json.Unmarshal(ev.Data, &done)
-				finish := normalizeFinishReason(done.FinishReason, hasToolCalls)
-				usage := pendingUsage
-				if usage == nil && lastUsage != nil {
-					usage = lastUsage
+				// Prefer Solo's own finish (done, then earlier output) over a
+				// synthesized stop when the stream already said how it ended.
+				reason := done.FinishReason
+				if reason == "" {
+					reason = soloFinish
 				}
-				pendingUsage = nil
-				if err := writeChunk(map[string]any{}, finish, usage); err != nil {
+				finish := normalizeFinishReason(reason, hasToolCalls)
+				usage := enrichStreamUsage(enricher, sessionID, lastUsage)
+				if err := writeChunk(streamDelta{}, finish, usage); err != nil {
 					return err
 				}
 				_, err := io.WriteString(pw, "data: [DONE]\n\n")
@@ -357,7 +446,17 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 				ended = true
 				var se streamError
 				_ = json.Unmarshal(ev.Data, &se)
-				payload, _ := json.Marshal(se.Error())
+				// Keep the error typed on the wire. Encoding Error() as a JSON
+				// string loses the upstream code (for example Solo 4008), so
+				// downstream classification sees a generic 200-stream failure
+				// and keeps assigning the exhausted account to new requests.
+				payload, _ := json.Marshal(map[string]any{
+					"error": map[string]any{
+						"code":    se.Code,
+						"message": se.Message,
+						"type":    "api_error",
+					},
+				})
 				_, _ = fmt.Fprintf(pw, "event: error\ndata: %s\n\n", payload)
 				_, _ = io.WriteString(pw, "data: [DONE]\n\n")
 				streamErr.Store(classifiedFromSolo(se))
@@ -365,12 +464,17 @@ func startSoloRewrite(src io.ReadCloser, upstream io.Closer, model string) (*htt
 			}
 			return nil
 		})
-		if !ended {
-			usage := pendingUsage
-			if usage == nil && lastUsage != nil {
-				usage = lastUsage
+		if !ended && !wroteFinish {
+			// Truncated stream: reuse Solo finish/usage/model when present
+			// instead of inventing a blank stop with the request model only.
+			if model == "" {
+				model = fallbackModel
 			}
-			_ = writeChunk(map[string]any{}, normalizeFinishReason("stop", hasToolCalls), usage)
+			usage := enrichStreamUsage(enricher, sessionID, lastUsage)
+			// Pass-through: do not invent finish_reason "stop" when Solo omitted it.
+			_ = writeChunk(streamDelta{}, normalizeFinishReason(soloFinish, hasToolCalls), usage)
+			_, _ = io.WriteString(pw, "data: [DONE]\n\n")
+		} else if !ended && wroteFinish {
 			_, _ = io.WriteString(pw, "data: [DONE]\n\n")
 		}
 		if err != nil {
@@ -463,8 +567,8 @@ func encodeSoloEvent(ev soloEvent) []byte {
 }
 
 func scanSolo(reader io.Reader, handle func(soloEvent) error) error {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	scanner, release := stream.NewScanner(reader, 16*1024*1024)
+	defer release()
 	var event string
 	var data bytes.Buffer
 	flush := func() error {
@@ -561,18 +665,25 @@ func mergeSoloToolCalls(merged map[int]map[string]any, order *[]int, raw json.Ra
 
 // normalizeFinishReason maps Solo's finish_reason onto OpenAI's. Solo often
 // reports "stop" even after emitting tool_calls; clients such as MiMo Code
-// treat that as a final answer and abort the tool loop.
+// treat that as a final answer and abort the tool loop. Empty upstream omit
+// stays empty (pass-through) unless tool_calls force the salvage.
 func normalizeFinishReason(reason string, hasToolCalls bool) string {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "length":
 		return "length"
 	case "tool-calls", "tool_calls", "tool_use", "tool-use":
 		return "tool_calls"
+	case "stop":
+		if hasToolCalls {
+			return "tool_calls"
+		}
+		return "stop"
 	}
 	if hasToolCalls {
 		return "tool_calls"
 	}
-	return "stop"
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
+	return ""
 }
 
 func remapToolCallsJSON(raw json.RawMessage) []any {

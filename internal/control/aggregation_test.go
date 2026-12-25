@@ -20,12 +20,50 @@ func TestAggregationResolveFiltersByProviderAndOrders(t *testing.T) {
 	}}
 	svc := NewAggregations(store)
 	// Allow only qoder and workbuddy; trae member must be filtered out.
-	got, err := svc.Resolve(context.Background(), "my-model", map[string]bool{"qoder": true, "workbuddy": true})
+	got, err := svc.Resolve(context.Background(), "my-model", []string{"qoder", "workbuddy"})
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
 	if len(got.Members) != 2 || got.Members[0].Provider != "qoder" || got.Members[1].Provider != "workbuddy" {
 		t.Fatalf("unexpected members: %+v", got.Members)
+	}
+}
+
+func TestAggregationResolveHonorsRegionScopedGrants(t *testing.T) {
+	store := &aggTestStore{agg: accounts.Aggregation{
+		ID: "pool", Name: "Pool", Enabled: true,
+		Strategy: accounts.AggregationPriority, AllowFallbacks: true, MaxAttempts: 3,
+		Members: []accounts.AggregationMember{
+			{Provider: "workbuddy", Region: "global", Model: "m", Priority: 0},
+			{Provider: "workbuddy", Region: "cn", Model: "m", Priority: 1},
+			{Provider: "qoder", Region: "cn", Model: "m", Priority: 2},
+		},
+	}}
+	svc := NewAggregations(store)
+	got, err := svc.Resolve(context.Background(), "pool", []string{"workbuddy:cn"})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(got.Members) != 1 || got.Members[0].Provider != "workbuddy" || got.Members[0].Region != "cn" {
+		t.Fatalf("region-scoped grant must keep only workbuddy:cn, got %+v", got.Members)
+	}
+}
+
+func TestAggregationResolveAggregationOnlyGrantKeepsLogicalMembers(t *testing.T) {
+	store := &aggTestStore{agg: accounts.Aggregation{
+		ID: "pool", Name: "Pool", Enabled: true,
+		Strategy: accounts.AggregationPriority, AllowFallbacks: true, MaxAttempts: 3,
+		Members: []accounts.AggregationMember{
+			{Provider: "qoder", Region: "global", Model: "logical", Priority: 0},
+			{Provider: "trae", Region: "cn", Model: "logical", Priority: 1},
+		},
+	}}
+	got, err := NewAggregations(store).Resolve(context.Background(), "pool", []string{accounts.AggregationProvider})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(got.Members) != 2 {
+		t.Fatalf("aggregation-only grant lost logical members: %+v", got.Members)
 	}
 }
 
@@ -133,6 +171,7 @@ func (r aggregationMemberRejector) ValidateAggregationMembers(_ context.Context,
 // aggTestStore implements only the narrow AggregationStore surface.
 type aggTestStore struct {
 	agg       accounts.Aggregation
+	items     []accounts.Aggregation // optional multi-row list; when set, List returns it
 	listCalls int
 	inserts   int
 	saves     int
@@ -155,6 +194,71 @@ func (s *aggTestStore) SaveAggregation(_ context.Context, agg accounts.Aggregati
 }
 func (s *aggTestStore) ListAggregations(_ context.Context) ([]accounts.Aggregation, error) {
 	s.listCalls++
+	if s.items != nil {
+		return s.items, nil
+	}
 	return []accounts.Aggregation{s.agg}, nil
 }
 func (s *aggTestStore) DeleteAggregation(_ context.Context, _ string) error { return nil }
+
+func TestAggregationResolveAcceptsDisplayNameAlias(t *testing.T) {
+	store := &aggTestStore{items: []accounts.Aggregation{
+		{
+			ID: "deepseek-v4-1-flash", Name: "deepseek-v4.1-flash", Enabled: true,
+			Strategy: accounts.AggregationPriority,
+			Members:  []accounts.AggregationMember{{Provider: "workbuddy", Model: "deepseek-v4.1-flash", Priority: 0}},
+		},
+	}}
+	svc := NewAggregations(store)
+	// A client that sends the console display name (dot) instead of the
+	// logical id (hyphen) must still enter the ordered group, not fall through
+	// to the unconstrained cross-provider pool.
+	got, err := svc.Resolve(context.Background(), "deepseek-v4.1-flash", nil)
+	if err != nil {
+		t.Fatalf("display-name alias should resolve: %v", err)
+	}
+	if got.ID != "deepseek-v4-1-flash" {
+		t.Fatalf("resolved id=%q, want deepseek-v4-1-flash", got.ID)
+	}
+	if len(got.Members) != 1 || got.Members[0].Provider != "workbuddy" {
+		t.Fatalf("alias resolved wrong members: %+v", got.Members)
+	}
+	// The logical id advertised by /v1/models still resolves directly.
+	if _, err := svc.Resolve(context.Background(), "deepseek-v4-1-flash", nil); err != nil {
+		t.Fatalf("logical id should still resolve: %v", err)
+	}
+}
+
+func TestAggregationResolveDisplayNameAliasRejectsAmbiguousDisabledAndUnknown(t *testing.T) {
+	// Duplicate enabled display names are ambiguous: never silently pick one.
+	ambiguous := &aggTestStore{items: []accounts.Aggregation{
+		{ID: "a", Name: "same-name", Enabled: true, Members: []accounts.AggregationMember{{Provider: "qoder", Model: "m1"}}},
+		{ID: "b", Name: "same-name", Enabled: true, Members: []accounts.AggregationMember{{Provider: "qoder", Model: "m2"}}},
+	}}
+	if _, err := NewAggregations(ambiguous).Resolve(context.Background(), "same-name", nil); err != ErrAggregationNotFound {
+		t.Fatalf("ambiguous display name should be not-found, got %v", err)
+	}
+
+	// A disabled name match must not resolve; an unknown name stays not-found
+	// so the ordinary bare-model route (cross-provider pool) is preserved.
+	disabled := &aggTestStore{items: []accounts.Aggregation{
+		{ID: "c", Name: "off-name", Enabled: false, Members: []accounts.AggregationMember{{Provider: "qoder", Model: "m1"}}},
+	}}
+	svc := NewAggregations(disabled)
+	if _, err := svc.Resolve(context.Background(), "off-name", nil); err != ErrAggregationNotFound {
+		t.Fatalf("disabled display name should be not-found, got %v", err)
+	}
+	if _, err := svc.Resolve(context.Background(), "totally-unknown", nil); err != ErrAggregationNotFound {
+		t.Fatalf("unknown model should be not-found, got %v", err)
+	}
+
+	// An exact id that is disabled wins over a same-named enabled alias: do
+	// not silently reroute an explicit id to a different group.
+	idDisabled := &aggTestStore{items: []accounts.Aggregation{
+		{ID: "x", Name: "x-id", Enabled: false, Members: []accounts.AggregationMember{{Provider: "qoder", Model: "m1"}}},
+		{ID: "y", Name: "x", Enabled: true, Members: []accounts.AggregationMember{{Provider: "qoder", Model: "m2"}}},
+	}}
+	if _, err := NewAggregations(idDisabled).Resolve(context.Background(), "x", nil); err != ErrAggregationNotFound {
+		t.Fatalf("disabled exact id must not fall back to a same-named alias, got %v", err)
+	}
+}

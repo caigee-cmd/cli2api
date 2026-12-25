@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "qwenwork", "live": false, "body": {"model": "qwenwork-m6", "messages": [{"role": "user", "content": "hi-111"}], "stream": false}}

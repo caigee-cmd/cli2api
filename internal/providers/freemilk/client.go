@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface the adapter needs.
@@ -28,38 +28,59 @@ type SecretReader interface {
 
 // Client is one FreeMilk adapter. Pending logins are keyed by account id.
 type Client struct {
-	store      Store
-	http       *http.Client
-	apiBase    string
-	chatBase   string
-	pending    map[string]*loginPending
-	mu         sync.Mutex
-	catalogs   catalogCache
-	transports proxyutil.TransportCache
+	store    Store
+	http     *http.Client
+	apiBase  string
+	chatBase string
+	pending  map[string]*loginPending
+	mu       sync.Mutex
+	catalogs catalogCache
+	// refreshFlights singleflights token refresh by account. milq may rotate
+	// the refresh token; concurrent exchanges with the same token can
+	// auth-kill the account the same way WorkBuddy / QwenWork already guard
+	// against. Named apart from the refresh() method on Client.
+	refreshFlights map[string]*refreshCall
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
+}
+
+// refreshCall shares one refresh round-trip across concurrent callers.
+type refreshCall struct {
+	done chan struct{}
+	cred Credential
+	err  error
 }
 
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 30 * time.Second,
-		},
-		apiBase:  APIBase,
-		chatBase: ChatBase,
-		pending:  map[string]*loginPending{},
+		// Redirects must not become SSRF: a 302 to link-local would otherwise
+		// be followed and treated as a successful upstream body.
+		http: providers.NewHTTPClientWithRedirect(30*time.Second, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		apiBase:           APIBase,
+		chatBase:          ChatBase,
+		pending:           map[string]*loginPending{},
+		refreshFlights:    map[string]*refreshCall{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           ProviderID,
-		Credential:   credentialCodec{},
-		Login:        c,
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: c,
-		Prober:       c,
+		ID:              ProviderID,
+		Credential:      credentialCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    c,
+		Prober:          c,
+		UpstreamDialect: providers.DialectOpenAIChat,
+		NativeEntries:   []providers.NativeEntry{providers.NativeEntryChat},
+		NativeChat:      c,
 	}
 }
 
@@ -107,23 +128,15 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
-	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
-	if err != nil {
-		return Credential{}, err
-	}
-	credential, err := DecodeCredential(payload)
+	credential, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
 	}
@@ -133,16 +146,73 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 	if !credential.NeedsRefresh(time.Now()) {
 		return credential, nil
 	}
+	return c.singleFlightRefresh(ctx, accountID, credential, false)
+}
+
+func (c *Client) loadCredential(ctx context.Context, accountID string) (Credential, error) {
+	_, payload, err := c.store.LoadCredentialPayload(ctx, accountID)
+	if err != nil {
+		return Credential{}, err
+	}
+	return DecodeCredential(payload)
+}
+
+// singleFlightRefresh runs at most one refresh per account. The leader
+// re-reads the store first so a waiter that loaded the old refresh token does
+// not replay a consumed one. The exchange uses a detached timeout so one
+// cancelled caller cannot fail waiters or drop the rotated pair before save.
+// force=true is the 401 path: skip the expiry heuristic, but still reuse a
+// peer that already rotated the access token.
+func (c *Client) singleFlightRefresh(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
+	c.mu.Lock()
+	if call, ok := c.refreshFlights[accountID]; ok {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.cred, call.err
+		case <-ctx.Done():
+			return credential, ctx.Err()
+		}
+	}
+	call := &refreshCall{done: make(chan struct{})}
+	c.refreshFlights[accountID] = call
+	c.mu.Unlock()
+
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	refreshed, err := c.refreshIfNeeded(refreshCtx, accountID, credential, force)
+	cancel()
+	call.cred, call.err = refreshed, err
+	close(call.done)
+	c.mu.Lock()
+	delete(c.refreshFlights, accountID)
+	c.mu.Unlock()
+	return refreshed, err
+}
+
+func (c *Client) refreshIfNeeded(ctx context.Context, accountID string, credential Credential, force bool) (Credential, error) {
+	stored, err := c.loadCredential(ctx, accountID)
+	if err != nil {
+		return credential, err
+	}
+	if force && stored.AccessToken != "" && stored.AccessToken != credential.AccessToken {
+		return stored, nil
+	}
+	if !force && !stored.NeedsRefresh(time.Now()) {
+		return stored, nil
+	}
+	if stored.RefreshToken != credential.RefreshToken && !force {
+		return stored, nil
+	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
-		return Credential{}, err
+		return credential, err
 	}
-	refreshed, err := c.refresh(ctx, client, credential)
+	refreshed, err := c.refresh(ctx, client, stored)
 	if err != nil {
-		return Credential{}, err
+		return credential, err
 	}
 	if err := c.saveCredential(ctx, accountID, refreshed); err != nil {
-		return Credential{}, err
+		return credential, err
 	}
 	return refreshed, nil
 }

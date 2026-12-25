@@ -29,12 +29,15 @@ import { QuotaMeter } from '@/components/account/QuotaMeter'
 import { RuntimeMeter } from '@/components/account/RuntimeMeter'
 import {
   accountState,
+  accountErrorPresentation,
   checkedInToday,
+  accountCooldownParts,
   cooldownLabel,
   modelCooldownEntries,
   quotaHasMeter,
   type AccountRow,
 } from '@/lib/account'
+import { accountSchedule, scheduleNextOpen } from '@/lib/schedule'
 import { accountProviderLabel } from '@/lib/provider'
 import { copyText } from '@/lib/clipboard'
 import type { ModelCoverageAccount } from '@/api/types'
@@ -77,6 +80,10 @@ type Props = {
   note?: string
   pat: string
   t: Translate
+  /** Provider descriptor says browser/OAuth device login is available. */
+  browserLogin?: boolean
+  /** Provider descriptor says pasted-token (PAT/API key) login is available. */
+  patLogin?: boolean
   onPatChange: (value: string) => void
   onDeviceLogin: (loginMethod?: string) => void
   onPatLogin: () => void
@@ -103,17 +110,33 @@ type Props = {
   overageWritable?: boolean
 }
 
-function quotaPlaceholder(state: ReturnType<typeof accountState>, provider: string, region: string, t: Translate) {
+function quotaPlaceholder(state: ReturnType<typeof accountState>, provider: string, region: string, quotaSupported: boolean | undefined, t: Translate) {
+  // Never keep a ready provider on a perpetual "loading" state when its
+  // adapter explicitly has no quota endpoint. The backend owns this capability.
+  if (quotaSupported === false) return t('quotaUnsupported')
   // Zen has no public usage endpoint. A ready card must not sit on "loading".
   if (provider === 'opencode' && region === 'zen') return t('quotaUnavailable')
   if (state === 'hot' || state === 'ready' || state === 'loading' || state === 'starting') return t('quotaLoading')
   return t('quotaUnavailable')
 }
 
+function formatScheduleOpenAt(value: Date, timezone: string | undefined) {
+  const zone = (timezone || '').trim()
+  const opts: Intl.DateTimeFormatOptions = {
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }
+  if (zone) opts.timeZone = zone
+  return new Intl.DateTimeFormat(undefined, opts).format(value)
+}
+
 function stateCopyFor(state: ReturnType<typeof accountState>, cooldown: string, t: Translate) {
   if (state === 'hot') return t('signedIn')
   if (state === 'ready') return t('ready')
   if (state === 'cooling') return cooldown ? `${t('cooling')} ${cooldown}` : t('cooling')
+  if (state === 'scheduled') return t('scheduled')
   if (state === 'quota_exhausted') return t('quotaExceeded')
   if (state === 'loading') return t('quotaLoading')
   if (state === 'starting') return t('starting')
@@ -133,6 +156,8 @@ export function AccountCard({
   note,
   pat,
   t,
+  browserLogin = true,
+  patLogin = true,
   onPatChange,
   onDeviceLogin,
   onPatLogin,
@@ -166,15 +191,17 @@ export function AccountCard({
   const cooldownsPanelId = useId()
   const lastStateRef = useRef<string | null>(null)
   const state = accountState(account)
-  const cooldown = cooldownLabel(account.down_until || account.cooldown_until)
+  const cooldownParts = accountCooldownParts(account)
+  const cooldown = cooldownParts.any || cooldownParts.upstream || cooldownParts.gateway
   const restartIn = cooldownLabel(account.next_restart_at)
   const modelCooldowns = modelCooldownEntries(account)
   const hasCooldown = state === 'cooling' || Boolean(cooldown) || modelCooldowns.length > 0
-  const coverageIssues = coverage
-    ? (coverage.dangling_aliases?.length || 0) + (coverage.missing_enabled?.length || 0)
-    : 0
+  const schedule = accountSchedule(account)
+  const nextOpen = state === 'scheduled' ? scheduleNextOpen(schedule) : null
+  const opensAtLabel = nextOpen ? formatScheduleOpenAt(nextOpen, schedule.timezone) : ''
+  const coverageIssues = coverage ? (coverage.missing_enabled?.length || 0) : 0
   const coverageWarning = Boolean(coverage && (coverage.unknown_catalog || coverage.empty_catalog || coverage.stale_catalog || coverageIssues > 0))
-  useSharedClock(Boolean(cooldown || restartIn || modelCooldowns.length))
+  useSharedClock(Boolean(cooldown || restartIn || modelCooldowns.length || state === 'scheduled'))
 
   // Transient check-in feedback: a green check / yellow circle / red cross row
   // that the page pushes after a manual check-in. It shows for three seconds
@@ -196,10 +223,17 @@ export function AccountCard({
       if (feedbackTimer.current) window.clearTimeout(feedbackTimer.current)
     }
   }, [checkinFeedback])
-  const stateCopy = stateCopyFor(state, state === 'dead' ? restartIn : cooldown, t)
+  const coolingLabel = cooldownParts.upstream && cooldownParts.gateway
+    ? `${t('cooldownSourceUpstream')} ${cooldownParts.upstream} · ${t('cooldownSourceGateway')} ${cooldownParts.gateway}`
+    : cooldownParts.upstream
+      ? `${t('cooldownSourceUpstream')} ${cooldownParts.upstream}`
+      : cooldownParts.gateway
+        ? `${t('cooldownSourceGateway')} ${cooldownParts.gateway}`
+        : cooldown
+  const stateCopy = stateCopyFor(state, state === 'dead' ? restartIn : coolingLabel, t)
   const stateColor = state === 'hot' || state === 'ready'
     ? 'success'
-    : state === 'cooling'
+    : state === 'cooling' || state === 'scheduled'
       ? 'warning'
       : state === 'quota_exhausted'
         ? 'danger'
@@ -208,6 +242,7 @@ export function AccountCard({
         : undefined
   const lastError = account.last_error || account.lastError
   const errorKind = account.last_error_kind || account.kind
+  const errorPresentation = accountErrorPresentation(account)
   const provider = accountProviderLabel(account.provider, account.region, t)
   // The provider mark already names the family, so the header tag only carries
   // the region. The full provider label stays in the mark and tag tooltips.
@@ -325,12 +360,24 @@ export function AccountCard({
                 <Tooltip.Content>
                   <div className="space-y-1.5">
                     <div className="font-medium">{t('partialCooling')}</div>
-                    {modelCooldowns.map(([model, until]) => (
+                    {modelCooldowns.map(({ model, until, source }) => (
                       <div key={model} className="flex items-center justify-between gap-4 text-caption">
-                        <span>{model}</span>
+                        <span>{model} · {source === 'gateway' ? t('cooldownSourceGateway') : t('cooldownSourceUpstream')}</span>
                         <span className="mono text-foreground/65">{cooldownLabel(until)}</span>
                       </div>
                     ))}
+                  </div>
+                </Tooltip.Content>
+              </Tooltip>
+            ) : state === 'scheduled' && opensAtLabel ? (
+              <Tooltip>
+                <Tooltip.Trigger>
+                  <span className="inline-flex cursor-help"><Chip size="sm" variant="soft" color={stateColor}>{stateCopy}</Chip></span>
+                </Tooltip.Trigger>
+                <Tooltip.Content>
+                  <div className="space-y-1 text-caption">
+                    <div className="font-medium">{t('scheduled')}</div>
+                    <div>{t('scheduleOpensAt', { time: opensAtLabel })}</div>
                   </div>
                 </Tooltip.Content>
               </Tooltip>
@@ -338,12 +385,32 @@ export function AccountCard({
               <Chip size="sm" variant="soft" color={stateColor}>{stateCopy}</Chip>
             )}
           </span>
+          {account.available_start && account.available_end ? (
+            <Tooltip>
+              <Tooltip.Trigger>
+                <span className="inline-flex cursor-help">
+                  <Chip size="sm" variant="soft">{account.available_start}–{account.available_end}</Chip>
+                </span>
+              </Tooltip.Trigger>
+              <Tooltip.Content>
+                <div className="space-y-1 text-caption">
+                  <div className="font-medium">{t('availableWindowLabel')}</div>
+                  <div>{account.available_start}–{account.available_end}</div>
+                  {account.available_timezone ? <div>{t('availableTimezone')}: {account.available_timezone}</div> : <div>{t('availableTimezoneLocal')}</div>}
+                  {account.available_days ? <div>{t('availableDays')}: {account.available_days}</div> : <div>{t('availableDaysEvery')}</div>}
+                  {state === 'scheduled' && opensAtLabel ? <div>{t('scheduleOpensAt', { time: opensAtLabel })}</div> : null}
+                </div>
+              </Tooltip.Content>
+            </Tooltip>
+          ) : account.available_days || account.available_timezone ? (
+            <Chip size="sm" variant="soft">{t('availableScheduleSet')}</Chip>
+          ) : null}
           {modelCooldowns.length && state !== 'cooling' ? (
             // 点击「部分模型冷却」标签直接展开卡片底部的「冷却中的模型」区块，
             // 不用再绕「更多」菜单；再点一次收起。保留 hover Tooltip 预览。
             // 用原生 button 保证键盘可达，aria-expanded / aria-controls 关联面板。
             <Tooltip>
-              <Tooltip.Trigger>
+              <Tooltip.Trigger role="none" tabIndex={-1}>
                 <button
                   type="button"
                   className="inline-flex cursor-pointer rounded-full outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-background"
@@ -357,9 +424,9 @@ export function AccountCard({
               <Tooltip.Content>
                 <div className="space-y-1.5">
                   <div className="font-medium">{t('partialCooling')}</div>
-                  {modelCooldowns.map(([model, until]) => (
+                  {modelCooldowns.map(({ model, until, source }) => (
                     <div key={model} className="flex items-center justify-between gap-4 text-caption">
-                      <span>{model}</span>
+                      <span>{model} · {source === 'gateway' ? t('cooldownSourceGateway') : t('cooldownSourceUpstream')}</span>
                       <span className="mono text-foreground/65">{cooldownLabel(until)}</span>
                     </div>
                   ))}
@@ -383,14 +450,12 @@ export function AccountCard({
                 <Tooltip.Trigger>
                   <span className="inline-flex cursor-help">
                     <Chip size="sm" variant="soft" color="warning">
-                      {t('coverageAliasGap', { n: coverageIssues })}
+                      {t('coverageMissingGap', { n: coverageIssues })}
                     </Chip>
                   </span>
                 </Tooltip.Trigger>
                 <Tooltip.Content>
                   <div className="max-w-sm space-y-1 text-caption">
-                    {(coverage.dangling_aliases || []).map((alias) => <div key={`alias-${alias}`} className="mono">{alias}</div>)}
-                    {(coverage.dangling_aliases?.length || 0) > 0 ? <p>{t('coverageAliasHint')}</p> : null}
                     {(coverage.missing_enabled || []).map((model) => <div key={`missing-${model}`} className="mono">{model}</div>)}
                   </div>
                 </Tooltip.Content>
@@ -409,12 +474,12 @@ export function AccountCard({
             label={t('quota')}
             usedLabel={t('quotaUsed')}
             remainingLabel={t('quotaRemaining')}
-            addOnLabel={t('quotaAddOn')}
+            addOnLabel={account.provider === 'trae' ? t('quotaWorkCredits') : t('quotaAddOn')}
             resourcePackageLabel={t('quotaResourcePackage')}
             exceededLabel={t('quotaExceeded')}
             provider={account.provider}
           />
-        ) : <span className="text-caption text-foreground/65">{quotaPlaceholder(state, account.provider || '', region, t)}</span>}
+        ) : <span className="text-caption text-foreground/65">{quotaPlaceholder(state, account.provider || '', region, account.quota_supported, t)}</span>}
 
         {account.provider === 'kiro' && onPullOverage && onToggleOverage ? (
           <KiroOverageRow
@@ -428,21 +493,34 @@ export function AccountCard({
           />
         ) : null}
 
-        {lastError ? (
+        {lastError && errorPresentation ? (
           <Tooltip>
             <Tooltip.Trigger>
-              <div className="flex w-full cursor-help gap-2 rounded-lg bg-surface-secondary p-2 text-left text-caption leading-5 text-foreground">
-                <WarningCircle size={14} className="mt-0.5 shrink-0 text-danger" />
+              <div className="flex w-full cursor-help gap-2 rounded-lg bg-surface-secondary p-2 text-left text-caption leading-5 text-foreground" role="status">
+                <WarningCircle
+                  size={14}
+                  className={`mt-0.5 shrink-0 ${errorPresentation.scope === 'account' ? 'text-danger' : 'text-warning'}`}
+                />
                 <div className="min-w-0 flex-1">
+                  <div className={`mb-0.5 truncate font-medium ${errorPresentation.scope === 'account' ? 'text-danger' : 'text-warning'}`}>
+                    {errorPresentation.scope === 'account'
+                      ? t('lastErrorAccount')
+                      : t('lastErrorModel', { models: errorPresentation.models.join(' · ') })}
+                  </div>
                   {errorKind ? <div className="mono mb-0.5 truncate text-caption opacity-75">{errorKind}</div> : null}
                   <p className="break-words line-clamp-3">{lastError}</p>
                 </div>
               </div>
             </Tooltip.Trigger>
             <Tooltip.Content>
-              <div className="max-w-md whitespace-pre-wrap break-words">
+              <div className={`max-w-md whitespace-pre-wrap break-words ${errorPresentation.scope === 'account' ? 'text-danger' : 'text-warning'}`}>
+                <div className="mb-1 font-medium">
+                  {errorPresentation.scope === 'account'
+                    ? t('lastErrorAccount')
+                    : t('lastErrorModel', { models: errorPresentation.models.join(' · ') })}
+                </div>
                 {errorKind ? <div className="mono mb-1 text-caption opacity-75">{errorKind}</div> : null}
-                {lastError}
+                <div className="text-foreground">{lastError}</div>
               </div>
             </Tooltip.Content>
           </Tooltip>
@@ -497,21 +575,8 @@ export function AccountCard({
 
       {authPanelOpen && account.enabled ? (
         <section ref={authRef} className="grid gap-3 bg-surface-secondary/55 px-3 py-3">
-          {account.provider === 'doubaowork' ? (
-            <div>
-              <div className="text-caption font-medium text-muted">{t('doubaoCookieLabel')}</div>
-              <p className="mt-1.5 text-caption leading-5 text-muted">{t('doubaoCookieLead')}</p>
-              <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
-                <TextField className="flex-1" type="password" value={pat} onChange={onPatChange}>
-                  <Label className="sr-only">{t('doubaoCookieLabel')}</Label>
-                  <Input placeholder={t('doubaoCookiePh')} aria-label={t('doubaoCookieLabel')} />
-                </TextField>
-                <Button size="sm" variant="secondary" isPending={busyKind === 'pat'} onPress={onPatLogin}><Key size={14} />{t('doubaoSaveCookie')}</Button>
-              </div>
-              {note ? <p className="mt-1 text-caption text-muted">{note}</p> : null}
-            </div>
-          ) : (
           <>
+          {browserLogin ? (
           <div>
             <div className="text-caption font-medium text-muted">{t('oauthDeviceFlow')}</div>
             <p className="mt-1.5 text-caption leading-5 text-muted">{account.provider === 'codex' ? t('wizardCodexBrowserLead') : t('qoderLoginHint')}</p>
@@ -554,6 +619,8 @@ export function AccountCard({
               </div>
             ) : null}
           </div>
+          ) : null}
+          {patLogin ? (
           <div>
             <div className="text-caption font-medium text-muted">{t('patFallback')}</div>
             <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
@@ -564,6 +631,7 @@ export function AccountCard({
               <Button size="sm" variant="secondary" isPending={busyKind === 'pat'} onPress={onPatLogin}><Key size={14} />{t('usePat')}</Button>
             </div>
           </div>
+          ) : null}
           {authUrl || note ? (
             <div className="text-caption">
               {authUrl ? (
@@ -595,7 +663,6 @@ export function AccountCard({
             </div>
           ) : null}
           </>
-          )}
         </section>
       ) : null}
 
@@ -635,7 +702,7 @@ export function AccountCard({
       <Card.Footer className={`flex flex-nowrap items-center gap-1 bg-surface-secondary px-2 py-2${onCheckin ? '' : ' mt-auto'}`}>
         {onRefresh ? (
           <Tooltip>
-            <Tooltip.Trigger>
+            <Tooltip.Trigger role="none" tabIndex={-1}>
               <Button isIconOnly size="sm" variant="ghost" isPending={busyKind === 'refresh'} onPress={onRefresh} aria-label={t('refreshAccount')}>
                 <ArrowClockwise size={15} />
               </Button>
@@ -644,7 +711,7 @@ export function AccountCard({
           </Tooltip>
         ) : null}
         <Tooltip>
-          <Tooltip.Trigger>
+          <Tooltip.Trigger role="none" tabIndex={-1}>
             <Button isIconOnly size="sm" variant={authPanelOpen ? 'secondary' : 'ghost'} isDisabled={!account.enabled} onPress={onToggleAuthPanel} aria-label={t('authentication')}>
               <Key size={15} />
             </Button>
@@ -652,7 +719,7 @@ export function AccountCard({
           <Tooltip.Content>{t('authentication')}</Tooltip.Content>
         </Tooltip>
         <Tooltip>
-          <Tooltip.Trigger>
+          <Tooltip.Trigger role="none" tabIndex={-1}>
             <Button isIconOnly size="sm" variant="ghost" onPress={onEdit} aria-label={t('editAccount')}>
               <PencilSimple size={15} />
             </Button>
@@ -661,7 +728,7 @@ export function AccountCard({
         </Tooltip>
         {onClaimStudentCredit ? (
           <Tooltip>
-            <Tooltip.Trigger>
+            <Tooltip.Trigger role="none" tabIndex={-1}>
               <Button isIconOnly size="sm" variant="ghost" isPending={busyKind === 'student-credit'} isDisabled={!account.enabled} onPress={onClaimStudentCredit} aria-label={t('claimStudentCredit')}>
                 <GraduationCap size={15} />
               </Button>
@@ -738,14 +805,17 @@ export function AccountCard({
           </div>
           {modelCooldowns.length ? (
             <div className="space-y-1">
-              {modelCooldowns.map(([model, until]) => (
+              {modelCooldowns.map(({ model, until, source }) => (
                 <div key={model} className="flex items-center justify-between gap-3 rounded-lg bg-surface px-2 py-1.5 text-caption">
-                  <span className="mono min-w-0 truncate" title={model}>{model}</span>
+                  <span className="mono min-w-0 truncate" title={model}>
+                    {model}
+                    <span className="ml-1.5 text-muted">{source === 'gateway' ? t('cooldownSourceGateway') : t('cooldownSourceUpstream')}</span>
+                  </span>
                   <span className="flex shrink-0 items-center gap-1.5">
                     <span className="mono text-warning">{cooldownLabel(until)}</span>
                     {onClearCooldown ? (
                       <Tooltip>
-                        <Tooltip.Trigger>
+                        <Tooltip.Trigger role="none" tabIndex={-1}>
                           <Button isIconOnly size="sm" variant="ghost" isDisabled={Boolean(busyKind)} onPress={() => onClearCooldown(model)} aria-label={t('clearModelCooldown', { model })}>
                             <ArrowCounterClockwise size={13} />
                           </Button>

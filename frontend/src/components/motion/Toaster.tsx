@@ -68,7 +68,7 @@ function Toast({ item }: { item: ToastItem }) {
         type="button"
         aria-label="Close"
         onClick={() => dismissToast(item.id)}
-        className="grid size-6 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-surface-secondary hover:text-foreground"
+        className="grid size-6 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-surface-secondary hover:text-foreground"
       >
         <X size={12} />
       </button>

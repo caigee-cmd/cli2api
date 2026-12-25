@@ -150,26 +150,6 @@ func TestListModelsRejectsRepeatedNextToken(t *testing.T) {
 	}
 }
 
-func TestWithAdvertisedModelsAddsDocumentedKiroIDs(t *testing.T) {
-	models := withAdvertisedModels([]providers.ModelInfo{{NativeModel: "auto", PublicModel: "auto"}})
-	byID := make(map[string]providers.ModelInfo, len(models))
-	for _, model := range models {
-		byID[model.PublicModel] = model
-	}
-	for _, id := range []string{"claude-sonnet-4.6", "gpt-5.6-sol", "gpt-5.6-terra"} {
-		model, ok := byID[id]
-		if !ok {
-			t.Fatalf("missing documented model %q in %+v", id, models)
-		}
-		if !model.Capabilities.Reasoning || len(model.Capabilities.ReasoningOptions) == 0 {
-			t.Fatalf("capabilities for %s = %+v", id, model.Capabilities)
-		}
-	}
-	if len(models) != 4 {
-		t.Fatalf("models = %+v", models)
-	}
-}
-
 func TestEnsureProfileArnDiscoversPagesAndPersistsProfile(t *testing.T) {
 	var calls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

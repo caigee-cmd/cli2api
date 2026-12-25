@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -24,8 +25,10 @@ import (
 // byte-for-byte.
 func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[string]translate.ResponseToolName) (StreamRelayStats, error) {
 	var stats StreamRelayStats
+	scanBuf := stream.AcquireScanBuf()
+	defer stream.ReleaseScanBuf(scanBuf)
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineSize)
+	scanner.Buffer(*scanBuf, maxSSELineSize)
 	var frame []string
 	var sawTerminal bool
 	flush := func() error {
@@ -35,10 +38,14 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		eventName, data := parseSSEFrame(frame)
 		if _, err := io.WriteString(writer, restoreNativeFrameToolNames(frame, data, names)); err != nil {
 			frame = nil
-			return &StreamRelayWriteError{err: err}
+			return newStreamWriteError(err)
 		}
 		frame = nil
 		if classified := classifyStreamSSEError(eventName, data); classified != nil {
+			// The upstream error frame was already relayed verbatim; record it
+			// as the terminal status so the handler does not append a second
+			// synthesized error event.
+			stats.FinishReason = "error"
 			return classified
 		}
 		payload := strings.TrimSpace(data)
@@ -108,7 +115,10 @@ func restoreNativeFrameToolNames(frame []string, data string, names map[string]t
 	if decoder.Decode(&payload) != nil {
 		return original
 	}
-	translate.RestoreResponseToolNames(payload, names)
+	if !translate.RestoreResponseToolNames(payload, names) {
+		// Frame mentioned a flattened name as user content only — keep bytes.
+		return original
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return original

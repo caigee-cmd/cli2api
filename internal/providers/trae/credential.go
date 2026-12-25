@@ -7,8 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
+
+	corepolicy "github.com/caigee-cmd/cli2api/internal/core/policy"
 )
 
 const (
@@ -68,6 +71,7 @@ const (
 	DeviceOSBuild = "10.0.26100"
 
 	pathChat          = "/api/agent/v3/llm_utils_chat"
+	pathSessionUsage  = "/api/v1/commercial/get_session_usage"
 	pathModels        = "/api/ide/v1/get_detail_param"
 	pathExchange      = "/cloudide/api/v3/trae/oauth/ExchangeToken"
 	pathExchangeCode  = "/trae/api/v3/oauth/ExchangeToken"
@@ -203,11 +207,18 @@ func (c Credential) Ready() bool {
 
 func (c Credential) ChatBase() string    { return AgentHost }
 func (c Credential) BillingBase() string { return UgHost }
+
+// AuthBase returns the OAuth / exchange origin. A poisoned api_host is ignored
+// so refresh and GetUserInfo fall back to OAuthHost.
 func (c Credential) AuthBase() string {
-	if strings.TrimSpace(c.APIHost) != "" {
-		return strings.TrimRight(c.APIHost, "/")
+	raw := strings.TrimRight(strings.TrimSpace(c.APIHost), "/")
+	if raw == "" {
+		return OAuthHost
 	}
-	return OAuthHost
+	if err := validateAPIHost(raw); err != nil {
+		return OAuthHost
+	}
+	return raw
 }
 
 func ValidateCredential(payload []byte) error {
@@ -218,7 +229,36 @@ func ValidateCredential(payload []byte) error {
 	if strings.TrimSpace(credential.RefreshToken) == "" && strings.TrimSpace(credential.AccessToken) == "" {
 		return fmt.Errorf("trae credential requires refreshToken")
 	}
+	if raw := strings.TrimRight(strings.TrimSpace(credential.APIHost), "/"); raw != "" {
+		if err := validateAPIHost(raw); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// acceptTestEndpoint lets package tests drive Trae against httptest http origins.
+var acceptTestEndpoint = false
+
+func validateAPIHost(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("trae api_host must be an absolute URL")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("trae api_host must not carry credentials, a query, or a fragment")
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") && !acceptTestEndpoint {
+		return fmt.Errorf("trae api_host must be an https URL")
+	}
+	if acceptTestEndpoint && (parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost") {
+		return nil
+	}
+	return rejectOverrideHost(parsed.Hostname())
+}
+
+func rejectOverrideHost(host string) error {
+	return corepolicy.ValidatePublicHost(host, "trae api_host")
 }
 
 func (c Credential) needsRefresh(now time.Time) bool {

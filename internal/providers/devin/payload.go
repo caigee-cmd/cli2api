@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -680,6 +681,7 @@ func parseMaxTokens(req translate.ChatRequest) int {
 			}
 		}
 	}
+	policy.LogInvent("devin", "max_tokens", "protocol_required", fmt.Sprintf("%d", DefaultMaxTokens))
 	return DefaultMaxTokens
 }
 

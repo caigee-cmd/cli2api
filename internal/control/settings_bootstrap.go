@@ -6,14 +6,17 @@ import (
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 const (
-	crossProviderModelPoolSecret  = "cross_provider_model_pool"
-	routingStrategySecret         = "routing_strategy"
-	proxyURLSecret                = "proxy_url"
-	checkinDisabledAccountsSecret = accounts.CheckinDisabledAccountsSecret
+	crossProviderModelPoolSecret      = "cross_provider_model_pool"
+	routingStrategySecret             = "routing_strategy"
+	aggregationStrategyOverrideSecret = "aggregation_strategy_override"
+	proxyURLSecret                    = "proxy_url"
+	reliabilitySettingsSecret         = "reliability_settings"
+	checkinDisabledAccountsSecret     = accounts.CheckinDisabledAccountsSecret
 )
 
 func EnsureProxyURL(ctx context.Context, store SecretStore, bootstrap string) (string, error) {
@@ -65,12 +68,39 @@ func EnsureRoutingStrategy(ctx context.Context, store SecretStore) (string, erro
 		return "", err
 	}
 	if !ok || strings.TrimSpace(value) == "" {
-		value = accounts.RoutingStrategyRoundRobin
+		value = accounts.RoutingStrategyWeightedRoundRobin
 		if err := store.SetSecret(ctx, routingStrategySecret, value); err != nil {
 			return "", fmt.Errorf("initialize routing strategy: %w", err)
 		}
+		return value, nil
 	}
-	return accounts.NormalizeRoutingStrategy(value), nil
+	canonical := accounts.MigrateRoutingStrategy(value)
+	if canonical != strings.ToLower(strings.TrimSpace(value)) {
+		if err := store.SetSecret(ctx, routingStrategySecret, canonical); err != nil {
+			return "", fmt.Errorf("migrate routing strategy: %w", err)
+		}
+	}
+	return canonical, nil
+}
+
+// EnsureAggregationStrategyOverride loads whether aggregate models may override
+// the global routing strategy. Missing secrets default to off (global wins).
+func EnsureAggregationStrategyOverride(ctx context.Context, store SecretStore) (bool, error) {
+	value, ok, err := store.GetSecret(ctx, aggregationStrategyOverrideSecret)
+	if err != nil {
+		return false, err
+	}
+	if !ok || strings.TrimSpace(value) == "" {
+		if err := store.SetSecret(ctx, aggregationStrategyOverrideSecret, "0"); err != nil {
+			return false, fmt.Errorf("initialize aggregation strategy override: %w", err)
+		}
+		return false, nil
+	}
+	enabled, err := parseSettingBool(value)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s setting: %w", aggregationStrategyOverrideSecret, err)
+	}
+	return enabled, nil
 }
 
 func EnsureWorkBuddyCheckinTime(ctx context.Context, store SecretStore) (string, error) {
@@ -113,6 +143,31 @@ func EnsureCheckinDisabledAccounts(ctx context.Context, store SecretStore) (bool
 		return false, fmt.Errorf("invalid %s setting: %w", checkinDisabledAccountsSecret, err)
 	}
 	return enabled, nil
+}
+
+// EnsureReliabilitySettings loads the operator reliability envelope. Missing
+// secrets seed PersonalReliabilitySettings so boot and console share one default.
+func EnsureReliabilitySettings(ctx context.Context, store SecretStore) (executor.ReliabilitySettings, error) {
+	value, ok, err := store.GetSecret(ctx, reliabilitySettingsSecret)
+	if err != nil {
+		return executor.ReliabilitySettings{}, err
+	}
+	if !ok || strings.TrimSpace(value) == "" {
+		settings := executor.PersonalReliabilitySettings()
+		encoded, err := executor.EncodeReliabilitySettings(settings)
+		if err != nil {
+			return executor.ReliabilitySettings{}, fmt.Errorf("initialize reliability settings: %w", err)
+		}
+		if err := store.SetSecret(ctx, reliabilitySettingsSecret, encoded); err != nil {
+			return executor.ReliabilitySettings{}, fmt.Errorf("initialize reliability settings: %w", err)
+		}
+		return settings, nil
+	}
+	settings, err := executor.DecodeReliabilitySettings(value)
+	if err != nil {
+		return executor.ReliabilitySettings{}, fmt.Errorf("invalid %s setting: %w", reliabilitySettingsSecret, err)
+	}
+	return settings, nil
 }
 
 func parseSettingBool(value string) (bool, error) {

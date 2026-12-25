@@ -13,6 +13,15 @@ on:
           - patch
           - minor
           - major
+      version:
+        description: Explicit version (x.y.z); leave empty to bump from the latest published release
+        type: string
+        required: false
+        default: ""
+      refresh:
+        description: Rebuild the latest published explicit version from this main commit
+        type: boolean
+        default: false
 
 concurrency:
   group: release
@@ -26,14 +35,16 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
+      build_time: ${{ steps.version.outputs.build_time }}
       image: ${{ steps.version.outputs.image }}
       previous_tag: ${{ steps.version.outputs.previous_tag }}
       series: ${{ steps.version.outputs.series }}
       sha: ${{ steps.version.outputs.sha }}
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      refresh: ${{ steps.version.outputs.refresh }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Wait for main CI
@@ -68,6 +79,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BUMP: ${{ inputs.bump || 'patch' }}
+          VERSION: ${{ inputs.version }}
+          REFRESH: ${{ inputs.refresh || false }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
@@ -88,7 +101,29 @@ jobs:
               --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name'
           } | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { print }' | sort -V | tail -n 1)"
 
-          if [[ -z "$previous_tag" ]]; then
+          if [[ "$REFRESH" == "true" && -z "${VERSION:-}" ]]; then
+            echo "A fixed-version refresh requires an explicit version" >&2
+            exit 1
+          fi
+          if [[ -n "${VERSION:-}" ]]; then
+            version="${VERSION#v}"
+            if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Explicit version must be x.y.z, got $VERSION" >&2
+              exit 1
+            fi
+            IFS=. read -r major minor patch <<< "$version"
+            if [[ "$REFRESH" == "true" && "v${version}" != "$previous_tag" ]]; then
+              echo "Fixed-version refresh must target the latest published release $previous_tag, got v${version}" >&2
+              exit 1
+            fi
+            if [[ -n "$previous_tag" ]]; then
+              previous_sha="$(git rev-list -n 1 "$previous_tag")"
+              if [[ "$REFRESH" != "true" && "$previous_sha" == "$GITHUB_SHA" ]]; then
+                echo "No commits exist after $previous_tag" >&2
+                exit 1
+              fi
+            fi
+          elif [[ -z "$previous_tag" ]]; then
             major=0
             minor=1
             patch=0
@@ -110,8 +145,7 @@ jobs:
                 ;;
             esac
             if ! git merge-base --is-ancestor "$previous_tag" "$GITHUB_SHA"; then
-              echo "$previous_tag is not an ancestor of $GITHUB_SHA" >&2
-              exit 1
+              echo "$previous_tag is not an ancestor of $GITHUB_SHA; treating it as the version base only" >&2
             fi
             previous_sha="$(git rev-list -n 1 "$previous_tag")"
             if [[ "$previous_sha" == "$GITHUB_SHA" ]]; then
@@ -127,19 +161,24 @@ jobs:
 
           if git show-ref --tags --verify --quiet "refs/tags/$tag"; then
             tag_sha="$(git rev-list -n 1 "$tag")"
-            if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+            if [[ "$tag_sha" != "$GITHUB_SHA" && "$REFRESH" != "true" ]]; then
               echo "$tag already points to $tag_sha instead of $GITHUB_SHA" >&2
               exit 1
             fi
+          elif [[ "$REFRESH" == "true" ]]; then
+            echo "Fixed-version refresh requires the existing $tag release tag" >&2
+            exit 1
           fi
 
           {
+            echo "build_time=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
             echo "image=$image"
             echo "previous_tag=$previous_tag"
             echo "series=$series"
             echo "sha=$GITHUB_SHA"
             echo "tag=$tag"
             echo "version=$version"
+            echo "refresh=$REFRESH"
           } >> "$GITHUB_OUTPUT"
           echo "Preparing $tag from $GITHUB_SHA"
       - name: Validate bilingual changelog
@@ -154,19 +193,20 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Build host updater assets
         env:
           APP_VERSION: ${{ needs.prepare.outputs.tag }}
           APP_COMMIT: ${{ needs.prepare.outputs.sha }}
+          APP_BUILD_TIME: ${{ needs.prepare.outputs.build_time }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: ./scripts/build-updater-assets.sh release-assets
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: updater-assets-${{ needs.prepare.outputs.tag }}
           path: release-assets/
@@ -179,47 +219,68 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: ${{ needs.prepare.outputs.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: updater-assets-${{ needs.prepare.outputs.tag }}
           path: release-assets
       - name: Extract bilingual release notes
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_BUILD_TIME: ${{ needs.prepare.outputs.build_time }}
+          RELEASE_MIN_COMPATIBLE_VERSION: ${{ vars.CLI2API_MIN_COMPATIBLE_VERSION }}
         run: |
           set -euo pipefail
           python3 scripts/release-notes.py extract-for-release "$RELEASE_TAG" > release-notes.md
-      - uses: actions/upload-artifact@v4
+          {
+            echo
+            echo "<!-- cli2api-build-sha: $GITHUB_SHA -->"
+            echo "<!-- cli2api-build-time: $RELEASE_BUILD_TIME -->"
+            if [[ -n "${RELEASE_MIN_COMPATIBLE_VERSION:-}" ]]; then
+              echo "<!-- cli2api-min-compatible-version: $RELEASE_MIN_COMPATIBLE_VERSION -->"
+            fi
+          } >> release-notes.md
+      - uses: actions/upload-artifact@v7
         with:
           name: release-notes-${{ needs.prepare.outputs.tag }}
           path: release-notes.md
           if-no-files-found: error
           retention-days: 7
-      - name: Create or refresh draft release
+      - name: Create or stage release metadata
         env:
           GH_TOKEN: ${{ github.token }}
+          REFRESH: ${{ needs.prepare.outputs.refresh }}
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            is_draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')"
-            if [[ "$is_draft" != "true" ]]; then
-              echo "$RELEASE_TAG is already published" >&2
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')"
+            if [[ "$is_draft" == "true" ]]; then
+              target_sha="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq '.targetCommitish')"
+              if [[ "$target_sha" != "$RELEASE_SHA" ]]; then
+                echo "Retargeting $RELEASE_TAG draft from $target_sha to $RELEASE_SHA"
+              fi
+              gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --notes-file release-notes.md
+              gh release upload "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+            elif [[ "$REFRESH" == "true" ]]; then
+              # Keep the published release untouched until the rebuilt image has
+              # passed the promote+architecture checks. The final job uploads the
+              # new assets, moves the tag, and only then writes the body build marker,
+              # which is the updater's atomic "new build available" signal.
+              echo "Prepared assets for fixed-version refresh of $RELEASE_TAG"
+            else
+              echo "$RELEASE_TAG is already published; use refresh=true for a fixed-version rebuild" >&2
               exit 1
             fi
-            target_sha="$(gh release view "$RELEASE_TAG" --json targetCommitish --jq '.targetCommitish')"
-            if [[ "$target_sha" != "$RELEASE_SHA" ]]; then
-              echo "Retargeting $RELEASE_TAG draft from $target_sha to $RELEASE_SHA"
-            fi
-            gh release edit "$RELEASE_TAG" --target "$RELEASE_SHA" --notes-file release-notes.md
-            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          elif [[ "$REFRESH" == "true" ]]; then
+            echo "Fixed-version refresh requires an existing $RELEASE_TAG release" >&2
+            exit 1
           else
-            gh release create "$RELEASE_TAG" release-assets/* \
+            gh release create "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
               --target "$RELEASE_SHA" \
               --title "CLI2API $RELEASE_TAG" \
               --notes-file release-notes.md \
@@ -233,18 +294,18 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.sha }}
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish multi-platform image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/Dockerfile
@@ -258,6 +319,7 @@ jobs:
           build-args: |
             APP_VERSION=${{ needs.prepare.outputs.tag }}
             APP_COMMIT=${{ needs.prepare.outputs.sha }}
+            APP_BUILD_TIME=${{ needs.prepare.outputs.build_time }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -268,8 +330,8 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -295,22 +357,59 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-notes-${{ needs.prepare.outputs.tag }}
           path: .
-      - name: Verify assets and publish release
+      - uses: actions/download-artifact@v8
+        with:
+          name: updater-assets-${{ needs.prepare.outputs.tag }}
+          path: release-assets
+      - name: Move tag, verify assets, and publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          REFRESH: ${{ needs.prepare.outputs.refresh }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
+          (cd release-assets && sha256sum -c cli2api-updater_checksums.txt)
+          immutable="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isImmutable --jq '.isImmutable // false')"
+          if [[ "$immutable" == "true" ]]; then
+            echo "$RELEASE_TAG is immutable; fixed-version refresh cannot replace its assets" >&2
+            exit 1
+          fi
+          if [[ "$REFRESH" == "true" ]]; then
+            # Upload all replacement assets before changing the body marker.
+            # The old build remains discoverable until the marker is written.
+            gh release upload "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
+              -f sha="$RELEASE_SHA" -F force=true >/dev/null
+          fi
           asset_count="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')"
           if [[ "$asset_count" -ne 7 ]]; then
             echo "$RELEASE_TAG has $asset_count assets, expected 7" >&2
             exit 1
           fi
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --draft=false --latest
+          # The body marker is the updater's atomic signal. Do not write it
+          # until the image, assets, checksum manifest, and both architecture
+          # manifests have been verified above.
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --notes-file release-notes.md --draft=false --latest
+          body="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body')"
+          if ! grep -Fq "<!-- cli2api-build-sha: $RELEASE_SHA -->" <<< "$body"; then
+            echo "$RELEASE_TAG body is missing the expected build marker" >&2
+            exit 1
+          fi
+          ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}")"
+          object_type="$(jq -r '.object.type' <<< "$ref_json")"
+          tag_sha="$(jq -r '.object.sha' <<< "$ref_json")"
+          if [[ "$object_type" == "tag" ]]; then
+            tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_sha}" --jq '.object.sha')"
+          fi
+          if [[ "$tag_sha" != "$RELEASE_SHA" ]]; then
+            echo "$RELEASE_TAG tag resolves to $tag_sha, expected $RELEASE_SHA" >&2
+            exit 1
+          fi
           {
             echo "## Published $RELEASE_TAG"
             echo
@@ -326,8 +425,8 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -351,11 +450,11 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           ref: main
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-notes-${{ needs.prepare.outputs.tag }}
           path: .

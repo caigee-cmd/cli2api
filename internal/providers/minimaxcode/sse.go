@@ -110,6 +110,9 @@ func (d *anthropicDecoder) usageMap() map[string]any {
 
 func stopReason(reason string) string {
 	switch reason {
+	case "":
+		// Pass-through: omit invents nothing when upstream left stop_reason empty.
+		return ""
 	case "end_turn", "stop_sequence":
 		return "stop"
 	case "max_tokens":
@@ -123,7 +126,72 @@ func stopReason(reason string) string {
 	}
 }
 
+// anthropicTextDeltaPayload / anthropicThinkingDeltaPayload are cheap gates
+// before a full map unmarshal. Text and thinking deltas are the bulk of a
+// chat stream; they only need the plain delta string.
+func anthropicTextDeltaPayload(payload string) bool {
+	return strings.Contains(payload, `"type":"text_delta"`) ||
+		strings.Contains(payload, `"type": "text_delta"`)
+}
+
+func anthropicThinkingDeltaPayload(payload string) bool {
+	return strings.Contains(payload, `"type":"thinking_delta"`) ||
+		strings.Contains(payload, `"type": "thinking_delta"`)
+}
+
+func anthropicPlainTextDelta(payload string) (string, bool) {
+	var envelope struct {
+		Type  string `json:"type"`
+		Delta struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"delta"`
+	}
+	if json.Unmarshal([]byte(payload), &envelope) != nil {
+		return "", false
+	}
+	if envelope.Type != "" && envelope.Type != "content_block_delta" {
+		return "", false
+	}
+	if envelope.Delta.Type != "text_delta" || envelope.Delta.Text == "" {
+		return "", false
+	}
+	return envelope.Delta.Text, true
+}
+
+func anthropicPlainThinkingDelta(payload string) (string, bool) {
+	var envelope struct {
+		Type  string `json:"type"`
+		Delta struct {
+			Type     string `json:"type"`
+			Thinking string `json:"thinking"`
+		} `json:"delta"`
+	}
+	if json.Unmarshal([]byte(payload), &envelope) != nil {
+		return "", false
+	}
+	if envelope.Type != "" && envelope.Type != "content_block_delta" {
+		return "", false
+	}
+	if envelope.Delta.Type != "thinking_delta" || envelope.Delta.Thinking == "" {
+		return "", false
+	}
+	return envelope.Delta.Thinking, true
+}
+
 func (d *anthropicDecoder) frame(eventType string, payload string) ([]openAIDelta, bool, error) {
+	if eventType == "" || eventType == "content_block_delta" {
+		if anthropicTextDeltaPayload(payload) {
+			if text, ok := anthropicPlainTextDelta(payload); ok {
+				return []openAIDelta{{Content: text}}, false, nil
+			}
+		}
+		if anthropicThinkingDeltaPayload(payload) {
+			if thinking, ok := anthropicPlainThinkingDelta(payload); ok {
+				return []openAIDelta{{Reasoning: thinking}}, false, nil
+			}
+		}
+	}
 	var event map[string]any
 	if json.Unmarshal([]byte(payload), &event) != nil {
 		return nil, false, nil
@@ -142,9 +210,15 @@ func (d *anthropicDecoder) frame(eventType string, payload string) ([]openAIDelt
 	case "content_block_start":
 		block, _ := event["content_block"].(map[string]any)
 		if jsonStr(block, "type") == "tool_use" {
+			name := jsonStr(block, "name")
+			if name == "" {
+				// Pass-through: drop nameless tool_use rather than invent "tool".
+				return nil, false, nil
+			}
 			d.toolIndex++
-			call := toolCallDelta{Index: d.toolIndex, ID: jsonStr(block, "id"), Name: jsonStr(block, "name"), HasID: true, HasName: true}
+			call := toolCallDelta{Index: d.toolIndex, ID: jsonStr(block, "id"), Name: name, HasID: true, HasName: true}
 			if call.ID == "" {
+				// Anthropic→OpenAI: tool_calls require an id for later tool results.
 				call.ID = newToolID()
 			}
 			return []openAIDelta{{ToolCalls: []toolCallDelta{call}}}, false, nil
@@ -173,10 +247,7 @@ func (d *anthropicDecoder) frame(eventType string, payload string) ([]openAIDelt
 			d.finish = stopReason(reason)
 		}
 	case "message_stop":
-		finish := d.finish
-		if finish == "" {
-			finish = "stop"
-		}
+		// Pass-through: leave d.finish empty when message_delta omitted stop_reason.
 		return nil, true, nil
 	case "error":
 		errObject, _ := event["error"].(map[string]any)

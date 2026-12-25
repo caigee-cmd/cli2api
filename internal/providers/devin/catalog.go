@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -45,16 +44,10 @@ var (
 	cachedLevels  map[string][]string
 	cachedAt      time.Time
 
-	catalogHTTPClient = &http.Client{Timeout: 20 * time.Second}
+	catalogHTTPClient = providers.ApplyCloudDialGuard(providers.NewHTTPClientWithRedirect(20*time.Second, func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}))
 )
-
-func ClearCatalog() {
-	catalogMu.Lock()
-	defer catalogMu.Unlock()
-	cachedCatalog = nil
-	cachedLevels = nil
-	cachedAt = time.Time{}
-}
 
 func currentLevels() map[string][]string {
 	catalogMu.RLock()
@@ -78,15 +71,6 @@ func cloneModels(in []providers.ModelInfo) []providers.ModelInfo {
 		return nil
 	}
 	return append([]providers.ModelInfo(nil), in...)
-}
-
-// LoadCatalogFixture parses the sample/remote JSON shape used by Devin models.
-func LoadCatalogFixture(path string) ([]providers.ModelInfo, map[string][]string, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	return ParseCatalogJSON(raw)
 }
 
 func ParseCatalogJSON(raw []byte) ([]providers.ModelInfo, map[string][]string, error) {

@@ -46,10 +46,10 @@ func InspectMetaReasoningSignature(rawSignature string) (*MetaReasoningSignature
 		return nil, fmt.Errorf("empty Meta reasoning signature")
 	}
 	if len(sig) > MaxMetaReasoningSignatureLen {
-		return nil, fmt.Errorf("Meta reasoning signature exceeds maximum length (%d bytes)", MaxMetaReasoningSignatureLen)
+		return nil, fmt.Errorf("meta reasoning signature exceeds maximum length (%d bytes)", MaxMetaReasoningSignatureLen)
 	}
 	if !strings.HasPrefix(sig, "Q-PaDg") {
-		return nil, fmt.Errorf("invalid Meta reasoning signature: expected Q-PaDg prefix")
+		return nil, fmt.Errorf("invalid meta reasoning signature: expected Q-PaDg prefix")
 	}
 	native := sig
 	routerSuffix := ""
@@ -70,7 +70,7 @@ func InspectMetaReasoningSignature(rawSignature string) (*MetaReasoningSignature
 
 func inspectNativeMetaReasoningSignature(sig string) (*MetaReasoningSignatureInfo, error) {
 	if !strings.HasPrefix(sig, "Q-PaDg") {
-		return nil, fmt.Errorf("invalid Meta reasoning signature: expected Q-PaDg prefix")
+		return nil, fmt.Errorf("invalid meta reasoning signature: expected Q-PaDg prefix")
 	}
 	if len(sig)%4 == 1 {
 		return nil, fmt.Errorf("invalid Meta reasoning signature: base64url length %d cannot decode", len(sig))

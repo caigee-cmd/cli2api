@@ -49,6 +49,15 @@ func (h *Handler) HandleSystemUpdateCancel(w http.ResponseWriter, r *http.Reques
 	coord.HandleCancel(w, r)
 }
 
+func (h *Handler) HandleSystemUpdateSource(w http.ResponseWriter, r *http.Request) {
+	coord := h.updateCoordinator()
+	if coord == nil {
+		writeErr(w, http.StatusServiceUnavailable, "update_unavailable", "update coordinator unavailable")
+		return
+	}
+	coord.HandleSource(w, r)
+}
+
 func (h *Handler) HandleSystemUpdateRollback(w http.ResponseWriter, r *http.Request) {
 	coord := h.updateCoordinator()
 	if coord == nil {
@@ -56,4 +65,15 @@ func (h *Handler) HandleSystemUpdateRollback(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	coord.HandleRollback(w, r)
+}
+
+// HandleSystemUpdateRecover exposes the authenticated operator recovery
+// operation for unknown, interrupted, or rollback-failed update states.
+func (h *Handler) HandleSystemUpdateRecover(w http.ResponseWriter, r *http.Request) {
+	coord := h.updateCoordinator()
+	if coord == nil {
+		writeErr(w, http.StatusServiceUnavailable, "update_unavailable", "update coordinator unavailable")
+		return
+	}
+	coord.HandleRecover(w, r)
 }

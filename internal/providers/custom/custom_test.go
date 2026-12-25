@@ -14,6 +14,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 type fakeStore struct {
@@ -62,6 +63,15 @@ func TestDecodeCredentialAliasesAndValidation(t *testing.T) {
 	}
 	if err := ValidateCredential([]byte(`{"api_key":"k","base_url":"http://127.0.0.1:11434"}`)); err != nil {
 		t.Fatalf("local http endpoint should be accepted: %v", err)
+	}
+	if err := ValidateCredential([]byte(`{"api_key":"k","base_url":"http://192.168.1.10:8080"}`)); err != nil {
+		t.Fatalf("LAN admin endpoint should be accepted: %v", err)
+	}
+	if err := ValidateCredential([]byte(`{"api_key":"k","base_url":"http://169.254.169.254/"}`)); err == nil {
+		t.Fatal("cloud metadata link-local must be rejected")
+	}
+	if err := ValidateCredential([]byte(`{"api_key":"k","base_url":"http://metadata.google.internal/"}`)); err == nil {
+		t.Fatal("cloud metadata hostname must be rejected")
 	}
 }
 
@@ -132,6 +142,40 @@ func TestParseCatalogJSON(t *testing.T) {
 	}
 }
 
+func TestParseCatalogJSONAcceptsGB18030ProviderEnvelope(t *testing.T) {
+	const text = `{"code":"GROUP_CLOSED","message":"API Key 所属分组未到开启时间"}`
+	encoded, err := simplifiedchinese.GB18030.NewEncoder().Bytes([]byte(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ParseCatalogJSON(encoded)
+	providerErr, ok := err.(*providers.Error)
+	if !ok {
+		t.Fatalf("error type = %T, want provider error", err)
+	}
+	if providerErr.Code != "GROUP_CLOSED" || providerErr.Message != "API Key 所属分组未到开启时间" {
+		t.Fatalf("provider error = %+v", providerErr)
+	}
+	if got := Classify(http.StatusBadRequest, string(encoded)); got.Kind != accounts.KindUnavailable || got.Status != http.StatusServiceUnavailable {
+		t.Fatalf("GB18030 GROUP_CLOSED must classify as unavailable, got %+v", got)
+	}
+}
+
+func TestParseCatalogJSONSurfacesProviderErrorEnvelope(t *testing.T) {
+	const body = `{"code":"GROUP_CLOSED","message":"API Key 所属分组未到开启时间"}`
+	_, err := ParseCatalogJSON([]byte(body))
+	providerErr, ok := err.(*providers.Error)
+	if !ok {
+		t.Fatalf("error type=%T, want *providers.Error: %v", err, err)
+	}
+	if providerErr.Kind != accounts.KindUnavailable || providerErr.Status != http.StatusServiceUnavailable {
+		t.Fatalf("classified provider error = %+v", providerErr)
+	}
+	if providerErr.Code != "GROUP_CLOSED" || providerErr.Message != "API Key 所属分组未到开启时间" {
+		t.Fatalf("provider error should expose the nested message without the JSON envelope: %+v", providerErr)
+	}
+}
+
 func chatRequest(model string) translate.ChatRequest {
 	return translate.ChatRequest{
 		Model:    model,
@@ -160,8 +204,11 @@ func TestChatNonStreamOpenAI(t *testing.T) {
 	if path != "/v1/chat/completions" || auth != "Bearer sk-test" {
 		t.Fatalf("unexpected request: %s %s", path, auth)
 	}
-	if !strings.Contains(body, `"model":"gpt-4o"`) || !strings.Contains(body, `"stream":true`) || !strings.Contains(body, `"include_usage":true`) {
+	if !strings.Contains(body, `"model":"gpt-4o"`) || !strings.Contains(body, `"stream":true`) {
 		t.Fatalf("unexpected body: %s", body)
+	}
+	if strings.Contains(body, `"stream_options"`) || strings.Contains(body, `"include_usage"`) {
+		t.Fatalf("pass-through must not invent stream_options: %s", body)
 	}
 	if outcome.Content != "Hello" || outcome.PromptTokens != 3 || outcome.CompletionTokens != 2 || outcome.FinishReason != "stop" {
 		t.Fatalf("unexpected outcome: %+v", outcome)
@@ -216,7 +263,8 @@ func TestChatStreamAnthropicRelaysChatDeltas(t *testing.T) {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	text := string(raw)
-	if !strings.Contains(text, `"content":"Hi"`) || !strings.Contains(text, `"finish_reason":"stop"`) || !strings.Contains(text, "data: [DONE]") {
+	// Pass-through: message_stop with no stop_reason must not invent finish_reason:"stop".
+	if !strings.Contains(text, `"content":"Hi"`) || strings.Contains(text, `"finish_reason":"stop"`) || !strings.Contains(text, "data: [DONE]") {
 		t.Fatalf("unexpected relayed stream: %s", text)
 	}
 }
@@ -329,6 +377,9 @@ func TestClassify(t *testing.T) {
 	}
 	if got := Classify(403, "quota exceeded"); got.Kind != accounts.KindQuota {
 		t.Fatalf("403 with a quota body: %+v", got)
+	}
+	if got := Classify(http.StatusBadRequest, `{"code":"GROUP_CLOSED","message":"API key group is not open yet"}`); got.Kind != accounts.KindUnavailable || got.Status != http.StatusServiceUnavailable {
+		t.Fatalf("GROUP_CLOSED must be retryable provider unavailability: %+v", got)
 	}
 	if got := Classify(502, "账户余额不足"); got.Kind != accounts.KindQuota {
 		t.Fatalf("a 5xx relayed as an empty balance: %+v", got)
@@ -528,6 +579,78 @@ func TestChatStreamRawPreservesOpenAIBody(t *testing.T) {
 	}
 }
 
+func TestBuildNativeResponsesBodyKeepsCallerSystem(t *testing.T) {
+	req, err := translate.ParseNativeResponses([]byte(`{
+		"model":"client",
+		"instructions":"keep?",
+		"input":[
+			{"type":"message","role":"system","content":[{"type":"input_text","text":"sys"}]},
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}
+		],
+		"stream":false
+	}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	body, err := buildNativeResponsesBody(req, "upstream")
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got["model"] != "upstream" || got["stream"] != true {
+		t.Fatalf("rewrites = %#v", got)
+	}
+	if got["instructions"] != "keep?" {
+		t.Fatalf("caller instructions must pass through: %#v", got["instructions"])
+	}
+	input, _ := got["input"].([]any)
+	if len(input) != 2 {
+		t.Fatalf("system input must pass through: %#v", input)
+	}
+}
+
+func TestChatStreamRawOmitsNullAndGatewayOnly(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	client, accountID, _ := newTestClient(Credential{APIKey: "k", BaseURL: server.URL, Protocol: ProtocolOpenAI})
+	raw := []byte(`{
+		"model":"client-model",
+		"temperature":null,
+		"is_reasoning":false,
+		"max_input_tokens":128000,
+		"messages":[
+			{"role":"system","content":"rules"},
+			{"role":"user","content":"hi"}
+		]
+	}`)
+	resp, _, err := client.ChatStreamRaw(context.Background(), accountID, raw, chatRequest("client-model"), providers.RequestOptions{
+		Model: "upstream-model",
+	})
+	if err != nil {
+		t.Fatalf("native stream: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	for _, key := range []string{"temperature", "is_reasoning", "max_input_tokens"} {
+		if _, ok := got[key]; ok {
+			t.Fatalf("pass-through must omit %s: %#v", key, got)
+		}
+	}
+	messages, _ := got["messages"].([]any)
+	if len(messages) != 2 {
+		t.Fatalf("harness system must pass through: %#v", messages)
+	}
+}
+
 var _ providers.ModelCatalogProvider = (*Client)(nil)
 
 func TestValidateUsageURL(t *testing.T) {
@@ -549,5 +672,93 @@ func TestValidateUsageURL(t *testing.T) {
 		if (err != nil) != tc.wantErr {
 			t.Fatalf("validateUsageURL(%q) error = %v, wantErr %v", tc.url, err, tc.wantErr)
 		}
+	}
+}
+
+func TestCollectChatSSEOmitsInventedFinishReason(t *testing.T) {
+	raw := strings.NewReader(
+		`data: {"choices":[{"delta":{"content":"Hi"}}]}` + "\n\n" +
+			"data: [DONE]\n\n",
+	)
+	outcome, err := collectChatSSE(raw, "m")
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if outcome.Content != "Hi" {
+		t.Fatalf("content=%q", outcome.Content)
+	}
+	if outcome.FinishReason != "" {
+		t.Fatalf("pass-through must not invent finish_reason: %q", outcome.FinishReason)
+	}
+	// Pass-through: omit invented usage.source when upstream sent no usage.
+	if outcome.UsageSource != "" || outcome.PromptTokens != 0 || outcome.CompletionTokens != 0 {
+		t.Fatalf("must not invent usage: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+}
+
+func TestChatContentDeltaPayloadGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		want    bool
+	}{
+		{"content only", `{"choices":[{"delta":{"content":"hi"}}]}`, true},
+		{"reasoning only", `{"choices":[{"delta":{"reasoning_content":"think"}}]}`, true},
+		{"null finish", `{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}`, true},
+		{"finish stop", `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, false},
+		{"usage", `{"choices":[{"delta":{}}],"usage":{"prompt_tokens":1}}`, false},
+		{"tool_calls", `{"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}`, false},
+		{"error", `{"error":{"message":"boom"}}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := chatContentDeltaPayload(tc.payload); got != tc.want {
+				t.Fatalf("chatContentDeltaPayload=%v want %v", got, tc.want)
+			}
+		})
+	}
+	content, reasoning, ok := chatPlainContentDelta(`{"choices":[{"delta":{"content":"hi","reasoning_content":"r"}}]}`)
+	if !ok || content != "hi" || reasoning != "r" {
+		t.Fatalf("chatPlainContentDelta content=%q reasoning=%q ok=%v", content, reasoning, ok)
+	}
+	outcome, err := collectChatSSE(strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"hi"}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}`,
+		`data: [DONE]`,
+		"",
+	}, "\n")), "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Content != "hi" || outcome.FinishReason != "stop" || outcome.PromptTokens != 2 || outcome.UsageSource != "upstream" {
+		t.Fatalf("collectChatSSE via gate: %+v", outcome)
+	}
+}
+
+func TestCollectChatSSELabelsPresentUsage(t *testing.T) {
+	raw := strings.NewReader(
+		`data: {"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}` + "\n\n" +
+			"data: [DONE]\n\n",
+	)
+	outcome, err := collectChatSSE(raw, "m")
+	if err != nil {
+		t.Fatalf("collect: %v", err)
+	}
+	if outcome.UsageSource != "upstream" || outcome.PromptTokens != 3 || outcome.CompletionTokens != 2 {
+		t.Fatalf("present usage must label source: %+v", outcome)
+	}
+}
+
+func TestJSONCompletionToSSEOmitsInventedFinishReason(t *testing.T) {
+	sse, err := jsonCompletionToSSE([]byte(`{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`), "m")
+	if err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	text := string(sse)
+	if !strings.Contains(text, `"content":"ok"`) || !strings.Contains(text, "data: [DONE]") {
+		t.Fatalf("unexpected rewrite: %s", text)
+	}
+	if strings.Contains(text, `"finish_reason"`) {
+		t.Fatalf("pass-through must omit invented finish_reason: %s", text)
 	}
 }

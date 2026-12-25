@@ -142,11 +142,12 @@ func sortedToolCalls(calls map[int]map[string]any) []map[string]any {
 	return out
 }
 
-// applyEvent updates the aggregate from one SSE frame.
-func applyEvent(content, reasoning *strings.Builder, finish *string, upErr *error, event, data string) {
+// applyEvent updates the aggregate from one SSE frame. Callers that already
+// decoded the data payload pass it in so content deltas skip a second
+// map unmarshal; pass nil to decode here.
+func applyEvent(content, reasoning *strings.Builder, finish *string, upErr *error, event, data string, payload map[string]any) {
 	event = strings.ToLower(strings.TrimSpace(event))
-	var payload map[string]any
-	if strings.TrimSpace(data) != "" {
+	if payload == nil && strings.TrimSpace(data) != "" {
 		_ = json.Unmarshal([]byte(data), &payload)
 	}
 	text := func(keys ...string) string {
@@ -165,9 +166,7 @@ func applyEvent(content, reasoning *strings.Builder, finish *string, upErr *erro
 	switch event {
 	case "", "data", "onanswer", "answer", "delta", "message", "content":
 		if strings.TrimSpace(data) == "[DONE]" {
-			if *finish == "" {
-				*finish = "stop"
-			}
+			// Pass-through: [DONE] ends the stream; do not invent finish_reason.
 			return
 		}
 		delta, finishReason := deltaFromChunk(payload)
@@ -185,7 +184,7 @@ func applyEvent(content, reasoning *strings.Builder, finish *string, upErr *erro
 		}
 		if t := text("text", "content", "delta"); t != "" {
 			if strings.EqualFold(t, "done") || t == "[DONE]" {
-				*finish = "stop"
+				// Pass-through: text terminator without an explicit reason stays empty.
 				return
 			}
 			// CodeArts' text field is a full snapshot, not a delta.
@@ -212,10 +211,9 @@ func applyEvent(content, reasoning *strings.Builder, finish *string, upErr *erro
 			reasoning.WriteString(value)
 		}
 	case "done", "end", "finish":
+		// Pass-through: only keep an explicit reason; do not invent "stop".
 		if value := text("finish_reason", "finish", "reason"); value != "" {
 			*finish = value
-		} else if *finish == "" {
-			*finish = "stop"
 		}
 	}
 }
@@ -226,7 +224,7 @@ func aggregateRaw(reader io.Reader) (*rawCompletion, error) {
 	buffered := bufio.NewReaderSize(reader, 64*1024)
 	content := &strings.Builder{}
 	reasoning := &strings.Builder{}
-	finish := "stop"
+	finish := ""
 	calls := map[int]map[string]any{}
 	var usage map[string]any
 	var streamErr error
@@ -245,7 +243,7 @@ func aggregateRaw(reader io.Reader) (*rawCompletion, error) {
 				delta, _ := deltaFromChunk(payload)
 				applyToolCallDeltas(delta, calls)
 			}
-			applyEvent(content, reasoning, &finish, &streamErr, event, data)
+			applyEvent(content, reasoning, &finish, &streamErr, event, data, payload)
 		}
 		if err == io.EOF {
 			break
@@ -272,7 +270,7 @@ func streamCapture(writer io.Writer, reader io.Reader, model string) error {
 	id := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	content := &strings.Builder{}
 	reasoning := &strings.Builder{}
-	finish := "stop"
+	finish := ""
 	calls := map[int]map[string]any{}
 	var usage map[string]any
 	var pendingEvent string
@@ -342,7 +340,7 @@ func streamCapture(writer io.Writer, reader io.Reader, model string) error {
 			applyToolCallDeltas(nativeDelta, calls)
 			beforeContent, beforeReason := content.Len(), reasoning.Len()
 			var upErr error
-			applyEvent(content, reasoning, &finish, &upErr, event, data)
+			applyEvent(content, reasoning, &finish, &upErr, event, data, payload)
 			if upErr != nil {
 				classified := newProviderError(http.StatusBadGateway, upErr.Error())
 				if err := writeError(classified.Kind, classified.Message); err != nil {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	corepolicy "github.com/caigee-cmd/cli2api/internal/core/policy"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -20,21 +20,32 @@ import (
 // body. Chat requests carry the full message history, so this stays generous
 // (64 MiB, same as translate.MaxNativeRequestBytes) — it exists to stop a
 // pathological body from pinning unbounded memory, not to constrain prompts.
-const maxChatRequestBytes = 64 << 20
+const maxChatRequestBytes = corepolicy.GatewayMaxBodyBytes
 
 func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST, OPTIONS")
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
+	h.noteRequest()
+	timing, r := ensureRequestTiming(r)
+	r, releaseAdmission, admitted := h.beginRequestAdmission(w, r)
+	if !admitted {
+		return
+	}
+	defer releaseAdmission()
 	var req translate.ChatRequest
-	body := decodeRequestBody(w, r, maxChatRequestBytes, maxChatRequestBytes)
+	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()
 	if body.err != nil {
 		writeRequestBodyError(w, body.err)
 		return
 	}
-	rawBody, readErr := readConversationBody(body, maxChatRequestBytes)
+	rawBody, readErr := readConversationBody(body, h.maxInflatedBodyBytes())
+	if readErr == nil {
+		readErr = chargeRequestAnalysisBytes(r.Context(), int64(len(rawBody)))
+	}
 	if readErr != nil {
 		if isRequestBodyTooLarge(readErr) {
 			writeRequestBodyError(w, readErr)
@@ -43,7 +54,14 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid_request", readErr.Error())
 		return
 	}
-	if err := json.Unmarshal(rawBody, &req); err != nil {
+	if err := rejectUnsupportedMediaRequest(rawBody, "chat"); err != nil {
+		WriteCapabilityError(w, err)
+		return
+	}
+	// Exclusive IR ingress: wire unmarshal + DecodeChat ClientParams overlay.
+	var err error
+	req, err = translate.ParseChat(rawBody)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -58,17 +76,12 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	timing.MarkParsed(time.Now().UTC())
 	execution, err := h.PrepareChatExecution(r, req)
 	if err != nil {
 		writeChatHTTPError(w, err)
 		return
 	}
-	releaseKey, ok := h.reserveKeySlot(r)
-	if !ok {
-		writeKeyConcurrencyLimited(w)
-		return
-	}
-	defer releaseKey()
 	req = execution.Request
 	publicModel := execution.PublicModel
 	prefer := execution.Prefer
@@ -105,13 +118,14 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			accountID, provider := routeHint.Get()
 			applyStreamIdentityHeaders(accountID, firstNonEmpty(provider, providerFilter))
 		}
+		markCommitted := func() { routeHint.MarkHeadersCommitted() }
 
 		// Start heartbeating before blocking on the upstream head. Silence
 		// while waiting for that head (or a long prefill) is what turns a
 		// healthy turn into an aborted connection; the request body has
 		// already been read by this point.
 		heartbeat := newStreamHeartbeat(w)
-		heartbeat.Arm(setStreamHeaders)
+		heartbeat.Arm(setStreamHeaders, markCommitted)
 
 		upstream, err := h.Executor.ChatStreamProxy(ctx, req, prefer, providerFilter)
 		if err != nil {
@@ -126,7 +140,12 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				}
 				h.finishRequestLog(requestID, started, req, publicModel, upstream.AccountID, firstNonEmpty(upstream.Provider, providerFilter), upstream.Routing, status, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
 				if status != accounts.RequestStatusCanceled {
-					writeStructuredStreamError(w, err)
+					// The connection is already in its error path; a failed
+					// write here cannot be acted on. Still close with [DONE]
+					// so OpenAI clients do not hang waiting for a terminal
+					// frame (same contract as the mid-stream relay path).
+					_ = writeStructuredStreamError(w, err)
+					closeOpenAIStreamDone(w)
 				}
 				return
 			}
@@ -153,8 +172,9 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
 			}
+			markCommitted()
 		}
-		stats, relayErr := RelayOpenAIStreamWithToolNames(w, upstream.Response.Body, execution.ToolNames)
+		stats, relayErr := relayOpenAIClientStream(w, upstream, firstNonEmpty(publicModel, req.Model), execution.ToolNames)
 		status := streamLogStatus(relayErr, stats.SawDone, r.Context().Err() != nil)
 		h.recordStreamDiagnostic(requestID, upstream.Response, started, stats, relayErr, r.Context().Err())
 		ttfb := upstream.TTFBMs
@@ -180,21 +200,14 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			// executor's attempt loop never saw it. Feed the classified state
 			// back into the pool so the next request can route around a
 			// quota-exhausted account. Use req.Model (prefix-stripped by
-			// resolveProviderFilter) so the cooldown key matches the key
-			// PickRoute uses; publicModel may still carry "qoder/" and would
-			// write a cooldown that routing never hits.
-			if r.Context().Err() == nil && !errors.Is(relayErr, context.Canceled) && !errors.Is(relayErr, context.DeadlineExceeded) && !IsStreamClientDisconnect(relayErr) {
-				h.Executor.ObserveStreamFailure(firstNonEmpty(upstream.PoolAccountID, upstream.AccountID), relayErr, req.Model)
-			}
+			// resolveProviderFilter) so the cooldown key matches PickRoute.
+			h.observeCompatibilityStreamFailure(r, execution, upstream, relayErr)
 			// RelayOpenAIStream already wrote a structured SSE error for an
 			// upstream read failure. Close the OpenAI stream with its normal
 			// terminal frame instead of aborting the handler: a dropped chunked
 			// connection is what clients report as a silent hang.
 			if !stats.SawDone && r.Context().Err() == nil && !IsStreamClientDisconnect(relayErr) {
-				_, _ = io.WriteString(w, "data: [DONE]\n\n")
-				if flusher, ok := w.(http.Flusher); ok {
-					flusher.Flush()
-				}
+				closeOpenAIStreamDone(w)
 			}
 			return
 		}
@@ -255,13 +268,16 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			message["content"] = nil
 		}
 	}
-	finishReason := res.FinishReason
-	if finishReason == "" {
-		if len(res.ToolCalls) > 0 && string(res.ToolCalls) != "null" {
-			finishReason = "tool_calls"
-		} else {
-			finishReason = "stop"
-		}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
+	// tool_calls is derived only when the payload already carries tool calls.
+	var finishReason any
+	switch {
+	case res.FinishReason != "":
+		finishReason = res.FinishReason
+	case len(res.ToolCalls) > 0 && string(res.ToolCalls) != "null":
+		finishReason = "tool_calls"
+	default:
+		finishReason = nil
 	}
 	if res.AccountID != "" {
 		w.Header().Set("X-Qoder-Account", res.AccountID)
@@ -318,7 +334,14 @@ func (h *Handler) finishRequestLog(requestID string, started time.Time, req tran
 	if stats != nil {
 		entry.PromptTokens = stats.PromptTokens
 		entry.CompletionTokens = stats.CompletionTokens
-		entry.CacheReadTokens = stats.CacheReadTokens
+		// Native relays and several OpenAI-compatible providers only populate
+		// CachedTokens; the request log's cache column reads CacheReadTokens.
+		// Falling back keeps the cache-hit metric honest instead of showing 0.
+		cacheRead := stats.CacheReadTokens
+		if cacheRead == nil {
+			cacheRead = stats.CachedTokens
+		}
+		entry.CacheReadTokens = cacheRead
 		entry.CacheWriteTokens = stats.CacheWriteTokens
 		entry.UsageSource = stats.UsageSource
 		consumed := stats.ConsumedCredits
@@ -338,14 +361,28 @@ func (h *Handler) finishRequestLog(requestID string, started time.Time, req tran
 	}
 	h.Recorder.Finish(entry)
 	logCacheDiagnostics(entry, routing)
-	if stats != nil && entry.Credits != nil {
-		h.Recorder.UsageDetail(accounts.RequestUsageDetail{
+	if stats != nil && status != accounts.RequestStatusStarted && status != accounts.RequestStatusStreaming {
+		detail := accounts.RequestUsageDetail{
 			RequestID: requestID,
 			CreatedAt: started,
 			Provider:  provider,
 			Credit:    entry.Credits,
 			Unit:      "credits",
-		})
+			Source:    strings.TrimSpace(stats.UsageSource),
+			Estimated: strings.EqualFold(strings.TrimSpace(stats.UsageSource), "estimate"),
+		}
+		if detail.Source == "" && detail.Credit != nil {
+			detail.Source = "upstream"
+		}
+		if detail.Value == nil && (detail.Source != "" || (entry.PromptTokens != nil || entry.CompletionTokens != nil)) {
+			// Providers that report token counts without credits still get a
+			// provenance row with unknown value rather than inventing zero
+			// credits; Estimated is only true when the upstream marked it so.
+			if detail.Source == "" {
+				detail.Source = "upstream_tokens"
+			}
+		}
+		h.Recorder.UsageDetail(detail)
 	}
 }
 
@@ -451,22 +488,42 @@ func optionalInt(value *int) any {
 func nativeChatUsage(raw []byte) (prompt, completion, cached *int) {
 	var body struct {
 		Usage *struct {
-			PromptTokens        *int `json:"prompt_tokens"`
-			CompletionTokens    *int `json:"completion_tokens"`
-			PromptTokensDetails *struct {
+			PromptTokens         *int `json:"prompt_tokens"`
+			CompletionTokens     *int `json:"completion_tokens"`
+			CacheReadTokens      *int `json:"cache_read_tokens"`
+			CacheReadInputTokens *int `json:"cache_read_input_tokens"`
+			PromptCacheHitTokens *int `json:"prompt_cache_hit_tokens"`
+			CachedTokens         *int `json:"cached_tokens"`
+			PromptTokensDetails  *struct {
 				CachedTokens *int `json:"cached_tokens"`
 			} `json:"prompt_tokens_details"`
+			InputTokensDetails *struct {
+				CachedTokens *int `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil || body.Usage == nil {
 		return nil, nil, nil
 	}
-	prompt = body.Usage.PromptTokens
-	completion = body.Usage.CompletionTokens
-	if body.Usage.PromptTokensDetails != nil {
-		cached = body.Usage.PromptTokensDetails.CachedTokens
+	u := body.Usage
+	prompt = u.PromptTokens
+	completion = u.CompletionTokens
+	cached = firstNonNilInt(u.CacheReadTokens, u.CacheReadInputTokens, u.PromptCacheHitTokens, u.CachedTokens)
+	if u.PromptTokensDetails != nil && u.PromptTokensDetails.CachedTokens != nil {
+		cached = u.PromptTokensDetails.CachedTokens
+	} else if u.InputTokensDetails != nil && u.InputTokensDetails.CachedTokens != nil {
+		cached = u.InputTokensDetails.CachedTokens
 	}
 	return prompt, completion, cached
+}
+
+func firstNonNilInt(values ...*int) *int {
+	for _, value := range values {
+		if value != nil {
+			return value
+		}
+	}
+	return nil
 }
 
 func affinityDebugOn() bool {

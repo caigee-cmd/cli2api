@@ -57,14 +57,6 @@ func isNewUserCreditCampaign(campaign creditCampaign) bool {
 		campaign.ID == newUserCreditCampaignID
 }
 
-// isAutomaticCreditCampaign limits unattended claims to the daily check-in and
-// the new-user campaign. Every claimable credit campaign is not safe to claim:
-// student verification, invite rewards, and other manual benefit campaigns can
-// also be "claimable" and must stay an explicit user action.
-func isAutomaticCreditCampaign(campaign creditCampaign) bool {
-	return isDailyCreditCampaign(campaign) || isNewUserCreditCampaign(campaign)
-}
-
 func isStudentMonthlyBenefitCampaign(campaign creditCampaign, now time.Time) bool {
 	title := strings.Join(strings.Fields(strings.TrimSpace(campaign.Title)), " ")
 	return title == fmt.Sprintf("%d年学生专属福利", providers.CheckinCalendarNow(now).Year())
@@ -121,51 +113,54 @@ func (c *Client) Checkin(ctx context.Context, accountID string) (providers.Check
 	if err != nil {
 		return providers.CheckinResult{}, err
 	}
+	now := c.now()
 	var claims []creditClaim
+	dailySeen := false
+	dailyOK := true
+	dailyCredits := 0.0
+	dailyProvisional := false
 	total := 0.0
-	allOK := true
-	provisional := false
 	for _, campaign := range campaigns {
-		// The server marks the activities an account may actually claim. Only
-		// the daily check-in and the new-user reward are automatic: student
-		// verification and invite campaigns are never claimed on behalf of the
-		// user even when the server marks them claimable. The daily campaign is
-		// read even when it is already claimed so the result says "already"
-		// instead of "no campaign".
 		if campaign.BenefitUnit != "" && campaign.BenefitUnit != "CREDIT" {
 			continue
 		}
-		if !isAutomaticCreditCampaign(campaign) {
+		if isDailyCreditCampaign(campaign) {
+			if !creditCampaignOpen(campaign, now) {
+				continue
+			}
+			dailySeen = true
+			claim := c.claimCampaign(ctx, accountID, credential, campaign)
+			claims = append(claims, claim)
+			dailyOK = dailyOK && claim.OK
+			dailyCredits += claim.Credits
+			dailyProvisional = dailyProvisional || claim.Provisional
+			total += claim.Credits
 			continue
 		}
-		if !campaign.Claimable && !isDailyCreditCampaign(campaign) {
-			continue
+		// New-user credits are a one-time bonus, never evidence that today's
+		// daily check-in happened. Claim them when eligible, but derive the
+		// public CheckinResult status from the daily campaign only.
+		if isNewUserCreditCampaign(campaign) && campaign.Claimable && creditCampaignOpen(campaign, now) {
+			claim := c.claimCampaign(ctx, accountID, credential, campaign)
+			claims = append(claims, claim)
+			total += claim.Credits
 		}
-		claim := c.claimCampaign(ctx, accountID, credential, campaign)
-		claims = append(claims, claim)
-		allOK = allOK && claim.OK
-		provisional = provisional || claim.Provisional
-		total += claim.Credits
 	}
-	if len(claims) == 0 {
-		return providers.CheckinResult{Status: "skipped", Message: "no check-in or new-user campaign"}, nil
+	if !dailySeen {
+		message := "no daily check-in campaign"
+		if len(claims) > 0 {
+			message = "new-user reward handled; no daily check-in campaign"
+		}
+		return providers.CheckinResult{Status: "skipped", Message: message, RewardCredits: total}, nil
 	}
-	status := "success"
-	if !allOK {
-		status = "skipped"
-	} else {
-		already := true
-		for _, claim := range claims {
-			if claim.Credits > 0 {
-				already = false
-			}
-		}
-		if already {
-			status = "already"
-			if provisional {
-				status = "unknown"
-			}
-		}
+	status := "already"
+	switch {
+	case !dailyOK:
+		status = "error"
+	case dailyProvisional:
+		status = "unknown"
+	case dailyCredits > 0:
+		status = "success"
 	}
 	parts := make([]string, 0, len(claims))
 	for _, claim := range claims {
@@ -177,7 +172,6 @@ func (c *Client) Checkin(ctx context.Context, accountID string) (providers.Check
 		RewardCredits: total,
 	}, nil
 }
-
 func (c *Client) ClaimStudentCredit(ctx context.Context, accountID string) (providers.CheckinResult, error) {
 	credential, err := c.credential(ctx, accountID)
 	if err != nil {
@@ -234,33 +228,25 @@ func (c *Client) CheckinStatus(ctx context.Context, accountID string) (providers
 		return providers.CheckinResult{}, err
 	}
 	now := c.now()
-	result := providers.CheckinResult{}
+	result := providers.CheckinResult{EarliestCheckin: "00:00"}
+	dailySeen := false
 	pending := false
 	dailyClaimed := false
 	for _, campaign := range campaigns {
-		if campaign.BenefitUnit != "" && campaign.BenefitUnit != "CREDIT" {
+		if campaign.BenefitUnit != "" && campaign.BenefitUnit != "CREDIT" || !isDailyCreditCampaign(campaign) {
 			continue
-		}
-		if !isAutomaticCreditCampaign(campaign) {
-			continue
-		}
-		if isDailyCreditCampaign(campaign) && result.EarliestCheckin == "" {
-			// extra.startTime is the campaign's launch date, not the daily reset.
-			// The CodeArts daily panel rolls over at 00:00 Asia/Shanghai.
-			result.EarliestCheckin = "00:00"
 		}
 		if !creditCampaignOpen(campaign, now) {
 			continue
 		}
+		dailySeen = true
 		if campaign.Claimable {
 			pending = true
 			continue
 		}
-		if isDailyCreditCampaign(campaign) {
-			switch campaign.Status {
-			case "CONFIRMED", "CONSUMED", "CLAIMED":
-				dailyClaimed = true
-			}
+		switch campaign.Status {
+		case "CONFIRMED", "CONSUMED", "CLAIMED":
+			dailyClaimed = true
 		}
 	}
 	switch {
@@ -268,9 +254,6 @@ func (c *Client) CheckinStatus(ctx context.Context, accountID string) (providers
 		result.Status = "pending"
 		result.Message = "上游显示可签到"
 	case dailyClaimed:
-		// The new-user campaign stays CONFIRMED forever. Only the daily
-		// campaign may make the account look checked in, or a used-up new-user
-		// reward would report "already" every day.
 		if providers.CheckinAnswerProvisional(now) {
 			result.Status = "unknown"
 			result.Message = "上游日界尚未确认，稍后复核"
@@ -278,30 +261,24 @@ func (c *Client) CheckinStatus(ctx context.Context, accountID string) (providers
 			result.Status = "already"
 			result.Message = "今日已签到"
 		}
+	case !dailySeen:
+		result.Status = "skipped"
+		result.Message = "当前无每日签到活动"
 	default:
 		result.Status = "skipped"
 		result.Message = "当前无可签到活动"
 	}
-	if result.EarliestCheckin == "" {
-		result.EarliestCheckin = "00:00"
-	}
 	return result, nil
 }
-
 func (c *Client) claimCampaign(ctx context.Context, accountID string, credential Credential, campaign creditCampaign) creditClaim {
 	claim := creditClaim{CampaignID: campaign.ID, Title: campaign.Title, Status: campaign.Status, OK: true}
 	if claim.Title == "" {
 		claim.Title = fmt.Sprintf("credit campaign %d", campaign.ID)
 	}
 	now := c.now()
-	if end, ok := creditCampaignTime(campaign.Extra.EndTime); ok && !now.Before(end) {
+	if !creditCampaignOpen(campaign, now) {
 		claim.OK = false
-		claim.Message = "campaign ended"
-		return claim
-	}
-	if start, ok := creditCampaignTime(campaign.Extra.StartTime); ok && now.Before(start) {
-		claim.OK = false
-		claim.Message = "campaign has not started"
+		claim.Message = "campaign is not open"
 		return claim
 	}
 	// Before the provider day is confirmed, a daily campaign marked CONFIRMED
@@ -319,7 +296,6 @@ func (c *Client) claimCampaign(ctx context.Context, accountID string, credential
 		}
 	case "CLAIMED":
 		claimedBefore = true
-		// Already delivered; only the confirm step may be missing.
 	case "ELIGIBLE":
 	default:
 		claim.OK = false
@@ -330,9 +306,6 @@ func (c *Client) claimCampaign(ctx context.Context, accountID string, credential
 		}
 		return claim
 	}
-	// The ops claim body is only {campaignId, channel}; the protocol has no
-	// client-supplied idempotency key. Repeated claims are deduplicated by the
-	// server with code 40001 instead.
 	raw, err := c.creditRequest(ctx, accountID, credential, http.MethodPost, creditClaimPath, map[string]any{
 		"campaignId": campaign.ID, "channel": creditChannel,
 	})
@@ -356,47 +329,80 @@ func (c *Client) claimCampaign(ctx context.Context, accountID string, credential
 		Amount        float64         `json:"amount"`
 		CreditAmount  float64         `json:"creditAmount"`
 	}
-	_ = json.Unmarshal(raw, &benefit)
-	if len(benefit.ID) > 0 && string(benefit.ID) != "null" {
-		// The IDE posts /v1/ops/confirm whenever the claim returns a benefit id;
-		// without it the credits can stay pending. This step is best effort:
-		// older builds answer 404 here and the claim is still successful.
-		_, _ = c.creditRequest(ctx, accountID, credential, http.MethodPost, creditConfirmPath, map[string]any{
-			"campaignId": campaign.ID,
-		})
+	if err := json.Unmarshal(raw, &benefit); err != nil {
+		claim.OK = false
+		claim.Message = "claim response is not valid JSON: " + err.Error()
+		return claim
 	}
-	claim.Status = "CONFIRMED"
+	hasBenefitID := len(benefit.ID) > 0 && string(benefit.ID) != "null"
+	if hasBenefitID {
+		if _, err := c.creditRequest(ctx, accountID, credential, http.MethodPost, creditConfirmPath, map[string]any{
+			"campaignId": campaign.ID,
+		}); err != nil && !optionalCreditConfirmError(err) {
+			claim.OK = false
+			claim.Status = "CLAIMED"
+			claim.Message = "claim confirmation failed: " + err.Error()
+			return claim
+		}
+	}
+	credits := 0.0
+	for _, value := range []float64{benefit.BenefitAmount, benefit.Credits, benefit.Credit, benefit.CreditAmount, benefit.Amount} {
+		if value > 0 {
+			credits = value
+			break
+		}
+	}
+	if credits <= 0 && hasBenefitID {
+		if campaign.PendingTotalAmount > 0 {
+			credits = campaign.PendingTotalAmount
+		} else {
+			credits = campaign.BenefitAmount
+		}
+	}
 	if provisionalDaily && claimedBefore {
-		// The claim was a replay/verification of a state that may have been
-		// yesterday's. Do not report the old campaign amount as new credits.
+		claim.Status = "CONFIRMED"
 		claim.Credits = 0
 		claim.Message = "已签到（复查确认）"
 		claim.Provisional = providers.CheckinClaimProvisional(now)
 		return claim
 	}
-	claim.Status = "CLAIMED"
-	claim.Credits = campaign.PendingTotalAmount
-	for _, value := range []float64{benefit.BenefitAmount, benefit.Credits, benefit.Credit, benefit.CreditAmount, benefit.Amount} {
-		if value > 0 {
-			claim.Credits = value
-			break
-		}
+	if claimedBefore {
+		claim.Status = "CONFIRMED"
+		claim.Credits = 0
+		claim.Message = "already claimed"
+		return claim
 	}
-	if claim.Credits <= 0 {
-		claim.Credits = campaign.BenefitAmount
+	if !hasBenefitID && credits <= 0 {
+		claim.OK = false
+		claim.Status = "UNKNOWN"
+		claim.Message = "claim accepted without a confirmed benefit"
+		return claim
 	}
-	// The claims endpoint is the source of truth. When it returned a benefit id
-	// this function already posted the IDE's best-effort /v1/ops/confirm above;
-	// a missing confirm response is not a failed claim.
 	claim.Status = "CONFIRMED"
-	if claim.Credits > 0 {
-		claim.Message = fmt.Sprintf("claimed %g credits", claim.Credits)
+	claim.Credits = credits
+	if credits > 0 {
+		claim.Message = fmt.Sprintf("claimed %g credits", credits)
 	} else {
 		claim.Message = "claimed"
 	}
 	return claim
 }
 
+func optionalCreditConfirmError(err error) bool {
+	var providerErr *providers.Error
+	if !errors.As(err, &providerErr) || providerErr.Status != http.StatusNotFound {
+		return false
+	}
+	// Old CodeArts builds may not expose /v1/ops/confirm at all. Keep that
+	// compatibility, but never hide a 404 that explicitly says the benefit,
+	// campaign, or credit was not found: that is failed confirmation, not a
+	// missing endpoint.
+	lower := strings.ToLower(providerErr.Message)
+	if strings.Contains(lower, "benefit") || strings.Contains(lower, "campaign") || strings.Contains(lower, "credit") {
+		return false
+	}
+	return true
+}
 func (c *Client) fetchCampaigns(ctx context.Context, accountID string, credential Credential) ([]creditCampaign, error) {
 	raw, err := c.creditRequest(ctx, accountID, credential, http.MethodGet, creditDeliveryPath+"?channel="+creditChannel, nil)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -20,6 +21,12 @@ const (
 	AttemptStatusOK       = "ok"
 	AttemptStatusError    = "error"
 	AttemptStatusFailover = "failover"
+
+	// RequestErrorCodeGatewayRestart marks an in-flight request abandoned by a
+	// process restart/replacement. Startup reconciliation writes this terminal
+	// reason so open rows from the previous process do not linger forever.
+	RequestErrorCodeGatewayRestart    = "gateway_restart"
+	RequestErrorMessageGatewayRestart = "gateway restarted before request completed"
 )
 
 var ErrRequestLogNotFound = errors.New("request log not found")
@@ -46,6 +53,8 @@ type RequestLog struct {
 	Credits            *float64   `json:"credits,omitempty"`
 	LatencyMs          *int       `json:"latency_ms,omitempty"`
 	TTFBMs             *int       `json:"ttfb_ms,omitempty"`
+	ParseMs            *int       `json:"parse_ms,omitempty"`
+	UpstreamStartMs    *int       `json:"upstream_start_ms,omitempty"`
 	ErrorKind          string     `json:"error_kind,omitempty"`
 	ErrorCode          string     `json:"error_code,omitempty"`
 	ErrorMessage       string     `json:"error_message,omitempty"`
@@ -63,12 +72,51 @@ type RequestLog struct {
 	UsageDetail         *RequestUsageDetail      `json:"usage_detail,omitempty"`
 }
 
+// RequestUsageDetail stores one usage/credit observation with its provenance.
+// Value is the provider-neutral numeric amount in Unit; Credit is the
+// compatibility view of Value in credits. A nil Value/Credit means unknown,
+// never a fabricated zero. Source, Estimated and Reconciled describe whether
+// the number came from upstream, an estimate, or a later reconciliation.
 type RequestUsageDetail struct {
-	RequestID string    `json:"request_id"`
-	CreatedAt time.Time `json:"created_at"`
-	Provider  string    `json:"provider,omitempty"`
-	Credit    *float64  `json:"credit,omitempty"`
-	Unit      string    `json:"unit,omitempty"`
+	RequestID  string    `json:"request_id"`
+	CreatedAt  time.Time `json:"created_at"`
+	Provider   string    `json:"provider,omitempty"`
+	Credit     *float64  `json:"credit,omitempty"`
+	Value      *float64  `json:"value,omitempty"`
+	Unit       string    `json:"unit,omitempty"`
+	Source     string    `json:"source,omitempty"`
+	Estimated  bool      `json:"estimated,omitempty"`
+	Reconciled bool      `json:"reconciled,omitempty"`
+}
+
+// EffectiveValue returns the canonical numeric usage value, falling back to
+// the legacy Credit field. It keeps nil for unknown observations.
+func (d RequestUsageDetail) EffectiveValue() *float64 {
+	if d.Value != nil {
+		return d.Value
+	}
+	return d.Credit
+}
+
+// NormalizeUsageDetail fills the canonical provenance fields for a detail row
+// without inventing a value when the provider supplied none.
+func NormalizeUsageDetail(detail RequestUsageDetail) RequestUsageDetail {
+	if detail.Value == nil && detail.Credit != nil {
+		value := *detail.Credit
+		detail.Value = &value
+	}
+	if detail.Credit == nil && detail.Value != nil {
+		credit := *detail.Value
+		detail.Credit = &credit
+	}
+	if strings.TrimSpace(detail.Unit) == "" {
+		detail.Unit = "credits"
+	}
+	detail.Source = strings.TrimSpace(detail.Source)
+	if detail.Source == "" && detail.Estimated {
+		detail.Source = "estimate"
+	}
+	return detail
 }
 
 type RequestStreamDiagnostic struct {
@@ -97,11 +145,16 @@ type RequestAttempt struct {
 	Status           string     `json:"status"`
 	HTTPStatus       *int       `json:"http_status,omitempty"`
 	ErrorKind        string     `json:"error_kind,omitempty"`
+	ErrorCode        string     `json:"error_code,omitempty"`
 	ErrorMessage     string     `json:"error_message,omitempty"`
+	RouteModel       string     `json:"route_model,omitempty"`
 	LatencyMs        *int       `json:"latency_ms,omitempty"`
 	PromptTokens     *int       `json:"prompt_tokens,omitempty"`
 	CompletionTokens *int       `json:"completion_tokens,omitempty"`
 	UsageSource      string     `json:"usage_source,omitempty"`
+	// UpstreamStartMs is transient telemetry inserted by the recorder. It moves
+	// the first attempt's receipt-to-upstream duration onto request_logs.
+	UpstreamStartMs *int `json:"-"`
 }
 
 type RequestLogFilter struct {
@@ -134,6 +187,7 @@ type RequestStats struct {
 	Window    RequestStatsWindow   `json:"window"`
 	Totals    RequestStatsTotals   `json:"totals"`
 	Latency   RequestStatsLatency  `json:"latency"`
+	Gateway   RequestStatsGateway  `json:"gateway"`
 	Tokens    RequestStatsTokens   `json:"tokens"`
 	Status    []RequestStatsBucket `json:"status"`
 	Errors    []RequestStatsBucket `json:"errors"`
@@ -171,6 +225,18 @@ type RequestStatsLatency struct {
 	P50Ms     *int `json:"p50_ms,omitempty"`
 	P95Ms     *int `json:"p95_ms,omitempty"`
 	TTFBAvgMs *int `json:"ttfb_avg_ms,omitempty"`
+}
+
+// RequestStatsGateway separates client-body parsing from pre-upstream routing
+// work. Both durations are measured from request receipt; values stay nil until
+// the corresponding milestone was observed.
+type RequestStatsGateway struct {
+	ParseAvgMs         *int `json:"parse_avg_ms,omitempty"`
+	ParseP50Ms         *int `json:"parse_p50_ms,omitempty"`
+	ParseP95Ms         *int `json:"parse_p95_ms,omitempty"`
+	UpstreamStartAvgMs *int `json:"upstream_start_avg_ms,omitempty"`
+	UpstreamStartP50Ms *int `json:"upstream_start_p50_ms,omitempty"`
+	UpstreamStartP95Ms *int `json:"upstream_start_p95_ms,omitempty"`
 }
 
 type RequestStatsTokens struct {

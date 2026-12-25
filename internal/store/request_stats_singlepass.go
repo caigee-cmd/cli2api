@@ -129,23 +129,24 @@ func (s *Store) summarizeRequestLogsSinglePass(ctx context.Context, opts account
 	statusCounts := make(map[string]int)
 	errorCounts := make(map[string]int)
 	var totalLatencies []int
+	var parseLatencies, upstreamStartLatencies []int
 	seriesLatencies := make([][]int, len(plan.points))
-	var latencySum, ttfbSum int64
-	var latencyCount, ttfbCount int
+	var latencySum, ttfbSum, parseSum, upstreamStartSum int64
+	var latencyCount, ttfbCount, parseCount, upstreamStartCount int
 	var creditSum kahanSum
 
-	rows, err := s.db.QueryContext(ctx, `
-SELECT created_at,
+	rows, err := s.readHandle().QueryContext(ctx, `
+SELECT request_logs.created_at,
        status,
        error_kind,
        COALESCE(NULLIF(requested_model, ''), '(unknown)'),
        COALESCE(NULLIF(account_id, ''), '(unassigned)'),
-       `+providerKeyExpr+`,
+       `+providerKeyExprJoined+`,
        stream,
-       latency_ms, ttfb_ms,
+       latency_ms, ttfb_ms, parse_ms, upstream_start_ms,
        prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
        `+creditExprNullable+`
-FROM request_logs`+where, args...)
+FROM request_logs`+requestLogsCreditJoin+requestLogsAccountJoin+where, args...)
 	if err != nil {
 		return accounts.RequestStats{}, fmt.Errorf("summarize request logs: %w", err)
 	}
@@ -158,13 +159,14 @@ FROM request_logs`+where, args...)
 			modelKey, accountKey, prov string
 			stream                     int
 			latency, ttfb              sql.NullInt64
+			parseMs, upstreamStartMs   sql.NullInt64
 			prompt, completion         sql.NullInt64
 			cacheRead, cacheWrite      sql.NullInt64
 			credit                     sql.NullFloat64
 		)
 		if err := rows.Scan(
 			&created, &status, &errorKind, &modelKey, &accountKey, &prov, &stream,
-			&latency, &ttfb, &prompt, &completion, &cacheRead, &cacheWrite, &credit,
+			&latency, &ttfb, &parseMs, &upstreamStartMs, &prompt, &completion, &cacheRead, &cacheWrite, &credit,
 		); err != nil {
 			return accounts.RequestStats{}, fmt.Errorf("scan request stats row: %w", err)
 		}
@@ -198,6 +200,16 @@ FROM request_logs`+where, args...)
 		if ttfb.Valid {
 			ttfbSum += ttfb.Int64
 			ttfbCount++
+		}
+		if parseMs.Valid {
+			parseSum += parseMs.Int64
+			parseCount++
+			parseLatencies = append(parseLatencies, int(parseMs.Int64))
+		}
+		if upstreamStartMs.Valid {
+			upstreamStartSum += upstreamStartMs.Int64
+			upstreamStartCount++
+			upstreamStartLatencies = append(upstreamStartLatencies, int(upstreamStartMs.Int64))
 		}
 
 		statusCounts[status]++
@@ -253,6 +265,18 @@ FROM request_logs`+where, args...)
 		sort.Ints(totalLatencies)
 		stats.Latency.P50Ms = roundedInt(percentileNearestRank(totalLatencies, 50))
 		stats.Latency.P95Ms = roundedInt(percentileNearestRank(totalLatencies, 95))
+	}
+	stats.Gateway.ParseAvgMs = averagePtr(parseSum, parseCount)
+	stats.Gateway.UpstreamStartAvgMs = averagePtr(upstreamStartSum, upstreamStartCount)
+	if len(parseLatencies) > 0 {
+		sort.Ints(parseLatencies)
+		stats.Gateway.ParseP50Ms = roundedInt(percentileNearestRank(parseLatencies, 50))
+		stats.Gateway.ParseP95Ms = roundedInt(percentileNearestRank(parseLatencies, 95))
+	}
+	if len(upstreamStartLatencies) > 0 {
+		sort.Ints(upstreamStartLatencies)
+		stats.Gateway.UpstreamStartP50Ms = roundedInt(percentileNearestRank(upstreamStartLatencies, 50))
+		stats.Gateway.UpstreamStartP95Ms = roundedInt(percentileNearestRank(upstreamStartLatencies, 95))
 	}
 	stats.Status = statsBucketsFromCounts(statusCounts, 0)
 	stats.Errors = statsBucketsFromCounts(errorCounts, 8)

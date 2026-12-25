@@ -10,8 +10,10 @@ import (
 )
 
 // RelayUpstreamStream turns one upstream SSE dialect into OpenAI chat
-// completions deltas. The OpenAI protocol is copied unchanged; Anthropic and
-// Responses are decoded and re-emitted, so the gateway can relay one shape.
+// completions deltas in a single hop. The OpenAI protocol is copied unchanged;
+// Anthropic and Responses are decoded and re-emitted. Prefer
+// AnthropicSSEToOpenAIChat / ResponsesSSEToOpenAIChat at call sites that know
+// the dialect; do not collect into ChatOutcome and rebuild when this path works.
 func RelayUpstreamStream(dst io.Writer, src io.Reader, protocol UpstreamProtocol, model string) error {
 	switch protocol {
 	case UpstreamAnthropic:
@@ -142,10 +144,14 @@ func writeOpenAIChatStream(dst io.Writer, src io.Reader, model string, decode up
 	if state.sawTool && (finish == "" || finish == "stop") {
 		finish = "tool_calls"
 	}
-	if finish == "" {
-		finish = "stop"
+	// Prefer omit when upstream never supplied a terminal reason. Inventing
+	// "stop" on Anthropic message_stop / Responses response.completed made
+	// clients treat truncated or reason-less streams as clean completions.
+	var finishAny any
+	if finish != "" {
+		finishAny = finish
 	}
-	if err := emit(map[string]any{}, finish, state.usage.asMap()); err != nil {
+	if err := emit(map[string]any{}, finishAny, state.usage.asMap()); err != nil {
 		return err
 	}
 	_, err = io.WriteString(dst, "data: [DONE]\n\n")
@@ -268,9 +274,8 @@ func decodeUpstreamResponses(eventType, payload string, state *upstreamDecodeSta
 		return state.oneTool(state.bindTool(upstreamResponseToolKeys(event, nil)...), upstreamResponsePublicID(nil, event), upstreamJSONString(event, "name"), upstreamJSONString(event, "arguments"), "done"), false, nil
 	case "response.completed":
 		state.observeResponsesUsage(event["response"])
-		if state.finish == "" {
-			state.finish = "stop"
-		}
+		// Do not invent finish_reason "stop"; writeOpenAIChatStream omits when
+		// empty (tool_calls still wins when sawTool).
 		return state.completedFunctionCalls(event), true, nil
 	case "response.incomplete":
 		state.finish = "length"

@@ -7,7 +7,10 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 )
 
-func TestQuotaNeedsRevalidationCoversDevinChatQuotaCooldown(t *testing.T) {
+// Any provider that parks a whole account on a quota classification needs its
+// snapshot refreshed, not just Devin: otherwise the card keeps a stale snapshot
+// for the entire cool-down window (up to 24h) and nothing re-probes.
+func TestQuotaNeedsRevalidationCoversAccountQuotaCooldown(t *testing.T) {
 	now := time.Now()
 	cooling := Item{ID: "d1", Provider: "devin", LastKind: accounts.KindQuota, DownUntil: now.Add(48 * time.Hour)}
 	if !quotaNeedsRevalidation(cooling, now) {
@@ -25,8 +28,13 @@ func TestQuotaNeedsRevalidationCoversDevinChatQuotaCooldown(t *testing.T) {
 	}
 	other := cooling
 	other.Provider = "workbuddy"
-	if quotaNeedsRevalidation(other, now) {
-		t.Fatal("only devin uses the chat-quota revalidation path")
+	if !quotaNeedsRevalidation(other, now) {
+		t.Fatal("a non-devin account-wide quota cooldown is revalidated too")
+	}
+	otherModelScoped := other
+	otherModelScoped.UpstreamKind = accounts.KindRateLimit
+	if quotaNeedsRevalidation(otherModelScoped, now) {
+		t.Fatal("the upstream clock kind wins when it is set")
 	}
 	exceeded := Item{ID: "x", Provider: "workbuddy", Quota: &QuotaSnapshot{Exceeded: true}}
 	if !quotaNeedsRevalidation(exceeded, now) {

@@ -13,6 +13,13 @@ import (
 
 // sessionKeyFor is the shared implementation; PrepareInput carries an explicit
 // conversation id in addition to the legacy header.
+//
+// Affinity default: when clients omit conversation/session headers, a stable
+// ContentSessionSeed from the first-user (and prefix) fingerprint is still
+// hashed into the key so multi-turn chats stick to one account and providers
+// (Trae conversation_id / Qoder session_id) can derive a stable upstream id
+// via WithConversation. Only requests with no seed fall through to optional
+// shard fallback in Prepare.
 func sessionKeyFor(header, conversation string, identity auth.Identity, req translate.ChatRequest) string {
 	raw := strings.TrimSpace(header)
 	kind := "content"

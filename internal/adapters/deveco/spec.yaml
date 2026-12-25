@@ -1,0 +1,38 @@
+id: deveco
+label: DevEco Code
+runtime: in_process
+auth:
+  type: oauth
+  login: browser
+auth_types: [oauth]
+dialect: private
+native_entries: [chat]
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: true
+  reasoning: true
+  model_catalog: true
+  usage: true
+  login: true
+  browser_login: true
+  pat_login: false
+  import_export: true
+regions:
+  - id: cn
+    label: CN
+    chat_base: https://cn.devecostudio.huawei.com
+    billing_base: https://cn.devecostudio.huawei.com
+    auth_base: https://cn.devecostudio.huawei.com
+    default_domain: devecostudio.huawei.com
+default_region: cn
+catalog:
+  source: api
+  path: /v1/models
+transform_profile: compat
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - deveco-oauth-v1

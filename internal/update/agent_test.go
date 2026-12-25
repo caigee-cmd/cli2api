@@ -83,3 +83,13 @@ func TestHTTPAgentClientRejectsUnknownProtocol(t *testing.T) {
 		t.Fatalf("status = %+v err = %v", status, err)
 	}
 }
+
+func TestHTTPAgentClientUsesSharedTransportAndRefusesRedirects(t *testing.T) {
+	client := NewHTTPAgentClient("http://host.docker.internal:3011", "")
+	if err := client.client.CheckRedirect(&http.Request{}, nil); err != http.ErrUseLastResponse {
+		t.Fatalf("CheckRedirect=%v want ErrUseLastResponse", err)
+	}
+	if client.client.Transport == nil || client.client.Timeout != 8*time.Second {
+		t.Fatalf("client transport=%T timeout=%s", client.client.Transport, client.client.Timeout)
+	}
+}

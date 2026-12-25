@@ -1,12 +1,14 @@
 package opencode
 
 import (
-	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -32,53 +34,117 @@ func pathForProtocol(protocol string) string {
 	}
 }
 
+// openAIChatWire is the OpenAI chat-completions subset OpenCode accepts.
+// Gateway-only ChatRequest members are never copied (one Marshal, no map round-trip).
+type openAIChatWire struct {
+	Model               string                  `json:"model"`
+	Messages            []translate.ChatMessage `json:"messages"`
+	Stream              bool                    `json:"stream"`
+	MaxTokens           json.RawMessage         `json:"max_tokens,omitempty"`
+	MaxCompletionTokens json.RawMessage         `json:"max_completion_tokens,omitempty"`
+	Temperature         json.RawMessage         `json:"temperature,omitempty"`
+	TopP                json.RawMessage         `json:"top_p,omitempty"`
+	Stop                json.RawMessage         `json:"stop,omitempty"`
+	ParallelToolCalls   *bool                   `json:"parallel_tool_calls,omitempty"`
+	ResponseFormat      json.RawMessage         `json:"response_format,omitempty"`
+	Tools               json.RawMessage         `json:"tools,omitempty"`
+	ToolChoice          json.RawMessage         `json:"tool_choice,omitempty"`
+	ReasoningEffort     json.RawMessage         `json:"reasoning_effort,omitempty"`
+}
+
 // buildChatBody serializes the internal chat request for Chat Completions.
-// Developer roles become system. Gateway-only fields are removed so the
-// upstream sees an OpenAI chat body.
+// Developer roles become system. Gateway-only fields are omitted so the
+// upstream sees an OpenAI chat body — typed sanitize + one marshal.
 func buildChatBody(req translate.ChatRequest, model string) ([]byte, error) {
-	body, err := json.Marshal(req)
+	req.Messages = translate.SanitizeChatMessages(req.Messages)
+	rewriteDeveloperRoles(req.Messages)
+	wire := openAIChatWire{
+		Model:               model,
+		Messages:            req.Messages,
+		Stream:              true,
+		MaxTokens:           wireRaw(req.MaxTokens),
+		MaxCompletionTokens: wireRaw(req.MaxCompletionTokens),
+		Temperature:         wireRaw(req.Temperature),
+		TopP:                wireRaw(req.TopP),
+		Stop:                wireRaw(req.Stop),
+		ParallelToolCalls:   req.ParallelToolCalls,
+		ResponseFormat:      wireRaw(req.ResponseFormat),
+		Tools:               wireRaw(req.Tools),
+		ToolChoice:          wireRaw(req.ToolChoice),
+	}
+	if effort := wireRaw(req.ReasoningEffort); len(effort) > 0 && !rawStringEqualFold(effort, "none") {
+		wire.ReasoningEffort = effort
+	}
+	out, err := json.Marshal(wire)
 	if err != nil {
 		return nil, err
 	}
-	var obj map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	if err := decoder.Decode(&obj); err != nil {
-		return nil, err
-	}
-	obj["model"] = model
-	obj["stream"] = true
-	for _, key := range []string{
-		"is_reasoning", "enable_thinking", "enable_reasoning", "thinking",
-		"reasoning_budget_tokens", "context_length", "max_input_tokens", "is_max_mode",
-	} {
-		delete(obj, key)
-	}
-	for key, value := range obj {
-		if value == nil {
-			delete(obj, key)
-		}
-	}
-	if effort, _ := obj["reasoning_effort"].(string); strings.EqualFold(strings.TrimSpace(effort), "none") {
-		delete(obj, "reasoning_effort")
-	}
-	rewriteDeveloperRoles(obj)
-	return json.Marshal(obj)
+	return out, nil
 }
 
-func rewriteDeveloperRoles(obj map[string]any) {
-	messages, ok := obj["messages"].([]any)
-	if !ok {
-		return
-	}
-	for _, item := range messages {
-		message, ok := item.(map[string]any)
-		if !ok {
-			continue
+func applyEnginePrepare(ctx context.Context, payload []byte) []byte {
+	return engine.MaybePrepareJSON(ctx, "opencode", payload, func(m map[string]any) bool {
+		if fn := loadEnginePrepare(); fn != nil {
+			return fn(ctx, m)
 		}
-		role, _ := message["role"].(string)
-		if strings.EqualFold(strings.TrimSpace(role), "developer") {
-			message["role"] = "system"
+		return false
+	})
+}
+
+func wireRaw(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	return raw
+}
+
+func rawStringEqualFold(raw json.RawMessage, want string) bool {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(value), want)
+}
+
+func rewriteDeveloperRoles(messages []translate.ChatMessage) {
+	for i := range messages {
+		if strings.EqualFold(strings.TrimSpace(messages[i].Role), "developer") {
+			messages[i].Role = "system"
+		}
+	}
+}
+
+// PrepareBody rewrites an OpenAI chat body for the v2 Spec+Hooks path.
+// Typed ChatRequest builds still use buildChatBody / Anthropic / Responses.
+func PrepareBody(src []byte) []byte {
+	if len(src) == 0 {
+		return src
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(src, &obj); err != nil {
+		return src
+	}
+	prepareBodyObjLegacy(obj)
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return src
+	}
+	return out
+}
+
+func prepareBodyObjLegacy(obj map[string]any) {
+	translate.SanitizeOpenAIWireMessages(obj)
+	policy.ForceStreamTrue("opencode", obj)
+	if msgs, ok := obj["messages"].([]any); ok {
+		for _, mi := range msgs {
+			m, ok := mi.(map[string]any)
+			if !ok {
+				continue
+			}
+			role, _ := m["role"].(string)
+			if strings.EqualFold(strings.TrimSpace(role), "developer") {
+				m["role"] = "system"
+			}
 		}
 	}
 }
@@ -93,9 +159,14 @@ func buildAnthropicBody(req translate.ChatRequest, model string) ([]byte, error)
 				systemParts = append(systemParts, text)
 			}
 		case "tool", "function":
+			// Pass-through: drop id-less tool_result rather than invent "tool".
+			toolUseID := firstNonEmpty(msg.ToolCallID, msg.Name)
+			if toolUseID == "" {
+				continue
+			}
 			result := map[string]any{
 				"type":        "tool_result",
-				"tool_use_id": firstNonEmpty(msg.ToolCallID, msg.Name, "tool"),
+				"tool_use_id": toolUseID,
 				"content":     toolResultContent(msg),
 			}
 			if msg.ToolResultIsError {
@@ -162,6 +233,10 @@ func assistantBlocks(msg translate.ChatMessage) []any {
 		id, _ := call["id"].(string)
 		function, _ := call["function"].(map[string]any)
 		name, _ := function["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			// Pass-through: drop nameless tool_use rather than invent "tool".
+			continue
+		}
 		arguments, _ := function["arguments"].(string)
 		var input any = map[string]any{}
 		if strings.TrimSpace(arguments) != "" {
@@ -172,7 +247,7 @@ func assistantBlocks(msg translate.ChatMessage) []any {
 		blocks = append(blocks, map[string]any{
 			"type":  "tool_use",
 			"id":    firstNonEmpty(id, newID("toolu_")),
-			"name":  firstNonEmpty(name, "tool"),
+			"name":  name,
 			"input": input,
 		})
 	}
@@ -189,9 +264,14 @@ func buildResponsesBody(req translate.ChatRequest, model string) ([]byte, error)
 				instructions = append(instructions, text)
 			}
 		case "tool", "function":
+			// Pass-through: drop id-less function_call_output rather than invent "tool".
+			callID := firstNonEmpty(msg.ToolCallID, msg.Name)
+			if callID == "" {
+				continue
+			}
 			input = append(input, map[string]any{
 				"type":    "function_call_output",
-				"call_id": firstNonEmpty(msg.ToolCallID, msg.Name, "tool"),
+				"call_id": callID,
 				"output":  messageText(msg.Content),
 			})
 		case "assistant":
@@ -248,6 +328,10 @@ func responseFunctionCalls(raw json.RawMessage) []any {
 		id, _ := call["id"].(string)
 		function, _ := call["function"].(map[string]any)
 		name, _ := function["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			// Pass-through: drop nameless function_call rather than invent "tool".
+			continue
+		}
 		arguments, _ := function["arguments"].(string)
 		if strings.TrimSpace(arguments) == "" {
 			arguments = "{}"
@@ -255,7 +339,7 @@ func responseFunctionCalls(raw json.RawMessage) []any {
 		out = append(out, map[string]any{
 			"type":      "function_call",
 			"call_id":   firstNonEmpty(id, newID("call_")),
-			"name":      firstNonEmpty(name, "tool"),
+			"name":      name,
 			"arguments": arguments,
 		})
 	}
@@ -417,11 +501,11 @@ func anthropicToolChoice(raw json.RawMessage, parallel *bool) (map[string]any, b
 			}
 		}
 	}
+	// Pass-through: omit invents nothing. An explicit parallel_tool_calls=false
+	// only rides disable_parallel_tool_use when the client also named a choice;
+	// inventing type:"auto" solely to carry that flag is banned.
 	if len(choice) == 0 {
-		if !parallelDisabled {
-			return nil, true
-		}
-		return map[string]any{"type": "auto", "disable_parallel_tool_use": true}, true
+		return nil, true
 	}
 	if parallelDisabled {
 		choice["disable_parallel_tool_use"] = true
@@ -574,10 +658,13 @@ func requestMaxTokens(req translate.ChatRequest) int {
 		raw = req.MaxCompletionTokens
 	}
 	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		policy.LogInvent("opencode", "max_tokens", "protocol_required", "8192")
 		return defaultMaxTokens
 	}
 	var value int
 	if err := json.Unmarshal(raw, &value); err != nil || value <= 0 {
+		// Client sent a member; replace unusable values rather than invent on omit.
+		policy.LogInvent("opencode", "max_tokens", "protocol_override", "8192")
 		return defaultMaxTokens
 	}
 	return value

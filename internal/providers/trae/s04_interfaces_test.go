@@ -82,10 +82,7 @@ func TestMissingModelSettingReaderFallsBackToMaxMode(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got["is_max_mode"] != float64(1) {
-		t.Fatalf("legacy max-mode fallback not applied: %v", got)
-	}
-	if len(store.lookups) == 0 || store.lookups[0] != "trae/deepseek-v4-pro-official" {
-		t.Fatalf("lookup key mismatch: %v", store.lookups)
+	if _, ok := got["is_max_mode"]; ok {
+		t.Fatalf("pass-through must not invent legacy max-mode fallback: %v", got)
 	}
 }

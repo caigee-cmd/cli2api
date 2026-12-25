@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -17,17 +19,27 @@ import (
 
 func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST, OPTIONS")
 		writeAnthropicError(w, http.StatusMethodNotAllowed, "invalid_request_error", "POST only")
 		return
 	}
-	var source translate.AnthropicMessagesRequest
-	body := decodeRequestBody(w, r, maxChatRequestBytes, maxChatRequestBytes)
+	h.noteRequest()
+	timing, r := ensureRequestTiming(r)
+	r, releaseAdmission, admitted := h.beginRequestAdmission(w, r)
+	if !admitted {
+		return
+	}
+	defer releaseAdmission()
+	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()
 	if body.err != nil {
 		writeAnthropicRequestBodyError(w, body.err)
 		return
 	}
-	rawBody, readErr := readConversationBody(body, maxChatRequestBytes)
+	rawBody, readErr := readConversationBody(body, h.maxInflatedBodyBytes())
+	if readErr == nil {
+		readErr = chargeRequestAnalysisBytes(r.Context(), int64(len(rawBody)))
+	}
 	if readErr != nil {
 		if isRequestBodyTooLarge(readErr) {
 			writeAnthropicRequestBodyError(w, readErr)
@@ -36,9 +48,21 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", readErr.Error())
 		return
 	}
+	if mediaErr := rejectUnsupportedMediaRequest(rawBody, "anthropic_messages"); mediaErr != nil {
+		setErrorSourceHeader(w, executor.CooldownSourceGateway)
+		writeAnthropicCapabilityError(w, mediaErr)
+		return
+	}
+	envelope, err := translate.ParseMessagesEnvelope(rawBody)
+	if err != nil {
+		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	source := envelope.Request
+	sessionHints := envelope.Session
 	rectified := rawBody
 	var rectify translate.RectifyResult
-	if thinkingRectifierOn() && shouldRectifyAnthropicRequest(rawBody) {
+	if thinkingRectifierOn() && shouldRectifyAnthropicModel(source.Model) {
 		var rectifyErr error
 		rectified, rectify, rectifyErr = translate.RectifyAnthropicRequest(rawBody)
 		if rectifyErr != nil {
@@ -47,13 +71,15 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		}
 		if rectify.Applied {
 			w.Header().Set("X-CLI2API-Rectified", rectifySummary(rectify))
+			envelope, err = translate.ParseMessagesEnvelope(rectified)
+			if err != nil {
+				writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+				return
+			}
+			source = envelope.Request
 		}
 	}
-	if err := json.Unmarshal(rectified, &source); err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return
-	}
-	if id := conversationIDFromRequest(r, rawBody); id != "" {
+	if id := conversationIDFromMessages(r, &sessionHints); id != "" {
 		r = r.WithContext(WithConversationID(r.Context(), id))
 	}
 	request, err := translate.TranslateAnthropicMessages(source)
@@ -61,24 +87,68 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	timing.MarkParsed(time.Now().UTC())
 	execution, err := h.PrepareCompatibilityExecution(r, request)
 	if err != nil {
 		writeAnthropicCompatibilityError(w, err)
 		return
 	}
-	// Keep the exact Messages body (after the optional thinking rectifier) for
-	// same-protocol adapters. A native relay must not rebuild the message list
-	// from ChatRequest, which drops cache_control, metadata, and unknown blocks.
-	execution.Context = executor.WithRawRequest(execution.Context, translate.ClientProtocolAnthropic, rectified)
-	releaseKey, ok := h.reserveKeySlot(r)
-	if !ok {
-		writeAnthropicKeyConcurrencyLimited(w)
-		return
+	// Keep the client's exact Messages body for same-protocol adapters. A native
+	// relay must not rebuild the message list from ChatRequest, which drops
+	// cache_control, metadata, and unknown blocks — and it must not receive the
+	// rectified copy either: Anthropic-wire upstreams (MiniMax Code, custom
+	// Anthropic) require previous thinking blocks to be replayed verbatim so
+	// prefix caches and tool-call chains stay intact. The rectified copy only
+	// feeds the ChatRequest parsed for translated/OpenAI-compatible providers.
+	execution.Context = executor.WithRawRequest(execution.Context, translate.ClientProtocolAnthropic, rawBody)
+	if h.Executor.HasNativeResponsesRoute(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter) {
+		responsesRaw, convErr := translate.AnthropicMessagesToResponsesRequest(rawBody, execution.PublicModel)
+		if convErr != nil {
+			// Native Responses cannot represent this field; a native Anthropic
+			// route may still accept it verbatim, and plain chat fallback
+			// performs its own strict loss check below.
+		} else {
+			nativeRequest, parseErr := translate.ParseResponses(responsesRaw)
+			if parseErr != nil {
+				h.finishCompatibility(execution, "", execution.ProviderFilter, "", accounts.RequestStatusError, 0, nil, parseErr, 0, "")
+				writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", parseErr.Error())
+				return
+			}
+			execution.NativeRequest = nativeRequest
+			execution.UseNativeResponsesBridge = true
+		}
 	}
-	defer releaseKey()
+	if !execution.UseNativeResponsesBridge && !h.Executor.HasNativeAnthropicRoute(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter) {
+		if lossyErr := validateAnthropicChatFallbackLossless(rawBody); lossyErr != nil {
+			h.finishCompatibility(execution, "", execution.ProviderFilter, "", accounts.RequestStatusError, 0, nil, lossyErr, 0, "")
+			writeAnthropicCapabilityError(w, lossyErr)
+			return
+		}
+	}
 	w.Header().Set("X-Request-Id", execution.RequestID)
 	if execution.Request.Stream {
 		h.handleAnthropicMessagesStream(w, r, execution)
+		return
+	}
+	if execution.UseNativeResponsesBridge {
+		nativeResult, nativeErr := h.Executor.NativeResponsesNonStreamOnly(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
+		if nativeErr != nil {
+			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, nativeErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+			writeAnthropicCompatibilityError(w, nativeErr)
+			return
+		}
+		anthropicBody, convErr := translate.ResponsesResponseToAnthropicMessage(nativeResult.Response, execution.PublicModel, execution.RequestID)
+		if convErr != nil {
+			h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusError, 0, nil, convErr, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+			writeAnthropicCapabilityError(w, convErr)
+			return
+		}
+		h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusOK, 0, &StreamRelayStats{
+			PromptTokens: nativeResult.PromptTokens, CompletionTokens: nativeResult.OutputTokens, CachedTokens: nativeResult.CachedTokens, UsageSource: "upstream",
+		}, nil, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(anthropicBody)
 		return
 	}
 	result, err := h.Executor.ChatNonStream(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
@@ -87,12 +157,25 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicCompatibilityError(w, err)
 		return
 	}
-	h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusOK, 0, &StreamRelayStats{
+	stats := &StreamRelayStats{
 		PromptTokens: ptrInt(result.PromptTokens), CompletionTokens: ptrInt(result.CompletionTokens),
 		CacheReadTokens: result.CacheReadTokens, CacheWriteTokens: result.CacheWriteTokens,
 		CachedTokens: result.CachedTokens, UsageSource: result.UsageSource, Credits: result.Credits,
 		ConsumedCredits: result.ConsumedCredits, Model: result.Model,
-	}, nil, result.AttemptCount, result.ReasoningLevel)
+	}
+	if len(result.NativeAnthropicJSON) > 0 {
+		// A native Messages reply is relayed as-is; read its usage so request
+		// logs and cache-hit metrics are not zero for non-stream calls.
+		if prompt, completion, cacheRead, cacheWrite, ok := nativeAnthropicUsage(result.NativeAnthropicJSON); ok {
+			stats.PromptTokens = ptrInt(prompt)
+			stats.CompletionTokens = ptrInt(completion)
+			stats.CacheReadTokens = cacheRead
+			stats.CacheWriteTokens = cacheWrite
+			stats.CachedTokens = cacheRead
+			stats.UsageSource = "native"
+		}
+	}
+	h.finishCompatibility(execution, result.AccountID, result.Provider, result.Routing, accounts.RequestStatusOK, 0, stats, nil, result.AttemptCount, result.ReasoningLevel)
 	if len(result.NativeAnthropicJSON) > 0 {
 		body := translate.RestoreAnthropicMessageToolNames(result.NativeAnthropicJSON, execution.ToolNames)
 		w.Header().Set("Content-Type", "application/json")
@@ -108,26 +191,79 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.Request, execution Execution) {
-	upstream, err := h.Executor.ChatStreamProxy(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
+	// Same early-commit heartbeat as /v1/chat/completions: keep proxies and
+	// clients alive while ChatStreamProxy waits on the upstream head.
+	routeHint := &executor.StreamRouteHint{}
+	execution.Context = executor.WithStreamRouteHint(execution.Context, routeHint)
+	setHeaders := func() {
+		accountID, provider := routeHint.Get()
+		setCompatibilityStreamHeaders(w, accountID, firstNonEmpty(provider, execution.ProviderFilter))
+	}
+	markCommitted := func() { routeHint.MarkHeadersCommitted() }
+	heartbeat := newStreamHeartbeat(w)
+	heartbeat.Arm(setHeaders, markCommitted)
+
+	var upstream executor.StreamResult
+	var err error
+	if execution.UseNativeResponsesBridge {
+		upstream, err = h.Executor.ChatStreamProxyNativeOnly(execution.Context, execution.Request, execution.NativeRequest, execution.Prefer, execution.ProviderFilter)
+	} else {
+		upstream, err = h.Executor.ChatStreamProxy(execution.Context, execution.Request, execution.Prefer, execution.ProviderFilter)
+	}
 	if err != nil {
+		if heartbeat.Abandon() {
+			status := accounts.RequestStatusError
+			if heartbeat.clientGone() != nil || r.Context().Err() != nil {
+				status = accounts.RequestStatusCanceled
+				err = context.Canceled
+			}
+			h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, status, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
+			if status != accounts.RequestStatusCanceled {
+				_ = writeAnthropicStreamError(w, err)
+			}
+			return
+		}
 		h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusError, upstream.TTFBMs, nil, err, upstream.AttemptCount, upstream.ReasoningLevel)
 		writeAnthropicCompatibilityError(w, err)
 		return
 	}
+	committed := heartbeat.Adopt()
 	defer upstream.Response.Body.Close()
+	if heartbeat.clientGone() != nil || r.Context().Err() != nil {
+		h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusCanceled, upstream.TTFBMs, nil, context.Canceled, upstream.AttemptCount, upstream.ReasoningLevel)
+		return
+	}
 	h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, accounts.RequestStatusStreaming, upstream.TTFBMs, nil, nil, upstream.AttemptCount, upstream.ReasoningLevel)
-	setCompatibilityStreamHeaders(w, upstream.AccountID, firstNonEmpty(upstream.Provider, execution.ProviderFilter))
-	w.WriteHeader(http.StatusOK)
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
+	if !committed {
+		setCompatibilityStreamHeaders(w, upstream.AccountID, firstNonEmpty(upstream.Provider, execution.ProviderFilter))
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		markCommitted()
 	}
 	writer := compatibilityStreamWriter(w)
-	stats := StreamRelayStats{}
+	var stats StreamRelayStats
 	var relayErr error
-	if upstream.NativeAnthropic {
-		stats, relayErr = relayNativeAnthropicStream(writer, upstream.Response.Body, execution.ToolNames)
+	if upstream.NativeResponses {
+		pr, pw := io.Pipe()
+		go func() {
+			convertErr := translate.ResponsesSSEToAnthropicSSE(pw, upstream.Response.Body, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.RequestID)
+			_ = pw.CloseWithError(convertErr)
+		}()
+		defer pr.Close()
+		stats, relayErr = relayNativeAnthropicStream(writer, pr, execution.ToolNames)
 	} else {
-		stats, relayErr = RelayAnthropicStreamWithToolNames(writer, upstream.Response.Body, execution.RequestID, firstNonEmpty(execution.PublicModel, execution.Request.Model), execution.ToolNames)
+		stats, relayErr = relayAnthropicClientStream(
+			writer,
+			upstream.Response.Body,
+			execution.RequestID,
+			firstNonEmpty(execution.PublicModel, execution.Request.Model),
+			execution.ToolNames,
+			upstream.NativeAnthropic,
+			upstream.StreamFormat,
+			upstream.UsageSource,
+		)
 	}
 	status := streamLogStatus(relayErr, stats.SawDone, r.Context().Err() != nil)
 	h.recordStreamDiagnostic(execution.RequestID, upstream.Response, execution.Started, stats, relayErr, r.Context().Err())
@@ -144,15 +280,156 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 		h.Executor.CommitSession(execution.Context, execution.Request, upstream.Routing, firstNonEmpty(upstream.PoolAccountID, upstream.AccountID))
 		return
 	}
-	if !IsStreamClientDisconnect(relayErr) {
+	if !IsStreamClientDisconnect(relayErr) && stats.FinishReason != "error" {
 		_ = writeAnthropicStreamError(writer, relayErr)
 	}
 	h.observeCompatibilityStreamFailure(r, execution, upstream, relayErr)
 }
 
+func writeAnthropicCapabilityError(w http.ResponseWriter, err error) {
+	w.Header().Set("X-CLI2API-Error-Code", CapabilityUnsupportedCode)
+	setErrorSourceHeader(w, executor.CooldownSourceGateway)
+	status := http.StatusBadRequest
+	var capabilityErr *CapabilityUnsupportedError
+	if errors.As(err, &capabilityErr) {
+		if capabilityErr.Status >= 400 {
+			status = capabilityErr.Status
+		}
+		field := strings.TrimSpace(capabilityErr.Field)
+		body := map[string]any{
+			"type":    "invalid_request_error",
+			"code":    CapabilityUnsupportedCode,
+			"message": capabilityErr.Error(),
+		}
+		if field != "" {
+			body["field"] = field
+		}
+		writeJSON(w, status, map[string]any{"type": "error", "error": body})
+		return
+	}
+	var protocolErr *translate.ProtocolCapabilityError
+	if errors.As(err, &protocolErr) {
+		body := map[string]any{
+			"type":    "invalid_request_error",
+			"code":    CapabilityUnsupportedCode,
+			"message": protocolErr.Error(),
+		}
+		if field := strings.TrimSpace(protocolErr.Field); field != "" {
+			body["field"] = field
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"type": "error", "error": body})
+		return
+	}
+	var requestErr *chatHTTPError
+	if errors.As(err, &requestErr) {
+		if requestErr.Status >= 400 {
+			status = requestErr.Status
+		}
+		writeJSON(w, status, map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    "invalid_request_error",
+				"code":    firstNonEmpty(requestErr.Code, CapabilityUnsupportedCode),
+				"message": requestErr.Message,
+			},
+		})
+		return
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    "invalid_request_error",
+			"code":    CapabilityUnsupportedCode,
+			"message": err.Error(),
+		},
+	})
+}
+
+// validateAnthropicChatFallbackLossless rejects Anthropic request members that
+// TranslateAnthropicMessages flattens into ChatRequest when the request cannot
+// use native Anthropic passthrough or the direct Anthropic→Responses bridge.
+// Ordinary sampling parameters (top_k, plain thinking intent) follow the
+// documented OpenAI chat compatibility rules; signed thinking envelopes,
+// prompt-cache breakpoints, server-side tool history, and container/citation
+// blocks have no lossless ChatRequest representation.
+func validateAnthropicChatFallbackLossless(raw []byte) error {
+	var root map[string]json.RawMessage
+	if json.Unmarshal(raw, &root) != nil || root == nil {
+		return nil
+	}
+	for _, key := range []string{"thinking", "output_config", "top_k"} {
+		if value, ok := root[key]; ok && string(bytes.TrimSpace(value)) != "null" {
+			return &translate.ProtocolCapabilityError{
+				Field:      key,
+				Capability: "chat_completions",
+				Message:    "Anthropic sampling/reasoning control cannot be preserved when no native Responses or Anthropic passthrough route is available",
+			}
+		}
+	}
+	checkBlocks := func(rawBlocks json.RawMessage, basePath string) error {
+		var blocks []map[string]json.RawMessage
+		if json.Unmarshal(rawBlocks, &blocks) != nil {
+			return nil
+		}
+		for i, block := range blocks {
+			if rawVal, ok := block["cache_control"]; ok && string(bytes.TrimSpace(rawVal)) != "null" {
+				return &translate.ProtocolCapabilityError{Field: fmt.Sprintf("%s[%d].cache_control", basePath, i), Capability: "chat_completions", Message: "prompt cache breakpoints are not preserved on OpenAI chat fallback"}
+			}
+			typ := ""
+			_ = json.Unmarshal(block["type"], &typ)
+			switch typ {
+			case "thinking":
+				if rawSig, ok := block["signature"]; ok && string(bytes.TrimSpace(rawSig)) != "null" && len(bytes.TrimSpace(rawSig)) > 2 {
+					return &translate.ProtocolCapabilityError{Field: fmt.Sprintf("%s[%d].signature", basePath, i), Capability: "chat_completions", Message: "signed thinking envelopes cannot be stripped and replayed on a non-Anthropic route"}
+				}
+			case "redacted_thinking":
+				return &translate.ProtocolCapabilityError{Field: fmt.Sprintf("%s[%d].type", basePath, i), Capability: "chat_completions", Message: "redacted_thinking blocks cannot be represented in chat_completions"}
+			case "server_tool_use", "mcp_tool_use", "web_search_tool_result", "web_fetch_tool_result", "code_execution_tool_result", "mcp_tool_result":
+				return &translate.ProtocolCapabilityError{Field: fmt.Sprintf("%s[%d].type", basePath, i), Capability: "chat_completions", Message: "server-side tool history cannot be represented losslessly in chat_completions"}
+			}
+		}
+		return nil
+	}
+	if sysRaw, ok := root["system"]; ok && string(bytes.TrimSpace(sysRaw)) != "null" {
+		if err := checkBlocks(sysRaw, "system"); err != nil {
+			return err
+		}
+	}
+	var messages []struct {
+		Content json.RawMessage `json:"content"`
+	}
+	if rawMessages, ok := root["messages"]; ok {
+		_ = json.Unmarshal(rawMessages, &messages)
+	}
+	for i, msg := range messages {
+		if len(bytes.TrimSpace(msg.Content)) > 0 && bytes.TrimSpace(msg.Content)[0] == '[' {
+			if err := checkBlocks(msg.Content, fmt.Sprintf("messages[%d].content", i)); err != nil {
+				return err
+			}
+		}
+	}
+	if toolsRaw, ok := root["tools"]; ok {
+		var tools []map[string]json.RawMessage
+		if json.Unmarshal(toolsRaw, &tools) == nil {
+			for i, tool := range tools {
+				typ := ""
+				_ = json.Unmarshal(tool["type"], &typ)
+				if strings.HasPrefix(typ, "web_search") || strings.HasPrefix(typ, "web_fetch") || strings.HasPrefix(typ, "code_execution") || typ == "mcp_toolset" {
+					return &translate.ProtocolCapabilityError{Field: fmt.Sprintf("tools[%d].type", i), Capability: "chat_completions", Message: "server-side tool definitions cannot be executed on a plain chat_completions upstream"}
+				}
+				if rawVal, ok := tool["cache_control"]; ok && string(bytes.TrimSpace(rawVal)) != "null" {
+					return &translate.ProtocolCapabilityError{Field: fmt.Sprintf("tools[%d].cache_control", i), Capability: "chat_completions", Message: "tool cache breakpoints cannot be represented in chat_completions"}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func writeAnthropicCompatibilityError(w http.ResponseWriter, err error) {
 	var requestErr *chatHTTPError
 	if errors.As(err, &requestErr) {
+		setErrorSourceHeader(w, executor.CooldownSourceGateway)
 		writeAnthropicError(w, requestErr.Status, "invalid_request_error", requestErr.Message)
 		return
 	}
@@ -167,10 +444,14 @@ func writeAnthropicCompatibilityError(w http.ResponseWriter, err error) {
 		}
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", seconds))
 	}
+	setClassifiedErrorHeaders(w, classified)
 	writeAnthropicError(w, classified.Status, anthropicErrorType(classified.Kind), classified.Message)
 }
 
 func writeAnthropicError(w http.ResponseWriter, status int, errorType, message string) {
+	if w.Header().Get(ErrorSourceHeader) == "" {
+		setErrorSourceHeader(w, executor.CooldownSourceGateway)
+	}
 	if status < 400 {
 		status = http.StatusBadGateway
 	}
@@ -194,14 +475,8 @@ func anthropicErrorType(kind string) string {
 // OpenAI-compatible upstreams. Providers with signed/encrypted reasoning
 // envelopes (Codex, Kiro, Muse/Meta) need those blocks preserved for replay,
 // so the gateway must not strip them before the adapter sees the request.
-func shouldRectifyAnthropicRequest(raw []byte) bool {
-	var body struct {
-		Model string `json:"model"`
-	}
-	if json.Unmarshal(raw, &body) != nil {
-		return true
-	}
-	switch executor.ProviderPrefix(body.Model) {
+func shouldRectifyAnthropicModel(model string) bool {
+	switch executor.ProviderPrefix(model) {
 	case "codex", "kiro", "meta", "muse":
 		return false
 	default:
@@ -225,9 +500,8 @@ func anthropicMessageResponse(requestID, model, content, reasoning string, toolC
 		}
 		blocks = append(blocks, map[string]any{"type": "tool_use", "id": call.ID, "name": call.Name, "input": input})
 	}
-	if len(blocks) == 0 {
-		blocks = append(blocks, map[string]any{"type": "text", "text": ""})
-	}
+	// Pass-through: omit invented empty text blocks when the turn has no
+	// content, reasoning, or tool calls. Empty content[] stays empty.
 	usage := anthropicUsage(promptTokens, completionTokens, cacheReadTokens, cacheWriteTokens)
 	return map[string]any{
 		"id": "msg_" + requestID, "type": "message", "role": "assistant", "model": model,
@@ -236,30 +510,17 @@ func anthropicMessageResponse(requestID, model, content, reasoning string, toolC
 	}
 }
 
-func saturatingSubInt(value, subtract int) int {
-	if subtract <= 0 {
-		return value
-	}
-	if value <= subtract {
-		return 0
-	}
-	return value - subtract
-}
-
-func anthropicStopReason(finishReason string, toolCalls []proxyToolCall) string {
+// anthropicStopReason maps an OpenAI finish_reason. Pass-through: omit invents
+// neither end_turn nor tool_use when finish_reason is empty and there are no
+// tool calls (null stop_reason instead of inventing a completed turn).
+func anthropicStopReason(finishReason string, toolCalls []proxyToolCall) any {
 	if len(toolCalls) > 0 || finishReason == "tool_calls" {
 		return "tool_use"
 	}
-	switch finishReason {
-	case "length":
-		return "max_tokens"
-	case "content_filter":
-		// Anthropic exposes a refusal stop reason; end_turn would make a
-		// filtered response look like a normal completion to clients.
-		return "refusal"
-	default:
-		return "end_turn"
+	if strings.TrimSpace(finishReason) == "" {
+		return nil
 	}
+	return translate.MapOpenAIFinishToAnthropic(finishReason, false)
 }
 
 // rectifySummary is a bounded, non-sensitive diagnostic header. It never

@@ -77,7 +77,7 @@ func TestHeartbeatCommitsHeadersWhileUpstreamHeadIsPending(t *testing.T) {
 	if h == nil {
 		t.Fatal("heartbeat disabled for a flushing writer")
 	}
-	h.Arm(headerFunc(w))
+	h.Arm(headerFunc(w), nil)
 
 	// Simulate the handler blocked on the upstream.
 	time.Sleep(150 * time.Millisecond)
@@ -105,7 +105,7 @@ func TestHeartbeatCommitsHeadersWhileUpstreamHeadIsPending(t *testing.T) {
 func TestHeartbeatDoesNotCommitBeforeDeadline(t *testing.T) {
 	w := newRecordingWriter()
 	h := newStreamHeartbeatWith(w, 5*time.Second, time.Second)
-	h.Arm(headerFunc(w))
+	h.Arm(headerFunc(w), nil)
 
 	if committed := h.Adopt(); committed {
 		t.Fatal("Adopt reported a commit, but the timer had not fired")
@@ -126,7 +126,7 @@ func TestHeartbeatDoesNotCommitBeforeDeadline(t *testing.T) {
 func TestHeartbeatAbandonReportsCommit(t *testing.T) {
 	w := newRecordingWriter()
 	h := newStreamHeartbeatWith(w, 50*time.Millisecond, 20*time.Millisecond)
-	h.Arm(headerFunc(w))
+	h.Arm(headerFunc(w), nil)
 	time.Sleep(150 * time.Millisecond)
 
 	if committed := h.Abandon(); !committed {
@@ -141,7 +141,7 @@ func TestHeartbeatAbandonReportsCommit(t *testing.T) {
 func TestHeartbeatAbandonBeforeDeadlineKeepsStatusPath(t *testing.T) {
 	w := newRecordingWriter()
 	h := newStreamHeartbeatWith(w, 5*time.Second, time.Second)
-	h.Arm(headerFunc(w))
+	h.Arm(headerFunc(w), nil)
 
 	if committed := h.Abandon(); committed {
 		t.Fatal("Abandon reported a commit before the deadline")
@@ -163,7 +163,7 @@ func TestHeartbeatDisabledWithoutFlusher(t *testing.T) {
 		t.Fatal("heartbeat should be nil for a non-flushing writer")
 	}
 	// All methods must be nil-safe.
-	h.Arm(func() { t.Fatal("setHeaders must not run") })
+	h.Arm(func() { t.Fatal("setHeaders must not run") }, nil)
 	if h.Adopt() || h.Abandon() || h.clientGone() != nil {
 		t.Fatal("nil heartbeat must be inert")
 	}
@@ -174,7 +174,7 @@ func TestHeartbeatDisabledWithoutFlusher(t *testing.T) {
 func TestHeartbeatPumpStopsAfterAdopt(t *testing.T) {
 	w := newRecordingWriter()
 	h := newStreamHeartbeatWith(w, 30*time.Millisecond, 10*time.Millisecond)
-	h.Arm(headerFunc(w))
+	h.Arm(headerFunc(w), nil)
 	time.Sleep(90 * time.Millisecond)
 
 	if !h.Adopt() {
@@ -197,7 +197,7 @@ func TestHeartbeatRecordsClientWriteError(t *testing.T) {
 	w := newRecordingWriter()
 	w.writeErr = errWriteClosed
 	h := newStreamHeartbeatWith(w, 30*time.Millisecond, 10*time.Millisecond)
-	h.Arm(headerFunc(w))
+	h.Arm(headerFunc(w), nil)
 	time.Sleep(90 * time.Millisecond)
 
 	if h.Adopt() != true {
@@ -208,7 +208,33 @@ func TestHeartbeatRecordsClientWriteError(t *testing.T) {
 	}
 }
 
-var errWriteClosed = &StreamRelayWriteError{err: http.ErrHandlerTimeout}
+var errWriteClosed = newStreamWriteError(http.ErrHandlerTimeout)
+
+// onCommitted must run only after WriteHeader so failover guards see headers
+// as committed once they are already on the wire.
+func TestHeartbeatOnCommittedRunsAfterWriteHeader(t *testing.T) {
+	w := newRecordingWriter()
+	h := newStreamHeartbeatWith(w, 40*time.Millisecond, 20*time.Millisecond)
+	var sawCommitted bool
+	h.Arm(func() {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	}, func() {
+		w.mu.Lock()
+		status := w.status
+		w.mu.Unlock()
+		if status != http.StatusOK {
+			t.Errorf("onCommitted before WriteHeader: status=%d", status)
+		}
+		sawCommitted = true
+	})
+	time.Sleep(120 * time.Millisecond)
+	if !h.Adopt() {
+		t.Fatal("expected the headers to be committed")
+	}
+	if !sawCommitted {
+		t.Fatal("onCommitted did not run")
+	}
+}
 
 // Identity headers registered in setHeaders must already be on the writer when
 // the timer commits, because WriteHeader is the last chance to send them.
@@ -220,7 +246,7 @@ func TestHeartbeatCommitsAccountProviderHeaders(t *testing.T) {
 		w.Header().Set("X-Qoder-Account", "acct-1")
 		w.Header().Set("X-CLI2API-Account", "acct-1")
 		w.Header().Set("X-CLI2API-Provider", "qoder")
-	})
+	}, nil)
 	time.Sleep(120 * time.Millisecond)
 	if !h.Adopt() {
 		t.Fatal("expected the headers to be committed")

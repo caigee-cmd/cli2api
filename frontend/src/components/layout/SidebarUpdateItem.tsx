@@ -22,7 +22,7 @@ export function SidebarUpdateItem({ collapsed, onNavigate }: { collapsed: boolea
   const release = hasUpdate
     ? info.release
     : info.recent_releases?.find((item) => item.tag_name === info.current_version) ?? info.release
-  const label = hasUpdate ? t('sidebarNewVersion', { version }) : t('versionUpdate')
+  const label = hasUpdate ? (info.same_version ? t('sidebarNewBuild', { version }) : t('sidebarNewVersion', { version })) : t('versionUpdate')
   const Icon = hasUpdate ? ArrowCircleUp : Notebook
 
   return (

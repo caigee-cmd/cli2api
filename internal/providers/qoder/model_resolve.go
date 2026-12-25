@@ -2,12 +2,14 @@ package qoder
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -104,8 +106,8 @@ func resolveCatalogModel(ctx context.Context, catalogOf func(context.Context) ([
 
 // applyCatalogEntry fills model_config from the matched catalog entry.
 // Reasoning: an explicit request level wins ("none" forces off, any other
-// level forces on, unchanged from before); with no level the catalog's
-// is_reasoning decides instead of the previous hard false.
+// level forces on). Client omit is pass-through — catalog is_reasoning is not
+// invented onto the wire.
 func applyCatalogEntry(plain map[string]any, req translate.ChatRequest, entry map[string]any) {
 	if entry == nil {
 		return
@@ -123,18 +125,7 @@ func applyCatalogEntry(plain map[string]any, req translate.ChatRequest, entry ma
 	if n, ok := rawNumber(req.MaxInputTokens); !ok || n <= 0 {
 		if n, ok := numberFieldValue(entry, "max_input_tokens"); ok && n > 0 {
 			cfg["max_input_tokens"] = n
-		}
-	}
-	if resolvedReasoningLevel(req) == "" {
-		if v, ok := entry["is_reasoning"].(bool); ok {
-			cfg["is_reasoning"] = v
-			if cc, _ := plain["chat_context"].(map[string]any); cc != nil {
-				if extra, _ := cc["extra"].(map[string]any); extra != nil {
-					if mc, _ := extra["modelConfig"].(map[string]any); mc != nil {
-						mc["is_reasoning"] = v
-					}
-				}
-			}
+			policy.LogInvent("qoder", "max_input_tokens", "protocol_required", fmt.Sprintf("%v", n))
 		}
 	}
 }
