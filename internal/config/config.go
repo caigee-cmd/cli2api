@@ -40,15 +40,12 @@ const (
 	DefaultReadyDrainDelay = 12 * time.Second
 )
 
-// Default admission limits protect the process and personal upstream accounts
-// from unbounded concurrent work. An explicitly configured zero disables the
-// corresponding layer.
+// Default admission limits protect ingress memory. Request concurrency is
+// intentionally not capped here: account MaxInFlight is the sole concurrency
+// authority.
 const (
-	DefaultAdmissionGlobalMaxInFlight   = 128
-	DefaultAdmissionAPIKeyMaxInFlight   = 16
-	DefaultAdmissionProviderMaxInFlight = 32
-	DefaultAdmissionMemoryBudgetBytes   = int64(268435456) // 256 MiB
-	DefaultAdmissionRetryAfter          = time.Second
+	DefaultAdmissionMemoryBudgetBytes = int64(268435456) // 256 MiB
+	DefaultAdmissionRetryAfter        = time.Second
 )
 
 type Config struct {
@@ -99,13 +96,10 @@ type Config struct {
 	MasterKeyFile          string
 	MasterKeyID            string
 	MasterKeyRotationFiles string
-	// Admission limits are process-wide, per-API-key, and per-provider caps.
-	// Zero disables a layer; negative values make Load fail closed.
-	AdmissionGlobalMaxInFlight   int
-	AdmissionAPIKeyMaxInFlight   int
-	AdmissionProviderMaxInFlight int
-	AdmissionMemoryBudgetBytes   int64
-	AdmissionRetryAfter          time.Duration
+	// AdmissionMemoryBudgetBytes bounds process-wide ingress memory. Request
+	// concurrency is owned solely by account MaxInFlight in executor.Pool.
+	AdmissionMemoryBudgetBytes int64
+	AdmissionRetryAfter        time.Duration
 }
 
 func Load() (Config, error) {
@@ -120,18 +114,6 @@ func Load() (Config, error) {
 	masterKeyFile := strings.TrimSpace(os.Getenv("CLI2API_MASTER_KEY_FILE"))
 	masterKeyID := strings.TrimSpace(os.Getenv("CLI2API_MASTER_KEY_ID"))
 	masterKeyRotationFiles := strings.TrimSpace(os.Getenv("CLI2API_MASTER_KEY_ROTATION_FILES"))
-	admissionGlobalMaxInFlight, err := parseNonNegativeIntEnv("CLI2API_ADMISSION_GLOBAL_MAX_INFLIGHT", os.Getenv("CLI2API_ADMISSION_GLOBAL_MAX_INFLIGHT"), DefaultAdmissionGlobalMaxInFlight)
-	if err != nil {
-		return Config{}, err
-	}
-	admissionAPIKeyMaxInFlight, err := parseNonNegativeIntEnv("CLI2API_ADMISSION_API_KEY_MAX_INFLIGHT", os.Getenv("CLI2API_ADMISSION_API_KEY_MAX_INFLIGHT"), DefaultAdmissionAPIKeyMaxInFlight)
-	if err != nil {
-		return Config{}, err
-	}
-	admissionProviderMaxInFlight, err := parseNonNegativeIntEnv("CLI2API_ADMISSION_PROVIDER_MAX_INFLIGHT", os.Getenv("CLI2API_ADMISSION_PROVIDER_MAX_INFLIGHT"), DefaultAdmissionProviderMaxInFlight)
-	if err != nil {
-		return Config{}, err
-	}
 	admissionMemoryBudgetBytes, err := parseNonNegativeInt64Env("CLI2API_ADMISSION_MEMORY_BUDGET_BYTES", os.Getenv("CLI2API_ADMISSION_MEMORY_BUDGET_BYTES"), DefaultAdmissionMemoryBudgetBytes)
 	if err != nil {
 		return Config{}, err
@@ -224,45 +206,42 @@ func Load() (Config, error) {
 		runtimeDir = "/tmp/cli2api-runtime"
 	}
 	return Config{
-		Host:                         host,
-		Port:                         port,
-		ProxyAPIKey:                  "",
-		ProxyURL:                     strings.TrimSpace(os.Getenv("QODER_PROXY_URL")),
-		MaxRetryAccounts:             maxRetryAccounts,
-		QoderHome:                    home,
-		DataDir:                      dataDir,
-		RuntimeDir:                   runtimeDir,
-		WorkerBasePort:               workerBasePort,
-		NodeBinary:                   firstNonEmpty(os.Getenv("QODER_NODE_BINARY"), "node"),
-		WorkerDaemonPath:             firstNonEmpty(os.Getenv("QODER_WORKER_DAEMON"), "worker/src/daemon.mjs"),
-		QoderCLIPath:                 firstNonEmpty(os.Getenv("QODERCLI_JS"), "/opt/qodercli.js"),
-		QoderCNCLIPath:               firstNonEmpty(os.Getenv("QODERCNCLI_JS"), "/opt/qoderclicn.js"),
-		PlainTemplatePath:            firstNonEmpty(os.Getenv("PLAIN_TEMPLATE_PATH"), "worker/last-plain.sample.json"),
-		UpdateSocketPath:             firstNonEmpty(os.Getenv("UPDATE_SOCKET_PATH"), "/run/cli2api-updater/updater.sock"),
-		UpdateAgentURL:               strings.TrimSpace(os.Getenv("UPDATE_AGENT_URL")),
-		UpdateAgentToken:             strings.TrimSpace(os.Getenv("UPDATE_AGENT_TOKEN")),
-		UpdateGitHubToken:            strings.TrimSpace(os.Getenv("UPDATE_GITHUB_TOKEN")),
-		CatalogRefreshInterval:       catalogRefreshInterval(os.Getenv("CLI2API_CATALOG_REFRESH_INTERVAL")),
-		IdleSelfTestEnabled:          idleSelfTestEnabled,
-		IdleSelfTestIdleAfter:        idleSelfTestIdleAfter,
-		IdleSelfTestInterval:         idleSelfTestInterval,
-		IdleSelfTestDailyMax:         idleSelfTestDailyMax,
-		IdleSelfTestAllowPaid:        idleSelfTestAllowPaid,
-		MaxRequestBodyBytes:          maxBody,
-		MaxInflatedBodyBytes:         maxInflated,
-		BodyReadTimeout:              bodyReadTimeout,
-		ShutdownTimeout:              shutdownTimeout,
-		ReadyDrainDelay:              readyDrainDelay,
-		CreditFloor:                  creditFloor,
-		PercentFloor:                 percentFloor,
-		MasterKeyFile:                masterKeyFile,
-		MasterKeyID:                  masterKeyID,
-		MasterKeyRotationFiles:       masterKeyRotationFiles,
-		AdmissionGlobalMaxInFlight:   admissionGlobalMaxInFlight,
-		AdmissionAPIKeyMaxInFlight:   admissionAPIKeyMaxInFlight,
-		AdmissionProviderMaxInFlight: admissionProviderMaxInFlight,
-		AdmissionMemoryBudgetBytes:   admissionMemoryBudgetBytes,
-		AdmissionRetryAfter:          admissionRetryAfter,
+		Host:                       host,
+		Port:                       port,
+		ProxyAPIKey:                "",
+		ProxyURL:                   strings.TrimSpace(os.Getenv("QODER_PROXY_URL")),
+		MaxRetryAccounts:           maxRetryAccounts,
+		QoderHome:                  home,
+		DataDir:                    dataDir,
+		RuntimeDir:                 runtimeDir,
+		WorkerBasePort:             workerBasePort,
+		NodeBinary:                 firstNonEmpty(os.Getenv("QODER_NODE_BINARY"), "node"),
+		WorkerDaemonPath:           firstNonEmpty(os.Getenv("QODER_WORKER_DAEMON"), "worker/src/daemon.mjs"),
+		QoderCLIPath:               firstNonEmpty(os.Getenv("QODERCLI_JS"), "/opt/qodercli.js"),
+		QoderCNCLIPath:             firstNonEmpty(os.Getenv("QODERCNCLI_JS"), "/opt/qoderclicn.js"),
+		PlainTemplatePath:          firstNonEmpty(os.Getenv("PLAIN_TEMPLATE_PATH"), "worker/last-plain.sample.json"),
+		UpdateSocketPath:           firstNonEmpty(os.Getenv("UPDATE_SOCKET_PATH"), "/run/cli2api-updater/updater.sock"),
+		UpdateAgentURL:             strings.TrimSpace(os.Getenv("UPDATE_AGENT_URL")),
+		UpdateAgentToken:           strings.TrimSpace(os.Getenv("UPDATE_AGENT_TOKEN")),
+		UpdateGitHubToken:          strings.TrimSpace(os.Getenv("UPDATE_GITHUB_TOKEN")),
+		CatalogRefreshInterval:     catalogRefreshInterval(os.Getenv("CLI2API_CATALOG_REFRESH_INTERVAL")),
+		IdleSelfTestEnabled:        idleSelfTestEnabled,
+		IdleSelfTestIdleAfter:      idleSelfTestIdleAfter,
+		IdleSelfTestInterval:       idleSelfTestInterval,
+		IdleSelfTestDailyMax:       idleSelfTestDailyMax,
+		IdleSelfTestAllowPaid:      idleSelfTestAllowPaid,
+		MaxRequestBodyBytes:        maxBody,
+		MaxInflatedBodyBytes:       maxInflated,
+		BodyReadTimeout:            bodyReadTimeout,
+		ShutdownTimeout:            shutdownTimeout,
+		ReadyDrainDelay:            readyDrainDelay,
+		CreditFloor:                creditFloor,
+		PercentFloor:               percentFloor,
+		MasterKeyFile:              masterKeyFile,
+		MasterKeyID:                masterKeyID,
+		MasterKeyRotationFiles:     masterKeyRotationFiles,
+		AdmissionMemoryBudgetBytes: admissionMemoryBudgetBytes,
+		AdmissionRetryAfter:        admissionRetryAfter,
 	}, nil
 }
 

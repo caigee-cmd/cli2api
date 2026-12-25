@@ -114,31 +114,6 @@ func TestBodyBudgetHonorsCanceledContext(t *testing.T) {
 	}
 }
 
-func TestAdmissionAPIKeyLimitOverride(t *testing.T) {
-	c := mustNew(t, admission.Config{APIKeyMaxInFlight: 1}, nil)
-	override := 2
-	r1, err := c.TryAcquire(admission.AcquireRequest{APIKeyID: "k", APIKeyLimitSet: true, APIKeyLimit: override})
-	if err != nil {
-		t.Fatalf("first override acquire: %v", err)
-	}
-	r2, err := c.TryAcquire(admission.AcquireRequest{APIKeyID: "k", APIKeyLimitSet: true, APIKeyLimit: override})
-	if err != nil {
-		t.Fatalf("second override acquire: %v", err)
-	}
-	if _, err := c.TryAcquire(admission.AcquireRequest{APIKeyID: "k", APIKeyLimitSet: true, APIKeyLimit: override}); !errors.Is(err, admission.ErrRateLimited) {
-		t.Fatalf("third override acquire error = %v, want ErrRateLimited", err)
-	}
-	r1()
-	r2()
-
-	// An explicit non-positive override disables the per-key layer for this request.
-	unlimited, err := c.TryAcquire(admission.AcquireRequest{APIKeyID: "k", APIKeyLimitSet: true, APIKeyLimit: 0})
-	if err != nil {
-		t.Fatalf("unlimited override acquire: %v", err)
-	}
-	unlimited()
-}
-
 func TestBodyBudgetAnalysisReservationIsTargetNotAdditive(t *testing.T) {
 	shared, err := admission.NewMemoryBudget(64)
 	if err != nil {

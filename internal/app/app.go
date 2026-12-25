@@ -274,23 +274,15 @@ func buildApp(cfg config.Config, store *sqlstore.Store, keyring *secrets.Keyring
 	if strings.TrimSpace(cfg.UpdateAgentURL) != "" {
 		agent = appupdate.NewHTTPAgentClient(cfg.UpdateAgentURL, cfg.UpdateAgentToken)
 	}
-	// Account capacity remains owned by the executor Pool, but admission owns
-	// the attempt-time provider+account lease through this callback adapter.
-	// Executor detects the adapter and avoids a second Pool.Acquire.
-	accountAdmission := admission.NewAccountCallbacks(pool.Acquire, pool.Release)
 	admissionController, err := admission.New(admission.Config{
-		GlobalMaxInFlight:   cfg.AdmissionGlobalMaxInFlight,
-		APIKeyMaxInFlight:   cfg.AdmissionAPIKeyMaxInFlight,
-		ProviderMaxInFlight: cfg.AdmissionProviderMaxInFlight,
-		MemoryBudgetBytes:   cfg.AdmissionMemoryBudgetBytes,
-		RetryAfter:          cfg.AdmissionRetryAfter,
-	}, accountAdmission)
+		MemoryBudgetBytes: cfg.AdmissionMemoryBudgetBytes,
+		RetryAfter:        cfg.AdmissionRetryAfter,
+	}, nil)
 	if err != nil {
 		return fail(fmt.Errorf("initialize admission controller: %w", err))
 	}
 	chatExecutor := executor.NewChatExecutor(pool, proxyAPIKey)
 	chatExecutor.MaxAttempts = cfg.MaxRetryAccounts
-	chatExecutor.Admission = admissionController
 	chatExecutor.Providers = providerReg
 	chatExecutor.OnAttempt = recorder.Attempt
 	chatExecutor.OnInFlightAcquire = recorder.BindAccount
@@ -319,6 +311,7 @@ func buildApp(cfg config.Config, store *sqlstore.Store, keyring *secrets.Keyring
 		SpecRegistry:   specReg,
 		Recorder:       recorder,
 		Ring:           ring,
+		Admission:      admissionController,
 		stopLogs:       stopLogs,
 		bgCancel:       bgCancel,
 		store:          store,

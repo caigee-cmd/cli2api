@@ -6,13 +6,11 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/core/admission"
 	"github.com/caigee-cmd/cli2api/internal/endpoint"
 )
 
 type admissionRequestState struct {
-	lease      *admission.AdmissionLease
 	bodyBudget *admission.BodyBudget
 }
 
@@ -51,13 +49,15 @@ func bodyBudgetFromContext(ctx context.Context) *admission.BodyBudget {
 	return nil
 }
 
-// beginRequestAdmission acquires the process-global and per-API-key admission
-// layers after authentication and before the request body is read. The returned
-// cleanup releases the admission lease and the progressive body-memory budget;
-// callers must defer it for the whole request, including streaming responses.
+// beginRequestAdmission attaches the progressive ingress body-memory budget
+// after authentication and before the request body is read. It does not enforce
+// global, API-key or provider concurrency caps: account MaxInFlight is the sole
+// request concurrency limit. The returned cleanup releases the body-memory
+// budget; callers must defer it for the whole request, including streaming
+// responses.
 //
 // When Admission is nil (focused tests and embedders), this is a no-op and the
-// legacy KeyInFlight path remains available.
+// request runs without a process memory budget.
 func (h *Handler) beginRequestAdmission(w http.ResponseWriter, r *http.Request) (*http.Request, func(), bool) {
 	if h == nil || h.Admission == nil {
 		return r, func() {}, true
@@ -65,33 +65,10 @@ func (h *Handler) beginRequestAdmission(w http.ResponseWriter, r *http.Request) 
 	if r == nil {
 		return r, func() {}, true
 	}
-	identity := h.requestIdentity(r)
-	// The console identity is still business traffic when it reaches an
-	// inference endpoint via /api/chat. It must take the global slot and the
-	// ingress memory budget like any other request so a console-key caller
-	// cannot bypass body parsing limits. It never consumes a named API-key
-	// slot because the console key is operator traffic, not a client key.
-	req := admission.AcquireRequest{}
-	if identity.Kind == auth.KindKey && identity.KeyID != "" {
-		req.APIKeyID = identity.KeyID
-		// A positive per-key limit overrides the process default. Zero means
-		// "use the configured default", preserving the single counter
-		// authority while still letting an operator raise a specific key.
-		if identity.MaxInFlight > 0 {
-			req.APIKeyLimit = identity.MaxInFlight
-			req.APIKeyLimitSet = true
-		}
-	}
-	lease, err := h.Admission.TryAcquireLease(req)
-	if err != nil {
-		writeAdmissionHTTPError(w, r, err)
-		return r, func() {}, false
-	}
-	state := &admissionRequestState{lease: lease}
+	state := &admissionRequestState{}
 	if budget := h.Admission.Memory(); budget != nil {
 		bodyBudget, budgetErr := admission.NewBodyBudget(budget, h.maxInflatedBodyBytes())
 		if budgetErr != nil {
-			lease.Release()
 			writeAdmissionHTTPError(w, r, budgetErr)
 			return r, func() {}, false
 		}
@@ -101,7 +78,6 @@ func (h *Handler) beginRequestAdmission(w http.ResponseWriter, r *http.Request) 
 		if state.bodyBudget != nil {
 			state.bodyBudget.Release()
 		}
-		state.lease.Release()
 	}
 	return r.WithContext(withAdmissionState(r.Context(), state)), cleanup, true
 }

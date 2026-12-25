@@ -265,6 +265,26 @@ func TestMaxInFlightUnsetDoesNotBlock(t *testing.T) {
 	}
 }
 
+func TestPoolStateChangedBroadcastsOnSlotRelease(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", MaxInFlight: 1})
+	if !p.Acquire("a") {
+		t.Fatal("first acquire should succeed")
+	}
+	changed := p.StateChanged()
+	select {
+	case <-changed:
+		t.Fatal("slot state changed before Release")
+	default:
+	}
+	p.Release("a")
+	select {
+	case <-changed:
+	default:
+		t.Fatal("Release did not wake a waiter")
+	}
+}
+
 func TestWeightedRotationIsProportional(t *testing.T) {
 	p := NewPool([]string{"http://a:3020", "http://b:3020"}, []string{"a", "b"})
 	p.SetRoutingStrategy(RoutingStrategyWeightedRoundRobin)

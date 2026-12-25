@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/app"
@@ -165,40 +166,9 @@ func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T)
 	}
 }
 
-func TestSaturatedPoolKeepsFiveSecondRetryAfter(t *testing.T) {
+func TestSaturatedPoolWaitsWithoutLocalRateLimit(t *testing.T) {
 	a := regressionApp(t)
 	h := a.Handler()
-	var calls atomic.Int32
-	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// App startup background loops may probe the worker's admin endpoints
-		// while this test sets up its saturated pool item. Answer those probes
-		// deterministically so they never mark the account unready or get
-		// mistaken for a chat request.
-		switch r.URL.Path {
-		case "/health":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok": true, "ready": true, "hot": true, "uid": "u-saturated",
-			})
-		case "/admin/models":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"data": []map[string]any{{"id": "glm-5.2", "native_model": "glm-5.2"}},
-			})
-		case "/admin/quota":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"quota": map[string]any{
-					"isQuotaExceeded": false,
-					"fetchedAt":       "now",
-					"userQuota":       map[string]any{"total": 100.0, "used": 10.0, "remaining": 90.0, "unit": "credits"},
-				},
-			})
-		default:
-			calls.Add(1)
-			t.Error("saturated pool must not call upstream")
-		}
-	}))
-	defer worker.Close()
-	// Keep Enabled true: a disabled store row can be stripped from the pool by
-	// recovery, which flakes CI as no_accounts instead of capacity Retry-After.
 	account, err := a.Manager.Store().Create(context.Background(), accounts.CreateAccount{
 		Name: "saturated", Provider: "qoder", Enabled: true,
 	})
@@ -206,7 +176,7 @@ func TestSaturatedPoolKeepsFiveSecondRetryAfter(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.Pool.Upsert(executor.Item{
-		ID: account.ID, Provider: "qoder", Runtime: "child_process", URL: worker.URL,
+		ID: account.ID, Provider: "qoder", Runtime: "child_process",
 		Models: []string{"glm-5.2"}, MaxInFlight: 1,
 	})
 	a.Pool.MergeHealth(account.ID, true, true, 0, 0, "")
@@ -218,28 +188,33 @@ func TestSaturatedPoolKeepsFiveSecondRetryAfter(t *testing.T) {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%v", path, stream), func(t *testing.T) {
 				body := fmt.Sprintf(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hello"}],"max_tokens":32,"stream":%v}`, stream)
-				if path == "/v1/messages" {
-					body = fmt.Sprintf(`{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hello"}],"max_tokens":32,"stream":%v}`, stream)
-				}
 				if path == "/v1/responses" {
 					body = fmt.Sprintf(`{"model":"qoder/glm-5.2","input":"hello","stream":%v}`, stream)
 				}
-				got := serveRegression(h, "POST", path, "old-key", body)
-				if got.Code != http.StatusTooManyRequests {
-					t.Fatalf("status=%d body=%s", got.Code, got.Body.String())
+				ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+				defer cancel()
+				r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				r = r.WithContext(ctx)
+				r.Header.Set("Authorization", "Bearer old-key")
+				r.Header.Set("Content-Type", "application/json")
+				got := httptest.NewRecorder()
+				h.ServeHTTP(got, r)
+				if got.Code == http.StatusTooManyRequests {
+					t.Fatalf("saturated account produced local 429: body=%s", got.Body.String())
 				}
-				if got.Header().Get("Retry-After") != "5" {
-					t.Fatalf("Retry-After=%q want 5 body=%s", got.Header().Get("Retry-After"), got.Body.String())
+				if got.Header().Get("Retry-After") != "" {
+					t.Fatalf("saturated account produced synthetic Retry-After=%q", got.Header().Get("Retry-After"))
 				}
 				item, _ := a.Pool.ByID(account.ID)
 				if !item.DownUntil.IsZero() {
-					t.Fatalf("capacity error cooled account until %v", item.DownUntil)
+					t.Fatalf("waiting on account capacity cooled account until %v", item.DownUntil)
 				}
 			})
 		}
 	}
-	if calls.Load() != 0 {
-		t.Fatalf("upstream calls=%d", calls.Load())
+	a.Pool.Release(account.ID)
+	if item, _ := a.Pool.ByID(account.ID); item.InFlight != 0 {
+		t.Fatalf("account slot leaked: InFlight=%d", item.InFlight)
 	}
 }
 

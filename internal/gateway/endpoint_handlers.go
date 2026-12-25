@@ -47,13 +47,6 @@ func (h *Handler) HandleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		WriteEmbeddingsHTTPError(w, err)
 		return
 	}
-	releaseKey, ok := h.reserveKeySlot(r)
-	if !ok {
-		h.finishRequestLog(execution.RequestID, execution.Started, execution.Request, execution.PublicModel, "", execution.ProviderFilter, "", accounts.RequestStatusError, 0, nil, errKeyConcurrencyLimited, 0, "")
-		writeEmbeddingsKeyConcurrencyLimited(w)
-		return
-	}
-	defer releaseKey()
 	w.Header().Set("X-Request-Id", execution.RequestID)
 	result, err := h.Executor.Embeddings(execution.Context, embeddingsProviderRequest(req, raw), execution.Prefer, execution.ProviderFilter)
 	if err != nil {
@@ -72,11 +65,6 @@ func (h *Handler) HandleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		PromptTokens: ptrInt(result.Response.Usage.PromptTokens), UsageSource: "upstream",
 	}, nil, result.AttemptCount, "")
 	WriteEmbeddingsResponse(w, response)
-}
-
-func writeEmbeddingsKeyConcurrencyLimited(w http.ResponseWriter) {
-	w.Header().Set("Retry-After", "1")
-	WriteEmbeddingsHTTPError(w, &chatHTTPError{Status: http.StatusTooManyRequests, Code: "rate_limit", Message: "API key concurrency limit reached"})
 }
 
 func setEmbeddingsUpstreamHeaders(w http.ResponseWriter, accountID, provider string) {
@@ -355,13 +343,6 @@ func (h *Handler) HandleGeminiGenerateContent(w http.ResponseWriter, r *http.Req
 		WriteGeminiHTTPError(w, err)
 		return
 	}
-	releaseKey, ok := h.reserveKeySlot(r)
-	if !ok {
-		h.finishRequestLog(execution.RequestID, execution.Started, execution.Request, execution.PublicModel, "", execution.ProviderFilter, "", accounts.RequestStatusError, 0, nil, errKeyConcurrencyLimited, 0, "")
-		writeGeminiKeyConcurrencyLimited(w)
-		return
-	}
-	defer releaseKey()
 	w.Header().Set("X-Request-Id", execution.RequestID)
 	if parsed.Stream {
 		h.handleGeminiProviderStream(w, r, execution, parsed, providerReq)
@@ -379,11 +360,6 @@ func (h *Handler) HandleGeminiGenerateContent(w http.ResponseWriter, r *http.Req
 		PromptTokens: ptrInt(result.Response.UsageMetadata.PromptTokenCount), CompletionTokens: ptrInt(result.Response.UsageMetadata.CandidatesTokenCount), UsageSource: "upstream",
 	}, nil, result.AttemptCount, "")
 	WriteGeminiGenerateContentResponse(w, response)
-}
-
-func writeGeminiKeyConcurrencyLimited(w http.ResponseWriter) {
-	w.Header().Set("Retry-After", "1")
-	WriteGeminiHTTPError(w, &chatHTTPError{Status: http.StatusTooManyRequests, Code: "rate_limit", Message: "API key concurrency limit reached"})
 }
 
 func setGeminiUpstreamHeaders(w http.ResponseWriter, accountID, provider string) {

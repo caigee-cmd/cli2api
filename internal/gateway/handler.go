@@ -43,13 +43,10 @@ type Handler struct {
 	// of a valid inference request. Health checks and model-list reads do not
 	// call it; the idle self-test uses it to detect real traffic.
 	OnRequest func()
-	// Admission is the process-wide admission controller. When set it owns the
-	// global, API-key, provider and ingress-memory counters; KeyLimits is then
-	// ignored to avoid double counting.
+	// Admission owns the progressive ingress memory budget. It intentionally
+	// does not enforce global, API-key or provider concurrency caps; account
+	// MaxInFlight in executor.Pool is the sole concurrency limit.
 	Admission *admission.Controller
-	// KeyLimits caps concurrent chat requests per named API key. Nil means
-	// unlimited, which tests and the console chat path rely on.
-	KeyLimits *KeyInFlight
 	// MaxRequestBodyBytes bounds the wire body of chat/messages/responses
 	// requests. Zero keeps the historical 64 MiB default.
 	MaxRequestBodyBytes int64

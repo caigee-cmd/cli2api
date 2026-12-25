@@ -89,13 +89,6 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	execution.Context = executor.WithRawRequest(execution.Context, translate.ClientProtocolResponses, resolvedBody)
-	releaseKey, ok := h.reserveKeySlot(r)
-	if !ok {
-		h.finishCompatibility(execution, "", execution.ProviderFilter, "", accounts.RequestStatusError, 0, nil, errKeyConcurrencyLimited, 0, "")
-		writeKeyConcurrencyLimited(w)
-		return
-	}
-	defer releaseKey()
 	execution.ResponseToolNames = translated.ToolNames
 	if len(execution.ResponseToolNames) == 0 && execution.NativeRequest != nil {
 		// Derive from the parsed members instead of asking for a copy of the

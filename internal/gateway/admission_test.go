@@ -21,89 +21,42 @@ func newAdmissionHandler(t *testing.T, cfg admission.Config) *Handler {
 	return &Handler{Admission: controller, MaxRequestBodyBytes: 1 << 20, MaxInflatedBodyBytes: 1 << 20}
 }
 
-func TestBeginRequestAdmissionGlobalAndKeyLimits(t *testing.T) {
-	h := newAdmissionHandler(t, admission.Config{GlobalMaxInFlight: 1, APIKeyMaxInFlight: 1})
+func TestBeginRequestAdmissionHasNoConcurrencyRejection(t *testing.T) {
+	h := newAdmissionHandler(t, admission.DefaultConfig())
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
 	req = req.WithContext(auth.WithIdentity(req.Context(), auth.Identity{Kind: auth.KindKey, KeyID: "key-a"}))
 	rec := httptest.NewRecorder()
 
-	admitted, cleanup, ok := h.beginRequestAdmission(rec, req)
+	_, cleanup, ok := h.beginRequestAdmission(rec, req)
 	if !ok {
 		t.Fatalf("first request rejected: %d %s", rec.Code, rec.Body.String())
 	}
-	// Global cap is one: another request is rejected immediately before body read.
-	rec2 := httptest.NewRecorder()
-	_, cleanup2, ok2 := h.beginRequestAdmission(rec2, req)
-	if ok2 {
-		t.Fatal("second request must be rejected by global admission")
-	}
-	cleanup2()
-	if rec2.Code != http.StatusTooManyRequests {
-		t.Fatalf("rejection status = %d, want 429; body=%s", rec2.Code, rec2.Body.String())
-	}
-	if got := rec2.Header().Get("Retry-After"); got == "" {
-		t.Fatal("admission rejection must carry Retry-After")
+	for i := 0; i < 200; i++ {
+		rec := httptest.NewRecorder()
+		_, release, ok := h.beginRequestAdmission(rec, req)
+		if !ok {
+			t.Fatalf("request %d rejected: %d %s", i, rec.Code, rec.Body.String())
+		}
+		release()
 	}
 	cleanup()
-	if got := h.Admission.GlobalInFlight(); got != 0 {
-		t.Fatalf("GlobalInFlight after cleanup = %d, want 0", got)
+	if got := h.Admission.MemoryUsed(); got != 0 {
+		t.Fatalf("MemoryUsed after cleanup = %d, want 0", got)
 	}
-	if got := h.Admission.APIKeyInFlight("key-a"); got != 0 {
-		t.Fatalf("APIKeyInFlight after cleanup = %d, want 0", got)
-	}
-	_ = admitted
 }
 
-func TestBeginRequestAdmissionConsoleUsesGlobalAndMemory(t *testing.T) {
-	h := newAdmissionHandler(t, admission.Config{GlobalMaxInFlight: 1, MemoryBudgetBytes: 64})
+func TestBeginRequestAdmissionAttachesBodyBudgetForConsole(t *testing.T) {
+	h := newAdmissionHandler(t, admission.Config{MemoryBudgetBytes: 64})
 	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{}`))
 	req = req.WithContext(auth.WithIdentity(req.Context(), auth.ConsoleIdentity()))
 	r, cleanup, ok := h.beginRequestAdmission(httptest.NewRecorder(), req)
 	if !ok {
-		t.Fatal("console inference request must still use global admission")
+		t.Fatal("console inference request rejected")
 	}
+	defer cleanup()
 	if bodyBudgetFromContext(r.Context()) == nil {
 		t.Fatal("console inference request must receive an ingress body budget")
 	}
-	req2 := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(`{}`))
-	req2 = req2.WithContext(auth.WithIdentity(req2.Context(), auth.ConsoleIdentity()))
-	rec2 := httptest.NewRecorder()
-	_, cleanup2, ok2 := h.beginRequestAdmission(rec2, req2)
-	if ok2 {
-		t.Fatal("second console inference request must be rejected by global admission")
-	}
-	cleanup2()
-	if rec2.Code != http.StatusTooManyRequests {
-		t.Fatalf("console admission status = %d, want 429", rec2.Code)
-	}
-	cleanup()
-	if h.Admission.GlobalInFlight() != 0 {
-		t.Fatal("console admission lease leaked")
-	}
-}
-func TestBeginRequestAdmissionPerKeyOverrideAndDefault(t *testing.T) {
-	h := newAdmissionHandler(t, admission.Config{APIKeyMaxInFlight: 1})
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{}"))
-	req = req.WithContext(auth.WithIdentity(req.Context(), auth.Identity{Kind: auth.KindKey, KeyID: "key-a", MaxInFlight: 2}))
-	_, cleanup1, ok := h.beginRequestAdmission(httptest.NewRecorder(), req)
-	if !ok {
-		t.Fatal("first request rejected")
-	}
-	_, cleanup2, ok := h.beginRequestAdmission(httptest.NewRecorder(), req)
-	if !ok {
-		t.Fatal("second request rejected despite per-key override 2")
-	}
-	rec3 := httptest.NewRecorder()
-	_, cleanup3, ok := h.beginRequestAdmission(rec3, req)
-	if ok {
-		t.Fatal("third request must be rejected at per-key override 2")
-	}
-	cleanup3()
-	if rec3.Code != http.StatusTooManyRequests {
-		t.Fatalf("third status = %d, want 429", rec3.Code)
-	}
-	cleanup1()
-	cleanup2()
 }
 
 func TestDecodeRequestBodyChargesAndReleasesBodyBudget(t *testing.T) {

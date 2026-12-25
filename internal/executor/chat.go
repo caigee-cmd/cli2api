@@ -61,8 +61,9 @@ type ChatExecutor struct {
 	// miss and re-picks, so a model added upstream within the catalog TTL is not
 	// reported as model_not_available on the first request.
 	CatalogRefresher func(ctx context.Context, accountIDs []string)
-	// Admission, when set, supplies the process-wide provider concurrency layer.
-	// Account capacity remains exclusively owned by Pool.Acquire/Release.
+	// Admission is retained for source compatibility with older wiring and is
+	// intentionally ignored for concurrency. Account MaxInFlight in Pool is the
+	// sole request concurrency limit.
 	Admission *admission.Controller
 }
 
@@ -1751,10 +1752,38 @@ func (l *routeLoop) tryLazyCatalogRefresh(e ChatExecutor, publicModel string, pi
 	return true
 }
 
-// selectNext chooses a candidate without consuming an attempt. The caller must
-// win Pool.Acquire before beginAttempt; a selection that loses that race is
-// only an exclude/retry signal, never a dispatched upstream attempt.
+// selectNext chooses a candidate without consuming an attempt. MaxInFlight is
+// an account scheduling constraint, not a gateway rate limiter: when every
+// eligible account is saturated, the request waits for a pool slot/state
+// change and re-picks instead of returning a synthetic local 429.
 func (l *routeLoop) selectNext(e ChatExecutor, publicModel string) (Item, error) {
+	waitCtx := l.ctx
+	if waitCtx == nil {
+		waitCtx = context.Background()
+	}
+	for {
+		// Snapshot before scanning: a release between PickRoute and the wait
+		// closes this channel and turns the wait into an immediate re-pick.
+		var changed <-chan struct{}
+		if e.Pool != nil {
+			changed = e.Pool.StateChanged()
+		}
+		item, err := l.selectNextAttempt(e, publicModel)
+		if err == nil || !capacityError(err) || changed == nil {
+			return item, err
+		}
+		select {
+		case <-changed:
+			continue
+		case <-waitCtx.Done():
+			return Item{}, NewExecutionError(routeDeadlineClassified(), waitCtx.Err())
+		}
+	}
+}
+
+// selectNextAttempt performs one candidate scan, including lazy catalog
+// refresh and the sticky-session escape scope. It never sleeps.
+func (l *routeLoop) selectNextAttempt(e ChatExecutor, publicModel string) (Item, error) {
 	if l.wallClockExpired() {
 		return Item{}, NewExecutionError(routeDeadlineClassified(), nil)
 	}
@@ -2245,67 +2274,22 @@ func (e ChatExecutor) releaseInFlight(requestID, id string) {
 	}
 }
 
-// acquireAttemptSlot acquires the provider admission slot and the pool account
-// slot for one concrete attempt. The returned release function is idempotent
-// and releases both layers. admitted=false with err=nil means the account lost
-// a pre-dispatch race; the caller should re-pick without consuming an attempt.
+// acquireAttemptSlot acquires the pool account slot for one concrete attempt.
+// The returned release function is idempotent. admitted=false with err=nil
+// means the account lost a pre-dispatch race or is at its MaxInFlight limit;
+// the caller should re-pick without consuming an attempt.
 func (e ChatExecutor) acquireAttemptSlot(ctx context.Context, requestID, poolID, provider string) (release func(), admitted bool, err error) {
-	var providerRelease, accountRelease func()
-	if e.Admission != nil {
-		if e.Admission.HasAccountAdmission() && strings.TrimSpace(poolID) != "" {
-			// The admission controller owns both provider and account layers.
-			// Account callbacks in production are wired to Pool.Acquire/Release,
-			// so acquiring through this single lease avoids double counting.
-			executionRelease, acquireErr := e.Admission.TryAcquireExecution(provider, poolID)
-			if acquireErr != nil {
-				return func() {}, false, acquireErr
-			}
-			accountRelease = executionRelease
-		} else if strings.TrimSpace(provider) != "" {
-			providerRelease, err = e.Admission.TryAcquireProvider(provider)
-			if err != nil {
-				return func() {}, false, err
-			}
-		}
+	_ = ctx
+	_ = provider
+	if !e.acquireInFlight(requestID, poolID) {
+		return func() {}, false, nil
 	}
-	if accountRelease == nil {
-		if !e.acquireInFlight(requestID, poolID) {
-			if providerRelease != nil {
-				providerRelease()
-			}
-			return func() {}, false, nil
-		}
-	}
-	e.noteInFlightAcquired(requestID, poolID, accountRelease != nil)
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			if accountRelease != nil {
-				e.noteInFlightReleased(requestID, poolID, true)
-				accountRelease()
-			} else {
-				e.releaseInFlight(requestID, poolID)
-			}
-			if providerRelease != nil {
-				providerRelease()
-			}
+			e.releaseInFlight(requestID, poolID)
 		})
 	}, true, nil
-}
-
-// noteInFlightAcquired mirrors the recorder's open-request binding when the
-// account slot was acquired through the admission controller rather than
-// Pool.Acquire. The admission callbacks remain the sole pool authority.
-func (e ChatExecutor) noteInFlightAcquired(requestID, poolID string, externalAccount bool) {
-	if e.OnInFlightAcquire != nil && requestID != "" && poolID != "" {
-		e.OnInFlightAcquire(requestID, poolID)
-	}
-}
-
-func (e ChatExecutor) noteInFlightReleased(requestID, poolID string, externalAccount bool) {
-	if e.OnInFlightRelease != nil && requestID != "" && poolID != "" {
-		e.OnInFlightRelease(requestID, poolID)
-	}
 }
 
 // excludeProvider removes every account of a saturated provider from this
