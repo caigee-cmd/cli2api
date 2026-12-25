@@ -574,6 +574,12 @@ func TestChatNonStreamSessionAffinityRateLimitEscapesSameRegion(t *testing.T) {
 
 func TestChatNonStreamSessionAffinityCapacityStaysInProviderRegion(t *testing.T) {
 	var sameRegionOtherHits, crossRegionHits atomic.Int32
+	var boundHits atomic.Int32
+	bound := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		boundHits.Add(1)
+		_, _ = io.WriteString(w, `{"model":"glm-5.2","choices":[{"message":{"content":"bound"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
+	}))
+	defer bound.Close()
 	sameRegionOther := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		sameRegionOtherHits.Add(1)
 		_, _ = io.WriteString(w, `{"model":"glm-5.2","choices":[{"message":{"content":"wrong-provider"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
@@ -586,7 +592,7 @@ func TestChatNonStreamSessionAffinityCapacityStaysInProviderRegion(t *testing.T)
 	defer crossRegion.Close()
 
 	pool := NewPool(nil, nil)
-	pool.Upsert(Item{ID: "q-global", URL: "http://127.0.0.1:1", Provider: "qoder", Region: "global", Runtime: "child_process", MaxInFlight: 1})
+	pool.Upsert(Item{ID: "q-global", URL: bound.URL, Provider: "qoder", Region: "global", Runtime: "child_process", MaxInFlight: 1})
 	pool.Upsert(Item{ID: "q-cn", URL: crossRegion.URL, Provider: "qoder", Region: "cn", Runtime: "child_process"})
 	pool.Upsert(Item{ID: "wb-global", URL: sameRegionOther.URL, Provider: "workbuddy", Region: "global", Runtime: "child_process"})
 	if !pool.Acquire("q-global") {
@@ -595,15 +601,33 @@ func TestChatNonStreamSessionAffinityCapacityStaysInProviderRegion(t *testing.T)
 	executor := NewChatExecutor(pool, "")
 	executor.SessionAffinity.Bind("session-full", "q-global")
 
-	_, err := executor.ChatNonStream(WithSessionKey(context.Background(), "session-full"), translate.ChatRequest{
-		Model: "glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
-	}, "", "")
-	var execution *ExecutionError
-	if !errors.As(err, &execution) || execution.Classified.Code != "rate_limit" || execution.Classified.Status != http.StatusTooManyRequests {
-		t.Fatalf("err = %v, want capacity rate_limit 429", err)
+	type result struct {
+		value ChatResult
+		err   error
 	}
-	if sameRegionOtherHits.Load() != 0 || crossRegionHits.Load() != 0 {
-		t.Fatalf("capacity escape left provider/region: other=%d cross-region=%d", sameRegionOtherHits.Load(), crossRegionHits.Load())
+	done := make(chan result, 1)
+	go func() {
+		value, err := executor.ChatNonStream(WithSessionKey(context.Background(), "session-full"), translate.ChatRequest{
+			Model: "glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		}, "", "")
+		done <- result{value: value, err: err}
+	}()
+	select {
+	case got := <-done:
+		t.Fatalf("saturated sticky request returned before release: result=%+v err=%v", got.value, got.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	pool.Release("q-global")
+	select {
+	case got := <-done:
+		if got.err != nil || got.value.AccountID != "q-global" {
+			t.Fatalf("queued sticky result = %+v, err=%v; want bound q-global", got.value, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued sticky request did not resume after release")
+	}
+	if boundHits.Load() != 1 || sameRegionOtherHits.Load() != 0 || crossRegionHits.Load() != 0 {
+		t.Fatalf("capacity wait left provider/region: bound=%d other=%d cross-region=%d", boundHits.Load(), sameRegionOtherHits.Load(), crossRegionHits.Load())
 	}
 	if reason := executor.SessionAffinity.Stats().LastEscapeReason; reason != "" {
 		t.Fatalf("escape reason = %q, want none", reason)
@@ -676,15 +700,19 @@ func TestChatNonStreamSessionAffinityStaysWhenEveryProviderIsFull(t *testing.T) 
 	if !pool.Acquire("trae") || !pool.Acquire("qoder") {
 		t.Fatal("acquire both slots")
 	}
+	defer pool.Release("trae")
+	defer pool.Release("qoder")
 	executor := NewChatExecutor(pool, "")
 	executor.SessionAffinity.Bind("session-all-full", "trae")
 
-	_, err := executor.ChatNonStream(WithSessionKey(context.Background(), "session-all-full"), translate.ChatRequest{
+	ctx, cancel := context.WithTimeout(WithSessionKey(context.Background(), "session-all-full"), 100*time.Millisecond)
+	defer cancel()
+	_, err := executor.ChatNonStream(ctx, translate.ChatRequest{
 		Model: "glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
 	}, "", "")
 	var execution *ExecutionError
-	if !errors.As(err, &execution) || execution.Classified.Code != "rate_limit" || execution.Classified.Message != "all accounts at capacity" {
-		t.Fatalf("err = %v, want capacity rate_limit", err)
+	if !errors.As(err, &execution) || execution.Classified.Kind == accounts.KindRateLimit || execution.Classified.Status == http.StatusTooManyRequests {
+		t.Fatalf("err = %v, want cancellation/deadline rather than local rate_limit 429", err)
 	}
 	if reason := executor.SessionAffinity.Stats().LastEscapeReason; reason != "" {
 		t.Fatalf("escape reason = %q, want none", reason)

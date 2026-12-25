@@ -135,9 +135,6 @@ func clearAdmissionEnv(t *testing.T) {
 		"CLI2API_MASTER_KEY_FILE",
 		"CLI2API_MASTER_KEY_ID",
 		"CLI2API_MASTER_KEY_ROTATION_FILES",
-		"CLI2API_ADMISSION_GLOBAL_MAX_INFLIGHT",
-		"CLI2API_ADMISSION_API_KEY_MAX_INFLIGHT",
-		"CLI2API_ADMISSION_PROVIDER_MAX_INFLIGHT",
 		"CLI2API_ADMISSION_MEMORY_BUDGET_BYTES",
 		"CLI2API_ADMISSION_RETRY_AFTER",
 	} {
@@ -172,38 +169,29 @@ func TestLoadAdmissionDefaultsAndExplicitZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AdmissionGlobalMaxInFlight != DefaultAdmissionGlobalMaxInFlight ||
-		cfg.AdmissionAPIKeyMaxInFlight != DefaultAdmissionAPIKeyMaxInFlight ||
-		cfg.AdmissionProviderMaxInFlight != DefaultAdmissionProviderMaxInFlight ||
-		cfg.AdmissionMemoryBudgetBytes != DefaultAdmissionMemoryBudgetBytes ||
+	if cfg.AdmissionMemoryBudgetBytes != DefaultAdmissionMemoryBudgetBytes ||
 		cfg.AdmissionRetryAfter != DefaultAdmissionRetryAfter {
 		t.Fatalf("admission defaults = %+v", cfg)
 	}
-	t.Setenv("CLI2API_ADMISSION_GLOBAL_MAX_INFLIGHT", "0")
-	t.Setenv("CLI2API_ADMISSION_API_KEY_MAX_INFLIGHT", "0")
-	t.Setenv("CLI2API_ADMISSION_PROVIDER_MAX_INFLIGHT", "0")
 	t.Setenv("CLI2API_ADMISSION_MEMORY_BUDGET_BYTES", "0")
 	cfg, err = Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AdmissionGlobalMaxInFlight != 0 || cfg.AdmissionAPIKeyMaxInFlight != 0 || cfg.AdmissionProviderMaxInFlight != 0 || cfg.AdmissionMemoryBudgetBytes != 0 {
+	if cfg.AdmissionMemoryBudgetBytes != 0 {
 		t.Fatalf("explicit zero must disable layers: %+v", cfg)
 	}
 }
 
 func TestLoadAdmissionOverrides(t *testing.T) {
 	clearAdmissionEnv(t)
-	t.Setenv("CLI2API_ADMISSION_GLOBAL_MAX_INFLIGHT", "64")
-	t.Setenv("CLI2API_ADMISSION_API_KEY_MAX_INFLIGHT", "8")
-	t.Setenv("CLI2API_ADMISSION_PROVIDER_MAX_INFLIGHT", "4")
 	t.Setenv("CLI2API_ADMISSION_MEMORY_BUDGET_BYTES", "1048576")
 	t.Setenv("CLI2API_ADMISSION_RETRY_AFTER", "2500ms")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AdmissionGlobalMaxInFlight != 64 || cfg.AdmissionAPIKeyMaxInFlight != 8 || cfg.AdmissionProviderMaxInFlight != 4 || cfg.AdmissionMemoryBudgetBytes != 1048576 || cfg.AdmissionRetryAfter != 2500*time.Millisecond {
+	if cfg.AdmissionMemoryBudgetBytes != 1048576 || cfg.AdmissionRetryAfter != 2500*time.Millisecond {
 		t.Fatalf("admission overrides = %+v", cfg)
 	}
 	t.Setenv("CLI2API_ADMISSION_RETRY_AFTER", "3")
@@ -222,12 +210,6 @@ func TestLoadAdmissionRejectsInvalidValues(t *testing.T) {
 		key  string
 		val  string
 	}{
-		{"global negative", "CLI2API_ADMISSION_GLOBAL_MAX_INFLIGHT", "-1"},
-		{"global garbage", "CLI2API_ADMISSION_GLOBAL_MAX_INFLIGHT", "many"},
-		{"api key negative", "CLI2API_ADMISSION_API_KEY_MAX_INFLIGHT", "-1"},
-		{"api key garbage", "CLI2API_ADMISSION_API_KEY_MAX_INFLIGHT", "1.5"},
-		{"provider negative", "CLI2API_ADMISSION_PROVIDER_MAX_INFLIGHT", "-1"},
-		{"provider garbage", "CLI2API_ADMISSION_PROVIDER_MAX_INFLIGHT", "x"},
 		{"memory negative", "CLI2API_ADMISSION_MEMORY_BUDGET_BYTES", "-1"},
 		{"memory garbage", "CLI2API_ADMISSION_MEMORY_BUDGET_BYTES", "1MiB"},
 		{"retry after negative", "CLI2API_ADMISSION_RETRY_AFTER", "-1s"},
@@ -243,5 +225,19 @@ func TestLoadAdmissionRejectsInvalidValues(t *testing.T) {
 				t.Fatalf("error %q must name %s", err, tc.key)
 			}
 		})
+	}
+}
+
+func TestLoadIgnoresLegacyConcurrencyCapOverrides(t *testing.T) {
+	clearAdmissionEnv(t)
+	t.Setenv("CLI2API_ADMISSION_GLOBAL_MAX_INFLIGHT", "1")
+	t.Setenv("CLI2API_ADMISSION_API_KEY_MAX_INFLIGHT", "1")
+	t.Setenv("CLI2API_ADMISSION_PROVIDER_MAX_INFLIGHT", "1")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("legacy concurrency env must be ignored, got %v", err)
+	}
+	if cfg.AdmissionMemoryBudgetBytes != DefaultAdmissionMemoryBudgetBytes {
+		t.Fatalf("memory budget changed by legacy env: %+v", cfg)
 	}
 }

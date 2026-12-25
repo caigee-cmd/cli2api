@@ -125,13 +125,6 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	releaseKey, ok := h.reserveKeySlot(r)
-	if !ok {
-		h.finishCompatibility(execution, "", execution.ProviderFilter, "", accounts.RequestStatusError, 0, nil, errKeyConcurrencyLimited, 0, "")
-		writeAnthropicKeyConcurrencyLimited(w)
-		return
-	}
-	defer releaseKey()
 	w.Header().Set("X-Request-Id", execution.RequestID)
 	if execution.Request.Stream {
 		h.handleAnthropicMessagesStream(w, r, execution)

@@ -552,39 +552,65 @@ func TestNewChatExecutorUsesProxyKeyForInternalDaemon(t *testing.T) {
 	}
 }
 
-// P1#4: when every eligible account is concurrency-saturated, pick must
-// return a rate-limit error (429) so the client gets a clean Retry-After
-// rather than a round-trip into the worker's own 429.
-func TestChatNonStreamAllSaturatedReturnsRateLimit(t *testing.T) {
-	pool := NewPool([]string{"http://127.0.0.1:1", "http://127.0.0.1:2"}, []string{"a", "b"})
-	pool.Upsert(Item{ID: "a", URL: "http://127.0.0.1:1", MaxInFlight: 1})
-	pool.Upsert(Item{ID: "b", URL: "http://127.0.0.1:2", MaxInFlight: 1})
-	pool.MergeHealth("a", true, false, 0, 0, "")
-	pool.MergeHealth("b", true, false, 0, 0, "")
-	if !pool.Acquire("a") || !pool.Acquire("b") {
-		t.Fatal("acquire a/b")
+// Account MaxInFlight constrains dispatch; it is not a gateway rate limiter.
+// A request that finds the account at its slot limit waits for release rather
+// than being rejected locally with 429.
+func TestChatNonStreamWaitsForSaturatedAccountSlot(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, `{"model":"glm-5.3","choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"source":"upstream"}}`)
+	}))
+	defer upstream.Close()
+
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{
+		ID: "a", URL: upstream.URL, Provider: "qoder", Region: "global",
+		Runtime: "child_process", MaxInFlight: 1,
+	})
+	if !pool.Acquire("a") {
+		t.Fatal("acquire account slot")
 	}
 	ex := NewChatExecutor(pool, "")
-	_, err := ex.ChatNonStream(context.Background(), translate.ChatRequest{
-		Model: "glm-5.3", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
-	}, "", "")
-	if err == nil {
-		t.Fatal("expected a rate-limit error when all accounts are saturated")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	type outcome struct {
+		result ChatResult
+		err    error
 	}
-	var classified *ExecutionError
-	if !errors.As(err, &classified) || classified.Classified.Kind != accounts.KindRateLimit || classified.Classified.Status != 429 {
-		t.Fatalf("expected *ExecutionError{rate_limit,429}, got %#v", err)
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := ex.ChatNonStream(ctx, translate.ChatRequest{
+			Model: "glm-5.3", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		}, "", "")
+		done <- outcome{result: result, err: err}
+	}()
+	select {
+	case got := <-done:
+		t.Fatalf("request returned before account slot release: result=%+v err=%v", got.result, got.err)
+	case <-time.After(100 * time.Millisecond):
 	}
-	if classified.Classified.RetryAfter != 5*time.Second {
-		t.Fatalf("capacity retry-after=%s", classified.Classified.RetryAfter)
+	if hits.Load() != 0 {
+		t.Fatalf("upstream hits while account saturated = %d, want 0", hits.Load())
+	}
+	pool.Release("a")
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("queued request failed after slot release: %v", got.err)
+		}
+		if got.result.AccountID != "a" || hits.Load() != 1 {
+			t.Fatalf("queued result=%+v hits=%d, want account a and one upstream call", got.result, hits.Load())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued request did not resume after slot release")
 	}
 }
 
 // Two requests can both select the last idle account before either calls
-// Pool.Acquire. The loser must not consume its only attempt; when the now-full
-// account is excluded, re-picking has to report capacity 429 rather than the
-// unclassified "no worker accounts" error that the gateway renders as 502.
-func TestRouteLoopAcquireRaceReturnsCapacityWithoutConsumingAttempt(t *testing.T) {
+// Pool.Acquire. The loser must not consume its only attempt; it waits for the
+// account slot and can select the same account once the winner releases it.
+func TestRouteLoopAcquireRaceWaitsWithoutConsumingAttempt(t *testing.T) {
 	pool := NewPool(nil, nil)
 	pool.Upsert(Item{
 		ID: "solo", Provider: "qoder", Region: "global", Runtime: "child_process",
@@ -636,14 +662,31 @@ func TestRouteLoopAcquireRaceReturnsCapacityWithoutConsumingAttempt(t *testing.T
 	if loser.loop.index != 0 {
 		t.Fatalf("lost Acquire consumed attempt: index=%d", loser.loop.index)
 	}
-
-	_, err := loser.loop.selectNext(executor, "shared")
-	var execution *ExecutionError
-	if !errors.As(err, &execution) || execution.Classified.Kind != accounts.KindRateLimit || execution.Classified.Status != http.StatusTooManyRequests || execution.Classified.Code != "rate_limit" {
-		t.Fatalf("re-pick err = %v, want capacity rate_limit 429", err)
+	type retryPick struct {
+		item Item
+		err  error
+	}
+	pickedAgain := make(chan retryPick, 1)
+	go func() {
+		item, err := loser.loop.selectNext(executor, "shared")
+		pickedAgain <- retryPick{item: item, err: err}
+	}()
+	select {
+	case got := <-pickedAgain:
+		t.Fatalf("saturated re-pick returned before release: item=%+v err=%v", got.item, got.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	executor.releaseInFlight("", winner.item.ID)
+	select {
+	case got := <-pickedAgain:
+		if got.err != nil || got.item.ID != "solo" {
+			t.Fatalf("re-pick after release = item:%+v err:%v, want solo", got.item, got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("saturated re-pick did not wake after release")
 	}
 	if loser.loop.index != 0 {
-		t.Fatalf("capacity failure consumed attempt: index=%d", loser.loop.index)
+		t.Fatalf("waiting re-pick consumed attempt: index=%d", loser.loop.index)
 	}
 }
 

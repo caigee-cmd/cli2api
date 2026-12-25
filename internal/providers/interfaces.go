@@ -30,10 +30,32 @@ const (
 	DialectOpenAIChat        UpstreamDialect = "openai_chat"
 	DialectAnthropicMessages UpstreamDialect = "anthropic_messages"
 	DialectOpenAIResponses   UpstreamDialect = "openai_responses"
+	DialectGeminiNative      UpstreamDialect = "gemini_native"
 	DialectCOSY              UpstreamDialect = "cosy"
 	DialectSolo              UpstreamDialect = "solo"
 	DialectPrivate           UpstreamDialect = "private"
 )
+
+// UpstreamRoute is one concrete upstream wire + model candidate resolved for
+// a single account attempt. Dynamic providers (Custom multi-protocol) return
+// an ordered candidate list; static adapters resolve to their Dialect().
+type UpstreamRoute struct {
+	Dialect UpstreamDialect
+	Model   string
+}
+
+// UpstreamRouteResolver is the optional per-attempt route resolver. It is
+// consulted for every selected account so a retry never reuses the previous
+// account's dialect or model mapping.
+type UpstreamRouteResolver interface {
+	ResolveUpstreamRoutes(
+		ctx context.Context,
+		accountID string,
+		region string,
+		model string,
+		clientProtocol string,
+	) ([]UpstreamRoute, error)
+}
 
 // NativeEntry is a public client protocol the adapter can relay without
 // rebuilding through ChatRequest.
@@ -178,6 +200,9 @@ type RequestOptions struct {
 	// Model is the upstream model id resolved for this account (its catalog
 	// spelling), not the public id the client sent.
 	Model string
+	// Dialect is the per-attempt upstream wire chosen by the route resolver.
+	// Empty keeps the adapter's static Dialect() behavior.
+	Dialect UpstreamDialect
 }
 
 // NativeChatStreamer is the optional native OpenAI chat-completions capability.
@@ -466,6 +491,9 @@ type Adapter struct {
 	// UpstreamDialect is the wire this adapter speaks. Empty defaults to
 	// DialectPrivate (always rebuild via ChatRequest).
 	UpstreamDialect UpstreamDialect
+	// RouteResolver optionally resolves a concrete route per account attempt.
+	// Nil keeps static UpstreamDialect behavior.
+	RouteResolver UpstreamRouteResolver
 	// NativeEntries lists client entries this adapter can passthrough when the
 	// corresponding Native* slot is set. Empty means derive from which Native*
 	// fields are non-nil.

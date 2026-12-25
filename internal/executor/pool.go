@@ -733,6 +733,10 @@ func routeHintMatches(item Item, q RouteQuery) bool {
 type Pool struct {
 	mu    sync.Mutex
 	items []Item
+	// stateChanged is closed and replaced whenever scheduling state can make a
+	// previously saturated route dispatchable again. Requests waiting for an
+	// account slot snapshot this channel before scanning, then re-pick on wake.
+	stateChanged chan struct{}
 	// lastPicked tracks the rotation cursor per route, keyed by
 	// provider|region|model, as the *ID* of the previous pick.
 	//
@@ -1343,6 +1347,29 @@ func (p *Pool) ByID(id string) (Item, bool) {
 		}
 	}
 	return Item{}, false
+}
+
+// StateChanged returns a channel that closes on the next scheduling-state
+// mutation (slot release, account upsert/remove, or health/probe update).
+// Callers snapshot it before scanning candidates so a release between the
+// scan and the wait cannot be lost.
+func (p *Pool) StateChanged() <-chan struct{} {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stateChanged == nil {
+		p.stateChanged = make(chan struct{})
+	}
+	return p.stateChanged
+}
+
+func (p *Pool) notifyStateChangedLocked() {
+	if p.stateChanged != nil {
+		close(p.stateChanged)
+	}
+	p.stateChanged = make(chan struct{})
 }
 
 func (p *Pool) Pick(prefer string, excluded map[string]struct{}) (Item, bool) {
@@ -2686,6 +2713,7 @@ func (p *Pool) MergeHealth(id string, ready, hot bool, inFlight, restarts int, l
 		if lastError == "" {
 			p.items[i].LastKind = ""
 		}
+		p.notifyStateChangedLocked()
 		return
 	}
 }
@@ -2732,6 +2760,7 @@ func (p *Pool) Release(id string) {
 				p.items[i].InFlightSince = time.Time{}
 			}
 		}
+		p.notifyStateChangedLocked()
 		return
 	}
 }
@@ -3521,10 +3550,12 @@ func (p *Pool) Upsert(item Item) {
 				item.ModelsRestricted = p.items[i].ModelsRestricted
 			}
 			p.items[i] = item
+			p.notifyStateChangedLocked()
 			return
 		}
 	}
 	p.items = append(p.items, item)
+	p.notifyStateChangedLocked()
 }
 
 func (p *Pool) Remove(id string) {
@@ -3542,6 +3573,7 @@ func (p *Pool) Remove(id string) {
 		// clearing.
 		p.items = append(p.items[:i], p.items[i+1:]...)
 		p.dropRotationCursor(id)
+		p.notifyStateChangedLocked()
 		return
 	}
 }

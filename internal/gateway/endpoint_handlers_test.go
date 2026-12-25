@@ -119,7 +119,7 @@ func newEndpointCapabilityHandler(t *testing.T, providerID, model string, adapte
 	ex.StreamIdle = 2 * time.Second
 	crossPool := new(atomic.Bool)
 	crossPool.Store(true)
-	return &Handler{Executor: ex, Pool: pool, KeyLimits: &KeyInFlight{}, CrossProviderPool: crossPool}
+	return &Handler{Executor: ex, Pool: pool, CrossProviderPool: crossPool}
 }
 
 func TestHandleEmbeddingsRoutesToEmbeddingsProvider(t *testing.T) {

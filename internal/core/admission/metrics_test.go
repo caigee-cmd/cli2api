@@ -20,16 +20,12 @@ func TestAdmissionMetrics(t *testing.T) {
 		workers        = 64
 		iterations     = 40
 		claimBytes     = 2048
-		globalLimit    = 8
 		memoryLimit    = 16 * claimBytes
 		goroutineSlack = 32
 	)
 
 	controller := mustNew(t, admission.Config{
-		GlobalMaxInFlight:   globalLimit,
-		APIKeyMaxInFlight:   4,
-		ProviderMaxInFlight: 6,
-		MemoryBudgetBytes:   memoryLimit,
+		MemoryBudgetBytes: memoryLimit,
 	}, nil)
 
 	runtime.GC()
@@ -44,9 +40,7 @@ func TestAdmissionMetrics(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < iterations; i++ {
 				req := admission.AcquireRequest{
-					APIKeyID: "metrics-key",
-					Provider: "metrics-provider",
-					Memory:   admission.MemoryClaim{EstimatedBytes: claimBytes},
+					Memory: admission.MemoryClaim{EstimatedBytes: claimBytes},
 				}
 				release, err := controller.TryAcquire(req)
 				if err != nil {
@@ -62,9 +56,6 @@ func TestAdmissionMetrics(t *testing.T) {
 				if used := controller.MemoryUsed(); used > memoryLimit {
 					t.Errorf("memory used %d exceeded budget %d", used, memoryLimit)
 				}
-				if inFlight := controller.GlobalInFlight(); inFlight > globalLimit {
-					t.Errorf("global in-flight %d exceeded cap %d", inFlight, globalLimit)
-				}
 				runtime.Gosched()
 				release()
 				release() // releases are idempotent
@@ -76,7 +67,7 @@ func TestAdmissionMetrics(t *testing.T) {
 	if admitted == 0 || rejected == 0 {
 		t.Fatalf("expected both admissions (%d) and rejections (%d) under contention", admitted, rejected)
 	}
-	assertIdle(t, controller, []string{"metrics-key"}, []string{"metrics-provider"})
+	assertIdle(t, controller)
 	if got := controller.MemoryUsed(); got != 0 {
 		t.Fatalf("memory used after burst = %d, want 0", got)
 	}
@@ -87,8 +78,8 @@ func TestAdmissionMetrics(t *testing.T) {
 		t.Fatalf("goroutines after burst = %d, baseline = %d (slack %d)", got, before, goroutineSlack)
 	}
 
-	// Canceled waiters must not leak goroutines or consume admission slots.
-	hold, err := controller.TryAcquire(admission.AcquireRequest{})
+	// Canceled waiters must not leak goroutines or consume memory capacity.
+	hold, err := controller.TryAcquire(admission.AcquireRequest{Memory: admission.MemoryClaim{EstimatedBytes: memoryLimit}})
 	if err != nil {
 		t.Fatalf("hold global slot: %v", err)
 	}
@@ -105,7 +96,7 @@ func TestAdmissionMetrics(t *testing.T) {
 			startedOnce.Do(func() { close(started) })
 			<-releaseWaiters
 			cancel()
-			release, err := controller.Acquire(ctx, admission.AcquireRequest{})
+			release, err := controller.Acquire(ctx, admission.AcquireRequest{Memory: admission.MemoryClaim{EstimatedBytes: claimBytes}})
 			if release == nil {
 				t.Errorf("canceled Acquire returned nil release")
 			}
@@ -124,7 +115,7 @@ func TestAdmissionMetrics(t *testing.T) {
 		t.Fatalf("canceled Acquire count = %d, want 24", got)
 	}
 	hold()
-	assertIdle(t, controller, []string{"metrics-key"}, []string{"metrics-provider"})
+	assertIdle(t, controller)
 	if got := runtime.NumGoroutine(); got > before+goroutineSlack {
 		t.Fatalf("goroutines after canceled waiters = %d, baseline = %d", got, before)
 	}

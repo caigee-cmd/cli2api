@@ -102,7 +102,7 @@ func newCapabilityChatHandler(t *testing.T, provider *capabilityChatProvider, st
 	ex.StreamIdle = 2 * time.Second
 	crossPool := new(atomic.Bool)
 	crossPool.Store(true)
-	return &Handler{Executor: ex, Pool: pool, KeyLimits: &KeyInFlight{}, CrossProviderPool: crossPool, ResponseStates: states}
+	return &Handler{Executor: ex, Pool: pool, CrossProviderPool: crossPool, ResponseStates: states}
 }
 
 func responsesRequestWithKey(t *testing.T, body, keyID string) *http.Request {
@@ -263,7 +263,7 @@ func newNativeResponsesHandler(t *testing.T, provider *nativeResponsesTestProvid
 	ex.StreamIdle = 2 * time.Second
 	crossPool := new(atomic.Bool)
 	crossPool.Store(true)
-	return &Handler{Executor: ex, Pool: pool, KeyLimits: &KeyInFlight{}, CrossProviderPool: crossPool}
+	return &Handler{Executor: ex, Pool: pool, CrossProviderPool: crossPool}
 }
 
 func TestAnthropicToResponsesBridgeUsesSingleHop(t *testing.T) {
@@ -368,7 +368,7 @@ func newNativeAnthropicHandler(t *testing.T, provider *nativeAnthropicTestProvid
 	ex.StreamIdle = 2 * time.Second
 	crossPool := new(atomic.Bool)
 	crossPool.Store(true)
-	return &Handler{Executor: ex, Pool: pool, KeyLimits: &KeyInFlight{}, CrossProviderPool: crossPool}
+	return &Handler{Executor: ex, Pool: pool, CrossProviderPool: crossPool}
 }
 
 func TestResponsesPreviousResponseIDBridgesToAnthropicWithMaterializedHistory(t *testing.T) {
