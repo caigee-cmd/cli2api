@@ -3157,12 +3157,15 @@ const (
 
 // nativeResponsesCapable reports whether one pool item can speak native
 // Responses in the current process. Legacy worker items only relay chat.
-func (e ChatExecutor) nativeResponsesCapable(item Item) bool {
+func (e ChatExecutor) nativeResponsesCapable(ctx context.Context, item Item, model string) bool {
 	if e.Providers == nil || !isInProcessItem(item) {
 		return false
 	}
 	adapter, ok := e.Providers.Get(itemProvider(item))
-	return ok && adapter.NativeResponses != nil
+	if !ok || adapter.NativeResponses == nil {
+		return false
+	}
+	return nativeGateAllows(ctx, item.ID, providers.NativeEntryResponses, model, adapter.NativeResponses)
 }
 
 func (e ChatExecutor) ChatStreamProxy(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string) (result StreamResult, returnErr error) {
@@ -3240,7 +3243,7 @@ func (e ChatExecutor) HasNativeResponsesRoute(ctx context.Context, req translate
 		return false
 	}
 	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
-	loop.eligible = e.nativeResponsesCapable
+	loop.eligible = func(item Item) bool { return e.nativeResponsesCapable(ctx, item, req.Model) }
 	query := e.routeQuery(loop.prefer, loop.providerFilter, loop.regionFilter, req.Model, loop.allowed, nil, loop.eligible, loop.plan)
 	if loop.plan != nil && loop.plan.lockSeatGroup > 0 {
 		query = applyFirstSeatLock(query, loop.plan)
@@ -3274,14 +3277,14 @@ func (e ChatExecutor) PrefersNativeResponses(ctx context.Context, req translate.
 			}
 		}
 		for _, item := range items {
-			if query.PriorityResolver(item) == top && e.nativeResponsesCapable(item) {
+			if query.PriorityResolver(item) == top && e.nativeResponsesCapable(ctx, item, req.Model) {
 				return true
 			}
 		}
 		return false
 	}
 	for _, item := range items {
-		if e.nativeResponsesCapable(item) {
+		if e.nativeResponsesCapable(ctx, item, req.Model) {
 			return true
 		}
 	}
@@ -3302,7 +3305,7 @@ func (e ChatExecutor) chatStreamProxy(ctx context.Context, req translate.ChatReq
 	// native-capable lower seat (typically custom) can never displace an
 	// earlier seat that can serve the request through the chat path.
 	if nativeMode == nativeResponsesRequired {
-		loop.eligible = e.nativeResponsesCapable
+		loop.eligible = func(item Item) bool { return e.nativeResponsesCapable(ctx, item, req.Model) }
 		if loop.plan != nil {
 			e.applyAggregateAttemptBudget(&loop, req.Model)
 		} else {

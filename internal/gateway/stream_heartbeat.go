@@ -210,24 +210,24 @@ func (h *streamHeartbeat) handoff(next heartbeatState) bool {
 	}
 	h.mu.Lock()
 	state := h.state
+	if state == heartbeatIdle {
+		// The timer never fired. Flip the state in the same critical section
+		// that observed idle, so a callback firing afterwards re-checks the
+		// state under this mutex and bails out before touching the writer.
+		h.state = next
+		timer := h.timer
+		h.mu.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
+		return false
+	}
 	stop := h.stop
 	committed := h.committed
 	pumpDone := h.pumpDone
 	h.mu.Unlock()
 
 	switch state {
-	case heartbeatIdle:
-		// The timer never fired. Flip the state first: a late callback
-		// re-checks it under the same mutex and bails out before writing.
-		h.mu.Lock()
-		if h.state == heartbeatIdle {
-			h.state = next
-		}
-		h.mu.Unlock()
-		if h.timer != nil {
-			h.timer.Stop()
-		}
-		return false
 	case heartbeatCommitting, heartbeatCommitted:
 		if stop != nil {
 			select {

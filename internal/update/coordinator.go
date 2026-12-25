@@ -679,7 +679,11 @@ func (c *Coordinator) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (c *Coordinator) HandlePrepare(w http.ResponseWriter, _ *http.Request) {
+func (c *Coordinator) HandlePrepare(w http.ResponseWriter, r *http.Request) {
+	if r == nil || r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
+		return
+	}
 	if !c.Running.CompareAndSwap(false, true) {
 		writeErr(w, http.StatusConflict, "update_in_progress", "An update is already in progress")
 		return
@@ -895,6 +899,10 @@ func (c *Coordinator) HandleCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Coordinator) HandleApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
+		return
+	}
 	statusCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	status, _ := c.agentStatus(statusCtx)
 	cancel()

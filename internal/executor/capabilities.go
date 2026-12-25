@@ -479,6 +479,7 @@ func (e ChatExecutor) GeminiStreamGenerateContent(ctx context.Context, req provi
 		attemptReq.Model = model
 		started := time.Now()
 		if streamHeadersCommitted(ctx) {
+			release()
 			return GeminiStreamResult{AttemptCount: loop.index, AccountID: item.ID, Provider: item.Provider}, errStreamHeadersCommitted
 		}
 		stream, callErr := callGeminiStreamProvider(ctx, adapter, item, attemptReq)

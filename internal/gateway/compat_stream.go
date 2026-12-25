@@ -10,9 +10,11 @@ import (
 	"log"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/core/stream"
@@ -420,19 +422,78 @@ var sseEventBufPool = sync.Pool{
 	},
 }
 
-// anthropicDeltaEvent is the hot content_block_delta frame written as a typed
-// struct instead of nested maps, so a token chunk costs one marshal and no map
-// construction.
-type anthropicDeltaEvent struct {
-	Type  string             `json:"type"`
-	Index int                `json:"index"`
-	Delta anthropicDeltaBody `json:"delta"`
+const hexDigits = "0123456789abcdef"
+
+// appendJSONStringEscaped appends s as the body of a JSON string literal
+// (without the surrounding quotes), matching encoding/json's default escaping
+// including HTML-safe characters and the U+2028/U+2029 line separators.
+func appendJSONStringEscaped(dst []byte, s string) []byte {
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				dst = append(dst, `\ufffd`...)
+				i++
+				continue
+			}
+			if r == '\u2028' || r == '\u2029' {
+				dst = append(dst, `\u202`...)
+				dst = append(dst, hexDigits[r&0xF])
+				i += size
+				continue
+			}
+			dst = append(dst, s[i:i+size]...)
+			i += size
+			continue
+		}
+		switch c {
+		case '"', '\\':
+			dst = append(dst, '\\', c)
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		case '<', '>', '&':
+			dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
+		default:
+			if c < 0x20 {
+				dst = append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xF])
+			} else {
+				dst = append(dst, c)
+			}
+		}
+		i++
+	}
+	return dst
 }
 
-type anthropicDeltaBody struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	Thinking string `json:"thinking,omitempty"`
+// writeAnthropicDeltaEvent writes a content_block_delta frame straight into a
+// pooled buffer instead of building a struct and running json.Marshal on every
+// token chunk. field is "text" or "thinking".
+func writeAnthropicDeltaEvent(writer io.Writer, index int, deltaType, field, value string) error {
+	slot := sseEventBufPool.Get().(*[]byte)
+	buf := (*slot)[:0]
+	buf = append(buf, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"...)
+	buf = strconv.AppendInt(buf, int64(index), 10)
+	buf = append(buf, ",\"delta\":{\"type\":\""...)
+	buf = append(buf, deltaType...)
+	buf = append(buf, "\",\""...)
+	buf = append(buf, field...)
+	buf = append(buf, "\":\""...)
+	buf = appendJSONStringEscaped(buf, value)
+	buf = append(buf, "\"}}\n\n"...)
+	_, writeErr := writer.Write(buf)
+	if cap(buf) <= sseEventBufRetain {
+		*slot = buf[:0]
+		sseEventBufPool.Put(slot)
+	}
+	if writeErr != nil {
+		return newStreamWriteError(writeErr)
+	}
+	return nil
 }
 
 func writeSSEEvent(writer io.Writer, event string, payload any) error {
@@ -598,8 +659,6 @@ func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) {
 func (o *streamedChatOutput) resolveToolCallIndex(declared *int, id, name string, position, lastIndex int) int {
 	startsCall := id != "" || name != ""
 	switch {
-	case declared != nil && *declared > 0:
-		return *declared
 	case declared != nil && !startsCall:
 		return *declared
 	case declared != nil && startsCall:
@@ -742,7 +801,7 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 			return nil
 		}
 		eventName, data := parseSSEFrame(frame)
-		frame = nil
+		frame = frame[:0]
 		if classified := classifyStreamSSEError(eventName, data); classified != nil {
 			return classified
 		}
@@ -751,9 +810,8 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 			return nil
 		}
 		payload := json.RawMessage(strings.TrimSpace(data))
-		if !json.Valid(payload) {
-			return nil
-		}
+		// json.Unmarshal validates the payload itself; a separate json.Valid
+		// pass would walk every frame twice.
 		if stream.PayloadMayCarryUsage(payload) {
 			if usage, ok := parseStreamUsagePayloadWithSource(payload, defaultUsageSource); ok {
 				usage.FirstTokenAt = stats.FirstTokenAt
@@ -872,7 +930,7 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 					}
 					thinkingStarted = true
 				}
-				if err := writeSSEEvent(writer, "content_block_delta", anthropicDeltaEvent{Type: "content_block_delta", Index: thinkingBlockIndex, Delta: anthropicDeltaBody{Type: "thinking_delta", Thinking: reasoning}}); err != nil {
+				if err := writeAnthropicDeltaEvent(writer, thinkingBlockIndex, "thinking_delta", "thinking", reasoning); err != nil {
 					return err
 				}
 			}
@@ -888,7 +946,7 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 					}
 					textStarted = true
 				}
-				if err := writeSSEEvent(writer, "content_block_delta", anthropicDeltaEvent{Type: "content_block_delta", Index: textBlockIndex, Delta: anthropicDeltaBody{Type: "text_delta", Text: content}}); err != nil {
+				if err := writeAnthropicDeltaEvent(writer, textBlockIndex, "text_delta", "text", content); err != nil {
 					return err
 				}
 			}

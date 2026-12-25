@@ -14,7 +14,28 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
-func (e ChatExecutor) nativeAnthropicCapable(item Item, stream bool) bool {
+// nativeGateAllows reports whether the native slots that implement
+// providers.AccountNativeGate allow this account to serve entry. Adapters whose
+// native slots exist provider-wide but are protocol-pinned per account (custom)
+// answer here, so route hints do not send an account whose credential speaks
+// another wire into a native-only path.
+func nativeGateAllows(ctx context.Context, accountID string, entry providers.NativeEntry, model string, slots ...any) bool {
+	for _, slot := range slots {
+		if slot == nil {
+			continue
+		}
+		gate, ok := slot.(providers.AccountNativeGate)
+		if !ok {
+			continue
+		}
+		if !gate.SupportsNativeEntry(ctx, accountID, entry, model) {
+			return false
+		}
+	}
+	return true
+}
+
+func (e ChatExecutor) nativeAnthropicCapable(ctx context.Context, item Item, model string, stream bool) bool {
 	if !isInProcessItem(item) || e.Providers == nil {
 		return false
 	}
@@ -23,14 +44,23 @@ func (e ChatExecutor) nativeAnthropicCapable(item Item, stream bool) bool {
 		return false
 	}
 	if stream {
-		return adapter.NativeAnthropic != nil
+		return adapter.NativeAnthropic != nil &&
+			nativeGateAllows(ctx, item.ID, providers.NativeEntryMessages, model, adapter.NativeAnthropic)
 	}
-	return adapter.NativeAnthropic != nil || adapter.NativeAnthropicNonStream != nil
+	// Non-stream dispatch prefers NativeAnthropicNonStream and only falls back
+	// to the stream interface, so gate the slot that will actually be called.
+	if adapter.NativeAnthropicNonStream != nil {
+		return nativeGateAllows(ctx, item.ID, providers.NativeEntryMessages, model, adapter.NativeAnthropicNonStream)
+	}
+	if adapter.NativeAnthropic == nil {
+		return false
+	}
+	return nativeGateAllows(ctx, item.ID, providers.NativeEntryMessages, model, adapter.NativeAnthropic)
 }
 
 func (e ChatExecutor) nativeAnthropicRouteLoop(ctx context.Context, req translate.ChatRequest, prefer, providerFilter string, stream bool) routeLoop {
 	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
-	loop.eligible = func(item Item) bool { return e.nativeAnthropicCapable(item, stream) }
+	loop.eligible = func(item Item) bool { return e.nativeAnthropicCapable(ctx, item, req.Model, stream) }
 	if loop.plan != nil {
 		e.applyAggregateAttemptBudget(&loop, req.Model)
 	} else {
@@ -47,7 +77,7 @@ func (e ChatExecutor) HasNativeAnthropicRoute(ctx context.Context, req translate
 		return false
 	}
 	loop := e.newRouteLoop(ctx, prefer, providerFilter, req)
-	loop.eligible = func(item Item) bool { return e.nativeAnthropicCapable(item, true) }
+	loop.eligible = func(item Item) bool { return e.nativeAnthropicCapable(ctx, item, req.Model, true) }
 	query := e.routeQuery(loop.prefer, loop.providerFilter, loop.regionFilter, req.Model, loop.allowed, nil, loop.eligible, loop.plan)
 	if loop.plan != nil && loop.plan.lockSeatGroup > 0 {
 		query = applyFirstSeatLock(query, loop.plan)

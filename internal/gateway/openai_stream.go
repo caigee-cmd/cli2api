@@ -449,7 +449,33 @@ func classifyStreamSSEError(eventName, data string) error {
 }
 
 func streamJSONLooksLikeError(raw string) bool {
-	return rawPayloadLooksLikeError([]byte(strings.TrimSpace(raw)))
+	return stringPayloadLooksLikeError(strings.TrimSpace(raw))
+}
+
+// stringPayloadLooksLikeError is the allocation-free string twin of
+// rawPayloadLooksLikeError for the per-frame relay hot path.
+func stringPayloadLooksLikeError(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	switch raw[0] {
+	case '{':
+		if !stringJSONMayLookLikeError(raw) {
+			return false
+		}
+		var probe streamErrorProbe
+		if json.Unmarshal([]byte(raw), &probe) != nil {
+			return false
+		}
+		return probe.looksLikeError()
+	case '"':
+		var nested string
+		if json.Unmarshal([]byte(raw), &nested) != nil {
+			return false
+		}
+		return stringPayloadLooksLikeError(strings.TrimSpace(nested))
+	}
+	return false
 }
 
 // streamErrorProbe is the typed shape streamValueLooksLikeError inspects. Fast
@@ -465,48 +491,46 @@ type streamErrorProbe struct {
 	Message *string         `json:"message"`
 }
 
-// streamErrorKeyNeedles are the top-level keys that can make
-// streamErrorProbe.looksLikeError report true. A payload containing none of
-// them cannot be an error frame, so content deltas skip the JSON decode.
-var streamErrorKeyNeedles = [][]byte{
-	[]byte(`"error"`),
-	[]byte(`"body"`),
-	[]byte(`"status"`),
-	[]byte(`"code"`),
-	[]byte(`"msgCode"`),
-	[]byte(`"kind"`),
-	[]byte(`"message"`),
-}
-
 func rawPayloadLooksLikeError(raw []byte) bool {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 {
-		return false
-	}
-	switch raw[0] {
-	case '{':
-		if !rawJSONMayLookLikeError(raw) {
-			return false
-		}
-		var probe streamErrorProbe
-		if json.Unmarshal(raw, &probe) != nil {
-			return false
-		}
-		return probe.looksLikeError()
-	case '"':
-		var nested string
-		if json.Unmarshal(raw, &nested) != nil {
-			return false
-		}
-		return rawPayloadLooksLikeError([]byte(strings.TrimSpace(nested)))
-	}
-	return false
+	return stringPayloadLooksLikeError(string(bytes.TrimSpace(raw)))
 }
 
-func rawJSONMayLookLikeError(raw []byte) bool {
-	for _, needle := range streamErrorKeyNeedles {
-		if bytes.Contains(raw, needle) {
-			return true
+// stringJSONMayLookLikeError reports whether any top-level error key spelling
+// appears in raw. A payload containing none of them cannot be an error frame,
+// so content deltas skip the JSON decode. One pass over quote positions
+// replaces seven bytes.Contains scans per frame; a false positive only costs
+// one probe parse.
+func stringJSONMayLookLikeError(raw string) bool {
+	for i := 0; i+1 < len(raw); i++ {
+		if raw[i] != '"' {
+			continue
+		}
+		rest := raw[i+1:]
+		switch raw[i+1] {
+		case 'e':
+			if strings.HasPrefix(rest, `error"`) {
+				return true
+			}
+		case 'b':
+			if strings.HasPrefix(rest, `body"`) {
+				return true
+			}
+		case 's':
+			if strings.HasPrefix(rest, `status"`) {
+				return true
+			}
+		case 'c':
+			if strings.HasPrefix(rest, `code"`) {
+				return true
+			}
+		case 'k':
+			if strings.HasPrefix(rest, `kind"`) {
+				return true
+			}
+		case 'm':
+			if strings.HasPrefix(rest, `message"`) || strings.HasPrefix(rest, `msgCode"`) {
+				return true
+			}
 		}
 	}
 	return false

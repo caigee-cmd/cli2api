@@ -314,6 +314,8 @@ func (h *Handler) HandleAccountByID(w http.ResponseWriter, r *http.Request) {
 		"login/device":   http.MethodPost,
 		"login/status":   http.MethodGet,
 		"login/callback": http.MethodPost,
+		"login/pat":      http.MethodPost,
+		"rewarm":         http.MethodPost,
 	}
 	if want, ok := required[action]; ok && r.Method != want {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", want+" only")

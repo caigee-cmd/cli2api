@@ -33,7 +33,7 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...  # expect no reachable vu
 # deadcode from cmd/server roots lists adapters/api facade hooks by design — docs/deadcode-allowlist.md
 
 # Hot-path benches (routing + prepare + ingress + session affinity + SSE; keep when touching these paths)
-go test ./internal/executor -bench=BenchmarkPickRoute -benchmem -count=1
+go test ./internal/executor -bench='BenchmarkPickRoute|BenchmarkPool' -benchmem -count=1
 go test ./internal/core/route -bench=BenchmarkSelect -benchmem -count=1
 go test ./internal/accounts -bench='BenchmarkCanonicalModelID|BenchmarkNormalizeModelName' -benchmem -count=1
 go test ./internal/adapters/workbuddy -bench=BenchmarkPrepareBody -benchmem -count=1
@@ -43,16 +43,18 @@ go test ./internal/executor -bench='BenchmarkSessionKeyFor|BenchmarkShardKeyFor'
 go test ./internal/gateway -bench='Benchmark(RelayOpenAIStream|AnthropicStreamConversion|ConversationID)' -benchmem -count=1
 go test ./internal/translate -bench='BenchmarkSanitizeChatToolNames|BenchmarkNativeResponsesToolNames' -benchmem -count=1
 
-# Reference numbers (windows/amd64, i5-12500, 2026-12-19 local run; re-measure after hot-path edits):
-#   BenchmarkPickRouteRoundRobin        ~25 µs/op   ~80 B      3 allocs
-#   BenchmarkPickRoutePreferAccount     ~0.62 µs/op ~704 B     1 alloc
-#   BenchmarkPickRouteWeightedRoundRobin ~26 µs/op  ~88 B      4 allocs
-#   BenchmarkPickRouteAdaptive          ~27 µs/op   ~80 B      3 allocs
-#   BenchmarkSelectWRR                  ~1.45 µs/op  0 B       0 allocs
-#   BenchmarkSelectFEFO                 ~3.1 µs/op  ~4.9 KB    1 alloc
+# Reference numbers (windows/amd64, i5-12500, 2026-12-25 local run; re-measure after hot-path edits):
+#   BenchmarkPickRouteRoundRobin        ~23 µs/op   ~24 B      1 alloc (cached provider/region, region fast path, index sort)
+#   BenchmarkPickRoutePreferAccount     ~1.1 µs/op  ~896 B     1 alloc
+#   BenchmarkPickRouteWeightedRoundRobin ~27 µs/op  ~32 B      2 allocs
+#   BenchmarkPickRouteAdaptive          ~25 µs/op   ~24 B      1 alloc
+#   BenchmarkPoolAcquireRelease64       ~125 ns/op  112 B      1 alloc (O(1) byID lookup)
+#   BenchmarkPoolMarkOK64               ~230 ns/op  32 B       2 allocs (O(1) byID lookup)
+#   BenchmarkSelectWRR                  ~1.40 µs/op  0 B       0 allocs
+#   BenchmarkSelectFEFO                 ~2.5 µs/op  ~1.4 KB    1 alloc (single-family fast path, no reset maps without signal)
 #   BenchmarkSelectRoundRobin           ~0.72 µs/op  0 B       0 allocs
-#   BenchmarkSelectAdaptive             ~1.05 µs/op  0 B       0 allocs
-#   BenchmarkSelectLeastBusy            ~0.88 µs/op  0 B       0 allocs
+#   BenchmarkSelectAdaptive             ~1.03 µs/op  0 B       0 allocs
+#   BenchmarkSelectLeastBusy            ~0.80 µs/op  0 B       0 allocs
 #   BenchmarkCanonicalModelID           ~105 ns/op  72 B       3 allocs (non-canonical input)
 #   BenchmarkCanonicalModelIDCanonical  ~5.6 ns/op  0 B        0 allocs
 #   BenchmarkNormalizeModelName         ~11.4 ns/op 0 B        0 allocs
@@ -70,13 +72,13 @@ go test ./internal/translate -bench='BenchmarkSanitizeChatToolNames|BenchmarkNat
 #   BenchmarkSessionKeyForHeader        ~223 ns/op  176 B      3 allocs (header-only fast path)
 #   BenchmarkSessionKeyForContentSeed   ~2.2 µs/op  ~1.2 KB    12 allocs (content-derived key)
 #   BenchmarkShardKeyFor                ~1.6 µs/op  ~841 B     11 allocs
-#   BenchmarkRelayOpenAIStream          ~0.20 ms/op ~134 MB/s   453 allocs (201 SSE events + usage + [DONE]; byte-gated decode, in-place frame compaction, reused out buffer)
-#   BenchmarkAnthropicStreamConversion  ~0.70-0.83 ms/op ~341 KB 3540 allocs
+#   BenchmarkRelayOpenAIStream          ~0.14 ms/op ~185 MB/s   250 allocs (201 SSE events + usage + [DONE]; single-pass error key scan, no double JSON validation, reused frame slice)
+#   BenchmarkAnthropicStreamConversion  ~0.47 ms/op ~271 KB    2726 allocs (direct content_block_delta writer, no per-chunk Marshal)
 #   BenchmarkConversationIDFromRequestHeaderBigBody ~12 us/op  32 B     2 allocs (128 KB body + session header; body not decoded)
 #   BenchmarkConversationIDFromRequestBodyAlias     ~311 us/op 58 KB    29 allocs (same body, alias inside the payload)
-#   BenchmarkSanitizeChatToolNamesPortable40        ~360 us/op 129 KB 1822 allocs (decode only; portable names are not re-encoded)
+#   BenchmarkSanitizeChatToolNamesPortable40        ~184 us/op 41.6 KB 542 allocs (typed probe decode; portable names are not re-encoded)
 #   BenchmarkNativeResponsesToolNames               ~14 us/op  6.8 KB  122 allocs (120-turn body; reuses the parsed tools members)
-#   BenchmarkAnthropicStreamConversionLongText      ~3.6 ms/op ~2.68 MB 6962 allocs (200 KB completion; text not retained)
+#   BenchmarkAnthropicStreamConversionLongText      ~2.9 ms/op ~2.13 MB 5348 allocs (200 KB completion; text not retained)
 
 # Local pprof archive (gitignored): docs/PERF.md → artifacts/perf/
 # CLI2API_ENGINE is a no-op ModeV2 env: docs/MIGRATION.md

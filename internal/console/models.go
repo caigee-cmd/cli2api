@@ -31,6 +31,10 @@ const (
 )
 
 func (h *Handler) HandleModelsAPI(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or HEAD only")
+		return
+	}
 	refresh := r.URL.Query().Get("refresh") == "1"
 	mode := control.CatalogModeMerge
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("view")), "regional") {

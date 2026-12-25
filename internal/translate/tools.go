@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -196,6 +197,41 @@ func rewriteToolObject(raw json.RawMessage, rewrite func(string) string) json.Ra
 // rewriteToolObjectTracked reports whether the object actually changed so the
 // caller can skip re-marshaling an array of already-portable tool names.
 func rewriteToolObjectTracked(raw json.RawMessage, rewrite func(string) string) (json.RawMessage, bool) {
+	// Fast path: decode only the members that can carry a tool name. Building a
+	// map[string]json.RawMessage per tool allocates a map plus one slice header
+	// per member, which dominated the no-op case (40 tools, no rewrite).
+	var probe struct {
+		Type     string `json:"type"`
+		Name     string `json:"name"`
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+		Tools json.RawMessage `json:"tools"`
+	}
+	if json.Unmarshal(raw, &probe) != nil {
+		return raw, false
+	}
+	typ := strings.ToLower(strings.TrimSpace(probe.Type))
+	changed := false
+	if probe.Function.Name != "" && rewrite(probe.Function.Name) != probe.Function.Name {
+		changed = true
+	}
+	if typ == "function" || typ == "custom" || (typ == "" && probe.Name != "") {
+		if probe.Name != "" && rewrite(probe.Name) != probe.Name {
+			changed = true
+		}
+	}
+	nested := bytes.TrimSpace(probe.Tools)
+	if !changed && (len(nested) == 0 || string(nested) == "null") {
+		return raw, false
+	}
+	return rewriteToolObjectMap(raw, rewrite)
+}
+
+// rewriteToolObjectMap is the full-object rewrite. It runs only when a name
+// actually changes or the tool carries nested tools, so it can rebuild the
+// object while preserving unknown members.
+func rewriteToolObjectMap(raw json.RawMessage, rewrite func(string) string) (json.RawMessage, bool) {
 	var object map[string]json.RawMessage
 	if json.Unmarshal(raw, &object) != nil {
 		return raw, false

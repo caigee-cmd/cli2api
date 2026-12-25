@@ -13,6 +13,34 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
+// SupportsNativeEntry reports whether this account's credential speaks the wire
+// behind entry. The custom adapter exposes every native slot, but each account
+// pins one protocol (openai, anthropic, responses, or auto where the model
+// prefix selects the wire), and the native methods return ErrUnsupported for
+// accounts on another wire. Route hints consult this so an account on another
+// wire takes the translated chat path instead of a native-only path that can
+// only fail.
+func (c *Client) SupportsNativeEntry(ctx context.Context, accountID string, entry providers.NativeEntry, model string) bool {
+	credential, err := c.credential(ctx, accountID)
+	if err != nil {
+		return false
+	}
+	protocol, _, err := resolveRoute(credential, model)
+	if err != nil {
+		return false
+	}
+	switch entry {
+	case providers.NativeEntryChat:
+		return protocol == translate.UpstreamOpenAI
+	case providers.NativeEntryMessages:
+		return protocol == translate.UpstreamAnthropic
+	case providers.NativeEntryResponses:
+		return protocol == translate.UpstreamResponses
+	default:
+		return false
+	}
+}
+
 // ResponsesStream relays the client's original Responses body when this account
 // speaks the Responses wire (explicit protocol=responses, or auto that resolves
 // to responses/). Only model and stream are rewritten. Other protocols return

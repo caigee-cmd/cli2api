@@ -156,13 +156,15 @@ export function parseNestedOpenAIChunks(sseText) {
 
 export async function readSSEText(res, { maxBytes = 2_000_000 } = {}) {
   const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
   let out = "";
   while (true) {
     const { value, done } = await reader.read();
     if (done) break;
-    out += Buffer.from(value).toString("utf8");
+    out += decoder.decode(value, { stream: true });
     if (out.length >= maxBytes) break;
   }
+  out += decoder.decode();
   try {
     reader.cancel();
   } catch {}
@@ -498,7 +500,7 @@ export async function pipeNestedSseToOpenAI(upstreamRes, res, { model = "auto", 
   emitDiagnostic("complete");
   const usage = resolveUsage(usageAcc, {
     prompt_tokens: promptTokens,
-    completion_tokens: estimatedCompletion || estimateTokens(contentLen + reasoningLen),
+    completion_tokens: estimatedCompletion || estimateTokens(contentParts.join("") + reasoningParts.join("")),
     source: "estimate",
   });
   const promptTokensOut = usage.prompt_tokens;

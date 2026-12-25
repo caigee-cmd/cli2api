@@ -261,7 +261,7 @@ func (s *Store) SummarizeRequestUsage(ctx context.Context, from, to time.Time, a
 		ByRealm:         make([]accounts.RequestUsageRow, 0),
 		CreditByAccount: make([]accounts.RequestUsageCreditRow, 0),
 		CreditByModel:   make([]accounts.RequestUsageCreditRow, 0),
-		Series:          make([]accounts.RequestStatsPoint, 0, hours),
+		Series:          make([]accounts.RequestStatsPoint, 0),
 	}
 
 	// Totals: tokens, cache, requests/errors, latency and credit samples.

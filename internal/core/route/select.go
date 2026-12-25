@@ -467,6 +467,50 @@ func narrowFEFOByDay(cands []Candidate) []Candidate {
 	if len(cands) < 2 {
 		return cands
 	}
+	// Fast path: a single provider family (the common single-provider route)
+	// needs no maps; find the earliest billing day, then copy only survivors
+	// into an exact-size slice.
+	firstFamily := providerFamily(cands[0])
+	singleFamily := true
+	for _, it := range cands[1:] {
+		if providerFamily(it) != firstFamily {
+			singleFamily = false
+			break
+		}
+	}
+	if singleFamily {
+		hasKnown := false
+		var minDay int64
+		for _, it := range cands {
+			if it.FEFOExpiry <= 0 {
+				continue
+			}
+			day := fefoCreditDay(it.FEFOExpiry)
+			if !hasKnown || day < minDay {
+				minDay = day
+				hasKnown = true
+			}
+		}
+		if !hasKnown {
+			return cands
+		}
+		count := 0
+		for _, it := range cands {
+			if it.FEFOExpiry > 0 && fefoCreditDay(it.FEFOExpiry) == minDay {
+				count++
+			}
+		}
+		if count == 0 {
+			return cands
+		}
+		out := make([]Candidate, 0, count)
+		for _, it := range cands {
+			if it.FEFOExpiry > 0 && fefoCreditDay(it.FEFOExpiry) == minDay {
+				out = append(out, it)
+			}
+		}
+		return out
+	}
 	minDay := map[string]int64{}
 	known := map[string]bool{}
 	for _, it := range cands {
@@ -515,6 +559,18 @@ type fefoResetGroup struct {
 // reset. A missing field leaves the existing FEFO/round-robin behavior alone.
 func narrowFEFOByReset(cands []Candidate) []Candidate {
 	if len(cands) < 2 {
+		return cands
+	}
+	// Without any reported remaining/reset signal the dimension cannot narrow
+	// anything; skip the grouping maps entirely.
+	anySignal := false
+	for _, it := range cands {
+		if it.FEFORemainingKnown || it.FEFOResetAt > 0 {
+			anySignal = true
+			break
+		}
+	}
+	if !anySignal {
 		return cands
 	}
 	groups := make(map[string]*fefoResetGroup, 4)

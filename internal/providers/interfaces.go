@@ -255,6 +255,17 @@ type NativeAnthropicNonStreamer interface {
 	MessagesNonStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options RequestOptions) (json.RawMessage, ResolvedChat, error)
 }
 
+// AccountNativeGate lets a multi-protocol adapter narrow native passthrough to
+// the accounts whose credential actually speaks that wire. Adapter-level native
+// slots (NativeAnthropic, NativeResponses) describe the provider surface, while
+// adapters like custom pin one protocol per account and return ErrUnsupported
+// from the slot for accounts on another wire. Route hints ask the gate first so
+// an account on a different wire takes the translated chat path instead of a
+// native-only path that can only fail.
+type AccountNativeGate interface {
+	SupportsNativeEntry(ctx context.Context, accountID string, entry NativeEntry, model string) bool
+}
+
 // ModelCatalogProvider lists models an account can currently serve.
 type ModelCatalogProvider interface {
 	Models(ctx context.Context, accountID string) ([]ModelInfo, error)

@@ -3,6 +3,7 @@ package executor
 import (
 	"log"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -142,6 +143,12 @@ type Item struct {
 	routeCreditFloorDefault  float64
 	routePercentFloorDefault float64
 	routeFEFONow             time.Time
+	// normProvider / normRegion remember the canonical spellings written by
+	// Upsert so the per-pick routing scan can skip re-normalizing every
+	// account. Both are validated against the live fields before use, so a
+	// directly mutated Item still normalizes correctly.
+	normProvider string
+	normRegion   string
 	// StateVersion is a process-local monotonic stamp assigned under p.mu
 	// whenever a persistable mutation lands. The persistence observer runs
 	// after p.mu is released, so concurrent observers can enqueue snapshots
@@ -213,7 +220,17 @@ func effectiveModel(item Item, q RouteQuery) string {
 }
 
 func itemRegion(item Item) string {
+	if item.normRegion != "" && item.normRegion == item.Region {
+		return item.normRegion
+	}
 	return NormalizeRegion(item.Region)
+}
+
+func itemProviderFamily(item Item) string {
+	if item.normProvider != "" && item.normProvider == item.Provider {
+		return item.normProvider
+	}
+	return NormalizeProviderFamily(item.Provider)
 }
 
 func routeModel(model string) string {
@@ -370,11 +387,10 @@ func ItemCouldServeModel(item Item, publicModel string) bool {
 	return itemCouldServeModel(item, publicModel)
 }
 
-func itemHasModel(item Item, publicModel string) bool {
-	if isAutoModelName(publicModel) {
+func itemHasModelPre(item Item, want string, auto bool) bool {
+	if auto {
 		return !item.ModelsRestricted || restrictedAutoModelID(item, false) != ""
 	}
-	want := routeModel(publicModel)
 	if want == "" {
 		return true
 	}
@@ -391,6 +407,10 @@ func itemHasModel(item Item, publicModel string) bool {
 		return !itemDown(item, time.Now())
 	}
 	return false
+}
+
+func itemHasModel(item Item, publicModel string) bool {
+	return itemHasModelPre(item, routeModel(publicModel), isAutoModelName(publicModel))
 }
 
 // restrictedAutoModelID picks an enabled public model this account can route
@@ -622,7 +642,10 @@ func itemReady(item Item) bool {
 // that would in fact work. Models the catalog has not priced are not assumed
 // free — the price is unknown, and the account stays filtered out.
 func itemServesFreeModel(item Item, publicModel string) bool {
-	want := routeModel(publicModel)
+	return itemServesFreeModelNorm(item, routeModel(publicModel))
+}
+
+func itemServesFreeModelNorm(item Item, want string) bool {
 	if want == "" || len(item.FreeModels) == 0 {
 		return false
 	}
@@ -658,7 +681,7 @@ func routeReadyAndScoped(item Item, q RouteQuery) bool {
 	}
 	// PickRoute pre-normalizes query filters once. Item side still runs
 	// Normalize* so empty/legacy spellings ("" region → global) keep matching.
-	if q.ProviderFilter != "" && NormalizeProviderFamily(item.Provider) != q.ProviderFilter {
+	if q.ProviderFilter != "" && itemProviderFamily(item) != q.ProviderFilter {
 		return false
 	}
 	if q.RegionFilter != "" && itemRegion(item) != q.RegionFilter {
@@ -714,7 +737,24 @@ func routeResolvedModel(item Item, q RouteQuery) (string, bool) {
 
 func routeMatches(item Item, q RouteQuery) bool {
 	item = withRouteQuotaInputs(item, q)
-	if !routeBaseMatches(item, q) {
+	if q.ModelResolver == nil {
+		// Non-aggregate route: every candidate resolves to the same public
+		// model, so normalize it once here instead of four times inside the
+		// quota and model helpers.
+		want := routeModel(q.PublicModel)
+		auto := isAutoModelName(q.PublicModel)
+		if routeQuotaExceededPre(item, q, q.PublicModel, want, auto) {
+			return false
+		}
+		if !routeReadyAndScoped(item, q) {
+			return false
+		}
+		return itemHasModelPre(item, want, auto)
+	}
+	if routeQuotaExceeded(item, q) {
+		return false
+	}
+	if !routeReadyAndScoped(item, q) {
 		return false
 	}
 	resolved, ok := routeResolvedModel(item, q)
@@ -733,6 +773,11 @@ func routeHintMatches(item Item, q RouteQuery) bool {
 type Pool struct {
 	mu    sync.Mutex
 	items []Item
+	// byID maps account ID → index in items so ID lookups on the request path
+	// (ByID, Acquire, Release, MarkOK, MarkClassified, ...) are O(1) instead of
+	// a full slice scan per call. Guarded by mu; maintained by Upsert/Remove
+	// and lazily rebuilt by indexLocked if items were replaced out of band.
+	byID map[string]int
 	// stateChanged is closed and replaced whenever scheduling state can make a
 	// previously saturated route dispatchable again. Requests waiting for an
 	// account slot snapshot this channel before scanning, then re-pick on wake.
@@ -884,11 +929,8 @@ func (p *Pool) SetCreditFloor(id string, floor *float64) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID == id {
-			p.items[i].CreditFloor = floor
-			return
-		}
+	if i := p.indexLocked(id); i >= 0 {
+		p.items[i].CreditFloor = floor
 	}
 }
 
@@ -899,11 +941,8 @@ func (p *Pool) SetPercentFloor(id string, floor *float64) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID == id {
-			p.items[i].PercentFloor = floor
-			return
-		}
+	if i := p.indexLocked(id); i >= 0 {
+		p.items[i].PercentFloor = floor
 	}
 }
 
@@ -956,11 +995,8 @@ func (p *Pool) SetWeight(id string, weight int) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID == id {
-			p.items[i].Weight = NormalizeWeight(weight)
-			return
-		}
+	if i := p.indexLocked(id); i >= 0 {
+		p.items[i].Weight = NormalizeWeight(weight)
 	}
 }
 
@@ -1324,13 +1360,11 @@ func (p *Pool) CooldownModelID(id, publicModel string) string {
 	if p.effectiveRoutingStrategy(q) == RoutingStrategyFEFO {
 		q.fefoNow = now
 	}
-	for i := range p.items {
-		if p.items[i].ID == id {
-			if freeModel := restrictedAutoFreeModelForQuotaBlock(p.items[i], q, now); freeModel != "" {
-				return cooldownModelKey(freeModel)
-			}
-			return cooldownModelKey(AccountModelID(p.items[i], publicModel))
+	if i := p.indexLocked(id); i >= 0 {
+		if freeModel := restrictedAutoFreeModelForQuotaBlock(p.items[i], q, now); freeModel != "" {
+			return cooldownModelKey(freeModel)
 		}
+		return cooldownModelKey(AccountModelID(p.items[i], publicModel))
 	}
 	return publicModel
 }
@@ -1341,12 +1375,42 @@ func (p *Pool) ByID(id string) (Item, bool) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, item := range p.items {
-		if item.ID == id {
-			return item.clone(), true
-		}
+	if i := p.indexLocked(id); i >= 0 {
+		return p.items[i].clone(), true
 	}
 	return Item{}, false
+}
+
+// rebuildByIDLocked rebuilds the ID index. Callers must hold p.mu.
+func (p *Pool) rebuildByIDLocked() {
+	index := make(map[string]int, len(p.items))
+	for i := range p.items {
+		index[p.items[i].ID] = i
+	}
+	p.byID = index
+}
+
+// indexLocked returns the position of id in p.items, or -1. Callers must hold
+// p.mu. The index is verified against the live slice so a stale entry (for
+// example after a direct test mutation) degrades to a scan instead of a wrong
+// item.
+func (p *Pool) indexLocked(id string) int {
+	if id == "" {
+		return -1
+	}
+	if p.byID == nil {
+		p.rebuildByIDLocked()
+	}
+	if i, ok := p.byID[id]; ok && i >= 0 && i < len(p.items) && p.items[i].ID == id {
+		return i
+	}
+	for i := range p.items {
+		if p.items[i].ID == id {
+			p.byID[id] = i
+			return i
+		}
+	}
+	return -1
 }
 
 // StateChanged returns a channel that closes on the next scheduling-state
@@ -1484,16 +1548,21 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 	// naturally falls through to the next priority.
 	items := p.items
 	if strategy == AggregationStrategyPriority && q.PriorityResolver != nil {
-		sort.SliceStable(cand, func(i, j int) bool {
-			a, b := items[cand[i]], items[cand[j]]
-			pi, pj := q.PriorityResolver(a), q.PriorityResolver(b)
+		slices.SortStableFunc(cand, func(a, b int) int {
+			ia, ib := items[a], items[b]
+			pi, pj := q.PriorityResolver(ia), q.PriorityResolver(ib)
 			if pi != pj {
-				return pi < pj
+				if pi < pj {
+					return -1
+				}
+				return 1
 			}
-			return a.ID < b.ID
+			return strings.Compare(ia.ID, ib.ID)
 		})
 	} else {
-		sort.Slice(cand, func(i, j int) bool { return items[cand[i]].ID < items[cand[j]].ID })
+		slices.SortFunc(cand, func(a, b int) int {
+			return strings.Compare(items[a].ID, items[b].ID)
+		})
 	}
 	key := rotationKey(q)
 	p.ensureRotationKey(key)
@@ -1511,23 +1580,49 @@ func (p *Pool) pickRouteLocked(q RouteQuery) (Item, bool) {
 	// or an aggregated model whose members carry their own provider/region)
 	// must rank every member; latching one region would silently pin the whole
 	// route to that region's provider and strand the other members.
-	if q.RegionFilter == "" && q.ModelResolver == nil && !crossProviderCandidateIdx(items, cand) {
-		if previous, ok := p.lastRegion[key]; ok {
-			// The latch is a hint, not a commitment: the pool can change
-			// underneath it. Keep the remembered region only while it still
-			// carries a fair share of the route; a latch left far behind by
-			// a bulk pool change is dropped so the route re-seats below.
-			latched := countRegionIdx(items, cand, previous)
-			if latched > 0 && !regionLatchStaleIdx(p, items, cand, latched) {
-				cand = filterRegionIdx(items, cand, previous)
-			} else {
-				delete(p.lastRegion, key)
+	if q.RegionFilter == "" && q.ModelResolver == nil {
+		// One pass answers both questions: cross-provider, and whether every
+		// candidate sits in a single region (the common deployment). A
+		// single-region set cannot be narrowed by the latch, so recording the
+		// region is enough and the tally/filter scans are skipped.
+		first := items[cand[0]]
+		firstProvider := itemProvider(first)
+		firstRegion := itemRegion(first)
+		crossProvider := false
+		singleRegion := true
+		for _, idx := range cand[1:] {
+			it := items[idx]
+			if itemProvider(it) != firstProvider {
+				crossProvider = true
+			}
+			if singleRegion && itemRegion(it) != firstRegion {
+				singleRegion = false
+			}
+			if crossProvider && !singleRegion {
+				break
 			}
 		}
-		if _, ok := p.lastRegion[key]; !ok {
-			if preferred := largestRegionIdx(p, items, cand); preferred != "" {
-				p.lastRegion[key] = preferred
-				cand = filterRegionIdx(items, cand, preferred)
+		switch {
+		case crossProvider, singleRegion:
+			p.lastRegion[key] = firstRegion
+		default:
+			if previous, ok := p.lastRegion[key]; ok {
+				// The latch is a hint, not a commitment: the pool can change
+				// underneath it. Keep the remembered region only while it still
+				// carries a fair share of the route; a latch left far behind by
+				// a bulk pool change is dropped so the route re-seats below.
+				latched := countRegionIdx(items, cand, previous)
+				if latched > 0 && !regionLatchStaleIdx(p, items, cand, latched) {
+					cand = filterRegionIdx(items, cand, previous)
+				} else {
+					delete(p.lastRegion, key)
+				}
+			}
+			if _, ok := p.lastRegion[key]; !ok {
+				if preferred := largestRegionIdx(p, items, cand); preferred != "" {
+					p.lastRegion[key] = preferred
+					cand = filterRegionIdx(items, cand, preferred)
+				}
 			}
 		}
 	} else {
@@ -1787,22 +1882,6 @@ func regionLatchStaleIdx(p *Pool, items []Item, cand []int, latchedCount int) bo
 	return latchedCount*2 < largestRegionCountIdx(p, items, cand)
 }
 
-// crossProviderCandidateIdx reports whether the candidate indices span more
-// than one provider family. A cross-provider route is a shared model route,
-// not a regional pool, so it must not latch onto one region.
-func crossProviderCandidateIdx(items []Item, cand []int) bool {
-	if len(cand) < 2 {
-		return false
-	}
-	first := itemProvider(items[cand[0]])
-	for _, idx := range cand[1:] {
-		if itemProvider(items[idx]) != first {
-			return true
-		}
-	}
-	return false
-}
-
 func (p *Pool) resetRegionTally() map[string]int {
 	tally := p.regionTally
 	if tally == nil {
@@ -1929,6 +2008,13 @@ func accountQuotaOnlyCooldown(item Item, now time.Time) bool {
 	return item.UpstreamDownUntil.IsZero() && item.GatewayDownUntil.IsZero() && item.LastKind == KindQuota
 }
 func itemModelDown(item Item, q RouteQuery, now time.Time) bool {
+	// Empty cooldown map is the common case; checking it before resolving the
+	// model skips the normalization/allocations PickRoute would pay per candidate.
+	// With no per-model deadlines both the auto and concrete branches below
+	// would return false, so the early exit is equivalent.
+	if len(item.ModelDownUntil) == 0 {
+		return false
+	}
 	if isAutoModelName(effectiveModel(item, q)) && item.ModelsRestricted {
 		candidates := restrictedAutoModelCandidates(item, true)
 		if len(candidates) == 0 {
@@ -1941,11 +2027,6 @@ func itemModelDown(item Item, q RouteQuery, now time.Time) bool {
 			}
 		}
 		return true
-	}
-	// Empty cooldown map is the common case; checking it before resolving the
-	// model skips the normalization/allocations PickRoute would pay per candidate.
-	if len(item.ModelDownUntil) == 0 {
-		return false
 	}
 	model := cooldownModel(item, effectiveModel(item, q))
 	if model == "" {
@@ -2096,10 +2177,7 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 	}
 	var changed *Item
 	p.mu.Lock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
+	for i := p.indexLocked(id); i >= 0; i = -1 {
 		p.items[i].LastError = c.Message
 		// Backoff climbs only on a repeat of the same kind. The previous
 		// kind must be captured BEFORE overwriting it, and the comparison
@@ -2238,7 +2316,6 @@ func (p *Pool) MarkClassified(id string, c Classified) {
 		// drops Catalog/Models/Quota so dirty-set entries do not pin them.
 		snapshot := p.items[i].cloneObserver()
 		changed = &snapshot
-		break
 	}
 	observer := p.observer
 	p.mu.Unlock()
@@ -2264,10 +2341,8 @@ func (p *Pool) AccountQuotaCooldownGeneration(id string) uint64 {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID == id {
-			return p.items[i].QuotaCooldownGeneration
-		}
+	if i := p.indexLocked(id); i >= 0 {
+		return p.items[i].QuotaCooldownGeneration
 	}
 	return 0
 }
@@ -2411,10 +2486,7 @@ func (p *Pool) ClearCooldown(id, model string) bool {
 	}
 	var changed *Item
 	p.mu.Lock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
+	for i := p.indexLocked(id); i >= 0; i = -1 {
 		if scoped := cooldownModelKey(model); scoped != "" {
 			clearModelCooldown(&p.items[i], scoped)
 			if p.items[i].ModelBackoff != nil {
@@ -2456,7 +2528,6 @@ func (p *Pool) ClearCooldown(id, model string) bool {
 		p.items[i].StateVersion = p.stateCounter
 		snapshot := p.items[i].cloneObserver()
 		changed = &snapshot
-		break
 	}
 	observer := p.observer
 	p.mu.Unlock()
@@ -2494,10 +2565,7 @@ func (p *Pool) MarkOK(id, model string) {
 	}
 	var changed *Item
 	p.mu.Lock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
+	for i := p.indexLocked(id); i >= 0; i = -1 {
 		stateChanged := false
 		p.recordAdaptiveSuccessLocked(id, model, 0)
 		scoped := cooldownModelKey(model)
@@ -2584,7 +2652,6 @@ func (p *Pool) MarkOK(id, model string) {
 			snapshot := p.items[i].cloneObserver()
 			changed = &snapshot
 		}
-		break
 	}
 	observer := p.observer
 	p.mu.Unlock()
@@ -2600,21 +2667,19 @@ func (p *Pool) SetModelRouting(id string, enabled []string, restricted bool) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
-		if len(enabled) == 0 {
-			p.items[i].EnabledModels = nil
-		} else {
-			p.items[i].EnabledModels = append([]string(nil), enabled...)
-		}
-		p.items[i].ModelsRestricted = restricted
-		// The allowlist filters the public display projection (AccountModelAllow),
-		// so memoized projections keyed by CatalogGeneration must miss.
-		p.catalogGeneration.Add(1)
+	i := p.indexLocked(id)
+	if i < 0 {
 		return
 	}
+	if len(enabled) == 0 {
+		p.items[i].EnabledModels = nil
+	} else {
+		p.items[i].EnabledModels = append([]string(nil), enabled...)
+	}
+	p.items[i].ModelsRestricted = restricted
+	// The allowlist filters the public display projection (AccountModelAllow),
+	// so memoized projections keyed by CatalogGeneration must miss.
+	p.catalogGeneration.Add(1)
 }
 
 // poolModeSkipsCooldown reports whether a failure kind is transient enough
@@ -2636,12 +2701,9 @@ func (p *Pool) SetNoCooldown(id string, noCooldown bool) {
 	}
 	found := false
 	p.mu.Lock()
-	for i := range p.items {
-		if p.items[i].ID == id {
-			p.items[i].NoCooldown = noCooldown
-			found = true
-			break
-		}
+	if i := p.indexLocked(id); i >= 0 {
+		p.items[i].NoCooldown = noCooldown
+		found = true
 	}
 	p.mu.Unlock()
 	if found && noCooldown {
@@ -2660,14 +2722,11 @@ func (p *Pool) SetAvailableWindow(id string, schedule accounts.AvailabilitySched
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID == id {
-			p.items[i].AvailableStart = normalized.Start
-			p.items[i].AvailableEnd = normalized.End
-			p.items[i].AvailableTimezone = normalized.Timezone
-			p.items[i].AvailableDays = normalized.Days
-			return
-		}
+	if i := p.indexLocked(id); i >= 0 {
+		p.items[i].AvailableStart = normalized.Start
+		p.items[i].AvailableEnd = normalized.End
+		p.items[i].AvailableTimezone = normalized.Timezone
+		p.items[i].AvailableDays = normalized.Days
 	}
 }
 
@@ -2683,39 +2742,37 @@ func (p *Pool) MergeHealth(id string, ready, hot bool, inFlight, restarts int, l
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
-		// A crashed daemon sits in dead with a restart deadline. Overview
-		// refresh probes the stale URL and would otherwise wipe the
-		// countdown into auth_failed before recoverAccount can spawn again.
-		if p.items[i].RuntimeState == "dead" && !ready && !hot {
-			if lastError != "" {
-				p.items[i].LastError = lastError
-			}
-			return
-		}
-		r, h := ready, hot
-		p.items[i].Ready = &r
-		p.items[i].Hot = &h
-		p.items[i].Restarts = restarts
-		p.items[i].LastError = lastError
-		p.items[i].NextRestartAt = time.Time{}
-		p.items[i].RestartBackoffLevel = 0
-		if ready || hot {
-			p.items[i].RuntimeState = "ready"
-		} else if lastError != "" {
-			p.items[i].RuntimeState = "auth_failed"
-		} else {
-			p.items[i].RuntimeState = "starting"
-		}
-		if lastError == "" {
-			p.items[i].LastKind = ""
-		}
-		p.notifyStateChangedLocked()
+	i := p.indexLocked(id)
+	if i < 0 {
 		return
 	}
+	// A crashed daemon sits in dead with a restart deadline. Overview
+	// refresh probes the stale URL and would otherwise wipe the
+	// countdown into auth_failed before recoverAccount can spawn again.
+	if p.items[i].RuntimeState == "dead" && !ready && !hot {
+		if lastError != "" {
+			p.items[i].LastError = lastError
+		}
+		return
+	}
+	r, h := ready, hot
+	p.items[i].Ready = &r
+	p.items[i].Hot = &h
+	p.items[i].Restarts = restarts
+	p.items[i].LastError = lastError
+	p.items[i].NextRestartAt = time.Time{}
+	p.items[i].RestartBackoffLevel = 0
+	if ready || hot {
+		p.items[i].RuntimeState = "ready"
+	} else if lastError != "" {
+		p.items[i].RuntimeState = "auth_failed"
+	} else {
+		p.items[i].RuntimeState = "starting"
+	}
+	if lastError == "" {
+		p.items[i].LastKind = ""
+	}
+	p.notifyStateChangedLocked()
 }
 
 // Acquire reserves one in-flight slot for the account. Returns false when the
@@ -2726,20 +2783,18 @@ func (p *Pool) Acquire(id string) bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
-		if p.items[i].MaxInFlight > 0 && p.items[i].InFlight >= p.items[i].MaxInFlight {
-			return false
-		}
-		if p.items[i].InFlight == 0 {
-			p.items[i].InFlightSince = time.Now()
-		}
-		p.items[i].InFlight++
-		return true
+	i := p.indexLocked(id)
+	if i < 0 {
+		return false
 	}
-	return false
+	if p.items[i].MaxInFlight > 0 && p.items[i].InFlight >= p.items[i].MaxInFlight {
+		return false
+	}
+	if p.items[i].InFlight == 0 {
+		p.items[i].InFlightSince = time.Now()
+	}
+	p.items[i].InFlight++
+	return true
 }
 
 // Release frees one in-flight slot. Unknown ids are a no-op; the counter
@@ -2750,19 +2805,17 @@ func (p *Pool) Release(id string) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
-		if p.items[i].InFlight > 0 {
-			p.items[i].InFlight--
-			if p.items[i].InFlight == 0 {
-				p.items[i].InFlightSince = time.Time{}
-			}
-		}
-		p.notifyStateChangedLocked()
+	i := p.indexLocked(id)
+	if i < 0 {
 		return
 	}
+	if p.items[i].InFlight > 0 {
+		p.items[i].InFlight--
+		if p.items[i].InFlight == 0 {
+			p.items[i].InFlightSince = time.Time{}
+		}
+	}
+	p.notifyStateChangedLocked()
 }
 
 func (p *Pool) SetRuntimeState(id, state string, nextRestartAt time.Time, backoffLevel int, lastError string) {
@@ -2771,28 +2824,26 @@ func (p *Pool) SetRuntimeState(id, state string, nextRestartAt time.Time, backof
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
-		p.items[i].RuntimeState = strings.TrimSpace(state)
-		p.items[i].NextRestartAt = nextRestartAt
-		p.items[i].RestartBackoffLevel = backoffLevel
-		if p.items[i].RuntimeState == "ready" || p.items[i].RuntimeState == "hot" {
-			ready := true
-			p.items[i].Ready = &ready
-		} else {
-			ready, hot := false, false
-			p.items[i].Ready = &ready
-			p.items[i].Hot = &hot
-		}
-		if lastError != "" {
-			p.items[i].LastError = lastError
-		} else if p.items[i].RuntimeState == "ready" || p.items[i].RuntimeState == "hot" {
-			p.items[i].LastError = ""
-			p.items[i].LastKind = ""
-		}
+	i := p.indexLocked(id)
+	if i < 0 {
 		return
+	}
+	p.items[i].RuntimeState = strings.TrimSpace(state)
+	p.items[i].NextRestartAt = nextRestartAt
+	p.items[i].RestartBackoffLevel = backoffLevel
+	if p.items[i].RuntimeState == "ready" || p.items[i].RuntimeState == "hot" {
+		ready := true
+		p.items[i].Ready = &ready
+	} else {
+		ready, hot := false, false
+		p.items[i].Ready = &ready
+		p.items[i].Hot = &hot
+	}
+	if lastError != "" {
+		p.items[i].LastError = lastError
+	} else if p.items[i].RuntimeState == "ready" || p.items[i].RuntimeState == "hot" {
+		p.items[i].LastError = ""
+		p.items[i].LastKind = ""
 	}
 }
 
@@ -2834,11 +2885,8 @@ func (p *Pool) MergeNativeModels(id string, nativeModels map[string]string) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID == id {
-			p.items[i].NativeModels = copied
-			return
-		}
+	if i := p.indexLocked(id); i >= 0 {
+		p.items[i].NativeModels = copied
 	}
 }
 
@@ -2903,19 +2951,17 @@ func (p *Pool) MergeCatalog(id string, models []providers.ModelInfo, clientVersi
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
-		p.items[i].Catalog = copied
-		p.items[i].CatalogClientVersion = strings.TrimSpace(clientVersion)
-		p.items[i].CatalogVersionChannel = strings.TrimSpace(versionChannel)
-		p.items[i].Models = ids
-		p.items[i].FreeModels = free
-		p.items[i].ModelsAt = time.Now()
-		p.catalogGeneration.Add(1)
+	i := p.indexLocked(id)
+	if i < 0 {
 		return
 	}
+	p.items[i].Catalog = copied
+	p.items[i].CatalogClientVersion = strings.TrimSpace(clientVersion)
+	p.items[i].CatalogVersionChannel = strings.TrimSpace(versionChannel)
+	p.items[i].Models = ids
+	p.items[i].FreeModels = free
+	p.items[i].ModelsAt = time.Now()
+	p.catalogGeneration.Add(1)
 }
 
 // ExpireCatalogs clears ModelsAt for accounts whose CatalogVersionChannel is
@@ -2997,76 +3043,74 @@ func (p *Pool) RemoveModel(id, model string) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
-		changed := false
-		if p.items[i].Models != nil {
-			next := make([]string, 0, len(p.items[i].Models))
-			for _, existing := range p.items[i].Models {
-				if CanonicalModelID(existing) != want {
-					next = append(next, existing)
-				} else {
-					changed = true
-				}
-			}
-			p.items[i].Models = next
-		}
-		if p.items[i].Catalog != nil {
-			// ProjectModels prefers Catalog over Models, so evicting only the
-			// routing IDs would leave /v1/models advertising a model that
-			// routing now refuses. Filter a fresh slice so clones keep their
-			// immutable snapshot.
-			nextCatalog := make([]providers.ModelInfo, 0, len(p.items[i].Catalog))
-			for _, entry := range p.items[i].Catalog {
-				if modelInfoMatches(entry, want) {
-					changed = true
-					continue
-				}
-				nextCatalog = append(nextCatalog, entry)
-			}
-			p.items[i].Catalog = nextCatalog
-		}
-		if p.items[i].FreeModels != nil {
-			nextFree := make([]string, 0, len(p.items[i].FreeModels))
-			for _, existing := range p.items[i].FreeModels {
-				if CanonicalModelID(existing) != want {
-					nextFree = append(nextFree, existing)
-				} else {
-					changed = true
-				}
-			}
-			p.items[i].FreeModels = nextFree
-		}
-		if p.items[i].NativeModels != nil {
-			// Copy-on-write: NativeModels is a shared immutable snapshot for
-			// clone()/PickRoute. In-place delete would mutate older clones.
-			nextNative := make(map[string]string, len(p.items[i].NativeModels))
-			for public, native := range p.items[i].NativeModels {
-				if public != want {
-					nextNative[public] = native
-				} else {
-					changed = true
-				}
-			}
-			if len(nextNative) == 0 {
-				p.items[i].NativeModels = nil
-			} else {
-				p.items[i].NativeModels = nextNative
-			}
-		}
-		if itemHasProvenModel(p.items[i], want) {
-			dropProvenModel(&p.items[i], want)
-			changed = true
-		}
-		// Force the manager to refresh this account's catalog on the next
-		// request instead of trusting the now-mutated snapshot for the TTL.
-		p.items[i].ModelsAt = time.Time{}
-		if changed {
-			p.catalogGeneration.Add(1)
-		}
+	i := p.indexLocked(id)
+	if i < 0 {
 		return
+	}
+	changed := false
+	if p.items[i].Models != nil {
+		next := make([]string, 0, len(p.items[i].Models))
+		for _, existing := range p.items[i].Models {
+			if CanonicalModelID(existing) != want {
+				next = append(next, existing)
+			} else {
+				changed = true
+			}
+		}
+		p.items[i].Models = next
+	}
+	if p.items[i].Catalog != nil {
+		// ProjectModels prefers Catalog over Models, so evicting only the
+		// routing IDs would leave /v1/models advertising a model that
+		// routing now refuses. Filter a fresh slice so clones keep their
+		// immutable snapshot.
+		nextCatalog := make([]providers.ModelInfo, 0, len(p.items[i].Catalog))
+		for _, entry := range p.items[i].Catalog {
+			if modelInfoMatches(entry, want) {
+				changed = true
+				continue
+			}
+			nextCatalog = append(nextCatalog, entry)
+		}
+		p.items[i].Catalog = nextCatalog
+	}
+	if p.items[i].FreeModels != nil {
+		nextFree := make([]string, 0, len(p.items[i].FreeModels))
+		for _, existing := range p.items[i].FreeModels {
+			if CanonicalModelID(existing) != want {
+				nextFree = append(nextFree, existing)
+			} else {
+				changed = true
+			}
+		}
+		p.items[i].FreeModels = nextFree
+	}
+	if p.items[i].NativeModels != nil {
+		// Copy-on-write: NativeModels is a shared immutable snapshot for
+		// clone()/PickRoute. In-place delete would mutate older clones.
+		nextNative := make(map[string]string, len(p.items[i].NativeModels))
+		for public, native := range p.items[i].NativeModels {
+			if public != want {
+				nextNative[public] = native
+			} else {
+				changed = true
+			}
+		}
+		if len(nextNative) == 0 {
+			p.items[i].NativeModels = nil
+		} else {
+			p.items[i].NativeModels = nextNative
+		}
+	}
+	if itemHasProvenModel(p.items[i], want) {
+		dropProvenModel(&p.items[i], want)
+		changed = true
+	}
+	// Force the manager to refresh this account's catalog on the next
+	// request instead of trusting the now-mutated snapshot for the TTL.
+	p.items[i].ModelsAt = time.Time{}
+	if changed {
+		p.catalogGeneration.Add(1)
 	}
 }
 
@@ -3082,14 +3126,12 @@ func (p *Pool) HoldModel(id, model string, d time.Duration) {
 	until := time.Now().Add(d)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
-		setModelCooldownSource(&p.items[i], want, CooldownSourceUpstream, until)
-		p.catalogGeneration.Add(1)
+	i := p.indexLocked(id)
+	if i < 0 {
 		return
 	}
+	setModelCooldownSource(&p.items[i], want, CooldownSourceUpstream, until)
+	p.catalogGeneration.Add(1)
 }
 
 // modelInfoMatches reports whether a rich catalog entry uses the canonical
@@ -3110,11 +3152,8 @@ func (p *Pool) MergeQuota(id string, quota *QuotaSnapshot) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID == id {
-			p.items[i].Quota = quota
-			return
-		}
+	if i := p.indexLocked(id); i >= 0 {
+		p.items[i].Quota = quota
 	}
 }
 
@@ -3430,130 +3469,134 @@ func (p *Pool) Upsert(item Item) {
 	item.routeFEFONow = time.Time{}
 	item.Provider = NormalizeProviderFamily(item.Provider)
 	item.Region = NormalizeRegion(item.Region)
+	item.normProvider = item.Provider
+	item.normRegion = item.Region
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID == item.ID {
-			// Carry runtime state forward, but only when the caller did not
-			// supply a value. Restoring persisted cooldowns needs to write
-			// these fields; the old unconditional copy silently discarded
-			// them.
-			if item.DownUntil.IsZero() {
-				item.DownUntil = p.items[i].DownUntil
-			}
-			// A runtime re-register/restart builds a fresh Item without cooldown
-			// state; carry the split clocks and their owning kinds forward so
-			// the merged DownUntil never outlives the clocks that explain it.
-			if item.UpstreamDownUntil.IsZero() {
-				item.UpstreamDownUntil = p.items[i].UpstreamDownUntil
-			}
-			if item.GatewayDownUntil.IsZero() {
-				item.GatewayDownUntil = p.items[i].GatewayDownUntil
-			}
-			if item.UpstreamKind == "" {
-				item.UpstreamKind = p.items[i].UpstreamKind
-			}
-			if item.GatewayKind == "" {
-				item.GatewayKind = p.items[i].GatewayKind
-			}
-			if !item.UpstreamDownUntil.IsZero() || !item.GatewayDownUntil.IsZero() {
-				syncAccountDownUntil(&item)
-			}
-			if item.LastError == "" {
-				item.LastError = p.items[i].LastError
-			}
-			if item.LastKind == "" {
-				item.LastKind = p.items[i].LastKind
-			}
-			if item.BackoffLevel == 0 {
-				item.BackoffLevel = p.items[i].BackoffLevel
-			}
-			if len(item.ModelDownUntil) == 0 && len(p.items[i].ModelDownUntil) > 0 {
-				item.ModelDownUntil = p.items[i].ModelDownUntil
-			}
-			if len(item.ModelUpstreamDownUntil) == 0 && len(p.items[i].ModelUpstreamDownUntil) > 0 {
-				item.ModelUpstreamDownUntil = p.items[i].ModelUpstreamDownUntil
-			}
-			if len(item.ModelGatewayDownUntil) == 0 && len(p.items[i].ModelGatewayDownUntil) > 0 {
-				item.ModelGatewayDownUntil = p.items[i].ModelGatewayDownUntil
-			}
-			if len(item.ModelBackoff) == 0 && len(p.items[i].ModelBackoff) > 0 {
-				item.ModelBackoff = p.items[i].ModelBackoff
-			}
-			if len(item.ModelLastKind) == 0 && len(p.items[i].ModelLastKind) > 0 {
-				item.ModelLastKind = p.items[i].ModelLastKind
-			}
-			if item.StateVersion == 0 {
-				item.StateVersion = p.items[i].StateVersion
-			}
-			if item.Weight == 0 {
-				item.Weight = p.items[i].Weight
-			}
-			if item.MaxInFlight == 0 {
-				item.MaxInFlight = p.items[i].MaxInFlight
-			}
-			if item.RuntimeState == "" {
-				item.RuntimeState = p.items[i].RuntimeState
-			}
-			if item.NextRestartAt.IsZero() {
-				item.NextRestartAt = p.items[i].NextRestartAt
-			}
-			if item.RestartBackoffLevel == 0 {
-				item.RestartBackoffLevel = p.items[i].RestartBackoffLevel
-			}
-			if item.Ready == nil {
-				item.Ready = p.items[i].Ready
-			}
-			if item.Hot == nil {
-				item.Hot = p.items[i].Hot
-			}
-			// InFlight is owned by Acquire/Release on the request path.
-			// Runtime Upserts never carry a live counter, so always keep the
-			// existing value instead of wiping concurrent requests to zero.
-			item.InFlight = p.items[i].InFlight
-			if item.Quota == nil {
-				item.Quota = p.items[i].Quota
-			}
-			if item.Models == nil {
-				item.Models = p.items[i].Models
-				item.ModelsAt = p.items[i].ModelsAt
-			}
-			// Catalog is the rich L0 snapshot. Runtime Upserts (process
-			// registration, probe, restart) never re-fetch models, so wiping it
-			// would force display projections onto ID-only stubs until the next
-			// catalog refresh. MergeCatalog still replaces a carried snapshot.
-			if item.Catalog == nil {
-				item.Catalog = p.items[i].Catalog
-				item.CatalogClientVersion = p.items[i].CatalogClientVersion
-				item.CatalogVersionChannel = p.items[i].CatalogVersionChannel
-			}
-			// FreeModels is pricing metadata read from the catalog, not request
-			// state. A runtime Upsert — process registration, refresh, restart —
-			// carries no pricing, so without this carry-forward the free list is
-			// wiped and the account drops off free-model routes until the next
-			// catalog refresh repopulates it. A refresh that does carry a free
-			// list still overrides the carried-forward one.
-			if item.FreeModels == nil {
-				item.FreeModels = p.items[i].FreeModels
-			}
-			// Same reasoning for the gateway-key mapping: a runtime Upsert does
-			// not re-read the catalog, so losing it would send the public model
-			// ID upstream again.
-			if item.NativeModels == nil {
-				item.NativeModels = p.items[i].NativeModels
-			}
-			if item.ProvenModels == nil {
-				item.ProvenModels = p.items[i].ProvenModels
-			}
-			if item.EnabledModels == nil && !item.ModelsRestricted {
-				item.EnabledModels = p.items[i].EnabledModels
-				item.ModelsRestricted = p.items[i].ModelsRestricted
-			}
-			p.items[i] = item
-			p.notifyStateChangedLocked()
-			return
+	if i := p.indexLocked(item.ID); i >= 0 {
+		// Carry runtime state forward, but only when the caller did not
+		// supply a value. Restoring persisted cooldowns needs to write
+		// these fields; the old unconditional copy silently discarded
+		// them.
+		if item.DownUntil.IsZero() {
+			item.DownUntil = p.items[i].DownUntil
 		}
+		// A runtime re-register/restart builds a fresh Item without cooldown
+		// state; carry the split clocks and their owning kinds forward so
+		// the merged DownUntil never outlives the clocks that explain it.
+		if item.UpstreamDownUntil.IsZero() {
+			item.UpstreamDownUntil = p.items[i].UpstreamDownUntil
+		}
+		if item.GatewayDownUntil.IsZero() {
+			item.GatewayDownUntil = p.items[i].GatewayDownUntil
+		}
+		if item.UpstreamKind == "" {
+			item.UpstreamKind = p.items[i].UpstreamKind
+		}
+		if item.GatewayKind == "" {
+			item.GatewayKind = p.items[i].GatewayKind
+		}
+		if !item.UpstreamDownUntil.IsZero() || !item.GatewayDownUntil.IsZero() {
+			syncAccountDownUntil(&item)
+		}
+		if item.LastError == "" {
+			item.LastError = p.items[i].LastError
+		}
+		if item.LastKind == "" {
+			item.LastKind = p.items[i].LastKind
+		}
+		if item.BackoffLevel == 0 {
+			item.BackoffLevel = p.items[i].BackoffLevel
+		}
+		if len(item.ModelDownUntil) == 0 && len(p.items[i].ModelDownUntil) > 0 {
+			item.ModelDownUntil = p.items[i].ModelDownUntil
+		}
+		if len(item.ModelUpstreamDownUntil) == 0 && len(p.items[i].ModelUpstreamDownUntil) > 0 {
+			item.ModelUpstreamDownUntil = p.items[i].ModelUpstreamDownUntil
+		}
+		if len(item.ModelGatewayDownUntil) == 0 && len(p.items[i].ModelGatewayDownUntil) > 0 {
+			item.ModelGatewayDownUntil = p.items[i].ModelGatewayDownUntil
+		}
+		if len(item.ModelBackoff) == 0 && len(p.items[i].ModelBackoff) > 0 {
+			item.ModelBackoff = p.items[i].ModelBackoff
+		}
+		if len(item.ModelLastKind) == 0 && len(p.items[i].ModelLastKind) > 0 {
+			item.ModelLastKind = p.items[i].ModelLastKind
+		}
+		if item.StateVersion == 0 {
+			item.StateVersion = p.items[i].StateVersion
+		}
+		if item.Weight == 0 {
+			item.Weight = p.items[i].Weight
+		}
+		if item.MaxInFlight == 0 {
+			item.MaxInFlight = p.items[i].MaxInFlight
+		}
+		if item.RuntimeState == "" {
+			item.RuntimeState = p.items[i].RuntimeState
+		}
+		if item.NextRestartAt.IsZero() {
+			item.NextRestartAt = p.items[i].NextRestartAt
+		}
+		if item.RestartBackoffLevel == 0 {
+			item.RestartBackoffLevel = p.items[i].RestartBackoffLevel
+		}
+		if item.Ready == nil {
+			item.Ready = p.items[i].Ready
+		}
+		if item.Hot == nil {
+			item.Hot = p.items[i].Hot
+		}
+		// InFlight is owned by Acquire/Release on the request path.
+		// Runtime Upserts never carry a live counter, so always keep the
+		// existing value instead of wiping concurrent requests to zero.
+		item.InFlight = p.items[i].InFlight
+		if item.Quota == nil {
+			item.Quota = p.items[i].Quota
+		}
+		if item.Models == nil {
+			item.Models = p.items[i].Models
+			item.ModelsAt = p.items[i].ModelsAt
+		}
+		// Catalog is the rich L0 snapshot. Runtime Upserts (process
+		// registration, probe, restart) never re-fetch models, so wiping it
+		// would force display projections onto ID-only stubs until the next
+		// catalog refresh. MergeCatalog still replaces a carried snapshot.
+		if item.Catalog == nil {
+			item.Catalog = p.items[i].Catalog
+			item.CatalogClientVersion = p.items[i].CatalogClientVersion
+			item.CatalogVersionChannel = p.items[i].CatalogVersionChannel
+		}
+		// FreeModels is pricing metadata read from the catalog, not request
+		// state. A runtime Upsert — process registration, refresh, restart —
+		// carries no pricing, so without this carry-forward the free list is
+		// wiped and the account drops off free-model routes until the next
+		// catalog refresh repopulates it. A refresh that does carry a free
+		// list still overrides the carried-forward one.
+		if item.FreeModels == nil {
+			item.FreeModels = p.items[i].FreeModels
+		}
+		// Same reasoning for the gateway-key mapping: a runtime Upsert does
+		// not re-read the catalog, so losing it would send the public model
+		// ID upstream again.
+		if item.NativeModels == nil {
+			item.NativeModels = p.items[i].NativeModels
+		}
+		if item.ProvenModels == nil {
+			item.ProvenModels = p.items[i].ProvenModels
+		}
+		if item.EnabledModels == nil && !item.ModelsRestricted {
+			item.EnabledModels = p.items[i].EnabledModels
+			item.ModelsRestricted = p.items[i].ModelsRestricted
+		}
+		p.items[i] = item
+		p.notifyStateChangedLocked()
+		return
 	}
+	if p.byID == nil {
+		p.rebuildByIDLocked()
+	}
+	p.byID[item.ID] = len(p.items)
 	p.items = append(p.items, item)
 	p.notifyStateChangedLocked()
 }
@@ -3564,18 +3607,19 @@ func (p *Pool) Remove(id string) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i := range p.items {
-		if p.items[i].ID != id {
-			continue
-		}
-		// The rotation cursor stores the previous pick's ID, so a removed
-		// account is skipped naturally; only a cursor pointing at it needs
-		// clearing.
-		p.items = append(p.items[:i], p.items[i+1:]...)
-		p.dropRotationCursor(id)
-		p.notifyStateChangedLocked()
+	i := p.indexLocked(id)
+	if i < 0 {
 		return
 	}
+	// The rotation cursor stores the previous pick's ID, so a removed
+	// account is skipped naturally; only a cursor pointing at it needs
+	// clearing.
+	p.items = append(p.items[:i], p.items[i+1:]...)
+	// Removing shifts every later index; rebuild is O(n) and Remove is an
+	// operator action, not a request-path operation.
+	p.rebuildByIDLocked()
+	p.dropRotationCursor(id)
+	p.notifyStateChangedLocked()
 }
 
 // dropRotationCursor clears any route whose cursor points at a removed

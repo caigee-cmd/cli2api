@@ -25,20 +25,32 @@ func effectiveCreditModel(_ Item, publicModel string) string {
 // trustworthy package set with no live positive balance as exhausted, because
 // an expired package can leave Exceeded false until the next quota refresh.
 func routeQuotaExceeded(item Item, q RouteQuery) bool {
-	// An aggregated virtual ID must not be used to decide free/paid or to look
-	// up credit pricing: each member may resolve to a different real model
-	// with a different price. Resolve first so FEFO gates the concrete model.
 	model := effectiveModel(item, q)
+	return routeQuotaExceededPre(item, q, model, routeModel(model), isAutoModelName(model))
+}
+
+// routeQuotaExceededPre is routeQuotaExceeded with the model's normalized
+// spellings already computed, so per-candidate scans do not re-normalize the
+// same query model for every account.
+func routeQuotaExceededPre(item Item, q RouteQuery, model, want string, auto bool) bool {
 	if !q.fefoNow.IsZero() {
 		model = effectiveCreditModel(item, model)
+		want = routeModel(model)
+		auto = isAutoModelName(model)
 	}
-	if itemServesFreeModel(item, model) {
+	if itemServesFreeModelNorm(item, want) {
 		return false
 	}
-	if isAutoModelName(model) && item.ModelsRestricted &&
+	if auto && item.ModelsRestricted &&
 		restrictedAutoFreeModel(item, restrictedAutoModelCandidates(item, true), time.Now()) != "" {
 		return false
 	}
+	return routeQuotaExceededRemaining(item, q, model)
+}
+
+// routeQuotaExceededRemaining is the quota gate after the free-model and auto
+// exemptions have been evaluated for model.
+func routeQuotaExceededRemaining(item Item, q RouteQuery, model string) bool {
 	if item.Quota != nil && item.Quota.Exceeded {
 		return true
 	}
