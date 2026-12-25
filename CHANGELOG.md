@@ -17,6 +17,15 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - Hardened managed updates with persisted fencing/revision metadata, pinned and resumable updater downloads, verified SQLite backups (`quick_check`, hash, readability), fail-closed traffic gating, full image/database/updater-binary rollback, authenticated operator recovery, rollback compatibility floors, and host preflight checks for loopback binding, SSH root-password login, host patches, published ports, and backup retention.
 - Keep updater preparation and apply status visible when a later status-file write fails, and stop unsafe work when its progress cannot be recorded.
 - Keep business traffic blocked during managed updates while allowing the host updater's readiness probe to verify the recreated container, preventing same-version update and rollback deadlocks without accepting writes that a rollback could discard.
+- Route custom accounts through the translated chat path when the account credential speaks OpenAI instead of sending `/v1/messages` and `/v1/responses` into a native bridge that can only return 400; Anthropic- and Responses-protocol custom accounts keep their native passthrough.
+- Release the account concurrency slot when a Gemini stream aborts after the SSE headers were already committed, and make the stream heartbeat handoff atomic so a keepalive timer cannot take over the writer mid-handoff.
+- Keep two distinct tool calls apart when an OpenAI-compatible upstream reuses a non-zero tool-call index in an Anthropic-compatible stream.
+- Stop `/api/logs/usage` from pre-allocating a Series slice sized by the requested window in hours.
+- Reject non-POST calls to the update prepare/apply endpoints and non-GET calls to the console models list; account `rewarm` and `login/pat` actions now require POST.
+- Estimate streamed worker completion tokens from the generated text and decode non-stream worker bodies with a streaming UTF-8 decoder.
+- Anthropic-compatible stream conversion writes content deltas directly into a reused buffer instead of re-marshaling every chunk, and OpenAI SSE relays no longer validate each payload twice or rebuild per-frame slices.
+- Tool-name sanitization decodes only the name-bearing fields, and route selection avoids per-candidate provider/region normalization, redundant region scans, and reflection-based sorting.
+- The account pool indexes accounts by ID, turning in-flight slot acquire/release, success/failure bookkeeping, and catalog/quota updates into constant-time lookups instead of full-pool scans.
 
 ### 中文
 
@@ -30,6 +39,15 @@ Write upcoming notes as bilingual files in `changelog/unreleased/`.
 - 强化托管更新：持久化 fencing/revision 元数据、固定摘要与断点续传的更新器下载、经过 `quick_check`/哈希/可读性校验的 SQLite 备份、全程 fail-closed 流量门禁、镜像/数据库/更新器二进制完整回滚、受认证的运维恢复、回滚兼容性下限，以及覆盖回环绑定、SSH root 密码登录、宿主补丁、端口暴露和备份保留策略的启动前 preflight。
 - updater 后续状态文件写入失败时会明确显示失败状态，并在进度无法持久化时停止不安全的更新操作。
 - 托管更新期间继续拦截业务流量，仅允许宿主更新器通过就绪探测校验重建后的容器，既避免同版本更新与回滚互锁，也不会接收可能被回滚丢弃的写入。
+- custom 账号凭据为 OpenAI 协议时，`/v1/messages` 与 `/v1/responses` 改走翻译后的 chat 路径，不再进入必然返回 400 的原生桥接；Anthropic / Responses 协议的 custom 账号仍保留原生透传。
+- Gemini 流式在已提交 SSE 响应头后中止时会归还账号并发槽位；流式心跳交接改为原子操作，保活定时器不会再在交接过程中抢占 writer。
+- OpenAI 兼容上游在 Anthropic 兼容流中复用非零 tool-call index 时，两个不同的工具调用不再被合并。
+- `/api/logs/usage` 不再按请求窗口的小时数预分配 Series 切片。
+- 更新 prepare/apply 接口仅接受 POST，控制台模型列表仅接受 GET/HEAD；账号 `rewarm` 与 `login/pat` 操作要求 POST。
+- worker 流式完成 token 估算改为基于实际生成文本，非流式响应体使用流式 UTF-8 解码器。
+- Anthropic 兼容流转换直接把内容增量写入复用缓冲，不再对每个分片重复 marshal；OpenAI SSE 转发不再对每个载荷做两次校验，也不再逐帧重建切片。
+- 工具名净化只解码包含名称的字段；路由选择不再逐候选重复规范化 provider/region、重复扫描 region，也不再使用基于反射的排序。
+- 账号池按 ID 建立索引，在途槽位的获取/释放、成功/失败记账以及目录/额度更新由全池扫描变为常数时间查找。
 
 ## 0.8.19 - 2026-12-22
 
