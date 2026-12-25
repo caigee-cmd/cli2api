@@ -59,6 +59,7 @@ type Service struct {
 	status     control.AgentStatus
 	cancel     context.CancelFunc
 	applyDelay time.Duration
+	jobs       sync.WaitGroup
 }
 
 var backupNamePattern = regexp.MustCompile(`^qoder-[0-9]{8}T[0-9]{6}\.[0-9]{9}Z\.db$`)
@@ -111,6 +112,19 @@ func (s *Service) Handler() http.Handler {
 	})
 }
 
+func (s *Service) startJob(run func()) {
+	s.jobs.Add(1)
+	go func() {
+		defer s.jobs.Done()
+		run()
+	}()
+}
+
+// Wait blocks until all asynchronous prepare/apply/recovery jobs finish.
+func (s *Service) Wait() {
+	s.jobs.Wait()
+}
+
 func (s *Service) Serve(ctx context.Context) error {
 	listener, socketPath, err := s.listen()
 	if err != nil {
@@ -137,6 +151,7 @@ func (s *Service) Serve(ctx context.Context) error {
 	}()
 	err = server.Serve(listener)
 	if err == http.ErrServerClosed {
+		s.Wait()
 		return nil
 	}
 	return err
@@ -368,7 +383,7 @@ func (s *Service) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusAccepted, control.ApplyResponse{JobID: jobID})
-	go s.runPrepare(ctx, worker, jobID, request)
+	s.startJob(func() { s.runPrepare(ctx, worker, jobID, request) })
 }
 
 func (s *Service) handleCancel(w http.ResponseWriter, r *http.Request) {
@@ -523,7 +538,7 @@ func (s *Service) handleRecover(w http.ResponseWriter, r *http.Request) {
 	status := s.status
 	s.mu.Unlock()
 	writeJSON(w, http.StatusAccepted, status)
-	go s.runRecovery(ctx, worker, jobID, request)
+	s.startJob(func() { s.runRecovery(ctx, worker, jobID, request) })
 }
 
 func (s *Service) runRecovery(ctx context.Context, worker recoverer, jobID string, request control.RecoveryRequest) {
@@ -673,7 +688,7 @@ func (s *Service) startApply(w http.ResponseWriter, r *http.Request, request App
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusAccepted, control.ApplyResponse{JobID: jobID})
-	go s.run(ctx, jobID, request)
+	s.startJob(func() { s.run(ctx, jobID, request) })
 }
 
 func nextJobRevision(status control.AgentStatus) (uint64, uint64) {

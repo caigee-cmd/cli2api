@@ -205,6 +205,9 @@ func TestReadKeyFileRejectsWritableModeOnUnix(t *testing.T) {
 	if err := os.WriteFile(path, testKey(1), 0o666); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(path, 0o666); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := ReadKeyFile(path); err == nil {
 		t.Fatal("writable master key must be rejected")
 	}

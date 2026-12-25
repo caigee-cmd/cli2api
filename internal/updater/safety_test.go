@@ -314,4 +314,5 @@ func TestServiceFencingAndRevisionAdvanceAcrossJobs(t *testing.T) {
 		service.cancel()
 	}
 	service.mu.Unlock()
+	service.Wait()
 }
