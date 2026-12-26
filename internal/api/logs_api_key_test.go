@@ -63,8 +63,13 @@ func waitForAttributedLogs(t *testing.T, store *sqlstore.Store, keyID string) {
 		all, allErr := store.ListRequestLogs(context.Background(), accounts.RequestLogFilter{Limit: 10})
 		if keyErr == nil && allErr == nil {
 			lastKeyed, lastAll = keyed, all
-			if all.Total >= 2 && keyed.Total == 1 && len(keyed.Items) > 0 && keyed.Items[0].APIKeyID == keyID {
-				return
+			if all.Total >= 2 && keyed.Total == 1 && len(keyed.Items) > 0 {
+				item := keyed.Items[0]
+				// Wait for Finish, not just Start: cost aggregation only counts
+				// rows that carry token usage, while stats/usage count the row.
+				if item.APIKeyID == keyID && item.Status == "ok" && item.PromptTokens != nil && item.CompletionTokens != nil {
+					return
+				}
 			}
 		}
 		time.Sleep(20 * time.Millisecond)

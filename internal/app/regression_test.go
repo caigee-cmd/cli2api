@@ -32,7 +32,14 @@ func regressionApp(t *testing.T) *app.App {
 }
 
 func serveRegression(h http.Handler, method, path, key, body string) *httptest.ResponseRecorder {
+	return serveRegressionFrom(h, method, path, key, body, "")
+}
+
+func serveRegressionFrom(h http.Handler, method, path, key, body, remoteAddr string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if remoteAddr != "" {
+		r.RemoteAddr = remoteAddr
+	}
 	r.Header.Set("Authorization", "Bearer "+key)
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -275,14 +282,18 @@ func TestConsoleKeyRotationConcurrentWithHTTPReaders(t *testing.T) {
 	initial := "old-key"
 	key.Store(&initial)
 	var wg sync.WaitGroup
+	var readerSeq atomic.Uint32
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 40; j++ {
 				// Either answer is valid if the key rotates between snapshot and auth.
+				// Each reader uses its own peer address so the invalid-key rate limiter
+				// does not turn expected stale-key 401s into a shared 429.
 				secret := *key.Load()
-				got := serveRegression(h, "GET", "/api/system/console-key", secret, "")
+				remote := fmt.Sprintf("198.51.100.%d:1234", int(readerSeq.Add(1)%250)+1)
+				got := serveRegressionFrom(h, "GET", "/api/system/console-key", secret, "", remote)
 				if got.Code != 200 && got.Code != 401 {
 					t.Errorf("concurrent key read: %d", got.Code)
 				}

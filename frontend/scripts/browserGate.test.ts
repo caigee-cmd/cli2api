@@ -407,7 +407,9 @@ async function firstScreenMetrics(target) {
 }
 
 try {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  // Keep the login showcase and entrance motion static so axe evaluates the
+  // settled DOM instead of an animation frame with blended colours or overlaps.
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
   const page = await context.newPage()
   const errors = []
   page.on('pageerror', (error) => {
@@ -630,6 +632,10 @@ try {
   const poolRow = page.getByRole('row', { name: /group-alpha/i })
   const poolSwitch = poolRow.getByRole('switch').first()
   assert.equal(await switchChecked(poolSwitch), true, 'group starts enabled')
+  // Enter the table row first so React Aria's grid focus manager is active;
+  // focusing the inner switch directly can be redirected to the row.
+  await poolRow.focus()
+  await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'row')
   const patchResponse = page.waitForResponse((response) => (
     response.url().includes('/aggregations/group-alpha') && response.request().method() === 'PATCH'
   ))
