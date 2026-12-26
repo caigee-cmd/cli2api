@@ -407,7 +407,9 @@ async function firstScreenMetrics(target) {
 }
 
 try {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  // Keep the login showcase and entrance motion static so axe evaluates the
+  // settled DOM instead of an animation frame with blended colours or overlaps.
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
   const page = await context.newPage()
   const errors = []
   page.on('pageerror', (error) => {
