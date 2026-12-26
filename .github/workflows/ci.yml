@@ -111,19 +111,6 @@ jobs:
           }
           if ($Failed) { exit 1 }
 
-  macos-updater:
-    timeout-minutes: 20
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - name: Build the native updater and exercise offline rollback
-        run: |
-          go build -o "$RUNNER_TEMP/cli2api-updater" ./cmd/updater
-          go test -count=1 ./internal/updater -run '^TestRollbackDrill'
-
   worker:
     timeout-minutes: 15
     runs-on: ubuntu-latest

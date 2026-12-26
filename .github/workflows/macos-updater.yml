@@ -1,0 +1,31 @@
+# Kept separate from ci.yml so GitHub-hosted macOS capacity queues do not fail
+# the main CI run that gates releases. Runs on every PR and main push, and can
+# be dispatched manually when the hosted runner pool is available.
+name: macOS Updater
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  macos-updater:
+    timeout-minutes: 20
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build the native updater and exercise offline rollback
+        run: |
+          go build -o "$RUNNER_TEMP/cli2api-updater" ./cmd/updater
+          go test -count=1 ./internal/updater -run '^TestRollbackDrill'
