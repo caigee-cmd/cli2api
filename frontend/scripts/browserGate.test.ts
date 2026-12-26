@@ -630,6 +630,10 @@ try {
   const poolRow = page.getByRole('row', { name: /group-alpha/i })
   const poolSwitch = poolRow.getByRole('switch').first()
   assert.equal(await switchChecked(poolSwitch), true, 'group starts enabled')
+  // Enter the table row first so React Aria's grid focus manager is active;
+  // focusing the inner switch directly can be redirected to the row.
+  await poolRow.focus()
+  await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'row')
   const patchResponse = page.waitForResponse((response) => (
     response.url().includes('/aggregations/group-alpha') && response.request().method() === 'PATCH'
   ))
