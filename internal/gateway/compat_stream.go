@@ -611,10 +611,11 @@ type streamedChatOutput struct {
 	resolved []int
 }
 
-func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) {
+func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) bool {
 	if chunk == nil {
-		return
+		return false
 	}
+	sawOutput := false
 	o.resolved = o.resolved[:0]
 	lastIndex := -1
 	for _, choice := range chunk.Choices {
@@ -622,13 +623,17 @@ func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) {
 			o.finishReason = choice.FinishReason
 		}
 		if choice.Delta.Content != "" {
+			sawOutput = true
 			o.textBytes += len(choice.Delta.Content)
 			if o.collectText {
 				o.content.WriteString(choice.Delta.Content)
 			}
 		}
-		if choice.Delta.ReasoningContent != "" && o.collectText {
-			o.reasoning.WriteString(choice.Delta.ReasoningContent)
+		if choice.Delta.ReasoningContent != "" {
+			sawOutput = true
+			if o.collectText {
+				o.reasoning.WriteString(choice.Delta.ReasoningContent)
+			}
 		}
 		for callPosition, delta := range choice.Delta.ToolCalls {
 			if o.toolCalls == nil {
@@ -647,10 +652,13 @@ func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) {
 			if delta.Function.Name != "" {
 				call.Name = delta.Function.Name
 			}
-			call.Arguments = mergeToolArguments(call.Arguments, argumentFragment(delta.Function.Arguments))
+			fragment := argumentFragment(delta.Function.Arguments)
+			call.Arguments = mergeToolArguments(call.Arguments, fragment)
+			sawOutput = sawOutput || delta.ID != "" || delta.Function.Name != "" || fragment != ""
 			o.resolved = append(o.resolved, index)
 		}
 	}
+	return sawOutput
 }
 
 // resolveToolCallIndex keeps fragments with one call together. Upstreams that
@@ -787,29 +795,34 @@ func (o *streamedChatOutput) hasIncompleteTools() bool {
 	return unfinished
 }
 
-func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streamedChatOutput) error, collectText bool, defaultUsageSource string) (StreamRelayStats, streamedChatOutput, error) {
-	var stats StreamRelayStats
-	output := streamedChatOutput{collectText: collectText}
+func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streamedChatOutput) error, collectText bool, defaultUsageSource string) (stats StreamRelayStats, output streamedChatOutput, err error) {
+	output = streamedChatOutput{collectText: collectText}
+	countedBody := &countingReader{Reader: body}
+	defer func() { stats.BytesRead = countedBody.Bytes() }()
 	scanBuf := stream.AcquireScanBuf()
 	defer stream.ReleaseScanBuf(scanBuf)
-	scanner := bufio.NewScanner(body)
+	scanner := bufio.NewScanner(countedBody)
 	scanner.Buffer(*scanBuf, maxSSELineSize)
 	var frame []string
-	sawDone := false
 	flush := func() error {
 		if len(frame) == 0 {
 			return nil
 		}
 		eventName, data := parseSSEFrame(frame)
 		frame = frame[:0]
+		stats.SSEEventCount++
+		payloadText := strings.TrimSpace(data)
+		if eventName != "message" || payloadText != "" {
+			stats.LastEvent = eventName
+		}
 		if classified := classifyStreamSSEError(eventName, data); classified != nil {
 			return classified
 		}
-		if strings.TrimSpace(data) == "[DONE]" {
-			sawDone = true
+		if payloadText == "[DONE]" {
+			stats.SawUpstreamDone = true
 			return nil
 		}
-		payload := json.RawMessage(strings.TrimSpace(data))
+		payload := json.RawMessage(payloadText)
 		// json.Unmarshal validates the payload itself; a separate json.Valid
 		// pass would walk every frame twice.
 		if stream.PayloadMayCarryUsage(payload) {
@@ -825,7 +838,12 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 		var chunk openAIDeltaFrame
 		decoded := json.Unmarshal(payload, &chunk) == nil
 		if decoded {
-			output.apply(&chunk)
+			beforeFinish := output.finishReason
+			sawOutput := output.apply(&chunk)
+			stats.SawOutput = stats.SawOutput || sawOutput
+			if stats.SawUpstreamDone && output.finishReason != beforeFinish {
+				stats.DoneBeforeFinish = true
+			}
 		}
 		if stats.FirstTokenAt == nil && output.textBytes > beforeContent {
 			now := time.Now()
@@ -852,7 +870,7 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 	if err := flush(); err != nil {
 		return stats, output, err
 	}
-	if !sawDone {
+	if !stats.SawUpstreamDone {
 		// Several OpenAI-compatible gateways close the connection after the
 		// finish_reason frame without writing [DONE]. Once a finish reason is
 		// present and tool arguments are complete enough, the turn is
@@ -1243,6 +1261,7 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 	if err := eventWriter.write(terminal.event, map[string]any{"type": terminal.event, "response": response}); err != nil {
 		return stats, err
 	}
+	stats.GatewaySynthesizedDone = true
 	return stats, nil
 }
 

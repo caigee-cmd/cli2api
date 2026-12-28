@@ -13,48 +13,54 @@ import (
 )
 
 // RelayNativeResponsesStream relays an upstream OpenAI Responses SSE body
-// while observing the frames needed for accounting: first-token timing,
-// terminal status, and token usage. It writes no events of its own — the
-// upstream already emits a well-formed stream including response.created /
-// response.completed.
+// while recording frame diagnostics, first-token timing, terminal status, and
+// token usage. The upstream supplies the Responses events.
 //
 // Frames are relayed verbatim except for one rewrite: when names is non-empty,
 // flattened namespace tool names (the form providers receive) are restored to
 // the caller's namespace + name on function_call items, exactly as the
 // compatibility relay does. Frames that carry no such tool call stay
 // byte-for-byte.
-func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[string]translate.ResponseToolName) (StreamRelayStats, error) {
-	var stats StreamRelayStats
+func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[string]translate.ResponseToolName) (stats StreamRelayStats, err error) {
+	countedBody := &countingReader{Reader: body}
+	defer func() { stats.BytesRead = countedBody.Bytes() }()
 	scanBuf := stream.AcquireScanBuf()
 	defer stream.ReleaseScanBuf(scanBuf)
-	scanner := bufio.NewScanner(body)
+	scanner := bufio.NewScanner(countedBody)
 	scanner.Buffer(*scanBuf, maxSSELineSize)
 	var frame []string
-	var sawTerminal bool
 	flush := func() error {
 		if len(frame) == 0 {
 			return nil
 		}
 		eventName, data := parseSSEFrame(frame)
-		if _, err := io.WriteString(writer, restoreNativeFrameToolNames(frame, data, names)); err != nil {
-			frame = nil
-			return newStreamWriteError(err)
-		}
+		stats.SSEEventCount++
+		_, writeErr := io.WriteString(writer, restoreNativeFrameToolNames(frame, data, names))
 		frame = nil
+		payload := strings.TrimSpace(data)
+		event, parsed := translate.ParseResponsesEvent(payload)
+		switch {
+		case eventName != "message":
+			stats.LastEvent = eventName
+		case parsed:
+			stats.LastEvent = event.Type
+		case payload != "":
+			stats.LastEvent = eventName
+		}
+		if !stats.SawOutput {
+			stats.SawOutput = event.HasOutput(payload)
+		}
+		stats.SawUpstreamDone = stats.SawUpstreamDone || event.Terminal
+		if writeErr != nil {
+			return newStreamWriteError(writeErr)
+		}
 		if classified := classifyStreamSSEError(eventName, data); classified != nil {
 			// The upstream error frame was already relayed verbatim; record it
 			// as the terminal status so the handler does not append a second
 			// synthesized error event.
+			stats.SawUpstreamDone = true
 			stats.FinishReason = "error"
 			return classified
-		}
-		payload := strings.TrimSpace(data)
-		if payload == "" || payload == "[DONE]" {
-			return nil
-		}
-		event, ok := translate.ParseResponsesEvent(payload)
-		if !ok {
-			return nil
 		}
 		if stats.FirstTokenAt == nil && event.FirstToken {
 			now := time.Now()
@@ -63,7 +69,6 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 		if !event.Terminal {
 			return nil
 		}
-		sawTerminal = true
 		stats.FinishReason = event.FinishReason
 		stats.PromptTokens = event.InputTokens
 		stats.CompletionTokens = event.OutputTokens
@@ -93,7 +98,7 @@ func RelayNativeResponsesStream(writer io.Writer, body io.Reader, names map[stri
 	if err := flush(); err != nil {
 		return stats, err
 	}
-	if !sawTerminal {
+	if !stats.SawUpstreamDone {
 		return stats, executor.StreamIncompleteError()
 	}
 	stats.SawDone = true

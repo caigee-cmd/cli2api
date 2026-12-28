@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -64,16 +65,20 @@ func TestResponsesResponseMapsLengthToIncomplete(t *testing.T) {
 }
 
 func TestRelayResponsesStreamEmitsIncomplete(t *testing.T) {
-	upstream := strings.NewReader("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n" +
+	upstream := "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n" +
 		"data: {\"choices\":[{\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":32}}\n\n" +
-		"data: [DONE]\n\n")
+		"data: [DONE]\n\n"
 	var output strings.Builder
-	stats, err := RelayResponsesStream(&output, upstream, "req", "model", nil)
+	stats, err := RelayResponsesStream(&output, strings.NewReader(upstream), "req", "model", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stats.FinishReason != "length" {
 		t.Fatalf("finish reason=%q", stats.FinishReason)
+	}
+	if stats.BytesRead != int64(len(upstream)) || stats.SSEEventCount != 3 || stats.LastEvent != "message" ||
+		!stats.SawOutput || !stats.SawUpstreamDone || !stats.SawDone || !stats.GatewaySynthesizedDone {
+		t.Fatalf("stream diagnostics %+v", stats)
 	}
 	body := output.String()
 	if !strings.Contains(body, "event: response.incomplete") || strings.Contains(body, "event: response.completed") {
@@ -97,6 +102,25 @@ func TestRelayResponsesStreamEmitsIncomplete(t *testing.T) {
 		t.Fatalf("response=%#v", response)
 	}
 }
+
+func TestRelayResponsesStreamReportsMissingUpstreamDone(t *testing.T) {
+	upstream := "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"
+	stats, err := RelayResponsesStream(io.Discard, strings.NewReader(upstream), "req", "model", nil)
+	if err == nil || ClassifyAPIError(err).Code != "upstream_stream_incomplete" {
+		t.Fatalf("expected incomplete error, got %v", err)
+	}
+	if stats.BytesRead != int64(len(upstream)) || stats.SSEEventCount != 1 || !stats.SawOutput ||
+		stats.SawUpstreamDone || stats.SawDone || stats.GatewaySynthesizedDone {
+		t.Fatalf("stream diagnostics %+v", stats)
+	}
+
+	upstream += "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n"
+	stats, err = RelayResponsesStream(io.Discard, strings.NewReader(upstream), "req", "model", nil)
+	if err != nil || !stats.SawDone || stats.SawUpstreamDone || !stats.GatewaySynthesizedDone {
+		t.Fatalf("expected synthesized terminal, got %+v, error %v", stats, err)
+	}
+}
+
 func TestResponsesUsagePreservesCachedInputTokens(t *testing.T) {
 	zero := 0
 	read := 64
@@ -169,6 +193,9 @@ func TestStreamTerminalWriteResultSeparatesRelayErrorsFromClientWrites(t *testin
 	}
 	if got := streamTerminalWriteResult(newStreamWriteError(errors.New("broken pipe"))); got != "client_write_failed" {
 		t.Fatalf("client write result = %q", got)
+	}
+	if got := streamTerminalWriteResult(errors.Join(executor.StreamIncompleteError(), newStreamWriteError(errors.New("broken pipe")))); got != "client_write_failed" {
+		t.Fatalf("error frame write result = %q", got)
 	}
 }
 

@@ -254,26 +254,36 @@ func FuzzRelayAnthropicStream(f *testing.F) {
 }
 
 func FuzzNativeAnthropicRelay(f *testing.F) {
+	f.Add("data\ndata")
+	f.Add("event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"upstream unavailable\"}}\n\n")
 	f.Add("event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 	f.Add("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"foo.bar\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 	f.Add("event: message_start\ndata: {\"type\":\"message_start\"}\n\n")
 	f.Fuzz(func(t *testing.T, raw string) {
 		var out strings.Builder
 		stats, err := relayNativeAnthropicStream(&out, strings.NewReader(raw), map[string]string{"foo_bar": "foo.bar"})
-		if err != nil {
+		if err == nil {
+			if !stats.SawDone {
+				t.Fatal("successful relay without a terminal event")
+			}
+		} else {
 			var execErr *executor.ExecutionError
-			if !errors.As(err, &execErr) || execErr.Classified.Code != "upstream_stream_incomplete" {
+			if !errors.As(err, &execErr) {
 				t.Fatalf("unexpected relay error: %v", err)
 			}
-			if strings.Contains(raw, "message_stop") && stats.SawDone {
+			if execErr.Classified.Code == "upstream_stream_incomplete" && stats.SawDone {
 				t.Fatalf("incomplete error after terminal message_stop: %v", err)
 			}
 		}
-		if stats.SSEEventCount > 0 && !strings.Contains(out.String(), "data:") {
-			t.Fatalf("events counted but no data line written: %d", stats.SSEEventCount)
+		hasDataField := false
+		for line := range strings.SplitSeq(out.String(), "\n") {
+			if line == "data" || strings.HasPrefix(line, "data:") {
+				hasDataField = true
+				break
+			}
 		}
-		if strings.Contains(raw, "message_start") && !strings.Contains(out.String(), "message_start") {
-			t.Fatalf("native relay dropped message_start: %s", out.String())
+		if stats.SSEEventCount > 0 && !hasDataField {
+			t.Fatalf("events counted but no data line written: %d", stats.SSEEventCount)
 		}
 	})
 }

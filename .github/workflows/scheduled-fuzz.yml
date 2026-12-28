@@ -23,7 +23,6 @@ jobs:
           go-version-file: go.mod
       - name: Run key fuzz targets
         run: |
-          mkdir -p "$RUNNER_TEMP/fuzz"
           targets=(
             "internal/gateway:FuzzDecodeRequestBody"
             "internal/gateway:FuzzRelayAnthropicStream"
@@ -38,7 +37,7 @@ jobs:
             target="${entry##*:}"
             echo "::group::${pkg} ${target}"
             go test "./${pkg}" -run="^$" -fuzz="^${target}$" \
-              -fuzztime=2m -fuzzcachedir="$RUNNER_TEMP/fuzz" -parallel=2
+              -fuzztime=2m -parallel=2
             echo "::endgroup::"
           done
       - name: Upload fuzz failure corpus
@@ -46,5 +45,5 @@ jobs:
         uses: actions/upload-artifact@v5
         with:
           name: fuzz-failures
-          path: ${{ runner.temp }}/fuzz
+          path: internal/**/testdata/fuzz/
           if-no-files-found: ignore

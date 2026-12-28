@@ -7,27 +7,24 @@ import (
 	"strings"
 )
 
-// rejectUnsupportedMediaRequest fails closed when an OpenAI/Anthropic request
-// carries audio or video content. Media capability is not advertised by the
-// gateway today, so accepting these parts would silently drop or misinterpret
-// them. The returned error names the exact JSON path.
-func rejectUnsupportedMediaRequest(raw []byte, protocol string) error {
+// inspectCompatibilityMedia checks for unsupported audio and video and returns
+// the decoded top-level fields for session affinity. Protocol ingress reports
+// malformed JSON and determines the shape of the wire request.
+func inspectCompatibilityMedia(raw []byte, protocol string) (map[string]json.RawMessage, error) {
 	var top map[string]json.RawMessage
 	if json.Unmarshal(raw, &top) != nil || top == nil {
-		return nil
+		return nil, nil
 	}
 	if err := rejectTopLevelMedia(top, protocol); err != nil {
-		return err
+		return nil, err
 	}
 	switch protocol {
-	case "chat":
-		return scanMessageArray(top["messages"], "messages", "content")
-	case "anthropic_messages":
-		return scanMessageArray(top["messages"], "messages", "content")
+	case "chat", "anthropic_messages":
+		return top, scanMessageArray(top["messages"], "messages", "content")
 	case "responses":
-		return scanResponsesInput(top["input"])
+		return top, scanResponsesInput(top["input"])
 	default:
-		return nil
+		return top, nil
 	}
 }
 

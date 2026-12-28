@@ -6,7 +6,7 @@ status: current
 read-when: 继续处理本轮审计遗留项、或决定下一批改动顺序时
 summary: 按证据与性价比排序的改造清单；每项给出根因、方案、涉及模块、收益、风险、验证与完成标准。
 related: [docs/audit-report.md, docs/ARCHITECTURE_TARGET.md, docs/REFACTORING.md]
-last-updated: 2026-12-26
+last-updated: 2026-12-28
 ---
 
 # 改造计划（审计后续）
@@ -88,9 +88,10 @@ last-updated: 2026-12-26
 | R68 | 账号卡片区分账号级与模型级错误 | 前端语义 | 已完成 |
 | R69 | updater readiness 检查与重启维护状态避免互锁 | 更新可靠性 | 已完成 |
 | R70 | 固定版本 refresh 累计发布说明 | 发布正确性 | 已完成 |
-| R71 | 请求指标口径统一、路由契约测试与网关基线 | 可观测/契约 | 本地完成 |
-| R72 | 非流式 Responses 单次生成、bridge 降级与路由总时限 | 协议正确性 | 本地完成 |
-| R73 | OpenAI Chat 流完成状态与诊断 | 协议正确性 | 本地完成 |
+| R71 | 请求指标口径统一、路由契约测试与网关基线 | 可观测/契约 | 已完成 |
+| R72 | 非流式 Responses 单次生成、bridge 降级与路由总时限 | 协议正确性 | 已完成 |
+| R73 | OpenAI Chat 流完成状态与诊断 | 协议正确性 | 已完成 |
+| R74 | Responses 流事件与终止诊断 | 可观测 | 本地完成 |
 
 ---
 
@@ -607,30 +608,37 @@ last-updated: 2026-12-26
 - **验证**：`python scripts/release-notes.py self-test` 覆盖同版本累计、去重与归档；`validate` 和 `extract-for-release v0.8.20` 通过。
 - **完成标准**：同一版本再次发布时，Release body 与归档段落同时保留旧说明和新增说明，且不会重复相同条目。
 
-## R71 请求指标口径统一、路由契约测试与网关基线（本地完成）
+## R71 请求指标口径统一、路由契约测试与网关基线（已完成）
 
 - **问题**：`/api/logs/stats` 与 `/api/logs/usage` 的 `success_rate` 定义不同（前者只算完成请求，后者把 incomplete 与 canceled 都算作成功），同一窗口在两个接口给出不同数字；`docs/CONTRACT.md` 与 `internal/contract` 只覆盖四个入口，缺少 embeddings / Gemini 路由、各协议错误信封与控制台鉴权范围的行为断言；没有可复现的端到端网关基线。
 - **方案**：保留 `success_rate` 原义，新增两端共用的 `completion_rate`（完成请求数 / 未取消请求数），usage totals 补充 `ok` / `incomplete` / `canceled`；用真实 HTTP 请求补齐网关路由、协议错误信封与控制台鉴权范围的契约测试，并把冻结契约文档补全到全部已注册入口；新增端到端网关基准（账号 × 并发 × 工作负载，进程内模拟上游）并在 `docs/PERF.md` 记录基线、矩阵与时钟限制。
 - **验证**：`TestRequestStatusMetricsAgreeAcrossEndpoints`、`TestRequestStatusMetricsHandleCancelOnlyAndEmptyWindows`、`TestRequestCompletionRateExcludesCancelsFromDenominator`、contract 的 live route 测试、`BenchmarkGatewayEndToEnd`。
 - **完成标准**：两个指标接口在同一窗口给出一致的 `completion_rate`，`success_rate` 语义不变；契约文档与测试覆盖全部已注册入口；基线可复现并记录在 `docs/PERF.md`。
 
-## R72 非流式 Responses 单次生成、bridge 降级与路由总时限（本地完成）
+## R72 非流式 Responses 单次生成、bridge 降级与路由总时限（已完成）
 
 - **问题**：非流式 Responses 走 preferred native 路径时，若选中账号没有原生能力或 adapter 返回 `ErrUnsupported`，executor 会先发一条 chat 流再关闭并返回 `ErrUnsupported`，网关随后再发一次 `ChatNonStream`——同一次请求产生两次上游生成，并把会话绑定到没有真正服务的账号。混合账号池中只要存在 Anthropic-native 候选，网关就强制走 bridge，并在请求无法无损转换时整体拒绝，即使还有 native Responses 账号可用。Responses → Anthropic 非流式 bridge 没有路由总时限，慢 attempt 会一直等到 `NonStreamTimeout`，并按上游失败给账号加冷却。
 - **方案**：新增 `nativeResponsesPreferredNonStream` 模式：非流式路径在获取并发名额和开始 attempt 之前检查候选的原生能力，adapter 返回 `ErrUnsupported` 时不再回退 chat 流；网关在 bridge 转换失败时跳过 bridge，仅当请求既不能翻译成 chat、又没有 native Responses 路由时才返回 `unsupported_capability`；非流式 bridge 使用路由 deadline context，预算耗尽归类为 `route_deadline` 且不加冷却，流式 bridge 在预算耗尽后不再开始新的 attempt。
 - **验证**：`TestNativeResponsesNonStreamSkipsChatCallForNonNativeAccount`、`TestNativeResponsesNonStreamDoesNotFallBackToChatStreamWhenAdapterRejectsNative`、`TestNativeResponsesNonStreamKeepsSingleNativeGeneration`、`TestResponsesNonStreamFallbackGeneratesOnce`、`TestResponsesMixedPoolServesNativeResponsesWhenAnthropicBridgeCannotConvert`、`TestResponsesMixedPoolUsesAnthropicBridgeWhenConvertible`、`TestNativeAnthropicResponsesNonStreamHonorsRouteDeadline`、`TestNativeAnthropicResponsesStreamStopsWhenRouteBudgetExpired`。
 - **完成标准**：正常回退只产生一次上游生成；无法无损转换的请求不再被整体拒绝；bridge 在路由预算耗尽时停止且不冷却账号；流式路径行为不变。
 
-## R73 OpenAI Chat 流完成状态与诊断（本地完成）
+## R73 OpenAI Chat 流完成状态与诊断（已完成）
 
 - **问题**：网关把收到 `[DONE]` 等同于模型正常完成；终止顺序错误（`[DONE]` 先于结束原因或先于有效输出）、空流或仅用量帧的流可能被当作成功，客户端随即报错并重试。已有的流诊断日志没有显示结束原因和有效输出标志，难以定位异常发生在哪一层。旧兼容行为中，带可见输出但缺少 `finish_reason` 且以 `[DONE]` 收尾的流仍应保持成功。
 - **方案**：OpenAI Chat relay 要求 `[DONE]` 之前已经观察到可见正文、推理或工具输出；若 `finish_reason` 出现在 `[DONE]` 之后、终止流为空或只有用量帧，则返回 `upstream_stream_incomplete` 并保留结构化流内错误。保留合法的缺失 `[DONE]` 收尾兼容路径（仅在已观察到有效输出和结束原因且工具参数完整时补齐），也保留“有可见输出、无 `finish_reason`、有 `[DONE]`”的旧客户端兼容路径。工具帧被归并或改写时仍以原始帧判断有效输出，避免 `tool_calls` 与 `finish_reason` 同帧时误判为空流。记录上游 `[DONE]`、网关补发 `[DONE]`、结束原因、有效输出、结束顺序、错误帧写入结果和中断来源；提交后失败不重放或拼接已发送内容。`upstream_stream_incomplete` 清除 sticky 绑定，并对实际尝试的账号/模型加 30 秒模型级冷却，使后续客户端重试可选到备用线路而不影响同账号其他模型。
 - **验证**：`TestRelayOpenAIStreamRequiresOrderedOutputFinishAndDone` 覆盖正常完成、缺结束原因但有输出、`[DONE]` 先于结束原因、`[DONE]` 先于输出、空终止流、无输出的结束帧和只有用量的结束流；`TestRelayOpenAIStreamToolCallWithFinishInSameChunk` 覆盖工具调用与结束原因同帧；`TestIncompleteStreamQuarantinesOnlyAttemptedModelAndForgetsSticky` 验证重试路由到备用账号且同账号其他模型不受影响；结束来源与实际写入结果有独立断言。现有 finish-reason 与 usage 同帧、工具流和多协议终态测试保持通过。
 - **限制**：本地可证明网关记录与发送行为；线上两次事件中缺少结束原因究竟来自上游、代理还是客户端解析，仍需对应原始结束帧诊断，当前未对生产做改动。
 
+## R74 Responses 流事件与终止诊断（本地完成）
+
+- 原生 Responses 与 Chat 转换路径记录上游读取字节数、帧数、最后事件和终止来源。原生路径支持从 JSON `type` 读取事件名。文本、推理与工具调用均可计入模型输出。
+- Responses 网关在实际尝试写入错误帧后记录写入结果。原生 `response.incomplete` 仍按上游截断处理，原生流提前断开仍返回 `upstream_stream_incomplete`。
+- 回归测试覆盖原生流完成、合法截断、失败、断流、信封帧、推理与工具输出，以及转换流正常终止、遗漏终帧和错误帧写入失败的诊断。
+- Chat 和 Responses 的会话标识复用媒体校验已经解码的顶层成员。400 条消息基准同时计入媒体校验与会话提取，耗时中位数从 1.675 ms 降至 1.412 ms，每次操作的分配量从 622.3 KiB 降至 565.6 KiB。数据来自 Windows amd64、Go 1.26.12、`GOGC=off` 的七次对照测量。
+
 ## 历史执行顺序
 
-R11、R12、R13、R14、R15、R16 和 R17 均已合入当前 `main` 并有相应测试或视觉记录。R36 的跨平台宿主验收仍待完成；其线上自动回滚路径已在 2026-12-23 的 readiness 互锁故障中实际触发并恢复健康，随后同一版本修复已通过生产托管 refresh 验收。R56–R69 已合入当前 `main` 并通过 CI；R69/R70 随本次 `v0.8.20` refresh 发布。R71–R73 在 `perf/full-dimension-optimization` 分支上实现并完成本地回归测试，将随该分支合并进入 `main`；跨平台 runner 的 CI 结果和真实账号验收仍需分别核实。
+R11–R17 已合入 `main` 并有相应测试或视觉记录。R36 的跨平台宿主验收仍待完成，线上自动回滚在 2026-12-23 的 readiness 互锁故障中实际触发并恢复健康，同一版本修复随后通过生产托管 refresh 验收。R56–R69 已合入 `main` 并通过 CI，R69–R70 随 `v0.8.20` refresh 发布。R71–R73 经 #122 合入 `main`。
 
 ## 不在本计划内
 

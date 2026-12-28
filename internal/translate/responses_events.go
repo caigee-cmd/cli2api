@@ -34,13 +34,12 @@ type ResponsesEvent struct {
 	FirstToken bool
 }
 
-// ParseResponsesEvent decodes one SSE data payload. ok is false for payloads
-// that are not a JSON object with a type (keep-alives, [DONE], junk); callers
-// relay those untouched.
 func isOutputTextDelta(eventType string) bool {
 	return strings.HasSuffix(eventType, "output_text.delta")
 }
 
+// ParseResponsesEvent decodes one SSE data payload. ok is false for payloads
+// that are not a JSON object with a type (keep-alives, [DONE], junk).
 func ParseResponsesEvent(data string) (ResponsesEvent, bool) {
 	payload := strings.TrimSpace(data)
 	if payload == "" || payload == "[DONE]" {
@@ -94,4 +93,72 @@ func ParseResponsesEvent(data string) (ResponsesEvent, bool) {
 		}
 	}
 	return event, true
+}
+
+// HasOutput reports whether the event carries generated content or a tool
+// call. Relays only need to inspect the payload until the first such event.
+func (event ResponsesEvent) HasOutput(data string) bool {
+	switch event.Type {
+	case "response.completed", "response.incomplete":
+		var response struct {
+			Output []responsesOutputItem
+		}
+		if json.Unmarshal(event.Response, &response) == nil {
+			for _, item := range response.Output {
+				if item.hasOutput() {
+					return true
+				}
+			}
+		}
+		return false
+	case "response.output_item.added", "response.output_item.done",
+		"response.output_text.delta", "response.refusal.delta",
+		"response.reasoning_text.delta", "response.reasoning_summary_text.delta",
+		"response.function_call_arguments.delta", "response.custom_tool_call_input.delta",
+		"response.mcp_call_arguments.delta", "response.code_interpreter_call_code.delta",
+		"response.output_text.done", "response.refusal.done",
+		"response.reasoning_text.done", "response.reasoning_summary_text.done",
+		"response.function_call_arguments.done", "response.custom_tool_call_input.done":
+		var frame struct {
+			Delta, Text, Refusal, Name, Arguments, Input string
+			Item                                         responsesOutputItem
+		}
+		return json.Unmarshal([]byte(data), &frame) == nil &&
+			(frame.Delta != "" || frame.Text != "" || frame.Refusal != "" || frame.Name != "" ||
+				frame.Arguments != "" || frame.Input != "" || frame.Item.hasOutput())
+	default:
+		return false
+	}
+}
+
+type responsesOutputItem struct {
+	Type, ID, Name   string
+	EncryptedContent string `json:"encrypted_content"`
+	Content          []struct{ Text, Refusal string }
+	Summary          []struct{ Text string }
+}
+
+func (item responsesOutputItem) hasOutput() bool {
+	switch item.Type {
+	case "message":
+		for _, part := range item.Content {
+			if part.Text != "" || part.Refusal != "" {
+				return true
+			}
+		}
+	case "reasoning":
+		if item.EncryptedContent != "" {
+			return true
+		}
+		for _, part := range item.Summary {
+			if part.Text != "" {
+				return true
+			}
+		}
+	case "function_call", "custom_tool_call", "mcp_call":
+		return item.Name != ""
+	case "web_search_call", "file_search_call", "code_interpreter_call", "computer_call", "image_generation_call":
+		return item.ID != ""
+	}
+	return false
 }

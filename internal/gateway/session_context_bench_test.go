@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -25,24 +26,27 @@ func largeChatBody(messages int) []byte {
 	return []byte(b.String())
 }
 
-func BenchmarkConversationIDFromRequestHeaderBigBody(b *testing.B) {
+func BenchmarkConversationIDFromDecodedFieldsHeader(b *testing.B) {
 	body := largeChatBody(400)
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		b.Fatal(err)
+	}
 	req, err := http.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	if err != nil {
 		b.Fatal(err)
 	}
 	req.Header.Set("Session-Id", "sess-1")
-	b.SetBytes(int64(len(body)))
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if id := conversationIDFromRequest(req, body); id != "sess-1" {
+		if id := conversationIDFromRequest(req, fields, len(body)); id != "sess-1" {
 			b.Fatalf("id = %q", id)
 		}
 	}
 }
 
-func BenchmarkConversationIDFromRequestBodyAlias(b *testing.B) {
+func BenchmarkMediaAndConversationIDFromRequestBodyAlias(b *testing.B) {
 	body := append([]byte(`{"session_id":"body-1",`), largeChatBody(400)[1:]...)
 	req, err := http.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	if err != nil {
@@ -52,7 +56,11 @@ func BenchmarkConversationIDFromRequestBodyAlias(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if id := conversationIDFromRequest(req, body); id != "body-1" {
+		fields, err := inspectCompatibilityMedia(body, "chat")
+		if err != nil {
+			b.Fatal(err)
+		}
+		if id := conversationIDFromRequest(req, fields, len(body)); id != "body-1" {
 			b.Fatalf("id = %q", id)
 		}
 	}

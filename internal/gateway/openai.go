@@ -54,8 +54,9 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid_request", readErr.Error())
 		return
 	}
-	if err := rejectUnsupportedMediaRequest(rawBody, "chat"); err != nil {
-		WriteCapabilityError(w, err)
+	fields, mediaErr := inspectCompatibilityMedia(rawBody, "chat")
+	if mediaErr != nil {
+		WriteCapabilityError(w, mediaErr)
 		return
 	}
 	// Exclusive IR ingress: wire unmarshal + DecodeChat ClientParams overlay.
@@ -65,7 +66,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if id := conversationIDFromRequest(r, rawBody); id != "" {
+	if id := conversationIDFromRequest(r, fields, len(rawBody)); id != "" {
 		r = r.WithContext(WithConversationID(r.Context(), id))
 	}
 	if len(req.Messages) == 0 {
@@ -434,8 +435,8 @@ func (h *Handler) recordStreamDiagnostic(requestID string, response *http.Respon
 		diagnostic.CancellationSource = "completed"
 	}
 	h.Recorder.StreamDiagnostic(diagnostic)
-	log.Printf("stream diagnostic request_id=%q upstream_status=%v events=%d bytes=%d upstream_done=%t gateway_synthesized_done=%t client_done=%t finish_reason=%q output=%t done_before_finish=%t terminal_write=%q cancel_source=%q relay_error=%q",
-		requestID, optionalInt(diagnostic.UpstreamStatus), stats.SSEEventCount, stats.BytesRead, stats.SawUpstreamDone, stats.GatewaySynthesizedDone, stats.SawDone,
+	log.Printf("stream diagnostic request_id=%q upstream_status=%v events=%d bytes=%d last_event=%q upstream_done=%t gateway_synthesized_done=%t client_done=%t finish_reason=%q output=%t done_before_finish=%t terminal_write=%q cancel_source=%q relay_error=%q",
+		requestID, optionalInt(diagnostic.UpstreamStatus), stats.SSEEventCount, stats.BytesRead, stats.LastEvent, stats.SawUpstreamDone, stats.GatewaySynthesizedDone, stats.SawDone,
 		stats.FinishReason, stats.SawOutput, stats.DoneBeforeFinish, streamTerminalWriteResult(relayErr), diagnostic.CancellationSource, diagnostic.RelayError)
 }
 

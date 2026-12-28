@@ -297,6 +297,42 @@ func TestResponsesStreamWritesFailedAfterHeartbeatCommittedProxyFailure(t *testi
 	}
 }
 
+func TestResponsesIncompleteStreamRecordsUpstreamAndWritesTerminalError(t *testing.T) {
+	const upstreamFrame = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, upstreamFrame)
+	}))
+	defer upstream.Close()
+
+	diagnostics := make(chan accounts.RequestStreamDiagnostic, 1)
+	recorder := applogs.NewRequestRecorder(&recordingRequestStore{diagnostics: diagnostics})
+	defer recorder.Close()
+	handler, closeAll := newHeartbeatFollowupHandler(t, upstream.URL, recorder)
+	defer closeAll()
+	request := httptest.NewRequest(http.MethodPost, "/v1/responses",
+		strings.NewReader(`{"model":"qoder/mock","stream":true,"input":"hi"}`))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	body := response.Body.String()
+	if response.Code != http.StatusOK || !strings.Contains(body, "event: response.output_text.delta") ||
+		strings.Count(body, "event: response.failed\n") != 1 || strings.Contains(body, "event: response.completed") ||
+		!strings.Contains(body, `"code":"upstream_stream_incomplete"`) {
+		t.Fatalf("unexpected stream status %d, body %q", response.Code, body)
+	}
+	select {
+	case diagnostic := <-diagnostics:
+		if diagnostic.SSEEventCount != 1 || diagnostic.BytesRead != int64(len(upstreamFrame)) ||
+			diagnostic.SawDone || diagnostic.CancellationSource != "upstream_stream_error" {
+			t.Fatalf("stream diagnostic %+v", diagnostic)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing stream diagnostic")
+	}
+}
+
 func newHeartbeatFollowupHandler(t *testing.T, upstreamURL string, recorder *applogs.RequestRecorder) (http.Handler, func()) {
 	t.Helper()
 	pool := executor.NewPool(nil, nil)
@@ -426,8 +462,9 @@ func TestResponsesHeartbeatCommitsAccountHeadersOnLiveStream(t *testing.T) {
 }
 
 type recordingRequestStore struct {
-	mu      sync.Mutex
-	updates []accounts.RequestLog
+	mu          sync.Mutex
+	updates     []accounts.RequestLog
+	diagnostics chan<- accounts.RequestStreamDiagnostic
 }
 
 func (s *recordingRequestStore) InsertRequestLog(_ context.Context, log accounts.RequestLog) error {
@@ -445,7 +482,14 @@ func (s *recordingRequestStore) UpdateRequestLog(_ context.Context, log accounts
 func (s *recordingRequestStore) InsertRequestAttempt(context.Context, accounts.RequestAttempt) error {
 	return nil
 }
-func (s *recordingRequestStore) InsertRequestStreamDiagnostic(context.Context, accounts.RequestStreamDiagnostic) error {
+func (s *recordingRequestStore) InsertRequestStreamDiagnostic(ctx context.Context, diagnostic accounts.RequestStreamDiagnostic) error {
+	if s.diagnostics != nil {
+		select {
+		case s.diagnostics <- diagnostic:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	return nil
 }
 func (s *recordingRequestStore) InsertRequestUsageDetail(context.Context, accounts.RequestUsageDetail) error {

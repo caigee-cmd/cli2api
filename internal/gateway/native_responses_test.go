@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"io"
 	"strings"
 	"testing"
 
@@ -42,15 +43,52 @@ func TestRelayNativeResponsesStreamPassthrough(t *testing.T) {
 	if stats.FirstTokenAt == nil {
 		t.Fatal("expected first-token timing")
 	}
+	if stats.BytesRead != int64(len(upstream)) || stats.SSEEventCount != 3 || stats.LastEvent != "response.completed" ||
+		!stats.SawOutput || !stats.SawUpstreamDone || !stats.SawDone || stats.GatewaySynthesizedDone {
+		t.Fatalf("stream diagnostics %+v", stats)
+	}
 }
 
 func TestRelayNativeResponsesStreamIncomplete(t *testing.T) {
-	upstream := "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n"
-	stats, err := RelayNativeResponsesStream(&bytes.Buffer{}, strings.NewReader(upstream), nil)
-	if err == nil {
-		t.Fatal("expected incomplete error")
+	upstream := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n: keepalive\n\n"
+	stats, err := RelayNativeResponsesStream(io.Discard, strings.NewReader(upstream), nil)
+	if err == nil || ClassifyAPIError(err).Code != "upstream_stream_incomplete" {
+		t.Fatalf("expected incomplete error, got %v", err)
 	}
-	_ = stats
+	if stats.BytesRead != int64(len(upstream)) || stats.SSEEventCount != 2 || stats.LastEvent != "response.output_text.delta" ||
+		!stats.SawOutput || stats.SawUpstreamDone || stats.SawDone {
+		t.Fatalf("stream diagnostics %+v", stats)
+	}
+}
+
+func TestRelayNativeResponsesStreamDetectsOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		payload  string
+		want     bool
+		terminal bool
+	}{
+		{name: "envelope", payload: `{"type":"response.created","response":{"id":"resp_1","output":[]}}`},
+		{name: "empty delta", payload: `{"type":"response.output_text.delta","delta":""}`},
+		{name: "reasoning", payload: `{"type":"response.reasoning_summary_text.delta","delta":"thinking"}`, want: true},
+		{name: "function call", payload: `{"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}`, want: true},
+		{name: "tool arguments", payload: `{"type":"response.function_call_arguments.delta","delta":"{}"}`, want: true},
+		{
+			name: "output in terminal frame", want: true, terminal: true,
+			payload: `{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := "data: " + tc.payload + "\n\n"
+			if !tc.terminal {
+				upstream += "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+			}
+			stats, err := RelayNativeResponsesStream(io.Discard, strings.NewReader(upstream), nil)
+			if err != nil || !stats.SawDone || !stats.SawUpstreamDone || stats.SawOutput != tc.want {
+				t.Fatalf("stream diagnostics %+v, error %v", stats, err)
+			}
+		})
+	}
 }
 
 func TestRelayNativeResponsesStreamFailedIsTerminalError(t *testing.T) {
@@ -66,6 +104,9 @@ func TestRelayNativeResponsesStreamFailedIsTerminalError(t *testing.T) {
 	}
 	if stats.FinishReason != "error" {
 		t.Fatalf("finish %q", stats.FinishReason)
+	}
+	if !stats.SawUpstreamDone || stats.SawDone || stats.SawOutput || stats.LastEvent != "response.failed" {
+		t.Fatalf("stream diagnostics %+v", stats)
 	}
 	if !strings.Contains(out.String(), "response.failed") {
 		t.Fatalf("failure event was not relayed: %s", out.String())
@@ -84,6 +125,9 @@ func TestRelayNativeResponsesStreamIncompleteStatus(t *testing.T) {
 	}
 	if stats.FinishReason != "length" {
 		t.Fatalf("finish %q", stats.FinishReason)
+	}
+	if !stats.SawUpstreamDone || !stats.SawDone || stats.SawOutput || stats.LastEvent != "response.incomplete" {
+		t.Fatalf("stream diagnostics %+v", stats)
 	}
 }
 

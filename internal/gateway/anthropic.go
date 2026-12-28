@@ -48,7 +48,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", readErr.Error())
 		return
 	}
-	if mediaErr := rejectUnsupportedMediaRequest(rawBody, "anthropic_messages"); mediaErr != nil {
+	if _, mediaErr := inspectCompatibilityMedia(rawBody, "anthropic_messages"); mediaErr != nil {
 		setErrorSourceHeader(w, executor.CooldownSourceGateway)
 		writeAnthropicCapabilityError(w, mediaErr)
 		return
