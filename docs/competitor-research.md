@@ -147,3 +147,30 @@ CLI2API 与这些项目的关系不是“追赶功能”，而是“个人单用
 
 待测项（需要另行授权的环境）：四个对标项目的同机实测、真实账号的协议验收、生产环境的升级与回滚演练。模拟通过不等于上线通过。
 
+## 5. 上下文窗口与输出上限策略对比（2026-12-28）
+
+本节回答一个具体决策问题：网关应当**直接采用各供应商声明的最大上下文与最大输入/输出窗口**，还是做**自适应窗口推算**。结论是采用声明最大值，不做自适应。以下为源码核验依据。
+
+### 5.1 逐个核验
+
+| 项目 | 是否按模型声明上限 | 声明来源 | 客户端 max_tokens 超限时 |
+|---|---|---|---|
+| LiteLLM | 是 | 静态模型目录 `litellm.model_cost`（[`model_cost_table.py`](https://github.com/BerriAI/litellm/blob/main/litellm/litellm_core_utils/model_cost_table.py)），含 `max_input_tokens` / `max_output_tokens` | 收敛，不拒绝 |
+| CLIProxyAPI | 是 | 静态模型目录，逐模型校验 [`sdk/cliproxy/modelcatalog/codex.go`](https://github.com/router-for-me/CLIProxyAPI/blob/main/sdk/cliproxy/modelcatalog/codex.go) | 不收敛，仅改写字段名 |
+| New API | 本轮未核验 | `max_tokens` 出现在 `relay/channel/*/dto.go` 等 91 处，以 DTO 透传字段为主 | 未核验，不作结论 |
+
+**LiteLLM**：[`get_modified_max_tokens`](https://github.com/BerriAI/litellm/blob/main/litellm/litellm_core_utils/token_counter.py) 的注释写明它按“输入大小”和“模型最大输出”两项调整用户值。三个可核验行为：目录未声明输出上限时原样返回用户值，不编造上限；`max_input_tokens == max_output_tokens`（输入输出共用一个窗口）时按实际输入量下调 `max_tokens`；输入本身已超出窗口时不做任何修改，让调用按上游规则失败。
+
+**CLIProxyAPI**：[`validateCodexClientModel`](https://github.com/router-for-me/CLIProxyAPI/blob/main/sdk/cliproxy/modelcatalog/codex.go) 要求每个模型的 `context_window` 与 `max_context_window` 都是正整数，并拒绝 `context_window > max_context_window`。即默认档与最大档都由目录声明并在解析期校验。但 [`openai_compat_max_tokens.go`](https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/runtime/executor/helps/openai_compat_max_tokens.go) 只按运营配置在 `max_tokens` 与 `max_completion_tokens` 之间改写字段名，不对取值做任何收敛。
+
+### 5.2 结论
+
+1. **成熟项目都使用静态声明目录，没有一个做自适应窗口推算。** 声明值来自上游目录或运营配置，解析期即可校验。
+2. **采用声明最大值，不做自适应。** 自适应推算需要网关在没有上游事实的情况下猜测窗口，属于本项目明确禁止的“编造未声明能力”。
+3. **超限应收敛而不是拒绝。** LiteLLM 收敛用户值；上游本身会拒绝越界请求，网关提前收敛可以避免一次必然失败的往返。
+4. **目录未声明时不得编造上限。** LiteLLM 在上限未知时原样透传。本项目 `custom` 供应商同样不声明任何窗口，保持透传。
+5. **与 LiteLLM 的有意差异：不做输入感知下调。** LiteLLM 在输入输出共用窗口时会先对输入做 token 计数再压缩 `max_tokens`。本项目不做这一步，原因是每个请求都要付出分词开销与延迟，而越界请求本来就会被上游拒绝，网关不应声称自己能度量一个它无法度量的窗口。
+
+### 5.3 本项目落地状态
+
+`/v1/models` 公布每个模型声明的最大上下文窗口、输入上限与输出上限；出站请求把客户端 `max_tokens` 收敛到声明上限，协议强制要求 `max_tokens` 的供应商保留协议默认值并同样受声明上限约束；原生 chat 转发路径与类型化构造路径执行同一套上限；聚合（failover）模型取各成员上限的安全交集；`custom` 与 Codex 等未声明上限的路径保持透传或按上游要求剥离字段，不编造上限。
