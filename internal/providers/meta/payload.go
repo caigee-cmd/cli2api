@@ -39,6 +39,9 @@ func buildBody(ctx context.Context, accountID string, req translate.ChatRequest,
 	if len(req.ResponseFormat) > 0 && string(req.ResponseFormat) != "null" {
 		obj["text"] = map[string]any{"format": req.ResponseFormat}
 	}
+	if limit := providers.ResolveMaxOutputTokens(req, caps.MaxOutput, 0); limit > 0 {
+		obj["max_output_tokens"] = limit
+	}
 
 	resolved := providers.ResolvedChat{}
 	if level := resolveReasoning(req, caps); level != "" {

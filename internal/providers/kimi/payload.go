@@ -62,7 +62,7 @@ func buildChatBody(req translate.ChatRequest, model string, caps providers.Model
 		ToolChoice:        wireRaw(req.ToolChoice),
 		Thinking:          thinkingObject(caps, level),
 	}
-	wire.MaxCompletionTokens = wireTokenLimit(req)
+	wire.MaxCompletionTokens = wireTokenLimit(req, caps)
 	out, err := json.Marshal(wire)
 	if err != nil {
 		return nil, err
@@ -89,11 +89,12 @@ func wireRaw(raw json.RawMessage) json.RawMessage {
 
 // wireTokenLimit keeps the single cap Kimi accepts. `max_completion_tokens`
 // wins when both are present, matching the CLI.
-func wireTokenLimit(req translate.ChatRequest) json.RawMessage {
-	if raw := wireRaw(req.MaxCompletionTokens); len(raw) > 0 {
-		return raw
+func wireTokenLimit(req translate.ChatRequest, caps providers.ModelCapabilities) json.RawMessage {
+	limit := providers.ResolveMaxOutputTokens(req, caps.MaxOutput, 0)
+	if limit <= 0 {
+		return nil
 	}
-	return wireRaw(req.MaxTokens)
+	return json.RawMessage(strconv.Itoa(limit))
 }
 
 func rewriteDeveloperRoles(messages []translate.ChatMessage) {

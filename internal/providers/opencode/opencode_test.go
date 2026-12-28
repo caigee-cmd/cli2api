@@ -238,7 +238,7 @@ func TestAnthropicToolChoiceOmitInventsNothing(t *testing.T) {
 		Tools:             json.RawMessage(`[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]`),
 		ParallelToolCalls: &falseVal,
 	}
-	raw, err := buildPayload(protoAnthropic, req, "qwen3.6-plus")
+	raw, err := buildPayload(protoAnthropic, req, "qwen3.6-plus", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestAnthropicToolChoiceOmitInventsNothing(t *testing.T) {
 		t.Fatalf("omit must not invent tool_choice: %#v", body["tool_choice"])
 	}
 	req.ToolChoice = json.RawMessage(`"auto"`)
-	raw, err = buildPayload(protoAnthropic, req, "qwen3.6-plus")
+	raw, err = buildPayload(protoAnthropic, req, "qwen3.6-plus", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ func TestAnthropicDropsEmptyToolUseName(t *testing.T) {
 			{Role: "user", Content: "run"},
 			{Role: "assistant", ToolCalls: json.RawMessage(`[{"id":"call_1","function":{"name":"","arguments":"{}"}},{"id":"call_2","function":{"name":"read","arguments":"{\"path\":\"a\"}"}}]`)},
 		},
-	}, "claude")
+	}, "claude", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestAnthropicDropsEmptyToolResultID(t *testing.T) {
 			{Role: "tool", Content: "orphan-no-id"},
 			{Role: "tool", ToolCallID: "call_2", Content: "done"},
 		},
-	}, "claude")
+	}, "claude", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +332,7 @@ func TestResponsesDropsEmptyCallID(t *testing.T) {
 			{Role: "tool", Content: "orphan-no-id"},
 			{Role: "tool", ToolCallID: "call_2", Content: "done"},
 		},
-	}, "gpt")
+	}, "gpt", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +350,7 @@ func TestPayloads(t *testing.T) {
 		Messages: []translate.ChatMessage{{Role: "developer", Content: "rules"}, {Role: "user", Content: "hi"}},
 		Tools:    json.RawMessage(`[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]`),
 	}
-	anthropic, err := buildPayload(protoAnthropic, req, "qwen3.6-plus")
+	anthropic, err := buildPayload(protoAnthropic, req, "qwen3.6-plus", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestPayloads(t *testing.T) {
 		Messages:        []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		ReasoningEffort: json.RawMessage(`"high"`),
 		MaxTokens:       json.RawMessage(`128`),
-	}, "gpt-5.6-luna")
+	}, "gpt-5.6-luna", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +374,7 @@ func TestPayloads(t *testing.T) {
 		Messages:        []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		ReasoningEffort: json.RawMessage(`"none"`),
 		EnableThinking:  boolPtr(true),
-	}, "glm-5.3")
+	}, "glm-5.3", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +395,7 @@ func TestBuildChatBodyOmitsGatewayToolResultFields(t *testing.T) {
 			},
 			ToolResultIsError: true,
 		}},
-	}, "glm-5.3")
+	}, "glm-5.3", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -738,7 +738,7 @@ func TestToolCallRoundTrip(t *testing.T) {
 			{Role: "tool", ToolCallID: "call_2", Content: "none", ToolResultIsError: true},
 			{Role: "user", Content: "next"},
 		},
-	}, "claude")
+	}, "claude", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -951,5 +951,74 @@ func TestQuotaFallback(t *testing.T) {
 	info, err = readUsage(context.Background(), primary.Client(), []string{primary.URL + "/usage"}, "sk-test")
 	if err != nil || info != nil || primaryHits != 1 || fallbackHits != 0 {
 		t.Fatalf("zen info=%+v hits=%d/%d err=%v", info, primaryHits, fallbackHits, err)
+	}
+}
+
+// The declared ceiling bounds max_tokens in both directions: an over-large
+// client limit is pulled down, and the protocol default used when the client
+// omits one is pulled down too. A zero ceiling means nothing is declared.
+func TestRequestMaxTokensHonorsDeclaredCeiling(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		request translate.ChatRequest
+		ceiling int
+		want    int
+	}{
+		{name: "omitted falls back to protocol default", want: defaultMaxTokens},
+		{name: "client limit inside ceiling passes through", request: translate.ChatRequest{MaxTokens: json.RawMessage(`4096`)}, ceiling: 128000, want: 4096},
+		{name: "client limit above ceiling is clamped", request: translate.ChatRequest{MaxTokens: json.RawMessage(`500000`)}, ceiling: 128000, want: 128000},
+		{name: "max completion spelling wins", request: translate.ChatRequest{MaxTokens: json.RawMessage(`4096`), MaxCompletionTokens: json.RawMessage(`2048`)}, ceiling: 128000, want: 2048},
+		{name: "protocol default above ceiling is clamped", ceiling: 4096, want: 4096},
+		{name: "no ceiling leaves client limit alone", request: translate.ChatRequest{MaxTokens: json.RawMessage(`500000`)}, want: 500000},
+		{name: "unusable client value uses protocol default", request: translate.ChatRequest{MaxTokens: json.RawMessage(`"nope"`)}, want: defaultMaxTokens},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := requestMaxTokens(test.request, test.ceiling); got != test.want {
+				t.Fatalf("max_tokens=%d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
+// The chat-completions relay keeps the client's own JSON form when the value is
+// already inside the ceiling, and rewrites only what exceeds it.
+func TestClampWireTokens(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		raw     json.RawMessage
+		ceiling int
+		want    string
+	}{
+		{name: "absent stays absent", raw: nil, ceiling: 128000, want: ""},
+		{name: "null stays absent", raw: json.RawMessage(`null`), ceiling: 128000, want: ""},
+		{name: "inside ceiling keeps form", raw: json.RawMessage(`4096`), ceiling: 128000, want: "4096"},
+		{name: "above ceiling is rewritten", raw: json.RawMessage(`500000`), ceiling: 128000, want: "128000"},
+		{name: "no ceiling keeps form", raw: json.RawMessage(`500000`), ceiling: 0, want: "500000"},
+		{name: "unparsable is untouched", raw: json.RawMessage(`"nope"`), ceiling: 128000, want: `"nope"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := string(clampWireTokens(test.raw, test.ceiling)); got != test.want {
+				t.Fatalf("wire=%s, want %s", got, test.want)
+			}
+		})
+	}
+}
+
+// The ceiling must reach the chat body, not just the helper.
+func TestBuildChatBodyClampsToCeiling(t *testing.T) {
+	chat, err := buildChatBody(translate.ChatRequest{
+		Model:     "glm-5.3",
+		Messages:  []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		MaxTokens: json.RawMessage(`500000`),
+	}, "glm-5.3", 64000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(chat, &body); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, chat)
+	}
+	if got := string(body["max_tokens"]); got != "64000" {
+		t.Fatalf("max_tokens=%s, want 64000", got)
 	}
 }

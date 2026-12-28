@@ -659,6 +659,18 @@ func TestBuildChatBodyTokenLimitAndRoles(t *testing.T) {
 	}
 }
 
+func TestBuildChatBodyUsesCatalogMaximumWhenOutputLimitIsOmitted(t *testing.T) {
+	body, err := buildChatBody(translate.ChatRequest{
+		Model: "k3", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "k3", providers.ModelCapabilities{MaxOutput: 32000}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeChatBody(t, body)["max_completion_tokens"]; got != json.Number("32000") {
+		t.Fatalf("max_completion_tokens=%#v", got)
+	}
+}
+
 func TestBuildChatBodyOmitsGatewayToolResultFields(t *testing.T) {
 	body, err := buildChatBody(translate.ChatRequest{
 		Messages: []translate.ChatMessage{{

@@ -284,12 +284,14 @@ func TestMergeAggregationModelsStaysConservativeAcrossMembers(t *testing.T) {
 		{
 			"id": "model-a", "provider": "qoder",
 			"catalog_context_length": 200000, "max_output_tokens": 64000, "prompt_max_tokens": 160000,
+			"catalog_context_length_max": 1000000, "max_output_tokens_max": 128000, "prompt_max_tokens_max": 936000,
 			"reasoning_options": []string{"none", "low", "medium", "high", "max"},
 			"reasoning_default": "medium", "supports_images": true, "can_disable_thinking": true,
 		},
 		{
 			"id": "model-b", "provider": "workbuddy",
 			"catalog_context_length": 128000, "max_output_tokens": 32000, "prompt_max_tokens": 100000,
+			"catalog_context_length_max": 512000, "max_output_tokens_max": 48000, "prompt_max_tokens_max": 450000,
 			"reasoning_options": []string{"high", "max"},
 			"reasoning_default": "high", "supports_images": false,
 		},
@@ -306,7 +308,7 @@ func TestMergeAggregationModelsStaysConservativeAcrossMembers(t *testing.T) {
 	if entry == nil {
 		t.Fatalf("missing logical entry: %#v", got)
 	}
-	if entry["catalog_context_length"] != 128000 || entry["max_output_tokens"] != 32000 || entry["prompt_max_tokens"] != 100000 {
+	if entry["catalog_context_length"] != 512000 || entry["max_output_tokens"] != 48000 || entry["prompt_max_tokens"] != 450000 {
 		t.Fatalf("numeric intersection = %#v", entry)
 	}
 	options, _ := entry["reasoning_options"].([]string)
@@ -342,10 +344,10 @@ func TestMergeAggregationModelsAppliesConfiguredOverrides(t *testing.T) {
 	if entry == nil {
 		t.Fatalf("missing logical entry: %#v", got)
 	}
-	if entry["catalog_context_length"] != 1_000_000 || entry["context_length"] != 1_000_000 || entry["default_context_length"] != 1_000_000 {
+	if entry["catalog_context_length"] != 200000 || entry["context_length"] != 200000 || entry["default_context_length"] != 200000 {
 		t.Fatalf("context override = %#v", entry)
 	}
-	if entry["max_output_tokens"] != 32000 || entry["context_custom"] != true {
+	if entry["max_output_tokens"] != 32000 || entry["context_custom"] != false {
 		t.Fatalf("max output override = %#v", entry)
 	}
 	options, _ := entry["reasoning_options"].([]string)

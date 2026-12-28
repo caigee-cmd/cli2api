@@ -24,6 +24,12 @@ function numberArrayOrUndefined(value) {
   return out.length > 0 ? out : undefined;
 }
 
+function largestPositive(values) {
+  return Array.isArray(values) ? values.reduce((max, value) => (
+    typeof value === "number" && Number.isInteger(value) && value > max ? value : max
+  ), 0) || undefined : undefined;
+}
+
 export function createModelCatalogSnapshot(entries) {
   const routes = new Map();
   const models = [];
@@ -35,11 +41,12 @@ export function createModelCatalogSnapshot(entries) {
     if (!key) continue;
     const displayName = cleanString(rawEntry.display_name) || key;
     const id = canonicalModelID(displayName);
+    const availableWindows = numberArrayOrUndefined(rawEntry.available_context_windows ?? rawEntry.availableContextWindows);
     const route = {
       key,
       display_name: displayName,
       source: cleanString(rawEntry.source) || "system",
-      max_input_tokens: Number(rawEntry.max_input_tokens) || undefined,
+      max_input_tokens: Number(rawEntry.max_input_tokens) || largestPositive(availableWindows),
       is_reasoning: typeof rawEntry.is_reasoning === "boolean" ? rawEntry.is_reasoning : undefined,
       is_vl: typeof rawEntry.is_vl === "boolean" ? rawEntry.is_vl : undefined,
       // Qoder reports each model's price multiplier and free flag; the Go
@@ -52,7 +59,7 @@ export function createModelCatalogSnapshot(entries) {
       // carry the real default window and the selectable window set, which the
       // console uses instead of a hardcoded fallback.
       default_context_window: numberOrUndefined(rawEntry.default_context_window ?? rawEntry.defaultContextWindow),
-      available_context_windows: numberArrayOrUndefined(rawEntry.available_context_windows ?? rawEntry.availableContextWindows),
+      available_context_windows: availableWindows,
       max_output_tokens: numberOrUndefined(rawEntry.max_output_tokens),
     };
 
@@ -68,6 +75,7 @@ export function createModelCatalogSnapshot(entries) {
         object: "model",
         owned_by: "qoder",
         context_length: route.max_input_tokens,
+        max_input_tokens: route.max_input_tokens,
         is_reasoning: route.is_reasoning,
         price_factor: route.price_factor,
         is_free: route.is_free,

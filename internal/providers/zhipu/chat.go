@@ -62,7 +62,11 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if providers.RequestsDisabledThinking(req) {
 		level = "none"
 	}
-	payload, err := buildChatBody(req, model, level)
+	ceiling := 0
+	if info, ok := c.lookupModel(accountID, model); ok {
+		ceiling = providers.DeclaredOutputCeiling(info.Capabilities)
+	}
+	payload, err := buildChatBody(req, model, level, ceiling)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}

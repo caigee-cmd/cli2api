@@ -8,13 +8,20 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
 )
 
 func TestUnixAgentClientSubmitsFixedUpdateRequest(t *testing.T) {
-	socketPath := filepath.Join(os.TempDir(), "cli2api-updater-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".sock")
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket transport is not used by the Windows updater")
+	}
+	// AF_UNIX paths have a small platform-dependent length limit. The Windows
+	// runner may provide a deeply nested temp directory, so keep this socket
+	// path relative and short on platforms that use the Unix transport.
+	socketPath := filepath.Join(".", "cli2api-updater-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".sock")
 	t.Cleanup(func() { _ = os.Remove(socketPath) })
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {

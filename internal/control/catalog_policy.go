@@ -12,11 +12,6 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
-var modelsNumericCapFields = []string{
-	"catalog_context_length", "catalog_context_length_max",
-	"max_output_tokens", "prompt_max_tokens",
-}
-
 var modelsBoolCapFields = []string{"supports_max_mode", "can_disable_thinking"}
 
 func AddModelRegion(entry map[string]any, region string) {
@@ -45,17 +40,14 @@ func EntryModelRegions(entry map[string]any) []string {
 	return nil
 }
 
-// MergeModelEntryCapabilities folds a later source entry into the merged one
-// conservatively: numeric fields take the minimum and boolean fields are ANDed.
+// MergeModelEntryCapabilities folds a later source entry into the merged one.
+// Numeric capabilities use the smallest maximum every source declares, and
+// boolean capabilities are ANDed.
 func MergeModelEntryCapabilities(merged, incoming map[string]any) {
 	mergeReasoningOptions(merged, incoming)
-	for _, field := range modelsNumericCapFields {
-		mergedValue, ok1 := numericFieldValue(merged[field])
-		incomingValue, ok2 := numericFieldValue(incoming[field])
-		if ok1 && ok2 && incomingValue < mergedValue {
-			merged[field] = incomingValue
-		}
-	}
+	mergeMaximumCapability(merged, incoming, "catalog_context_length", "catalog_context_length_max", "")
+	mergeMaximumCapability(merged, incoming, "prompt_max_tokens", "prompt_max_tokens_max", "")
+	mergeMaximumCapability(merged, incoming, "max_output_tokens", "max_output_tokens_max", "")
 	for _, field := range modelsBoolCapFields {
 		if value, ok := incoming[field].(bool); ok && !value {
 			merged[field] = false
@@ -76,6 +68,40 @@ func MergeModelEntryCapabilities(merged, incoming map[string]any) {
 			merged["supports_images"] = false
 		}
 	}
+}
+
+func mergeMaximumCapability(merged, incoming map[string]any, baseField, maxField, fallbackField string) {
+	left, leftOK := declaredMaximum(merged, baseField, maxField, fallbackField)
+	right, rightOK := declaredMaximum(incoming, baseField, maxField, fallbackField)
+	if !leftOK || !rightOK {
+		delete(merged, baseField)
+		delete(merged, maxField)
+		return
+	}
+	if right < left {
+		left = right
+	}
+	merged[baseField] = left
+	delete(merged, maxField)
+}
+
+func declaredMaximum(entry map[string]any, baseField, maxField, fallbackField string) (int, bool) {
+	base, baseOK := catalogInt(entry[baseField])
+	maximum, maxOK := catalogInt(entry[maxField])
+	if baseOK && base > 0 && (!maxOK || maximum < base) {
+		maximum = base
+		maxOK = true
+	}
+	if maxOK && maximum > 0 {
+		return maximum, true
+	}
+	if fallbackField != "" {
+		fallback, ok := catalogInt(entry[fallbackField])
+		if ok && fallback > 0 {
+			return fallback, true
+		}
+	}
+	return 0, false
 }
 
 func modelEntryCredits(entry map[string]any) string {
@@ -154,19 +180,6 @@ func mergeReasoningOptions(merged, incoming map[string]any) {
 				merged[key] = value
 			}
 		}
-	}
-}
-
-func numericFieldValue(value any) (float64, bool) {
-	switch typed := value.(type) {
-	case int:
-		return float64(typed), true
-	case int64:
-		return float64(typed), true
-	case float64:
-		return typed, true
-	default:
-		return 0, false
 	}
 }
 

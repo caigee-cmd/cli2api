@@ -55,6 +55,10 @@ func (c *Client) messagesRaw(ctx context.Context, accountID string, raw json.Raw
 		return nil, "", err
 	}
 	info, found := normalizedModelInfo(models, req.Model)
+	maxOutput := 0
+	if found {
+		maxOutput = info.Capabilities.MaxOutput
+	}
 	model := strings.TrimSpace(options.Model)
 	if model == "" && found {
 		model = info.NativeModel
@@ -75,6 +79,17 @@ func (c *Client) messagesRaw(ctx context.Context, accountID string, raw json.Raw
 	payload, _, err := translate.RewriteAnthropicMessagesBody(raw, model, stream)
 	if err != nil {
 		return nil, "", err
+	}
+	if limit := providers.ResolveMaxOutputTokens(req, maxOutput, 0); limit > 0 {
+		var body map[string]any
+		if err := json.Unmarshal(payload, &body); err != nil {
+			return nil, "", err
+		}
+		body["max_tokens"] = limit
+		payload, err = json.Marshal(body)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	endpoint := credential.agentBase() + messagesPath
 	makeRequest := func(token string) (*http.Request, error) {

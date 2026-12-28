@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/policy"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -111,6 +112,7 @@ func chatRequestWireMap(req translate.ChatRequest) (map[string]any, error) {
 		"messages": messagesAsAny(req.Messages),
 	}
 	putRaw(obj, "max_tokens", req.MaxTokens)
+	putRaw(obj, "max_tokens", req.MaxCompletionTokens)
 	putRaw(obj, "temperature", req.Temperature)
 	if err := putDecoded(obj, "tools", req.Tools); err != nil {
 		return nil, err
@@ -122,6 +124,15 @@ func chatRequestWireMap(req translate.ChatRequest) (map[string]any, error) {
 		return nil, err
 	}
 	return obj, nil
+}
+
+func applyMaxOutputLimit(body map[string]any, request translate.ChatRequest, maximum int) {
+	limit := providers.ResolveMaxOutputTokens(request, maximum, 0)
+	if limit <= 0 {
+		return
+	}
+	body["max_tokens"] = limit
+	delete(body, "max_completion_tokens")
 }
 
 func putRaw(obj map[string]any, key string, raw json.RawMessage) {

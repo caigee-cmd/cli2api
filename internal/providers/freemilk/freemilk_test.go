@@ -177,8 +177,8 @@ func TestBuildChatBodyOmitsInventedStreamOptions(t *testing.T) {
 	if body.StreamOptions != nil {
 		t.Fatalf("pass-through must not invent stream_options: %#v", body.StreamOptions)
 	}
-	if body.MaxTokens != 0 {
-		t.Fatalf("pass-through must not invent max_tokens: %d", body.MaxTokens)
+	if body.MaxTokens != chatMaxTokens {
+		t.Fatalf("maximum catalog output was not selected: %d", body.MaxTokens)
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {

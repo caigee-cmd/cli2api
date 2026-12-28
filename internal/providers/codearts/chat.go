@@ -147,6 +147,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if err != nil {
 		return nil, "", err
 	}
+	applyOutputLimit(body, req, caps.MaxOutput)
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, "", err
@@ -181,6 +182,13 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	}
 	c.markModelUsable(accountID, model)
 	return resp, level, nil
+}
+
+func applyOutputLimit(body map[string]any, request translate.ChatRequest, maximum int) {
+	if limit := providers.ResolveMaxOutputTokens(request, maximum, 0); limit > 0 {
+		body["max_tokens"] = limit
+		delete(body, "max_completion_tokens")
+	}
 }
 
 // sendChat performs the signed request and enforces the TTFB deadline.

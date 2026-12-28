@@ -26,6 +26,14 @@ func applySoloChatFields(obj map[string]any, req translate.ChatRequest, maxMode 
 	if obj == nil {
 		return
 	}
+	maxOutput := caps.MaxOutput
+	if maxMode && caps.MaxMode && caps.MaxOutputMax > maxOutput {
+		maxOutput = caps.MaxOutputMax
+	}
+	if limit := providers.ResolveMaxOutputTokens(req, maxOutput, 0); limit > 0 {
+		obj["max_tokens"] = limit
+		delete(obj, "max_completion_tokens")
+	}
 	for _, key := range []string{
 		"enable_thinking", "enable_reasoning", "is_reasoning", "reasoning_effort",
 		"reasoning_budget_tokens", "thinking", "context_length", "max_input_tokens",

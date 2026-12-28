@@ -374,6 +374,7 @@ func ModelInfos(entries []map[string]any) []providers.ModelInfo {
 		if displayName == "" {
 			displayName = publicID
 		}
+		maxInputTokens, _ := numberFieldValue(entry, "max_input_tokens")
 		info := providers.ModelInfo{
 			PublicModel: publicID,
 			NativeModel: native,
@@ -381,9 +382,10 @@ func ModelInfos(entries []map[string]any) []providers.ModelInfo {
 			Credits:     qoderEntryCredits(entry),
 			Free:        qoderEntryFree(entry),
 			Capabilities: providers.ModelCapabilities{
-				ContextWindow: contextWindowDefault(entry),
-				Reasoning:     boolField(entry, "is_reasoning"),
-				Tools:         true,
+				ContextWindow:   contextWindowDefault(entry),
+				PromptMaxTokens: maxInputTokens,
+				Reasoning:       boolField(entry, "is_reasoning"),
+				Tools:           true,
 				// Images follows catalog is_vl only; never invent true when absent.
 				Images: qoderEntryImages(entry),
 			},

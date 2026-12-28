@@ -485,6 +485,18 @@ func TestBuildChatBodyNormalizations(t *testing.T) {
 	}
 }
 
+func TestBuildChatBodyUsesCatalogMaximumWhenOutputLimitIsOmitted(t *testing.T) {
+	obj, _, err := buildChatBody(translate.ChatRequest{
+		Model: "GLM-5.3", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "GLM-5.3", providers.ModelCapabilities{MaxOutput: 32000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := numberFrom(obj["max_tokens"]); n != 32000 {
+		t.Fatalf("max_tokens=%v, want 32000", obj["max_tokens"])
+	}
+}
+
 func TestBuildChatBodyOmitsGatewayToolResultFields(t *testing.T) {
 	obj, _, err := buildChatBody(translate.ChatRequest{
 		Model: "GLM-5.3",

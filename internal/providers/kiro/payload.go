@@ -18,6 +18,7 @@ import (
 // as conversationState.
 type conversation struct {
 	Model           string
+	MaxOutputTokens int
 	System          string
 	Anchor          string
 	History         []historyTurn
@@ -95,14 +96,15 @@ type documentPart struct {
 // function_call_output. Tools are functions whose parameters are the
 // client's input schema.
 type responsesRequest struct {
-	Model      string            `json:"model"`
-	Input      []map[string]any  `json:"input"`
-	Tools      []responsesTool   `json:"tools,omitempty"`
-	Stream     bool              `json:"stream"`
-	Origin     string            `json:"origin"`
-	ProfileArn string            `json:"profileArn,omitempty"`
-	Metadata   map[string]string `json:"metadata,omitempty"`
-	Reasoning  map[string]string `json:"reasoning,omitempty"`
+	Model           string            `json:"model"`
+	MaxOutputTokens int               `json:"max_output_tokens,omitempty"`
+	Input           []map[string]any  `json:"input"`
+	Tools           []responsesTool   `json:"tools,omitempty"`
+	Stream          bool              `json:"stream"`
+	Origin          string            `json:"origin"`
+	ProfileArn      string            `json:"profileArn,omitempty"`
+	Metadata        map[string]string `json:"metadata,omitempty"`
+	Reasoning       map[string]string `json:"reasoning,omitempty"`
 }
 
 type responsesTool struct {
@@ -270,7 +272,7 @@ func assistantTurnFrom(message translate.ChatMessage) *assistantTurn {
 
 func (c conversation) responsesBody(includeReasoning bool) responsesRequest {
 	body := responsesRequest{
-		Model: c.Model, Stream: true, Origin: Origin, ProfileArn: c.ProfileArn,
+		Model: c.Model, MaxOutputTokens: c.MaxOutputTokens, Stream: true, Origin: Origin, ProfileArn: c.ProfileArn,
 		Metadata: map[string]string{
 			"kiro:agent_mode":            AgentMode,
 			"kiro:conversation_id":       conversationID(c.Model, c.System, c.Anchor),

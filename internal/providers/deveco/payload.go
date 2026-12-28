@@ -236,7 +236,11 @@ func normalizeOutputLimit(obj map[string]any, caps providers.ModelCapabilities) 
 		return
 	}
 	n, ok := numberFrom(obj["max_tokens"])
-	if !ok || n <= float64(capN) {
+	if !ok {
+		obj["max_tokens"] = json.Number(intToString(capN))
+		return
+	}
+	if n <= float64(capN) {
 		return
 	}
 	obj["max_tokens"] = json.Number(intToString(capN))

@@ -99,6 +99,14 @@ git worktree add --detach "$work/baseline" "$base_sha" >/dev/null
 # reverse order and only fails when the same benchmark and metric confirm.
 regression_found=0
 for pkg in "${packages[@]}"; do
+  if [[ ! -d "$work/baseline/$pkg" ]]; then
+    echo "benchstat: skipping ${pkg}; package is absent from baseline ${base_sha}" >&2
+    continue
+  fi
+  if [[ ! -d "$pkg" ]]; then
+    echo "benchstat: skipping ${pkg}; package is absent from candidate HEAD" >&2
+    continue
+  fi
   safe="${pkg//\//_}"
   run_baseline_bench "$pkg" "$work/base-${safe}.txt"
   run_candidate_bench "$pkg" "$work/cand-${safe}.txt"

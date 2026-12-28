@@ -1169,7 +1169,7 @@ func TestChatRequestMapsOpenAIReasoningAndMaxMode(t *testing.T) {
 // Regression: settings saved by the console are keyed by canonicalModelID
 // (lowercase, _ and space folded to -). The chat-time lookup must use the
 // same form, otherwise max_mode never reaches the upstream payload.
-func TestChatRequestFindsStoredMaxModeByCanonicalKey(t *testing.T) {
+func TestChatRequestUsesCatalogMaxModeByCanonicalKey(t *testing.T) {
 	payload, _ := Credential{AccessToken: "at", RefreshToken: "rt", UID: "u1", Domain: DomainCN, ExpiresAt: 4102444800}.Encode()
 	store := &memStore{
 		items: map[string][]byte{"acc1": payload},
@@ -1199,15 +1199,14 @@ func TestChatRequestFindsStoredMaxModeByCanonicalKey(t *testing.T) {
 	client.http = server.Client()
 	client.http.Transport = rewriteTransport{server: server.URL, round: server.Client().Transport}
 
-	// Pass-through: console stored max_mode is not invented when the client
-	// omits IsMaxMode.
+	// The catalog's largest supported tier is the request default.
 	if _, err := client.ChatNonStream(context.Background(), "acc1", translate.ChatRequest{
 		Model: "DeepSeek-V4-Pro-Official",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := got["is_max_mode"]; ok {
-		t.Fatalf("pass-through must not invent stored max mode: %v", got)
+	if got["is_max_mode"] != float64(1) {
+		t.Fatalf("catalog max mode was not selected: %v", got)
 	}
 }
 

@@ -300,10 +300,19 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	caps := providers.ModelCapabilities{}
+	models := c.cachedModels(accountID)
+	for _, info := range models {
+		if strings.EqualFold(info.NativeModel, model) || strings.EqualFold(info.PublicModel, model) {
+			caps = info.Capabilities
+			break
+		}
+	}
 	payload, err := buildConversation(req, cred, model)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	payload.MaxOutputTokens = providers.ResolveMaxOutputTokens(req, caps.MaxOutput, 0)
 	resolved := providers.ResolvedChat{ReasoningLevel: payload.Level}
 	cache := c.cache.begin(accountID, payload)
 	if c.useResponses(ctx, accountID, cred) {

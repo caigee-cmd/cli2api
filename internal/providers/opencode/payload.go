@@ -7,19 +7,25 @@ import (
 	"encoding/json"
 	"strings"
 
+	"strconv"
+
 	"github.com/caigee-cmd/cli2api/internal/core/engine"
 	"github.com/caigee-cmd/cli2api/internal/policy"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
-func buildPayload(protocol string, req translate.ChatRequest, model string) ([]byte, error) {
+// buildPayload renders the request for the selected protocol. ceiling is the
+// model's declared context window, or 0 when the catalog declares none; it
+// bounds every token limit the wire carries.
+func buildPayload(protocol string, req translate.ChatRequest, model string, ceiling int) ([]byte, error) {
 	switch protocol {
 	case protoAnthropic:
-		return buildAnthropicBody(req, model)
+		return buildAnthropicBody(req, model, ceiling)
 	case protoResponses:
-		return buildResponsesBody(req, model)
+		return buildResponsesBody(req, model, ceiling)
 	default:
-		return buildChatBody(req, model)
+		return buildChatBody(req, model, ceiling)
 	}
 }
 
@@ -55,15 +61,15 @@ type openAIChatWire struct {
 // buildChatBody serializes the internal chat request for Chat Completions.
 // Developer roles become system. Gateway-only fields are omitted so the
 // upstream sees an OpenAI chat body — typed sanitize + one marshal.
-func buildChatBody(req translate.ChatRequest, model string) ([]byte, error) {
+func buildChatBody(req translate.ChatRequest, model string, ceiling int) ([]byte, error) {
 	req.Messages = translate.SanitizeChatMessages(req.Messages)
 	rewriteDeveloperRoles(req.Messages)
 	wire := openAIChatWire{
 		Model:               model,
 		Messages:            req.Messages,
 		Stream:              true,
-		MaxTokens:           wireRaw(req.MaxTokens),
-		MaxCompletionTokens: wireRaw(req.MaxCompletionTokens),
+		MaxTokens:           clampWireTokens(req.MaxTokens, ceiling),
+		MaxCompletionTokens: clampWireTokens(req.MaxCompletionTokens, ceiling),
 		Temperature:         wireRaw(req.Temperature),
 		TopP:                wireRaw(req.TopP),
 		Stop:                wireRaw(req.Stop),
@@ -149,7 +155,7 @@ func prepareBodyObjLegacy(obj map[string]any) {
 	}
 }
 
-func buildAnthropicBody(req translate.ChatRequest, model string) ([]byte, error) {
+func buildAnthropicBody(req translate.ChatRequest, model string, ceiling int) ([]byte, error) {
 	systemParts := []string{}
 	messages := make([]any, 0, len(req.Messages))
 	for _, msg := range req.Messages {
@@ -181,7 +187,7 @@ func buildAnthropicBody(req translate.ChatRequest, model string) ([]byte, error)
 	}
 	body := map[string]any{
 		"model":      model,
-		"max_tokens": requestMaxTokens(req),
+		"max_tokens": requestMaxTokens(req, ceiling),
 		"messages":   messages,
 		"stream":     true,
 	}
@@ -254,7 +260,7 @@ func assistantBlocks(msg translate.ChatMessage) []any {
 	return blocks
 }
 
-func buildResponsesBody(req translate.ChatRequest, model string) ([]byte, error) {
+func buildResponsesBody(req translate.ChatRequest, model string, ceiling int) ([]byte, error) {
 	instructions := []string{}
 	input := make([]any, 0, len(req.Messages))
 	for _, msg := range req.Messages {
@@ -297,7 +303,7 @@ func buildResponsesBody(req translate.ChatRequest, model string) ([]byte, error)
 	if len(instructions) > 0 {
 		body["instructions"] = strings.Join(instructions, "\n\n")
 	}
-	if maxTokens := requestMaxTokens(req); len(req.MaxTokens) > 0 || len(req.MaxCompletionTokens) > 0 {
+	if maxTokens := requestMaxTokens(req, ceiling); len(req.MaxTokens) > 0 || len(req.MaxCompletionTokens) > 0 {
 		body["max_output_tokens"] = maxTokens
 	}
 	applySampling(body, req, false)
@@ -652,22 +658,54 @@ func imageURLValue(value any) string {
 	}
 }
 
-func requestMaxTokens(req translate.ChatRequest) int {
-	raw := req.MaxTokens
-	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
-		raw = req.MaxCompletionTokens
-	}
-	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
-		policy.LogInvent("opencode", "max_tokens", "protocol_required", "8192")
-		return defaultMaxTokens
-	}
-	var value int
-	if err := json.Unmarshal(raw, &value); err != nil || value <= 0 {
+// requestMaxTokens resolves the Anthropic Messages max_tokens, which the
+// protocol requires on every call. The protocol default fills that gap; the
+// declared ceiling then bounds whatever the client asked for, default included.
+func requestMaxTokens(req translate.ChatRequest, ceiling int) int {
+	limit := providers.RequestedMaxOutputTokens(req)
+	switch {
+	case limit > 0:
+	case clientSentTokenLimit(req):
 		// Client sent a member; replace unusable values rather than invent on omit.
-		policy.LogInvent("opencode", "max_tokens", "protocol_override", "8192")
-		return defaultMaxTokens
+		policy.LogInvent("opencode", "max_tokens", "protocol_override", strconv.Itoa(defaultMaxTokens))
+		limit = defaultMaxTokens
+	default:
+		policy.LogInvent("opencode", "max_tokens", "protocol_required", strconv.Itoa(defaultMaxTokens))
+		limit = defaultMaxTokens
 	}
-	return value
+	return providers.ClampToCeiling(limit, ceiling)
+}
+
+// clientSentTokenLimit reports whether the client supplied either token member
+// at all, including an unusable value. It separates "omitted" (protocol
+// required) from "sent something we cannot use" (protocol override) for logs.
+func clientSentTokenLimit(req translate.ChatRequest) bool {
+	for _, raw := range []json.RawMessage{req.MaxTokens, req.MaxCompletionTokens} {
+		if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// clampWireTokens bounds a pass-through token member by the declared ceiling.
+// A member already inside the ceiling keeps its original JSON form; only an
+// over-ceiling value is rewritten, and an unparsable one is left untouched.
+func clampWireTokens(raw json.RawMessage, ceiling int) json.RawMessage {
+	raw = wireRaw(raw)
+	if len(raw) == 0 || ceiling <= 0 {
+		return raw
+	}
+	var number int
+	if err := json.Unmarshal(raw, &number); err != nil || number <= ceiling {
+		return raw
+	}
+	clamped, err := json.Marshal(ceiling)
+	if err != nil {
+		return raw
+	}
+	return clamped
 }
 
 func jsonNumber(raw json.RawMessage) (float64, bool) {

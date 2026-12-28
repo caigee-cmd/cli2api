@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/core/engine"
@@ -156,14 +155,7 @@ func buildChatBody(req translate.ChatRequest, reasoning bool) (chatBody, string,
 	}
 	// Pass-through: do not invent stream_options.include_usage when the client
 	// omitted it. ChatRequest has no StreamOptions field, so omit stays omit.
-	// Pass-through: only send max_tokens when the client set one. The FreeMilk
-	// ceiling remains chatMaxTokens as a clamp, not an invented default.
-	if n, ok := clientMaxTokens(req); ok {
-		if n > chatMaxTokens {
-			n = chatMaxTokens
-		}
-		body.MaxTokens = n
-	}
+	body.MaxTokens = providers.ResolveMaxOutputTokens(req, chatMaxTokens, chatMaxTokens)
 	if len(req.Tools) > 0 && string(req.Tools) != "null" {
 		body.Tools = req.Tools
 	}
@@ -175,25 +167,6 @@ func buildChatBody(req translate.ChatRequest, reasoning bool) (chatBody, string,
 		body.ReasoningEffort = level
 	}
 	return body, level, nil
-}
-
-func clientMaxTokens(req translate.ChatRequest) (int, bool) {
-	for _, raw := range []json.RawMessage{req.MaxCompletionTokens, req.MaxTokens} {
-		if len(raw) == 0 || string(raw) == "null" {
-			continue
-		}
-		var n int
-		if json.Unmarshal(raw, &n) == nil && n > 0 {
-			return n, true
-		}
-		var text string
-		if json.Unmarshal(raw, &text) == nil {
-			if parsed, err := strconv.Atoi(strings.TrimSpace(text)); err == nil && parsed > 0 {
-				return parsed, true
-			}
-		}
-	}
-	return 0, false
 }
 
 func reasoningLevel(req translate.ChatRequest, reasoning bool) string {

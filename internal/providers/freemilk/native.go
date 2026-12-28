@@ -32,7 +32,11 @@ func (c *Client) chatRaw(ctx context.Context, accountID string, raw json.RawMess
 	if !ok {
 		return nil, providers.ResolvedChat{}, fmt.Errorf("freemilk has no chat mode for model %q", model)
 	}
-	payload, err := openaicompat.PrepareChatBody(raw, model, stream)
+	ceiling := 0
+	if hosted, ok := c.cachedModel(model); ok {
+		ceiling = providers.DeclaredOutputCeiling(providers.ModelCapabilities{ContextWindow: hosted.ContextWindow})
+	}
+	payload, err := openaicompat.PrepareChatBodyWithCeiling(raw, model, stream, ceiling)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}

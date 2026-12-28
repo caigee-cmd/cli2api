@@ -101,11 +101,12 @@ func (e modelListEntry) modelInfo() providers.ModelInfo {
 		Credits:     e.Credits,
 		Free:        qwenCreditsZero(e.Credits),
 		Capabilities: providers.ModelCapabilities{
-			ContextWindow: e.MaxInputTokens,
-			MaxOutput:     e.MaxOutputTokens,
-			Tools:         true,
-			Images:        e.IsVL,
-			Reasoning:     e.IsReasoning,
+			ContextWindow:   e.MaxInputTokens,
+			PromptMaxTokens: e.MaxInputTokens,
+			MaxOutput:       e.MaxOutputTokens,
+			Tools:           true,
+			Images:          e.IsVL,
+			Reasoning:       e.IsReasoning,
 		},
 		Scene: scene,
 	}

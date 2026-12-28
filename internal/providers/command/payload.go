@@ -62,7 +62,10 @@ type cmdTool struct {
 
 // buildGenerateRequest converts an internal chat request into the strict
 // /alpha/generate envelope. model must already be resolved to a catalog id.
-func buildGenerateRequest(req translate.ChatRequest, model string) ([]byte, error) {
+// ceiling is the model's declared context window, or 0 when the catalog has no
+// entry for it; it bounds max_tokens so an over-large client limit cannot
+// exceed what the model declares.
+func buildGenerateRequest(req translate.ChatRequest, model string, ceiling int) ([]byte, error) {
 	systemParts, messages := buildMessages(req.Messages)
 	tools := buildTools(req.Tools)
 	// Protocol scaffolding: config/memory/permissionMode/stream are always
@@ -79,7 +82,7 @@ func buildGenerateRequest(req translate.ChatRequest, model string) ([]byte, erro
 			System:          wireSystem(systemParts),
 			Messages:        messages,
 			Tools:           tools,
-			MaxTokens:       parseMaxTokens(req),
+			MaxTokens:       parseMaxTokens(req, ceiling),
 			Temperature:     parseTemperature(req),
 			Stream:          true,
 			ReasoningEffort: parseReasoningEffort(req),
@@ -346,25 +349,16 @@ func buildTools(raw json.RawMessage) []cmdTool {
 	return out
 }
 
-func parseMaxTokens(req translate.ChatRequest) int {
-	for _, raw := range []json.RawMessage{req.MaxCompletionTokens, req.MaxTokens} {
-		if len(raw) == 0 {
-			continue
-		}
-		var n int
-		if json.Unmarshal(raw, &n) == nil && n > 0 {
-			return n
-		}
-		var s string
-		if json.Unmarshal(raw, &s) == nil {
-			var parsed int
-			if _, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &parsed); err == nil && parsed > 0 {
-				return parsed
-			}
-		}
+// parseMaxTokens resolves the wire max_tokens. /alpha/generate rejects an
+// omitted max_tokens, so DefaultMaxTokens fills that protocol gap; the declared
+// ceiling then bounds whatever the client asked for, including that default.
+func parseMaxTokens(req translate.ChatRequest, ceiling int) int {
+	limit := providers.RequestedMaxOutputTokens(req)
+	if limit <= 0 {
+		policy.LogInvent("command", "max_tokens", "protocol_required", fmt.Sprintf("%d", DefaultMaxTokens))
+		limit = DefaultMaxTokens
 	}
-	policy.LogInvent("command", "max_tokens", "protocol_required", fmt.Sprintf("%d", DefaultMaxTokens))
-	return DefaultMaxTokens
+	return providers.ClampToCeiling(limit, ceiling)
 }
 
 func parseTemperature(req translate.ChatRequest) *float64 {

@@ -349,6 +349,30 @@ func TestResolveMaxReasoningHonorsRequestedLevel(t *testing.T) {
 	}
 }
 
+func TestApplyOutputLimitUsesCatalogAndClientLimits(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		request translate.ChatRequest
+		maximum int
+		want    int
+	}{
+		{name: "catalog maximum when omitted", maximum: 65536, want: 65536},
+		{name: "client limit below maximum", request: translate.ChatRequest{MaxTokens: json.RawMessage(`32000`)}, maximum: 65536, want: 32000},
+		{name: "client limit clamped to maximum", request: translate.ChatRequest{MaxCompletionTokens: json.RawMessage(`128000`)}, maximum: 65536, want: 65536},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := map[string]any{"max_completion_tokens": json.Number("128000")}
+			applyOutputLimit(body, test.request, test.maximum)
+			if body["max_tokens"] != test.want {
+				t.Fatalf("max_tokens=%v, want %d", body["max_tokens"], test.want)
+			}
+			if _, ok := body["max_completion_tokens"]; ok {
+				t.Fatalf("max_completion_tokens was not removed: %v", body)
+			}
+		})
+	}
+}
+
 func TestChatNonStreamOmitsInventedFinishReason(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != chatPath {

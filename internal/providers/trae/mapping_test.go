@@ -59,6 +59,17 @@ func TestApplySoloChatFieldsMapsOpenAIAndStripsQoderKeys(t *testing.T) {
 	}
 }
 
+func TestApplySoloChatFieldsSelectsCatalogMaximum(t *testing.T) {
+	obj := map[string]any{}
+	caps := providers.ModelCapabilities{
+		MaxMode: true, MaxOutput: 16000, MaxOutputMax: 64000,
+	}
+	applySoloChatFields(obj, translate.ChatRequest{}, true, "", caps, "", "")
+	if obj["is_max_mode"] != 1 || obj["max_tokens"] != 64000 {
+		t.Fatalf("maximum tier was not selected: %#v", obj)
+	}
+}
+
 func TestApplySoloChatFieldsOmitsMaxWhenUnsupported(t *testing.T) {
 	obj := map[string]any{}
 	applySoloChatFields(obj, translate.ChatRequest{}, true, "", providers.ModelCapabilities{}, "", "")

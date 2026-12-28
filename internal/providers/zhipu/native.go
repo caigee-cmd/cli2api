@@ -29,7 +29,11 @@ func (c *Client) chatRaw(ctx context.Context, accountID string, raw json.RawMess
 	if model == "" {
 		return nil, providers.ResolvedChat{}, newProviderError(400, "zhipu model is required")
 	}
-	payload, err := openaicompat.PrepareChatBody(raw, model, stream)
+	ceiling := 0
+	if info, ok := c.lookupModel(accountID, model); ok {
+		ceiling = providers.DeclaredOutputCeiling(info.Capabilities)
+	}
+	payload, err := openaicompat.PrepareChatBodyWithCeiling(raw, model, stream, ceiling)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}

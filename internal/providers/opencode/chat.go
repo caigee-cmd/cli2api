@@ -84,7 +84,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	if err != nil {
 		return nil, "", "", err
 	}
-	payload, err := buildPayload(protocol, req, model)
+	payload, err := buildPayload(protocol, req, model, providers.DeclaredOutputCeiling(c.capsFor(accountID, model)))
 	if err != nil {
 		return nil, "", "", err
 	}

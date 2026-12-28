@@ -300,9 +300,9 @@ func summarizeAggregationCapabilities(members []aggregationCatalogMember) aggreg
 		}
 	}
 	caps.hasReasoning = caps.hasReasoning && len(reasoningSets) > 0
-	caps.window, caps.hasWindow = minDeclaredCatalogInt(members, "catalog_context_length")
-	caps.maxOutput, caps.hasMaxOutput = minDeclaredCatalogInt(members, "max_output_tokens")
-	caps.promptMax, caps.hasPromptMax = minDeclaredCatalogInt(members, "prompt_max_tokens")
+	caps.window, caps.hasWindow = minDeclaredCatalogMaxInt(members, "catalog_context_length", "catalog_context_length_max")
+	caps.maxOutput, caps.hasMaxOutput = minDeclaredCatalogMaxInt(members, "max_output_tokens", "max_output_tokens_max")
+	caps.promptMax, caps.hasPromptMax = minDeclaredCatalogMaxInt(members, "prompt_max_tokens", "prompt_max_tokens_max")
 	if caps.hasReasoning {
 		caps.reasoning = intersectReasoningOptions(reasoningSets)
 		if len(caps.reasoning) == 0 {
@@ -331,6 +331,30 @@ func minDeclaredCatalogInt(members []aggregationCatalogMember, field string) (in
 		}
 	}
 	return value, value > 0
+}
+
+// minDeclaredCatalogMaxInt picks each failover member's largest declared tier,
+// then returns the largest value the whole logical pool can safely advertise.
+// An omitted capability on any member keeps the pool capability unknown.
+func minDeclaredCatalogMaxInt(members []aggregationCatalogMember, baseField, maxField string) (int, bool) {
+	minimum := 0
+	for _, member := range members {
+		base, baseOK := catalogInt(member.entry[baseField])
+		maximum, maxOK := catalogInt(member.entry[maxField])
+		if !baseOK || base <= 0 {
+			if !maxOK || maximum <= 0 {
+				return 0, false
+			}
+			base = maximum
+		}
+		if maxOK && maximum > base {
+			base = maximum
+		}
+		if minimum == 0 || base < minimum {
+			minimum = base
+		}
+	}
+	return minimum, minimum > 0
 }
 
 func intersectReasoningOptions(sets []map[string]bool) []string {
@@ -417,7 +441,7 @@ func buildAggregationEntry(agg accounts.Aggregation, members []aggregationCatalo
 	entry["context_editable"] = false
 
 	window := agg.ContextLength
-	if window <= 0 && caps.hasWindow {
+	if caps.hasWindow && (window <= 0 || window > caps.window) {
 		window = caps.window
 	}
 	if window > 0 {
@@ -425,12 +449,14 @@ func buildAggregationEntry(agg accounts.Aggregation, members []aggregationCatalo
 		entry["context_length"] = window
 		entry["default_context_length"] = window
 	}
-	if agg.ContextLength > 0 {
+	if agg.ContextLength > 0 && window == agg.ContextLength {
 		entry["context_custom"] = true
+	} else if window > 0 {
+		entry["context_custom"] = false
 	}
 
 	maxOutput := agg.MaxOutputTokens
-	if maxOutput <= 0 && caps.hasMaxOutput {
+	if caps.hasMaxOutput && (maxOutput <= 0 || maxOutput > caps.maxOutput) {
 		maxOutput = caps.maxOutput
 	}
 	if maxOutput > 0 {

@@ -149,7 +149,7 @@ func (c *Client) chatStreamOnce(client *http.Client, built chatRequestBuild) (*h
 }
 
 func (c *Client) buildChatHTTPRequest(ctx context.Context, credential Credential, req translate.ChatRequest) (chatRequestBuild, error) {
-	payload := BuildChatPayload(req, currentLevels())
+	payload := BuildChatPayload(req, currentLevels(), maxOutputForModel(req.Model))
 	return c.buildChatHTTPRequestFromPayload(ctx, credential, payload, 0)
 }
 

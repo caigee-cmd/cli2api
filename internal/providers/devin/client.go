@@ -523,6 +523,20 @@ func (c *Client) Adapter() providers.Adapter {
 	}
 }
 
+func maxOutputForModel(model string) int {
+	models, _, ok := cachedCatalogSnapshot(time.Now())
+	if !ok {
+		return 0
+	}
+	wanted := accounts.CanonicalModelID(model)
+	for _, entry := range models {
+		if accounts.CanonicalModelID(entry.NativeModel) == wanted || accounts.CanonicalModelID(entry.PublicModel) == wanted {
+			return entry.Capabilities.MaxOutput
+		}
+	}
+	return 0
+}
+
 type credentialCodec struct{}
 
 func (credentialCodec) Validate(payload []byte) error { return ValidateCredential(payload) }

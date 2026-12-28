@@ -122,10 +122,26 @@ func applyCatalogEntry(plain map[string]any, req translate.ChatRequest, entry ma
 	if v, ok := entry["is_vl"].(bool); ok {
 		cfg["is_vl"] = v
 	}
-	if n, ok := rawNumber(req.MaxInputTokens); !ok || n <= 0 {
-		if n, ok := numberFieldValue(entry, "max_input_tokens"); ok && n > 0 {
-			cfg["max_input_tokens"] = n
-			policy.LogInvent("qoder", "max_input_tokens", "protocol_required", fmt.Sprintf("%v", n))
+	maximumInput, hasMaximumInput := numberFieldValue(entry, "max_input_tokens")
+	windowMaximum, hasWindowMaximum := qoderLargestContextWindow(entry)
+	if hasWindowMaximum && windowMaximum > maximumInput {
+		maximumInput, hasMaximumInput = windowMaximum, true
+	}
+	requestedInput, hasRequestedInput := rawNumber(req.MaxInputTokens)
+	if hasMaximumInput && maximumInput > 0 {
+		if !hasRequestedInput || requestedInput <= 0 || requestedInput > maximumInput {
+			requestedInput = maximumInput
+		}
+		cfg["max_input_tokens"] = requestedInput
+	}
+	if params, ok := plain["parameters"].(map[string]any); ok {
+		maximum, _ := numberFieldValue(entry, "max_output_tokens")
+		protocolDefault, _ := params["max_tokens"].(int)
+		if limit := providers.ResolveMaxOutputTokens(req, maximum, protocolDefault); limit > 0 {
+			params["max_tokens"] = limit
+			if len(req.MaxTokens) == 0 && len(req.MaxCompletionTokens) == 0 && maximum > 0 {
+				policy.LogInvent("qoder", "max_tokens", "catalog_max_output", fmt.Sprintf("%v", limit))
+			}
 		}
 	}
 }

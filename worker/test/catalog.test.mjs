@@ -60,6 +60,8 @@ test("forwards Qoder context metadata (default + selectable windows)", () => {
   const byId = Object.fromEntries(snapshot.models.map((m) => [m.id, m]));
   assert.equal(byId["qwen3.8-max"].default_context_window, 200000);
   assert.deepEqual(byId["qwen3.8-max"].available_context_windows, [200000, 400000, 1000000]);
+  assert.equal(byId["qwen3.8-max"].max_input_tokens, 1000000);
+  assert.equal(byId["qwen3.8-max"].context_length, 1000000);
   assert.equal(byId["qwen3.8-max"].max_output_tokens, 32000);
   assert.equal(byId["bare"].default_context_window, undefined);
   assert.equal(byId["bare"].available_context_windows, undefined);

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"net/http"
 
 	"github.com/caigee-cmd/cli2api/internal/auth"
@@ -64,6 +65,7 @@ func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 			models = control.PrefixModelEntries(models)
 		}
 	}
+	models = publicModelEntries(models)
 	capabilities := h.catalogCapabilities()
 	for _, entry := range models {
 		caps := capabilities.advertisedModelCapabilities(entry)
@@ -90,4 +92,77 @@ func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, body)
+}
+
+// publicModelEntries exposes the largest catalog capabilities using the
+// request-facing fields consumed by model-aware clients. Console-only tier
+// fields are removed after their maxima have been folded into these values.
+func publicModelEntries(models []map[string]any) []map[string]any {
+	if len(models) == 0 {
+		return models
+	}
+	hidden := []string{
+		"catalog_context_length_max",
+		"prompt_max_tokens_max",
+		"max_output_tokens_max",
+		"supports_max_mode",
+	}
+	out := make([]map[string]any, 0, len(models))
+	for _, model := range models {
+		entry := make(map[string]any, len(model))
+		for key, value := range model {
+			entry[key] = value
+		}
+		contextWindow := maxCatalogInt(entry,
+			"catalog_context_length", "catalog_context_length_max", "context_length", "default_context_length", "context_window")
+		inputTokens := maxCatalogInt(entry, "max_input_tokens", "prompt_max_tokens", "prompt_max_tokens_max")
+		outputTokens := maxCatalogInt(entry, "max_output_tokens", "max_output_tokens_max")
+		if contextWindow > 0 {
+			entry["context_window"] = contextWindow
+			entry["context_length"] = contextWindow
+			entry["default_context_length"] = contextWindow
+		}
+		if inputTokens > 0 {
+			entry["max_input_tokens"] = inputTokens
+		}
+		if outputTokens > 0 {
+			entry["max_output_tokens"] = outputTokens
+		}
+		for _, key := range hidden {
+			delete(entry, key)
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func maxCatalogInt(entry map[string]any, keys ...string) int {
+	maximum := 0
+	for _, key := range keys {
+		value, ok := entry[key]
+		if !ok {
+			continue
+		}
+		parsed, ok := catalogInteger(value)
+		if ok && parsed > maximum {
+			maximum = parsed
+		}
+	}
+	return maximum
+}
+
+func catalogInteger(value any) (int, bool) {
+	switch number := value.(type) {
+	case int:
+		return number, true
+	case int64:
+		return int(number), true
+	case float64:
+		return int(number), number >= 0
+	case json.Number:
+		parsed, err := number.Int64()
+		return int(parsed), err == nil
+	default:
+		return 0, false
+	}
 }

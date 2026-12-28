@@ -514,7 +514,7 @@ func TestModelsUsesProductConfigCLIAllowlist(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("models=%+v", models)
 	}
-	if got["glm-5.2"].Capabilities.ContextWindow != 128000 {
+	if got["glm-5.2"].Capabilities.PromptMaxTokens != 128000 || got["glm-5.2"].Capabilities.ContextWindowMax != 128000 {
 		t.Fatalf("models=%+v", models)
 	}
 	if _, ok := got["deepseek-v4.1-flash"]; !ok {
@@ -580,12 +580,44 @@ func TestModelsParsesReasoningOptions(t *testing.T) {
 	if glm52.Capabilities.CanDisableThinking || glm52.Capabilities.ReasoningDefault != "medium" || strings.Join(glm52.Capabilities.ReasoningOptions, ",") != "medium" {
 		t.Fatalf("glm-5.2 caps=%+v", glm52.Capabilities)
 	}
-	if glm52.Capabilities.ContextWindow != 1000000 || glm52.Capabilities.ContextWindowMax != 0 {
+	if glm52.Capabilities.ContextWindow != 0 || glm52.Capabilities.ContextWindowMax != 1000000 {
 		t.Fatalf("glm-5.2 window=%+v", glm52.Capabilities)
 	}
 	ds := models[2]
 	if ds.NativeModel != "deepseek-v4.1-flash" || ds.Capabilities.ContextWindow != 300000 || ds.Capabilities.ContextWindowMax != 1000000 || ds.Capabilities.MaxMode {
 		t.Fatalf("deepseek window=%+v", ds.Capabilities)
+	}
+}
+
+func TestModelsUsesMaxInputTokensWhenCatalogOmitsWindow(t *testing.T) {
+	payload, _ := Credential{AccessToken: "at", UID: "u1", Domain: "codebuddy.cn", ExpiresAt: 4102444800}.Encode()
+	store := &memStore{items: map[string][]byte{"acc1": payload}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{
+			"models": []map[string]any{{
+				"id": "deepseek-v4.1-flash", "name": "Deepseek V4.1 Flash",
+				"maxInputTokens": 1000000, "supportsReasoning": true, "onlyReasoning": true,
+			}},
+			"agents": []map[string]any{{"name": "cli", "models": []string{"deepseek-v4.1-flash"}}},
+		}})
+	}))
+	defer server.Close()
+	client := NewClient(store)
+	client.http = server.Client()
+	client.http.Transport = rewriteTransport{server: server.URL, round: server.Client().Transport}
+
+	models, err := client.Models(context.Background(), "acc1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 1 {
+		t.Fatalf("models=%+v", models)
+	}
+	if got := models[0].Capabilities.ContextWindow; got != 0 {
+		t.Fatalf("default context=%d, want unknown", got)
+	}
+	if got := models[0].Capabilities.ContextWindowMax; got != 1000000 {
+		t.Fatalf("max context=%d, want 1000000", got)
 	}
 }
 
@@ -1298,6 +1330,31 @@ func TestChatRequestWireMapPrepareBodyObjMatchesPrepareBody(t *testing.T) {
 	}
 	if _, ok := want["messages"].([]any); !ok {
 		t.Fatalf("messages missing from byte path: %#v", want["messages"])
+	}
+}
+
+func TestApplyMaxOutputLimitUsesAndClampsCatalogLimit(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		request translate.ChatRequest
+		maximum int
+		want    int
+	}{
+		{name: "omitted uses catalog maximum", maximum: 128000, want: 128000},
+		{name: "lower client limit is preserved", request: translate.ChatRequest{MaxTokens: json.RawMessage(`32000`)}, maximum: 128000, want: 32000},
+		{name: "higher client limit is clamped", request: translate.ChatRequest{MaxTokens: json.RawMessage(`256000`)}, maximum: 128000, want: 128000},
+		{name: "completion spelling is forwarded", request: translate.ChatRequest{MaxCompletionTokens: json.RawMessage(`64000`)}, maximum: 128000, want: 64000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := map[string]any{}
+			applyMaxOutputLimit(body, test.request, test.maximum)
+			if body["max_tokens"] != test.want {
+				t.Fatalf("max_tokens=%v, want %d", body["max_tokens"], test.want)
+			}
+			if _, ok := body["max_completion_tokens"]; ok {
+				t.Fatalf("max_completion_tokens was not normalized: %v", body)
+			}
+		})
 	}
 }
 

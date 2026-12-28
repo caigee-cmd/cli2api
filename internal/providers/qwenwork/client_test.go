@@ -1476,6 +1476,16 @@ func TestChatBodyClampsMaxTokensToCatalog(t *testing.T) {
 	}
 }
 
+func TestChatBodyUsesCatalogMaximumWhenOutputLimitIsOmitted(t *testing.T) {
+	body := buildChatBody(translate.ChatRequest{
+		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}, "qwork-advanced", 32768, providers.ModelCapabilities{}, false, "")
+	parameters, _ := body["parameters"].(map[string]any)
+	if parameters["max_tokens"] != 32768 {
+		t.Fatalf("max_tokens=%v, want 32768", parameters["max_tokens"])
+	}
+}
+
 func TestChatBodyOmitsEmptyTools(t *testing.T) {
 	omit := buildChatBody(translate.ChatRequest{
 		Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},

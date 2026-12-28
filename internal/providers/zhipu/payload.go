@@ -76,7 +76,7 @@ type zhipuChatWire struct {
 // compatible endpoint. Developer roles become system, because Zhipu rejects
 // the OpenAI developer role. GLM reasoning_effort is rewritten onto the
 // model's accepted scale.
-func buildChatBody(req translate.ChatRequest, model string, level string) ([]byte, error) {
+func buildChatBody(req translate.ChatRequest, model string, level string, ceiling int) ([]byte, error) {
 	// Typed sanitize + developer rewrite; one marshal — no map round-trip.
 	req.Messages = translate.SanitizeChatMessages(req.Messages)
 	rewriteDeveloperRoles(req.Messages)
@@ -84,8 +84,8 @@ func buildChatBody(req translate.ChatRequest, model string, level string) ([]byt
 		Model:               model,
 		Messages:            req.Messages,
 		Stream:              true, // ChatRequest.Stream collapses omit/false; force SSE.
-		MaxTokens:           wireRaw(req.MaxTokens),
-		MaxCompletionTokens: wireRaw(req.MaxCompletionTokens),
+		MaxTokens:           clampWireTokens(req.MaxTokens, ceiling),
+		MaxCompletionTokens: clampWireTokens(req.MaxCompletionTokens, ceiling),
 		Temperature:         wireRaw(req.Temperature),
 		TopP:                wireRaw(req.TopP),
 		Stop:                wireRaw(req.Stop),
@@ -120,6 +120,25 @@ func wireRaw(raw json.RawMessage) json.RawMessage {
 		return nil
 	}
 	return raw
+}
+
+// clampWireTokens bounds a pass-through token member by the declared ceiling.
+// A member already inside the ceiling keeps its original JSON form; only an
+// over-ceiling value is rewritten, and an unparsable one is left untouched.
+func clampWireTokens(raw json.RawMessage, ceiling int) json.RawMessage {
+	raw = wireRaw(raw)
+	if len(raw) == 0 || ceiling <= 0 {
+		return raw
+	}
+	var number int
+	if err := json.Unmarshal(raw, &number); err != nil || number <= ceiling {
+		return raw
+	}
+	clamped, err := json.Marshal(ceiling)
+	if err != nil {
+		return raw
+	}
+	return clamped
 }
 
 func rewriteDeveloperRoles(messages []translate.ChatMessage) {

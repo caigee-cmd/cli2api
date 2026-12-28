@@ -78,6 +78,10 @@ func buildNativeBody(ctx context.Context, accountID string, req *translate.Nativ
 		encoded, _ := json.Marshal(model)
 		fields["model"] = encoded
 	}
+	outputRequest := translate.ChatRequest{MaxCompletionTokens: fields["max_output_tokens"]}
+	if limit := providers.ResolveMaxOutputTokens(outputRequest, caps.MaxOutput, 0); limit > 0 {
+		fields["max_output_tokens"], _ = json.Marshal(limit)
+	}
 	resolved := providers.ResolvedChat{}
 	if level := providers.ResolveReasoningLevel(req.RequestedReasoningEffort(), caps); level != "" {
 		reasoning, err := withReasoningEffort(fields["reasoning"], level)

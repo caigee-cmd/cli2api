@@ -10,9 +10,11 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
+const defaultMaxTokens = 8192
+
 // buildChatBody translates an OpenAI chat request into the Anthropic Messages
 // body the MiniMax Code gateway expects.
-func buildChatBody(req translate.ChatRequest, model string) (map[string]any, error) {
+func buildChatBody(req translate.ChatRequest, model string, outputMaximum ...int) (map[string]any, error) {
 	systemParts := []string{}
 	messages := make([]any, 0, len(req.Messages))
 	for _, msg := range req.Messages {
@@ -75,7 +77,7 @@ func buildChatBody(req translate.ChatRequest, model string) (map[string]any, err
 	}
 	body := map[string]any{
 		"model":      model,
-		"max_tokens": requestMaxTokens(req),
+		"max_tokens": requestMaxTokens(req, outputMaximum...),
 		"messages":   messages,
 	}
 	if len(systemParts) > 0 {
@@ -437,22 +439,20 @@ func imageURLValue(value any) string {
 // requestMaxTokens forwards the client's max_tokens verbatim; the upstream
 // protocol requires the field, so an absent value falls back to 8192 only
 // as a protocol default, never as a catalog maximum.
-func requestMaxTokens(req translate.ChatRequest) int {
-	raw := req.MaxTokens
-	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
-		raw = req.MaxCompletionTokens
+func requestMaxTokens(req translate.ChatRequest, outputMaximum ...int) int {
+	maximum := 0
+	if len(outputMaximum) > 0 {
+		maximum = outputMaximum[0]
 	}
-	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
-		policy.LogInvent("minimaxcode", "max_tokens", "protocol_required", "8192")
-		return 8192
+	limit := providers.ResolveMaxOutputTokens(req, maximum, defaultMaxTokens)
+	if len(req.MaxTokens) == 0 && len(req.MaxCompletionTokens) == 0 {
+		if maximum > 0 {
+			policy.LogInvent("minimaxcode", "max_tokens", "catalog_max_output", strconv.Itoa(limit))
+		} else {
+			policy.LogInvent("minimaxcode", "max_tokens", "protocol_required", strconv.Itoa(defaultMaxTokens))
+		}
 	}
-	var value int
-	if err := json.Unmarshal(raw, &value); err != nil || value <= 0 {
-		// Client sent a member; replace unusable values rather than invent on omit.
-		policy.LogInvent("minimaxcode", "max_tokens", "protocol_override", "8192")
-		return 8192
-	}
-	return value
+	return limit
 }
 
 func newToolID() string {

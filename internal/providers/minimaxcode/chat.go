@@ -92,7 +92,7 @@ func (c *Client) doChat(ctx context.Context, accountID string, req translate.Cha
 	model := info.NativeModel
 	copyReq := req
 	copyReq.Stream = stream
-	body, err := buildChatBody(copyReq, model)
+	body, err := buildChatBody(copyReq, model, info.Capabilities.MaxOutput)
 	if err != nil {
 		return nil, "", "", err
 	}

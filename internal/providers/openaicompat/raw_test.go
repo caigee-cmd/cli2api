@@ -100,3 +100,52 @@ func TestPrepareChatBodyPreservesUnknownNullField(t *testing.T) {
 		t.Fatalf("unknown null field must survive: %#v", got)
 	}
 }
+
+func TestPrepareChatBodyWithCeilingClampsTokenMembers(t *testing.T) {
+	raw := json.RawMessage(`{"model":"m","messages":[],"max_tokens":500000,"max_completion_tokens":4096}`)
+	out, err := PrepareChatBodyWithCeiling(raw, "upstream", true, 128000)
+	if err != nil {
+		t.Fatalf("PrepareChatBodyWithCeiling: %v", err)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got := string(body["max_tokens"]); got != "128000" {
+		t.Fatalf("max_tokens=%s, want 128000", got)
+	}
+	// A member already inside the ceiling is left exactly as the client sent it.
+	if got := string(body["max_completion_tokens"]); got != "4096" {
+		t.Fatalf("max_completion_tokens=%s, want 4096", got)
+	}
+}
+
+func TestPrepareChatBodyWithCeilingLeavesUnboundedBodyAlone(t *testing.T) {
+	raw := json.RawMessage(`{"model":"m","messages":[],"max_tokens":500000}`)
+	out, err := PrepareChatBodyWithCeiling(raw, "upstream", true, 0)
+	if err != nil {
+		t.Fatalf("PrepareChatBodyWithCeiling: %v", err)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got := string(body["max_tokens"]); got != "500000" {
+		t.Fatalf("max_tokens=%s, want 500000", got)
+	}
+}
+
+func TestPrepareChatBodyWithCeilingKeepsUnparsableTokenMember(t *testing.T) {
+	raw := json.RawMessage(`{"model":"m","messages":[],"max_tokens":"nope"}`)
+	out, err := PrepareChatBodyWithCeiling(raw, "upstream", true, 128000)
+	if err != nil {
+		t.Fatalf("PrepareChatBodyWithCeiling: %v", err)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got := string(body["max_tokens"]); got != `"nope"` {
+		t.Fatalf("max_tokens=%s, want \"nope\"", got)
+	}
+}

@@ -1,6 +1,7 @@
 package codearts
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -46,6 +47,9 @@ func (c *Client) chatRaw(ctx context.Context, accountID string, raw json.RawMess
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
+	if _, _, ok := c.cachedCatalog(accountID); !ok {
+		_, _ = c.Models(ctx, accountID)
+	}
 	model := openaicompat.ResolveModel(options.Model, req.Model, "codearts")
 	if model == "" || model == "auto" {
 		return nil, providers.ResolvedChat{}, &providers.Error{
@@ -57,6 +61,19 @@ func (c *Client) chatRaw(ctx context.Context, accountID string, raw json.RawMess
 	payload, err := openaicompat.PrepareChatBody(raw, model, stream)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
+	}
+	if maximum := c.modelCapabilities(accountID, model).MaxOutput; maximum > 0 {
+		var body map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(payload))
+		decoder.UseNumber()
+		if err := decoder.Decode(&body); err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		applyOutputLimit(body, req, maximum)
+		payload, err = json.Marshal(body)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
 	}
 	resp, err := c.sendChat(ctx, accountID, credential, payload, model)
 	if err != nil {

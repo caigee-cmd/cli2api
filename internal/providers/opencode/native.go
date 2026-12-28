@@ -36,7 +36,7 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	if protocol != protoChat {
 		return c.ChatStream(ctx, accountID, req)
 	}
-	payload, err := openaicompat.PrepareChatBody(raw, model, true)
+	payload, err := openaicompat.PrepareChatBodyWithCeiling(raw, model, true, providers.DeclaredOutputCeiling(c.capsFor(accountID, model)))
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}

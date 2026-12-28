@@ -82,7 +82,7 @@ func TestMissingModelSettingReaderFallsBackToMaxMode(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := got["is_max_mode"]; ok {
-		t.Fatalf("pass-through must not invent legacy max-mode fallback: %v", got)
+	if got["is_max_mode"] != float64(1) {
+		t.Fatalf("catalog max mode was not selected without settings reader: %v", got)
 	}
 }

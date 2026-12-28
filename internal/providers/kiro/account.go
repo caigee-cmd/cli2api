@@ -603,6 +603,7 @@ func modelInfo(model upstreamModel) providers.ModelInfo {
 	}
 	if model.TokenLimits != nil {
 		info.Capabilities.ContextWindow = model.TokenLimits.MaxInputTokens
+		info.Capabilities.PromptMaxTokens = model.TokenLimits.MaxInputTokens
 		info.Capabilities.MaxOutput = model.TokenLimits.MaxOutputTokens
 	}
 	if model.RateMultiplier > 0 {

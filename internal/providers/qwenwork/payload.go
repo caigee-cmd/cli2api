@@ -16,9 +16,24 @@ const defaultMaxInputTokens = 180000
 
 // qwenMaxInputTokens keeps the desktop protocol field. Prefer an explicit
 // client MaxInputTokens; otherwise fill the protocol-required window and log.
-func qwenMaxInputTokens(req translate.ChatRequest) int {
-	if n, ok := rawNumber(req.MaxInputTokens); ok && n > 0 {
-		return n
+func qwenMaxInputTokens(req translate.ChatRequest, caps ...providers.ModelCapabilities) int {
+	maximum := 0
+	if len(caps) > 0 {
+		maximum = caps[0].ContextWindow
+		for _, candidate := range []int{caps[0].ContextWindowMax, caps[0].PromptMaxTokens, caps[0].PromptMaxTokensMax} {
+			if candidate > maximum {
+				maximum = candidate
+			}
+		}
+	}
+	if requested, ok := rawNumber(req.MaxInputTokens); ok && requested > 0 {
+		if maximum > 0 && requested > maximum {
+			return maximum
+		}
+		return requested
+	}
+	if maximum > 0 {
+		return maximum
 	}
 	policy.LogInvent("qwenwork", "max_input_tokens", "protocol_required", "180000")
 	return defaultMaxInputTokens
@@ -66,16 +81,8 @@ func buildChatBody(req translate.ChatRequest, modelKey string, maxOutput int, ca
 	systemText := strings.Join(systemParts, "\n\n")
 
 	parameters := map[string]any{}
-	maxTokens := 0
-	if n, ok := rawNumber(req.MaxCompletionTokens); ok && n > 0 {
-		maxTokens = n
-	} else if n, ok := rawNumber(req.MaxTokens); ok && n > 0 {
-		maxTokens = n
-	}
+	maxTokens := providers.ResolveMaxOutputTokens(req, maxOutput, 0)
 	if maxTokens > 0 {
-		if maxOutput > 0 && maxTokens > maxOutput {
-			maxTokens = maxOutput
-		}
 		parameters["max_tokens"] = maxTokens
 	}
 	copyRaw(parameters, "temperature", req.Temperature)
@@ -92,7 +99,7 @@ func buildChatBody(req translate.ChatRequest, modelKey string, maxOutput int, ca
 	modelConfig := map[string]any{
 		"key": modelKey, "display_name": modelKey, "model": "", "format": "openai",
 		"api_key": "", "url": "",
-		"source": "system", "max_input_tokens": qwenMaxInputTokens(req),
+		"source": "system", "max_input_tokens": qwenMaxInputTokens(req, caps),
 	}
 	modelCfgExtra := map[string]any{"key": modelKey}
 	// Pass-through: is_reasoning is only set from an explicit client intent.

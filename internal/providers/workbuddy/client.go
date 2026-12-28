@@ -659,6 +659,7 @@ func (c *Client) chatRequest(ctx context.Context, accountID string, credential C
 		return nil, providers.ResolvedChat{}, err
 	}
 	body["model"] = c.upstreamModelID(req.Model)
+	applyMaxOutputLimit(body, req, caps.MaxOutput)
 	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, "", caps)}
 	if err := prepareBodyObj(ctx, body); err != nil {
 		return nil, providers.ResolvedChat{}, err
@@ -750,6 +751,7 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	}
 	body["model"] = model
 	body["stream"] = true
+	applyMaxOutputLimit(body, req, caps.MaxOutput)
 	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, "", caps)}
 	if err := prepareBodyObj(ctx, body); err != nil {
 		return nil, providers.ResolvedChat{}, err

@@ -79,7 +79,7 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 }
 
 func (c *Client) doGenerate(ctx context.Context, accountID string, client *http.Client, credential Credential, req translate.ChatRequest, model string) (*http.Response, error) {
-	payload, err := buildGenerateRequest(req, model)
+	payload, err := buildGenerateRequest(req, model, providers.DeclaredOutputCeiling(c.capsFor(model)))
 	if err != nil {
 		return nil, err
 	}

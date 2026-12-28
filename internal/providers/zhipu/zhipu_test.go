@@ -92,7 +92,7 @@ func TestBuildChatBodyOmitsNullAndGatewayFields(t *testing.T) {
 		EnableThinking: boolPtr(true),
 		MaxInputTokens: json.RawMessage(`128000`),
 		IsMaxMode:      boolPtr(true),
-	}, "glm-5.2", "")
+	}, "glm-5.2", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestBuildChatBodyOmitsGatewayToolResultFields(t *testing.T) {
 			},
 			ToolResultIsError: true,
 		}},
-	}, "glm-5.2", "")
+	}, "glm-5.2", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,12 +166,12 @@ func TestGLMReasoningScale(t *testing.T) {
 			Model:           tc.model,
 			Messages:        []translate.ChatMessage{{Role: "developer", Content: "rules"}, {Role: "user", Content: "hi"}},
 			ReasoningEffort: json.RawMessage(`"` + tc.level + `"`),
-		}, tc.model, zhipuEffort(tc.model, tc.level))
+		}, tc.model, zhipuEffort(tc.model, tc.level), 0)
 		if tc.level == "none" {
 			body, err = buildChatBody(translate.ChatRequest{
 				Model:    tc.model,
 				Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
-			}, tc.model, "")
+			}, tc.model, "", 0)
 		}
 		if err != nil {
 			t.Fatal(err)
@@ -463,4 +463,45 @@ func mustJSON(t *testing.T, value any) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+func TestZhipuClampWireTokens(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		raw     json.RawMessage
+		ceiling int
+		want    string
+	}{
+		{name: "absent stays absent", raw: nil, ceiling: 128000, want: ""},
+		{name: "null stays absent", raw: json.RawMessage(`null`), ceiling: 128000, want: ""},
+		{name: "inside ceiling keeps form", raw: json.RawMessage(`4096`), ceiling: 128000, want: "4096"},
+		{name: "above ceiling is rewritten", raw: json.RawMessage(`500000`), ceiling: 128000, want: "128000"},
+		{name: "no ceiling keeps form", raw: json.RawMessage(`500000`), ceiling: 0, want: "500000"},
+		{name: "unparsable is untouched", raw: json.RawMessage(`"nope"`), ceiling: 128000, want: `"nope"`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := string(clampWireTokens(test.raw, test.ceiling)); got != test.want {
+				t.Fatalf("wire=%s, want %s", got, test.want)
+			}
+		})
+	}
+}
+
+// The ceiling must reach the chat body, not just the helper.
+func TestZhipuBuildChatBodyClampsToCeiling(t *testing.T) {
+	chat, err := buildChatBody(translate.ChatRequest{
+		Model:     "glm-5.3",
+		Messages:  []translate.ChatMessage{{Role: "user", Content: "hi"}},
+		MaxTokens: json.RawMessage(`500000`),
+	}, "glm-5.3", "", 64000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(chat, &body); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, chat)
+	}
+	if got := string(body["max_tokens"]); got != "64000" {
+		t.Fatalf("max_tokens=%s, want 64000", got)
+	}
 }

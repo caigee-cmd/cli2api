@@ -41,7 +41,7 @@ func TestBuildGenerateKeepsCallerSystemBlocks(t *testing.T) {
 			{Role: "user", Content: "ping"},
 		},
 	}
-	raw, err := buildGenerateRequest(req, "deepseek/deepseek-v4.1-flash")
+	raw, err := buildGenerateRequest(req, "deepseek/deepseek-v4.1-flash", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
