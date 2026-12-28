@@ -315,24 +315,6 @@ func summarizeAggregationCapabilities(members []aggregationCatalogMember) aggreg
 	return caps
 }
 
-// minDeclaredCatalogInt returns the smallest value every member declares. A
-// member that does not declare the field makes the whole capability unknown:
-// the logical model fails over between members, so the conservative answer is
-// no claim rather than the maximum of what some members happen to report.
-func minDeclaredCatalogInt(members []aggregationCatalogMember, field string) (int, bool) {
-	value := 0
-	for _, member := range members {
-		declared, ok := catalogInt(member.entry[field])
-		if !ok || declared <= 0 {
-			return 0, false
-		}
-		if value == 0 || declared < value {
-			value = declared
-		}
-	}
-	return value, value > 0
-}
-
 // minDeclaredCatalogMaxInt picks each failover member's largest declared tier,
 // then returns the largest value the whole logical pool can safely advertise.
 // An omitted capability on any member keeps the pool capability unknown.
