@@ -270,9 +270,12 @@ func buildApp(cfg config.Config, store *sqlstore.Store, keyring *secrets.Keyring
 		}
 	}()
 	checker := appupdate.NewChecker(buildinfo.Version, appupdate.NewGitHubReleaseSource("caigee-cmd/cli2api", cfg.UpdateGitHubToken), buildinfo.Commit, buildinfo.BuildTime)
-	var agent appupdate.Agent = appupdate.NewUnixAgentClient(cfg.UpdateSocketPath)
-	if strings.TrimSpace(cfg.UpdateAgentURL) != "" {
-		agent = appupdate.NewHTTPAgentClient(cfg.UpdateAgentURL, cfg.UpdateAgentToken)
+	var agent appupdate.Agent
+	if cfg.ManagedUpdateEnabled {
+		agent = appupdate.NewUnixAgentClient(cfg.UpdateSocketPath)
+		if strings.TrimSpace(cfg.UpdateAgentURL) != "" {
+			agent = appupdate.NewHTTPAgentClient(cfg.UpdateAgentURL, cfg.UpdateAgentToken)
+		}
 	}
 	admissionController, err := admission.New(admission.Config{
 		MemoryBudgetBytes: cfg.AdmissionMemoryBudgetBytes,

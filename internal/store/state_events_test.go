@@ -167,3 +167,89 @@ func TestStateEventPrunePreservesHighWaterVersionWhenAllRowsAreOld(t *testing.T)
 		t.Fatalf("latest version after auto append = %d err=%v, want 6", version, err)
 	}
 }
+
+// The per-entity cap must bound the ledger by size, not only by age. Only the
+// newest event per entity is read back, so keeping a small history is enough and
+// the table cannot grow with the observation rate.
+func TestPruneStateEventsToLimitKeepsNewestPerEntity(t *testing.T) {
+	ctx := context.Background()
+	store := openLifecycleTestStore(t)
+	base := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+
+	const perEntity = 12
+	for _, entity := range []string{"acc-1", "acc-2"} {
+		for i := 0; i < perEntity; i++ {
+			applied, err := store.AppendStateEvent(ctx, StateEvent{
+				Scope: "account", EntityID: entity, ObservedAt: base.Add(time.Duration(i) * time.Second),
+				Source: "probe", Epoch: 1, EventType: "quota", Payload: []byte(`{"remaining":10}`),
+			})
+			if err != nil || !applied {
+				t.Fatalf("append %s#%d applied=%v err=%v", entity, i, applied, err)
+			}
+		}
+	}
+
+	// A non-positive cap must be a no-op rather than deleting everything.
+	if pruned, err := store.PruneStateEventsToLimit(ctx, 0); err != nil || pruned != 0 {
+		t.Fatalf("disabled cap pruned=%d err=%v", pruned, err)
+	}
+
+	pruned, err := store.PruneStateEventsToLimit(ctx, 3)
+	if err != nil {
+		t.Fatalf("prune to limit: %v", err)
+	}
+	if pruned != (perEntity-3)*2 {
+		t.Fatalf("pruned %d rows, want %d", pruned, (perEntity-3)*2)
+	}
+
+	for _, entity := range []string{"acc-1", "acc-2"} {
+		events, err := store.ListStateEvents(ctx, "account", entity, 0, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 3 {
+			t.Fatalf("%s kept %d events, want 3", entity, len(events))
+		}
+		// The retained rows must be the newest ones, and the version fence must
+		// still be the highest version ever written.
+		want := uint64(perEntity)
+		if got := events[len(events)-1].StateVersion; got != want {
+			t.Fatalf("%s newest retained version = %d, want %d", entity, got, want)
+		}
+		version, err := store.LatestStateVersion(ctx, "account", entity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if version != want {
+			t.Fatalf("%s version fence = %d, want %d", entity, version, want)
+		}
+	}
+}
+
+// Pruning to a limit must never drop the newest event, because it is the only
+// row that can restore the account baseline and carry the version fence.
+func TestPruneStateEventsToLimitKeepsNewestWhenCapIsOne(t *testing.T) {
+	ctx := context.Background()
+	store := openLifecycleTestStore(t)
+	base := time.Date(2026, 12, 24, 13, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 5; i++ {
+		if _, err := store.AppendStateEvent(ctx, StateEvent{
+			Scope: "account", EntityID: "acc-1", ObservedAt: base.Add(time.Duration(i) * time.Second),
+			Source: "probe", Epoch: 1, EventType: "health", Payload: []byte(`{"ok":true}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := store.PruneStateEventsToLimit(ctx, 1); err != nil {
+		t.Fatalf("prune to limit: %v", err)
+	}
+	newest, err := store.LatestStateEvent(ctx, "account", "acc-1")
+	if err != nil {
+		t.Fatalf("newest event must survive a cap of one: %v", err)
+	}
+	if newest.StateVersion != 5 {
+		t.Fatalf("newest version = %d, want 5", newest.StateVersion)
+	}
+}

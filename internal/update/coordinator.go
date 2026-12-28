@@ -1302,6 +1302,15 @@ func (c *Coordinator) submitOneShot(jobID, currentVersion, targetVersion, source
 		request.MinimumCompatibleVersion = minimumCompatible
 	}
 	applyCtx, applyCancel := context.WithTimeout(ctx, 8*time.Second)
+	if c.Agent == nil {
+		applyCancel()
+		c.Mutate(jobID, func(job *Job) {
+			job.State = "failed"
+			job.Error = "managed updater is disabled"
+		})
+		c.Finish(jobID, "failed", "managed updater is disabled", true)
+		return
+	}
 	response, err := c.Agent.Apply(applyCtx, request)
 	applyCancel()
 	if err != nil {

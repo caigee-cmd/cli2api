@@ -49,21 +49,25 @@ const (
 )
 
 type Config struct {
-	Host                   string
-	Port                   int
-	ProxyAPIKey            string
-	ProxyURL               string
-	MaxRetryAccounts       int
-	QoderHome              string
-	DataDir                string
-	RuntimeDir             string
-	WorkerBasePort         int
-	NodeBinary             string
-	WorkerDaemonPath       string
-	QoderCLIPath           string
-	QoderCNCLIPath         string
-	PlainTemplatePath      string
-	UpdateSocketPath       string
+	Host              string
+	Port              int
+	ProxyAPIKey       string
+	ProxyURL          string
+	MaxRetryAccounts  int
+	QoderHome         string
+	DataDir           string
+	RuntimeDir        string
+	WorkerBasePort    int
+	NodeBinary        string
+	WorkerDaemonPath  string
+	QoderCLIPath      string
+	QoderCNCLIPath    string
+	PlainTemplatePath string
+	UpdateSocketPath  string
+	// ManagedUpdateEnabled gates the host updater agent. When false the app runs
+	// without a managed updater instead of blocking all traffic in maintenance
+	// while it retries an unreachable agent socket.
+	ManagedUpdateEnabled   bool
 	UpdateAgentURL         string
 	UpdateAgentToken       string
 	UpdateGitHubToken      string
@@ -119,6 +123,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	admissionRetryAfter, err := parseDurationEnv("CLI2API_ADMISSION_RETRY_AFTER", os.Getenv("CLI2API_ADMISSION_RETRY_AFTER"), DefaultAdmissionRetryAfter)
+	if err != nil {
+		return Config{}, err
+	}
+	managedUpdateEnabled, err := parseBoolEnv("CLI2API_MANAGED_UPDATE", os.Getenv("CLI2API_MANAGED_UPDATE"), true)
 	if err != nil {
 		return Config{}, err
 	}
@@ -225,6 +233,7 @@ func Load() (Config, error) {
 		UpdateAgentToken:           strings.TrimSpace(os.Getenv("UPDATE_AGENT_TOKEN")),
 		UpdateGitHubToken:          strings.TrimSpace(os.Getenv("UPDATE_GITHUB_TOKEN")),
 		CatalogRefreshInterval:     catalogRefreshInterval(os.Getenv("CLI2API_CATALOG_REFRESH_INTERVAL")),
+		ManagedUpdateEnabled:       managedUpdateEnabled,
 		IdleSelfTestEnabled:        idleSelfTestEnabled,
 		IdleSelfTestIdleAfter:      idleSelfTestIdleAfter,
 		IdleSelfTestInterval:       idleSelfTestInterval,

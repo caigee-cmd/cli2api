@@ -41,7 +41,8 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	}
 	// PrepareChatBody applies invent-omit strips; doChat still rewrites
 	// model/stream for the resolved upstream id.
-	prepared, err := openaicompat.PrepareChatBody(raw, "", true)
+	prepared, err := openaicompat.PrepareChatBodyWithCeiling(raw, "", true,
+		providers.DeclaredOutputCeiling(c.capsFor(accountID, req.Model)))
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -66,7 +67,8 @@ func (c *Client) ChatNonStreamRaw(ctx context.Context, accountID string, raw jso
 	if protocol != translate.UpstreamOpenAI {
 		return nil, providers.ResolvedChat{}, providers.ErrUnsupported
 	}
-	prepared, err := openaicompat.PrepareChatBody(raw, "", false)
+	prepared, err := openaicompat.PrepareChatBodyWithCeiling(raw, "", false,
+		providers.DeclaredOutputCeiling(c.capsFor(accountID, req.Model)))
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}

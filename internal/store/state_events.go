@@ -241,6 +241,38 @@ WHERE old.observed_at < ?
 	return changed, nil
 }
 
+// PruneStateEventsToLimit keeps only the newest keepPerEntity events for each
+// entity. Only the newest event per entity is ever read back (it restores the
+// account baseline at boot), so every older payload is dead weight, and each
+// one carries a full account snapshot dominated by the model catalog. An
+// age-based window alone cannot bound this ledger: a high observation rate
+// outgrows any fixed window. A per-entity cap bounds it by size instead.
+//
+// keepPerEntity <= 0 disables the cap. The newest event per entity is always
+// retained, so the version fence survives.
+func (s *Store) PruneStateEventsToLimit(ctx context.Context, keepPerEntity int) (int64, error) {
+	if keepPerEntity <= 0 {
+		return 0, nil
+	}
+	result, err := s.db.ExecContext(ctx, `
+DELETE FROM state_events
+WHERE id NOT IN (
+  SELECT id FROM (
+    SELECT id, ROW_NUMBER() OVER (
+      PARTITION BY scope, entity_id
+      ORDER BY state_version DESC, id DESC
+    ) AS rank
+    FROM state_events
+  )
+  WHERE rank <= ?
+)`, keepPerEntity)
+	if err != nil {
+		return 0, fmt.Errorf("prune state events to limit: %w", err)
+	}
+	changed, _ := result.RowsAffected()
+	return changed, nil
+}
+
 // PurgeStateEventsBefore is an alias for PruneStateEvents.
 func (s *Store) PurgeStateEventsBefore(ctx context.Context, before time.Time) (int64, error) {
 	return s.PruneStateEvents(ctx, before)

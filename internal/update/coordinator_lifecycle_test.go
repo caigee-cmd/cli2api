@@ -336,3 +336,34 @@ func TestAdoptPreparedDoesNotReplaceMismatchedAgentJob(t *testing.T) {
 		t.Fatalf("mismatched prepared status replaced local job: %+v", got)
 	}
 }
+
+// A deployment without a managed updater must serve traffic. RestoreStatus
+// must not enable maintenance when there is no agent to reconcile with, or the
+// gateway would block every request forever while it retries an unreachable
+// updater socket.
+func TestRestoreStatusWithoutAgentNeverEntersMaintenance(t *testing.T) {
+	coordinator := &Coordinator{}
+	coordinator.RestoreStatus(context.Background())
+	if coordinator.Maintenance.Load() {
+		t.Fatal("maintenance must stay disabled without a managed updater agent")
+	}
+	if coordinator.Running.Load() {
+		t.Fatal("no update job should be running without a managed updater agent")
+	}
+	if coordinator.UpdateProbe.Load() {
+		t.Fatal("update probe must stay disabled without a managed updater agent")
+	}
+}
+
+// An unreachable agent must not be confused with a disabled one: it still
+// reports the daemon as unavailable rather than panicking.
+func TestAgentStatusWithoutAgentReportsUnavailable(t *testing.T) {
+	coordinator := &Coordinator{}
+	status, err := coordinator.agentStatus(context.Background())
+	if err == nil {
+		t.Fatal("expected an error when no agent is configured")
+	}
+	if status.Available {
+		t.Fatal("status must not claim availability without an agent")
+	}
+}

@@ -40,6 +40,20 @@ const (
 	retentionDaysEnv           = "CLI2API_LOG_RETENTION_DAYS"
 	maxLogRowsEnv              = "CLI2API_LOG_MAX_ROWS"
 	totalsRetentionDaysEnv     = "CLI2API_LOG_TOTALS_RETENTION_DAYS"
+	// defaultStateEventRetentionDays bounds the account state-event ledger.
+	// It is deliberately far shorter than the totals window: every row carries a
+	// full account snapshot (~15 KB, dominated by the model catalog), while the
+	// runtime only reads the newest event per entity, which pruning always retains
+	// as the version fence. Reusing the totals window grows the database without
+	// bound because nothing in that ledger is a reconstructible aggregate.
+	defaultStateEventRetentionDays = 3
+	stateEventRetentionDaysEnv     = "CLI2API_STATE_EVENT_RETENTION_DAYS"
+	// defaultStateEventMaxPerEntity bounds the ledger by size rather than
+	// only by age. Only the newest event per entity is read back, so a small
+	// history is enough for diagnosis and the table size stays predictable
+	// however often observations arrive.
+	defaultStateEventMaxPerEntity = 20
+	stateEventMaxPerEntityEnv     = "CLI2API_STATE_EVENT_MAX_PER_ENTITY"
 )
 
 // RetentionDays is how long request logs are kept; 0 or an invalid value falls
@@ -80,6 +94,31 @@ func TotalsRetentionDays() int {
 		return detail
 	}
 	return days
+}
+
+// StateEventRetentionDays is how long account state events are kept; 0 or an
+// invalid value falls back to the default. Pruning always retains the newest
+// event per entity, so a short window never removes a version fence.
+func StateEventRetentionDays() int {
+	if v := strings.TrimSpace(os.Getenv(stateEventRetentionDaysEnv)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultStateEventRetentionDays
+}
+
+// StateEventMaxPerEntity caps how many account state events are retained for
+// each entity; 0 or an invalid value falls back to the default, and 0 disables
+// the cap only when it is explicitly configured. The newest event per entity is
+// always retained.
+func StateEventMaxPerEntity() int {
+	if v := strings.TrimSpace(os.Getenv(stateEventMaxPerEntityEnv)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return defaultStateEventMaxPerEntity
 }
 
 // RequestPersister is the write surface the recorder actually uses.
@@ -1660,11 +1699,24 @@ func (r *RequestRecorder) purgeOnce() {
 	if pruner, ok := r.store.(interface {
 		PruneStateEvents(context.Context, time.Time) (int64, error)
 	}); ok {
-		if pruned, err := pruner.PruneStateEvents(ctx, time.Now().UTC().Add(-time.Duration(TotalsRetentionDays())*24*time.Hour)); err != nil {
+		if pruned, err := pruner.PruneStateEvents(ctx, time.Now().UTC().Add(-time.Duration(StateEventRetentionDays())*24*time.Hour)); err != nil {
 			logf("prune state events: %v", err)
 		} else if pruned > 0 {
 			changed = true
 			logf("pruned %d state events", pruned)
+		}
+	}
+	// The age window alone cannot bound this ledger: every row carries a full
+	// account snapshot and observations arrive continuously, so a busy gateway
+	// outgrows any fixed window. Cap the retained history per entity as well.
+	if pruner, ok := r.store.(interface {
+		PruneStateEventsToLimit(context.Context, int) (int64, error)
+	}); ok {
+		if pruned, err := pruner.PruneStateEventsToLimit(ctx, StateEventMaxPerEntity()); err != nil {
+			logf("prune state events to limit: %v", err)
+		} else if pruned > 0 {
+			changed = true
+			logf("pruned %d state events beyond the per-entity cap", pruned)
 		}
 	}
 	if pruner, ok := r.store.(interface {

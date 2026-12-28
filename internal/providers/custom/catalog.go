@@ -19,6 +19,36 @@ type CatalogEntry struct {
 	ID          string `json:"id"`
 	DisplayName string `json:"display_name"`
 	Object      string `json:"object"`
+
+	// Declared limits. OpenAI-compatible relays spell these differently, so
+	// every common spelling is read and the first positive value wins. A relay
+	// that declares none leaves them at zero, which stays "nothing declared":
+	// the gateway must not invent a window a generic endpoint never published.
+	ContextWindow   int `json:"context_window"`
+	ContextLength   int `json:"context_length"`
+	MaxInputTokens  int `json:"max_input_tokens"`
+	MaxOutputTokens int `json:"max_output_tokens"`
+	MaxTokens       int `json:"max_tokens"`
+}
+
+// declaredCapabilities maps the limits an upstream catalog published onto the
+// capability surface. Nothing is invented: an absent or non-positive field
+// leaves the capability unset so clients see "unknown" rather than a guess.
+func declaredCapabilities(entry CatalogEntry) providers.ModelCapabilities {
+	caps := modelCapabilities()
+	caps.ContextWindow = firstPositive(entry.ContextWindow, entry.ContextLength)
+	caps.MaxOutput = firstPositive(entry.MaxOutputTokens, entry.MaxTokens)
+	caps.PromptMaxTokens = firstPositive(entry.MaxInputTokens)
+	return caps
+}
+
+func firstPositive(values ...int) int {
+	for _, value := range values {
+		if value > 0 {
+			return value
+		}
+	}
+	return 0
 }
 
 type catalogEnvelope struct {
@@ -71,7 +101,7 @@ func ParseCatalogJSON(raw []byte) ([]providers.ModelInfo, error) {
 			NativeModel:  id,
 			PublicModel:  id,
 			DisplayName:  display,
-			Capabilities: modelCapabilities(),
+			Capabilities: declaredCapabilities(entry),
 		})
 	}
 	if len(models) == 0 {
@@ -187,6 +217,30 @@ func (c *Client) rememberModels(accountID string, models []providers.ModelInfo, 
 		c.catalogs = map[string]catalogCache{}
 	}
 	c.catalogs[accountID] = catalogCache{models: cloneModels(models), at: at}
+}
+
+// capsFor returns the cached catalog capabilities for one model id. It reads
+// only what is already cached: chat never blocks on a catalog refresh to learn
+// a ceiling, and a cold or missing entry yields the zero value, which callers
+// read as "nothing declared".
+func (c *Client) capsFor(accountID, model string) providers.ModelCapabilities {
+	key := strings.ToLower(strings.TrimSpace(model))
+	if key == "" {
+		return providers.ModelCapabilities{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.catalogs[accountID]
+	if !ok {
+		return providers.ModelCapabilities{}
+	}
+	for _, info := range entry.models {
+		if strings.ToLower(strings.TrimSpace(info.NativeModel)) == key ||
+			strings.ToLower(strings.TrimSpace(info.PublicModel)) == key {
+			return info.Capabilities
+		}
+	}
+	return providers.ModelCapabilities{}
 }
 
 func cloneModels(in []providers.ModelInfo) []providers.ModelInfo {

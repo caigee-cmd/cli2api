@@ -762,3 +762,53 @@ func TestJSONCompletionToSSEOmitsInventedFinishReason(t *testing.T) {
 		t.Fatalf("pass-through must omit invented finish_reason: %s", text)
 	}
 }
+
+// A custom relay that publishes limits must have them advertised, so a client
+// sizes its context from declared data instead of assuming a huge window.
+func TestParseCatalogReadsDeclaredLimits(t *testing.T) {
+	raw := []byte(`{"data":[
+		{"id":"m-context-window","context_window":200000,"max_input_tokens":150000,"max_output_tokens":32000},
+		{"id":"m-context-length","context_length":128000,"max_tokens":8192},
+		{"id":"m-plain","object":"model"}
+	]}`)
+	models, err := ParseCatalogJSON(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	byID := map[string]providers.ModelInfo{}
+	for _, model := range models {
+		byID[model.NativeModel] = model
+	}
+
+	first := byID["m-context-window"].Capabilities
+	if first.ContextWindow != 200000 || first.PromptMaxTokens != 150000 || first.MaxOutput != 32000 {
+		t.Fatalf("context_window spelling = %+v", first)
+	}
+	second := byID["m-context-length"].Capabilities
+	if second.ContextWindow != 128000 || second.MaxOutput != 8192 {
+		t.Fatalf("context_length spelling = %+v", second)
+	}
+
+	// An endpoint that declares nothing must stay undeclared rather than get a
+	// guessed window.
+	plain := byID["m-plain"].Capabilities
+	if plain.ContextWindow != 0 || plain.MaxOutput != 0 || plain.PromptMaxTokens != 0 {
+		t.Fatalf("undeclared limits must stay zero, got %+v", plain)
+	}
+	if !plain.Tools || !plain.Images {
+		t.Fatalf("generic endpoint capabilities must survive: %+v", plain)
+	}
+}
+
+// A non-positive or malformed declared limit must not become a capability.
+func TestParseCatalogIgnoresNonPositiveLimits(t *testing.T) {
+	raw := []byte(`{"data":[{"id":"m","context_window":0,"max_output_tokens":-5,"max_input_tokens":0}]}`)
+	models, err := ParseCatalogJSON(raw)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	caps := models[0].Capabilities
+	if caps.ContextWindow != 0 || caps.MaxOutput != 0 || caps.PromptMaxTokens != 0 {
+		t.Fatalf("non-positive limits must be dropped, got %+v", caps)
+	}
+}
