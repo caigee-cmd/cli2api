@@ -11,20 +11,42 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/proxy"
+	"github.com/caigee-cmd/cli2api/internal/secrets"
 	_ "modernc.org/sqlite"
 )
 
 type Store struct {
+	// path is the on-disk SQLite path. It is used by the verified secret
+	// migration restore path; :memory: stores leave it empty.
+	path string
+	// db is the single writer pool. Keeping it at one connection serializes
+	// write transactions at database/sql instead of relying on SQLITE_BUSY.
 	db *sql.DB
+	// readDB is a separate query-only pool. Request-log statistics and cost
+	// aggregation can scan for hundreds of milliseconds; sharing the writer
+	// connection made the asynchronous log queue back up and eventually drop
+	// rows. WAL readers can run concurrently with the writer's snapshot.
+	readDB *sql.DB
 	// providerPolicyCache avoids reading the JSON secret on every account
 	// Get/List. Provider clients call Get per upstream request to resolve proxy
 	// settings, so this is a hot read path. Save/delete secret invalidates it.
 	providerPolicy providerPolicyCache
+	// providerPolicySave serializes the read-modify-write in
+	// SaveProviderPolicy so two concurrent console saves for different
+	// provider regions cannot overwrite each other's policy entry.
+	providerPolicySave sync.Mutex
+	// secrets is the optional external master-key ring. A nil ring preserves
+	// the legacy plaintext behavior used by tests and tools that open a store
+	// directly; production startup installs it through OpenStoreWithSecrets.
+	secrets          *secrets.Keyring
+	schemaBackupDir  string
+	lastSchemaBackup sqliteBackupEvidence
 }
 
 // sqliteDSN turns a database path into the driver DSN.
@@ -43,10 +65,41 @@ func sqliteDSN(path string) string {
 		// Already a hand-built DSN; leave it alone rather than corrupting it.
 		return path
 	}
-	return path + "?_foreign_keys=on&_busy_timeout=5000"
+	// foreign_keys / busy_timeout stay on every pooled connection. WAL is the
+	// durable journal for personal deploys (crash recovery + concurrent readers
+	// against MaxOpenConns=1 writers). synchronous=NORMAL pairs with WAL.
+	// cache_size(-8192) ≈ 8 MiB page cache (negative = KiB); temp_store=MEMORY
+	// keeps usage-summary temps off disk. Bounded RSS trade for fewer reads.
+	return path + "?_foreign_keys=on&_busy_timeout=5000&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)"
+}
+
+// sqliteReadConns bounds concurrent console/detail reads. Four connections let
+// slow aggregations overlap request-log writes without creating an unbounded
+// pool on a small personal deployment. Keep-alive reuse also avoids reopening
+// the SQLite file for every detail request.
+const sqliteReadConns = 4
+
+// sqliteReadDSN keeps every read-pool connection query-only while retaining
+// the per-connection busy timeout and page cache. journal_mode/synchronous are
+// owned by the writer DSN and intentionally omitted here so opening a reader
+// cannot try to mutate the database.
+func sqliteReadDSN(path string) string {
+	pragmas := "_foreign_keys=on&_busy_timeout=5000&_pragma=query_only(1)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)"
+	if strings.Contains(path, "?") {
+		return path + "&" + pragmas
+	}
+	return path + "?" + pragmas
 }
 
 func OpenStore(path string) (*Store, error) {
+	return openStore(path, nil)
+}
+
+// openStore opens SQLite with the optional external keyring already installed
+// before schema migrations run. Production startup must pass a non-nil keyring
+// so a legacy database upgrade never writes an unencrypted pre-migration
+// SQLite snapshot into <data>/backups.
+func openStore(path string, keyring *secrets.Keyring) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("sqlite path required")
 	}
@@ -58,23 +111,73 @@ func OpenStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
 	// foreign_keys and busy_timeout are applied per connection from sqliteDSN
 	// at open time; do not rely on a one-shot Exec here, which would only cover
 	// whichever pooled connection it happened to run on.
-	store := &Store{db: db}
-	if err := store.migrate(context.Background()); err != nil {
+	store := &Store{db: db, path: path, secrets: keyring}
+	if err := store.runMigrationsWithBackup(context.Background()); err != nil {
 		db.Close()
 		return nil, err
 	}
+	readDB, err := sql.Open("sqlite", sqliteReadDSN(path))
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open sqlite readers: %w", err)
+	}
+	readDB.SetMaxOpenConns(sqliteReadConns)
+	readDB.SetMaxIdleConns(sqliteReadConns)
+	if err := readDB.PingContext(context.Background()); err != nil {
+		readDB.Close()
+		db.Close()
+		return nil, fmt.Errorf("initialize sqlite readers: %w", err)
+	}
+	store.readDB = readDB
 	_ = os.Chmod(path, 0o600)
 	return store, nil
 }
 
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	forgetResponseStateConfig(s)
+	var errs []error
+	if s.readDB != nil && s.readDB != s.db {
+		if err := s.readDB.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close sqlite readers: %w", err))
+		}
+	}
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close sqlite writer: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// sqliteFreelistReclaimPages is the freelist threshold before VACUUM. Below
+// this, the rewrite cost outweighs reclaim (512 pages ≈ 2MiB at 4KiB pages).
+const sqliteFreelistReclaimPages = 512
+
+// ReclaimSQLiteFreelist runs VACUUM when freelist_count is high enough to be
+// worth the exclusive lock. The write pool has one connection, but query-only
+// readers may still hold a snapshot; busy_timeout bounds that wait. Callers
+// invoke it from the hourly purge path only after rows were actually removed.
+func (s *Store) ReclaimSQLiteFreelist(ctx context.Context) (reclaimed bool, freelist int, err error) {
+	if s == nil || s.db == nil {
+		return false, 0, fmt.Errorf("sqlite store unavailable")
+	}
+	if err := s.db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freelist); err != nil {
+		return false, 0, fmt.Errorf("pragma freelist_count: %w", err)
+	}
+	if freelist < sqliteFreelistReclaimPages {
+		return false, freelist, nil
+	}
+	if _, err := s.db.ExecContext(ctx, `VACUUM`); err != nil {
+		return false, freelist, fmt.Errorf("vacuum: %w", err)
+	}
+	return true, freelist, nil
 }
 
 // DB exposes the SQLite handle for tests that close or reopen the same file
@@ -86,18 +189,31 @@ func (s *Store) DB() *sql.DB {
 	return s.db
 }
 
+// readHandle returns the query-only pool, falling back to the writer for tests
+// or replacement handles that were opened before read/write separation existed.
+func (s *Store) readHandle() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
 // ReplaceDB swaps the SQLite handle. Persist-failure tests close the original
-// connection and reopen the same file while Manager is still running.
+// connection and reopen the same file while Manager is still running. The
+// replacement has no separate reader pool, so readHandle falls back to it.
 func (s *Store) ReplaceDB(db *sql.DB) {
 	if s == nil {
 		return
 	}
+	if s.readDB != nil && s.readDB != s.db {
+		_ = s.readDB.Close()
+	}
+	s.readDB = nil
 	s.db = db
 	s.invalidateProviderPolicyCache()
-}
-
-func (s *Store) migrate(ctx context.Context) error {
-	return s.runMigrations(ctx)
 }
 
 func validateAccountProxy(providerID, region, raw string) error {
@@ -123,10 +239,8 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 		// proxy from the policy without writing that fallback back.
 		input.CreditFloor = nil
 		input.PercentFloor = nil
-		input.DropSystemPrompt = nil
 		input.CheckinTime = ""
 		input.WorkBuddyCheckinTime = ""
-		input.ModelAliases = nil
 		input.EnabledModels = nil
 		input.SetModelRouting = false
 	}
@@ -142,7 +256,6 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 	maxInFlight := accounts.DefaultMaxInFlightValue(input.MaxInFlight)
 	priority := accounts.DefaultPriorityValue(input.Priority)
 	now := time.Now().UTC()
-	dropSystemPrompt := accounts.DefaultDropSystemPrompt(descriptor.ID, input.DropSystemPrompt)
 	autoCheckin := accounts.DefaultWorkBuddyAutoCheckin(input.WorkBuddyAutoCheckin)
 	checkinTime, err := s.resolveWorkBuddyCheckinTime(ctx, input.WorkBuddyCheckinTime)
 	if err != nil {
@@ -162,6 +275,14 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 	if err := accounts.ValidateCheckinSettings(descriptor.ID, region.ID, genericAutoCheckin, override); err != nil {
 		return accounts.Account{}, err
 	}
+	schedule, err := accounts.NormalizeAvailabilitySchedule(accounts.AvailabilitySchedule{
+		Start: input.AvailableStart, End: input.AvailableEnd,
+		Timezone: input.AvailableTimezone, Days: input.AvailableDays,
+	})
+	if err != nil {
+		return accounts.Account{}, err
+	}
+	availableStart, availableEnd := schedule.Start, schedule.End
 	if descriptor.ID == "workbuddy" {
 		autoCheckin = genericAutoCheckin
 		if override != "" {
@@ -183,8 +304,11 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 		Priority:             priority,
 		CreditFloor:          input.CreditFloor,
 		PercentFloor:         input.PercentFloor,
-		DropSystemPrompt:     dropSystemPrompt,
 		NoCooldown:           input.NoCooldown != nil && *input.NoCooldown,
+		AvailableStart:       availableStart,
+		AvailableEnd:         availableEnd,
+		AvailableTimezone:    schedule.Timezone,
+		AvailableDays:        schedule.Days,
 		WorkBuddyAutoCheckin: autoCheckin,
 		WorkBuddyCheckinTime: checkinTime,
 		AutoCheckin:          genericAutoCheckin,
@@ -199,13 +323,15 @@ func (s *Store) Create(ctx context.Context, input accounts.CreateAccount) (accou
 	_, err = s.db.ExecContext(ctx, `
 	INSERT INTO accounts (
 	  id, name, provider, provider_region, auth_type, enabled, max_inflight, priority, credit_floor, percent_floor, drop_system_prompt,
-	  workbuddy_auto_checkin, workbuddy_checkin_time, proxy_url, status, created_at, updated_at, auto_checkin, checkin_time, checkin_auto_time, no_cooldown
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	  workbuddy_auto_checkin, workbuddy_checkin_time, proxy_url, status, created_at, updated_at, auto_checkin, checkin_time, checkin_auto_time, no_cooldown,
+	  available_start, available_end, available_timezone, available_days
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		account.ID, account.Name, account.Provider, account.ProviderRegion, account.AuthType,
-		account.Enabled, account.MaxInFlight, account.Priority, account.CreditFloor, account.PercentFloor, account.DropSystemPrompt,
+		account.Enabled, account.MaxInFlight, account.Priority, account.CreditFloor, account.PercentFloor, 0,
 		account.WorkBuddyAutoCheckin, account.WorkBuddyCheckinTime, account.ProxyURL, account.Status,
 		formatTime(account.CreatedAt), formatTime(account.UpdatedAt),
 		account.AutoCheckin, account.CheckinTime, account.CheckinAutoTime, account.NoCooldown,
+		account.AvailableStart, account.AvailableEnd, account.AvailableTimezone, account.AvailableDays,
 	)
 	if err != nil {
 		return accounts.Account{}, fmt.Errorf("create account: %w", err)
@@ -244,7 +370,8 @@ func (s *Store) getRaw(ctx context.Context, id string) (accounts.Account, error)
 	SELECT id, name, provider, provider_region, remote_uid, auth_type, enabled, max_inflight, priority, credit_floor, percent_floor,
 	       drop_system_prompt, workbuddy_auto_checkin, workbuddy_checkin_time, proxy_url, last_checkin_at, last_checkin_msg, last_checkin_status,
 	       last_checkin_source, last_checkin_synced_at, checkin_auto_time,
-	       status, last_error, last_error_kind, cooldown_until, quota_json, created_at, updated_at, auto_checkin, checkin_time, no_cooldown
+	       status, last_error, last_error_kind, cooldown_until, quota_json, created_at, updated_at, auto_checkin, checkin_time, no_cooldown,
+	       available_start, available_end, available_timezone, available_days
 	FROM accounts WHERE id = ?`, strings.TrimSpace(id))
 	account, err := scanAccount(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -267,13 +394,15 @@ func scanAccount(row rowScanner) (accounts.Account, error) {
 	var account accounts.Account
 	var cooldown, quotaJSON, created, updated sql.NullString
 	var creditFloor, percentFloor sql.NullFloat64
+	var dropSystemPrompt int
 	err := row.Scan(
 		&account.ID, &account.Name, &account.Provider, &account.ProviderRegion, &account.RemoteUID,
 		&account.AuthType, &account.Enabled, &account.MaxInFlight, &account.Priority, &creditFloor, &percentFloor,
-		&account.DropSystemPrompt, &account.WorkBuddyAutoCheckin, &account.WorkBuddyCheckinTime, &account.ProxyURL, &account.LastCheckinAt, &account.LastCheckinMsg, &account.LastCheckinStatus,
+		&dropSystemPrompt, &account.WorkBuddyAutoCheckin, &account.WorkBuddyCheckinTime, &account.ProxyURL, &account.LastCheckinAt, &account.LastCheckinMsg, &account.LastCheckinStatus,
 		&account.LastCheckinSource, &account.LastCheckinSyncedAt, &account.CheckinAutoTime,
 		&account.Status, &account.LastError, &account.LastErrorKind, &cooldown, &quotaJSON, &created, &updated,
 		&account.AutoCheckin, &account.CheckinTime, &account.NoCooldown,
+		&account.AvailableStart, &account.AvailableEnd, &account.AvailableTimezone, &account.AvailableDays,
 	)
 	if err != nil {
 		return accounts.Account{}, err
@@ -335,6 +464,41 @@ func parseTime(value string) time.Time {
 	return parsed
 }
 
+// CountAccounts returns how many account rows exist without loading credentials
+// or quota JSON. Overview summary and similar hot console paths use it instead
+// of List when they only need a headcount.
+func (s *Store) CountAccounts(ctx context.Context) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM accounts`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count accounts: %w", err)
+	}
+	return n, nil
+}
+
+// ListLiveMeta returns the thin account rows /api/live needs. It skips
+// quota_json, credentials, provider policies, and routing tables.
+func (s *Store) ListLiveMeta(ctx context.Context) ([]accounts.LiveAccountMeta, error) {
+	rows, err := s.db.QueryContext(ctx, `
+	SELECT id, name, provider, enabled, max_inflight
+	FROM accounts ORDER BY created_at, id`)
+	if err != nil {
+		return nil, fmt.Errorf("list live account meta: %w", err)
+	}
+	defer rows.Close()
+	out := make([]accounts.LiveAccountMeta, 0, 32)
+	for rows.Next() {
+		var meta accounts.LiveAccountMeta
+		if err := rows.Scan(&meta.ID, &meta.Name, &meta.Provider, &meta.Enabled, &meta.MaxInFlight); err != nil {
+			return nil, fmt.Errorf("scan live account meta: %w", err)
+		}
+		out = append(out, meta)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list live account meta: %w", err)
+	}
+	return out, nil
+}
+
 func (s *Store) List(ctx context.Context) ([]accounts.Account, error) {
 	raw, err := s.ListRaw(ctx)
 	if err != nil {
@@ -358,7 +522,8 @@ func (s *Store) ListRaw(ctx context.Context) ([]accounts.Account, error) {
 	SELECT id, name, provider, provider_region, remote_uid, auth_type, enabled, max_inflight, priority, credit_floor, percent_floor,
 	       drop_system_prompt, workbuddy_auto_checkin, workbuddy_checkin_time, proxy_url, last_checkin_at, last_checkin_msg, last_checkin_status,
 	       last_checkin_source, last_checkin_synced_at, checkin_auto_time,
-	       status, last_error, last_error_kind, cooldown_until, quota_json, created_at, updated_at, auto_checkin, checkin_time, no_cooldown
+	       status, last_error, last_error_kind, cooldown_until, quota_json, created_at, updated_at, auto_checkin, checkin_time, no_cooldown,
+	       available_start, available_end, available_timezone, available_days
 	FROM accounts ORDER BY created_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list accounts: %w", err)
@@ -426,11 +591,34 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 	} else if input.SetPercentFloor {
 		account.PercentFloor = nil
 	}
-	if input.DropSystemPrompt != nil {
-		account.DropSystemPrompt = *input.DropSystemPrompt
-	}
 	if input.NoCooldown != nil {
 		account.NoCooldown = *input.NoCooldown
+	}
+	if input.SetAvailableWindow {
+		sched := accounts.AvailabilitySchedule{
+			Start: account.AvailableStart, End: account.AvailableEnd,
+			Timezone: account.AvailableTimezone, Days: account.AvailableDays,
+		}
+		if input.AvailableStart != nil {
+			sched.Start = *input.AvailableStart
+		}
+		if input.AvailableEnd != nil {
+			sched.End = *input.AvailableEnd
+		}
+		if input.AvailableTimezone != nil {
+			sched.Timezone = *input.AvailableTimezone
+		}
+		if input.AvailableDays != nil {
+			sched.Days = *input.AvailableDays
+		}
+		sched, err = accounts.NormalizeAvailabilitySchedule(sched)
+		if err != nil {
+			return err
+		}
+		account.AvailableStart = sched.Start
+		account.AvailableEnd = sched.End
+		account.AvailableTimezone = sched.Timezone
+		account.AvailableDays = sched.Days
 	}
 	if input.WorkBuddyAutoCheckin != nil {
 		account.WorkBuddyAutoCheckin = *input.WorkBuddyAutoCheckin
@@ -470,12 +658,7 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 		}
 	}
 	if input.SetModelRouting {
-		aliases, enabled, err := accounts.NormalizeAccountRouting(input.ModelAliases, input.EnabledModels)
-		if err != nil {
-			return err
-		}
-		account.ModelAliases = aliases
-		account.EnabledModels = enabled
+		account.EnabledModels = accounts.NormalizeEnabledModels(input.EnabledModels)
 	}
 	if input.ProxyURL != nil {
 		proxyURL := proxy.Preserve(account.ProxyURL, *input.ProxyURL)
@@ -490,15 +673,19 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 		// Leave provider-owned columns inert, except proxy_url. That column is
 		// the account override; an empty value inherits the policy at read time.
 		result, err = s.db.ExecContext(ctx, `
-	UPDATE accounts SET name = ?, enabled = ?, max_inflight = ?, priority = ?, workbuddy_auto_checkin = ?, proxy_url = ?, updated_at = ?, auto_checkin = ?, no_cooldown = ?
+	UPDATE accounts SET name = ?, enabled = ?, max_inflight = ?, priority = ?, workbuddy_auto_checkin = ?, proxy_url = ?, updated_at = ?, auto_checkin = ?, no_cooldown = ?,
+	                    available_start = ?, available_end = ?, available_timezone = ?, available_days = ?
 	WHERE id = ?`, account.Name, account.Enabled, account.MaxInFlight, account.Priority,
-			account.WorkBuddyAutoCheckin, account.ProxyURL, formatTime(account.UpdatedAt), account.AutoCheckin, account.NoCooldown, account.ID)
+			account.WorkBuddyAutoCheckin, account.ProxyURL, formatTime(account.UpdatedAt), account.AutoCheckin, account.NoCooldown,
+			account.AvailableStart, account.AvailableEnd, account.AvailableTimezone, account.AvailableDays, account.ID)
 	} else {
 		result, err = s.db.ExecContext(ctx, `
 	UPDATE accounts SET name = ?, enabled = ?, max_inflight = ?, priority = ?, credit_floor = ?, percent_floor = ?, drop_system_prompt = ?,
-	                    workbuddy_auto_checkin = ?, workbuddy_checkin_time = ?, proxy_url = ?, updated_at = ?, auto_checkin = ?, checkin_time = ?, no_cooldown = ?
-	WHERE id = ?`, account.Name, account.Enabled, account.MaxInFlight, account.Priority, account.CreditFloor, account.PercentFloor, account.DropSystemPrompt,
-			account.WorkBuddyAutoCheckin, account.WorkBuddyCheckinTime, account.ProxyURL, formatTime(account.UpdatedAt), account.AutoCheckin, account.CheckinTime, account.NoCooldown, account.ID)
+	                    workbuddy_auto_checkin = ?, workbuddy_checkin_time = ?, proxy_url = ?, updated_at = ?, auto_checkin = ?, checkin_time = ?, no_cooldown = ?,
+	                    available_start = ?, available_end = ?, available_timezone = ?, available_days = ?
+	WHERE id = ?`, account.Name, account.Enabled, account.MaxInFlight, account.Priority, account.CreditFloor, account.PercentFloor, 0,
+			account.WorkBuddyAutoCheckin, account.WorkBuddyCheckinTime, account.ProxyURL, formatTime(account.UpdatedAt), account.AutoCheckin, account.CheckinTime, account.NoCooldown,
+			account.AvailableStart, account.AvailableEnd, account.AvailableTimezone, account.AvailableDays, account.ID)
 	}
 	if err != nil {
 		return fmt.Errorf("update account: %w", err)
@@ -508,7 +695,7 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 		return accounts.ErrAccountNotFound
 	}
 	if input.SetModelRouting {
-		if err := s.saveAccountRouting(ctx, account.ID, account.ModelAliases, account.EnabledModels); err != nil {
+		if err := s.saveAccountRouting(ctx, account.ID, account.EnabledModels); err != nil {
 			return err
 		}
 	}
@@ -518,25 +705,6 @@ func (s *Store) Update(ctx context.Context, id string, input accounts.UpdateAcco
 func (s *Store) loadAccountRouting(ctx context.Context, account *accounts.Account) error {
 	if account == nil || account.ID == "" {
 		return nil
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT alias, model_id FROM account_model_aliases WHERE account_id = ?`, account.ID)
-	if err != nil {
-		return fmt.Errorf("load model aliases: %w", err)
-	}
-	defer rows.Close()
-	aliases := map[string]string{}
-	for rows.Next() {
-		var alias, modelID string
-		if err := rows.Scan(&alias, &modelID); err != nil {
-			return fmt.Errorf("scan model alias: %w", err)
-		}
-		aliases[alias] = modelID
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(aliases) > 0 {
-		account.ModelAliases = aliases
 	}
 	modelRows, err := s.db.QueryContext(ctx, `SELECT model_id FROM account_enabled_models WHERE account_id = ? ORDER BY model_id`, account.ID)
 	if err != nil {
@@ -560,30 +728,67 @@ func (s *Store) loadAccountRouting(ctx context.Context, account *accounts.Accoun
 }
 
 func (s *Store) loadAccountRoutingList(ctx context.Context, list []accounts.Account) error {
+	if len(list) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(list))
 	for i := range list {
-		if err := s.loadAccountRouting(ctx, &list[i]); err != nil {
+		if list[i].ID != "" {
+			ids = append(ids, list[i].ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	// One chunked query instead of one SELECT per account: the account list is
+	// reloaded on Manager start, /api/accounts and every provider-settings read.
+	enabled := make(map[string][]string, len(ids))
+	const chunk = 400
+	for start := 0; start < len(ids); start += chunk {
+		end := start + chunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		args := make([]any, 0, end-start)
+		for _, id := range ids[start:end] {
+			args = append(args, id)
+		}
+		query := `SELECT account_id, model_id FROM account_enabled_models WHERE account_id IN (?` +
+			strings.Repeat(",?", end-start-1) + `) ORDER BY account_id, model_id`
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("load enabled models: %w", err)
+		}
+		for rows.Next() {
+			var accountID, modelID string
+			if err := rows.Scan(&accountID, &modelID); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan enabled model: %w", err)
+			}
+			enabled[accountID] = append(enabled[accountID], modelID)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
 			return err
 		}
+		rows.Close()
+	}
+	for i := range list {
+		models := enabled[list[i].ID]
+		list[i].EnabledModels = models
+		list[i].ModelsRestricted = len(models) > 0
 	}
 	return nil
 }
 
-func (s *Store) saveAccountRouting(ctx context.Context, accountID string, aliases map[string]string, enabled []string) error {
+func (s *Store) saveAccountRouting(ctx context.Context, accountID string, enabled []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM account_model_aliases WHERE account_id = ?`, accountID); err != nil {
-		return fmt.Errorf("clear model aliases: %w", err)
-	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM account_enabled_models WHERE account_id = ?`, accountID); err != nil {
 		return fmt.Errorf("clear enabled models: %w", err)
-	}
-	for alias, modelID := range aliases {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO account_model_aliases (account_id, alias, model_id) VALUES (?, ?, ?)`, accountID, alias, modelID); err != nil {
-			return fmt.Errorf("save model alias: %w", err)
-		}
 	}
 	for _, modelID := range enabled {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO account_enabled_models (account_id, model_id) VALUES (?, ?)`, accountID, modelID); err != nil {
@@ -781,7 +986,11 @@ func (s *Store) GetSecret(ctx context.Context, name string) (string, bool, error
 	if err != nil {
 		return "", false, fmt.Errorf("get secret: %w", err)
 	}
-	return value, true, nil
+	plaintext, err := s.openSecretString(appSecretPurpose(name), value)
+	if err != nil {
+		return "", false, fmt.Errorf("decrypt secret %q: %w", name, err)
+	}
+	return plaintext, true, nil
 }
 
 func (s *Store) SetSecret(ctx context.Context, name, value string) error {
@@ -793,11 +1002,15 @@ func (s *Store) SetSecret(ctx context.Context, name, value string) error {
 	if value == "" {
 		return fmt.Errorf("secret value required")
 	}
+	sealed, err := s.sealSecretString(appSecretPurpose(name), value)
+	if err != nil {
+		return fmt.Errorf("encrypt secret %q: %w", name, err)
+	}
 	now := formatTime(time.Now().UTC())
-	_, err := s.db.ExecContext(ctx, `
+	_, err = s.db.ExecContext(ctx, `
 INSERT INTO app_secrets (name, value, created_at, updated_at) VALUES (?, ?, ?, ?)
 ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
-		name, value, now, now)
+		name, sealed, now, now)
 	if err != nil {
 		return fmt.Errorf("save secret: %w", err)
 	}
@@ -817,11 +1030,15 @@ func (s *Store) SetSecretOrEmpty(ctx context.Context, name, value string) error 
 	if name == "" {
 		return fmt.Errorf("secret name required")
 	}
+	sealed, err := s.sealSecretString(appSecretPurpose(name), value)
+	if err != nil {
+		return fmt.Errorf("encrypt secret %q: %w", name, err)
+	}
 	now := formatTime(time.Now().UTC())
-	_, err := s.db.ExecContext(ctx, `
+	_, err = s.db.ExecContext(ctx, `
 INSERT INTO app_secrets (name, value, created_at, updated_at) VALUES (?, ?, ?, ?)
 ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
-		name, value, now, now)
+		name, sealed, now, now)
 	if err != nil {
 		return fmt.Errorf("save secret: %w", err)
 	}
@@ -849,6 +1066,10 @@ func (s *Store) SaveCredential(ctx context.Context, accountID, authType string, 
 	if len(credential.UserBlob) == 0 || strings.TrimSpace(credential.MachineID) == "" {
 		return fmt.Errorf("native credential requires user blob and machine id")
 	}
+	sealedBlob, err := s.sealSecretBytes(accountCredentialPurpose(accountID), credential.UserBlob)
+	if err != nil {
+		return fmt.Errorf("encrypt credential for %q: %w", accountID, err)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -859,7 +1080,7 @@ func (s *Store) SaveCredential(ctx context.Context, accountID, authType string, 
 INSERT INTO account_credentials (account_id, user_blob, machine_id, updated_at)
 VALUES (?, ?, ?, ?)
 ON CONFLICT(account_id) DO UPDATE SET user_blob=excluded.user_blob, machine_id=excluded.machine_id, updated_at=excluded.updated_at`,
-		accountID, credential.UserBlob, strings.TrimSpace(credential.MachineID), now); err != nil {
+		accountID, sealedBlob, strings.TrimSpace(credential.MachineID), now); err != nil {
 		return fmt.Errorf("save credential: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE accounts SET auth_type = ?, updated_at = ? WHERE id = ?`, authType, now, accountID); err != nil {
@@ -870,15 +1091,21 @@ ON CONFLICT(account_id) DO UPDATE SET user_blob=excluded.user_blob, machine_id=e
 
 func (s *Store) LoadCredential(ctx context.Context, accountID string) (accounts.NativeCredential, error) {
 	var credential accounts.NativeCredential
+	var sealedBlob []byte
 	err := s.db.QueryRowContext(ctx, `
 SELECT user_blob, machine_id FROM account_credentials WHERE account_id = ?`, accountID).
-		Scan(&credential.UserBlob, &credential.MachineID)
+		Scan(&sealedBlob, &credential.MachineID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return accounts.NativeCredential{}, accounts.ErrAccountNotFound
 	}
 	if err != nil {
 		return accounts.NativeCredential{}, fmt.Errorf("load credential: %w", err)
 	}
+	plaintext, err := s.openSecretBytes(accountCredentialPurpose(accountID), sealedBlob)
+	if err != nil {
+		return accounts.NativeCredential{}, fmt.Errorf("decrypt credential for %q: %w", accountID, err)
+	}
+	credential.UserBlob = plaintext
 	return credential, nil
 }
 
@@ -893,12 +1120,16 @@ func (s *Store) SaveCredentialPayload(ctx context.Context, accountID, format str
 	if err := providers.ValidateCredentialFormat(account.Provider, format); err != nil {
 		return err
 	}
+	sealedPayload, err := s.sealSecretBytes(credentialPayloadPurpose(accountID, format), payload)
+	if err != nil {
+		return fmt.Errorf("encrypt credential payload for %q: %w", accountID, err)
+	}
 	now := formatTime(time.Now().UTC())
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO account_credential_payloads (account_id, format, payload, updated_at)
 VALUES (?, ?, ?, ?)
-ON CONFLICT(account_id) DO UPDATE SET format=excluded.format, payload=excluded.payload, updated_at=excluded.updated_at`,
-		accountID, format, payload, now)
+ON CONFLICT(account_id, format) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at`,
+		accountID, format, sealedPayload, now)
 	if err != nil {
 		return fmt.Errorf("save credential payload: %w", err)
 	}
@@ -923,19 +1154,60 @@ func (s *Store) SetCredentialAuthType(ctx context.Context, accountID, authType s
 	return nil
 }
 
+// LoadCredentialPayload returns the account's current credential payload.
+// The schema permits one payload per format, but this compatibility interface
+// has no format selector. Callers therefore receive the most recently updated
+// row, with format as a deterministic tie-breaker. A future caller that needs
+// to address a non-current format directly should use a format-specific loader.
 func (s *Store) LoadCredentialPayload(ctx context.Context, accountID string) (string, []byte, error) {
 	var format string
-	var payload []byte
+	var sealedPayload []byte
 	err := s.db.QueryRowContext(ctx, `
-SELECT format, payload FROM account_credential_payloads WHERE account_id = ?`, accountID).
-		Scan(&format, &payload)
+SELECT format, payload FROM account_credential_payloads
+WHERE account_id = ?
+ORDER BY updated_at DESC, format ASC
+LIMIT 1`, accountID).
+		Scan(&format, &sealedPayload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil, accounts.ErrAccountNotFound
 	}
 	if err != nil {
 		return "", nil, fmt.Errorf("load credential payload: %w", err)
 	}
+	payload, err := s.openSecretBytes(credentialPayloadPurpose(accountID, format), sealedPayload)
+	if err != nil {
+		return "", nil, fmt.Errorf("decrypt credential payload for %q: %w", accountID, err)
+	}
 	return format, payload, nil
+}
+
+// SealAPIKeySecret encrypts a console API-key secret with the store's
+// external keyring under the dedicated API-key purpose. A store opened without
+// a keyring keeps the legacy plaintext behavior for tests and tools; production
+// startup uses OpenStoreWithSecrets so this method never persists plaintext.
+func (s *Store) SealAPIKeySecret(plaintext string) (string, error) {
+	if s == nil {
+		return "", fmt.Errorf("sqlite store unavailable")
+	}
+	sealed, err := s.sealSecretString(secretPurposeAPIKey, plaintext)
+	if err != nil {
+		return "", fmt.Errorf("seal API key secret: %w", err)
+	}
+	return sealed, nil
+}
+
+// OpenAPIKeySecret decrypts a console API-key secret sealed by
+// SealAPIKeySecret. With a configured keyring it fails closed on plaintext,
+// corrupt ciphertext, or a key that does not match the envelope.
+func (s *Store) OpenAPIKeySecret(ciphertext string) (string, error) {
+	if s == nil {
+		return "", fmt.Errorf("sqlite store unavailable")
+	}
+	plaintext, err := s.openSecretString(secretPurposeAPIKey, ciphertext)
+	if err != nil {
+		return "", fmt.Errorf("open API key secret: %w", err)
+	}
+	return plaintext, nil
 }
 
 func (s *Store) SaveQuota(ctx context.Context, id string, quota *accounts.QuotaSnapshot) error {
@@ -1016,25 +1288,73 @@ func newCheckinRecordID() string {
 	return "checkin_" + hex.EncodeToString(raw)
 }
 
+// RecordCheckin keeps the legacy signature. It only writes last_checkin_at for
+// confirmed success (the historical callers' contract); every other status is
+// stored as a claim attempt without fabricating a claim timestamp.
 func (s *Store) RecordCheckin(ctx context.Context, id, status, msg string, at time.Time) error {
-	if at.IsZero() {
-		at = time.Now().UTC()
-	}
-	accountID := strings.TrimSpace(id)
 	status = strings.TrimSpace(status)
 	if status == "" {
 		status = "success"
 	}
-	message := strings.TrimSpace(msg)
+	return s.RecordCheckinWithContract(ctx, id, accounts.CheckinContractRecord{
+		Status:            status,
+		Message:           msg,
+		At:                at,
+		CanWriteClaimTime: status == "success",
+	})
+}
+
+// RecordCheckinWithContract persists one check-in claim with provider-neutral
+// contract evidence. Only a verified success/already contract with
+// CanWriteClaimTime() updates accounts.last_checkin_at; error, pending,
+// pending_verification and status-only observations never move claim time.
+func (s *Store) RecordCheckinWithContract(ctx context.Context, id string, record accounts.CheckinContractRecord) error {
+	if record.At.IsZero() {
+		record.At = time.Now().UTC()
+	} else {
+		record.At = record.At.UTC()
+	}
+	accountID := strings.TrimSpace(id)
+	status := strings.TrimSpace(record.Status)
+	if status == "" {
+		status = "error"
+		record.FailureReason = func() string {
+			if s := strings.TrimSpace(record.FailureReason); s != "" {
+				return s
+			}
+			return "missing checkin status"
+		}()
+	}
+	message := strings.TrimSpace(record.Message)
+	source := strings.TrimSpace(record.Source)
+	if source == "" {
+		source = "local"
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin record checkin: %w", err)
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `
-UPDATE accounts SET last_checkin_at = ?, last_checkin_msg = ?, last_checkin_status = ?,
-       last_checkin_source = 'local', last_checkin_synced_at = ?, updated_at = ?
-WHERE id = ?`, formatTime(at), message, status, formatTime(at), formatTime(time.Now().UTC()), accountID)
+	now := formatTime(time.Now().UTC())
+	claimTime := ""
+	if record.CanWriteClaimTime {
+		if strings.TrimSpace(record.VerifiedAt) != "" {
+			claimTime = strings.TrimSpace(record.VerifiedAt)
+		} else {
+			claimTime = formatTime(record.At)
+		}
+	}
+	query := `
+UPDATE accounts SET last_checkin_msg = ?, last_checkin_status = ?,
+       last_checkin_source = ?, last_checkin_synced_at = ?, updated_at = ?`
+	args := []any{message, status, source, now, now}
+	if claimTime != "" {
+		query += `, last_checkin_at = ?`
+		args = append(args, claimTime)
+	}
+	query += ` WHERE id = ?`
+	args = append(args, accountID)
+	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("record checkin: %w", err)
 	}
@@ -1043,8 +1363,12 @@ WHERE id = ?`, formatTime(at), message, status, formatTime(at), formatTime(time.
 		return accounts.ErrAccountNotFound
 	}
 	if _, err := tx.ExecContext(ctx, `
-INSERT INTO checkin_records (id, account_id, status, message, created_at) VALUES (?, ?, ?, ?, ?)`,
-		newCheckinRecordID(), accountID, status, message, formatTime(at)); err != nil {
+INSERT INTO checkin_records (
+  id, account_id, status, message, created_at, provider_request_id, reward, verified_at, failure_reason
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		newCheckinRecordID(), accountID, status, message, formatTime(record.At),
+		strings.TrimSpace(record.ProviderRequestID), nullableFloat(record.Reward),
+		strings.TrimSpace(record.VerifiedAt), strings.TrimSpace(record.FailureReason)); err != nil {
 		return fmt.Errorf("insert checkin record: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -1111,7 +1435,7 @@ func (s *Store) ListCheckinRecords(ctx context.Context, accountID string, limit 
 		limit = 50
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, account_id, status, message, created_at
+SELECT id, account_id, status, message, created_at, provider_request_id, reward, verified_at, failure_reason
 FROM checkin_records WHERE account_id = ?
 ORDER BY created_at DESC, id DESC LIMIT ?`, strings.TrimSpace(accountID), limit)
 	if err != nil {
@@ -1122,10 +1446,16 @@ ORDER BY created_at DESC, id DESC LIMIT ?`, strings.TrimSpace(accountID), limit)
 	for rows.Next() {
 		var record accounts.CheckinRecord
 		var created string
-		if err := rows.Scan(&record.ID, &record.AccountID, &record.Status, &record.Message, &created); err != nil {
+		var reward sql.NullFloat64
+		if err := rows.Scan(&record.ID, &record.AccountID, &record.Status, &record.Message, &created,
+			&record.ProviderRequestID, &reward, &record.VerifiedAt, &record.FailureReason); err != nil {
 			return nil, fmt.Errorf("scan checkin record: %w", err)
 		}
 		record.CreatedAt = parseTime(created)
+		if reward.Valid {
+			value := reward.Float64
+			record.Reward = &value
+		}
 		records = append(records, record)
 	}
 	return records, rows.Err()
@@ -1162,17 +1492,18 @@ func (s *Store) SaveCooldowns(ctx context.Context, accountID string, rows []acco
 		if row.DownUntil.IsZero() || !now.Before(row.DownUntil) {
 			continue
 		}
+		source := accounts.NormalizeCooldownSource(row.Source)
 		if _, err := tx.ExecContext(ctx, `
-INSERT INTO account_cooldowns (account_id, model, down_until, backoff_level, kind, message, model_kind, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(account_id, model) DO UPDATE SET
+INSERT INTO account_cooldowns (account_id, model, source, down_until, backoff_level, kind, message, model_kind, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(account_id, model, source) DO UPDATE SET
   down_until = excluded.down_until,
   backoff_level = excluded.backoff_level,
   kind = excluded.kind,
   message = excluded.message,
   model_kind = excluded.model_kind,
   updated_at = excluded.updated_at`,
-			accountID, canonicalCooldownModel(row.Model), formatTime(row.DownUntil), clampBackoffLevel(row.BackoffLevel),
+			accountID, canonicalCooldownModel(row.Model), source, formatTime(row.DownUntil), clampBackoffLevel(row.BackoffLevel),
 			row.Kind, row.Message, row.ModelKind, formatTime(now)); err != nil {
 			return fmt.Errorf("save cooldown: %w", err)
 		}
@@ -1193,8 +1524,8 @@ func (s *Store) LoadCooldowns(ctx context.Context) ([]accounts.CooldownRow, erro
 		return nil, fmt.Errorf("prune expired cooldowns: %w", err)
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT account_id, model, down_until, backoff_level, kind, message, model_kind
-FROM account_cooldowns WHERE down_until > ? ORDER BY account_id, model`, now)
+SELECT account_id, model, source, down_until, backoff_level, kind, message, model_kind
+FROM account_cooldowns WHERE down_until > ? ORDER BY account_id, model, source`, now)
 	if err != nil {
 		return nil, fmt.Errorf("load cooldowns: %w", err)
 	}
@@ -1202,12 +1533,13 @@ FROM account_cooldowns WHERE down_until > ? ORDER BY account_id, model`, now)
 	var out []accounts.CooldownRow
 	for rows.Next() {
 		var row accounts.CooldownRow
-		var until, model string
-		if err := rows.Scan(&row.AccountID, &model, &until, &row.BackoffLevel, &row.Kind, &row.Message, &row.ModelKind); err != nil {
+		var until, model, source string
+		if err := rows.Scan(&row.AccountID, &model, &source, &until, &row.BackoffLevel, &row.Kind, &row.Message, &row.ModelKind); err != nil {
 			return nil, fmt.Errorf("scan cooldown: %w", err)
 		}
 		row.DownUntil = parseTime(until)
 		row.Model = canonicalCooldownModel(model)
+		row.Source = accounts.NormalizeCooldownSource(source)
 		out = append(out, row)
 	}
 	return out, rows.Err()

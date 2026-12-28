@@ -17,7 +17,6 @@
 package qauth
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/aes"
@@ -29,7 +28,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -39,10 +37,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/google/uuid"
 )
 
@@ -89,27 +88,8 @@ func RegionByName(name string) *RegionConfig {
 	}
 }
 
-// NormalizeRegion canonicalizes an account region for storage/display.
-func NormalizeRegion(name string) string {
-	if RegionByName(name).Name == "global" {
-		return "global"
-	}
-	return "cn"
-}
-
-// Resolve returns the region for a PAT. Region is not encoded in the token, so
-// callers that know the account's region should use RegionByName instead; this
-// keeps the historical CN default for legacy single-PAT call sites.
-func Resolve(pat string) (string, *RegionConfig) {
-	return pat, CN
-}
-
 func AuthURL(region *RegionConfig, path string) string {
 	return region.AuthBase + path
-}
-
-func ChatURL(region *RegionConfig) string {
-	return region.ChatBase + "/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1"
 }
 
 func ModelListURL(region *RegionConfig) string {
@@ -134,23 +114,16 @@ const customAlphabet = "_doRTgHZBKcGVjlvpC,@aFSx#DPuNJme&i*MzLOEn)sUrthbf%Y^w.(k
 const stdAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
 var s2c [128]byte
-var c2s [128]byte
 var s2cOK [128]bool
-var c2sOK [128]bool
 
 func init() {
 	for i := 0; i < 64; i++ {
 		s := stdAlphabet[i]
-		c := customAlphabet[i]
-		s2c[s] = c
+		s2c[s] = customAlphabet[i]
 		s2cOK[s] = true
-		c2s[c] = s
-		c2sOK[c] = true
 	}
 	s2c['='] = '$'
 	s2cOK['='] = true
-	c2s['$'] = '='
-	c2sOK['$'] = true
 }
 
 func Encode(plaintext []byte) string {
@@ -169,24 +142,6 @@ func Encode(plaintext []byte) string {
 		result[i] = s2c[ch]
 	}
 	return string(result)
-}
-
-func Decode(encoded string) ([]byte, error) {
-	n := len(encoded)
-	mapped := make([]byte, n)
-	for i := 0; i < n; i++ {
-		ch := encoded[i]
-		if ch >= 128 || !c2sOK[ch] {
-			return nil, fmt.Errorf("char out of custom alphabet: %q", ch)
-		}
-		mapped[i] = c2s[ch]
-	}
-	a := n / 3
-	std := make([]byte, n)
-	copy(std[:a], mapped[n-a:])
-	copy(std[a:n-a], mapped[a:n-a])
-	copy(std[n-a:], mapped[:a])
-	return base64.StdEncoding.DecodeString(string(std))
 }
 
 // --- Request Signing ---
@@ -265,6 +220,7 @@ type SessionContext struct {
 }
 
 func rsaEncrypt(tempKey []byte) ([]byte, error) {
+	//lint:ignore SA1019 the Qoder qauth protocol requires RSA PKCS#1 v1.5 encryption; OAEP is not accepted by the upstream endpoint.
 	return rsa.EncryptPKCS1v15(rand.Reader, rsaPubKey, tempKey)
 }
 
@@ -305,17 +261,7 @@ type authPayloadStruct struct {
 }
 
 func authPayloadJSON(identity AuthIdentity) []byte {
-	p := authPayloadStruct{
-		Name:               identity.Name,
-		Aid:                identity.Aid,
-		UID:                identity.UID,
-		YxUID:              identity.YxUID,
-		OrganizationID:     identity.OrganizationID,
-		OrganizationName:   identity.OrganizationName,
-		UserType:           identity.UserType,
-		SecurityOauthToken: identity.SecurityOauthToken,
-		RefreshToken:       identity.RefreshToken,
-	}
+	p := authPayloadStruct(identity)
 	b, err := marshalNoEscape(p)
 	if err != nil {
 		panic(err)
@@ -409,6 +355,10 @@ func (e *AuthError) Error() string {
 	}
 	return s
 }
+
+// AuthFailure marks gateway 401/403 so runtime can call providers.IsAuthFailure
+// without importing qoder/qauth.
+func (e *AuthError) AuthFailure() bool { return e != nil }
 
 // --- Gateway busy (queue/concurrency) errors ---
 
@@ -701,6 +651,39 @@ func commonHeaders(machineID, machineToken, machineType, date, sig string) http.
 	return h
 }
 
+type proxyContextKey struct{}
+
+// WithProxyURL attaches an Effective proxy setting for egress HTTP in this package.
+func WithProxyURL(ctx context.Context, raw string) context.Context {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, proxyContextKey{}, raw)
+}
+
+func proxyURLFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	raw, _ := ctx.Value(proxyContextKey{}).(string)
+	return strings.TrimSpace(raw)
+}
+
+// HTTPClient returns a short-lived client. When ctx carries WithProxyURL, the
+// egress proxy comes from core/transport.Factory.
+func HTTPClient(ctx context.Context, timeout time.Duration) *http.Client {
+	// Match checkin: do not follow redirects (Cosy-* headers survive host changes).
+	base := providers.NewHTTPClientWithRedirect(timeout, func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	})
+	client, err := transport.Default().ClientWithBase(base, proxyURLFrom(ctx))
+	if err != nil || client == nil {
+		return providers.ApplyCloudDialGuard(base)
+	}
+	return providers.ApplyCloudDialGuard(client)
+}
+
 func postEncoded(ctx context.Context, urlStr string, obj interface{}, machineID, machineToken, machineType string) (map[string]interface{}, error) {
 	date := CurrentDate()
 	sig := Sign(date)
@@ -718,7 +701,7 @@ func postEncoded(ctx context.Context, urlStr string, obj interface{}, machineID,
 	}
 	req.Header = headers
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := HTTPClient(ctx, 15*time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -921,7 +904,7 @@ func FetchQuotaUsage(ctx context.Context, bearer string, region *RegionConfig) (
 
 	started := time.Now()
 	log.Printf("[auth] OpenAPI request: method=GET url=%s headers={Accept: application/json, Authorization: Bearer [REDACTED]} body=<empty>", urlStr)
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	resp, err := HTTPClient(ctx, 15*time.Second).Do(req)
 	if err != nil {
 		log.Printf("[auth] OpenAPI request failed: method=GET url=%s duration=%s error=%v", urlStr, time.Since(started), err)
 		return nil, err
@@ -1016,7 +999,7 @@ func openAPITokenRequest(ctx context.Context, urlStr string, payload interface{}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "qoder/"+openAPIUserAgentVersion)
 
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	resp, err := HTTPClient(ctx, 15*time.Second).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1094,7 +1077,8 @@ func toInt64Ms(v interface{}) int64 {
 // Must be called before resp.Body.Close() on error paths where the body was
 // only partially read.
 func drainBody(body io.Reader) {
-	io.Copy(io.Discard, io.LimitReader(body, 1<<20))
+	// Best-effort drain for connection reuse; the body is closed by the caller.
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 1<<20))
 }
 
 // --- Bearer API Client ---
@@ -1131,14 +1115,8 @@ func sigPath(fullURL string) string {
 		return fullURL
 	}
 	path := u.Path
-	if strings.HasPrefix(path, "/algo") {
-		path = path[len("/algo"):]
-	}
+	path = strings.TrimPrefix(path, "/algo")
 	return path
-}
-
-func CallPost(ctx context.Context, sess *SessionContext, fullURL string, jsonBody map[string]interface{}) (map[string]interface{}, error) {
-	return call(ctx, sess, "POST", fullURL, jsonBody, nil)
 }
 
 func CallGet(ctx context.Context, sess *SessionContext, fullURL string) (map[string]interface{}, error) {
@@ -1174,7 +1152,7 @@ func call(ctx context.Context, sess *SessionContext, method, fullURL string, jso
 	}
 	req.Header = headers
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := HTTPClient(ctx, 30*time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -1198,470 +1176,4 @@ func call(ctx context.Context, sess *SessionContext, method, fullURL string, jso
 		return nil, err
 	}
 	return result, nil
-}
-
-// StreamCallback is called for each non-empty SSE line.
-type StreamCallback func(line string) error
-
-// --- Configurable stream timeouts ---
-
-// DefaultChatHeaderTimeout bounds how long a chat stream may take to start
-// responding (time to response headers). DefaultChatIdleTimeout bounds how
-// long an established SSE stream may stay silent (no bytes received) before
-// we give up. Without the idle bound a wedged gateway connection (TCP alive,
-// no data) pins a goroutine + connection forever, and the server
-// intentionally sets no WriteTimeout for SSE.
-const (
-	DefaultChatHeaderTimeout = 120 * time.Second
-	DefaultChatIdleTimeout   = 5 * time.Minute
-)
-
-// StreamTimeouts bundles the two chat stream timeouts. Both can be changed
-// at runtime via SetStreamTimeouts; new requests pick the values up
-// immediately, in-flight streams keep running with the old ones.
-type StreamTimeouts struct {
-	Header time.Duration // wait for the chat stream to start responding
-	Idle   time.Duration // max silence on an established SSE stream
-}
-
-func (t StreamTimeouts) normalized() StreamTimeouts {
-	if t.Header <= 0 {
-		t.Header = DefaultChatHeaderTimeout
-	}
-	if t.Idle <= 0 {
-		t.Idle = DefaultChatIdleTimeout
-	}
-	return t
-}
-
-var (
-	streamTimeoutsVal atomic.Pointer[StreamTimeouts]
-	streamClientVal   atomic.Pointer[http.Client]
-)
-
-func init() {
-	SetStreamTimeouts(DefaultChatHeaderTimeout, DefaultChatIdleTimeout)
-}
-
-// SetStreamTimeouts configures the chat stream timeouts and rebuilds the
-// dedicated stream client. The client is swapped atomically so concurrent
-// requests never observe a half-updated state.
-func SetStreamTimeouts(header, idle time.Duration) {
-	t := StreamTimeouts{Header: header, Idle: idle}.normalized()
-	// Own transport (cloned from the default) isolates the long-lived SSE
-	// connection pool from the short-request clients, and lets the header
-	// timeout change without touching them. ResponseHeaderTimeout is the
-	// only deadline: a Client.Timeout here would truncate long generations.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = t.Header
-	streamClientVal.Store(&http.Client{Transport: transport})
-	streamTimeoutsVal.Store(&t)
-}
-
-// CurrentStreamTimeouts returns the effective stream timeouts.
-func CurrentStreamTimeouts() StreamTimeouts {
-	if t := streamTimeoutsVal.Load(); t != nil {
-		return *t
-	}
-	return StreamTimeouts{}.normalized()
-}
-
-// isDoneLine reports whether an SSE line carries the terminal [DONE]
-// marker. The Qoder gateway wraps [DONE] inside its Encode-layer envelope
-// ({"body":"[DONE]",...}) rather than emitting a bare "data: [DONE]";
-// both forms are accepted so test fakes and real traffic both terminate
-// cleanly.
-func isDoneLine(line string) bool {
-	if !strings.HasPrefix(line, "data:") {
-		return false
-	}
-	payload := strings.TrimSpace(line[5:])
-	if payload == "[DONE]" {
-		return true
-	}
-	var env struct {
-		Body string `json:"body"`
-	}
-	if json.Unmarshal([]byte(payload), &env) == nil && env.Body == "[DONE]" {
-		return true
-	}
-	return false
-}
-
-// isFinishEvent reports whether an SSE line is the gateway's terminal
-// "event:finish" marker. Some models (MiniMax) end their stream with this
-// event instead of a [DONE] frame, so it must count as a clean termination
-// just like [DONE].
-func isFinishEvent(line string) bool {
-	return strings.HasPrefix(line, "event:") && strings.TrimSpace(line[len("event:"):]) == "finish"
-}
-
-// isErrorEvent reports whether an SSE line is the gateway's terminal
-// "event:error" marker: the upstream provider failed and the stream is
-// about to end without [DONE]. Observed on qmodel_preview provider outages
-// (429 provider_error "All backends failed").
-func isErrorEvent(line string) bool {
-	return strings.HasPrefix(line, "event:") && strings.TrimSpace(line[len("event:"):]) == "error"
-}
-
-// InStreamError describes a gateway failure delivered inside the SSE stream
-// (HTTP status is still 200). Kept when seen so the EOF-without-[DONE]
-// fallback reports the real cause instead of a misleading "connection
-// truncated". Status carries the status embedded in the failure frame
-// (statusCodeValue or msgCode); 0 means unknown. Exported so the chat
-// handler can map the client response to the same status instead of a
-// generic 500 when the stream failed before any content was delivered.
-type InStreamError struct {
-	Status int
-	Detail string
-}
-
-func (e *InStreamError) Error() string {
-	if e.Status > 0 {
-		return fmt.Sprintf("gateway in-stream error (HTTP %d): %s", e.Status, e.Detail)
-	}
-	return fmt.Sprintf("gateway in-stream error: %s", e.Detail)
-}
-
-// detectInStreamGatewayError extracts a terminal gateway/provider failure
-// from an SSE data line. Two shapes are recognized:
-//
-//  1. Envelope frame with an HTTP error status, e.g. (qmodel_preview
-//     provider outage):
-//     {"body":"{\"code\":\"provider_error\",\"message\":\"All backends failed\"...}",
-//     "statusCodeValue":429,"statusCode":"TOO_MANY_REQUESTS"}
-//
-//  2. Bare success:false gateway error frame, e.g.
-//     {"success":false,"msgCode":500,"message":"Internal Server Error"}
-//
-// A 200 OK envelope with normal chat/usage/[DONE] bodies returns nil.
-func detectInStreamGatewayError(line string) *InStreamError {
-	if !strings.HasPrefix(line, "data:") {
-		return nil
-	}
-	payload := strings.TrimSpace(line[len("data:"):])
-	var env struct {
-		Body        string `json:"body"`
-		StatusCode  string `json:"statusCode"`
-		StatusValue int    `json:"statusCodeValue"`
-	}
-	if err := json.Unmarshal([]byte(payload), &env); err != nil {
-		return nil
-	}
-	if env.StatusValue >= 400 {
-		detail := env.Body
-		if detail == "" {
-			detail = env.StatusCode
-		}
-		return &InStreamError{Status: env.StatusValue, Detail: trimJSONMessage(detail)}
-	}
-	if env.Body != "" || env.StatusCode != "" {
-		// A well-formed envelope with a 2xx status is a normal frame.
-		return nil
-	}
-	var bare struct {
-		Success bool   `json:"success"`
-		MsgCode int    `json:"msgCode"`
-		MsgInfo string `json:"msgInfo"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal([]byte(payload), &bare); err != nil {
-		return nil
-	}
-	if !bare.Success && (bare.MsgCode >= 400 || bare.Message != "" || bare.MsgInfo != "") {
-		// Only treat it as a failure when a message/code is present; a bare
-		// {"success":false} with no reason is too ambiguous to fail on.
-		detail := bare.Message
-		if detail == "" {
-			detail = bare.MsgInfo
-		}
-		if detail == "" {
-			detail = fmt.Sprintf("msgCode %d", bare.MsgCode)
-		}
-		return &InStreamError{Status: bare.MsgCode, Detail: detail}
-	}
-	return nil
-}
-
-// trimJSONMessage pulls the "message" field out of a JSON-string body when
-// present ("{\"code\":\"provider_error\",\"message\":\"All backends failed\"...}")
-// so the surfaced error reads "provider_error: All backends failed" instead
-// of a wall of escaped JSON.
-func trimJSONMessage(body string) string {
-	var m struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	}
-	if err := json.Unmarshal([]byte(body), &m); err == nil {
-		if m.Code != "" && m.Message != "" {
-			return m.Code + ": " + m.Message
-		}
-		if m.Message != "" {
-			return m.Message
-		}
-	}
-	return strings.TrimSpace(body)
-}
-
-// OpenStreamLines sends a POST and reads SSE response line by line.
-func OpenStreamLines(ctx context.Context, sess *SessionContext, fullURL string, jsonBody []byte, extraHeaders map[string]string, callback StreamCallback) error {
-	pathSig := sigPath(fullURL)
-	body := Encode(jsonBody)
-	date := strconv.FormatInt(time.Now().Unix(), 10)
-	bearer := buildBearer(sess, date, body, pathSig)
-	headers := makeCommonHeaders(sess, date, bearer, "text/event-stream")
-	applyClientFingerprint(headers, fullURL, sess.Identity.UID, true)
-	headers.Set("cache-control", "no-cache")
-	for k, v := range extraHeaders {
-		headers.Set(k, v)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", fullURL, strings.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header = headers
-
-	resp, err := streamClientVal.Load().Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, errBodyCap))
-		drainBody(resp.Body)
-		if resp.StatusCode == 401 || resp.StatusCode == 403 {
-			if busy := busyFromAuthEnvelope(resp.StatusCode, errBody); busy != nil {
-				return busy
-			}
-			return &AuthError{StatusCode: resp.StatusCode, Detail: string(errBody)}
-		}
-		return &UpstreamError{StatusCode: resp.StatusCode, Body: string(truncateErrorBody(errBody)), RetryAfter: retryAfterHeader(resp.Header.Get("Retry-After"))}
-	}
-
-	// Cut off silent streams: long generations are fine (lines keep
-	// arriving), only a silent connection is killed. The watchdog polls a
-	// last-activity timestamp instead of sharing a timer with the read loop —
-	// Reset on a fired-but-undrained timer is racy under the pre-Go-1.23
-	// timer semantics this module builds with.
-	timeouts := CurrentStreamTimeouts()
-	idleErr := fmt.Errorf("stream idle for over %s", timeouts.Idle)
-	var lastLineNs atomic.Int64
-	lastLineNs.Store(time.Now().UnixNano())
-	var idleFired atomic.Bool
-	cancelRead := func() {
-		// Cancel the body read; scanner.Scan() then returns with an error.
-		if c, ok := resp.Body.(interface{ SetReadDeadline(time.Time) error }); ok {
-			c.SetReadDeadline(time.Now())
-		} else {
-			// Best effort for bodies without deadline support (HTTP/1.1):
-			// closing unblocks the read with a "closed network connection"
-			// error, which idleFired maps back to idleErr below.
-			resp.Body.Close()
-		}
-	}
-
-	// The gateway always terminates its stream with a [DONE] marker. An EOF
-	// before it means the connection was cut mid-response; treating that as
-	// success would silently truncate the answer and still emit our own
-	// [DONE] to the client.
-	sawDone := false
-	var gwErr *InStreamError
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		checkEvery := timeouts.Idle / 4
-		if checkEvery < 10*time.Millisecond {
-			checkEvery = 10 * time.Millisecond
-		}
-		ticker := time.NewTicker(checkEvery)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				if time.Since(time.Unix(0, lastLineNs.Load())) >= timeouts.Idle {
-					idleFired.Store(true)
-					cancelRead()
-					return
-				}
-			}
-		}
-	}()
-	for scanner.Scan() {
-		line := scanner.Text()
-		lastLineNs.Store(time.Now().UnixNano())
-		if line == "" {
-			continue
-		}
-		if isDoneLine(line) {
-			sawDone = true
-		}
-		if isFinishEvent(line) {
-			// MiniMax-style termination: no [DONE] frame, just event:finish
-			// followed by a telemetry frame and EOF.
-			sawDone = true
-		}
-		if isErrorEvent(line) {
-			// Provider-side failure: the stream will end without [DONE]; make
-			// sure the EOF fallback reports the real cause (from the error
-			// frames seen before this event) instead of "truncated".
-			if gwErr == nil {
-				gwErr = &InStreamError{Detail: "upstream stream failed (event:error)"}
-			}
-		}
-		if e := detectInStreamGatewayError(line); e != nil && gwErr == nil {
-			gwErr = e
-		}
-		if busy := detectInStreamBusyError(line); busy != nil {
-			return busy
-		}
-		isAuthErr, detail := detectInStreamAuthError(line)
-		if isAuthErr {
-			return &AuthError{StatusCode: 401, Detail: detail}
-		}
-		if err := callback(line); err != nil {
-			return err
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		if idleFired.Load() || errors.Is(err, os.ErrDeadlineExceeded) {
-			return idleErr
-		}
-		return err
-	}
-	if !sawDone {
-		// Prefer the gateway's own failure reason when it sent error frames
-		// before the premature EOF; "connection truncated" is the fallback.
-		if gwErr != nil {
-			return gwErr
-		}
-		return fmt.Errorf("stream ended without [DONE] marker (connection truncated?)")
-	}
-	return nil
-}
-
-// detectInStreamBusyError reports whether an SSE frame carries the
-// gateway's queue/concurrency rejection (code 10605) under a 401/403
-// statusCodeValue. Such frames look like auth failures but are admission-
-// control refusals; the caller should back off instead of refreshing tokens.
-func detectInStreamBusyError(line string) *BusyError {
-	s := strings.TrimSpace(line)
-	if !strings.HasPrefix(s, "data:") {
-		return nil
-	}
-	// Cheap pre-filter: busy frames always ride a statusCodeValue envelope.
-	// Without this every content delta (potentially large base64 payloads)
-	// would pay a full JSON unmarshal per line.
-	if !strings.Contains(s, "statusCodeValue") {
-		return nil
-	}
-	var obj map[string]interface{}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(s[5:])), &obj); err != nil {
-		return nil
-	}
-	scv, ok := obj["statusCodeValue"].(float64)
-	if !ok || (scv != 401 && scv != 403) {
-		return nil
-	}
-	bodyMap, ok := parseBody(obj).(map[string]interface{})
-	if !ok {
-		return nil
-	}
-	var code string
-	switch c := bodyMap["code"].(type) {
-	case string:
-		code = c
-	case float64:
-		if c == float64(int64(c)) {
-			code = strconv.FormatInt(int64(c), 10)
-		}
-	}
-	if code != QoderBusyCode {
-		return nil
-	}
-	busy := &BusyError{StatusCode: int(scv), Code: code}
-	if msg, _ := bodyMap["message"].(string); msg != "" {
-		busy.Message = truncateBusyMessage(msg)
-		busy.RetryAfter = busyMeta(msg)
-	}
-	return busy
-}
-
-// detectInStreamAuthError detects auth failures inside the SSE stream.
-// Queue/concurrency rejections (code 10605) share the 401/403 envelope but
-// are NOT auth failures; they are left to detectInStreamBusyError so callers
-// can distinguish "token expired" (refresh + retry) from "back off".
-func detectInStreamAuthError(line string) (bool, string) {
-	s := strings.TrimSpace(line)
-	if !strings.HasPrefix(s, "data:") {
-		return false, ""
-	}
-	var obj map[string]interface{}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(s[5:])), &obj); err != nil {
-		return false, ""
-	}
-	if detectInStreamBusyError(line) != nil {
-		return false, ""
-	}
-	scv, ok := obj["statusCodeValue"].(float64)
-	if ok && (scv == 401 || scv == 403) {
-		return true, fmt.Sprintf("%v %s", scv, extractBodyMessage(obj))
-	}
-	msg := extractBodyMessage(obj)
-	bodyObj := parseBody(obj)
-	if bodyMap, ok := bodyObj.(map[string]interface{}); ok {
-		code := bodyMap["code"]
-		if code == "105" || code == float64(105) {
-			if msg != "" {
-				return true, msg
-			}
-			return true, "Login expired"
-		}
-	}
-	return false, ""
-}
-
-func parseBody(obj map[string]interface{}) interface{} {
-	body, ok := obj["body"]
-	if !ok {
-		return nil
-	}
-	switch b := body.(type) {
-	case map[string]interface{}, []interface{}:
-		return b
-	case string:
-		var parsed interface{}
-		if err := json.Unmarshal([]byte(b), &parsed); err != nil {
-			return nil
-		}
-		return parsed
-	}
-	return nil
-}
-
-func extractBodyMessage(obj map[string]interface{}) string {
-	bodyObj := parseBody(obj)
-	bodyMap, ok := bodyObj.(map[string]interface{})
-	if !ok {
-		return ""
-	}
-	if msg, ok := bodyMap["message"].(string); ok && msg != "" {
-		return msg
-	}
-	if code, ok := bodyMap["code"]; ok && code != nil {
-		s := fmt.Sprintf("%v", code)
-		if s != "" && s != "<nil>" {
-			return s
-		}
-	}
-	return ""
 }

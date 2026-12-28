@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "kimi", "live": false, "body": {"model": "kimi-m2", "messages": [{"role": "user", "content": "hi-744"}], "stream": false}}

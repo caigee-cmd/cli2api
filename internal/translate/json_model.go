@@ -18,6 +18,10 @@ func RewriteJSONModel(raw []byte, model string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Cheap pass-through: skip remarsal when the public alias already matches.
+	if existing, ok := object["model"]; ok && string(existing) == string(encoded) {
+		return raw, nil
+	}
 	object["model"] = encoded
 	return json.Marshal(object)
 }

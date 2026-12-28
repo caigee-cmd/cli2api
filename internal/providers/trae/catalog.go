@@ -253,11 +253,19 @@ func catalogModel(item catalogConfig, scene string) (providers.ModelInfo, bool) 
 	if len(options) == 0 && reasoning {
 		options, defaultLevel = []string{"low", "high", "xhigh"}, "high"
 	}
+	rate, priced := contactConsumptionRate(item.DisplayContactConfig)
+	credits := ""
+	free := false
+	if priced {
+		credits = creditsText(rate)
+		free = rate == 0
+	}
 	return providers.ModelInfo{
 		NativeModel: id,
 		PublicModel: id,
 		DisplayName: display,
-		Credits:     creditsText(contactConsumptionRate(item.DisplayContactConfig)),
+		Credits:     credits,
+		Free:        free,
 		Scene:       scene,
 		Capabilities: providers.ModelCapabilities{
 			ContextWindow:      window,
@@ -371,9 +379,9 @@ func contactReasoningEnabled(raw json.RawMessage) bool {
 // contactConsumptionRate extracts the model's credit multiplier from
 // display_contact_config.consumption_rate.data.rate (e.g. 0.78). Trae reports
 // this per model; the console shows it next to the model. Returns 0 when absent.
-func contactConsumptionRate(raw json.RawMessage) float64 {
+func contactConsumptionRate(raw json.RawMessage) (float64, bool) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return 0
+		return 0, false
 	}
 	payload := raw
 	var encoded string
@@ -384,23 +392,20 @@ func contactConsumptionRate(raw json.RawMessage) float64 {
 		ConsumptionRate struct {
 			Enable bool `json:"enable"`
 			Data   struct {
-				Rate float64 `json:"rate"`
+				Rate *float64 `json:"rate"`
 			} `json:"data"`
 		} `json:"consumption_rate"`
 	}
-	if json.Unmarshal(payload, &contact) != nil {
-		return 0
+	if json.Unmarshal(payload, &contact) != nil || !contact.ConsumptionRate.Enable || contact.ConsumptionRate.Data.Rate == nil {
+		return 0, false
 	}
-	if !contact.ConsumptionRate.Enable {
-		return 0
-	}
-	return contact.ConsumptionRate.Data.Rate
+	return *contact.ConsumptionRate.Data.Rate, true
 }
 
 // creditsText renders a consumption rate the way the console displays credits
 // ("x0.78 credits").
 func creditsText(rate float64) string {
-	if rate <= 0 {
+	if rate < 0 {
 		return ""
 	}
 	return fmt.Sprintf("x%s credits", strconv.FormatFloat(rate, 'f', -1, 64))

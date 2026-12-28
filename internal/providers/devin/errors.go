@@ -28,7 +28,7 @@ func redactSecrets(text string) string {
 	}
 	out := sessionTokenPattern.ReplaceAllString(text, "devin-session-token$[redacted]")
 	out = jwtLikePattern.ReplaceAllString(out, "[redacted-jwt]")
-	return out
+	return providers.RedactUpstreamBody(out, 0)
 }
 
 // Classify maps HTTP / Connect trailer / body errors onto the internal taxonomy.

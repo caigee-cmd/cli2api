@@ -2,12 +2,14 @@ package qoder
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -104,8 +106,8 @@ func resolveCatalogModel(ctx context.Context, catalogOf func(context.Context) ([
 
 // applyCatalogEntry fills model_config from the matched catalog entry.
 // Reasoning: an explicit request level wins ("none" forces off, any other
-// level forces on, unchanged from before); with no level the catalog's
-// is_reasoning decides instead of the previous hard false.
+// level forces on). Client omit is pass-through — catalog is_reasoning is not
+// invented onto the wire.
 func applyCatalogEntry(plain map[string]any, req translate.ChatRequest, entry map[string]any) {
 	if entry == nil {
 		return
@@ -120,20 +122,25 @@ func applyCatalogEntry(plain map[string]any, req translate.ChatRequest, entry ma
 	if v, ok := entry["is_vl"].(bool); ok {
 		cfg["is_vl"] = v
 	}
-	if n, ok := rawNumber(req.MaxInputTokens); !ok || n <= 0 {
-		if n, ok := numberFieldValue(entry, "max_input_tokens"); ok && n > 0 {
-			cfg["max_input_tokens"] = n
-		}
+	maximumInput, hasMaximumInput := numberFieldValue(entry, "max_input_tokens")
+	windowMaximum, hasWindowMaximum := qoderLargestContextWindow(entry)
+	if hasWindowMaximum && windowMaximum > maximumInput {
+		maximumInput, hasMaximumInput = windowMaximum, true
 	}
-	if resolvedReasoningLevel(req) == "" {
-		if v, ok := entry["is_reasoning"].(bool); ok {
-			cfg["is_reasoning"] = v
-			if cc, _ := plain["chat_context"].(map[string]any); cc != nil {
-				if extra, _ := cc["extra"].(map[string]any); extra != nil {
-					if mc, _ := extra["modelConfig"].(map[string]any); mc != nil {
-						mc["is_reasoning"] = v
-					}
-				}
+	requestedInput, hasRequestedInput := rawNumber(req.MaxInputTokens)
+	if hasMaximumInput && maximumInput > 0 {
+		if !hasRequestedInput || requestedInput <= 0 || requestedInput > maximumInput {
+			requestedInput = maximumInput
+		}
+		cfg["max_input_tokens"] = requestedInput
+	}
+	if params, ok := plain["parameters"].(map[string]any); ok {
+		maximum, _ := numberFieldValue(entry, "max_output_tokens")
+		protocolDefault, _ := params["max_tokens"].(int)
+		if limit := providers.ResolveMaxOutputTokens(req, maximum, protocolDefault); limit > 0 {
+			params["max_tokens"] = limit
+			if len(req.MaxTokens) == 0 && len(req.MaxCompletionTokens) == 0 && maximum > 0 {
+				policy.LogInvent("qoder", "max_tokens", "catalog_max_output", fmt.Sprintf("%v", limit))
 			}
 		}
 	}

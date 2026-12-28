@@ -3,14 +3,13 @@ package custom
 import (
 	"context"
 	"fmt"
+	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/caigee-cmd/cli2api/internal/accounts"
-	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface this adapter needs. It never imports
@@ -39,8 +38,6 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	transports proxyutil.TransportCache
-
 	// The three deadlines are resolved once at construction. They are separate
 	// because a streamed body must not inherit a total timeout, while a
 	// collected body must not be allowed to sit forever after the head.
@@ -50,21 +47,23 @@ type Client struct {
 
 	mu       sync.Mutex
 	catalogs map[string]catalogCache
+	// clients caches the dial-guarded client per effective proxy setting so
+	// production chat/catalog calls reuse keep-alive connections instead of
+	// cloning a transport per request.
+	clients map[string]*http.Client
 }
 
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 0,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
 		firstByteTimeout:  providers.ResolveStreamFirstByteTimeoutOverride("CLI2API_CUSTOM_TTFB_MS"),
 		streamIdleTimeout: providers.ResolveStreamIdleTimeoutOverride("CLI2API_CUSTOM_STREAM_IDLE_MS"),
 		nonStreamTimeout:  providers.ResolveNonStreamTimeoutOverride("CLI2API_CUSTOM_NONSTREAM_TIMEOUT_MS"),
 		catalogs:          map[string]catalogCache{},
+		clients:           map[string]*http.Client{},
 	}
 }
 
@@ -102,15 +101,46 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
+	key := strings.TrimSpace(rawProxy)
+	c.mu.Lock()
+	if cached := c.clients[key]; cached != nil {
+		c.mu.Unlock()
+		return cached, nil
+	}
+	c.mu.Unlock()
+	client, err := transport.Default().ClientWithBase(c.http, key)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
+	// Always install the dial / CONNECT pin guard. Direct and SOCKS check the
+	// concrete dialed IP; HTTP(S) proxies IP-pin each request so CONNECT cannot
+	// DNS-rebind to link-local metadata. RFC1918 and loopback stay allowed for
+	// admin LAN gateways. BaseURLValue still blocks literal metadata hosts at
+	// credential save time.
+	guarded := withCustomBaseDialGuard(client)
+	c.mu.Lock()
+	if c.clients == nil {
+		c.clients = map[string]*http.Client{}
 	}
-	return &client, nil
+	if existing := c.clients[key]; existing != nil {
+		c.mu.Unlock()
+		if closer, ok := providers.UnwrapTransport(guarded.Transport).(interface{ CloseIdleConnections() }); ok {
+			closer.CloseIdleConnections()
+		}
+		return existing, nil
+	}
+	if len(c.clients) >= 16 {
+		for oldKey, old := range c.clients {
+			delete(c.clients, oldKey)
+			if closer, ok := providers.UnwrapTransport(old.Transport).(interface{ CloseIdleConnections() }); ok {
+				closer.CloseIdleConnections()
+			}
+			break
+		}
+	}
+	c.clients[key] = guarded
+	c.mu.Unlock()
+	return guarded, nil
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
@@ -177,10 +207,13 @@ func (c *Client) Adapter() providers.Adapter {
 		Classifier:               classifier{},
 		ImportExport:             importer{},
 		Prober:                   c,
+		UpstreamDialect:          providers.DialectOpenAIChat,
+		NativeEntries:            []providers.NativeEntry{providers.NativeEntryChat, providers.NativeEntryMessages, providers.NativeEntryResponses},
 		NativeChat:               c,
 		NativeChatNonStream:      c,
 		NativeAnthropic:          c,
 		NativeAnthropicNonStream: c,
+		NativeResponses:          c,
 	}
 }
 

@@ -18,9 +18,9 @@ type APIKey struct {
 	Providers   []string `json:"providers"`
 	Enabled     bool     `json:"enabled"`
 	MaxInFlight int      `json:"max_inflight"`
-	// ModelAggregation makes /v1/models return only the public aliases the
-	// key's granted accounts define, merged into one provider-neutral name.
-	// Routing still runs through the account pool.
+	// ModelAggregation makes /v1/models return only enabled logical models
+	// from the model pool. Routing still resolves members through the account
+	// pool.
 	ModelAggregation bool `json:"model_aggregation"`
 	// Copyable reports whether the server still holds recoverable secret
 	// material. Keys created before copy support only have a hash.

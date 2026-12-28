@@ -187,7 +187,7 @@ export function ProviderTileWall({
   const visibleCount = sections.reduce((sum, section) => sum + section.tiles.length, 0)
 
   return (
-    <div className="space-y-8" role="listbox" aria-label={ariaLabel}>
+    <div className="space-y-8" role="group" aria-label={ariaLabel}>
       <SearchBar
         value={query}
         onChange={setQuery}

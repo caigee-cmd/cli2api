@@ -3,9 +3,11 @@ package gateway
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 func BuildChatUsage(res executor.ChatResult) map[string]any {
@@ -13,7 +15,10 @@ func BuildChatUsage(res executor.ChatResult) map[string]any {
 		"prompt_tokens":     res.PromptTokens,
 		"completion_tokens": res.CompletionTokens,
 		"total_tokens":      res.PromptTokens + res.CompletionTokens,
-		"source":            firstNonEmpty(res.UsageSource, "estimate"),
+	}
+	// Pass-through: omit usage.source rather than inventing "estimate".
+	if source := strings.TrimSpace(res.UsageSource); source != "" {
+		out["source"] = source
 	}
 	if res.CacheReadTokens != nil {
 		out["cache_read_tokens"] = *res.CacheReadTokens
@@ -53,11 +58,13 @@ func WriteClassifiedErr(w http.ResponseWriter, err error) {
 		}
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", seconds))
 	}
-	w.Header().Set("X-Qoder-Error-Kind", classified.Kind)
-	if classified.Failover {
-		w.Header().Set("X-Qoder-Failover", "1")
-	} else {
-		w.Header().Set("X-Qoder-Failover", "0")
-	}
-	writeErr(w, classified.Status, classified.Code, classified.Message)
+	setClassifiedErrorHeaders(w, classified)
+	// Prefer the classified upstream message/code subset already sanitized by
+	// the executor; fall back to the wrapped error text only when Message is
+	// empty so clients still see actionable detail.
+	message := firstNonEmpty(classified.Message, err.Error(), classified.Code)
+	// Belt-and-suspenders: classify already redacts Message, but err.Error()
+	// fallbacks can still carry raw upstream text.
+	message = providers.RedactUpstreamBody(message, 500)
+	writeClassifiedJSON(w, classified.Status, classified.Type, classified.Code, message)
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -157,6 +158,37 @@ func (n *openAIToolNormalizer) lastIndex(position int) int {
 		return maximum
 	}
 	return position
+}
+
+// hasIncompleteTools is true when a finish_reason arrived without [DONE] and
+// the absorbed tool calls cannot be flushed as a complete turn: nameless
+// fragments, tool_calls finish with no named call, or arguments that would
+// only normalize by inventing an empty object.
+func (n *openAIToolNormalizer) hasIncompleteTools() bool {
+	named := 0
+	unfinished := false
+	for _, call := range n.calls {
+		if call == nil {
+			continue
+		}
+		if call.Name == "" {
+			if strings.TrimSpace(call.Arguments) != "" || call.ID != "" {
+				return true
+			}
+			continue
+		}
+		named++
+		if translate.ToolArgumentsUnfinished(call.Arguments) {
+			unfinished = true
+		}
+	}
+	switch n.finish {
+	case "tool_calls", "function_call":
+		if named == 0 {
+			return true
+		}
+	}
+	return unfinished
 }
 
 // flushFrames returns one frame per call that has not been delivered yet, each

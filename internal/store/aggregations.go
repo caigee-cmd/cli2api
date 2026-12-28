@@ -62,6 +62,47 @@ func (s *Store) SaveAggregation(ctx context.Context, agg accounts.Aggregation) (
 	return s.GetAggregation(ctx, agg.ID)
 }
 
+// MigrateAggregationStrategies rewrites removed/legacy strategy wire values
+// in aggregation_models onto the hard-cut vocabulary. Idempotent.
+func (s *Store) MigrateAggregationStrategies(ctx context.Context) (int, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, strategy FROM aggregation_models`)
+	if err != nil {
+		return 0, fmt.Errorf("list aggregation strategies: %w", err)
+	}
+	defer rows.Close()
+	type row struct {
+		id       string
+		strategy string
+	}
+	var pending []row
+	for rows.Next() {
+		var item row
+		if err := rows.Scan(&item.id, &item.strategy); err != nil {
+			return 0, fmt.Errorf("scan aggregation strategy: %w", err)
+		}
+		canonical := string(accounts.MigrateAggregationStrategy(item.strategy))
+		if canonical == strings.ToLower(strings.TrimSpace(item.strategy)) {
+			continue
+		}
+		pending = append(pending, row{id: item.id, strategy: canonical})
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	changed := 0
+	for _, item := range pending {
+		result, err := s.db.ExecContext(ctx, `
+UPDATE aggregation_models SET strategy = ?, updated_at = ? WHERE id = ?`,
+			item.strategy, time.Now().UTC().Format(time.RFC3339Nano), item.id)
+		if err != nil {
+			return changed, fmt.Errorf("migrate aggregation %s strategy: %w", item.id, err)
+		}
+		n, _ := result.RowsAffected()
+		changed += int(n)
+	}
+	return changed, nil
+}
+
 func (s *Store) ListAggregations(ctx context.Context) ([]accounts.Aggregation, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, name, enabled, strategy, allow_fallbacks, max_attempts, context_length, max_output_tokens, reasoning_options, reasoning_effort, document, created_at, updated_at
@@ -208,7 +249,7 @@ func scanAggregation(row rowScanner) (accounts.Aggregation, error) {
 		return accounts.Aggregation{}, err
 	}
 	agg.Enabled = enabled != 0
-	agg.Strategy = accounts.NormalizeAggregationStrategy(string(agg.Strategy))
+	agg.Strategy = accounts.MigrateAggregationStrategy(string(agg.Strategy))
 	agg.AllowFallbacks = allowFallbacks != 0
 	agg.ReasoningOptions = decodeAggregationReasoningOptions(reasoningOptions)
 	agg.ReasoningEffort = strings.TrimSpace(reasoningEffort)

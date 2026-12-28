@@ -2,20 +2,14 @@ package kimi
 
 import (
 	"net/http"
-	"regexp"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
-var bearerPattern = regexp.MustCompile(`(?i)bearer\s+\S+`)
-
 func redactSecrets(text string) string {
-	if text == "" {
-		return text
-	}
-	return bearerPattern.ReplaceAllString(text, "Bearer [redacted]")
+	return providers.RedactUpstreamBody(text, 0)
 }
 
 // modelEntitlementText lists the wordings Kimi uses when the subscription tier

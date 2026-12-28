@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "minimaxcode", "live": false, "body": {"model": "minimaxcode-m2", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-232"}], "stream": true}}

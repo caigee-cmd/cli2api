@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -31,6 +32,33 @@ func rawRequestFromContext(ctx context.Context) (RawRequest, bool) {
 	}
 	request, ok := ctx.Value(rawRequestKey{}).(RawRequest)
 	return request, ok && len(request.Body) > 0
+}
+
+func rawProtocolFromContext(ctx context.Context) string {
+	if request, ok := rawRequestFromContext(ctx); ok {
+		return request.Protocol
+	}
+	return ""
+}
+
+type capabilityContextKey struct{}
+
+// WithCapability marks the protocol capability required for a route. The
+// route loop freezes it into AttemptPlan so multi-protocol providers cannot be
+// returned from a capability-specific entry point without that adapter slot.
+func WithCapability(ctx context.Context, capability string) context.Context {
+	if strings.TrimSpace(capability) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, capabilityContextKey{}, capability)
+}
+
+func rawCapabilityFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	value, _ := ctx.Value(capabilityContextKey{}).(string)
+	return strings.TrimSpace(value)
 }
 
 func rawBodyFromContext(ctx context.Context, protocol string) json.RawMessage {

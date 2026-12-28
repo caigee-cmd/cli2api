@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "codearts", "live": false, "body": {"model": "codearts-m6", "messages": [{"role": "user", "content": "hi-405"}], "stream": false}}

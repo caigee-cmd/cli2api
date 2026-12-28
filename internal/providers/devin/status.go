@@ -91,7 +91,7 @@ func timestampTime(timestamp *timestamppb.Timestamp) time.Time {
 
 func FetchUserStatus(ctx context.Context, client *http.Client, serverBase, sessionToken, deviceSeed string) (*UserStatus, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = defaultCloudHTTPClient(30 * time.Second)
 	}
 	sessionToken = strings.TrimSpace(sessionToken)
 	if sessionToken == "" {

@@ -202,8 +202,7 @@ func TestDirectChatStreamSalvagesTruncatedStream(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		// Content streamed but the connection dropped before the terminal
-		// finish_reason: the relay must synthesize one so strict OpenAI
-		// clients do not fail with "Stream ended without finish_reason".
+		// finish_reason: prefer omit over inventing finish_reason "stop".
 		_, _ = io.WriteString(w, "data: {\"body\":{\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}}\n\n")
 	}))
 	defer upstream.Close()
@@ -215,8 +214,15 @@ func TestDirectChatStreamSalvagesTruncatedStream(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), `"finish_reason":"stop"`) {
-		t.Fatalf("missing synthesized finish_reason: %s", body)
+	text := string(body)
+	if !strings.Contains(text, `"content":"partial"`) {
+		t.Fatalf("missing partial content: %s", text)
+	}
+	if strings.Contains(text, `"finish_reason":"stop"`) {
+		t.Fatalf("must not invent finish_reason stop: %s", text)
+	}
+	if !strings.Contains(text, "data: [DONE]") {
+		t.Fatalf("missing terminal [DONE]: %s", text)
 	}
 }
 
@@ -269,11 +275,11 @@ func TestDirectChatStreamSalvagesTruncatedStreamWithCachedUsage(t *testing.T) {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	text := string(body)
-	if !strings.Contains(text, `"finish_reason":"stop"`) {
-		t.Fatalf("missing synthesized finish_reason: %s", text)
+	if strings.Contains(text, `"finish_reason":"stop"`) {
+		t.Fatalf("must not invent finish_reason stop: %s", text)
 	}
 	if !strings.Contains(text, `"cached_tokens":80`) {
-		t.Fatalf("missing cached_tokens in terminal chunk: %s", text)
+		t.Fatalf("missing cached_tokens: %s", text)
 	}
 }
 
@@ -373,7 +379,7 @@ func TestEnsureMeaningfulUpstreamTimesOutHeartbeatOnly(t *testing.T) {
 	}()
 	resp := &http.Response{StatusCode: http.StatusOK, Body: pr}
 	started := time.Now()
-	out, err := ensureMeaningfulUpstream(resp, 60*time.Millisecond)
+	out, _, err := ensureMeaningfulUpstream(resp, 60*time.Millisecond)
 	elapsed := time.Since(started)
 	if err == nil {
 		out.Body.Close()
@@ -396,9 +402,12 @@ func TestEnsureMeaningfulUpstreamPreservesBufferedBytes(t *testing.T) {
 		"data: {\"body\":{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}}\n\n" +
 		"data: {\"body\":{\"choices\":[{\"delta\":{\"content\":\" more\"}}]}}\n\n"
 	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
-	out, err := ensureMeaningfulUpstream(resp, time.Second)
+	out, detail, err := ensureMeaningfulUpstream(resp, time.Second)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if detail != "" {
+		t.Fatalf("content frame must not report an error detail: %q", detail)
 	}
 	defer out.Body.Close()
 	got, _ := io.ReadAll(out.Body)

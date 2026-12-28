@@ -14,7 +14,7 @@ import (
 func resolveTestCatalog() []map[string]any {
 	return []map[string]any{
 		{"id": "auto", "mapped_key": "auto", "display_name": "Auto"},
-		{"id": "qwen3.8-max", "mapped_key": "qmodel_38max", "display_name": "Qwen3.8-Max", "is_reasoning": true, "is_vl": false, "max_input_tokens": 256000},
+		{"id": "qwen3.8-max", "mapped_key": "qmodel_38max", "display_name": "Qwen3.8-Max", "is_reasoning": true, "is_vl": false, "max_input_tokens": 256000, "max_output_tokens": 128000},
 		{"key": "gmodel", "display_name": "GLM-5.2"},
 	}
 }
@@ -93,8 +93,15 @@ func TestApplyCatalogEntryFillsModelConfig(t *testing.T) {
 	plain := BuildPlainChatBody(req, time.Unix(1700000000, 0))
 	applyCatalogEntry(plain, req, resolveTestCatalog()[1])
 	cfg := plain["model_config"].(map[string]any)
-	if cfg["key"] != "qmodel_38max" || cfg["display_name"] != "Qwen3.8-Max" || cfg["is_vl"] != false || cfg["max_input_tokens"] != 256000 || cfg["is_reasoning"] != true {
+	if cfg["key"] != "qmodel_38max" || cfg["display_name"] != "Qwen3.8-Max" || cfg["is_vl"] != false || cfg["max_input_tokens"] != 256000 {
 		t.Fatalf("model_config = %v", cfg)
+	}
+	if plain["parameters"].(map[string]any)["max_tokens"] != 128000 {
+		t.Fatalf("max output = %v", plain["parameters"].(map[string]any)["max_tokens"])
+	}
+	// Pass-through: catalog is_reasoning is not invented onto omit.
+	if cfg["is_reasoning"] == true {
+		t.Fatalf("omit must not invent is_reasoning: %v", cfg["is_reasoning"])
 	}
 	none := translate.ChatRequest{Model: "qmodel_38max", ReasoningEffort: []byte(`"none"`)}
 	plain = BuildPlainChatBody(none, time.Unix(1700000000, 0))

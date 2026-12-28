@@ -157,6 +157,8 @@ func TestRemoveAccountDropsWatchdogState(t *testing.T) {
 	manager.mu.Lock()
 	manager.healthFailures[account.ID] = 2
 	manager.reconcileAt[account.ID] = time.Now()
+	manager.inProcessRecovery[account.ID] = inProcessRecoveryState{next: time.Now().Add(time.Minute), failures: 1}
+	manager.checkinEpoch[account.ID] = 3
 	manager.mu.Unlock()
 
 	if err := manager.RemoveAccount(account.ID); err != nil {
@@ -170,5 +172,11 @@ func TestRemoveAccountDropsWatchdogState(t *testing.T) {
 	}
 	if _, ok := manager.reconcileAt[account.ID]; ok {
 		t.Fatal("reconcileAt kept an entry for a removed account")
+	}
+	if _, ok := manager.inProcessRecovery[account.ID]; ok {
+		t.Fatal("inProcessRecovery kept an entry for a removed account")
+	}
+	if _, ok := manager.checkinEpoch[account.ID]; ok {
+		t.Fatal("checkinEpoch kept an entry for a removed account")
 	}
 }

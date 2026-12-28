@@ -1,0 +1,38 @@
+id: trae
+label: Trae
+runtime: in_process
+auth:
+  type: oauth
+  login: browser
+auth_types: [oauth]
+dialect: solo
+native_entries: [chat]
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: false
+  reasoning: true
+  model_catalog: true
+  usage: true
+  login: true
+  browser_login: true
+  pat_login: false
+  import_export: true
+regions:
+  - id: cn
+    label: CN Solo
+    chat_base: https://trae-api-cn.mchost.guru
+    billing_base: https://api.trae.cn
+    auth_base: https://api.trae.com.cn
+    default_domain: trae.cn
+default_region: cn
+catalog:
+  source: api
+  path: /v1/models
+transform_profile: strict
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - trae-oauth-v1

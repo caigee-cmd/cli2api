@@ -126,22 +126,3 @@ func TestEnsureProvenModelsMatchesPrefixedProvenID(t *testing.T) {
 		t.Fatalf("matched live row must not be replaced by a proven extra: %#v", got[0])
 	}
 }
-
-func TestExpandModelAliasesMatchesPrefixedTarget(t *testing.T) {
-	live := dedupeEntry("deepseek-v4.1-flash", "workbuddy", []string{"cn"}, nil)
-	pool := []AccountModelAllow{{
-		Provider: "workbuddy",
-		Region:   "cn",
-		Aliases: map[string]string{
-			"flash-alias": "workbuddy/deepseek-v4.1-flash",
-		},
-	}}
-
-	got := ExpandModelAliases([]map[string]any{live}, pool)
-	if len(got) != 2 {
-		t.Fatalf("alias should expand against prefixed target, got %d rows", len(got))
-	}
-	if got[1]["id"] != "flash-alias" || got[1]["alias_of"] != "deepseek-v4.1-flash" {
-		t.Fatalf("unexpected alias entry: %#v", got[1])
-	}
-}

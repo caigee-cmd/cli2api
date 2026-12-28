@@ -21,7 +21,7 @@ const quotaCode = "14018"
 // invalid_request. Model-level misses stay model_not_available so the
 // executor cools the model, never the whole account.
 func Classify(status int, body string) providers.ClassifiedError {
-	text := strings.TrimSpace(body)
+	text := providers.RedactUpstreamBody(body, 0)
 	message, code := errorTextAndCode(text)
 	kind := classifyKind(status, message, code)
 	if kind == "" {

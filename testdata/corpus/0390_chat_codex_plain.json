@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "codex", "live": false, "body": {"model": "codex-m5", "messages": [{"role": "user", "content": "hi-390"}], "stream": false, "max_tokens": 128}}

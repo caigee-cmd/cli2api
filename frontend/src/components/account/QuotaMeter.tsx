@@ -6,6 +6,7 @@ import type { AccountQuota, AccountQuotaWindow } from '@/api/types'
 import {
   codexPlanLabel,
   formatQuotaAmount,
+  formatQuotaAmountExact,
   quotaExpiryLabel,
   quotaResetLabel,
   quotaTone,
@@ -51,11 +52,11 @@ function extraQuotaLines(quota: AccountQuota, remainingLabel: string, addOnLabel
 	  const unit = window.unit || 'credits'
 	  if (!Number.isFinite(total) || total <= 0) {
 	    if (!Number.isFinite(remaining) || remaining <= 0) return ''
-	    return `${remainingLabel} ${formatQuotaAmount(remaining)} ${unit}`
+	    return `${remainingLabel} ${formatQuotaAmountExact(remaining)} ${unit}`
 	  }
 	  const used = window.used ?? 0
 	  const left = window.remaining ?? Math.max(0, total - used)
-	  return `${remainingLabel} ${formatQuotaAmount(left)} · ${usedLabel} ${formatQuotaAmount(used)} / ${formatQuotaAmount(total)} ${unit}`
+	  return `${remainingLabel} ${formatQuotaAmountExact(left)} · ${usedLabel} ${formatQuotaAmountExact(used)} / ${formatQuotaAmountExact(total)} ${unit}`
 	}
 
 function WindowMeter({
@@ -86,6 +87,7 @@ function WindowMeter({
 	      <Tooltip.Trigger className="block w-full min-w-0">
 	        <div className="w-full min-w-0 cursor-help">
 	          <Meter
+	            render={(props) => <div {...props} role="meter" />}
 	            className="account-meter account-meter--window w-full"
 	            color={color}
 	            size="md"
@@ -180,7 +182,7 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
               t={t}
               resetAt={isCodeArts ? undefined : window.reset_at}
               extra={index === 0 ? extra : undefined}
-	              amountLine={provider === 'kiro' || provider === 'qwenwork' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
+	              amountLine={provider === 'kiro' || provider === 'qwenwork' || provider === 'deveco' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
             />
           </div>
         ))}
@@ -205,6 +207,7 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
       <Tooltip.Trigger>
         <div ref={rootRef} className="w-full cursor-help">
           <Meter
+            render={(props) => <div {...props} role="meter" />}
             className="account-meter w-full"
             color={color}
             size="md"
@@ -216,11 +219,11 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
 	          >
 	            <Meter.Output className="flex w-full items-baseline justify-between text-caption">
 	              <span className="text-body font-semibold leading-5 text-foreground tabular-nums">
-	                {quota.exceeded ? <span className="mr-1.5 text-danger">{exceededLabel}</span> : <span className="mr-1.5 text-caption font-normal text-muted">{remainingLabel}</span>}
+	                {quota.exceeded ? <span className="mr-1.5 text-(--danger-ink)">{exceededLabel}</span> : <span className="mr-1.5 text-caption font-normal text-muted">{remainingLabel}</span>}
 	                {remaining}
-	                <span className="ml-1 text-caption font-normal text-foreground/60">{unit}</span>
+	                <span className="ml-1 text-caption font-normal text-muted">{unit}</span>
 	              </span>
-	              {balanceOnly ? null : <span className="mono text-foreground/55">{used} · {Math.round(ratio * 100)}%</span>}
+	              {balanceOnly ? null : <span className="mono text-muted">{used} · {Math.round(ratio * 100)}%</span>}
 	            </Meter.Output>
 	            {balanceOnly ? null : (
 	              <Meter.Track>

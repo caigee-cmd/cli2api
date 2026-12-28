@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface this adapter needs. It never imports
@@ -25,12 +25,6 @@ type Store interface {
 // SecretReader is optional. Missing it means no global proxy.
 type SecretReader interface {
 	GetSecret(context.Context, string) (string, bool, error)
-}
-
-// ModelSettingReader is optional. Missing it means the console reasoning
-// default is skipped and the catalog default is used.
-type ModelSettingReader interface {
-	GetProviderModelSetting(context.Context, string, string) (accounts.ProviderModelSetting, error)
 }
 
 type catalogCache struct {
@@ -57,8 +51,6 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	transports proxyutil.TransportCache
-
 	nowFn func() time.Time
 
 	// authHost is the OAuth host new login rounds start against. It defaults to
@@ -73,23 +65,24 @@ type Client struct {
 	catalogs map[string]catalogCache
 	locks    map[string]*sync.Mutex
 	logins   map[string]*loginState
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 0,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		authHost: CNOAuthHost,
-		baseURL:  CNBaseURL,
-		catalogs: map[string]catalogCache{},
-		locks:    map[string]*sync.Mutex{},
-		logins:   map[string]*loginState{},
-		nowFn:    time.Now,
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		authHost:          CNOAuthHost,
+		baseURL:           CNBaseURL,
+		catalogs:          map[string]catalogCache{},
+		locks:             map[string]*sync.Mutex{},
+		logins:            map[string]*loginState{},
+		nowFn:             time.Now,
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -146,15 +139,11 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 // accountLock serializes token refresh per account so a burst of requests
@@ -320,14 +309,17 @@ func (c *Client) rememberProfile(ctx context.Context, accountID string, profile 
 // Adapter wires the capability surface.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           ProviderID,
-		Credential:   credentialCodec{},
-		Login:        c,
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{},
-		Prober:       c,
+		ID:              ProviderID,
+		Credential:      credentialCodec{},
+		Login:           c,
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{},
+		Prober:          c,
+		UpstreamDialect: providers.DialectOpenAIChat,
+		NativeEntries:   []providers.NativeEntry{providers.NativeEntryChat},
+		NativeChat:      c,
 	}
 }
 
@@ -339,16 +331,4 @@ type classifier struct{}
 
 func (classifier) Classify(status int, body string) providers.ClassifiedError {
 	return Classify(status, body)
-}
-
-func (c *Client) storedReasoning(ctx context.Context, model string) string {
-	reader, ok := c.store.(ModelSettingReader)
-	if !ok {
-		return ""
-	}
-	stored, err := reader.GetProviderModelSetting(ctx, ProviderID, accounts.CanonicalModelID(model))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(stored.ReasoningEffort)
 }

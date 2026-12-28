@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "meta", "live": false, "body": {"model": "meta-m3", "messages": [{"role": "user", "content": "hi-507"}], "stream": false, "max_tokens": 128}}

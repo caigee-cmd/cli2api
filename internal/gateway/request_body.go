@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/caigee-cmd/cli2api/internal/core/admission"
 )
 
 // Compressed request bodies.
@@ -50,28 +52,41 @@ var ErrInflatedBodyTooLarge = errors.New("decompressed request body too large")
 // The returned reader must be closed by the caller only when it is not the raw
 // body; requestBodyReader handles that.
 func decodeRequestBody(w http.ResponseWriter, r *http.Request, wireLimit, inflatedLimit int64) requestBodyReader {
+	var budget *admission.BodyBudget
+	if r != nil {
+		budget = bodyBudgetFromContext(r.Context())
+	}
 	body := http.MaxBytesReader(w, r.Body, wireLimit)
 	encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
 	// A client may send a preference list; only a single applied encoding is
 	// meaningful on a request, so anything else is rejected below.
 	switch encoding {
 	case "", "identity":
-		return requestBodyReader{Reader: body, raw: body}
+		var reader io.Reader = body
+		if budget != nil {
+			reader = budget.Wrap(r.Context(), reader)
+		}
+		return requestBodyReader{Reader: reader, raw: body, budget: budget}
 	case "gzip", "x-gzip":
 		// The gzip header itself is tiny, but read it through the same wire
 		// limiter so a hostile client cannot stream megabytes of compressed
 		// garbage into the decompressor's input buffer.
 		gz, err := gzip.NewReader(body)
 		if err != nil {
-			return requestBodyReader{err: fmt.Errorf("invalid gzip body: %w", err), raw: body}
+			return requestBodyReader{err: fmt.Errorf("invalid gzip body: %w", err), raw: body, budget: budget}
+		}
+		var reader io.Reader = &inflatedLimitReader{r: gz, n: inflatedLimit}
+		if budget != nil {
+			reader = budget.Wrap(r.Context(), reader)
 		}
 		return requestBodyReader{
-			Reader: &inflatedLimitReader{r: gz, n: inflatedLimit},
+			Reader: reader,
 			gz:     gz,
 			raw:    body,
+			budget: budget,
 		}
 	default:
-		return requestBodyReader{err: fmt.Errorf("%w: %s", ErrUnsupportedContentEncoding, encoding), raw: body}
+		return requestBodyReader{err: fmt.Errorf("%w: %s", ErrUnsupportedContentEncoding, encoding), raw: body, budget: budget}
 	}
 }
 
@@ -121,9 +136,10 @@ func (r *inflatedLimitReader) rejectIfMore() (int, error) {
 // without leaking the gzip reader.
 type requestBodyReader struct {
 	io.Reader
-	gz  *gzip.Reader
-	raw io.Closer
-	err error
+	gz     *gzip.Reader
+	raw    io.Closer
+	budget *admission.BodyBudget
+	err    error
 }
 
 // Close releases the gzip reader and the underlying body.
@@ -142,25 +158,17 @@ func (b requestBodyReader) Close() error {
 			firstErr = err
 		}
 	}
-	return firstErr
-}
-
-// requestBodyCompressed reports whether the request carried a decoded encoding,
-// for logging and diagnostics only.
-func requestBodyCompressed(r *http.Request) bool {
-	switch strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))) {
-	case "gzip", "x-gzip":
-		return true
-	default:
-		return false
+	if b.budget != nil {
+		b.budget.Release()
 	}
+	return firstErr
 }
 
 func isRequestBodyTooLarge(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrInflatedBodyTooLarge) {
+	if errors.Is(err, ErrInflatedBodyTooLarge) || errors.Is(err, admission.ErrBodyBudgetExhausted) {
 		return true
 	}
 	var maxBytes *http.MaxBytesError
@@ -184,6 +192,10 @@ func writeAnthropicRequestBodyError(w http.ResponseWriter, err error) {
 }
 
 func classifyRequestBodyError(err error) (status int, code, msg string) {
+	var admissionErr *admission.Error
+	if errors.As(err, &admissionErr) {
+		return admissionErr.HTTPStatus(), admissionErr.Code(), admissionErr.Error()
+	}
 	if errors.Is(err, ErrUnsupportedContentEncoding) {
 		return http.StatusUnsupportedMediaType, "unsupported_content_encoding", err.Error()
 	}

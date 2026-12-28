@@ -156,6 +156,28 @@ test("uses the Qoder catalog input limit for MiniMax-M3", () => {
   assert.equal(body.parameters.enable_thinking, true);
 });
 
+test("uses the Qoder catalog output limit when the client omits max_tokens", () => {
+  const body = buildPlainChatBody({
+    messages: [{ role: "user", content: "hi" }],
+    model: "qwen3.8-max",
+    modelConfig: { key: "qmodel", max_input_tokens: 1000000, max_output_tokens: 128000 },
+  });
+  assert.equal(body.model_config.max_input_tokens, 1000000);
+  assert.equal(body.parameters.max_tokens, 128000);
+});
+
+test("clamps client input and output limits to catalog maxima", () => {
+  const body = buildPlainChatBody({
+    messages: [{ role: "user", content: "hi" }],
+    model: "qwen3.8-max",
+    modelConfig: { key: "qmodel", max_input_tokens: 1000000, max_output_tokens: 128000 },
+    maxTokens: 256000,
+    maxInputTokens: 2000000,
+  });
+  assert.equal(body.model_config.max_input_tokens, 1000000);
+  assert.equal(body.parameters.max_tokens, 128000);
+});
+
 test("normalizes OpenAI tool history and repairs missing tool ids", () => {
   const messages = normalizeMessagesForUpstream([
     { role: "user", content: "inspect the repo" },

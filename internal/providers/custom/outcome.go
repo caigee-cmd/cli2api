@@ -29,6 +29,36 @@ type streamUsage struct {
 	prompt     int
 	completion int
 	cacheRead  int
+	present    bool
+}
+
+// chatContentDeltaPayload is the cheap gate before the full aggregate decode.
+// Content/reasoning deltas without tool_calls, usage, error, or a non-null
+// finish_reason take a smaller typed struct (same idea as Zhipu / FreeMilk / Kimi).
+func chatContentDeltaPayload(data string) bool {
+	if strings.Contains(data, `"tool_calls"`) || strings.Contains(data, `"usage"`) || strings.Contains(data, `"error"`) {
+		return false
+	}
+	return !strings.Contains(data, `"finish_reason":"`) && !strings.Contains(data, `"finish_reason": "`)
+}
+
+func chatPlainContentDelta(data string) (content, reasoning string, ok bool) {
+	var chunk struct {
+		Choices []struct {
+			Delta struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal([]byte(data), &chunk) != nil {
+		return "", "", false
+	}
+	for _, choice := range chunk.Choices {
+		content += choice.Delta.Content
+		reasoning += choice.Delta.ReasoningContent
+	}
+	return content, reasoning, true
 }
 
 func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error) {
@@ -36,7 +66,8 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	agg := &sseAggregate{tools: map[int]*collectedTool{}, finish: "stop"}
+	// Pass-through: do not invent finish_reason "stop" when upstream omits it.
+	agg := &sseAggregate{tools: map[int]*collectedTool{}}
 	sawDone, sawFinish := false, false
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
@@ -50,6 +81,13 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 		if data == "[DONE]" {
 			sawDone = true
 			continue
+		}
+		if chatContentDeltaPayload(data) {
+			if deltaContent, deltaReasoning, ok := chatPlainContentDelta(data); ok {
+				agg.content.WriteString(deltaContent)
+				agg.reasoning.WriteString(deltaReasoning)
+				continue
+			}
 		}
 		var chunk struct {
 			Error *struct {
@@ -71,13 +109,7 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
-			Usage struct {
-				PromptTokens     int `json:"prompt_tokens"`
-				CompletionTokens int `json:"completion_tokens"`
-				PromptDetails    struct {
-					CachedTokens int `json:"cached_tokens"`
-				} `json:"prompt_tokens_details"`
-			} `json:"usage"`
+			Usage json.RawMessage `json:"usage"`
 		}
 		if json.Unmarshal([]byte(data), &chunk) != nil {
 			continue
@@ -89,10 +121,21 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 			}
 			return providers.ChatOutcome{}, fmt.Errorf("custom stream: %s", message)
 		}
-		if chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 {
-			agg.usage.prompt = chunk.Usage.PromptTokens
-			agg.usage.completion = chunk.Usage.CompletionTokens
-			agg.usage.cacheRead = chunk.Usage.PromptDetails.CachedTokens
+		if len(chunk.Usage) > 0 && string(chunk.Usage) != "null" {
+			var usage struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+				PromptDetails    struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+			}
+			if json.Unmarshal(chunk.Usage, &usage) == nil {
+				// Pass-through: only label usage.source when upstream sent usage.
+				agg.usage.present = true
+				agg.usage.prompt = usage.PromptTokens
+				agg.usage.completion = usage.CompletionTokens
+				agg.usage.cacheRead = usage.PromptDetails.CachedTokens
+			}
 		}
 		for _, choice := range chunk.Choices {
 			agg.content.WriteString(choice.Delta.Content)
@@ -122,12 +165,15 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 		return providers.ChatOutcome{}, fmt.Errorf("custom stream ended without a terminal frame")
 	}
 	outcome := providers.ChatOutcome{
-		Model:            model,
-		Content:          agg.content.String(),
-		Reasoning:        agg.reasoning.String(),
-		FinishReason:     agg.finish,
-		PromptTokens:     agg.usage.prompt,
-		CompletionTokens: agg.usage.completion,
+		Model:        model,
+		Content:      agg.content.String(),
+		Reasoning:    agg.reasoning.String(),
+		FinishReason: agg.finish,
+	}
+	if agg.usage.present {
+		outcome.UsageSource = "upstream"
+		outcome.PromptTokens = agg.usage.prompt
+		outcome.CompletionTokens = agg.usage.completion
 	}
 	if agg.usage.cacheRead > 0 {
 		cached := agg.usage.cacheRead
@@ -208,7 +254,8 @@ func jsonCompletionToSSE(raw []byte, model string) ([]byte, error) {
 		buf.WriteString("\n\n")
 	}
 	if len(completion.Choices) == 0 {
-		write(map[string]any{"role": "assistant"}, "stop", nil)
+		// Pass-through: omit invented finish_reason when upstream returned no choice.
+		write(map[string]any{"role": "assistant"}, "", nil)
 		buf.WriteString("data: [DONE]\n\n")
 		return []byte(buf.String()), nil
 	}
@@ -239,9 +286,7 @@ func jsonCompletionToSSE(raw []byte, model string) ([]byte, error) {
 	if len(choice.Message.ToolCalls) > 0 && (finish == "" || finish == "stop") {
 		finish = "tool_calls"
 	}
-	if finish == "" {
-		finish = "stop"
-	}
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
 	var usage map[string]any
 	if completion.Usage.PromptTokens > 0 || completion.Usage.CompletionTokens > 0 {
 		usage = map[string]any{

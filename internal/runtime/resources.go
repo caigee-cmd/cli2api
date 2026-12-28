@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
@@ -120,14 +121,26 @@ func collectResources(workers map[string]int, prev *map[int]procTime) ResourceSn
 	}
 	*prev = next
 
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
 	if snap.Server.PID == 0 {
 		snap.Server.PID = selfPID
 	}
-	snap.Server.HeapBytes = int64(ms.HeapAlloc)
+	snap.Server.HeapBytes = int64(heapAllocBytes())
 	snap.Server.Goroutines = runtime.NumGoroutine()
 	return snap
+}
+
+// heapAllocBytes is the live heap object total (runtime.MemStats.HeapAlloc)
+// read from runtime/metrics. ReadMemStats stops the world; the maintenance
+// loop samples this while requests are in flight.
+func heapAllocBytes() uint64 {
+	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(sample)
+	if sample[0].Value.Kind() == metrics.KindUint64 {
+		return sample[0].Value.Uint64()
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return ms.HeapAlloc
 }
 
 type procStat struct {

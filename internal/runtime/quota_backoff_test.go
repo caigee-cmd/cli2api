@@ -74,6 +74,36 @@ func agedExceeded(age time.Duration) *accounts.QuotaSnapshot {
 	}
 }
 
+func agedHealthyQuota(age time.Duration) *accounts.QuotaSnapshot {
+	return &accounts.QuotaSnapshot{
+		Used: 100, Total: 1000, Remaining: 900, Percentage: 10,
+		Unit: "credits", Exceeded: false,
+		FetchedAt: time.Now().UTC().Add(-age).Format(time.RFC3339),
+	}
+}
+
+func TestRefreshStaleQuotaRefreshesOldHealthySnapshot(t *testing.T) {
+	prober := &scriptedProber{exceeded: true}
+	manager, id := newQuotaBackoffTestManager(t, prober)
+	ctx := context.Background()
+
+	manager.Pool().MergeQuota(id, agedHealthyQuota(10*time.Minute))
+	manager.refreshStaleQuota(ctx)
+	if prober.calls != 0 {
+		t.Fatalf("fresh healthy snapshot was probed: calls=%d", prober.calls)
+	}
+
+	manager.Pool().MergeQuota(id, agedHealthyQuota(healthyQuotaRefreshInterval+time.Minute))
+	manager.refreshStaleQuota(ctx)
+	if prober.calls != 1 {
+		t.Fatalf("old healthy snapshot was not revalidated: calls=%d", prober.calls)
+	}
+	item, _ := manager.Pool().ByID(id)
+	if item.Quota == nil || !item.Quota.Exceeded {
+		t.Fatalf("fresh exhausted snapshot was not applied: %+v", item.Quota)
+	}
+}
+
 func TestRefreshStaleQuotaBacksOffExhaustedAccount(t *testing.T) {
 	prober := &scriptedProber{exceeded: true}
 	manager, id := newQuotaBackoffTestManager(t, prober)

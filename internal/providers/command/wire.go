@@ -150,6 +150,44 @@ func (s *streamStats) describe() string {
 		s.events, s.bytesRead, last, s.contentSeen)
 }
 
+// contentDeltaNDJSON is the cheap gate before the full generateEvent decode.
+// text-delta / reasoning-delta lines without tool, usage, finish, or error
+// fields take a smaller typed struct (same idea as Kimi / custom SSE gates).
+func contentDeltaNDJSON(line string) bool {
+	if strings.Contains(line, `"type":"text-delta"`) || strings.Contains(line, `"type": "text-delta"`) {
+		return !ndjsonHasHeavyFields(line)
+	}
+	if strings.Contains(line, `"type":"reasoning-delta"`) || strings.Contains(line, `"type": "reasoning-delta"`) {
+		return !ndjsonHasHeavyFields(line)
+	}
+	return false
+}
+
+func ndjsonHasHeavyFields(line string) bool {
+	// text/reasoning deltas carry `text` only. Anything that looks like a tool
+	// fragment, finish, usage, or error must take the full generateEvent decode.
+	return strings.Contains(line, `"input"`) ||
+		strings.Contains(line, `"args"`) ||
+		strings.Contains(line, `"finishReason"`) ||
+		strings.Contains(line, `"usage"`) ||
+		strings.Contains(line, `"totalUsage"`) ||
+		strings.Contains(line, `"error"`) ||
+		strings.Contains(line, `"toolCallId"`) ||
+		strings.Contains(line, `"toolName"`)
+}
+
+func plainContentDeltaEvent(line string) (generateEvent, bool) {
+	var plain struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal([]byte(line), &plain) != nil || plain.Type == "" {
+		return generateEvent{}, false
+	}
+	return generateEvent{Type: plain.Type, ID: plain.ID, Text: plain.Text}, true
+}
+
 // streamEventsObserved parses the NDJSON body line by line. Blank lines are
 // skipped; malformed lines are tolerated (a stray keep-alive must not kill the
 // stream). Every well-formed event is recorded in stats so a later truncation
@@ -166,7 +204,18 @@ func streamEventsObserved(r io.Reader, stats *streamStats, onEvent func(generate
 			trimmed := strings.TrimSpace(string(line))
 			if trimmed != "" {
 				var event generateEvent
-				if json.Unmarshal([]byte(trimmed), &event) == nil && event.Type != "" {
+				ok := false
+				if contentDeltaNDJSON(trimmed) {
+					if plain, plainOK := plainContentDeltaEvent(trimmed); plainOK {
+						event, ok = plain, true
+					}
+				}
+				if !ok {
+					if json.Unmarshal([]byte(trimmed), &event) == nil && event.Type != "" {
+						ok = true
+					}
+				}
+				if ok {
 					if stats != nil {
 						stats.observe(event)
 					}

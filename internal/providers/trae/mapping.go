@@ -26,6 +26,14 @@ func applySoloChatFields(obj map[string]any, req translate.ChatRequest, maxMode 
 	if obj == nil {
 		return
 	}
+	maxOutput := caps.MaxOutput
+	if maxMode && caps.MaxMode && caps.MaxOutputMax > maxOutput {
+		maxOutput = caps.MaxOutputMax
+	}
+	if limit := providers.ResolveMaxOutputTokens(req, maxOutput, 0); limit > 0 {
+		obj["max_tokens"] = limit
+		delete(obj, "max_completion_tokens")
+	}
 	for _, key := range []string{
 		"enable_thinking", "enable_reasoning", "is_reasoning", "reasoning_effort",
 		"reasoning_budget_tokens", "thinking", "context_length", "max_input_tokens",
@@ -43,8 +51,9 @@ func applySoloChatFields(obj map[string]any, req translate.ChatRequest, maxMode 
 	} else {
 		level = requestedReasoningLevel(req)
 		if level == "" {
-			level = storedLevel
+			level = providers.LockedReasoningDefault(caps)
 		}
+		_ = storedLevel // pass-through: console stored effort is not invented
 		level = clampReasoningLevel(level, caps)
 	}
 	if level == "" || level == "none" {
@@ -55,9 +64,10 @@ func applySoloChatFields(obj map[string]any, req translate.ChatRequest, maxMode 
 	// llm_utils_chat carries conversation_id / session_id, and a fresh pair on
 	// every call splits one chat into one-shot sessions, so the prefix cache
 	// never matches and every turn is billed uncached. Derive both from the
-	// account and the gateway session, the same way WorkBuddy reuses
-	// X-Conversation-ID. Without a session there is nothing stable to reuse,
-	// so the ids stay per-request.
+	// account and the gateway session key (header, conversation id, or the
+	// default ContentSessionSeed when clients omit headers), the same way
+	// WorkBuddy reuses X-Conversation-ID. Without a session there is nothing
+	// stable to reuse, so the ids stay per-request.
 	conversationID := conversationIDFor(uid, session)
 	obj["conversation_id"] = conversationID
 	obj["session_id"] = conversationID
@@ -95,7 +105,8 @@ func resolvedReasoningLevel(req translate.ChatRequest, storedLevel string, caps 
 	}
 	level := requestedReasoningLevel(req)
 	if level == "" {
-		level = storedLevel
+		level = providers.LockedReasoningDefault(caps)
 	}
+	_ = storedLevel
 	return clampReasoningLevel(level, caps)
 }

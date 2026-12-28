@@ -3,14 +3,16 @@ package runtime_test
 import (
 	"context"
 	"fmt"
-	"github.com/caigee-cmd/cli2api/internal/accounts"
-	accountruntime "github.com/caigee-cmd/cli2api/internal/runtime"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
+	accountruntime "github.com/caigee-cmd/cli2api/internal/runtime"
 	sqlstore "github.com/caigee-cmd/cli2api/internal/store"
 )
 
@@ -153,6 +155,167 @@ func TestReloadProxyURLRestartsOnlyInheritingQoder(t *testing.T) {
 	}
 	if restarted[trae.ID] {
 		t.Fatal("Trae account was restarted (in-process)")
+	}
+}
+
+// TestQoderPATProxyChangeDoesNotStopWorker ensures a qoder-pat-v1 account is
+// not stopped/re-upserted when its proxy (or the inherited global proxy)
+// changes. stopAccount would Remove the pool item even though no worker exists.
+func TestQoderPATProxyChangeDoesNotStopWorker(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlstore.OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	inherits, err := store.Create(ctx, accounts.CreateAccount{Name: "PAT-Inherit", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownProxy, err := store.Create(ctx, accounts.CreateAccount{Name: "PAT-Own", Enabled: true, ProxyURL: "http://old.example:8080"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{inherits.ID, ownProxy.ID} {
+		if err := store.SaveCredentialPayload(ctx, id, qoder.PATCredentialFormat, []byte("a-valid-pat-value-123456")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	starter := &fakeStarter{}
+	manager := accountruntime.NewManager(accountruntime.ManagerConfig{DataDir: t.TempDir()}, store, starter)
+	defer manager.Close()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(starter.accounts) != 0 {
+		t.Fatalf("PAT accounts spawned a worker: starts = %d", len(starter.accounts))
+	}
+
+	pool := manager.Pool()
+	mark := func(id string) {
+		t.Helper()
+		pool.MarkClassified(id, executor.Classified{
+			Kind: accounts.KindQuota, Cooldown: time.Hour, Message: "quota-marker",
+			Source: executor.CooldownSourceUpstream,
+		})
+		item, ok := pool.ByID(id)
+		if !ok || item.UpstreamDownUntil.IsZero() {
+			t.Fatalf("expected PAT account %s in pool with cooldown, ok=%v item=%+v", id, ok, item)
+		}
+	}
+	assertPreserved := func(id, what string) {
+		t.Helper()
+		item, ok := pool.ByID(id)
+		if !ok {
+			t.Fatalf("PAT account %s missing from pool after %s", id, what)
+		}
+		if item.UpstreamDownUntil.IsZero() || item.LastError != "quota-marker" {
+			t.Fatalf("%s stopped/re-upserted PAT account %s: %+v", what, id, item)
+		}
+	}
+	mark(inherits.ID)
+	mark(ownProxy.ID)
+
+	if err := manager.ReloadProxyURL(ctx, "http://new-global.example:8080"); err != nil {
+		t.Fatalf("ReloadProxyURL: %v", err)
+	}
+	assertPreserved(inherits.ID, "global proxy change")
+
+	proxy := "http://account.example:9090"
+	if err := manager.Update(ctx, ownProxy.ID, accounts.UpdateAccount{ProxyURL: &proxy}); err != nil {
+		t.Fatalf("Update proxy: %v", err)
+	}
+	assertPreserved(ownProxy.ID, "account proxy change")
+	if len(starter.accounts) != 0 {
+		t.Fatalf("proxy change spawned a worker for PAT: starts = %d", len(starter.accounts))
+	}
+}
+
+// TestQoderNativeProxyChangeRestartsWorker keeps the legacy child-process path:
+// a Qoder account without a PAT payload must recycle its worker when the
+// account proxy changes so the daemon inherits the new env.
+func TestQoderNativeProxyChangeRestartsWorker(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlstore.OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	account, err := store.Create(ctx, accounts.CreateAccount{Name: "Native", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	starter := &fakeStarter{}
+	manager := accountruntime.NewManager(accountruntime.ManagerConfig{DataDir: t.TempDir()}, store, starter)
+	defer manager.Close()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(starter.accounts) != 1 {
+		t.Fatalf("native account initial starts = %d, want 1", len(starter.accounts))
+	}
+
+	proxy := "http://account.example:9090"
+	if err := manager.Update(ctx, account.ID, accounts.UpdateAccount{ProxyURL: &proxy}); err != nil {
+		t.Fatalf("Update proxy: %v", err)
+	}
+	if len(starter.accounts) != 2 {
+		t.Fatalf("native account proxy change starts = %d, want 2", len(starter.accounts))
+	}
+	if starter.accounts[1].ID != account.ID {
+		t.Fatalf("restarted wrong account: %q", starter.accounts[1].ID)
+	}
+}
+
+func TestQoderPATMaxInFlightChangeDoesNotStopWorker(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlstore.OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	account, err := store.Create(ctx, accounts.CreateAccount{Name: "PAT-Cap", Enabled: true, MaxInFlight: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveCredentialPayload(ctx, account.ID, qoder.PATCredentialFormat, []byte("a-valid-pat-value-123456")); err != nil {
+		t.Fatal(err)
+	}
+
+	starter := &fakeStarter{}
+	manager := accountruntime.NewManager(accountruntime.ManagerConfig{DataDir: t.TempDir()}, store, starter)
+	defer manager.Close()
+	if err := manager.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := manager.Pool()
+	pool.MarkClassified(account.ID, executor.Classified{
+		Kind: accounts.KindQuota, Cooldown: time.Hour, Message: "quota-marker",
+		Source: executor.CooldownSourceUpstream,
+	})
+
+	cap := 7
+	if err := manager.Update(ctx, account.ID, accounts.UpdateAccount{MaxInFlight: &cap}); err != nil {
+		t.Fatalf("Update MaxInFlight: %v", err)
+	}
+	item, ok := pool.ByID(account.ID)
+	if !ok {
+		t.Fatal("PAT account missing from pool after MaxInFlight change")
+	}
+	if item.MaxInFlight != 7 {
+		t.Fatalf("MaxInFlight = %d, want 7", item.MaxInFlight)
+	}
+	if item.UpstreamDownUntil.IsZero() || item.LastError != "quota-marker" {
+		t.Fatalf("MaxInFlight change must not drop cooldown: %+v", item)
+	}
+	if len(starter.accounts) != 0 {
+		t.Fatalf("MaxInFlight change spawned a worker for PAT: starts = %d", len(starter.accounts))
 	}
 }
 

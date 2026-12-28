@@ -12,6 +12,12 @@ export type UpdateAgentStatus = {
   error?: string
   started_at?: string
   finished_at?: string
+  source?: string
+  github_repository?: string
+  image_repository?: string
+  source_configurable?: boolean
+  same_version_refresh?: boolean
+  allow_downgrade?: boolean
 }
 
 export type UpdatePreparationStatus = {
@@ -20,20 +26,30 @@ export type UpdatePreparationStatus = {
   state: string
   current_version?: string
   target_version?: string
+  source?: string
   backup_path?: string
   error?: string
   started_at?: string
   finished_at?: string
 }
 
+export type UpdateSourceOption = {
+  id: string
+  label: string
+  github_repository: string
+  image_repository: string
+}
+
 export type SystemUpdateInfo = {
   current_version: string
   next_version?: string
+  same_version?: boolean
   skipped_versions?: string[]
   rollback_versions?: Array<{
     tag_name: string
     name?: string
     body?: string
+    target_commitish?: string
     published_at?: string
     html_url?: string
   }>
@@ -41,17 +57,24 @@ export type SystemUpdateInfo = {
     tag_name: string
     name?: string
     body?: string
+    target_commitish?: string
     published_at?: string
     html_url?: string
   }>
   has_update: boolean
   managed: boolean
   cached: boolean
+  source?: string
+  github_repository?: string
+  image_repository?: string
+  source_configurable?: boolean
+  sources?: UpdateSourceOption[]
   warning?: string
   release?: {
     tag_name: string
     name?: string
     body?: string
+    target_commitish?: string
     published_at?: string
     html_url?: string
   }
@@ -59,11 +82,51 @@ export type SystemUpdateInfo = {
   update?: UpdatePreparationStatus
 }
 
+export type ReliabilitySettings = {
+  circuit: {
+    auth: number
+    quota: number
+    not_ready: number
+    rate_limit: number
+    unavailable: number
+    default: number
+    window_seconds: number
+  }
+  retry: {
+    rate_limit: number
+    timeout: number
+    unavailable: number
+    auth: number
+    quota: number
+    default: number
+  }
+  wall_clock_seconds: number
+}
+
+export type RoutingHealth = {
+  circuit_policy?: ReliabilitySettings['circuit']
+  retry_policy?: ReliabilitySettings['retry']
+  wall_clock_seconds?: number
+  adaptive?: Array<{
+    key: string
+    error_ema: number
+    latency_ema_ms: number
+    samples: number
+    updated_at?: string
+  }>
+  circuits?: Array<{
+    key: string
+    count: number
+    reset_at?: string
+  }>
+}
+
 export type SystemSettings = {
   cross_provider_model_pool: boolean
   checkin_disabled_accounts: boolean
   proxy_url: string
-  routing_strategy: 'round-robin' | 'weighted-round-robin' | 'fill-first' | 'fefo' | 'least-quota-first' | 'most-quota-first'
+  routing_strategy: 'weighted-round-robin' | 'fill-first' | 'fefo' | 'least-busy' | 'adaptive'
+  aggregation_strategy_override: boolean
   workbuddy_checkin_time: string
   checkin_times: Record<string, string>
   timezone: string
@@ -79,6 +142,8 @@ export type SystemSettings = {
     last_escape_reason?: string
     last_miss_reason?: string
   }
+  reliability?: ReliabilitySettings
+  routing_health?: RoutingHealth
 }
 
 export type StartUpdateResult = {
@@ -95,11 +160,27 @@ export function fetchSystemUpdate(force = false) {
   return api<SystemUpdateInfo>(`/api/system/update${force ? '?force=1' : ''}`)
 }
 
+export function setSystemUpdateSource(source: string) {
+  return api<{ source: string; github_repository: string; image_repository: string; sources: UpdateSourceOption[] }>('/api/system/update/source', {
+    method: 'PUT',
+    body: JSON.stringify({ source }),
+  })
+}
+
 export function fetchSystemSettings() {
   return api<SystemSettings>('/api/system/settings')
 }
 
-export function updateSystemSettings(input: { cross_provider_model_pool?: boolean; checkin_disabled_accounts?: boolean; routing_strategy?: SystemSettings['routing_strategy']; proxy_url?: string; workbuddy_checkin_time?: string; checkin_times?: Record<string, string> }) {
+export function updateSystemSettings(input: {
+  cross_provider_model_pool?: boolean
+  checkin_disabled_accounts?: boolean
+  routing_strategy?: SystemSettings['routing_strategy']
+  aggregation_strategy_override?: boolean
+  proxy_url?: string
+  workbuddy_checkin_time?: string
+  checkin_times?: Record<string, string>
+  reliability?: ReliabilitySettings
+}) {
   return api<SystemSettings>('/api/system/settings', {
     method: 'PATCH',
     body: JSON.stringify(input),

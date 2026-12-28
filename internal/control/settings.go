@@ -243,8 +243,7 @@ func (s *Settings) UpdateProviderModelSetting(ctx context.Context, provider, mod
 // ModelContextKey normalizes a console setting key without treating an empty
 // input as the routing model "auto".
 func ModelContextKey(model string) string {
-	key := strings.ToLower(strings.TrimSpace(model))
-	return strings.NewReplacer("_", "-", " ", "-").Replace(key)
+	return accounts.CanonicalModelID(model)
 }
 
 // DefaultContextForModel is shared by catalog decoration and settings HTTP.

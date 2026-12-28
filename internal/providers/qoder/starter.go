@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
@@ -58,9 +59,12 @@ func (s *Starter) SetProxyAPIKey(value string) {
 }
 
 type execProcess struct {
-	cmd  *exec.Cmd
-	url  string
-	done chan error
+	cmd      *exec.Cmd
+	url      string
+	done     chan error
+	exited   chan struct{}
+	stopOnce sync.Once
+	stopErr  error
 }
 
 func (p *execProcess) URL() string        { return p.url }
@@ -72,13 +76,36 @@ func (p *execProcess) PID() int {
 	return p.cmd.Process.Pid
 }
 func (p *execProcess) Stop() error {
-	if p.cmd == nil || p.cmd.Process == nil {
+	if p == nil || p.cmd == nil || p.cmd.Process == nil {
 		return nil
 	}
-	if err := p.cmd.Process.Signal(os.Interrupt); err == nil {
-		return nil
-	}
-	return p.cmd.Process.Kill()
+	p.stopOnce.Do(func() {
+		// Try a graceful interrupt first, then escalate to Kill. Wait for the
+		// process to be reaped so its port and HOME are released before a
+		// replacement worker starts and no zombie is left behind.
+		if err := p.cmd.Process.Signal(os.Interrupt); err == nil {
+			select {
+			case <-p.exited:
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+		if err := p.cmd.Process.Kill(); err != nil {
+			select {
+			case <-p.exited:
+				return
+			default:
+				p.stopErr = err
+				return
+			}
+		}
+		select {
+		case <-p.exited:
+		case <-time.After(5 * time.Second):
+			p.stopErr = fmt.Errorf("worker process %d did not exit after kill", p.cmd.Process.Pid)
+		}
+	})
+	return p.stopErr
 }
 
 type prefixLogWriter struct {
@@ -196,10 +223,11 @@ func (s *Starter) Start(_ context.Context, account accounts.Account, home string
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	process := &execProcess{cmd: cmd, url: "http://127.0.0.1:" + strconv.Itoa(port), done: make(chan error, 1)}
+	process := &execProcess{cmd: cmd, url: "http://127.0.0.1:" + strconv.Itoa(port), done: make(chan error, 1), exited: make(chan struct{})}
 	go func() {
 		process.done <- cmd.Wait()
 		close(process.done)
+		close(process.exited)
 	}()
 	return process, nil
 }

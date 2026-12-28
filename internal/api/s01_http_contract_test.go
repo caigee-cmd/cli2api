@@ -309,7 +309,7 @@ func (a *blockedStagedAgent) ApplyPrepared(ctx context.Context, _ control.ApplyR
 	}
 }
 
-func TestMaintenanceApplyConflictAndFailedAgentUnblock(t *testing.T) {
+func TestMaintenanceApplyConflictAndAmbiguousFailureAdoptsPrepared(t *testing.T) {
 	srv := newS01HTTPServer(t)
 	srv.Update.Checker = &updateCheckerStub{info: control.Info{CurrentVersion: "v0.2.1", NextVersion: "v0.2.2", HasUpdate: true, Managed: true}}
 	agent := &blockedStagedAgent{
@@ -342,13 +342,16 @@ func TestMaintenanceApplyConflictAndFailedAgentUnblock(t *testing.T) {
 		t.Fatal("staged apply did not reach fake agent")
 	}
 	release()
-	waitForUpdateCondition(t, func() bool { return !srv.updater().Running.Load() && !srv.updater().Maintenance.Load() })
+	// A transport/apply error is ambiguous: the host may still report the
+	// prepared image as ready. In that state traffic must be unblocked and the
+	// existing running job must remain available for a retry.
+	waitForUpdateCondition(t, func() bool { return !srv.updater().Maintenance.Load() })
 	job := srv.snapshotUpdateJob()
-	if job == nil || job.State != "failed" || job.Error != "host apply failed" {
-		t.Fatalf("failed agent job=%+v", job)
+	if job == nil || job.State != "ready_to_apply" || job.Error != "" {
+		t.Fatalf("adopted prepared job=%+v", job)
 	}
-	if srv.updater().Maintenance.Load() || srv.updater().Running.Load() {
-		t.Fatal("failed agent should unblock traffic")
+	if srv.updater().Maintenance.Load() || !srv.updater().Running.Load() {
+		t.Fatal("prepared host state must unblock traffic while preserving the retryable job")
 	}
 	open := serveS01(t, srv, http.MethodGet, "/api/overview", "", "secret")
 	if open.Code != http.StatusOK {

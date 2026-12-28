@@ -2,7 +2,7 @@ import { Chip, Modal } from '@heroui/react'
 import { X } from '@phosphor-icons/react'
 import type { ReactNode } from 'react'
 import type { ModelInfo } from '@/api/types'
-import { modelIsFree } from '@/lib/format'
+import { formatTokens, modelIsFree } from '@/lib/format'
 import { accountProviderLabel, tieredTraeCaps } from '@/lib/provider'
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
@@ -11,13 +11,6 @@ type Props = {
   model: ModelInfo | null
   t: Translate
   onClose: () => void
-}
-
-function formatTokens(value?: number) {
-  if (!value) return '—'
-  if (value >= 1_000_000) return `${(value / 1_000_000).toString().replace(/\.0$/, '')}M`
-  if (value >= 1000) return `${Math.round(value / 1000)}k`
-  return String(value)
 }
 
 function DetailRow({ label, value }: { label: string; value: ReactNode }) {
@@ -44,8 +37,10 @@ export function ModelDetailsModal({ model, t, onClose }: Props) {
     : model.supports_images === false
       ? t('imageInputUnsupported')
       : t('imageInputNotDeclared')
-  const promptMax = traeTier?.prompt_max_tokens || model.prompt_max_tokens
-  const outputMax = traeTier?.max_output_tokens || model.max_output_tokens
+  const promptDev = traeTier?.prompt_max_tokens || model.prompt_max_tokens
+  const promptMax = traeTier?.prompt_max_tokens_max || model.prompt_max_tokens_max
+  const outputDev = traeTier?.max_output_tokens || model.max_output_tokens
+  const outputMax = traeTier?.max_output_tokens_max || model.max_output_tokens_max
   return (
     <Modal.Root isOpen onOpenChange={(next: boolean) => { if (!next) onClose() }}>
       <Modal.Backdrop variant="blur">
@@ -68,8 +63,18 @@ export function ModelDetailsModal({ model, t, onClose }: Props) {
                 <DetailRow label={t('providerCol')} value={providerLabel} />
 
                 <DetailRow label={t('contextWindowCol')} value={<span className="mono">{formatTokens(windowDev)}{windowMax && windowMax !== windowDev ? ` → ${formatTokens(windowMax)}` : ''}</span>} />
-                {promptMax ? <DetailRow label={t('promptMaxTokens')} value={<span className="mono">{formatTokens(promptMax)}</span>} /> : null}
-                {outputMax ? <DetailRow label={t('maxOutputTokens')} value={<span className="mono">{formatTokens(outputMax)}</span>} /> : null}
+                {promptDev ? (
+                  <DetailRow
+                    label={t('promptMaxTokens')}
+                    value={<span className="mono">{formatTokens(promptDev)}{promptMax && promptMax !== promptDev ? ` → ${formatTokens(promptMax)}` : ''}</span>}
+                  />
+                ) : null}
+                {outputDev ? (
+                  <DetailRow
+                    label={t('maxOutputTokens')}
+                    value={<span className="mono">{formatTokens(outputDev)}{outputMax && outputMax !== outputDev ? ` → ${formatTokens(outputMax)}` : ''}</span>}
+                  />
+                ) : null}
                 <DetailRow label={t('imageInput')} value={imageText} />
               </section>
 
@@ -96,5 +101,3 @@ export function ModelDetailsModal({ model, t, onClose }: Props) {
     </Modal.Root>
   )
 }
-
-export { formatTokens }

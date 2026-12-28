@@ -62,12 +62,12 @@ func TestApplyChatReasoningNoneNeverUpgrades(t *testing.T) {
 
 func TestApplyChatReasoningDisabledDoesNotHijackLevels(t *testing.T) {
 	caps := providers.ModelCapabilities{
-		ReasoningOptions: []string{"low", "high", "max"},
-		ReasoningDefault: "high",
+		ReasoningOptions:   []string{"low", "high", "max"},
+		ReasoningDefault:   "high",
+		CanDisableThinking: true,
 	}
-	// Negative controls: enabled thinking keeps the catalog default, while
-	// reasoning_effort:none degrades to the cheapest declared tier instead of
-	// being clamped back up to the default.
+	// Pass-through: enabled thinking with no effort invents nothing. Explicit
+	// none degrades to the cheapest declared tier; explicit low is preserved.
 	for _, tc := range []struct {
 		name       string
 		req        translate.ChatRequest
@@ -75,7 +75,7 @@ func TestApplyChatReasoningDisabledDoesNotHijackLevels(t *testing.T) {
 	}{
 		{"enabled thinking", translate.ChatRequest{
 			Model: "deepseek-v4.1-flash", Thinking: json.RawMessage(`{"type":"enabled"}`),
-		}, "high"},
+		}, ""},
 		{"effort none degrades to lowest declared", translate.ChatRequest{
 			Model: "deepseek-v4.1-flash", ReasoningEffort: json.RawMessage(`"none"`),
 		}, "low"},
@@ -89,8 +89,9 @@ func TestApplyChatReasoningDisabledDoesNotHijackLevels(t *testing.T) {
 			if _, ok := obj["thinking"]; ok {
 				t.Fatalf("level path must not set thinking marker: %v", obj)
 			}
-			if obj["reasoning_effort"] != tc.wantEffort {
-				t.Fatalf("reasoning_effort=%v want %s", obj["reasoning_effort"], tc.wantEffort)
+			got, _ := obj["reasoning_effort"].(string)
+			if got != tc.wantEffort {
+				t.Fatalf("reasoning_effort=%v want %q", obj["reasoning_effort"], tc.wantEffort)
 			}
 		})
 	}

@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "meta", "live": false, "body": {"model": "meta-m0", "messages": [{"role": "user", "content": "hi-567"}], "stream": false}}

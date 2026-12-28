@@ -32,6 +32,12 @@ func TestHandleModelsUsesAggregationKeyList(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	if got := rec.Header().Get("Vary"); got != "Authorization, X-Api-Key" {
+		t.Fatalf("Vary = %q, want identity headers", got)
+	}
 	var body struct {
 		Data []map[string]any `json:"data"`
 	}
@@ -51,7 +57,7 @@ func TestHandleModelsUsesAggregationKeyList(t *testing.T) {
 	}
 }
 
-func TestHandleModelsAggregationKeyWithoutCallbackKeepsPrefixOff(t *testing.T) {
+func TestHandleModelsAggregationKeyWithoutCallbackFailsClosed(t *testing.T) {
 	h := &Handler{
 		Models: func(bool, string) ([]map[string]any, error) {
 			return []map[string]any{{"id": "kimi-k2.6", "object": "model", "provider": "qoder"}}, nil
@@ -67,7 +73,7 @@ func TestHandleModelsAggregationKeyWithoutCallbackKeepsPrefixOff(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if len(body.Data) != 1 || body.Data[0]["id"] != "kimi-k2.6" {
-		t.Fatalf("data=%v", body.Data)
+	if len(body.Data) != 0 {
+		t.Fatalf("aggregation key without callback leaked raw models: %v", body.Data)
 	}
 }

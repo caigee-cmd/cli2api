@@ -11,7 +11,7 @@ import (
 )
 
 func Classify(status int, body string) providers.ClassifiedError {
-	message := upstreamMessage(body)
+	message := providers.RedactUpstreamBody(upstreamMessage(body), 0)
 	lower := strings.ToLower(message)
 	switch {
 	case status == http.StatusUnauthorized || strings.Contains(lower, "unauthorized") || strings.Contains(lower, "invalid token"):

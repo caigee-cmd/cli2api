@@ -63,9 +63,9 @@ func TestExpandImportWorkbuddyAccountsSingle(t *testing.T) {
 			"enterpriseId":"e1"
 		}]
 	}`)
-	items, err := ExpandImport(payload)
+	items, err := expandImport(payload)
 	if err != nil {
-		t.Fatalf("ExpandImport: %v", err)
+		t.Fatalf("expandImport: %v", err)
 	}
 	if len(items) != 1 || !items[0].Ready {
 		t.Fatalf("items=%+v", items)
@@ -86,9 +86,9 @@ func TestExpandImportWorkbuddyAccountsMany(t *testing.T) {
 			{"uid":"u2","nickname":"Two","domain":"workbuddy.ai","accessToken":"at2","refreshToken":"rt2","expiresAt":2,"enterpriseId":"e2"}
 		]
 	}`)
-	items, err := ExpandImport(payload)
+	items, err := expandImport(payload)
 	if err != nil {
-		t.Fatalf("ExpandImport: %v", err)
+		t.Fatalf("expandImport: %v", err)
 	}
 	if len(items) != 2 {
 		t.Fatalf("len=%d", len(items))
@@ -108,7 +108,7 @@ func TestExpandImportRejectsBadEntry(t *testing.T) {
 			{"uid":"u2","nickname":"missing-token"}
 		]
 	}`)
-	_, err := ExpandImport(payload)
+	_, err := expandImport(payload)
 	if err == nil || !strings.Contains(err.Error(), "accounts[1]") {
 		t.Fatalf("expected accounts[1] error, got %v", err)
 	}
@@ -178,9 +178,9 @@ func TestSplitImportClientExportTypePack(t *testing.T) {
 	if len(chunks) != 2 {
 		t.Fatalf("len=%d", len(chunks))
 	}
-	items, err := ExpandImport(payload)
+	items, err := expandImport(payload)
 	if err != nil {
-		t.Fatalf("ExpandImport: %v", err)
+		t.Fatalf("expandImport: %v", err)
 	}
 	if len(items) != 2 || !items[0].Ready || !items[1].Ready {
 		t.Fatalf("items=%+v", items)

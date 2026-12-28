@@ -54,6 +54,9 @@ type CheckinResult struct {
 	Message       string  `json:"message"`
 	RewardCredits float64 `json:"reward_credits,omitempty"`
 	Streak        int     `json:"streak,omitempty"`
+	// ProviderRequestID is the upstream request identifier for a claim when
+	// the provider returned one. It is never synthesized locally.
+	ProviderRequestID string `json:"provider_request_id,omitempty"`
 	// EarliestCheckin is the upstream daily window start as HH:MM in the
 	// provider's configured timezone. Empty means the provider did not expose it.
 	EarliestCheckin string `json:"earliest_checkin,omitempty"`

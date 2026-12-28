@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -20,6 +21,12 @@ const (
 	AttemptStatusOK       = "ok"
 	AttemptStatusError    = "error"
 	AttemptStatusFailover = "failover"
+
+	// RequestErrorCodeGatewayRestart marks an in-flight request abandoned by a
+	// process restart/replacement. Startup reconciliation writes this terminal
+	// reason so open rows from the previous process do not linger forever.
+	RequestErrorCodeGatewayRestart    = "gateway_restart"
+	RequestErrorMessageGatewayRestart = "gateway restarted before request completed"
 )
 
 var ErrRequestLogNotFound = errors.New("request log not found")
@@ -46,6 +53,8 @@ type RequestLog struct {
 	Credits            *float64   `json:"credits,omitempty"`
 	LatencyMs          *int       `json:"latency_ms,omitempty"`
 	TTFBMs             *int       `json:"ttfb_ms,omitempty"`
+	ParseMs            *int       `json:"parse_ms,omitempty"`
+	UpstreamStartMs    *int       `json:"upstream_start_ms,omitempty"`
 	ErrorKind          string     `json:"error_kind,omitempty"`
 	ErrorCode          string     `json:"error_code,omitempty"`
 	ErrorMessage       string     `json:"error_message,omitempty"`
@@ -63,12 +72,51 @@ type RequestLog struct {
 	UsageDetail         *RequestUsageDetail      `json:"usage_detail,omitempty"`
 }
 
+// RequestUsageDetail stores one usage/credit observation with its provenance.
+// Value is the provider-neutral numeric amount in Unit; Credit is the
+// compatibility view of Value in credits. A nil Value/Credit means unknown,
+// never a fabricated zero. Source, Estimated and Reconciled describe whether
+// the number came from upstream, an estimate, or a later reconciliation.
 type RequestUsageDetail struct {
-	RequestID string    `json:"request_id"`
-	CreatedAt time.Time `json:"created_at"`
-	Provider  string    `json:"provider,omitempty"`
-	Credit    *float64  `json:"credit,omitempty"`
-	Unit      string    `json:"unit,omitempty"`
+	RequestID  string    `json:"request_id"`
+	CreatedAt  time.Time `json:"created_at"`
+	Provider   string    `json:"provider,omitempty"`
+	Credit     *float64  `json:"credit,omitempty"`
+	Value      *float64  `json:"value,omitempty"`
+	Unit       string    `json:"unit,omitempty"`
+	Source     string    `json:"source,omitempty"`
+	Estimated  bool      `json:"estimated,omitempty"`
+	Reconciled bool      `json:"reconciled,omitempty"`
+}
+
+// EffectiveValue returns the canonical numeric usage value, falling back to
+// the legacy Credit field. It keeps nil for unknown observations.
+func (d RequestUsageDetail) EffectiveValue() *float64 {
+	if d.Value != nil {
+		return d.Value
+	}
+	return d.Credit
+}
+
+// NormalizeUsageDetail fills the canonical provenance fields for a detail row
+// without inventing a value when the provider supplied none.
+func NormalizeUsageDetail(detail RequestUsageDetail) RequestUsageDetail {
+	if detail.Value == nil && detail.Credit != nil {
+		value := *detail.Credit
+		detail.Value = &value
+	}
+	if detail.Credit == nil && detail.Value != nil {
+		credit := *detail.Value
+		detail.Credit = &credit
+	}
+	if strings.TrimSpace(detail.Unit) == "" {
+		detail.Unit = "credits"
+	}
+	detail.Source = strings.TrimSpace(detail.Source)
+	if detail.Source == "" && detail.Estimated {
+		detail.Source = "estimate"
+	}
+	return detail
 }
 
 type RequestStreamDiagnostic struct {
@@ -97,11 +145,16 @@ type RequestAttempt struct {
 	Status           string     `json:"status"`
 	HTTPStatus       *int       `json:"http_status,omitempty"`
 	ErrorKind        string     `json:"error_kind,omitempty"`
+	ErrorCode        string     `json:"error_code,omitempty"`
 	ErrorMessage     string     `json:"error_message,omitempty"`
+	RouteModel       string     `json:"route_model,omitempty"`
 	LatencyMs        *int       `json:"latency_ms,omitempty"`
 	PromptTokens     *int       `json:"prompt_tokens,omitempty"`
 	CompletionTokens *int       `json:"completion_tokens,omitempty"`
 	UsageSource      string     `json:"usage_source,omitempty"`
+	// UpstreamStartMs is transient telemetry inserted by the recorder. It moves
+	// the first attempt's receipt-to-upstream duration onto request_logs.
+	UpstreamStartMs *int `json:"-"`
 }
 
 type RequestLogFilter struct {
@@ -134,6 +187,7 @@ type RequestStats struct {
 	Window    RequestStatsWindow   `json:"window"`
 	Totals    RequestStatsTotals   `json:"totals"`
 	Latency   RequestStatsLatency  `json:"latency"`
+	Gateway   RequestStatsGateway  `json:"gateway"`
 	Tokens    RequestStatsTokens   `json:"tokens"`
 	Status    []RequestStatsBucket `json:"status"`
 	Errors    []RequestStatsBucket `json:"errors"`
@@ -156,14 +210,39 @@ type RequestStatsWindow struct {
 }
 
 type RequestStatsTotals struct {
-	Requests    int     `json:"requests"`
-	OK          int     `json:"ok"`
-	Incomplete  int     `json:"incomplete"`
-	Error       int     `json:"error"`
-	Canceled    int     `json:"canceled"`
-	Streaming   int     `json:"streaming"`
+	Requests   int `json:"requests"`
+	OK         int `json:"ok"`
+	Incomplete int `json:"incomplete"`
+	Error      int `json:"error"`
+	Canceled   int `json:"canceled"`
+	Streaming  int `json:"streaming"`
+	// SuccessRate keeps its historical meaning: fully completed requests over
+	// every request in the window, cancellations included.
 	SuccessRate float64 `json:"success_rate"`
-	Credits     float64 `json:"credits"`
+	// CompletionRate is the shared cross-endpoint definition; see
+	// RequestCompletionRate.
+	CompletionRate float64 `json:"completion_rate"`
+	Credits        float64 `json:"credits"`
+}
+
+// RequestCompletionRate returns the share of requests that produced a complete
+// upstream response among the requests the client did not cancel. A cancel is
+// client-initiated, so it leaves the denominator; every other status counts
+// against the rate. A window without any non-canceled request reports 0.
+//
+// SuccessRate keeps its historical per-endpoint meaning (RequestStats counts
+// only fully completed requests, RequestUsage counts every request that is not
+// an error), so the two endpoints disagreed on mixed windows. CompletionRate is
+// the single definition both now share.
+func RequestCompletionRate(ok, canceled, requests int) float64 {
+	denominator := requests - canceled
+	if denominator <= 0 || ok <= 0 {
+		return 0
+	}
+	if ok > denominator {
+		ok = denominator
+	}
+	return float64(ok) / float64(denominator)
 }
 
 type RequestStatsLatency struct {
@@ -171,6 +250,18 @@ type RequestStatsLatency struct {
 	P50Ms     *int `json:"p50_ms,omitempty"`
 	P95Ms     *int `json:"p95_ms,omitempty"`
 	TTFBAvgMs *int `json:"ttfb_avg_ms,omitempty"`
+}
+
+// RequestStatsGateway separates client-body parsing from pre-upstream routing
+// work. Both durations are measured from request receipt; values stay nil until
+// the corresponding milestone was observed.
+type RequestStatsGateway struct {
+	ParseAvgMs         *int `json:"parse_avg_ms,omitempty"`
+	ParseP50Ms         *int `json:"parse_p50_ms,omitempty"`
+	ParseP95Ms         *int `json:"parse_p95_ms,omitempty"`
+	UpstreamStartAvgMs *int `json:"upstream_start_avg_ms,omitempty"`
+	UpstreamStartP50Ms *int `json:"upstream_start_p50_ms,omitempty"`
+	UpstreamStartP95Ms *int `json:"upstream_start_p95_ms,omitempty"`
 }
 
 type RequestStatsTokens struct {
@@ -289,13 +380,22 @@ type RequestUsageTotals struct {
 	CacheMissTokens    int64    `json:"cache_miss_tokens"`
 	Requests           int      `json:"requests"`
 	Errors             int      `json:"errors"`
+	OK                 int      `json:"ok"`
+	Incomplete         int      `json:"incomplete"`
+	Canceled           int      `json:"canceled"`
 	AvgLatencyMs       *int     `json:"avg_latency_ms,omitempty"`
 	AvgTokensPerSecond *float64 `json:"avg_tokens_per_second,omitempty"`
 	Credits            float64  `json:"credits"`
 	CreditTokens       int64    `json:"credit_tokens"`
 	CreditSamples      int      `json:"credit_samples"`
 	CreditsPer1MTokens *float64 `json:"credits_per_1m_tokens,omitempty"`
-	SuccessRate        float64  `json:"success_rate"`
+	// SuccessRate keeps its historical meaning: every request that is not an
+	// error over every request in the window, so incomplete and canceled rows
+	// count as successes here. Read CompletionRate for the shared definition.
+	SuccessRate float64 `json:"success_rate"`
+	// CompletionRate is the shared cross-endpoint definition; see
+	// RequestCompletionRate.
+	CompletionRate float64 `json:"completion_rate"`
 }
 
 type RequestUsageRow struct {

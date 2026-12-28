@@ -76,22 +76,22 @@ func (c *Client) readFeatureFlag(ctx context.Context, accountID string, cred Cre
 			return responses
 		}
 		flag.recheckedAt = now
-		call = c.startFlag(flag, cred)
+		call = c.startFlag(flag, accountID, cred)
 	case now.Before(flag.until):
 		responses := flag.known && flag.responses
 		flag.mu.Unlock()
 		return responses
 	case flag.known:
-		c.startFlag(flag, cred)
+		c.startFlag(flag, accountID, cred)
 		responses := flag.responses
 		flag.mu.Unlock()
 		return responses
 	case flag.failed:
-		c.startFlag(flag, cred)
+		c.startFlag(flag, accountID, cred)
 		flag.mu.Unlock()
 		return false
 	default:
-		call = c.startFlag(flag, cred)
+		call = c.startFlag(flag, accountID, cred)
 	}
 	flag.mu.Unlock()
 
@@ -103,7 +103,7 @@ func (c *Client) readFeatureFlag(ctx context.Context, accountID string, cred Cre
 	}
 }
 
-func (c *Client) startFlag(flag *featureFlag, cred Credential) *featureCall {
+func (c *Client) startFlag(flag *featureFlag, accountID string, cred Credential) *featureCall {
 	if flag.call != nil {
 		return flag.call
 	}
@@ -112,7 +112,7 @@ func (c *Client) startFlag(flag *featureFlag, cred Credential) *featureCall {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), featureFlagTimeout)
 		defer cancel()
-		responses, err := c.fetchFeatureFlag(ctx, cred)
+		responses, err := c.fetchFeatureFlag(ctx, accountID, cred)
 		flag.finish(call, responses, err)
 	}()
 	return call
@@ -143,7 +143,7 @@ func flagIdentity(cred Credential) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func (c *Client) fetchFeatureFlag(ctx context.Context, cred Credential) (bool, error) {
+func (c *Client) fetchFeatureFlag(ctx context.Context, accountID string, cred Credential) (bool, error) {
 	profile := cred.requestProfileArn()
 	host := runtimeHost(cred.dataPlaneRegion())
 	endpoint := chatBaseFor(cred) + "/featureConfiguration?origin=AI_EDITOR&version=" + currentIDEVersion()
@@ -155,7 +155,7 @@ func (c *Client) fetchFeatureFlag(ctx context.Context, cred Credential) (bool, e
 	if profile != "" {
 		req.Header.Set("x-amzn-kiro-profile-arn", profile)
 	}
-	client, err := c.plainClient()
+	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return false, err
 	}
@@ -189,11 +189,6 @@ func (c *Client) fetchFeatureFlag(ctx context.Context, cred Credential) (bool, e
 func featureWireKey(name string) string {
 	sum := sha256.Sum256([]byte(featureConfigSalt + name))
 	return hex.EncodeToString(sum[:])
-}
-
-func (c *Client) plainClient() (*http.Client, error) {
-	client := *c.http
-	return &client, nil
 }
 
 func applyRuntimeHeaders(req *http.Request, cred Credential, host string) {

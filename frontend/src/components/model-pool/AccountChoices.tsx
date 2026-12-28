@@ -73,7 +73,7 @@ export function AccountChoices({
             isSelected={selectedSet.has(account.id)}
             isDisabled={busy}
             onChange={(on) => toggle(account.id, on)}
-            className="flex w-full cursor-pointer rounded-md px-2.5 py-1.5 hover:bg-default"
+            className="flex w-full cursor-pointer rounded-lg px-2.5 py-1.5 hover:bg-default"
           >
             <Checkbox.Content className="flex min-w-0 flex-1 items-center gap-2.5">
               <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>

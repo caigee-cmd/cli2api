@@ -234,15 +234,15 @@ type userInfoPerson struct {
 // the identity and status calls are reads, and status must pass before any
 // claim is attempted, so the retry cannot double-claim.
 func (c *Client) signedGatewayCall(ctx context.Context, accountID string, method, path, body, userID, operation string) (json.RawMessage, error) {
-	raw, status, err := c.signedGatewayCallOnce(ctx, accountID, method, path, body, userID)
+	raw, status, usedAccess, err := c.signedGatewayCallOnce(ctx, accountID, method, path, body, userID)
 	if err != nil {
 		return nil, err
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
-		if _, refreshErr := c.forceRefresh(ctx, accountID); refreshErr != nil {
+		if _, refreshErr := c.forceRefresh(ctx, accountID, usedAccess); refreshErr != nil {
 			return nil, fmt.Errorf("minimaxcode check-in: %s authentication failed (HTTP %d): %w", operation, status, refreshErr)
 		}
-		raw, status, err = c.signedGatewayCallOnce(ctx, accountID, method, path, body, userID)
+		raw, status, _, err = c.signedGatewayCallOnce(ctx, accountID, method, path, body, userID)
 		if err != nil {
 			return nil, err
 		}
@@ -253,26 +253,26 @@ func (c *Client) signedGatewayCall(ctx context.Context, accountID string, method
 	return gatewayEnvelopeData(raw)
 }
 
-func (c *Client) signedGatewayCallOnce(ctx context.Context, accountID string, method, path, body, userID string) ([]byte, int, error) {
+func (c *Client) signedGatewayCallOnce(ctx context.Context, accountID string, method, path, body, userID string) ([]byte, int, string, error) {
 	credential, err := c.credential(ctx, accountID)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	request, err := c.newSignedGatewayRequest(ctx, credential, method, path, body, userID)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, 0, fmt.Errorf("minimaxcode check-in: %w", err)
+		return nil, 0, credential.AccessToken, fmt.Errorf("minimaxcode check-in: %w", err)
 	}
 	defer response.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-	return raw, response.StatusCode, nil
+	return raw, response.StatusCode, credential.AccessToken, nil
 }
 
 // newSignedGatewayRequest mirrors the desktop client's URL query and

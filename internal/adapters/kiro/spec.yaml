@@ -1,0 +1,44 @@
+id: kiro
+label: Kiro
+runtime: in_process
+auth:
+  type: oauth
+  login: browser
+auth_types: [oauth, pat]
+dialect: private
+native_entries: []
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: true
+  reasoning: true
+  model_catalog: true
+  usage: false
+  login: true
+  browser_login: true
+  pat_login: true
+  import_export: true
+regions:
+  - id: us-east-1
+    label: US East
+    chat_base: https://runtime.us-east-1.kiro.dev
+    billing_base: https://q.us-east-1.amazonaws.com
+    auth_base: https://oidc.us-east-1.amazonaws.com
+    default_domain: kiro.dev
+  - id: eu-central-1
+    label: EU Central
+    chat_base: https://runtime.eu-central-1.kiro.dev
+    billing_base: https://q.eu-central-1.amazonaws.com
+    auth_base: https://oidc.eu-central-1.amazonaws.com
+    default_domain: kiro.dev
+default_region: us-east-1
+catalog:
+  source: api
+  path: /v1/models
+transform_profile: strict
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - kiro-oauth-v1

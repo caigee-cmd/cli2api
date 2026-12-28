@@ -2,6 +2,7 @@ package codearts
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,7 +17,7 @@ import (
 // buildChatBody maps the internal request to the native CodeArts
 // chat-completions shape. The upstream accepts the OpenAI wire format, with two
 // deviations: tool_choice must be a string, and max_tokens is the only cap.
-func buildChatBody(req translate.ChatRequest, model, level string, allowImages bool) (map[string]any, error) {
+func buildChatBody(ctx context.Context, accountID string, req translate.ChatRequest, model, level string, allowImages bool) (map[string]any, error) {
 	tools, choice, err := nativeTools(req.Tools, req.ToolChoice)
 	if err != nil {
 		return nil, err
@@ -28,14 +29,18 @@ func buildChatBody(req translate.ChatRequest, model, level string, allowImages b
 	if len(messages) == 0 {
 		return nil, fmt.Errorf("codearts request has no messages")
 	}
+	chatID := chatIDFor(accountID, providers.ConversationFromContext(ctx), req.Messages)
+	// stream is protocol scaffolding on this rebuilt body (client stream is not
+	// read). Fill silently — no per-request LogInvent.
 	body := map[string]any{
-		"model":            model,
-		"stream":           true,
-		"messages":         messages,
-		"tool_stream":      true,
-		"prompt_cache_key": chatIDFor(req.Messages),
+		"model":    model,
+		"stream":   true,
+		"messages": messages,
 	}
-	if chatID := chatIDFor(req.Messages); chatID != "" {
+	// Pass-through: only attach cache affinity when chatIDFor found an anchor.
+	// An empty prompt_cache_key would invent a blank cache key on every turn.
+	if chatID != "" {
+		body["prompt_cache_key"] = chatID
 		body["chat_id"] = chatID
 	}
 	if level != "" && level != "none" {
@@ -56,6 +61,10 @@ func buildChatBody(req translate.ChatRequest, model, level string, allowImages b
 		body["top_p"] = value
 	}
 	if len(tools) > 0 {
+		// Protocol: CodeArts tool turns require tool_stream=true. This builder
+		// never reads a client tool_stream, so fill silently (no per-request
+		// invent spam). Plain text turns omit the field entirely.
+		body["tool_stream"] = true
 		body["tools"] = tools
 		if choice != "" {
 			body["tool_choice"] = choice
@@ -64,10 +73,20 @@ func buildChatBody(req translate.ChatRequest, model, level string, allowImages b
 	return body, nil
 }
 
-// chatIDFor derives a stable upstream chat id from the first user message. The
-// V2 endpoint does not keep semantic context (the full message list is replayed
+// chatIDFor derives a stable upstream chat / prompt-cache id. Prefer the
+// gateway conversation key so multi-turn harnesses stay on one cache lane;
+// without a session, fall back to a hash of the first user message. The V2
+// endpoint does not keep semantic context (the full message list is replayed
 // on every turn); the id only drives prompt-cache affinity.
-func chatIDFor(messages []translate.ChatMessage) string {
+func chatIDFor(accountID, session string, messages []translate.ChatMessage) string {
+	if session = strings.TrimSpace(session); session != "" {
+		owner := strings.TrimSpace(accountID)
+		if owner == "" {
+			owner = "codearts"
+		}
+		sum := sha256.Sum256([]byte("codearts-session|" + owner + "|" + session))
+		return hex.EncodeToString(sum[:16])
+	}
 	for _, message := range messages {
 		if !strings.EqualFold(strings.TrimSpace(message.Role), "user") {
 			continue
@@ -341,9 +360,6 @@ func nativeTools(raw json.RawMessage, choiceRaw json.RawMessage) ([]map[string]a
 		}
 	}
 	mode, function := parseToolChoice(choiceRaw)
-	if mode == "" {
-		mode = "auto"
-	}
 	if mode == "function" {
 		var selected map[string]any
 		for _, tool := range tools {
@@ -364,11 +380,15 @@ func nativeTools(raw json.RawMessage, choiceRaw json.RawMessage) ([]map[string]a
 	if len(tools) == 0 {
 		return nil, "", nil
 	}
+	// Pass-through: omit invents nothing (OpenAI default is auto upstream).
+	// Malformed present choices are omitted rather than inventing "auto".
 	switch mode {
+	case "":
+		return tools, "", nil
 	case "none", "required", "auto":
 		return tools, mode, nil
 	default:
-		return tools, "auto", nil
+		return tools, "", nil
 	}
 }
 
@@ -382,18 +402,39 @@ func parseToolChoice(raw json.RawMessage) (mode, function string) {
 		case "none", "required", "auto":
 			return strings.ToLower(strings.TrimSpace(text)), ""
 		}
-		return "auto", ""
+		// Pass-through: unrecognized string is not a CodeArts mode; omit
+		// rather than inventing "auto".
+		return "", ""
 	}
 	var object struct {
 		Type     string `json:"type"`
+		Name     string `json:"name"`
 		Function struct {
 			Name string `json:"name"`
 		} `json:"function"`
 	}
-	if json.Unmarshal(raw, &object) == nil && object.Function.Name != "" {
-		return "function", object.Function.Name
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return "", ""
 	}
-	return "auto", ""
+	typ := strings.ToLower(strings.TrimSpace(object.Type))
+	switch typ {
+	case "none", "required", "auto":
+		return typ, ""
+	case "function":
+		name := strings.TrimSpace(object.Function.Name)
+		if name == "" {
+			name = strings.TrimSpace(object.Name)
+		}
+		if name == "" {
+			// Pass-through: nameless forced choice omits rather than inventing
+			// "auto".
+			return "", ""
+		}
+		return "function", name
+	default:
+		// Malformed / unknown object form: omit.
+		return "", ""
+	}
 }
 
 // rawNumber decodes an optional numeric JSON field without losing precision.

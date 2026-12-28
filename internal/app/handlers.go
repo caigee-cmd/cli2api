@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 
+	"github.com/caigee-cmd/cli2api/internal/buildinfo"
 	appconsole "github.com/caigee-cmd/cli2api/internal/console"
 	"github.com/caigee-cmd/cli2api/internal/control"
 	appupdate "github.com/caigee-cmd/cli2api/internal/update"
@@ -19,6 +20,13 @@ func (a *App) newUpdateCoordinator(checker appupdate.ReleaseChecker, agent appup
 	}
 	if a.Control != nil && a.Control.Backup != nil {
 		coord.Backup = a.Control.Backup.Snapshot
+	}
+	// Development builds cannot apply managed releases. A versioned container
+	// restores readiness from the host updater before its HTTP server is exposed.
+	if agent != nil {
+		if _, err := appupdate.ParseVersion(buildinfo.Version); err == nil {
+			coord.RestoreStatus(context.Background())
+		}
 	}
 	return coord
 }
@@ -37,8 +45,11 @@ func (a *App) newConsole() *appconsole.Handler {
 		}
 	}
 	h := &appconsole.Handler{
-		System:            &control.System{Settings: settings, Accounts: accounts, Pool: a.Pool, Executor: &a.Executor, CrossProviderPool: &a.CrossProviderModelPool, Mu: &a.SettingsMu},
-		KeyRotation:       &control.KeyRotation{Keys: keys, Accounts: accounts, Mu: &a.SettingsMu, Generate: control.GenerateAPIKey, Publish: a.Auth.SetConsoleKey},
+		System: &control.System{Settings: settings, Accounts: accounts, Pool: a.Pool, Executor: &a.Executor, CrossProviderPool: &a.CrossProviderModelPool, Mu: &a.SettingsMu},
+		KeyRotation: &control.KeyRotation{Keys: keys, Accounts: accounts, Mu: &a.SettingsMu, Generate: control.GenerateAPIKey, Publish: func(secret string) {
+			a.Auth.SetConsoleKey(secret)
+			retireConsoleKeyFile(a.Cfg.DataDir)
+		}},
 		Control:           a.Control,
 		Cfg:               &a.Cfg,
 		Executor:          &a.Executor,
@@ -48,7 +59,6 @@ func (a *App) newConsole() *appconsole.Handler {
 		CrossProviderPool: &a.CrossProviderModelPool,
 		RequestedAccount:  a.RequestedAccount,
 		FilterModels:      a.filterModelsForIdentity,
-		FetchWorkerModels: a.fetchWorkerModels,
 		FetchDisplayModels: func(refresh bool, accountID string, mode control.CatalogMode) ([]map[string]any, error) {
 			return a.fetchDisplayModels(refresh, accountID, mode)
 		},

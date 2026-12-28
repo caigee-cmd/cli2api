@@ -86,18 +86,27 @@ func (s *Server) applyModelContextDefaults(ctx context.Context, req *translate.C
 	return executor.ApplyModelContextDefaults(ctx, s.Control.Settings, req, providerFilter)
 }
 
-func (s *Server) fetchWorkerModelsFor(refresh bool, accountID string) ([]map[string]any, error) {
+func (s *Server) fetchDisplayModelsFor(refresh bool, accountID string) ([]map[string]any, error) {
 	if s == nil || s.App == nil {
 		return nil, nil
 	}
-	return s.FetchWorkerModelsFor(refresh, accountID)
+	return s.FetchDisplayModelsFor(refresh, accountID)
+}
+
+func (s *Server) fetchDisplayModelsForMode(refresh bool, accountID string, mode catalogMode) ([]map[string]any, error) {
+	if s == nil || s.App == nil {
+		return nil, nil
+	}
+	return s.FetchDisplayModelsForMode(refresh, accountID, mode)
+}
+
+// Legacy names used by older tests.
+func (s *Server) fetchWorkerModelsFor(refresh bool, accountID string) ([]map[string]any, error) {
+	return s.fetchDisplayModelsFor(refresh, accountID)
 }
 
 func (s *Server) fetchWorkerModelsForMode(refresh bool, accountID string, mode catalogMode) ([]map[string]any, error) {
-	if s == nil || s.App == nil {
-		return nil, nil
-	}
-	return s.FetchWorkerModelsForMode(refresh, accountID, mode)
+	return s.fetchDisplayModelsForMode(refresh, accountID, mode)
 }
 
 func (s *Server) ensureApp() *app.App {

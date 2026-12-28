@@ -1,23 +1,31 @@
 package opencode
 
 import (
-	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"strings"
 
+	"strconv"
+
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
+	"github.com/caigee-cmd/cli2api/internal/policy"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
-func buildPayload(protocol string, req translate.ChatRequest, model string) ([]byte, error) {
+// buildPayload renders the request for the selected protocol. ceiling is the
+// model's declared context window, or 0 when the catalog declares none; it
+// bounds every token limit the wire carries.
+func buildPayload(protocol string, req translate.ChatRequest, model string, ceiling int) ([]byte, error) {
 	switch protocol {
 	case protoAnthropic:
-		return buildAnthropicBody(req, model)
+		return buildAnthropicBody(req, model, ceiling)
 	case protoResponses:
-		return buildResponsesBody(req, model)
+		return buildResponsesBody(req, model, ceiling)
 	default:
-		return buildChatBody(req, model)
+		return buildChatBody(req, model, ceiling)
 	}
 }
 
@@ -32,58 +40,122 @@ func pathForProtocol(protocol string) string {
 	}
 }
 
+// openAIChatWire is the OpenAI chat-completions subset OpenCode accepts.
+// Gateway-only ChatRequest members are never copied (one Marshal, no map round-trip).
+type openAIChatWire struct {
+	Model               string                  `json:"model"`
+	Messages            []translate.ChatMessage `json:"messages"`
+	Stream              bool                    `json:"stream"`
+	MaxTokens           json.RawMessage         `json:"max_tokens,omitempty"`
+	MaxCompletionTokens json.RawMessage         `json:"max_completion_tokens,omitempty"`
+	Temperature         json.RawMessage         `json:"temperature,omitempty"`
+	TopP                json.RawMessage         `json:"top_p,omitempty"`
+	Stop                json.RawMessage         `json:"stop,omitempty"`
+	ParallelToolCalls   *bool                   `json:"parallel_tool_calls,omitempty"`
+	ResponseFormat      json.RawMessage         `json:"response_format,omitempty"`
+	Tools               json.RawMessage         `json:"tools,omitempty"`
+	ToolChoice          json.RawMessage         `json:"tool_choice,omitempty"`
+	ReasoningEffort     json.RawMessage         `json:"reasoning_effort,omitempty"`
+}
+
 // buildChatBody serializes the internal chat request for Chat Completions.
-// Developer roles become system. Gateway-only fields are removed so the
-// upstream sees an OpenAI chat body.
-func buildChatBody(req translate.ChatRequest, model string) ([]byte, error) {
-	body, err := json.Marshal(req)
+// Developer roles become system. Gateway-only fields are omitted so the
+// upstream sees an OpenAI chat body — typed sanitize + one marshal.
+func buildChatBody(req translate.ChatRequest, model string, ceiling int) ([]byte, error) {
+	req.Messages = translate.SanitizeChatMessages(req.Messages)
+	rewriteDeveloperRoles(req.Messages)
+	wire := openAIChatWire{
+		Model:               model,
+		Messages:            req.Messages,
+		Stream:              true,
+		MaxTokens:           clampWireTokens(req.MaxTokens, ceiling),
+		MaxCompletionTokens: clampWireTokens(req.MaxCompletionTokens, ceiling),
+		Temperature:         wireRaw(req.Temperature),
+		TopP:                wireRaw(req.TopP),
+		Stop:                wireRaw(req.Stop),
+		ParallelToolCalls:   req.ParallelToolCalls,
+		ResponseFormat:      wireRaw(req.ResponseFormat),
+		Tools:               wireRaw(req.Tools),
+		ToolChoice:          wireRaw(req.ToolChoice),
+	}
+	if effort := wireRaw(req.ReasoningEffort); len(effort) > 0 && !rawStringEqualFold(effort, "none") {
+		wire.ReasoningEffort = effort
+	}
+	out, err := json.Marshal(wire)
 	if err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+func applyEnginePrepare(ctx context.Context, payload []byte) []byte {
+	return engine.MaybePrepareJSON(ctx, "opencode", payload, func(m map[string]any) bool {
+		if fn := loadEnginePrepare(); fn != nil {
+			return fn(ctx, m)
+		}
+		return false
+	})
+}
+
+func wireRaw(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	return raw
+}
+
+func rawStringEqualFold(raw json.RawMessage, want string) bool {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(value), want)
+}
+
+func rewriteDeveloperRoles(messages []translate.ChatMessage) {
+	for i := range messages {
+		if strings.EqualFold(strings.TrimSpace(messages[i].Role), "developer") {
+			messages[i].Role = "system"
+		}
+	}
+}
+
+// PrepareBody rewrites an OpenAI chat body for the v2 Spec+Hooks path.
+// Typed ChatRequest builds still use buildChatBody / Anthropic / Responses.
+func PrepareBody(src []byte) []byte {
+	if len(src) == 0 {
+		return src
+	}
 	var obj map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	if err := decoder.Decode(&obj); err != nil {
-		return nil, err
+	if err := json.Unmarshal(src, &obj); err != nil {
+		return src
 	}
-	obj["model"] = model
-	obj["stream"] = true
-	for _, key := range []string{
-		"is_reasoning", "enable_thinking", "enable_reasoning", "thinking",
-		"reasoning_budget_tokens", "context_length", "max_input_tokens", "is_max_mode",
-	} {
-		delete(obj, key)
+	prepareBodyObjLegacy(obj)
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return src
 	}
-	for key, value := range obj {
-		if value == nil {
-			delete(obj, key)
-		}
-	}
-	if effort, _ := obj["reasoning_effort"].(string); strings.EqualFold(strings.TrimSpace(effort), "none") {
-		delete(obj, "reasoning_effort")
-	}
-	rewriteDeveloperRoles(obj)
-	return json.Marshal(obj)
+	return out
 }
 
-func rewriteDeveloperRoles(obj map[string]any) {
-	messages, ok := obj["messages"].([]any)
-	if !ok {
-		return
-	}
-	for _, item := range messages {
-		message, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		role, _ := message["role"].(string)
-		if strings.EqualFold(strings.TrimSpace(role), "developer") {
-			message["role"] = "system"
+func prepareBodyObjLegacy(obj map[string]any) {
+	translate.SanitizeOpenAIWireMessages(obj)
+	policy.ForceStreamTrue("opencode", obj)
+	if msgs, ok := obj["messages"].([]any); ok {
+		for _, mi := range msgs {
+			m, ok := mi.(map[string]any)
+			if !ok {
+				continue
+			}
+			role, _ := m["role"].(string)
+			if strings.EqualFold(strings.TrimSpace(role), "developer") {
+				m["role"] = "system"
+			}
 		}
 	}
 }
 
-func buildAnthropicBody(req translate.ChatRequest, model string) ([]byte, error) {
+func buildAnthropicBody(req translate.ChatRequest, model string, ceiling int) ([]byte, error) {
 	systemParts := []string{}
 	messages := make([]any, 0, len(req.Messages))
 	for _, msg := range req.Messages {
@@ -93,9 +165,14 @@ func buildAnthropicBody(req translate.ChatRequest, model string) ([]byte, error)
 				systemParts = append(systemParts, text)
 			}
 		case "tool", "function":
+			// Pass-through: drop id-less tool_result rather than invent "tool".
+			toolUseID := firstNonEmpty(msg.ToolCallID, msg.Name)
+			if toolUseID == "" {
+				continue
+			}
 			result := map[string]any{
 				"type":        "tool_result",
-				"tool_use_id": firstNonEmpty(msg.ToolCallID, msg.Name, "tool"),
+				"tool_use_id": toolUseID,
 				"content":     toolResultContent(msg),
 			}
 			if msg.ToolResultIsError {
@@ -110,7 +187,7 @@ func buildAnthropicBody(req translate.ChatRequest, model string) ([]byte, error)
 	}
 	body := map[string]any{
 		"model":      model,
-		"max_tokens": requestMaxTokens(req),
+		"max_tokens": requestMaxTokens(req, ceiling),
 		"messages":   messages,
 		"stream":     true,
 	}
@@ -162,6 +239,10 @@ func assistantBlocks(msg translate.ChatMessage) []any {
 		id, _ := call["id"].(string)
 		function, _ := call["function"].(map[string]any)
 		name, _ := function["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			// Pass-through: drop nameless tool_use rather than invent "tool".
+			continue
+		}
 		arguments, _ := function["arguments"].(string)
 		var input any = map[string]any{}
 		if strings.TrimSpace(arguments) != "" {
@@ -172,14 +253,14 @@ func assistantBlocks(msg translate.ChatMessage) []any {
 		blocks = append(blocks, map[string]any{
 			"type":  "tool_use",
 			"id":    firstNonEmpty(id, newID("toolu_")),
-			"name":  firstNonEmpty(name, "tool"),
+			"name":  name,
 			"input": input,
 		})
 	}
 	return blocks
 }
 
-func buildResponsesBody(req translate.ChatRequest, model string) ([]byte, error) {
+func buildResponsesBody(req translate.ChatRequest, model string, ceiling int) ([]byte, error) {
 	instructions := []string{}
 	input := make([]any, 0, len(req.Messages))
 	for _, msg := range req.Messages {
@@ -189,9 +270,14 @@ func buildResponsesBody(req translate.ChatRequest, model string) ([]byte, error)
 				instructions = append(instructions, text)
 			}
 		case "tool", "function":
+			// Pass-through: drop id-less function_call_output rather than invent "tool".
+			callID := firstNonEmpty(msg.ToolCallID, msg.Name)
+			if callID == "" {
+				continue
+			}
 			input = append(input, map[string]any{
 				"type":    "function_call_output",
-				"call_id": firstNonEmpty(msg.ToolCallID, msg.Name, "tool"),
+				"call_id": callID,
 				"output":  messageText(msg.Content),
 			})
 		case "assistant":
@@ -217,7 +303,7 @@ func buildResponsesBody(req translate.ChatRequest, model string) ([]byte, error)
 	if len(instructions) > 0 {
 		body["instructions"] = strings.Join(instructions, "\n\n")
 	}
-	if maxTokens := requestMaxTokens(req); len(req.MaxTokens) > 0 || len(req.MaxCompletionTokens) > 0 {
+	if maxTokens := requestMaxTokens(req, ceiling); len(req.MaxTokens) > 0 || len(req.MaxCompletionTokens) > 0 {
 		body["max_output_tokens"] = maxTokens
 	}
 	applySampling(body, req, false)
@@ -248,6 +334,10 @@ func responseFunctionCalls(raw json.RawMessage) []any {
 		id, _ := call["id"].(string)
 		function, _ := call["function"].(map[string]any)
 		name, _ := function["name"].(string)
+		if strings.TrimSpace(name) == "" {
+			// Pass-through: drop nameless function_call rather than invent "tool".
+			continue
+		}
 		arguments, _ := function["arguments"].(string)
 		if strings.TrimSpace(arguments) == "" {
 			arguments = "{}"
@@ -255,7 +345,7 @@ func responseFunctionCalls(raw json.RawMessage) []any {
 		out = append(out, map[string]any{
 			"type":      "function_call",
 			"call_id":   firstNonEmpty(id, newID("call_")),
-			"name":      firstNonEmpty(name, "tool"),
+			"name":      name,
 			"arguments": arguments,
 		})
 	}
@@ -417,11 +507,11 @@ func anthropicToolChoice(raw json.RawMessage, parallel *bool) (map[string]any, b
 			}
 		}
 	}
+	// Pass-through: omit invents nothing. An explicit parallel_tool_calls=false
+	// only rides disable_parallel_tool_use when the client also named a choice;
+	// inventing type:"auto" solely to carry that flag is banned.
 	if len(choice) == 0 {
-		if !parallelDisabled {
-			return nil, true
-		}
-		return map[string]any{"type": "auto", "disable_parallel_tool_use": true}, true
+		return nil, true
 	}
 	if parallelDisabled {
 		choice["disable_parallel_tool_use"] = true
@@ -568,19 +658,54 @@ func imageURLValue(value any) string {
 	}
 }
 
-func requestMaxTokens(req translate.ChatRequest) int {
-	raw := req.MaxTokens
-	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
-		raw = req.MaxCompletionTokens
+// requestMaxTokens resolves the Anthropic Messages max_tokens, which the
+// protocol requires on every call. The protocol default fills that gap; the
+// declared ceiling then bounds whatever the client asked for, default included.
+func requestMaxTokens(req translate.ChatRequest, ceiling int) int {
+	limit := providers.RequestedMaxOutputTokens(req)
+	switch {
+	case limit > 0:
+	case clientSentTokenLimit(req):
+		// Client sent a member; replace unusable values rather than invent on omit.
+		policy.LogInvent("opencode", "max_tokens", "protocol_override", strconv.Itoa(defaultMaxTokens))
+		limit = defaultMaxTokens
+	default:
+		policy.LogInvent("opencode", "max_tokens", "protocol_required", strconv.Itoa(defaultMaxTokens))
+		limit = defaultMaxTokens
 	}
-	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
-		return defaultMaxTokens
+	return providers.ClampToCeiling(limit, ceiling)
+}
+
+// clientSentTokenLimit reports whether the client supplied either token member
+// at all, including an unusable value. It separates "omitted" (protocol
+// required) from "sent something we cannot use" (protocol override) for logs.
+func clientSentTokenLimit(req translate.ChatRequest) bool {
+	for _, raw := range []json.RawMessage{req.MaxTokens, req.MaxCompletionTokens} {
+		if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+			continue
+		}
+		return true
 	}
-	var value int
-	if err := json.Unmarshal(raw, &value); err != nil || value <= 0 {
-		return defaultMaxTokens
+	return false
+}
+
+// clampWireTokens bounds a pass-through token member by the declared ceiling.
+// A member already inside the ceiling keeps its original JSON form; only an
+// over-ceiling value is rewritten, and an unparsable one is left untouched.
+func clampWireTokens(raw json.RawMessage, ceiling int) json.RawMessage {
+	raw = wireRaw(raw)
+	if len(raw) == 0 || ceiling <= 0 {
+		return raw
 	}
-	return value
+	var number int
+	if err := json.Unmarshal(raw, &number); err != nil || number <= ceiling {
+		return raw
+	}
+	clamped, err := json.Marshal(ceiling)
+	if err != nil {
+		return raw
+	}
+	return clamped
 }
 
 func jsonNumber(raw json.RawMessage) (float64, bool) {

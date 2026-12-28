@@ -1,0 +1,74 @@
+package opencode
+
+import (
+	"context"
+	_ "embed"
+	"strings"
+
+	"github.com/caigee-cmd/cli2api/internal/core/engine"
+	"github.com/caigee-cmd/cli2api/internal/core/policy"
+	legacy "github.com/caigee-cmd/cli2api/internal/providers/opencode"
+	"github.com/caigee-cmd/cli2api/internal/providerspec"
+	"github.com/caigee-cmd/cli2api/internal/translate"
+)
+
+//go:embed spec.yaml
+var specYAML []byte
+
+func init() {
+	registerTransforms()
+	legacy.SetEnginePrepare(prepareViaEngine)
+}
+
+func prepareViaEngine(ctx context.Context, body map[string]any) bool {
+	return engine.ApplyOutboundMap(ctx, "opencode", body, TransformIDs(), legacy.PrepareBody)
+}
+
+func Spec() (providerspec.Spec, error) {
+	return providerspec.Parse(specYAML)
+}
+
+func TransformIDs() []string {
+	return []string{
+		"opencode.sanitize_openai_wire",
+		"opencode.rewrite_developer_roles",
+		"opencode.force_stream",
+	}
+}
+
+func Hooks() providerspec.Hooks {
+	return providerspec.Hooks{Runtime: providerspec.RuntimeInProcess, TransformIDs: TransformIDs()}
+}
+
+func PrepareBody(src []byte) ([]byte, []policy.TraceEntry, error) {
+	return engine.ApplyOutboundJSON(context.Background(), "opencode", src, TransformIDs(), legacy.PrepareBody)
+}
+
+func registerTransforms() {
+	policy.MustRegister("opencode.sanitize_openai_wire", policy.ClassProtocol, func(body map[string]any) policy.TraceEntry {
+		translate.SanitizeOpenAIWireMessages(body)
+		return policy.TraceEntry{Name: "opencode.sanitize_openai_wire", Class: policy.ClassProtocol, Detail: "tool_result_*"}
+	})
+	policy.MustRegister("opencode.rewrite_developer_roles", policy.ClassProtocol, func(body map[string]any) policy.TraceEntry {
+		msgs, _ := body["messages"].([]any)
+		for _, mi := range msgs {
+			m, ok := mi.(map[string]any)
+			if !ok {
+				continue
+			}
+			role, _ := m["role"].(string)
+			if strings.EqualFold(strings.TrimSpace(role), "developer") {
+				m["role"] = "system"
+			}
+		}
+		return policy.TraceEntry{Name: "opencode.rewrite_developer_roles", Class: policy.ClassProtocol, Detail: "developer→system"}
+	})
+	policy.MustRegister("opencode.force_stream", policy.ClassProtocol, func(body map[string]any) policy.TraceEntry {
+		detail := "omit→true"
+		if v, ok := body["stream"]; ok && v != true {
+			detail = "protocol_override"
+		}
+		body["stream"] = true
+		return policy.TraceEntry{Name: "opencode.force_stream", Class: policy.ClassProtocol, Detail: detail}
+	})
+}

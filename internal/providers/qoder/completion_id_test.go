@@ -34,9 +34,10 @@ func completionIDs(t *testing.T, stream string) []string {
 // all of its chunks including the synthesized terminal and usage chunks.
 func TestWriteOpenAIChunksUsesOneUniqueIDPerRequest(t *testing.T) {
 	cases := map[string]string{
-		// No upstream finish: a terminal chunk is synthesized.
-		"synthesized_finish": "data: " + `{"choices":[{"delta":{"content":"hi"}}]}` + "\n\n",
-		// Finish without usage, then usage: a trailing usage chunk is synthesized.
+		// Truncated tools: a tool_calls terminal chunk is synthesized.
+		"synthesized_tool_finish": "data: " + `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_time","arguments":"{}"}}]}}]}` + "\n\n",
+		// Finish without usage on the finish frame, then a prior usage frame:
+		// a trailing usage chunk is synthesized when needed.
 		"synthesized_usage": "data: " + `{"choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}` + "\n\n" +
 			"data: " + `{"choices":[{"delta":{"content":"!"},"finish_reason":"stop"}]}` + "\n\n",
 	}

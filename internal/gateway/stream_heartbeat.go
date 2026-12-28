@@ -109,8 +109,10 @@ const (
 	heartbeatAbandoned
 )
 
-// newStreamHeartbeat returns nil when the writer cannot flush, which leaves the
-// original behaviour untouched.
+// newStreamHeartbeat returns a heartbeat even when the writer cannot flush.
+// A non-flushing writer disables early SSE commits, but the caller still needs
+// Abandon/Adopt to report whether headers were committed and to block failover
+// if the writer committed them itself.
 func newStreamHeartbeat(w http.ResponseWriter) *streamHeartbeat {
 	return newStreamHeartbeatWith(w, resolveHeartbeatAfter(), resolveHeartbeatInterval())
 }
@@ -118,8 +120,11 @@ func newStreamHeartbeat(w http.ResponseWriter) *streamHeartbeat {
 // newStreamHeartbeatWith is the test seam: explicit timings instead of the
 // environment, so tests do not have to fight the 1s floor above.
 func newStreamHeartbeatWith(w http.ResponseWriter, after, interval time.Duration) *streamHeartbeat {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if w == nil {
+		return nil
+	}
+	flusher, _ := w.(http.Flusher)
+	if flusher == nil {
 		return nil
 	}
 	if after <= 0 {
@@ -139,13 +144,14 @@ func newStreamHeartbeatWith(w http.ResponseWriter, after, interval time.Duration
 
 // Arm starts the early-commit timer. setHeaders runs just before WriteHeader so
 // the committed response still carries the SSE content type and cache
-// directives.
-func (h *streamHeartbeat) Arm(setHeaders func()) {
+// directives. onCommitted runs after WriteHeader+Flush so failover guards see
+// headers only once they are on the wire (may be nil).
+func (h *streamHeartbeat) Arm(setHeaders, onCommitted func()) {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
-	if h.state != heartbeatIdle {
+	if h.state != heartbeatIdle || h.flusher == nil {
 		h.mu.Unlock()
 		return
 	}
@@ -164,6 +170,11 @@ func (h *streamHeartbeat) Arm(setHeaders func()) {
 		setHeaders()
 		h.w.WriteHeader(http.StatusOK)
 		h.flusher.Flush()
+		// Mark committed before releasing writeMu so failover guards cannot
+		// observe flushed identity headers while headersCommitted is still false.
+		if onCommitted != nil {
+			onCommitted()
+		}
 		h.writeMu.Unlock()
 
 		h.mu.Lock()
@@ -199,24 +210,24 @@ func (h *streamHeartbeat) handoff(next heartbeatState) bool {
 	}
 	h.mu.Lock()
 	state := h.state
+	if state == heartbeatIdle {
+		// The timer never fired. Flip the state in the same critical section
+		// that observed idle, so a callback firing afterwards re-checks the
+		// state under this mutex and bails out before touching the writer.
+		h.state = next
+		timer := h.timer
+		h.mu.Unlock()
+		if timer != nil {
+			timer.Stop()
+		}
+		return false
+	}
 	stop := h.stop
 	committed := h.committed
 	pumpDone := h.pumpDone
 	h.mu.Unlock()
 
 	switch state {
-	case heartbeatIdle:
-		// The timer never fired. Flip the state first: a late callback
-		// re-checks it under the same mutex and bails out before writing.
-		h.mu.Lock()
-		if h.state == heartbeatIdle {
-			h.state = next
-		}
-		h.mu.Unlock()
-		if h.timer != nil {
-			h.timer.Stop()
-		}
-		return false
 	case heartbeatCommitting, heartbeatCommitted:
 		if stop != nil {
 			select {

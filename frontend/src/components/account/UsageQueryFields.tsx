@@ -1,24 +1,9 @@
 import { Input, NumberField, TextArea } from '@heroui/react'
 import { FilterSelect } from '@/components/ui/FilterSelect'
 import { FormRow } from '@/components/ui/FormRow'
+import type { UsageQueryDraft } from './usageQuery'
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
-
-export type UsageQueryDraft = {
-  template: string
-  script: string
-  accessToken: string
-  userID: string
-  timeout: number
-}
-
-export const emptyUsageQuery: UsageQueryDraft = {
-  template: 'off',
-  script: '',
-  accessToken: '',
-  userID: '',
-  timeout: 10,
-}
 
 const templateIDs = [
   'off',
@@ -121,15 +106,4 @@ export function UsageQueryFields({
       ) : null}
     </div>
   )
-}
-
-export function usageQueryPayload(draft: UsageQueryDraft) {
-  return {
-    enabled: draft.template !== 'off',
-    template: draft.template === 'off' ? 'off' : draft.template,
-    script: draft.template === 'custom' ? draft.script : '',
-    access_token: draft.accessToken.trim(),
-    user_id: draft.userID.trim(),
-    timeout_seconds: draft.timeout || 10,
-  }
 }

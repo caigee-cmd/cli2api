@@ -69,7 +69,7 @@ export function ToolCallCard({ call, forceOpen }: { call: ChatToolCall; forceOpe
             <div className="text-caption font-medium text-muted">{t('toolCallArgs')}</div>
             <button
               type="button"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-caption text-muted hover:bg-surface-secondary hover:text-foreground"
+              className="inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-caption text-muted hover:bg-surface-secondary hover:text-foreground"
               onClick={(event) => {
                 event.stopPropagation()
                 void onCopy()

@@ -125,6 +125,11 @@ func ResolveChatModelUID(rawModel, thinkingLevel string, budgetTokens int, catal
 		// or base-low-fast).
 		return canonicalBase
 	}
+	// Pass-through: client omit keeps the bare UID so upstream applies its own
+	// default. Only an explicit effort (or :suffix / budget) attaches a level.
+	if effort == "" {
+		return canonicalBase
+	}
 	defaultEffort := selectDefaultEffort(canonicalBase, allowedLevels)
 	clamped := clampEffort(effort, allowedLevels, defaultEffort)
 	return canonicalBase + "-" + clamped

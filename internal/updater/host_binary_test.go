@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestStageHostBinaryWritesVerifiedPayload(t *testing.T) {
@@ -41,6 +42,27 @@ func TestStageHostBinaryWritesVerifiedPayload(t *testing.T) {
 	}
 	if string(staged) != string(payload) {
 		t.Fatalf("staged = %q", staged)
+	}
+}
+
+func TestStageHostBinaryTimesOutStalledAsset(t *testing.T) {
+	directory := t.TempDir()
+	hostPath := filepath.Join(directory, "cli2api-updater")
+	executor := NewExecutor(ExecutorConfig{HostBinaryPath: hostPath})
+	originalTimeout := hostBinaryDownloadTimeout
+	hostBinaryDownloadTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { hostBinaryDownloadTimeout = originalTimeout })
+	executor.fetch = func(ctx context.Context, _ string, _ string) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	started := time.Now()
+	err := executor.stageHostBinary(context.Background(), "v0.8.19", nil)
+	if err == nil {
+		t.Fatal("stalled asset download must fail")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("stalled asset download took %s, want bounded timeout", elapsed)
 	}
 }
 

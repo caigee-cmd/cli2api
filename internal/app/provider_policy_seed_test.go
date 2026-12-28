@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/app"
@@ -26,6 +27,9 @@ func TestAppStartupRestoresDistinctAccountProxies(t *testing.T) {
 		_ = store.Close()
 		t.Fatal(err)
 	}
+	// SeedMissing picks the oldest account's proxy; same-instant creates can
+	// tie on created_at and then fall back to random id order.
+	time.Sleep(2 * time.Millisecond)
 	other, err := store.Create(ctx, accounts.CreateAccount{
 		Name: "other", Provider: "trae", Region: "cn", Enabled: false,
 		ProxyURL: "http://other.example:9090",
@@ -83,5 +87,39 @@ func TestAppStartupRestoresDistinctAccountProxies(t *testing.T) {
 	}
 	if otherEffective.ProxyURL != "http://other.example:9090" {
 		t.Fatalf("effective override proxy = %q", otherEffective.ProxyURL)
+	}
+}
+
+func TestAppStartupReconcilesAbandonedRequestLogs(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := sqlstore.OpenStore(filepath.Join(dataDir, "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now().UTC().Add(-time.Hour)
+	if err := store.InsertRequestLog(ctx, accounts.RequestLog{
+		ID: "req_abandoned", CreatedAt: started, Stream: true,
+		Status: accounts.RequestStatusStreaming, RequestedModel: "deepseek-v4.1-flash",
+	}); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	a := app.New(config.Config{ProxyAPIKey: "key", QoderHome: t.TempDir(), DataDir: dataDir, RuntimeDir: t.TempDir()})
+	defer a.Close()
+
+	row, err := a.Recorder.Store().GetRequestLog(ctx, "req_abandoned")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Status != accounts.RequestStatusError ||
+		row.ErrorKind != accounts.KindUnavailable ||
+		row.ErrorCode != accounts.RequestErrorCodeGatewayRestart ||
+		row.FinishedAt == nil {
+		t.Fatalf("abandoned row not reconciled on startup: %+v", row)
 	}
 }

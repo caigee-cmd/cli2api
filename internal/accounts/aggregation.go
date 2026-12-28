@@ -15,12 +15,18 @@ import (
 type AggregationStrategy string
 
 const (
-	AggregationPriority        AggregationStrategy = "priority"
-	AggregationRoundRobin      AggregationStrategy = "round-robin"
-	AggregationFillFirst       AggregationStrategy = "fill-first"
-	AggregationFEFOStrategy    AggregationStrategy = "fefo"
-	AggregationLeastQuotaFirst AggregationStrategy = RoutingStrategyLeastQuotaFirst
-	AggregationMostQuotaFirst  AggregationStrategy = RoutingStrategyMostQuotaFirst
+	// AggregationPriority (wire) is ordered member failover. Alias: "ordered".
+	AggregationPriority AggregationStrategy = "priority"
+	AggregationOrdered  AggregationStrategy = "ordered"
+	// AggregationRoundRobin is a legacy alias; normalize to weighted-round-robin.
+	AggregationRoundRobin         AggregationStrategy = "round-robin"
+	AggregationBalanced           AggregationStrategy = AggregationStrategy(RoutingStrategyBalanced)
+	AggregationFillFirst          AggregationStrategy = "fill-first"
+	AggregationPrimary            AggregationStrategy = AggregationStrategy(RoutingStrategyPrimary)
+	AggregationWeightedRoundRobin AggregationStrategy = AggregationStrategy(RoutingStrategyWeightedRoundRobin)
+	AggregationFEFOStrategy       AggregationStrategy = "fefo"
+	AggregationLeastBusy          AggregationStrategy = AggregationStrategy(RoutingStrategyLeastBusy)
+	AggregationAdaptive           AggregationStrategy = AggregationStrategy(RoutingStrategyAdaptive)
 )
 
 const (
@@ -40,6 +46,12 @@ type AggregationMember struct {
 	AccountID string `json:"account_id,omitempty"`
 	Priority  int    `json:"priority"`
 	Weight    int    `json:"weight"`
+	// SeatGroup is the authoring canvas seat card this member belongs to. One
+	// card may expand into several account members (checked accounts), so the
+	// group keeps them together for strict first-seat locking. It is derived at
+	// compile time only: never persisted to aggregation_members and never
+	// serialized to the console API. Zero means an ungrouped legacy member list.
+	SeatGroup int `json:"-"`
 }
 
 type Aggregation struct {
@@ -98,25 +110,58 @@ type UpdateAggregation struct {
 	Members          *[]AggregationMember
 }
 
-// NormalizeAggregationStrategy keeps the per-model strategy inside the four
-// supported values. Unknown values fall back to round-robin, the default that
-// spreads traffic evenly across the members of a logical model.
+// NormalizeAggregationStrategy keeps the per-model strategy inside the
+// supported set. Unknown values fall back to weighted-round-robin (balanced).
+//
+// priority/ordered is aggregation-only (member order). Every other value
+// matches the global account routing vocabulary so an override switch can
+// swap between them without inventing a second strategy dialect.
 func NormalizeAggregationStrategy(value string) AggregationStrategy {
-	switch AggregationStrategy(strings.ToLower(strings.TrimSpace(value))) {
-	case AggregationRoundRobin:
-		return AggregationRoundRobin
-	case AggregationFillFirst:
+	raw := strings.ToLower(strings.TrimSpace(value))
+	switch AggregationStrategy(raw) {
+	case AggregationPriority, AggregationOrdered:
+		return AggregationPriority
+	case AggregationFillFirst, AggregationPrimary:
 		return AggregationFillFirst
+	case AggregationWeightedRoundRobin, AggregationBalanced, AggregationRoundRobin:
+		return AggregationWeightedRoundRobin
 	case AggregationFEFOStrategy:
 		return AggregationFEFOStrategy
-	case AggregationPriority:
-		return AggregationPriority
-	case AggregationLeastQuotaFirst:
-		return AggregationLeastQuotaFirst
-	case AggregationMostQuotaFirst:
-		return AggregationMostQuotaFirst
+	case AggregationLeastBusy:
+		return AggregationLeastBusy
+	case AggregationAdaptive:
+		return AggregationAdaptive
 	default:
-		return AggregationRoundRobin
+		return AggregationWeightedRoundRobin
+	}
+}
+
+// MigrateAggregationStrategy rewrites removed stored values onto the hard-cut
+// set. least/most-quota-first become fefo; round-robin becomes balanced.
+func MigrateAggregationStrategy(value string) AggregationStrategy {
+	raw := strings.ToLower(strings.TrimSpace(value))
+	switch raw {
+	case legacyRoutingLeastQuotaFirst, legacyRoutingMostQuotaFirst:
+		return AggregationFEFOStrategy
+	case "":
+		return AggregationWeightedRoundRobin
+	default:
+		return NormalizeAggregationStrategy(raw)
+	}
+}
+
+// ParseAggregationStrategyInput accepts create/update API input. Removed
+// quota-first names and unknown values are rejected.
+func ParseAggregationStrategyInput(value string) (AggregationStrategy, bool) {
+	raw := strings.ToLower(strings.TrimSpace(value))
+	switch AggregationStrategy(raw) {
+	case AggregationPriority, AggregationOrdered,
+		AggregationRoundRobin, AggregationBalanced, AggregationWeightedRoundRobin,
+		AggregationPrimary, AggregationFillFirst,
+		AggregationFEFOStrategy, AggregationLeastBusy, AggregationAdaptive:
+		return NormalizeAggregationStrategy(raw), true
+	default:
+		return "", false
 	}
 }
 
@@ -159,13 +204,14 @@ func normalizeAggregationModel(provider, region, model string) string {
 		if candidate == name || (region != "" && candidate == name+"-"+region) {
 			return strings.TrimSpace(rest)
 		}
-		for _, suffix := range []string{"-cn", "-gl", "-global", "-auto"} {
-			if candidate == name+suffix {
-				return strings.TrimSpace(rest)
-			}
-		}
 	}
 	return model
+}
+
+// NormalizeAggregationMembers validates and canonicalizes aggregation members
+// for CollectPipeline / store writes.
+func NormalizeAggregationMembers(members []AggregationMember) ([]AggregationMember, error) {
+	return normalizeAggregationMembers(members)
 }
 
 func normalizeAggregationMembers(members []AggregationMember) ([]AggregationMember, error) {
@@ -178,9 +224,17 @@ func normalizeAggregationMembers(members []AggregationMember) ([]AggregationMemb
 	out := make([]AggregationMember, 0, len(members))
 	seen := map[string]struct{}{}
 	for _, member := range members {
-		provider := strings.ToLower(strings.TrimSpace(member.Provider))
-		region := strings.ToLower(strings.TrimSpace(member.Region))
-		model := strings.TrimSpace(member.Model)
+		rawProvider := strings.TrimSpace(member.Provider)
+		if rawProvider == "" {
+			return nil, fmt.Errorf("aggregation member requires provider and model")
+		}
+		provider := NormalizeProviderFamily(rawProvider)
+		rawRegion := strings.TrimSpace(member.Region)
+		model := BareAggregationModel(rawProvider, rawRegion, member.Model)
+		region := strings.ToLower(rawRegion)
+		if region != "" {
+			region = NormalizeRegion(region)
+		}
 		accountID := strings.TrimSpace(member.AccountID)
 		if provider == "" || model == "" {
 			return nil, fmt.Errorf("aggregation member requires provider and model")
@@ -342,11 +396,19 @@ func PrepareCreateAggregation(input CreateAggregation) (CreateAggregation, error
 	if err != nil {
 		return CreateAggregation{}, err
 	}
+	strategy, ok := ParseAggregationStrategyInput(string(input.Strategy))
+	if !ok {
+		if strings.TrimSpace(string(input.Strategy)) == "" {
+			strategy = AggregationWeightedRoundRobin
+		} else {
+			return CreateAggregation{}, fmt.Errorf("strategy must be priority, weighted-round-robin, fill-first, fefo, least-busy, or adaptive")
+		}
+	}
 	return CreateAggregation{
 		ID:               id,
 		Name:             name,
 		Enabled:          input.Enabled,
-		Strategy:         NormalizeAggregationStrategy(string(input.Strategy)),
+		Strategy:         strategy,
 		AllowFallbacks:   input.AllowFallbacks,
 		MaxAttempts:      normalizeAggregationMaxAttempts(input.MaxAttempts),
 		ContextLength:    contextLength,
@@ -370,7 +432,11 @@ func ApplyAggregationUpdate(current Aggregation, input UpdateAggregation) (Aggre
 		current.Enabled = *input.Enabled
 	}
 	if input.Strategy != nil {
-		current.Strategy = NormalizeAggregationStrategy(string(*input.Strategy))
+		strategy, ok := ParseAggregationStrategyInput(string(*input.Strategy))
+		if !ok {
+			return Aggregation{}, fmt.Errorf("strategy must be priority, weighted-round-robin, fill-first, fefo, least-busy, or adaptive")
+		}
+		current.Strategy = strategy
 	}
 	if input.AllowFallbacks != nil {
 		current.AllowFallbacks = *input.AllowFallbacks

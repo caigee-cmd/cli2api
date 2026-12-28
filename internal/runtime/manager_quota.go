@@ -4,14 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net/http"
 	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/events"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
 )
 
 // QuotaRefreshError reports an upstream quota refresh failure without
@@ -28,28 +26,16 @@ func (m *Manager) fetchProviderQuota(ctx context.Context, accountID string, prob
 	if prober == nil {
 		return
 	}
-	release, ok := m.acquireQuotaFetch(ctx, accountID)
-	if !ok {
-		return
-	}
-	defer release()
-	info, err := prober.Quota(ctx, accountID)
-	if err != nil || info == nil || !quotaInfoHasWindows(info) {
-		// An empty snapshot is "not fetched yet", not a zero balance. Saving it
-		// makes the account card render 0/0 and hides a later real reading.
-		return
-	}
-	quota := quotaSnapshotFromInfo(info)
-	if info.ProviderID == "kiro" {
-		m.preserveStoredOverage(ctx, accountID, quota)
-	}
-	m.persistQuota(ctx, accountID, quota)
-	m.clearRecoveredDevinQuota(ctx, accountID, info)
+	// Every source (prober, legacy worker, forced snapshot) runs through the
+	// same QuotaFetcher pipeline: gate -> generation -> fetch -> validity ->
+	// state machine -> pool -> store -> cooldown recovery.
+	_, _ = m.fetchQuotaSample(ctx, accountID, proberQuotaFetcher{prober: prober}, true)
 }
 
-// fetchProviderQuotaErr is fetchProviderQuota but surfaces a quota-probe
-// failure (and an empty/unknown snapshot) so a manual "refresh credits" can
-// report that the number could not be refreshed. A quota outage still never
+// fetchProviderQuotaErr is fetchProviderQuota but surfaces a genuine
+// quota-probe failure so a manual "refresh credits" can report that the number
+// could not be refreshed. An empty/unknown snapshot is a clean no-op because
+// some providers have no quota endpoint at all. A quota outage still never
 // flips readiness in persistQuota.
 func (m *Manager) fetchProviderQuotaErr(ctx context.Context, accountID string, prober providers.AccountProber) error {
 	_, err := m.fetchProviderQuotaSnapshot(ctx, accountID, prober, true)
@@ -64,27 +50,11 @@ func (m *Manager) fetchProviderQuotaSnapshot(ctx context.Context, accountID stri
 	if prober == nil {
 		return nil, nil
 	}
-	release, ok := m.acquireQuotaFetch(ctx, accountID)
-	if !ok {
-		return nil, &QuotaRefreshError{Err: ctx.Err()}
-	}
-	defer release()
-	info, err := prober.Quota(ctx, accountID)
-	if err != nil {
-		return nil, &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: %w", accountID, err)}
-	}
-	if info == nil || !quotaInfoHasWindows(info) {
-		return nil, &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: empty response", accountID)}
-	}
-	quota := quotaSnapshotFromInfo(info)
-	if publish && info.ProviderID == "kiro" {
-		m.preserveStoredOverage(ctx, accountID, quota)
-	}
-	if publish {
-		m.persistQuota(ctx, accountID, quota)
-		m.clearRecoveredDevinQuota(ctx, accountID, info)
-	}
-	return quota, nil
+	// Several providers deliberately have no quota endpoint, while others
+	// return an unknown shape for a region without a usage route. That is
+	// "nothing to display", not an account failure or a fake zero balance:
+	// the fetcher returns an empty result and fetchQuotaSample returns nil.
+	return m.fetchQuotaSample(ctx, accountID, proberQuotaFetcher{prober: prober}, publish)
 }
 
 // preserveStoredOverage keeps a confirmed Kiro switch on a credit refresh
@@ -113,6 +83,14 @@ func quotaSnapshotFromInfo(info *providers.QuotaInfo) *QuotaSnapshot {
 		Exceeded:   info.Exceeded,
 		FetchedAt:  info.FetchedAt,
 		Windows:    quotaWindowsFromInfo(info.Windows),
+	}
+	remainingKnown := quotaRemainingEvidenceFromInfo(info)
+	quota.HasRemaining = remainingKnown
+	quota.Confidence = string(providers.QuotaConfidenceUnknown)
+	if quotaInfoHasWindows(info) {
+		quota.Confidence = string(providers.QuotaConfidenceConfirmed)
+	} else if info.Unit != "" {
+		quota.Confidence = string(providers.QuotaConfidenceUnknown)
 	}
 	if info.ProviderID == "codearts" {
 		quota.PeriodEndDate = info.PeriodEndDate
@@ -158,25 +136,74 @@ func quotaSnapshotFromInfo(info *providers.QuotaInfo) *QuotaSnapshot {
 	return quota
 }
 
-// clearRecoveredDevinQuota drops an account-wide quota cooldown once
-// GetUserStatus shows remaining daily/weekly usage. Model-scoped capacity
-// 429s stay put; only the credential-wide window is recovered here.
-func (m *Manager) clearRecoveredDevinQuota(ctx context.Context, accountID string, info *providers.QuotaInfo) {
-	if m == nil || info == nil || info.ProviderID != "devin" || info.Exceeded || !quotaWindowsHaveRemaining(info.Windows) {
+// clearRecoveredQuotaCooldown drops an account-wide quota cooldown once a fresh
+// quota snapshot proves the account can serve again.
+//
+// It used to run for Devin only. Every provider parks the whole account on a
+// quota classification, so every provider needed the same release path;
+// otherwise the account stayed parked for the full cool-down window (up to 24h)
+// even after the provider reported capacity. The release is evidence-based: it
+// needs an explicit capacity number from the provider, so a provider that does
+// not report quota can never clear a cooldown by staying silent.
+func (m *Manager) clearRecoveredQuotaCooldown(accountID string, info *providers.QuotaInfo, generation uint64) {
+	if m == nil || info == nil || info.Exceeded {
 		return
 	}
-	item, ok := m.pool.ByID(accountID)
-	if !ok || item.DownUntil.IsZero() || time.Now().After(item.DownUntil) {
+	if !quotaInfoShowsCapacity(info) {
 		return
 	}
-	// Probe success clears LastKind while leaving DownUntil. Recover
-	// quota cooldown unless a non-quota failure still owns the account.
-	if item.LastKind != "" && item.LastKind != accounts.KindQuota {
-		return
+	release := m.suppressPoolRequestOutcomes(accountID)
+	defer release()
+	if m.pool.ClearAccountQuotaCooldownIfGeneration(accountID, generation) {
+		m.Flush()
 	}
-	m.pool.ClearAccountQuotaCooldown(accountID)
-	m.Flush()
-	_ = ctx
+}
+
+// quotaInfoShowsCapacity reports whether the snapshot is positive evidence that
+// the account has capacity right now.
+//
+// Windows are the provider's authoritative aggregate bucket view when present.
+// Some adapters also attach per-package expiry details, while others can fetch
+// those details only on a best-effort endpoint, so package metadata must not
+// veto a positive aggregate window. Packages are the fallback evidence when a
+// provider has no windows. A provider that reports only numbers must report
+// remaining capacity because percentage direction is not part of the contract.
+func quotaInfoShowsCapacity(info *providers.QuotaInfo) bool {
+	if info == nil || info.Exceeded {
+		return false
+	}
+	if len(info.Windows) > 0 {
+		return quotaWindowsHaveRemaining(info.Windows)
+	}
+	if len(info.Packages) > 0 {
+		return quotaPackagesHaveCapacity(info.Packages, time.Now())
+	}
+	if info.Remaining > 0 {
+		return true
+	}
+	if info.AddOnAvailable != nil && *info.AddOnAvailable && info.AddOnRemaining > 0 {
+		return true
+	}
+	if info.ResourcePackageAvailable != nil && *info.ResourcePackageAvailable && info.ResourcePackageRemaining > 0 {
+		return true
+	}
+	return false
+}
+
+func quotaPackagesHaveCapacity(packages []providers.QuotaPackage, now time.Time) bool {
+	if len(packages) == 0 {
+		return false
+	}
+	live := false
+	for _, pkg := range packages {
+		if pkg.Scope != accounts.QuotaPackageScopeAccountFEFO || (pkg.Unit != "" && pkg.Unit != "credits") {
+			return false
+		}
+		if pkg.Remain > 0 && (pkg.EndsAt <= 0 || pkg.EndsAt > now.Unix()) {
+			live = true
+		}
+	}
+	return live
 }
 
 func quotaWindowsHaveRemaining(windows []providers.QuotaWindow) bool {
@@ -218,10 +245,34 @@ func quotaInfoHasWindows(info *providers.QuotaInfo) bool {
 	if info == nil {
 		return false
 	}
-	if len(info.Windows) > 0 || len(info.Packages) > 0 {
+	if quotaWindowsHaveNumericEvidence(info.Windows) || len(info.Packages) > 0 || info.HasAddOn || info.HasResourcePackage {
 		return true
 	}
-	return info.Total > 0 || info.Used > 0 || info.Remaining > 0 || info.Percentage > 0 || info.Exceeded
+	return info.RemainingReported || info.Total > 0 || info.Used > 0 || info.Remaining > 0 || info.Percentage > 0 || info.Exceeded
+}
+
+func quotaWindowsHaveNumericEvidence(windows []providers.QuotaWindow) bool {
+	for _, window := range windows {
+		if window.Exceeded || window.Total > 0 || window.Remaining > 0 || window.Used > 0 || window.Percentage > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func quotaRemainingEvidenceFromInfo(info *providers.QuotaInfo) bool {
+	if info == nil {
+		return false
+	}
+	if info.RemainingReported || info.Remaining != 0 || info.Total > 0 || info.Used > 0 || info.Percentage > 0 || info.Exceeded {
+		return true
+	}
+	for _, window := range info.Windows {
+		if window.Remaining > 0 || window.Total > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func quotaWindowsFromInfo(windows []providers.QuotaWindow) []accounts.QuotaWindow {
@@ -250,46 +301,192 @@ func quotaWindowsFromInfo(windows []providers.QuotaWindow) []accounts.QuotaWindo
 }
 
 func (m *Manager) persistQuota(ctx context.Context, accountID string, quota *QuotaSnapshot) {
+	m.persistQuotaEvent(ctx, accountID, quota, quotaEventOptions{})
+}
+
+type quotaEventOptions struct {
+	version            uint64
+	source             string
+	info               *providers.QuotaInfo
+	cooldownGeneration uint64
+}
+
+// persistQuotaEvent applies a published quota snapshot through the account
+// state machine (which projects the immutable snapshot into the pool), then
+// persists the canonical image and publishes the console event. A stale
+// versioned sample is dropped before any pool or store write.
+func (m *Manager) persistQuotaEvent(ctx context.Context, accountID string, quota *QuotaSnapshot, opts quotaEventOptions) bool {
 	if quota == nil {
-		return
+		return false
 	}
-	if m.forceReady(accountID) {
-		// Local/dev override: keep the account routable even when upstream
-		// still reports a hard zero balance. Marker file:
-		//   $QODER_DATA_DIR/force-ready/<accountID>
-		quota.Exceeded = false
-		if quota.Remaining <= 0 {
-			quota.Remaining = 1
+	if m.accountState == nil {
+		m.applyQuotaProjectionDirect(accountID, quota)
+	} else {
+		source := strings.TrimSpace(opts.source)
+		if source == "" {
+			if opts.info != nil {
+				source = AccountEventSourceProber
+			} else {
+				source = AccountEventSourceQuota
+			}
 		}
-		if quota.Percentage >= 100 {
-			quota.Percentage = 99
+		snapshot, accepted := m.accountState.Apply(ctx, AccountEvent{
+			AccountID: accountID,
+			Kind:      AccountEventQuota,
+			Version:   opts.version,
+			Epoch:     m.currentStartEpoch(accountID),
+			Source:    source,
+			Quota: &AccountQuotaObservation{
+				Snapshot:           cloneQuotaSnapshot(quota),
+				Info:               cloneProviderQuotaInfo(opts.info),
+				Published:          true,
+				CooldownGeneration: opts.cooldownGeneration,
+			},
+		})
+		if !accepted {
+			return false
 		}
+		m.persistQuotaFact(ctx, accountID, snapshot, source)
 	}
-	m.pool.MergeQuota(accountID, quota)
-	if err := m.store.SaveQuota(ctx, accountID, quota); err != nil {
-		log.Printf("persist quota account=%s: %v", accountID, err)
-		return
+	if m.store != nil {
+		if err := m.store.SaveQuota(ctx, accountID, quota); err != nil {
+			log.Printf("persist quota account=%s: %v", accountID, err)
+			return true
+		}
 	}
 	if m.events != nil {
 		m.events.Publish(events.TypeQuota, accountID, "", events.QuotaState{AccountID: accountID, Quota: quota})
 	}
+	return true
 }
 
+// persistQuotaFact writes the provider-neutral quota fact alongside the
+// canonical quota JSON when the backing store supports durable facts. The
+// snapshot's fact carries the confidence derived from upstream evidence; an
+// unknown observation keeps nil Remaining/Total so it never becomes zero.
+func (m *Manager) persistQuotaFact(ctx context.Context, accountID string, snapshot AccountSnapshot, source string) {
+	if m == nil || m.store == nil || snapshot.Quota == nil || snapshot.Quota.Fact == nil {
+		return
+	}
+	factStore, ok := m.store.(quotaFactStore)
+	if !ok {
+		return
+	}
+	fact := snapshot.Quota.Fact.Clone()
+	if fact.Confidence.Effective() == "" {
+		fact.Confidence = providers.QuotaConfidenceUnknown
+	}
+	if err := fact.Validate(); err != nil {
+		log.Printf("quota fact invalid account=%s: %v", accountID, err)
+		return
+	}
+	if fact.Source == "" {
+		fact.Source = source
+	}
+	observedAt := snapshot.ObservedAt
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+	if _, err := factStore.SaveQuotaFact(ctx, accountID, snapshot.StateVersion, observedAt, fact); err != nil {
+		log.Printf("persist quota fact account=%s version=%d: %v", accountID, snapshot.StateVersion, err)
+	}
+}
+
+// quotaSample is the one canonical shape every quota path publishes. Keeping
+// the raw QuotaInfo alongside the persisted snapshot lets recovery decide from
+// upstream facts instead of trying to infer them from merged/overage images.
+type quotaSample struct {
+	info     *providers.QuotaInfo
+	snapshot *QuotaSnapshot
+	// recovery is a local projection for forced/worker samples that have no
+	// raw QuotaInfo. Explicit facts (Exceeded, positive balance, presence bits)
+	// only; it must never turn an unknown all-zero payload into "recovered".
+	recovery *providers.QuotaInfo
+	// version is the state-machine observation version captured before the
+	// fetch; a stale sample is dropped instead of overwriting newer state.
+	version uint64
+	// source labels where the sample came from (prober|worker|forced).
+	source string
+}
+
+// validQuotaSample applies the shared "did upstream actually say anything"
+// rule. A zero-only payload without a presence bit is unknown, not a real
+// zero balance; persisting it hides the next real reading and can trip the
+// credit floor.
+func validQuotaSample(sample quotaSample) bool {
+	if sample.snapshot == nil {
+		return false
+	}
+	if sample.info != nil {
+		return quotaInfoHasWindows(sample.info)
+	}
+	snap := sample.snapshot
+	return snap.Exceeded || snap.HasAddOn || snap.HasResourcePackage ||
+		snap.Total > 0 || snap.Used > 0 || snap.Remaining > 0 || snap.Percentage > 0 ||
+		len(snap.Windows) > 0 || len(snap.Packages) > 0
+}
+
+// publishQuotaSample is the fixed order every quota source must use:
+// gate -> generation capture -> fetch -> validity -> persist -> cooldown
+// recovery. publish=false is the read-only probe path used by overage sync:
+// it returns the sample without writing or clearing a cooldown.
+func (m *Manager) publishQuotaSample(ctx context.Context, accountID string, sample quotaSample, publish bool, cooldownGeneration uint64) *QuotaSnapshot {
+	if !validQuotaSample(sample) {
+		return nil
+	}
+	quota := sample.snapshot
+	if sample.info != nil && sample.info.ProviderID == "kiro" {
+		m.preserveStoredOverage(ctx, accountID, quota)
+	}
+	// A confirmed persisted fact must never be overwritten by an estimated or
+	// unknown sample from a weaker source. This is the monotonic confidence
+	// rule for late/legacy quota observations: only a confirmed fact can
+	// replace an existing confirmed fact; estimated/unknown may fill an
+	// unknown slot but cannot erase confirmed capacity evidence.
+	if sample.source == AccountEventSourceWorker || sample.source == AccountEventSourceForced {
+		if previous, ok := m.AccountSnapshot(accountID); ok && previous.Quota != nil && previous.Quota.Fact != nil &&
+			previous.Quota.Fact.Confidence == providers.QuotaConfidenceConfirmed {
+			return nil
+		}
+	}
+	if publish {
+		if !m.persistQuotaEvent(ctx, accountID, quota, quotaEventOptions{
+			version:            sample.version,
+			source:             sample.source,
+			info:               sample.info,
+			cooldownGeneration: cooldownGeneration,
+		}) {
+			// The state machine fenced this observation as stale; do not let
+			// it clear a newer cooldown.
+			return nil
+		}
+		recovery := sample.info
+		if recovery == nil {
+			recovery = sample.recovery
+		}
+		m.clearRecoveredQuotaCooldown(accountID, recovery, cooldownGeneration)
+	}
+	return quota
+}
+
+// fetchQuota is the legacy child-process worker quota path. It shares the
+// unified QuotaFetcher pipeline with the in-process prober: same per-account
+// gate, generation capture, validity rule, state-machine event, persistence
+// and cooldown recovery.
 func (m *Manager) fetchQuota(ctx context.Context, accountID, workerURL string, force bool) error {
 	if strings.TrimSpace(workerURL) == "" {
 		return fmt.Errorf("quota worker URL is empty")
 	}
-	client := qoder.WorkerClient{
-		HTTP:        &http.Client{Timeout: 5 * time.Second},
-		ProxyAPIKey: m.ProxyAPIKey(),
+	worker := m.workerRuntimeFor("")
+	if item, ok := m.pool.ByID(accountID); ok {
+		worker = m.workerRuntimeFor(item.Provider)
 	}
-	quota, err := client.Quota(ctx, workerURL, force)
-	if err != nil || quota == nil {
-		if err != nil {
-			return &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: %w", accountID, err)}
-		}
-		return &QuotaRefreshError{Err: fmt.Errorf("fetch quota account=%s: empty response", accountID)}
+	fetcher := workerQuotaFetcher{
+		worker:      worker,
+		workerURL:   workerURL,
+		proxyAPIKey: m.ProxyAPIKey(),
+		force:       force,
 	}
-	m.persistQuota(ctx, accountID, quota)
-	return nil
+	_, err := m.fetchQuotaSample(ctx, accountID, fetcher, true)
+	return err
 }

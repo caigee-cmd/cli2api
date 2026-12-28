@@ -1,0 +1,39 @@
+id: meta
+label: Muse (Meta)
+runtime: in_process
+auth:
+  type: oauth
+  login: browser
+auth_types: [oauth, pat]
+dialect: responses
+native_entries: [responses]
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: true
+  reasoning: true
+  model_catalog: true
+  usage: false
+  login: true
+  browser_login: true
+  pat_login: true
+  import_export: true
+regions:
+  - id: global
+    label: Global
+    chat_base: https://api.meta.ai/v1
+    billing_base: https://www.meta.ai
+    auth_base: https://auth.meta.com
+    default_domain: meta.ai
+default_region: global
+catalog:
+  source: api
+  path: /v1/models
+transform_profile: compat
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - meta-oauth-v1
+  - meta-key-v1

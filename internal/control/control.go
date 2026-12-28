@@ -16,15 +16,25 @@ type Services struct {
 }
 
 func New(runtime Runtime) *Services {
+	return NewWithKeys(runtime, nil)
+}
+
+// NewWithKeys assembles the console services with an injected Keys manager.
+// A nil keys argument keeps the historical New behavior and builds the legacy
+// store-backed manager from runtime.Store().
+func NewWithKeys(runtime Runtime, keys *Keys) *Services {
 	if runtime == nil {
 		return nil
 	}
 	store := runtime.Store()
 	provider := NewProviderSettings(runtime)
+	if keys == nil {
+		keys = NewKeys(store)
+	}
 	return &Services{
 		Accounts:     NewAccounts(runtime),
 		Provider:     provider,
-		Keys:         NewKeys(store),
+		Keys:         keys,
 		Settings:     NewSettings(store),
 		Backup:       NewBackup(store),
 		Aggregations: NewAggregations(store, provider),

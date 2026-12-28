@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/executor"
 )
 
 func TestRelayOpenAIStreamDoneSurvivesUsageReplacement(t *testing.T) {
@@ -30,7 +32,7 @@ func TestRelayOpenAIStreamDoneSurvivesUsageReplacement(t *testing.T) {
 }
 
 func TestStreamLogStatusKeepsCompletedDisconnectSuccessful(t *testing.T) {
-	disconnect := &StreamRelayWriteError{err: errors.New("client closed")}
+	disconnect := newStreamWriteError(errors.New("client closed"))
 	if got := streamLogStatus(disconnect, true, true); got != accounts.RequestStatusOK {
 		t.Fatalf("completed disconnect status=%s", got)
 	}
@@ -63,16 +65,20 @@ func TestResponsesResponseMapsLengthToIncomplete(t *testing.T) {
 }
 
 func TestRelayResponsesStreamEmitsIncomplete(t *testing.T) {
-	upstream := strings.NewReader("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n" +
+	upstream := "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n" +
 		"data: {\"choices\":[{\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":32}}\n\n" +
-		"data: [DONE]\n\n")
+		"data: [DONE]\n\n"
 	var output strings.Builder
-	stats, err := RelayResponsesStream(&output, upstream, "req", "model", nil)
+	stats, err := RelayResponsesStream(&output, strings.NewReader(upstream), "req", "model", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if stats.FinishReason != "length" {
 		t.Fatalf("finish reason=%q", stats.FinishReason)
+	}
+	if stats.BytesRead != int64(len(upstream)) || stats.SSEEventCount != 3 || stats.LastEvent != "message" ||
+		!stats.SawOutput || !stats.SawUpstreamDone || !stats.SawDone || !stats.GatewaySynthesizedDone {
+		t.Fatalf("stream diagnostics %+v", stats)
 	}
 	body := output.String()
 	if !strings.Contains(body, "event: response.incomplete") || strings.Contains(body, "event: response.completed") {
@@ -96,6 +102,25 @@ func TestRelayResponsesStreamEmitsIncomplete(t *testing.T) {
 		t.Fatalf("response=%#v", response)
 	}
 }
+
+func TestRelayResponsesStreamReportsMissingUpstreamDone(t *testing.T) {
+	upstream := "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n"
+	stats, err := RelayResponsesStream(io.Discard, strings.NewReader(upstream), "req", "model", nil)
+	if err == nil || ClassifyAPIError(err).Code != "upstream_stream_incomplete" {
+		t.Fatalf("expected incomplete error, got %v", err)
+	}
+	if stats.BytesRead != int64(len(upstream)) || stats.SSEEventCount != 1 || !stats.SawOutput ||
+		stats.SawUpstreamDone || stats.SawDone || stats.GatewaySynthesizedDone {
+		t.Fatalf("stream diagnostics %+v", stats)
+	}
+
+	upstream += "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n"
+	stats, err = RelayResponsesStream(io.Discard, strings.NewReader(upstream), "req", "model", nil)
+	if err != nil || !stats.SawDone || stats.SawUpstreamDone || !stats.GatewaySynthesizedDone {
+		t.Fatalf("expected synthesized terminal, got %+v, error %v", stats, err)
+	}
+}
+
 func TestResponsesUsagePreservesCachedInputTokens(t *testing.T) {
 	zero := 0
 	read := 64
@@ -159,6 +184,21 @@ func TestResponsesTerminalReasons(t *testing.T) {
 	}
 }
 
+func TestStreamTerminalWriteResultSeparatesRelayErrorsFromClientWrites(t *testing.T) {
+	if got := streamTerminalWriteResult(nil); got != "completed" {
+		t.Fatalf("clean terminal result = %q", got)
+	}
+	if got := streamTerminalWriteResult(executor.StreamIncompleteError()); got != "error_frame_written" {
+		t.Fatalf("semantic relay result = %q", got)
+	}
+	if got := streamTerminalWriteResult(newStreamWriteError(errors.New("broken pipe"))); got != "client_write_failed" {
+		t.Fatalf("client write result = %q", got)
+	}
+	if got := streamTerminalWriteResult(errors.Join(executor.StreamIncompleteError(), newStreamWriteError(errors.New("broken pipe")))); got != "client_write_failed" {
+		t.Fatalf("error frame write result = %q", got)
+	}
+}
+
 func TestRelayOpenAIStreamSalvagesFinishReasonWithoutDone(t *testing.T) {
 	stream := "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
 		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
@@ -167,11 +207,39 @@ func TestRelayOpenAIStreamSalvagesFinishReasonWithoutDone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if !stats.SawDone {
-		t.Fatalf("expected SawDone=true")
+	if !stats.SawDone || stats.SawUpstreamDone || !stats.GatewaySynthesizedDone {
+		t.Fatalf("terminal origin was not distinguished: %+v", stats)
 	}
 	if !strings.Contains(rec.Body.String(), "data: [DONE]") {
 		t.Fatalf("expected data: [DONE] in output: %s", rec.Body.String())
+	}
+}
+
+// A final chunk that carries both finish_reason and usage is legal for an
+// OpenAI-compatible upstream. Parsing usage used to clear the finish reason
+// that the same chunk had just reported, so a turn without a trailing [DONE]
+// was reported to the client as an incomplete stream (502) instead of a clean
+// completion.
+func TestRelayOpenAIStreamKeepsFinishReasonWhenUsageSharesTheChunk(t *testing.T) {
+	stream := "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}\n\n"
+	rec := httptest.NewRecorder()
+	stats, err := RelayOpenAIStream(rec, strings.NewReader(stream))
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if stats.FinishReason != "stop" {
+		t.Fatalf("finish reason = %q, want stop", stats.FinishReason)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("expected salvaged data: [DONE] in output: %s", body)
+	}
+	if strings.Contains(body, "upstream_stream_incomplete") {
+		t.Fatalf("complete turn reported as incomplete: %s", body)
+	}
+	if stats.PromptTokens == nil || *stats.PromptTokens != 11 {
+		t.Fatalf("usage not merged: %+v", stats)
 	}
 }
 

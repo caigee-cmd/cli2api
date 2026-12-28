@@ -1,0 +1,45 @@
+id: qoder
+label: Qoder
+runtime: in_process
+auth:
+  type: pat
+  login: paste
+auth_types: [none, oauth, pat, native]
+dialect: cosy
+native_entries: []
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: true
+  reasoning: true
+  model_catalog: true
+  usage: true
+  login: true
+  browser_login: true
+  pat_login: true
+  import_export: true
+regions:
+  - id: global
+    label: Global
+    chat_base: https://api2.qoder.sh
+    billing_base: https://openapi.qoder.sh
+    auth_base: https://qoder.sh
+    default_domain: qoder.global
+  - id: cn
+    label: CN
+    chat_base: https://gateway.qoder.com.cn
+    billing_base: https://openapi.qoder.com.cn
+    auth_base: https://qoder.com.cn
+    default_domain: qoder.com.cn
+default_region: global
+catalog:
+  source: api
+  path: /v1/models
+transform_profile: compat
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - qoder-pat-v1
+  - qoder-native-v1

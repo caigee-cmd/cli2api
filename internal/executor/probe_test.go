@@ -161,3 +161,77 @@ func TestProbeModelFailureDoesNotCoolAccount(t *testing.T) {
 		t.Fatalf("probe leaked in-flight slot: %d", item.InFlight)
 	}
 }
+
+func TestIdleProbeCandidatesPreferConfirmedFreeModelsThroughQuotaCooldown(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{
+		ID:         "wb1",
+		Provider:   "workbuddy",
+		Region:     "cn",
+		Runtime:    string(providers.RuntimeInProcess),
+		Models:     []string{"paid", "free"},
+		FreeModels: []string{"free"},
+		Catalog: []providers.ModelInfo{
+			{PublicModel: "paid", NativeModel: "paid", Credits: "x2 credits"},
+			{PublicModel: "free", NativeModel: "free", Free: true, Credits: "x0 credits"},
+		},
+		Quota: &QuotaSnapshot{Exceeded: true, Unit: "credits"},
+	})
+	free := pool.IdleProbeCandidates(false)
+	if len(free) != 1 || free[0].Model != "free" || !free[0].Free {
+		t.Fatalf("free candidates=%+v, want only free", free)
+	}
+	pool.Upsert(Item{
+		ID:         "wb2",
+		Provider:   "workbuddy",
+		Region:     "cn",
+		Runtime:    string(providers.RuntimeInProcess),
+		Models:     []string{"paid2", "free2"},
+		FreeModels: []string{"free2"},
+		Catalog: []providers.ModelInfo{
+			{PublicModel: "paid2", NativeModel: "paid2", Credits: "x2 credits"},
+			{PublicModel: "free2", NativeModel: "free2", Free: true, Credits: "x0 credits"},
+		},
+	})
+	paid := pool.IdleProbeCandidates(true)
+	if len(paid) != 3 || !paid[0].Free || !paid[1].Free || paid[2].Free || paid[2].Model != "paid2" {
+		t.Fatalf("paid-enabled candidates=%+v, want exhausted account free, then healthy free, then paid", paid)
+	}
+}
+
+func TestProbeIdleCandidateUsesMinimalRequestAndDoesNotCoolAccount(t *testing.T) {
+	pool := NewPool(nil, nil)
+	pool.Upsert(Item{
+		ID:         "wb1",
+		Provider:   "workbuddy",
+		Runtime:    string(providers.RuntimeInProcess),
+		Models:     []string{"free"},
+		FreeModels: []string{"free"},
+		Catalog:    []providers.ModelInfo{{PublicModel: "free", NativeModel: "free", Free: true}},
+	})
+	chat := &probeCaptureChat{}
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "workbuddy", Chat: chat})
+	e := ChatExecutor{Pool: pool, Providers: registry}
+	candidates := pool.IdleProbeCandidates(false)
+	if len(candidates) != 1 {
+		t.Fatalf("candidates=%+v, want 1", candidates)
+	}
+	res := e.ProbeIdleCandidate(context.Background(), candidates[0])
+	if !res.OK {
+		t.Fatalf("idle probe failed: %+v", res)
+	}
+	if got := string(chat.req.MaxTokens); got != "1" {
+		t.Fatalf("max_tokens=%q want 1", got)
+	}
+	if !providers.RequestsDisabledThinking(chat.req) {
+		t.Fatal("idle probe must disable thinking")
+	}
+	item, _ := pool.ByID("wb1")
+	if !item.DownUntil.IsZero() || len(item.ModelDownUntil) != 0 {
+		t.Fatalf("idle probe must not cool the account: down=%v model=%v", item.DownUntil, item.ModelDownUntil)
+	}
+	if item.InFlight != 0 {
+		t.Fatalf("idle probe leaked in-flight slot: %d", item.InFlight)
+	}
+}

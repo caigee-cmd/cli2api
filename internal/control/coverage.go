@@ -21,7 +21,6 @@ type CoverageIssue struct {
 }
 
 const (
-	CoverageDanglingAlias  = "dangling_alias"
 	CoverageMissingEnabled = "missing_enabled"
 	CoverageEmptyCatalog   = "empty_catalog"
 	CoverageStaleCatalog   = "stale_catalog"
@@ -36,7 +35,6 @@ type CoverageAccount struct {
 	CatalogModels    int      `json:"catalog_models"`
 	ProvenModels     int      `json:"proven_models"`
 	EnabledModels    int      `json:"enabled_models"`
-	DanglingAliases  []string `json:"dangling_aliases,omitempty"`
 	MissingEnabled   []string `json:"missing_enabled,omitempty"`
 	EmptyCatalog     bool     `json:"empty_catalog"`
 	UnknownCatalog   bool     `json:"unknown_catalog"`
@@ -50,7 +48,6 @@ type CoverageReport struct {
 	GeneratedAt      string            `json:"generated_at"`
 	ModelCount       int               `json:"model_count"`
 	AccountCount     int               `json:"account_count"`
-	DanglingAliases  int               `json:"dangling_aliases"`
 	MissingEnabled   int               `json:"missing_enabled"`
 	EmptyCatalogs    int               `json:"empty_catalogs"`
 	UnknownCatalogs  int               `json:"unknown_catalogs"`
@@ -66,11 +63,9 @@ type CoverageReport struct {
 const coverageStaleAfter = 30 * time.Minute
 
 // BuildCoverageReport compares the public model list with every account's
-// last-known catalog, proven models, enabled allowlist, and aliases.
+// last-known catalog, proven models, and enabled allowlist.
 //
-// The report is advisory: it never removes a model or blocks a request. The
-// routing layer already keeps a dangling alias from shadowing a native model;
-// this surface makes the gap visible so it can be fixed instead of guessed at.
+// The report is advisory: it never removes a model or blocks a request.
 func BuildCoverageReport(models []map[string]any, pool []AccountModelAllow) CoverageReport {
 	report := CoverageReport{
 		GeneratedAt:  time.Now().UTC().Format(time.RFC3339),
@@ -110,26 +105,6 @@ func BuildCoverageReport(models []map[string]any, pool []AccountModelAllow) Cove
 			}
 			return catalog[key] || proven[key]
 		}
-		// A dangling alias is not fatal: AccountModelID ignores it and routes
-		// by the native public id. It is still a configuration gap worth fixing.
-		if account.Models != nil {
-			for alias, target := range account.Aliases {
-				aliasKey := accounts.CanonicalModelID(alias)
-				targetKey := accounts.CanonicalModelID(target)
-				if aliasKey == "" || targetKey == "" || aliasKey == targetKey {
-					continue
-				}
-				if known(targetKey) {
-					continue
-				}
-				view.DanglingAliases = append(view.DanglingAliases, aliasKey+" -> "+targetKey)
-				report.Issues = append(report.Issues, CoverageIssue{
-					AccountID: account.AccountID, Provider: provider, Region: view.Region,
-					Kind: CoverageDanglingAlias, Model: aliasKey, Target: targetKey,
-					Message: "alias target is absent from the account catalog and proven models; routing falls back to the native id",
-				})
-			}
-		}
 		if account.ModelsRestricted {
 			for _, enabled := range account.EnabledModels {
 				key := accounts.CanonicalModelID(enabled)
@@ -165,7 +140,6 @@ func BuildCoverageReport(models []map[string]any, pool []AccountModelAllow) Cove
 				Message: "account catalog snapshot is older than " + coverageStaleAfter.String(),
 			})
 		}
-		report.DanglingAliases += len(view.DanglingAliases)
 		report.MissingEnabled += len(view.MissingEnabled)
 		if view.EmptyCatalog {
 			report.EmptyCatalogs++
@@ -193,7 +167,7 @@ func BuildCoverageReport(models []map[string]any, pool []AccountModelAllow) Cove
 		}
 		return report.Issues[i].Model < report.Issues[j].Model
 	})
-	report.CoverageComplete = report.DanglingAliases == 0 && report.MissingEnabled == 0 && report.EmptyCatalogs == 0 && report.UnknownCatalogs == 0 && report.StaleCatalogs == 0
+	report.CoverageComplete = report.MissingEnabled == 0 && report.EmptyCatalogs == 0 && report.UnknownCatalogs == 0 && report.StaleCatalogs == 0
 	return report
 }
 

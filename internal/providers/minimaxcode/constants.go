@@ -61,5 +61,3 @@ var knownModels = []string{
 	"MiniMax-M3",
 	"MiniMax-M3.1-Flash",
 }
-
-const defaultModel = "MiniMax-M3"

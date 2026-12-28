@@ -1,0 +1,9 @@
+# Hot-path benchmark packages checked by scripts/check-benchstat.sh.
+./internal/accounts
+./internal/adapters/kimi
+./internal/adapters/workbuddy
+./internal/core/route
+./internal/executor
+./internal/gateway
+./internal/providers/qoder
+./internal/translate

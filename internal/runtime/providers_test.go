@@ -246,6 +246,55 @@ func TestManagerRefreshAccountForceQuotaIsSynchronous(t *testing.T) {
 	}
 }
 
+type noQuotaProber struct {
+	*fakeProber
+}
+
+func (p *noQuotaProber) QuotaSupported() bool { return false }
+
+// A provider that explicitly has no quota endpoint must not turn a manual
+// refresh into a red "empty response" error. It should refresh health/catalog,
+// keep quota absent, and expose the capability to the console.
+func TestManagerRefreshAccountNoQuotaEndpointIsClean(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlstore.OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	account, err := store.Create(ctx, accounts.CreateAccount{
+		Name: "DevEco", Provider: "deveco", Region: "cn", Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prober := &noQuotaProber{&fakeProber{
+		health: providers.AccountHealth{Ready: true, Hot: true, UID: "deveco-uid"},
+	}}
+	registry := providers.NewRegistry()
+	registry.Register(providers.Adapter{ID: "deveco", Prober: prober})
+	manager := accountruntime.NewManager(accountruntime.ManagerConfig{DataDir: t.TempDir()}, store, &fakeStarter{})
+	manager.SetProviders(registry)
+	manager.Pool().Upsert(executor.Item{ID: account.ID, Provider: "deveco", Region: "cn", Runtime: "in_process"})
+
+	if err := manager.RefreshAccount(ctx, account.ID, true); err != nil {
+		t.Fatalf("refresh deveco: %v", err)
+	}
+	if prober.quotaN != 0 {
+		t.Fatalf("quota endpoint called %d times for an unsupported provider", prober.quotaN)
+	}
+	view, err := manager.AccountView(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.QuotaSupported == nil || *view.QuotaSupported {
+		t.Fatalf("quota_supported = %v, want false", view.QuotaSupported)
+	}
+	if view.Quota != nil {
+		t.Fatalf("unsupported quota must remain absent, got %+v", view.Quota)
+	}
+}
+
 // A failed forced quota refresh must surface as a QuotaRefreshError so the
 // console can report "could not refresh" instead of silently leaving a stale
 // number.

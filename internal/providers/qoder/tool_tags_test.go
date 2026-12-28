@@ -160,7 +160,7 @@ func TestRecoverToolTagStreamRewritesFakeXML(t *testing.T) {
 	upstream := "data: " + `{"body":{"choices":[{"delta":{"content":"[assistant 请求调用工具] <tool_call> Bash {\"command\":\"pwd\"} </tool_call>"}}]}}` + "\n\n" +
 		"data: " + `{"body":{"choices":[{"delta":{},"finish_reason":"stop"}]}}` + "\n\n"
 	var out strings.Builder
-	if err := writeOpenAIChunks(&out, recoverToolTagStream(strings.NewReader(upstream), allowed), "m"); err != nil {
+	if err := writeOpenAIChunksWithToolTags(&out, strings.NewReader(upstream), "m", allowed); err != nil {
 		t.Fatal(err)
 	}
 	body := out.String()
@@ -172,6 +172,33 @@ func TestRecoverToolTagStreamRewritesFakeXML(t *testing.T) {
 	}
 	if !strings.Contains(body, `"finish_reason":"tool_calls"`) {
 		t.Fatalf("finish_reason: %s", body)
+	}
+}
+
+func TestRecoverToolTagStreamSkipsWhenStructuredToolsPresent(t *testing.T) {
+	allowed := map[string]struct{}{"Bash": {}}
+	// Structured tool_calls already on the wire; a later fake-XML fragment must
+	// stay content (fallback recovery disabled once Cosy spoke tools).
+	upstream := "data: " + `{"body":{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{}"}}]},"finish_reason":null}]}}` + "\n\n" +
+		"data: " + `{"body":{"choices":[{"delta":{"content":"<tool_call> Bash {\"command\":\"pwd\"} </tool_call>"},"finish_reason":null}]}}` + "\n\n" +
+		"data: " + `{"body":{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":2}}}` + "\n\n"
+	var out strings.Builder
+	if err := writeOpenAIChunksWithToolTags(&out, strings.NewReader(upstream), "m", allowed); err != nil {
+		t.Fatal(err)
+	}
+	body := out.String()
+	if !strings.Contains(body, `"finish_reason":"tool_calls"`) {
+		t.Fatalf("upstream finish lost: %s", body)
+	}
+	if !strings.Contains(body, `"prompt_tokens":1`) {
+		t.Fatalf("upstream usage lost: %s", body)
+	}
+	// Content after structured tools must not be re-parsed into a second tool call.
+	if strings.Count(body, `"name":"Bash"`) != 1 {
+		t.Fatalf("tag recovery must not invent a second Bash call: %s", body)
+	}
+	if !strings.Contains(body, `tool_call`) || !strings.Contains(body, `"content"`) {
+		t.Fatalf("post-tool content should pass through unchanged: %s", body)
 	}
 }
 

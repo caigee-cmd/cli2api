@@ -82,7 +82,9 @@ func ParseProviderGrant(entry string) (ProviderGrant, error) {
 			return ProviderGrant{}, fmt.Errorf("unknown region %q for provider %q", region, descriptor.ID)
 		}
 	}
-	return ProviderGrant{Provider: family, Region: region}, nil
+	// Store the canonical descriptor ID so aliases such as "muse" become the
+	// registered family ("meta") and match runtime ProviderRegionAllowed checks.
+	return ProviderGrant{Provider: descriptor.ID, Region: region}, nil
 }
 
 // parseProviderGrantsLenient parses stored allowlist entries for runtime

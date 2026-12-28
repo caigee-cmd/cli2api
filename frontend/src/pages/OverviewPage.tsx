@@ -21,10 +21,11 @@ import { TrafficChartEmpty } from '@/components/overview/TrafficChartEmpty'
 const TrafficChart = lazy(() => import('@/components/overview/TrafficChart').then((mod) => ({ default: mod.TrafficChart })))
 import { StatsWindowControls } from '@/components/overview/StatsWindowControls'
 import { STATS_WINDOW_LABEL, statsQuery, type StatsWindow } from '@/lib/statsWindow'
-import type { DateRangeValue } from '@/components/ui/TimeRangePicker'
+import type { DateRangeValue } from '@/components/ui/timeRange'
 import { PageAlert } from '@/components/ui/PageAlert'
 import { OverviewPageSkeleton, RankListSkeleton, SkeletonBlock, TrafficChartSkeleton } from '@/components/ui/PageSkeletons'
 import { useI18n } from '@/hooks/useI18n'
+import { useSharedClock } from '@/hooks/useSharedClock'
 import { logsHref } from '@/lib/logsLink'
 import { useOverview } from '@/hooks/useOverview'
 import { fetchAccounts, fetchModels } from '@/api/overview'
@@ -46,6 +47,7 @@ const EMPTY_STATS: RequestStats = {
   window: { from: '', to: '', hours: 24 },
   totals: { requests: 0, ok: 0, incomplete: 0, error: 0, canceled: 0, streaming: 0, success_rate: 0 },
   latency: {},
+  gateway: {},
   tokens: { prompt: 0, completion: 0, cache_read: 0, total: 0 },
   status: [],
   errors: [],
@@ -53,6 +55,23 @@ const EMPTY_STATS: RequestStats = {
   accounts: [],
   providers: [],
   series: [],
+}
+
+function normalizeStats(data: RequestStats): RequestStats {
+  const base = data && typeof data === 'object' ? data : EMPTY_STATS
+  return {
+    ...base,
+    totals: { ...EMPTY_STATS.totals, ...(base.totals ?? {}) },
+    latency: base.latency ?? {},
+    gateway: base.gateway ?? {},
+    tokens: { ...EMPTY_STATS.tokens, ...(base.tokens ?? {}) },
+    status: Array.isArray(base.status) ? base.status : [],
+    errors: Array.isArray(base.errors) ? base.errors : [],
+    models: Array.isArray(base.models) ? base.models : [],
+    accounts: Array.isArray(base.accounts) ? base.accounts : [],
+    providers: Array.isArray(base.providers) ? base.providers : [],
+    series: Array.isArray(base.series) ? base.series : [],
+  }
 }
 
 function familyLabel(provider: string | undefined, t: (key: string) => string) {
@@ -95,8 +114,18 @@ const STATUS_LABEL: Record<(typeof STATUS_ORDER)[number], string> = {
   canceled: 'logsFilterCanceled',
 }
 
-function ratio(part: number, whole: number) {
-  return whole > 0 ? part / whole : null
+/**
+ * The overview payload carries an RFC3339 "as of" stamp. Show the local clock
+ * the same way the resources card does, and fall back to the raw value only
+ * when it cannot be parsed.
+ */
+function formatAsOf(value: string | undefined): string {
+  if (!value) return '—'
+  const parsed = new Date(value)
+  return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleTimeString()
+}
+
+function ratio(part: number, whole: number) {  return whole > 0 ? part / whole : null
 }
 
 /** Remaining time until an RFC 3339 instant, as "1h 37m" / "4m 12s" / "12s". */
@@ -164,7 +193,6 @@ export function OverviewPage() {
   const [accountsLoading, setAccountsLoading] = useState(true)
   const [modelCount, setModelCount] = useState(0)
   const [resources, setResources] = useState<SystemResources | null>(null)
-  const [now, setNow] = useState(() => Date.now())
   const [inflightOpen, setInflightOpen] = useState(false)
   const [coolingOpen, setCoolingOpen] = useState(false)
 
@@ -188,23 +216,25 @@ export function OverviewPage() {
   const affinity = overview?.routing?.session_affinity
   const affinityLookups = (affinity?.hits ?? 0) + (affinity?.misses ?? 0)
   const affinityHitRate = ratio(affinity?.hits ?? 0, affinityLookups)
+  // Share the page countdown with AccountCard via one 1s timer; enable only
+  // while a deadline is still ahead of wall clock (Date.now() for the gate so
+  // a stale shared snapshot cannot keep expired rows lit).
+  const clockNeeded = accounts.some((account) =>
+    [account.down_until, account.cooldown_until]
+      .filter((value): value is string => Boolean(value))
+      .some((value) => Date.parse(value) > Date.now()),
+  )
+  const sharedNow = useSharedClock(clockNeeded)
+  const now = clockNeeded ? sharedNow : Date.now()
   const coolingRows = accounts
     .map((account) => ({ account, until: coolingUntil(account, now) }))
     .filter((row): row is { account: AccountRow; until: string } => row.until != null)
-  const hasCooling = coolingRows.length > 0
   const coolingIds = new Set(coolingRows.map((row) => row.account.id))
   // Ready workers first; cooling accounts stay behind the summary chip.
   const poolAccounts = [
     ...accounts.filter((account) => account.ready && !coolingIds.has(account.id)),
     ...accounts.filter((account) => !account.ready && !coolingIds.has(account.id)),
   ].slice(0, 6)
-
-  // 1s clock only while something is counting down.
-  useEffect(() => {
-    if (!hasCooling) return
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [hasCooling])
 
   useEffect(() => {
     let cancelled = false
@@ -233,7 +263,7 @@ export function OverviewPage() {
     void fetchRequestStats(query)
       .then((data) => {
         if (version !== statsRequestRef.current) return
-        setStats(data)
+        setStats(normalizeStats(data))
         setStatsError('')
         setFrameKey(nextKey)
       })
@@ -363,7 +393,7 @@ export function OverviewPage() {
             <Tooltip.Content>{paused ? t('statsRefreshPaused') : t('statsRefreshAuto')}</Tooltip.Content>
           </Tooltip>
           <div className="text-left sm:text-right">
-            <div className="mono text-caption text-muted">{overview?.time || '—'}</div>
+            <div className="mono text-caption text-muted">{formatAsOf(overview?.time)}</div>
             <div className="mt-1 inline-flex items-center gap-2 text-body font-medium">
               <span className="status-dot" data-state={proxyOk && workerOk ? 'ok' : 'danger'} />
               {proxyOk && workerOk ? t('running') : t('degraded')}
@@ -456,6 +486,25 @@ export function OverviewPage() {
                   <div className="mono mt-1 text-body font-medium">{!stats ? <SkeletonBlock className="h-4 w-16" /> : value}</div>
                 </div>
               ))}
+            </div>
+            <div className="mt-4 border-t border-separator pt-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-1">
+                <div className="text-caption font-medium">{t('statsGatewayTiming')}</div>
+                <div className="text-caption text-muted">{t('statsGatewayTimingHint')}</div>
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4 sm:gap-3">
+                {[
+                  [`${t('statsGatewayParse')} ${t('statsLatencyP50')}`, formatLatency(traffic.gateway.parse_p50_ms)],
+                  [`${t('statsGatewayParse')} ${t('statsLatencyP95')}`, formatLatency(traffic.gateway.parse_p95_ms)],
+                  [`${t('statsGatewayUpstreamStart')} ${t('statsLatencyP50')}`, formatLatency(traffic.gateway.upstream_start_p50_ms)],
+                  [`${t('statsGatewayUpstreamStart')} ${t('statsLatencyP95')}`, formatLatency(traffic.gateway.upstream_start_p95_ms)],
+                ].map(([label, value]) => (
+                  <div key={String(label)}>
+                    <div className="text-caption text-muted">{label}</div>
+                    <div className="mono mt-1 text-body font-medium">{!stats ? <SkeletonBlock className="h-4 w-16" /> : value}</div>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         </Card>

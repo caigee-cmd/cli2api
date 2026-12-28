@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "qoder", "live": false, "body": {"model": "qoder-m1", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-421"}], "stream": true}}

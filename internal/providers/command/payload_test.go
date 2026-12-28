@@ -12,6 +12,58 @@ func rawMessage(v any) json.RawMessage {
 	return raw
 }
 
+// The declared ceiling bounds max_tokens in both directions: an over-large
+// client limit is pulled down, and the protocol default used when the client
+// omits one is pulled down too. A zero ceiling means the catalog declares
+// nothing, so the limit passes through.
+func TestParseMaxTokensHonorsDeclaredCeiling(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		request translate.ChatRequest
+		ceiling int
+		want    int
+	}{
+		{name: "omitted falls back to protocol default", want: DefaultMaxTokens},
+		{name: "client limit inside ceiling passes through", request: translate.ChatRequest{MaxTokens: json.RawMessage(`4096`)}, ceiling: 128000, want: 4096},
+		{name: "client limit above ceiling is clamped", request: translate.ChatRequest{MaxTokens: json.RawMessage(`500000`)}, ceiling: 128000, want: 128000},
+		{name: "max completion spelling wins", request: translate.ChatRequest{MaxTokens: json.RawMessage(`4096`), MaxCompletionTokens: json.RawMessage(`2048`)}, ceiling: 128000, want: 2048},
+		{name: "protocol default above ceiling is clamped", ceiling: 8192, want: 8192},
+		{name: "no ceiling leaves client limit alone", request: translate.ChatRequest{MaxTokens: json.RawMessage(`500000`)}, want: 500000},
+		{name: "unusable client value uses protocol default", request: translate.ChatRequest{MaxTokens: json.RawMessage(`"nope"`)}, want: DefaultMaxTokens},
+		{name: "zero client value uses protocol default", request: translate.ChatRequest{MaxTokens: json.RawMessage(`0`)}, want: DefaultMaxTokens},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := parseMaxTokens(test.request, test.ceiling); got != test.want {
+				t.Fatalf("max_tokens=%d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
+// The ceiling must reach the envelope, not just the helper.
+func TestBuildGenerateRequestClampsToCeiling(t *testing.T) {
+	req := translate.ChatRequest{
+		Model:     "deepseek/deepseek-v4-pro",
+		MaxTokens: json.RawMessage(`500000`),
+		Messages:  []translate.ChatMessage{{Role: "user", Content: "hi"}},
+	}
+	raw, err := buildGenerateRequest(req, "deepseek/deepseek-v4-pro", 64000)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	var envelope struct {
+		Params struct {
+			MaxTokens int `json:"max_tokens"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, raw)
+	}
+	if envelope.Params.MaxTokens != 64000 {
+		t.Fatalf("max_tokens=%d, want 64000", envelope.Params.MaxTokens)
+	}
+}
+
 func TestBuildGenerateRequestEnvelopeAndMessages(t *testing.T) {
 	req := translate.ChatRequest{
 		Model:     "deepseek/deepseek-v4-pro",
@@ -34,7 +86,7 @@ func TestBuildGenerateRequestEnvelopeAndMessages(t *testing.T) {
 		}}),
 	}
 
-	payload, err := buildGenerateRequest(req, "deepseek/deepseek-v4-pro")
+	payload, err := buildGenerateRequest(req, "deepseek/deepseek-v4-pro", 0)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
@@ -143,6 +195,39 @@ func TestBuildGenerateRequestEnvelopeAndMessages(t *testing.T) {
 	}
 }
 
+func TestToolResultOmitsUnknownToolName(t *testing.T) {
+	_, messages := buildMessages([]translate.ChatMessage{
+		{Role: "tool", ToolCallID: "orphan", Content: "result"},
+	})
+	if len(messages) != 1 || messages[0].Role != "tool" || len(messages[0].Content) != 1 {
+		t.Fatalf("messages = %+v", messages)
+	}
+	part, ok := messages[0].Content[0].(map[string]any)
+	if !ok {
+		t.Fatalf("part = %#v", messages[0].Content[0])
+	}
+	if _, present := part["toolName"]; present {
+		t.Fatalf("pass-through must not invent toolName unknown: %#v", part)
+	}
+	if part["toolCallId"] != "orphan" {
+		t.Fatalf("toolCallId = %#v", part["toolCallId"])
+	}
+}
+
+func TestToolResultDropsIdLess(t *testing.T) {
+	_, messages := buildMessages([]translate.ChatMessage{
+		{Role: "tool", Content: "orphan-no-id"},
+		{Role: "tool", ToolCallID: "call_2", Content: "done"},
+	})
+	if len(messages) != 1 || messages[0].Role != "tool" || len(messages[0].Content) != 1 {
+		t.Fatalf("must drop id-less tool_result: %+v", messages)
+	}
+	part, ok := messages[0].Content[0].(map[string]any)
+	if !ok || part["toolCallId"] != "call_2" {
+		t.Fatalf("kept tool_result = %#v", messages[0].Content[0])
+	}
+}
+
 func TestBuildMessagesMergesConsecutiveToolResults(t *testing.T) {
 	_, messages := buildMessages([]translate.ChatMessage{
 		{Role: "assistant", ToolCalls: rawMessage([]map[string]any{
@@ -210,7 +295,7 @@ func TestParseReasoningEffort(t *testing.T) {
 // Decoding into map[string]json.RawMessage rather than a struct is deliberate:
 // omitempty on a struct would conflate "sent empty" with "not sent".
 func TestGenerateBodyOmitsUnprovenEnvelopeFields(t *testing.T) {
-	raw, err := buildGenerateRequest(chatRequestWithSystem("be terse"), "deepseek/deepseek-v4.1-flash")
+	raw, err := buildGenerateRequest(chatRequestWithSystem("be terse"), "deepseek/deepseek-v4.1-flash", 0)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}

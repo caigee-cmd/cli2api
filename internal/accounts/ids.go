@@ -1,39 +1,97 @@
 package accounts
 
 import (
-	"fmt"
 	"strings"
 )
 
 const (
-	RoutingStrategyRoundRobin         = "round-robin"
+	// RoutingStrategyRoundRobin is a legacy alias. Normalize and migrate map it
+	// onto weighted-round-robin (balanced): uniform weights already rotate.
+	RoutingStrategyRoundRobin = "round-robin"
+	// RoutingStrategyBalanced is the operator-facing alias for weighted-round-robin.
+	RoutingStrategyBalanced = "balanced"
+	// RoutingStrategyWeightedRoundRobin is the canonical balanced strategy.
 	RoutingStrategyWeightedRoundRobin = "weighted-round-robin"
 	RoutingStrategyFillFirst          = "fill-first"
+	// RoutingStrategyPrimary is the operator-facing alias for fill-first.
+	RoutingStrategyPrimary = "primary"
 	// RoutingStrategyFEFO is the opt-in earliest-expiry-first strategy. It
 	// ranks accounts inside one provider family by the nearest credit-package
 	// expiry and leaves cross-provider rotation untouched.
 	RoutingStrategyFEFO = "fefo"
-	// Quota-aware strategies rank accounts by remaining quota ratio. They are
-	// conservative across providers: remaining/total is preferred, and the
-	// used percentage is converted to a remaining ratio when no total exists.
-	RoutingStrategyLeastQuotaFirst = "least-quota-first"
-	RoutingStrategyMostQuotaFirst  = "most-quota-first"
+	// RoutingStrategyLeastBusy picks the candidate with the fewest in-flight
+	// requests (mature least-busy / power-of-two style without EWMA yet).
+	RoutingStrategyLeastBusy = "least-busy"
+	// RoutingStrategyAdaptive scores live error / TTFB / utilization and
+	// weighted-random picks with a small exploration floor (Bifrost / Kong-
+	// inspired). Preferred when static strategies cannot track flaky peers.
+	RoutingStrategyAdaptive = "adaptive"
+
+	// LegacyQuotaFirst strategies were removed. Boot migration rewrites them
+	// to fefo; PATCH rejects them.
+	legacyRoutingLeastQuotaFirst = "least-quota-first"
+	legacyRoutingMostQuotaFirst  = "most-quota-first"
 )
 
+// NormalizeRoutingStrategy maps aliases onto the canonical wire set.
+// Unknown values fall back to weighted-round-robin (balanced).
 func NormalizeRoutingStrategy(strategy string) string {
 	switch strings.ToLower(strings.TrimSpace(strategy)) {
-	case RoutingStrategyFillFirst:
+	case RoutingStrategyFillFirst, RoutingStrategyPrimary:
 		return RoutingStrategyFillFirst
-	case RoutingStrategyWeightedRoundRobin:
+	case RoutingStrategyWeightedRoundRobin, RoutingStrategyBalanced, RoutingStrategyRoundRobin:
 		return RoutingStrategyWeightedRoundRobin
 	case RoutingStrategyFEFO:
 		return RoutingStrategyFEFO
-	case RoutingStrategyLeastQuotaFirst:
-		return RoutingStrategyLeastQuotaFirst
-	case RoutingStrategyMostQuotaFirst:
-		return RoutingStrategyMostQuotaFirst
+	case RoutingStrategyLeastBusy:
+		return RoutingStrategyLeastBusy
+	case RoutingStrategyAdaptive:
+		return RoutingStrategyAdaptive
 	default:
-		return RoutingStrategyRoundRobin
+		return RoutingStrategyWeightedRoundRobin
+	}
+}
+
+// MigrateRoutingStrategy rewrites removed or legacy stored values onto the
+// hard-cut vocabulary. least/most-quota-first become fefo; round-robin becomes
+// weighted-round-robin. Other values go through NormalizeRoutingStrategy.
+func MigrateRoutingStrategy(strategy string) string {
+	raw := strings.ToLower(strings.TrimSpace(strategy))
+	switch raw {
+	case legacyRoutingLeastQuotaFirst, legacyRoutingMostQuotaFirst:
+		return RoutingStrategyFEFO
+	case "":
+		return RoutingStrategyWeightedRoundRobin
+	default:
+		return NormalizeRoutingStrategy(raw)
+	}
+}
+
+// ParseRoutingStrategyInput accepts operator/API input for PATCH. Removed
+// quota-first names and unknown values are rejected (no silent map on write).
+// Accepted aliases (balanced, round-robin, primary) normalize to canonical wire.
+func ParseRoutingStrategyInput(strategy string) (canonical string, ok bool) {
+	raw := strings.ToLower(strings.TrimSpace(strategy))
+	switch raw {
+	case legacyRoutingLeastQuotaFirst, legacyRoutingMostQuotaFirst:
+		return "", false
+	case RoutingStrategyRoundRobin, RoutingStrategyBalanced, RoutingStrategyWeightedRoundRobin,
+		RoutingStrategyPrimary, RoutingStrategyFillFirst,
+		RoutingStrategyFEFO, RoutingStrategyLeastBusy, RoutingStrategyAdaptive:
+		return NormalizeRoutingStrategy(raw), true
+	default:
+		return "", false
+	}
+}
+
+// CanonicalRoutingStrategies are the persisted global strategy values.
+func CanonicalRoutingStrategies() []string {
+	return []string{
+		RoutingStrategyWeightedRoundRobin,
+		RoutingStrategyFillFirst,
+		RoutingStrategyFEFO,
+		RoutingStrategyLeastBusy,
+		RoutingStrategyAdaptive,
 	}
 }
 
@@ -63,35 +121,51 @@ func NormalizeRegion(region string) string {
 	return region
 }
 
+// modelIDReplacer folds "_" / " " onto "-" for CanonicalModelID. A package-level
+// Replacer is reused because PickRoute calls CanonicalModelID once per catalog
+// spelling on every candidate; constructing a new Replacer each time dominated
+// route-pick allocations (see BenchmarkPickRouteRoundRobin).
+var modelIDReplacer = strings.NewReplacer("_", "-", " ", "-")
+
 func CanonicalModelID(model string) string {
+	// Fast path: already canonical ASCII (no trimming, no uppercase, no
+	// separators to fold). PickRoute calls this for every catalog spelling on
+	// every candidate, and the common catalog id is already canonical, so
+	// skipping ToLower + Replacer avoids three allocations per call.
+	if isCanonicalModelASCII(model) {
+		return model
+	}
 	key := strings.ToLower(strings.TrimSpace(model))
-	key = strings.NewReplacer("_", "-", " ", "-").Replace(key)
+	key = modelIDReplacer.Replace(key)
 	// Empty is not a model. Returning "auto" here used to turn a failed alias
 	// lookup into an accidental alias to the auto model, making allowlist
 	// checks treat every catalog entry as served when "auto" was enabled.
 	return key
 }
 
-// NormalizeAccountRouting canonicalizes one account's alias map and enabled
-// model list. An alias points at exactly one real model on that account.
-// The enabled list is the catalog models the account may serve; empty means
-// the operator saved a list with nothing selected.
-func NormalizeAccountRouting(aliases map[string]string, enabled []string) (map[string]string, []string, error) {
-	normalizedAliases := map[string]string{}
-	for alias, modelID := range aliases {
-		key := CanonicalModelID(alias)
-		target := CanonicalModelID(modelID)
-		if key == "" || key == "auto" || target == "" || target == "auto" {
-			return nil, nil, fmt.Errorf("alias and model are required")
+// isCanonicalModelASCII reports whether strings.ToLower(strings.TrimSpace(s))
+// + modelIDReplacer.Replace would be a no-op. Non-ASCII input falls through to
+// the slow path so Unicode case folding and whitespace trimming stay exact.
+func isCanonicalModelASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return false
 		}
-		if key == target {
-			return nil, nil, fmt.Errorf("alias must differ from the real model")
+		if c >= 'A' && c <= 'Z' {
+			return false
 		}
-		if previous, exists := normalizedAliases[key]; exists && previous != target {
-			return nil, nil, fmt.Errorf("%s maps to more than one model", key)
+		switch c {
+		case '_', ' ', '\t', '\n', '\v', '\f', '\r':
+			return false
 		}
-		normalizedAliases[key] = target
 	}
+	return true
+}
+
+// NormalizeEnabledModels canonicalizes the catalog models an account may
+// serve. Empty means the operator saved a list with nothing selected.
+func NormalizeEnabledModels(enabled []string) []string {
 	seen := map[string]struct{}{}
 	normalizedEnabled := make([]string, 0, len(enabled))
 	for _, modelID := range enabled {
@@ -105,10 +179,7 @@ func NormalizeAccountRouting(aliases map[string]string, enabled []string) (map[s
 		seen[key] = struct{}{}
 		normalizedEnabled = append(normalizedEnabled, key)
 	}
-	if len(normalizedAliases) == 0 {
-		normalizedAliases = nil
-	}
-	return normalizedAliases, normalizedEnabled, nil
+	return normalizedEnabled
 }
 
 // NormalizeModelName converts display-name formats sent by external clients
@@ -121,11 +192,12 @@ func NormalizeModelName(model string) string {
 	if model == "" {
 		return model
 	}
-	parts := strings.SplitN(model, ":", 2)
-	if len(parts) == 2 {
-		provider := strings.TrimSpace(parts[0])
-		displayName := strings.TrimSpace(parts[1])
-		if !strings.Contains(provider, " ") {
+	// Hot path: most client model IDs have no provider prefix. IndexByte avoids
+	// allocating a SplitN slice on every PickRoute candidate match.
+	if i := strings.IndexByte(model, ':'); i >= 0 {
+		provider := strings.TrimSpace(model[:i])
+		displayName := strings.TrimSpace(model[i+1:])
+		if provider != "" && displayName != "" && !strings.Contains(provider, " ") {
 			model = displayName
 		}
 	}

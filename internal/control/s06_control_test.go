@@ -104,6 +104,19 @@ func (s *fakeStore) Get(_ context.Context, id string) (accounts.Account, error) 
 	}
 	return account, nil
 }
+func (s *fakeStore) CountAccounts(context.Context) (int, error) {
+	return len(s.accounts), nil
+}
+func (s *fakeStore) ListLiveMeta(context.Context) ([]accounts.LiveAccountMeta, error) {
+	out := make([]accounts.LiveAccountMeta, 0, len(s.accounts))
+	for _, account := range s.accounts {
+		out = append(out, accounts.LiveAccountMeta{
+			ID: account.ID, Name: account.Name, Provider: account.Provider,
+			Enabled: account.Enabled, MaxInFlight: account.MaxInFlight,
+		})
+	}
+	return out, nil
+}
 func (s *fakeStore) List(context.Context) ([]accounts.Account, error) {
 	s.log.add("store.List")
 	out := make([]accounts.Account, 0, len(s.accounts))
@@ -172,6 +185,9 @@ func (s *fakeStore) Observe(context.Context, string, string, string, string, str
 func (s *fakeStore) ObserveHealth(context.Context, string, string, string, string) error { return nil }
 func (s *fakeStore) SaveQuota(context.Context, string, *accounts.QuotaSnapshot) error    { return nil }
 func (s *fakeStore) RecordCheckin(context.Context, string, string, string, time.Time) error {
+	return nil
+}
+func (s *fakeStore) RecordCheckinWithContract(context.Context, string, accounts.CheckinContractRecord) error {
 	return nil
 }
 func (s *fakeStore) RecordCheckinStatus(context.Context, string, accounts.CheckinStatusUpdate) error {
@@ -353,6 +369,8 @@ type fakeRuntime struct {
 
 	clearedCooldown  string
 	clearCooldownErr error
+
+	replaceErr error
 }
 
 func (r *fakeRuntime) StartAccount(_ context.Context, account accounts.Account) error {
@@ -436,6 +454,9 @@ func (r *fakeRuntime) ReloadProxyURL(_ context.Context, value string) error {
 }
 func (r *fakeRuntime) ReplaceProxyAPIKey(_ context.Context, key string) error {
 	r.log.add("runtime.ReplaceProxyAPIKey")
+	if r.replaceErr != nil {
+		return r.replaceErr
+	}
 	r.proxyAPIKey = key
 	return nil
 }

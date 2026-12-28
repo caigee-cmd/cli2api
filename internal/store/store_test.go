@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 
 	_ "modernc.org/sqlite"
 )
@@ -162,7 +164,6 @@ func TestAccountModelRoutingRoundTrip(t *testing.T) {
 	}
 	if err := store.Update(ctx, account.ID, accounts.UpdateAccount{
 		SetModelRouting: true,
-		ModelAliases:    map[string]string{"Kimi K3": "kimi-k2.6"},
 		EnabledModels:   []string{"kimi-k2.6", "glm-5.2"},
 	}); err != nil {
 		t.Fatal(err)
@@ -178,8 +179,8 @@ func TestAccountModelRoutingRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ModelAliases["kimi-k3"] != "kimi-k2.6" || !got.ModelsRestricted || len(got.EnabledModels) != 2 {
-		t.Fatalf("routing=%+v restricted=%v enabled=%v", got.ModelAliases, got.ModelsRestricted, got.EnabledModels)
+	if !got.ModelsRestricted || len(got.EnabledModels) != 2 {
+		t.Fatalf("restricted=%v enabled=%v", got.ModelsRestricted, got.EnabledModels)
 	}
 }
 
@@ -355,8 +356,20 @@ func TestStoreListsUpdatesAndDeletesAccounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 2 || items[0].Name != "Primary" || items[0].Enabled || items[0].MaxInFlight != 7 {
+	if len(items) != 2 {
 		t.Fatalf("accounts = %+v", items)
+	}
+	// List is ORDER BY created_at, id. Same-second creates can tie on
+	// created_at, so assert by id rather than assuming index 0.
+	var primary *accounts.Account
+	for i := range items {
+		if items[i].ID == first.ID {
+			primary = &items[i]
+			break
+		}
+	}
+	if primary == nil || primary.Name != "Primary" || primary.Enabled || primary.MaxInFlight != 7 {
+		t.Fatalf("updated account missing/wrong in %+v", items)
 	}
 	if err := store.Delete(ctx, first.ID); err != nil {
 		t.Fatal(err)
@@ -366,96 +379,7 @@ func TestStoreListsUpdatesAndDeletesAccounts(t *testing.T) {
 	}
 }
 
-func TestStoreDefaultsDropSystemPromptOn(t *testing.T) {
-	ctx := context.Background()
-	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	account, err := store.Create(ctx, accounts.CreateAccount{Name: "wb", Provider: "workbuddy", Region: "cn"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !account.DropSystemPrompt {
-		t.Fatalf("new account must default to dropping system prompts: %+v", account)
-	}
-	reloaded, err := store.Get(ctx, account.ID)
-	if err != nil || !reloaded.DropSystemPrompt {
-		t.Fatalf("reloaded=%+v err=%v", reloaded, err)
-	}
-	if err := store.Update(ctx, account.ID, accounts.UpdateAccount{DropSystemPrompt: boolPtr(false)}); err != nil {
-		t.Fatal(err)
-	}
-	updated, err := store.Get(ctx, account.ID)
-	if err != nil || updated.DropSystemPrompt {
-		t.Fatalf("updated=%+v err=%v", updated, err)
-	}
-}
-
-func TestStoreDefaultsTraeKeepsSystemPrompt(t *testing.T) {
-	ctx := context.Background()
-	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	account, err := store.Create(ctx, accounts.CreateAccount{Name: "trae", Provider: "trae", Region: "cn"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if account.DropSystemPrompt {
-		t.Fatalf("new trae account must keep system prompts: %+v", account)
-	}
-	on := true
-	explicit, err := store.Create(ctx, accounts.CreateAccount{
-		Name: "trae-drop", Provider: "trae", Region: "cn", DropSystemPrompt: &on,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !explicit.DropSystemPrompt {
-		t.Fatalf("explicit trae drop must stick: %+v", explicit)
-	}
-}
-
-func TestStoreMigratesExistingTraeToKeepSystemPrompt(t *testing.T) {
-	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "qoder.db")
-	store, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	account, err := store.Create(ctx, accounts.CreateAccount{
-		Name: "legacy-trae", Provider: "trae", Region: "cn", DropSystemPrompt: boolPtr(true),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.DB().ExecContext(ctx, `UPDATE accounts SET drop_system_prompt = 1 WHERE id = ?`, account.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE filename = ?`, "024_trae_keep_system_prompt.sql"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := OpenStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	got, err := reopened.Get(ctx, account.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.DropSystemPrompt {
-		t.Fatalf("migration 024 must keep existing trae system prompts: %+v", got)
-	}
-}
-
-func TestStoreCreateHonorsDropSystemPromptAndInFlight(t *testing.T) {
+func TestStoreCreateHonorsInFlightAndPriority(t *testing.T) {
 	ctx := context.Background()
 	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
 	if err != nil {
@@ -464,17 +388,24 @@ func TestStoreCreateHonorsDropSystemPromptAndInFlight(t *testing.T) {
 	defer store.Close()
 	account, err := store.Create(ctx, accounts.CreateAccount{
 		Name: "wb", Provider: "workbuddy", Region: "cn",
-		MaxInFlight: 6, Priority: 80, DropSystemPrompt: boolPtr(false),
+		MaxInFlight: 6, Priority: 80,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if account.MaxInFlight != 6 || account.Priority != 80 || account.DropSystemPrompt {
+	if account.MaxInFlight != 6 || account.Priority != 80 {
 		t.Fatalf("created=%+v", account)
 	}
 	reloaded, err := store.Get(ctx, account.ID)
-	if err != nil || reloaded.MaxInFlight != 6 || reloaded.Priority != 80 || reloaded.DropSystemPrompt {
+	if err != nil || reloaded.MaxInFlight != 6 || reloaded.Priority != 80 {
 		t.Fatalf("reloaded=%+v err=%v", reloaded, err)
+	}
+	var drop int
+	if err := store.DB().QueryRowContext(ctx, `SELECT drop_system_prompt FROM accounts WHERE id = ?`, account.ID).Scan(&drop); err != nil {
+		t.Fatal(err)
+	}
+	if drop != 0 {
+		t.Fatalf("legacy column must stay 0, got %d", drop)
 	}
 }
 
@@ -732,5 +663,111 @@ func TestStorePersistsQuotaAndStatus(t *testing.T) {
 	}
 	if stored.Status != "ready" || stored.Quota == nil || stored.Quota.Exceeded {
 		t.Fatalf("resource-package account state = %+v", stored)
+	}
+}
+
+func TestOpenStoreEnablesWAL(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "wal.db")
+	store, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var mode string
+	if err := store.DB().QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if strings.ToLower(mode) != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", mode)
+	}
+}
+
+func TestCheckinContractRecordNeverWritesClaimTimeForNonConfirmed(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "checkin-contract.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	account, err := store.Create(ctx, accounts.CreateAccount{Name: "checkin", Provider: "qoder", Region: "cn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := time.Date(2026, 12, 24, 3, 0, 0, 0, time.UTC)
+	if err := store.RecordCheckinWithContract(ctx, account.ID, accounts.CheckinContractRecord{
+		Status: "success", Message: "claimed", At: initial, VerifiedAt: initial.Format(time.RFC3339Nano),
+		ProviderRequestID: "claim-1", Reward: floatPtr(5), CanWriteClaimTime: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	account, err = store.Get(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if account.LastCheckinAt != initial.Format(time.RFC3339Nano) {
+		t.Fatalf("initial claim time = %q", account.LastCheckinAt)
+	}
+	reward := 5.0
+	for _, status := range []string{"error", "pending_verification", "claimed", "already"} {
+		if err := store.RecordCheckinWithContract(ctx, account.ID, accounts.CheckinContractRecord{
+			Status: status, Message: status, At: initial.Add(time.Hour),
+			VerifiedAt:        initial.Add(time.Hour).Format(time.RFC3339Nano),
+			ProviderRequestID: "claim-2", FailureReason: "not confirmed",
+			CanWriteClaimTime: false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		current, err := store.Get(ctx, account.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.LastCheckinAt != initial.Format(time.RFC3339Nano) {
+			t.Fatalf("status %s overwrote claim time: %q", status, current.LastCheckinAt)
+		}
+	}
+	if err := store.RecordCheckinWithContract(ctx, account.ID, accounts.CheckinContractRecord{
+		Status: "already", Message: "upstream already", Source: "upstream",
+		At: initial.Add(2 * time.Hour), VerifiedAt: initial.Add(2 * time.Hour).Format(time.RFC3339Nano),
+		ProviderRequestID: "claim-2", FailureReason: "not confirmed", CanWriteClaimTime: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.Get(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.LastCheckinAt != initial.Format(time.RFC3339Nano) {
+		t.Fatalf("status-only sync overwrote claim time: %q", current.LastCheckinAt)
+	}
+	records, err := store.ListCheckinRecords(ctx, account.ID, 10)
+	if err != nil || len(records) != 6 {
+		t.Fatalf("records = %+v err=%v", records, err)
+	}
+	latest := records[0]
+	if latest.Status != "already" || latest.ProviderRequestID != "claim-2" ||
+		latest.FailureReason != "not confirmed" || latest.Reward != nil || latest.VerifiedAt == "" {
+		t.Fatalf("latest contract record = %+v", latest)
+	}
+	first := records[len(records)-1]
+	if first.Reward == nil || *first.Reward != reward || first.ProviderRequestID != "claim-1" ||
+		first.VerifiedAt != initial.Format(time.RFC3339Nano) {
+		t.Fatalf("first contract record = %+v", first)
+	}
+	if err := store.RecordCheckinStatus(ctx, account.ID, accounts.CheckinStatusUpdate{
+		Status: "already", Message: "upstream", Source: "upstream",
+		SyncedAt: initial.Add(3 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	current, err = store.Get(ctx, account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.LastCheckinAt != initial.Format(time.RFC3339Nano) {
+		t.Fatalf("status-only sync overwrote claim time: %q", current.LastCheckinAt)
+	}
+	records, err = store.ListCheckinRecords(ctx, account.ID, 10)
+	if err != nil || len(records) != 6 {
+		t.Fatalf("records after status sync = %+v err=%v", records, err)
 	}
 }

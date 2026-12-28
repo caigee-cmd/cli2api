@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 )
@@ -22,6 +23,12 @@ type RectifyResult struct {
 // visible <thinking> scaffolding in clients. Plain text, tool calls and tool
 // results are preserved byte-for-byte where possible.
 func RectifyAnthropicRequest(body []byte) ([]byte, RectifyResult, error) {
+	// Exact byte gate: the rectifier can only change a body that mentions a
+	// thinking block or a signature field. Anything else round-trips unchanged,
+	// so a long history without reasoning must not be decoded twice per turn.
+	if !gatedRectifyCandidate(body) {
+		return body, RectifyResult{}, nil
+	}
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(body, &root); err != nil {
 		return nil, RectifyResult{}, err
@@ -113,6 +120,23 @@ func RectifyAnthropicRequest(body []byte) ([]byte, RectifyResult, error) {
 		return out, result, nil
 	}
 	return body, result, nil
+}
+
+// rectifyNeedles mark the only two body shapes the remover can act on: a
+// thinking/redacted_thinking block type and a signature field. Both are quoted
+// JSON members, so false positives are cheap and false negatives impossible.
+var rectifyNeedles = [][]byte{
+	[]byte(`thinking"`),
+	[]byte(`"signature"`),
+}
+
+func gatedRectifyCandidate(body []byte) bool {
+	for _, needle := range rectifyNeedles {
+		if bytes.Contains(body, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func shouldRemoveTopLevelThinking(root map[string]json.RawMessage, messages []json.RawMessage) bool {

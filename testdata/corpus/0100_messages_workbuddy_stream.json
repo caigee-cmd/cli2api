@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "workbuddy", "live": false, "body": {"model": "workbuddy-m0", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-100"}], "stream": true}}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	corepolicy "github.com/caigee-cmd/cli2api/internal/core/policy"
 )
 
 // Credential is the canonical storage payload for provider=zhipu.
@@ -89,9 +91,18 @@ func NormalizeMode(raw string) string {
 }
 
 // acceptChatBase reports whether an explicit base URL may be used. Tests in
-// this package replace it to allow httptest's local http origin.
+// this package replace it to allow httptest's local http origin. Production
+// keeps https-only and rejects link-local / metadata / multicast hosts even
+// though the override is admin-configured.
 var acceptChatBase = func(parsed *url.URL) bool {
-	return parsed != nil && strings.EqualFold(parsed.Scheme, "https") && parsed.Host != ""
+	if parsed == nil || parsed.Host == "" || !strings.EqualFold(parsed.Scheme, "https") {
+		return false
+	}
+	return rejectOverrideHost(parsed.Hostname()) == nil
+}
+
+func rejectOverrideHost(host string) error {
+	return corepolicy.ValidatePublicHost(host, "zhipu base_url")
 }
 
 // ChatBase returns the OpenAI-compatible origin for this credential.

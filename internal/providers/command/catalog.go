@@ -121,6 +121,26 @@ func (c *Client) Models(ctx context.Context, accountID string) ([]providers.Mode
 	return cloneModels(models), nil
 }
 
+// capsFor returns the cached catalog capabilities for one model id. It reads
+// only what is already cached: chat never blocks on a catalog refresh to learn
+// a ceiling, and a cold or missing entry yields the zero value, which callers
+// read as "nothing declared".
+func (c *Client) capsFor(model string) providers.ModelCapabilities {
+	key := strings.TrimSpace(model)
+	if key == "" {
+		return providers.ModelCapabilities{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, info := range c.catalog {
+		if strings.EqualFold(strings.TrimSpace(info.NativeModel), key) ||
+			strings.EqualFold(strings.TrimSpace(info.PublicModel), key) {
+			return info.Capabilities
+		}
+	}
+	return providers.ModelCapabilities{}
+}
+
 func (c *Client) cachedModels(now time.Time) ([]providers.ModelInfo, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -135,21 +155,6 @@ func (c *Client) rememberModels(models []providers.ModelInfo, at time.Time) {
 	defer c.mu.Unlock()
 	c.catalog = cloneModels(models)
 	c.catalogAt = at
-}
-
-func (c *Client) lookupModel(model string) (providers.ModelInfo, bool) {
-	want := strings.ToLower(strings.TrimSpace(model))
-	if want == "" {
-		return providers.ModelInfo{}, false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, info := range c.catalog {
-		if strings.ToLower(info.NativeModel) == want || strings.ToLower(info.PublicModel) == want {
-			return info, true
-		}
-	}
-	return providers.ModelInfo{}, false
 }
 
 func cloneModels(in []providers.ModelInfo) []providers.ModelInfo {

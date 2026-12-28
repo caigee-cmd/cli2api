@@ -48,8 +48,8 @@ func TestResolveReasoningLevelDegradesLowerTiersToNearestDeclared(t *testing.T) 
 	if got := ResolveReasoningLevel("medium", caps); got != "low" {
 		t.Fatalf("medium clamp=%q, want low", got)
 	}
-	if got := ResolveReasoningLevel("bogus", caps); got != "high" {
-		t.Fatalf("unknown clamp=%q, want default high", got)
+	if got := ResolveReasoningLevel("bogus", caps); got != "" {
+		t.Fatalf("unknown clamp=%q, want empty (no invent)", got)
 	}
 	if got := ResolveReasoningLevel("high", ModelCapabilities{}); got != "" {
 		t.Fatalf("empty caps clamp=%q, want empty", got)
@@ -70,8 +70,8 @@ func TestResolveReasoningLevelBelowFloorUsesLowestDeclared(t *testing.T) {
 	if got := ResolveReasoningLevel("max", caps); got != "max" {
 		t.Fatalf("max clamp=%q, want max (never downgraded)", got)
 	}
-	if got := ResolveReasoningLevel("", caps); got != "high" {
-		t.Fatalf("empty request=%q, want default high", got)
+	if got := ResolveReasoningLevel("", caps); got != "" {
+		t.Fatalf("empty request=%q, want empty (no invent)", got)
 	}
 }
 

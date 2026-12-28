@@ -48,7 +48,7 @@ export function LiveStrip({
           data-testid="live-strip-concurrency"
           onClick={onConcurrencyClick}
           className="inline-flex flex-col gap-1 rounded-lg text-left outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus sm:flex-row sm:items-center sm:gap-2"
-          aria-label={t('inflightExpandFromConcurrency')}
+          aria-label={`${t('liveConcurrency')} ${inFlight ?? '—'}/${live ? capacity : '—'} ${t('inflightExpandFromConcurrency')}`}
         >
           {concurrencyInner}
         </button>

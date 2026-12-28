@@ -7,9 +7,10 @@ import (
 )
 
 const (
-	crossProviderModelPoolSecret = "cross_provider_model_pool"
-	routingStrategySecret        = "routing_strategy"
-	proxyURLSecret               = "proxy_url"
+	crossProviderModelPoolSecret      = "cross_provider_model_pool"
+	routingStrategySecret             = "routing_strategy"
+	aggregationStrategyOverrideSecret = "aggregation_strategy_override"
+	proxyURLSecret                    = "proxy_url"
 )
 
 func ensureProxyURL(ctx context.Context, store app.SecretStore, bootstrap string) (string, error) {

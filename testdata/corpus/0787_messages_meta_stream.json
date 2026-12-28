@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "meta", "live": false, "body": {"model": "meta-m2", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-787"}], "stream": true}}

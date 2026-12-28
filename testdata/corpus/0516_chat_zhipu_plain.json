@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "zhipu", "live": false, "body": {"model": "zhipu-m5", "messages": [{"role": "user", "content": "hi-516"}], "stream": false}}

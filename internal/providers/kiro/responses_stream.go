@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 )
 
 // responsesSSESource turns a CreateResponse server-sent event stream into the
@@ -17,6 +19,7 @@ import (
 
 type responsesAdapter struct {
 	scanner *bufio.Scanner
+	release func()
 	queue   []streamEvent
 
 	callIDs   map[string]string
@@ -29,10 +32,10 @@ type responsesAdapter struct {
 }
 
 func responsesSSESource(body io.Reader) eventSource {
-	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64<<10), maxResponsesSSELine)
+	scanner, release := stream.NewScanner(body, maxResponsesSSELine)
 	adapter := &responsesAdapter{
 		scanner:  scanner,
+		release:  release,
 		callIDs:  map[string]string{},
 		open:     map[string]bool{},
 		argued:   map[string]bool{},
@@ -41,9 +44,17 @@ func responsesSSESource(body io.Reader) eventSource {
 	return adapter.next
 }
 
+func (a *responsesAdapter) closeScanner() {
+	if a.release != nil {
+		a.release()
+		a.release = nil
+	}
+}
+
 func (a *responsesAdapter) next() (streamEvent, error) {
 	for len(a.queue) == 0 {
 		if !a.scanner.Scan() {
+			a.closeScanner()
 			if err := a.scanner.Err(); err != nil {
 				if err == bufio.ErrTooLong {
 					return streamEvent{}, fmt.Errorf("%w: sse line over %d bytes", errInvalidEventStream, maxResponsesSSELine)
@@ -53,6 +64,7 @@ func (a *responsesAdapter) next() (streamEvent, error) {
 			return streamEvent{}, io.EOF
 		}
 		if err := a.line(a.scanner.Text()); err != nil {
+			a.closeScanner()
 			return streamEvent{}, err
 		}
 	}

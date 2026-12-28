@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+
+	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
 func TestModelContextPolicy(t *testing.T) {
@@ -173,12 +175,19 @@ func TestQoderContextToggle(t *testing.T) {
 func TestQoderContextToggleUsesCatalogTierAndKeepsStoredWindow(t *testing.T) {
 	svc, _, _, _ := newTestServices()
 	ctx := context.Background()
-	catalog := NewCatalog(func(bool, string, CatalogMode) ([]map[string]any, error) {
-		return []map[string]any{{
-			"id": "qwen3.8-max", "provider": "qoder",
-			"catalog_context_length": 200000, "catalog_context_length_max": 1000000,
-		}}, nil
-	})
+	catalog := NewCatalog(
+		func() []AccountModelAllow {
+			return []AccountModelAllow{{
+				AccountID: "q", Provider: "qoder", Region: "global",
+				Catalog: []providers.ModelInfo{{
+					PublicModel: "qwen3.8-max", NativeModel: "qwen3.8-max",
+					Capabilities: providers.ModelCapabilities{ContextWindow: 200000, ContextWindowMax: 1000000},
+				}},
+			}}
+		},
+		nil,
+		func() uint64 { return 1 },
+	)
 	svc.Settings.BindCatalog(catalog)
 
 	read, err := svc.Settings.ReadModelSetting(ctx, "qoder", "qwen3.8-max")
@@ -194,9 +203,11 @@ func TestQoderContextToggleUsesCatalogTierAndKeepsStoredWindow(t *testing.T) {
 
 	// An empty catalog has no larger tier. Toggling on must not delete the
 	// stored window; it can only mean the catalog is still loading.
-	svc.Settings.BindCatalog(NewCatalog(func(bool, string, CatalogMode) ([]map[string]any, error) {
-		return nil, nil
-	}))
+	svc.Settings.BindCatalog(NewCatalog(
+		func() []AccountModelAllow { return nil },
+		nil,
+		func() uint64 { return 2 },
+	))
 	got, err = svc.Settings.UpdateModelSetting(ctx, "qoder", "qwen3.8-max", nil, ProviderModelSettingPatch{MaxMode: &on})
 	if err != nil || got.ContextLength != 1000000 {
 		t.Fatalf("toggle without tier=%+v err=%v", got, err)

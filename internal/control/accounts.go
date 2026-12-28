@@ -2,7 +2,6 @@ package control
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 
@@ -40,6 +39,7 @@ type Runtime interface {
 // HTTP handlers keep decoding and error-code mapping.
 type Accounts struct {
 	Providers *providers.Registry
+	Exporter  CredentialExporter
 	runtime   Runtime
 }
 
@@ -59,6 +59,16 @@ func (a *Accounts) List(ctx context.Context, refresh bool) ([]accounts.AccountVi
 		_ = a.runtime.RefreshAll(ctx, true)
 	}
 	return a.runtime.Accounts(ctx)
+}
+
+// Count returns the number of stored accounts without building console views.
+func (a *Accounts) Count(ctx context.Context) (int, error) {
+	return a.store().CountAccounts(ctx)
+}
+
+// ListLiveMeta returns thin account rows for /api/live without quota or routing.
+func (a *Accounts) ListLiveMeta(ctx context.Context) ([]accounts.LiveAccountMeta, error) {
+	return a.store().ListLiveMeta(ctx)
 }
 
 func (a *Accounts) Get(ctx context.Context, id string) (accounts.AccountView, error) {
@@ -110,7 +120,7 @@ func (a *Accounts) ImportNative(ctx context.Context, input accounts.ImportAccoun
 	account, err := a.store().Create(ctx, accounts.CreateAccount{
 		AutoCheckin: input.AutoCheckin, CheckinTime: input.CheckinTime,
 		Name: input.Name, Provider: input.Provider, Region: input.Region, Enabled: false,
-		MaxInFlight: input.MaxInFlight, Priority: input.Priority, CreditFloor: input.CreditFloor, PercentFloor: input.PercentFloor, DropSystemPrompt: input.DropSystemPrompt, NoCooldown: input.NoCooldown,
+		MaxInFlight: input.MaxInFlight, Priority: input.Priority, CreditFloor: input.CreditFloor, PercentFloor: input.PercentFloor, NoCooldown: input.NoCooldown,
 		WorkBuddyAutoCheckin: input.WorkBuddyAutoCheckin, WorkBuddyCheckinTime: input.WorkBuddyCheckinTime, ProxyURL: input.ProxyURL,
 	})
 	if err != nil {
@@ -248,49 +258,6 @@ func (a *Accounts) ReloadProxyURL(ctx context.Context, value string) error {
 
 func (a *Accounts) ReplaceProxyAPIKey(ctx context.Context, key string) error {
 	return a.runtime.ReplaceProxyAPIKey(ctx, key)
-}
-
-type AccountExport struct {
-	Format     string
-	Name       string
-	Provider   string
-	Region     string
-	Credential []byte
-	UserBlob   string
-	MachineID  string
-}
-
-func (a *Accounts) Export(ctx context.Context, id string) (AccountExport, error) {
-	account, err := a.GetStored(ctx, id)
-	if err != nil {
-		return AccountExport{}, err
-	}
-	// PAT-backed Qoder accounts (qoder-pat-v1) store a portable credential
-	// payload, not the legacy CLI blob; export them by payload so the bundle can
-	// be re-imported. Other providers and legacy Qoder (qoder-native-v1) keep
-	// their existing branches.
-	if account.Provider != "qoder" {
-		format, payload, err := a.LoadCredentialPayload(ctx, id)
-		if err != nil {
-			return AccountExport{}, err
-		}
-		return AccountExport{
-			Format: format, Name: account.Name, Provider: account.Provider, Region: account.ProviderRegion, Credential: payload,
-		}, nil
-	}
-	if format, payload, err := a.LoadCredentialPayload(ctx, id); err == nil && format == "qoder-pat-v1" && len(payload) > 0 {
-		return AccountExport{
-			Format: format, Name: account.Name, Provider: account.Provider, Region: account.ProviderRegion, Credential: payload,
-		}, nil
-	}
-	credential, err := a.LoadNativeCredential(ctx, id)
-	if err != nil {
-		return AccountExport{}, err
-	}
-	return AccountExport{
-		Format: "qoder-native-v1", Name: account.Name, Provider: account.Provider, Region: account.ProviderRegion,
-		UserBlob: base64.StdEncoding.EncodeToString(credential.UserBlob), MachineID: credential.MachineID,
-	}, nil
 }
 
 type AccountAdminAction struct {

@@ -59,6 +59,17 @@ func TestApplySoloChatFieldsMapsOpenAIAndStripsQoderKeys(t *testing.T) {
 	}
 }
 
+func TestApplySoloChatFieldsSelectsCatalogMaximum(t *testing.T) {
+	obj := map[string]any{}
+	caps := providers.ModelCapabilities{
+		MaxMode: true, MaxOutput: 16000, MaxOutputMax: 64000,
+	}
+	applySoloChatFields(obj, translate.ChatRequest{}, true, "", caps, "", "")
+	if obj["is_max_mode"] != 1 || obj["max_tokens"] != 64000 {
+		t.Fatalf("maximum tier was not selected: %#v", obj)
+	}
+}
+
 func TestApplySoloChatFieldsOmitsMaxWhenUnsupported(t *testing.T) {
 	obj := map[string]any{}
 	applySoloChatFields(obj, translate.ChatRequest{}, true, "", providers.ModelCapabilities{}, "", "")
@@ -69,14 +80,24 @@ func TestApplySoloChatFieldsOmitsMaxWhenUnsupported(t *testing.T) {
 
 func TestApplySoloChatFieldsUsesStoredLevelWhenRequestOmitsEffort(t *testing.T) {
 	obj := map[string]any{}
-	caps := providers.ModelCapabilities{ReasoningOptions: []string{"low", "high", "xhigh"}, ReasoningDefault: "high"}
+	caps := providers.ModelCapabilities{
+		ReasoningOptions: []string{"low", "high", "xhigh"}, ReasoningDefault: "high", CanDisableThinking: true,
+	}
 	applySoloChatFields(obj, translate.ChatRequest{}, false, "xhigh", caps, "", "")
-	if obj["reasoning_effort_level"] != "xhigh" {
-		t.Fatalf("stored level=%v", obj["reasoning_effort_level"])
+	if _, ok := obj["reasoning_effort_level"]; ok {
+		t.Fatalf("must not invent stored level: %v", obj["reasoning_effort_level"])
 	}
 	applySoloChatFields(obj, translate.ChatRequest{}, false, "", caps, "", "")
+	if _, ok := obj["reasoning_effort_level"]; ok {
+		t.Fatalf("must not invent catalog default: %v", obj["reasoning_effort_level"])
+	}
+	// onlyReasoning lock still applies when thinking cannot be disabled.
+	locked := providers.ModelCapabilities{
+		ReasoningOptions: []string{"high"}, ReasoningDefault: "high", CanDisableThinking: false,
+	}
+	applySoloChatFields(obj, translate.ChatRequest{}, false, "", locked, "", "")
 	if obj["reasoning_effort_level"] != "high" {
-		t.Fatalf("catalog default=%v", obj["reasoning_effort_level"])
+		t.Fatalf("onlyReasoning lock=%v", obj["reasoning_effort_level"])
 	}
 }
 

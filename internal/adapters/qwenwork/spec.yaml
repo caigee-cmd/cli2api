@@ -1,0 +1,44 @@
+id: qwenwork
+label: QwenWork
+runtime: in_process
+auth:
+  type: oauth
+  login: browser
+auth_types: [oauth]
+dialect: openai_chat
+native_entries: [chat]
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: true
+  reasoning: true
+  model_catalog: true
+  usage: true
+  login: true
+  browser_login: true
+  pat_login: false
+  import_export: true
+regions:
+  - id: global
+    label: International
+    chat_base: https://gateway.qwenwork.ai
+    billing_base: https://gateway.qwenwork.ai
+    auth_base: https://gateway.qwenwork.ai
+    default_domain: qwenwork.ai
+  - id: cn
+    label: CN
+    chat_base: https://gateway.qwenwork.cn
+    billing_base: https://gateway.qwenwork.cn
+    auth_base: https://gateway.qwenwork.cn
+    default_domain: qwenwork.cn
+default_region: global
+catalog:
+  source: api
+  path: /v1/models
+transform_profile: compat
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - qwenwork-oauth-v1

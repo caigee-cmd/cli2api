@@ -158,7 +158,7 @@ func (h *Handler) handleClearRequestLogs(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusServiceUnavailable, "logs_unavailable", "request logs unavailable")
 		return
 	}
-	deleted, err := h.Recorder.Store().ClearRequestLogs(r.Context())
+	deleted, err := h.Recorder.ClearRequestLogs(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "clear_failed", err.Error())
 		return

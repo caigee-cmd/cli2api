@@ -1,6 +1,10 @@
 package command
 
-import "testing"
+import (
+	"net/url"
+	"strings"
+	"testing"
+)
 
 func TestValidateCredential(t *testing.T) {
 	ok := []string{
@@ -25,6 +29,31 @@ func TestValidateCredential(t *testing.T) {
 		if err := ValidateCredential([]byte(payload)); err == nil {
 			t.Errorf("ValidateCredential(%s) = nil, want error", payload)
 		}
+	}
+}
+
+func TestValidateCredentialRejectsMetadataBaseURL(t *testing.T) {
+	prev := acceptChatBase
+	acceptChatBase = func(parsed *url.URL) bool {
+		if parsed == nil || parsed.Host == "" || !strings.EqualFold(parsed.Scheme, "https") {
+			return false
+		}
+		return rejectOverrideHost(parsed.Hostname()) == nil
+	}
+	t.Cleanup(func() { acceptChatBase = prev })
+
+	for _, raw := range []string{
+		`{"api_key":"user_abcdefghijklmnop","base_url":"http://169.254.169.254/"}`,
+		`{"api_key":"user_abcdefghijklmnop","base_url":"https://169.254.169.254/"}`,
+		`{"api_key":"user_abcdefghijklmnop","base_url":"https://metadata.google.internal/"}`,
+	} {
+		if err := ValidateCredential([]byte(raw)); err == nil {
+			t.Fatalf("expected reject for %s", raw)
+		}
+	}
+	poisoned := Credential{APIKey: "user_abcdefghijklmnop", BaseURL: "https://169.254.169.254/"}
+	if got := poisoned.SafeBaseURL(); got != BaseURL {
+		t.Fatalf("SafeBaseURL must ignore poisoned override, got %q", got)
 	}
 }
 

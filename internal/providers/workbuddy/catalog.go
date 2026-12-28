@@ -69,6 +69,7 @@ func catalogModel(model catalogModelEntry) providers.ModelInfo {
 		Capabilities: providers.ModelCapabilities{
 			ContextWindow:         window,
 			ContextWindowMax:      windowMax,
+			PromptMaxTokens:       model.MaxInputTokens,
 			MaxOutput:             model.MaxOutputTokens,
 			Tools:                 true,
 			Images:                model.SupportsImages,
@@ -142,7 +143,11 @@ func contextWindows(model catalogModelEntry) (int, int) {
 		if len(lengths) > 0 {
 			dev = lengths[0]
 		} else {
-			dev = cap
+			// maxInputTokens is an upper bound. It is not a safe default when
+			// the catalog omitted the model's default/selectable window data.
+			// Leave the default unknown so the control catalog can apply its
+			// conservative model fallback instead of advertising the ceiling.
+			dev = 0
 		}
 	}
 	max := cap

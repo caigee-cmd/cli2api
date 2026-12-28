@@ -37,18 +37,34 @@ type WorkerClient struct {
 	AccountID   string
 }
 
-type TransportError struct {
-	Err error
-}
+const (
+	// maxWorkerAdminResponseBytes bounds proxied worker admin responses
+	// (login device/status, check-in, rewarm) so a wedged or compromised local
+	// worker cannot pin unbounded memory in the control plane.
+	maxWorkerAdminResponseBytes = 8 << 20
+	// maxWorkerQuotaResponseBytes bounds the worker quota payload decoded into
+	// memory during health/probe refreshes.
+	maxWorkerQuotaResponseBytes = 4 << 20
+)
 
-func (e TransportError) Error() string {
-	if e.Err == nil {
-		return "worker transport error"
+func readWorkerResponse(body io.Reader, limit int64, label string) ([]byte, error) {
+	if limit <= 0 {
+		limit = 1 << 20
 	}
-	return e.Err.Error()
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("%s response exceeds %d bytes", label, limit)
+	}
+	return raw, nil
 }
 
-func (e TransportError) Unwrap() error { return e.Err }
+// TransportError / HTTPStatusError are aliases of the provider-neutral types so
+// existing qoder call sites and errors.As checks keep working.
+type TransportError = providers.TransportError
+type HTTPStatusError = providers.HTTPStatusError
 
 // defaultFirstByteTimeout mirrors the shared provider policy. Keeping the name
 // local avoids touching the direct-transport call sites while removing the
@@ -74,24 +90,11 @@ func doWithFirstByteTimeout(client *http.Client, req *http.Request, timeout time
 	return resp, err
 }
 
-type HTTPStatusError struct {
-	Op     string
-	Status int
-	Body   string
-}
-
-func (e HTTPStatusError) Error() string {
-	if e.Body != "" {
-		return fmt.Sprintf("worker %s status %d body=%q", e.Op, e.Status, e.Body)
-	}
-	return fmt.Sprintf("worker %s status %d", e.Op, e.Status)
-}
-
 func (c WorkerClient) client() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return http.DefaultClient
+	return providers.DefaultHTTPClient()
 }
 
 func (c WorkerClient) authorize(req *http.Request) {
@@ -151,19 +154,6 @@ func (c WorkerClient) Models(ctx context.Context, workerURL string, refresh bool
 	return parsed.Data, resp.StatusCode, rawBody, nil
 }
 
-func CatalogIDs(entries []map[string]any, extras []string) []string {
-	ids := append([]string{}, extras...)
-	for _, entry := range entries {
-		for _, key := range []string{"id", "mapped_key", "native_model", "display_name"} {
-			value, _ := entry[key].(string)
-			if strings.TrimSpace(value) != "" {
-				ids = append(ids, value)
-			}
-		}
-	}
-	return ids
-}
-
 func (c WorkerClient) Quota(ctx context.Context, workerURL string, force bool) (*accounts.QuotaSnapshot, error) {
 	path := strings.TrimRight(workerURL, "/") + "/admin/quota"
 	if force {
@@ -182,10 +172,14 @@ func (c WorkerClient) Quota(ctx context.Context, workerURL string, force bool) (
 	if resp.StatusCode >= 300 {
 		return nil, HTTPStatusError{Op: "quota", Status: resp.StatusCode}
 	}
+	body, err := readWorkerResponse(resp.Body, maxWorkerQuotaResponseBytes, "worker quota")
+	if err != nil {
+		return nil, err
+	}
 	var payload struct {
 		Quota *workerQuota `json:"quota"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || payload.Quota == nil {
+	if err := json.Unmarshal(body, &payload); err != nil || payload.Quota == nil {
 		return nil, fmt.Errorf("decode worker quota")
 	}
 	return payload.Quota.snapshot(), nil
@@ -223,7 +217,10 @@ func (c WorkerClient) Admin(ctx context.Context, workerURL, method, path, conten
 		return 0, nil, nil, TransportError{Err: err}
 	}
 	defer resp.Body.Close()
-	responseBody, _ = io.ReadAll(resp.Body)
+	responseBody, err = readWorkerResponse(resp.Body, maxWorkerAdminResponseBytes, "worker admin")
+	if err != nil {
+		return 0, nil, nil, err
+	}
 	return resp.StatusCode, resp.Header.Clone(), responseBody, nil
 }
 
@@ -274,7 +271,7 @@ func WaitForAuthManager(ctx context.Context, lookup func() (string, bool), timeo
 		interval = 200 * time.Millisecond
 	}
 	deadline := time.Now().Add(timeout)
-	probe := WorkerClient{HTTP: &http.Client{Timeout: 2 * time.Second}}
+	probe := WorkerClient{HTTP: providers.NewHTTPClient(2 * time.Second)}
 	var lastErr error
 	for {
 		if err := ctx.Err(); err != nil {

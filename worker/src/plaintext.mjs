@@ -520,7 +520,7 @@ export function buildPlainChatBody({
   model = "auto",
   modelConfig: routedModel,
   system,
-  maxTokens = 32000,
+  maxTokens,
   template,
   enableReasoning = false,
   enableThinking,
@@ -577,7 +577,18 @@ export function buildPlainChatBody({
       : enableReasoning
         ? true
         : undefined;
-  const defaultMaxInputTokens = Number(routedModel?.max_input_tokens) || base.model_config?.max_input_tokens || 180000;
+  const catalogMaxInputTokens = Number(routedModel?.max_input_tokens) || Number(base.model_config?.max_input_tokens) || 0;
+  const requestedMaxInputTokens = Number(maxInputTokens);
+  const defaultMaxInputTokens = catalogMaxInputTokens || 180000;
+  const effectiveMaxInputTokens = requestedMaxInputTokens > 0
+    ? (catalogMaxInputTokens > 0 ? Math.min(requestedMaxInputTokens, catalogMaxInputTokens) : requestedMaxInputTokens)
+    : defaultMaxInputTokens;
+  const catalogMaxOutputTokens = Number(routedModel?.max_output_tokens) || Number(base.model_config?.max_output_tokens) || 0;
+  const requestedMaxOutputTokens = Number(maxTokens);
+  const defaultMaxOutputTokens = catalogMaxOutputTokens || Number(base.parameters?.max_tokens) || 32000;
+  const effectiveMaxOutputTokens = requestedMaxOutputTokens > 0
+    ? (catalogMaxOutputTokens > 0 ? Math.min(requestedMaxOutputTokens, catalogMaxOutputTokens) : requestedMaxOutputTokens)
+    : defaultMaxOutputTokens;
 
   const modelConfig = {
     ...(base.model_config || {}),
@@ -590,12 +601,12 @@ export function buildPlainChatBody({
     api_key: "",
     url: "",
     source: routedModel?.source || base.model_config?.source || "system",
-    max_input_tokens: maxInputTokens ?? defaultMaxInputTokens,
+    max_input_tokens: effectiveMaxInputTokens,
   };
 
   const parameters = {
     ...(base.parameters || {}),
-    max_tokens: maxTokens || base.parameters?.max_tokens || 32000,
+    max_tokens: effectiveMaxOutputTokens,
     ...(normalizedEffort !== undefined ? { reasoning_effort: normalizedEffort } : {}),
     ...(effectiveThinking !== undefined ? { enable_thinking: effectiveThinking } : {}),
     ...(reasoningBudgetTokens !== undefined ? { reasoning_budget_tokens: reasoningBudgetTokens } : {}),

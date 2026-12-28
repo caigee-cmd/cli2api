@@ -196,7 +196,7 @@ export function ChatComposer({
                 </span>
                 <button
                   type="button"
-                  className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-surface-secondary hover:text-foreground"
+                  className="grid size-6 shrink-0 place-items-center rounded-lg text-muted hover:bg-surface-secondary hover:text-foreground"
                   aria-label={t('chatAttachRemove')}
                   onClick={() => onAttachmentsChange(attachments.filter((item) => item.id !== file.id))}
                 >

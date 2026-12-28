@@ -6,9 +6,9 @@ import (
 )
 
 // quotaFetchGate serializes quota samples for one account. Every entry point
-// (boot probe, manual/console refresh, maintenance sweep, check-in, and the
-// FEFO after-use refresher) funnels through fetchProviderQuota, so an older
-// sample that started first cannot be persisted after a newer one.
+// (boot probe, manual/console refresh, maintenance sweep, check-in, forced
+// post-check-in snapshot, legacy worker, and the FEFO after-use refresher)
+// funnels through this gate and the same publishQuotaSample order.
 type quotaFetchGate struct {
 	ch chan struct{}
 	// refs counts the holder plus all waiters. The map entry is dropped when
@@ -19,6 +19,9 @@ type quotaFetchGate struct {
 // acquireQuotaFetch blocks until this account's gate is free or ctx ends.
 // The returned release must be called exactly once after the fetch completes.
 func (m *Manager) acquireQuotaFetch(ctx context.Context, accountID string) (func(), bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.quotaFetchMu.Lock()
 	if m.quotaFetchGates == nil {
 		m.quotaFetchGates = make(map[string]*quotaFetchGate)

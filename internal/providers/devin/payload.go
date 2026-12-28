@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -36,7 +37,7 @@ type ChatPayload struct {
 	ToolsDiag string
 }
 
-func BuildChatPayload(req translate.ChatRequest, catalogLevels map[string][]string) ChatPayload {
+func BuildChatPayload(req translate.ChatRequest, catalogLevels map[string][]string, outputMaximum ...int) ChatPayload {
 	aliases := newToolAliasMaps()
 	var systemParts []string
 	prompts := make([]Prompt, 0, len(req.Messages))
@@ -74,7 +75,11 @@ func BuildChatPayload(req translate.ChatRequest, catalogLevels map[string][]stri
 
 	system := strings.TrimSpace(strings.Join(systemParts, "\n\n"))
 	effort, budget := extractEffort(req)
-	maxTokens := parseMaxTokens(req)
+	maximum := 0
+	if len(outputMaximum) > 0 {
+		maximum = outputMaximum[0]
+	}
+	maxTokens := parseMaxTokens(req, maximum)
 	temp := parseTemperature(req)
 	modelUID := ResolveChatModelUID(req.Model, effort, budget, catalogLevels)
 	tools := parseTools(req.Tools, aliases)
@@ -664,23 +669,16 @@ func extractEffort(req translate.ChatRequest) (string, int) {
 	return level, budget
 }
 
-func parseMaxTokens(req translate.ChatRequest) int {
-	for _, raw := range []json.RawMessage{req.MaxCompletionTokens, req.MaxTokens} {
-		if len(raw) == 0 {
-			continue
-		}
-		var n int
-		if json.Unmarshal(raw, &n) == nil && n > 0 {
-			return n
-		}
-		var s string
-		if json.Unmarshal(raw, &s) == nil {
-			if v, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && v > 0 {
-				return v
-			}
+func parseMaxTokens(req translate.ChatRequest, maximum int) int {
+	limit := providers.ResolveMaxOutputTokens(req, maximum, DefaultMaxTokens)
+	if len(req.MaxTokens) == 0 && len(req.MaxCompletionTokens) == 0 {
+		if maximum > 0 {
+			policy.LogInvent("devin", "max_tokens", "catalog_max_output", fmt.Sprintf("%d", limit))
+		} else {
+			policy.LogInvent("devin", "max_tokens", "protocol_required", fmt.Sprintf("%d", DefaultMaxTokens))
 		}
 	}
-	return DefaultMaxTokens
+	return limit
 }
 
 func parseTemperature(req translate.ChatRequest) *float64 {

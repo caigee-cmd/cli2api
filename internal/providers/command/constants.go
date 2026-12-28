@@ -47,6 +47,7 @@ const (
 	// CLIEnvironment is the x-cli-environment header value.
 	CLIEnvironment = "production"
 
+	// protocol required: /alpha/generate rejects omit of max_tokens.
 	// DefaultMaxTokens caps output when the client sends no max_tokens. The
 	// gateway clamps anything larger to the model's true ceiling.
 	DefaultMaxTokens = 32000

@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "zhipu", "live": false, "body": {"model": "zhipu-m2", "messages": [{"role": "user", "content": "hi-156"}], "stream": false, "max_tokens": 128}}

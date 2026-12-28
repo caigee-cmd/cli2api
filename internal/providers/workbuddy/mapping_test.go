@@ -15,8 +15,11 @@ func TestApplyChatReasoningKeepsNestedObjectForGLM(t *testing.T) {
 		ReasoningDefault: "high",
 	})
 	reasoning, _ := obj["reasoning"].(map[string]any)
-	if reasoning["effort"] != "high" || reasoning["summary"] != "auto" {
+	if reasoning["effort"] != "high" {
 		t.Fatalf("glm reasoning=%v", obj["reasoning"])
+	}
+	if _, ok := reasoning["summary"]; ok {
+		t.Fatalf("must not invent summary: %v", reasoning)
 	}
 	for _, key := range []string{"reasoning_effort", "reasoning_summary", "verbosity"} {
 		if _, ok := obj[key]; ok {
@@ -45,20 +48,37 @@ func TestApplyChatReasoningUsesOfficialFieldsForDeepseekFlash(t *testing.T) {
 		if _, ok := obj["reasoning"]; ok {
 			t.Fatalf("%s kept nested reasoning: %v", model, obj["reasoning"])
 		}
-		if obj["reasoning_effort"] != "high" || obj["reasoning_summary"] != "auto" || obj["verbosity"] != "high" {
+		if obj["reasoning_effort"] != "high" {
 			t.Fatalf("%s official fields=%v", model, obj)
+		}
+		if _, ok := obj["reasoning_summary"]; ok {
+			t.Fatalf("%s must not invent reasoning_summary", model)
+		}
+		if _, ok := obj["verbosity"]; ok {
+			t.Fatalf("%s must not invent verbosity", model)
 		}
 	}
 }
 
 func TestApplyChatReasoningDeepseekUsesCatalogDefault(t *testing.T) {
 	obj := map[string]any{}
+	// Without onlyReasoning lock (CanDisableThinking unset/true path), omit invents nothing.
 	applyChatReasoning(obj, translate.ChatRequest{Model: "deepseek-v4.1-flash"}, "", providers.ModelCapabilities{
-		ReasoningOptions: []string{"high"},
-		ReasoningDefault: "high",
+		ReasoningOptions:   []string{"high"},
+		ReasoningDefault:   "high",
+		CanDisableThinking: true,
+	})
+	if _, ok := obj["reasoning_effort"]; ok {
+		t.Fatalf("must not invent catalog default: %v", obj["reasoning_effort"])
+	}
+	// onlyReasoning lock still fills when thinking cannot be disabled.
+	applyChatReasoning(obj, translate.ChatRequest{Model: "deepseek-v4.1-flash"}, "", providers.ModelCapabilities{
+		ReasoningOptions:   []string{"high"},
+		ReasoningDefault:   "high",
+		CanDisableThinking: false,
 	})
 	if obj["reasoning_effort"] != "high" {
-		t.Fatalf("default effort=%v", obj["reasoning_effort"])
+		t.Fatalf("onlyReasoning lock effort=%v", obj["reasoning_effort"])
 	}
 }
 

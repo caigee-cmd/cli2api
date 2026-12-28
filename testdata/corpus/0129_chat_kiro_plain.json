@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "kiro", "live": false, "body": {"model": "kiro-m3", "messages": [{"role": "user", "content": "hi-129"}], "stream": false}}

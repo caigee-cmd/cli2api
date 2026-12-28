@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-func TestBuildCoverageReportFlagsDanglingAliasAndMissingEnabled(t *testing.T) {
+func TestBuildCoverageReportFlagsMissingEnabled(t *testing.T) {
 	report := BuildCoverageReport(
 		[]map[string]any{{"id": "real", "provider": "qoder"}},
 		[]AccountModelAllow{{
@@ -14,23 +14,16 @@ func TestBuildCoverageReportFlagsDanglingAliasAndMissingEnabled(t *testing.T) {
 			ModelsAt:         time.Now().Add(-time.Minute),
 			EnabledModels:    []string{"real", "gone"},
 			ModelsRestricted: true,
-			Aliases: map[string]string{
-				"good-name": "real",
-				"old-name":  "missing",
-			},
 		}},
 	)
 	if report.CoverageComplete {
-		t.Fatal("a dangling alias and a missing enabled model must not be complete")
+		t.Fatal("a missing enabled model must not be complete")
 	}
-	if report.DanglingAliases != 1 || report.MissingEnabled != 1 {
+	if report.MissingEnabled != 1 {
 		t.Fatalf("report counts = %+v", report)
 	}
-	if len(report.Issues) != 2 {
+	if len(report.Issues) != 1 || report.Issues[0].Kind != CoverageMissingEnabled {
 		t.Fatalf("issues = %+v", report.Issues)
-	}
-	if report.Issues[0].Kind != CoverageDanglingAlias && report.Issues[1].Kind != CoverageDanglingAlias {
-		t.Fatalf("missing dangling alias issue: %+v", report.Issues)
 	}
 }
 

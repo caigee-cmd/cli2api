@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "trae", "live": false, "body": {"model": "trae-m2", "messages": [{"role": "user", "content": "hi-282"}], "stream": false}}

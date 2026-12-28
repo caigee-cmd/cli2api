@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface this adapter needs. It never imports
@@ -42,8 +42,7 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	transports proxyutil.TransportCache
-	nowFn      func() time.Time
+	nowFn func() time.Time
 
 	baseURL     string
 	stsHost     string
@@ -59,32 +58,28 @@ type Client struct {
 	images *imageCache
 	// availability is a learned per-account model verdict from real traffic.
 	availability map[string]modelAvailability
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
-	transport := &http.Transport{
-		MaxIdleConns:        20,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     90 * time.Second,
-	}
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		baseURL:      CNBaseURL,
-		stsHost:      CNSTSHost,
-		portalHost:   CNPortalHost,
-		benefitBase:  BenefitHost,
-		catalogs:     map[string]catalogCache{},
-		locks:        map[string]*sync.Mutex{},
-		logins:       map[string]*loginState{},
-		images:       newImageCache(),
-		availability: map[string]modelAvailability{},
-		nowFn:        time.Now,
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		baseURL:           CNBaseURL,
+		stsHost:           CNSTSHost,
+		portalHost:        CNPortalHost,
+		benefitBase:       BenefitHost,
+		catalogs:          map[string]catalogCache{},
+		locks:             map[string]*sync.Mutex{},
+		logins:            map[string]*loginState{},
+		images:            newImageCache(),
+		availability:      map[string]modelAvailability{},
+		nowFn:             time.Now,
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -139,15 +134,11 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 // accountLock serializes refresh per account so a burst cannot burn the
@@ -236,13 +227,20 @@ func (c *Client) persistRefreshed(ctx context.Context, accountID string, credent
 	}
 }
 
-func (c *Client) forceRefresh(ctx context.Context, accountID string) (Credential, error) {
+// forceRefresh is used on a 401/403 retry. failedSecurityToken is the STS
+// security token that was rejected; if a peer already rotated past it under
+// the account lock, reuse the stored pair instead of burning the single-use
+// refresh token again.
+func (c *Client) forceRefresh(ctx context.Context, accountID, failedSecurityToken string) (Credential, error) {
 	lock := c.accountLock(accountID)
 	lock.Lock()
 	defer lock.Unlock()
 	current, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
+	}
+	if failedSecurityToken != "" && current.SecurityToken != "" && current.SecurityToken != failedSecurityToken {
+		return current, nil
 	}
 	refreshed, err := c.refreshCredential(ctx, current)
 	if err != nil {
@@ -295,17 +293,21 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 // Adapter wires the capability surface.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:            ProviderID,
-		Credential:    credentialCodec{},
-		Login:         c,
-		Chat:          c,
-		Models:        c,
-		Classifier:    classifier{},
-		ImportExport:  importer{},
-		Prober:        c,
-		Checkin:       c,
-		CheckinStatus: c,
-		StudentCredit: c,
+		ID:                  ProviderID,
+		Credential:          credentialCodec{},
+		Login:               c,
+		Chat:                c,
+		Models:              c,
+		Classifier:          classifier{},
+		ImportExport:        importer{},
+		Prober:              c,
+		Checkin:             c,
+		CheckinStatus:       c,
+		StudentCredit:       c,
+		UpstreamDialect:     providers.DialectOpenAIChat,
+		NativeEntries:       []providers.NativeEntry{providers.NativeEntryChat},
+		NativeChat:          c,
+		NativeChatNonStream: c,
 	}
 }
 

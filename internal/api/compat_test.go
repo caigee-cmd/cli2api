@@ -463,7 +463,9 @@ func TestResponsesRejectsStatefulPreviousResponseID(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"qoder/glm-5.2","input":"hi","previous_response_id":"resp_previous"}`))
 	recorder := httptest.NewRecorder()
 	server.handleResponses(recorder, request)
-	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "previous_response_id") {
+	// Without an injected encrypted response-state store the stateful field is
+	// a typed capability error (501) instead of a generic 400 rejection.
+	if recorder.Code != http.StatusNotImplemented || !strings.Contains(recorder.Body.String(), "previous_response_id") {
 		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 }

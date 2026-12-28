@@ -70,6 +70,30 @@ func TestRejectedCooldownExpires(t *testing.T) {
 	}
 }
 
+func TestNPMSourceNilClientNoFollowRedirect(t *testing.T) {
+	hits := atomic.Int32{}
+	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"version":"9.9.9"}`))
+	}))
+	defer final.Close()
+
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, final.URL+"/pkg/latest", http.StatusFound)
+	}))
+	defer redir.Close()
+
+	src := NPMSource{Package: "pkg", BaseURL: redir.URL} // nil Client
+	_, err := src.Latest(context.Background())
+	if err == nil {
+		t.Fatal("nil-client NPMSource must not follow redirects to a 200 body")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("hits=%d want 1 (redirect response only)", got)
+	}
+}
+
 func TestNPMFeedRefreshMonotonic(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"version":"2.10.0"}`))
@@ -182,6 +206,31 @@ func TestRefreshPromotesCodeAndClearsVerification(t *testing.T) {
 	}
 	if m.IsVerified("k", "1.1.0") {
 		t.Fatal("a newly promoted version must not inherit verification")
+	}
+}
+
+func TestRefreshPromoteHookFiresOnce(t *testing.T) {
+	m := New()
+	var gotChannel, gotVersion string
+	var calls int
+	m.SetPromoteHook(func(channel, version string) {
+		calls++
+		gotChannel, gotVersion = channel, version
+	})
+	m.Register("k", "1.0.0", SourceFunc(func(ctx context.Context) (VersionInfo, error) {
+		return VersionInfo{Version: "2.0.0"}, nil
+	}))
+	if err := m.Refresh(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || gotChannel != "k" || gotVersion != "2.0.0" {
+		t.Fatalf("hook calls=%d channel=%q version=%q", calls, gotChannel, gotVersion)
+	}
+	if err := m.Refresh(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("same version must not re-fire hook, calls=%d", calls)
 	}
 }
 

@@ -44,3 +44,18 @@ func (r *Registry) Get(providerID string) (Adapter, bool) {
 	adapter, ok := r.adapters[canonicalProviderID(providerID)]
 	return adapter, ok
 }
+
+// IDs returns the registered adapter IDs in arbitrary map order. Used by
+// assembly guards and protocol-matrix tests.
+func (r *Registry) IDs() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, 0, len(r.adapters))
+	for id := range r.adapters {
+		out = append(out, id)
+	}
+	return out
+}

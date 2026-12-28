@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "deveco", "live": false, "body": {"model": "deveco-m3", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-313"}], "stream": true}}

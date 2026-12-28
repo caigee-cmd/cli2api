@@ -39,6 +39,14 @@ cd cli2api
 ./scripts/start.sh        # Windows: scripts\start.ps1
 ```
 
+The first deployment provisions the managed updater automatically. Linux needs
+sudo once; macOS / Windows register a background service for the current user.
+After setup, releases no longer require shell commands on the host.
+The default update source is `caigee-cmd/cli2api`; set
+`CLI2API_UPDATE_SOURCE=fork` in `deploy/.env` for the personal fork, or override
+the image/repository explicitly. After deployment, the same choice can be
+switched from **System → Updates**; the host updater persists it. Rebuilt releases that keep the public version fixed are detected by their release commit.
+
 1. Save the **administrator key** printed on first start.
 2. Open `http://127.0.0.1:3010`, sign in, and add an account under **Accounts**.
 3. Create a client key under **API keys**, then pick a model and test it under **Access**.
@@ -60,14 +68,14 @@ Model IDs come from **Access** or `/v1/models`. Routing is automatic and prefers
 <img src="./docs/assets/readme/request-en.svg" width="100%" alt="A client sends the request to local port 3010, the gateway picks an account you own, then calls the upstream">
 </p>
 
-Stable support covers **Qoder (Global / CN)**, **WorkBuddy (Global / CN)**, and **Trae CN Work**. Every other provider is experimental and not a production promise: Devin, Command Code, Codex, Zhipu GLM, QwenWork (Global / CN), Kimi Code (CN), Huawei Cloud CodeArts (码道), Kiro, Muse (Meta), Doubao Work, MiniMax Code (Global / CN), and DevEco Code (CN).
+Stable support covers **Qoder (Global / CN)**, **WorkBuddy (Global / CN)**, and **Trae CN Work**. Every other provider is experimental and not a production promise: Devin, Command Code, Codex, Zhipu GLM, QwenWork (Global / CN), Kimi Code (CN), Huawei Cloud CodeArts (码道), Kiro, Muse (Meta), MiniMax Code (Global / CN), OpenCode, Custom API, FreeMilk, and DevEco Code (CN).
 
 The Go gateway handles authentication, routing, and request logging. PAT-backed Qoder accounts talk to the upstream in-process. Qoder accounts that still use the legacy CLI credential keep one Node process and HOME each. Other providers use in-process adapters, so no full CLI starts per request.
 
 - **Three APIs**: Chat Completions, Responses, and Anthropic Messages, plus model listing. Streaming and function tools included.
-- **Many accounts**: round-robin, weighted round-robin, fill-first, least/most remaining quota first, and opt-in same-provider earliest-expiry-first (FEFO). Automatic selection, session affinity, concurrency limits, cooldowns, and failover stay on.
+- **Many accounts**: balanced weighted rotation, adaptive (error / latency / load scoring with exploration), fill-first, least-busy, and opt-in same-provider earliest-expiry-first (FEFO). Automatic selection, session affinity, concurrency limits, cooldowns, and failover stay on.
 - **One console**: accounts, models, client keys, proxies, quotas, and request logs.
-- **Docker**: account data persists. An optional host updater downloads, confirms, and rolls back from the console.
+- **Docker**: account data persists. The official launchers install and verify the required host updater; download, confirm, and rollback releases from the console.
 
 Qoder CN, WorkBuddy, and Trae are implemented; live-account acceptance is still pending. Kimi Code CN and CodeArts have single-account end-to-end acceptance. CodeArts quota-exhaustion failover, and live upgrade / rollback, are still pending. Experimental providers are not promised individually; their state is whatever the code currently does.
 
@@ -77,26 +85,24 @@ Qoder CN, WorkBuddy, and Trae are implemented; live-account acceptance is still 
   <img src="./docs/assets/readme/console-window-en.svg" width="100%" alt="CLI2API console Accounts page: each account shows its login method, ready state, and quota, with an Access panel offering the Base URL and a quick check">
 </p>
 
-Readiness and quota sit on the account card. Access copies the Base URL and runs a quick check. Check-in is declared per provider; today that is WorkBuddy CN, QwenWork, Qoder, Trae, MiniMax Code, CodeArts, and Doubao Work, each with a manual check-in on the card. Automatic check-in is enabled per account and off by default, with the default time per provider under System → Automatic check-in. Live-account check-in acceptance is still pending.
+Readiness and quota sit on the account card. Access copies the Base URL and runs a quick check. Check-in is declared per provider; today that is WorkBuddy CN, QwenWork, Qoder, Trae, MiniMax Code, and CodeArts, each with a manual check-in on the card. Automatic check-in is enabled per account and off by default, with the default time per provider under System → Automatic check-in. Live-account check-in acceptance is still pending.
 
-## Earliest expiry first
+## Account routing strategy
 
-Choose **Earliest expiry first (FEFO)** under **System → Account routing strategy**, or send `{"routing_strategy":"fefo"}` to `PATCH /api/system/settings`. Round-robin stays the default.
+Choose a strategy under **System → Account routing strategy**, or send `routing_strategy` to `PATCH /api/system/settings`. The default is **Balanced** (`weighted-round-robin`): traffic follows account weight, and equal weights rotate evenly. Also available: **Adaptive** (`adaptive`: recent errors / first-byte latency / in-flight load with an exploration share), **Primary** (`fill-first`), **Least busy** (`least-busy`), and **Earliest expiry first** (`fefo`).
 
-Accounts are ranked only inside one provider, by the nearest credit package that can still be spent. Missing dates are never guessed, and those accounts join only after every dated account is unavailable. Exhausted, cooling, and concurrency-saturated accounts still drop out first. Only WorkBuddy personal accounts currently expose a per-package expiry.
+Each account can set a daily availability window (Edit account → available all day / start–end, server local time). Leave empty for always-on; overnight windows are supported. Outside the window the account is skipped for chat, with Retry-After pointing at the next open time.
 
-## Remaining quota first
+FEFO ranks accounts only inside one provider, by the nearest credit package that can still be spent. Missing dates are never guessed, and those accounts join only after every dated account is unavailable. Exhausted, cooling, and concurrency-saturated accounts still drop out first. Only WorkBuddy personal accounts currently expose a per-package expiry.
 
-Choose **Least remaining quota first** or **Most remaining quota first** under **System → Account routing strategy**, or send `{"routing_strategy":"least-quota-first"}` / `{"routing_strategy":"most-quota-first"}` to `PATCH /api/system/settings`. Aggregation model pools support the same strategy names.
-
-Accounts are ranked by remaining quota ratio: `remaining / total` is preferred, and `100 - percentage` is used when no total exists. Raw remaining values are not comparable across providers with different units, so only ratios are used; accounts with unknown quota sort last.
+Legacy `round-robin` / `least-quota-first` / `most-quota-first` are hard-cut: boot migrates them to balanced or FEFO, and the API rejects those names.
 
 <p>
 <img src="./docs/assets/readme/section-limits-en.svg" width="100%" alt="03 What it will not do">
 </p>
 
 - Bring your own accounts. CLI2API does not supply accounts, quotas, or an official API.
-- Compatibility is not full parity. Messages / Responses keep no server-side conversation and run no upstream-specific tools.
+- Compatibility is not full parity. Messages keep no server-side conversation. Responses support encrypted, API-key-scoped, TTL- and size-bounded `previous_response_id` and `conversation` state when an external master keyring is configured (`previous_response_id` and `conversation` cannot be combined). Upstream-specific tools are never executed by the gateway, and fields that cannot be converted losslessly return `unsupported_capability`.
 - Images depend on the upstream and the model, exposed as `supports_images`. What each provider currently supports is in the [deployment guide](deploy/README.md).
 - One model ID routes across upstreams by default, and a system setting turns that off. Key grants and region constraints still apply.
 - An upstream protocol change can break compatibility. Request logs omit prompt and completion bodies by default.

@@ -2,11 +2,13 @@ package store
 
 import (
 	"context"
-	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 )
 
 func TestRequestLogsInsertListGetAndPurge(t *testing.T) {
@@ -266,13 +268,15 @@ func TestUsageDetailBackfillUsesProviderThenAccountFallback(t *testing.T) {
 	if _, err := store.DB().ExecContext(ctx, `DROP TABLE IF EXISTS request_usage_details`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE filename = '020_request_usage_details.sql'`); err != nil {
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE filename = ?`, "020_request_usage_details.sql"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE filename = ?`, usageProvenanceCheckinContractFilename); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.runMigrations(ctx); err != nil {
 		t.Fatal(err)
 	}
-
 	explicitDetail, err := store.getRequestUsageDetail(ctx, rows[0].ID)
 	if err != nil {
 		t.Fatal(err)
@@ -353,9 +357,27 @@ func TestRequestLogsPaginationAndTimeFilter(t *testing.T) {
 	if err != nil || byID.Total != 1 || byID.Items[0].ID != exactID {
 		t.Fatalf("id = %+v err=%v", byID, err)
 	}
-	prefix, err := store.ListRequestLogs(ctx, accounts.RequestLogFilter{Query: exactID[:8], Limit: 10})
+	all, err := store.ListRequestLogs(ctx, accounts.RequestLogFilter{Limit: 10})
+	if err != nil || all.Total != 5 || len(all.Items) != 5 {
+		t.Fatalf("all = %+v err=%v", all, err)
+	}
+	prefixLen := 8
+	for prefixLen < len(exactID) {
+		unique := true
+		for _, item := range all.Items {
+			if item.ID != exactID && strings.HasPrefix(item.ID, exactID[:prefixLen]) {
+				unique = false
+				break
+			}
+		}
+		if unique {
+			break
+		}
+		prefixLen++
+	}
+	prefix, err := store.ListRequestLogs(ctx, accounts.RequestLogFilter{Query: exactID[:prefixLen], Limit: 10})
 	if err != nil || prefix.Total != 1 || prefix.Items[0].ID != exactID {
-		t.Fatalf("id prefix = %+v err=%v", prefix, err)
+		t.Fatalf("id prefix len=%d value=%q = %+v err=%v", prefixLen, exactID[:prefixLen], prefix, err)
 	}
 	noneQuery, err := store.ListRequestLogs(ctx, accounts.RequestLogFilter{Query: "glm-5.3", Limit: 10})
 	if err != nil || noneQuery.Total != 0 {
@@ -363,7 +385,57 @@ func TestRequestLogsPaginationAndTimeFilter(t *testing.T) {
 	}
 }
 
-func TestRequestLogsCapPurgeKeepsNewest(t *testing.T) {
+func TestRequestAttemptDetailColumnsMigrateAndRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// The migration helper must tolerate pre-release databases that already
+	// contain one or both columns without a recorded 045 migration.
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureRequestAttemptDetailColumns(ctx, tx); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := ensureRequestAttemptDetailColumns(ctx, tx); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	requestID := accounts.NewRequestID()
+	if err := store.InsertRequestLog(ctx, accounts.RequestLog{
+		ID: requestID, CreatedAt: now, Status: accounts.RequestStatusError, RequestedModel: "logical",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertRequestAttempt(ctx, accounts.RequestAttempt{
+		ID: accounts.NewAttemptID(), RequestID: requestID, AttemptIndex: 0,
+		AccountID: "account", StartedAt: now, Status: accounts.AttemptStatusFailover,
+		ErrorKind: accounts.KindModelNotAvailable, ErrorCode: "11102",
+		RouteModel: "real-model", ErrorMessage: "service info not found",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := store.GetRequestLog(ctx, requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Attempts) != 1 || detail.Attempts[0].ErrorCode != "11102" || detail.Attempts[0].RouteModel != "real-model" {
+		t.Fatalf("attempt detail round trip = %+v", detail.Attempts)
+	}
+}
+
+func TestRequestLogsCapExpiresOldestDetailAndKeepsTotals(t *testing.T) {
 	ctx := context.Background()
 	store, err := OpenStore(filepath.Join(t.TempDir(), "qoder.db"))
 	if err != nil {
@@ -372,23 +444,96 @@ func TestRequestLogsCapPurgeKeepsNewest(t *testing.T) {
 	defer store.Close()
 
 	base := time.Now().UTC()
-	for i := 0; i < 5; i++ {
-		if err := store.InsertRequestLog(ctx, accounts.RequestLog{
-			ID: accounts.NewRequestID(), CreatedAt: base.Add(time.Duration(i) * time.Second),
-			Status: accounts.RequestStatusOK, RequestedModel: "m",
-		}); err != nil {
-			t.Fatal(err)
-		}
+	ids := []string{"req_cap_0", "req_cap_1", "req_cap_2", "req_cap_3", "req_cap_4"}
+	for i, id := range ids {
+		seedExpiringLog(t, store, id, base.Add(time.Duration(i)*time.Second), float64(i+1))
 	}
-	if _, err := store.PurgeRequestLogs(ctx, 30*24*time.Hour, 3); err != nil {
+	from, to := base.Add(-time.Minute), base.Add(time.Minute)
+	before, err := store.SummarizeRequestLogs(ctx, from, to)
+	if err != nil {
 		t.Fatal(err)
+	}
+	beforeCosts, err := store.SummarizeModelCosts(ctx, from, to, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeUsage, err := store.SummarizeRequestUsage(ctx, from, to, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if affected, err := store.PurgeRequestLogs(ctx, 30*24*time.Hour, 3); err != nil || affected != 2 {
+		t.Fatalf("purge affected=%d err=%v, want 2 expired rows", affected, err)
 	}
 	list, err := store.ListRequestLogs(ctx, accounts.RequestLogFilter{Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if list.Total != 3 {
-		t.Fatalf("expected 3 rows after cap purge, got %d", list.Total)
+	if list.Total != 5 {
+		t.Fatalf("detail cap must keep totals, got %d rows", list.Total)
+	}
+
+	rows, err := store.DB().QueryContext(ctx, `SELECT detail_expired FROM request_logs ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var flags []bool
+	for rows.Next() {
+		var expired bool
+		if err := rows.Scan(&expired); err != nil {
+			t.Fatal(err)
+		}
+		flags = append(flags, expired)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(flags) != 5 {
+		t.Fatalf("detail flags = %v, want 5 rows", flags)
+	}
+	for i, expired := range flags {
+		wantExpired := i < 2
+		if expired != wantExpired {
+			t.Fatalf("row %d detail_expired=%v, want %v (flags=%v)", i, expired, wantExpired, flags)
+		}
+	}
+	for i, id := range ids {
+		wantChildren := 1
+		if i < 2 {
+			wantChildren = 0
+		}
+		for _, table := range requestLogChildTables {
+			if got := countRows(t, store, `SELECT COUNT(*) FROM `+table+` WHERE request_id = ?`, id); got != wantChildren {
+				t.Fatalf("%s child rows for %s = %d, want %d", table, id, got, wantChildren)
+			}
+		}
+	}
+
+	after, err := store.SummarizeRequestLogs(ctx, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Totals.Requests != before.Totals.Requests || after.Totals.Credits != before.Totals.Credits || after.Tokens != before.Tokens {
+		t.Fatalf("detail cap changed totals: before=%+v/%+v after=%+v/%+v", before.Totals, before.Tokens, after.Totals, after.Tokens)
+	}
+	afterCosts, err := store.SummarizeModelCosts(ctx, from, to, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterCosts) != len(beforeCosts) {
+		t.Fatalf("cost rows = %d, want %d", len(afterCosts), len(beforeCosts))
+	}
+	for i := range beforeCosts {
+		if afterCosts[i].Credits != beforeCosts[i].Credits || afterCosts[i].Usage != beforeCosts[i].Usage {
+			t.Fatalf("cost row %d changed: before=%+v after=%+v", i, beforeCosts[i], afterCosts[i])
+		}
+	}
+	afterUsage, err := store.SummarizeRequestUsage(ctx, from, to, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterUsage.Totals.Credits != beforeUsage.Totals.Credits || afterUsage.Totals.TotalTokens != beforeUsage.Totals.TotalTokens {
+		t.Fatalf("usage totals changed: before=%+v after=%+v", beforeUsage.Totals, afterUsage.Totals)
 	}
 }
 
@@ -941,5 +1086,110 @@ func TestSummarizeModelCostsUsesServedModel(t *testing.T) {
 				t.Fatalf("wrong served-model usage: %+v", model)
 			}
 		})
+	}
+}
+
+func TestRequestUsageDetailRecordsProvenanceAndConfirmsMonotonic(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "usage-provenance.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.InsertRequestLog(ctx, accounts.RequestLog{
+		ID: "req_prov", CreatedAt: time.Now().UTC(), Status: accounts.RequestStatusOK, RequestedModel: "m",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	confirmed := 1.25
+	if err := store.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "req_prov", Provider: "workbuddy", Value: &confirmed, Credit: &confirmed,
+		Unit: "credits", Source: "upstream", Estimated: false, Reconciled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetRequestLog(ctx, "req_prov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsageDetail == nil || got.UsageDetail.Value == nil || *got.UsageDetail.Value != confirmed ||
+		got.UsageDetail.Source != "upstream" || got.UsageDetail.Estimated || got.UsageDetail.Reconciled {
+		t.Fatalf("confirmed usage detail = %+v", got.UsageDetail)
+	}
+	// Late/missing unknown and estimated observations must not overwrite a
+	// confirmed upstream credit sample.
+	if err := store.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "req_prov", Provider: "workbuddy", Source: "estimate", Estimated: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetRequestLog(ctx, "req_prov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsageDetail == nil || got.UsageDetail.Value == nil || *got.UsageDetail.Value != confirmed ||
+		got.UsageDetail.Source != "upstream" || got.UsageDetail.Estimated {
+		t.Fatalf("late estimated detail overwrote confirmed value: %+v", got.UsageDetail)
+	}
+	// An explicit reconciled value may replace the confirmed sample.
+	reconciled := 1.5
+	if err := store.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "req_prov", Provider: "workbuddy", Value: &reconciled, Unit: "credits",
+		Source: "reconcile", Reconciled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetRequestLog(ctx, "req_prov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsageDetail == nil || got.UsageDetail.Value == nil || *got.UsageDetail.Value != reconciled ||
+		!got.UsageDetail.Reconciled || got.UsageDetail.Source != "reconcile" {
+		t.Fatalf("reconciled usage detail = %+v", got.UsageDetail)
+	}
+	// A late "reconciled" callback that arrived without a numeric value must
+	// never erase an already confirmed numeric value.
+	if err := store.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "req_prov", Provider: "workbuddy", Unit: "credits",
+		Source: "reconcile", Reconciled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetRequestLog(ctx, "req_prov")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsageDetail == nil || got.UsageDetail.Value == nil || *got.UsageDetail.Value != reconciled {
+		t.Fatalf("nil reconciled sample erased confirmed value: %+v", got.UsageDetail)
+	}
+}
+
+func TestRequestUsageDetailUnknownIsNotZero(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "usage-unknown.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.InsertRequestLog(ctx, accounts.RequestLog{
+		ID: "req_unknown", CreatedAt: time.Now().UTC(), Status: accounts.RequestStatusOK, RequestedModel: "m",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "req_unknown", Provider: "custom", Source: "upstream", Estimated: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetRequestLog(ctx, "req_unknown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.UsageDetail == nil || got.UsageDetail.Value != nil || got.UsageDetail.Credit != nil ||
+		!got.UsageDetail.Estimated || got.UsageDetail.Source != "upstream" {
+		t.Fatalf("unknown usage detail should stay nil, got %+v", got.UsageDetail)
+	}
+	if got.Credits != nil {
+		t.Fatalf("unknown credits became %v", *got.Credits)
 	}
 }

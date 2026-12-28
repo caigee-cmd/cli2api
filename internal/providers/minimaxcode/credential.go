@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	corepolicy "github.com/caigee-cmd/cli2api/internal/core/policy"
 )
 
 // Credential is the canonical stored payload for provider=minimaxcode.
@@ -106,14 +108,19 @@ func (c Credential) NeedsRefresh(now time.Time) bool {
 
 func (c Credential) accountBase() string {
 	if base := normalizeURL(c.AccountBase); base != "" {
-		return base
+		if err := validateEndpointURL(base); err == nil {
+			return base
+		}
+		// Poisoned override: fall through to site default.
 	}
 	return sites[c.Site].Account
 }
 
 func (c Credential) agentBase() string {
 	if base := normalizeURL(c.AgentBase); base != "" {
-		return base
+		if err := validateEndpointURL(base); err == nil {
+			return base
+		}
 	}
 	return sites[c.Site].Agent
 }
@@ -143,15 +150,29 @@ func ValidateEndpoints(accountBase, agentBase string) error {
 		if raw == "" {
 			continue
 		}
-		parsed, err := url.Parse(raw)
-		if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-			return fmt.Errorf("minimaxcode endpoint must be an absolute URL without credentials or query")
-		}
-		if !strings.EqualFold(parsed.Scheme, "https") && !acceptTestEndpoint {
-			return fmt.Errorf("minimaxcode endpoint must be an https URL")
+		if err := validateEndpointURL(raw); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func validateEndpointURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("minimaxcode endpoint must be an absolute URL without credentials or query")
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") && !acceptTestEndpoint {
+		return fmt.Errorf("minimaxcode endpoint must be an https URL")
+	}
+	if acceptTestEndpoint && (parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost") {
+		return nil
+	}
+	return rejectOverrideHost(parsed.Hostname())
+}
+
+func rejectOverrideHost(host string) error {
+	return corepolicy.ValidatePublicHost(host, "minimaxcode endpoint")
 }
 
 var acceptTestEndpoint = false

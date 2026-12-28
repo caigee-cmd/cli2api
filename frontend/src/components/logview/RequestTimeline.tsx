@@ -61,8 +61,8 @@ const TONES = {
 
 function toneOf(status: string): Span['tone'] {
   if (status === 'ok') return 'success'
-  if (status === 'streaming' || status === 'started' || status === 'incomplete') return 'warning'
-  if (status === 'error' || status === 'canceled' || status === 'failover') return 'danger'
+  if (status === 'streaming' || status === 'started' || status === 'incomplete' || status === 'failover') return 'warning'
+  if (status === 'error' || status === 'canceled') return 'danger'
   return 'muted'
 }
 
@@ -81,7 +81,7 @@ function spanOf(attempt: RequestAttempt, base: number, nameOf: (accountId?: stri
   const end = Number.isFinite(finished)
     ? Math.max(start, finished - base)
     : start + (latency != null && latency > 0 ? latency : 0)
-  const detail = [attempt.error_kind, attempt.http_status ? String(attempt.http_status) : '']
+  const detail = [attempt.route_model, attempt.error_kind, attempt.http_status ? String(attempt.http_status) : '']
     .filter(Boolean)
     .join(' · ')
   return {

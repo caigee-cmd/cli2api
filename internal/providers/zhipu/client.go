@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface this adapter needs. It never imports
@@ -27,12 +27,6 @@ type SecretReader interface {
 	GetSecret(context.Context, string) (string, bool, error)
 }
 
-// ModelSettingReader is optional. Missing it means the console reasoning
-// default is skipped and the catalog default is used.
-type ModelSettingReader interface {
-	GetProviderModelSetting(context.Context, string, string) (accounts.ProviderModelSetting, error)
-}
-
 type catalogCache struct {
 	models []providers.ModelInfo
 	at     time.Time
@@ -44,22 +38,21 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	transports proxyutil.TransportCache
-
 	mu       sync.Mutex
 	catalogs map[string]catalogCache
+	// streamIdleTimeout bounds silence while ChatNonStream collects a forced
+	// SSE stream. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			Timeout: 0,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		catalogs: map[string]catalogCache{},
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		catalogs:          map[string]catalogCache{},
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -97,15 +90,11 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) credential(ctx context.Context, accountID string) (Credential, error) {
@@ -144,13 +133,16 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 // pasted API key, exposed through the PAT tab.
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:           "zhipu",
-		Credential:   credentialCodec{},
-		Chat:         c,
-		Models:       c,
-		Classifier:   classifier{},
-		ImportExport: importer{},
-		Prober:       c,
+		ID:              "zhipu",
+		Credential:      credentialCodec{},
+		Chat:            c,
+		Models:          c,
+		Classifier:      classifier{},
+		ImportExport:    importer{},
+		Prober:          c,
+		UpstreamDialect: providers.DialectOpenAIChat,
+		NativeEntries:   []providers.NativeEntry{providers.NativeEntryChat},
+		NativeChat:      c,
 	}
 }
 
@@ -164,27 +156,14 @@ func (classifier) Classify(status int, body string) providers.ClassifiedError {
 	return Classify(status, body)
 }
 
-func (c *Client) storedReasoning(ctx context.Context, model string) string {
-	reader, ok := c.store.(ModelSettingReader)
-	if !ok {
-		return ""
-	}
-	stored, err := reader.GetProviderModelSetting(ctx, "zhipu", accounts.CanonicalModelID(model))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(stored.ReasoningEffort)
-}
-
 func (c *Client) resolveLevel(ctx context.Context, accountID string, reqModel, requested string) (string, providers.ModelCapabilities) {
 	caps := reasoningCaps(reqModel)
 	if info, ok := c.lookupModel(accountID, reqModel); ok && len(info.Capabilities.ReasoningOptions) > 0 {
 		caps = info.Capabilities
 	}
-	level := providers.ResolveReasoningLevel(requested, caps)
+	level := requested
 	if level == "" {
-		level = c.storedReasoning(ctx, reqModel)
-		level = providers.ResolveReasoningLevel(level, caps)
+		level = providers.LockedReasoningDefault(caps)
 	}
-	return level, caps
+	return providers.ResolveReasoningLevel(level, caps), caps
 }

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Accordion, Button, Card, Chip, Table } from '@heroui/react'
 import { ArrowClockwise } from '@phosphor-icons/react'
 import { fetchUsageCost, fetchUsagePricing, type CostBreakdown, type PricingCatalog } from '@/api/usage'
@@ -51,6 +51,7 @@ export function UsageCostPanel({ apiKeyFilter = '' }: { apiKeyFilter?: string })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [providerBreakdown, setProviderBreakdown] = useState<{ modelLabel: string; rows: ProviderCreditRow[] } | null>(null)
+  const requestRef = useRef(0)
 
   useEffect(() => {
     let cancelled = false
@@ -61,6 +62,7 @@ export function UsageCostPanel({ apiKeyFilter = '' }: { apiKeyFilter?: string })
   }, [])
 
   const load = useCallback(async () => {
+    const version = ++requestRef.current
     setLoading(true)
     try {
       // "today" is a calendar range (local midnight -> now), matching the
@@ -71,13 +73,15 @@ export function UsageCostPanel({ apiKeyFilter = '' }: { apiKeyFilter?: string })
           ? { from: todayStart() }
           : { from: new Date(Date.now() - Number(window) * 3600 * 1000).toISOString(), to: new Date().toISOString() }
       const data = await fetchUsageCost({ ...query, api_key: apiKeyFilter || undefined })
+      if (version !== requestRef.current) return
       setBreakdown(data)
       setError('')
     } catch (err) {
+      if (version !== requestRef.current) return
       setBreakdown(null)
       setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setLoading(false)
+      if (version === requestRef.current) setLoading(false)
     }
   }, [window, apiKeyFilter])
 

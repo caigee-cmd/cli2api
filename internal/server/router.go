@@ -10,6 +10,7 @@ import (
 
 func (s *Server) routes() {
 	s.mux.HandleFunc(endpoint.HealthPath, s.handleHealth)
+	s.mux.HandleFunc(endpoint.ReadyPath, s.handleReady)
 	s.mux.HandleFunc("/api/events", s.withConsoleKey(s.consoleHandler().HandleEvents))
 	s.mux.HandleFunc("/api/overview", s.withConsoleKey(s.consoleHandler().HandleOverview))
 	s.mux.HandleFunc("/api/overview/summary", s.withConsoleKey(s.consoleHandler().HandleOverviewSummary))
@@ -19,6 +20,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/system/update/apply", s.withConsoleKey(s.consoleHandler().HandleSystemUpdateConfirm))
 	s.mux.HandleFunc("/api/system/update/cancel", s.withConsoleKey(s.consoleHandler().HandleSystemUpdateCancel))
 	s.mux.HandleFunc("/api/system/update/rollback", s.withConsoleKey(s.consoleHandler().HandleSystemUpdateRollback))
+	s.mux.HandleFunc("/api/system/update/recover", s.withConsoleKey(s.consoleHandler().HandleSystemUpdateRecover))
+	s.mux.HandleFunc("/api/system/update/source", s.withConsoleKey(s.consoleHandler().HandleSystemUpdateSource))
 	s.mux.HandleFunc("/api/system/settings", s.withConsoleKey(s.consoleHandler().HandleSystemSettings))
 	s.mux.HandleFunc("/api/system/resources", s.withConsoleKey(s.consoleHandler().HandleSystemResources))
 	s.mux.HandleFunc("/api/system/console-key", s.withConsoleKey(s.consoleHandler().HandleConsoleKey))
@@ -51,6 +54,15 @@ func (s *Server) routes() {
 	s.mux.HandleFunc(endpoint.ChatCompletionsPath, s.withAPIKey(s.gatewayHandler().HandleChatCompletions))
 	s.mux.HandleFunc(endpoint.MessagesPath, s.withAPIKey(s.gatewayHandler().HandleAnthropicMessages))
 	s.mux.HandleFunc(endpoint.ResponsesPath, s.withAPIKey(s.gatewayHandler().HandleResponses))
+	s.mux.HandleFunc(endpoint.EmbeddingsPath, s.withAPIKey(s.gatewayHandler().HandleEmbeddings))
+	s.mux.HandleFunc(endpoint.GeminiModelsPath, s.withAPIKey(s.gatewayHandler().HandleGeminiModels))
+	s.mux.HandleFunc(endpoint.GeminiModelsPath+"/", s.withAPIKey(s.handleGeminiRoute))
+	// Any other /v1 path is a client bug, not a console navigation. Answer with
+	// the same JSON error envelope the SDKs parse instead of the SPA 404 text,
+	// which left callers with "404 page not found" and no error code.
+	s.mux.HandleFunc("/v1/", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, http.StatusNotFound, "unknown_endpoint", "Unsupported endpoint: "+r.URL.Path)
+	})
 
 	ui := withUISecurityHeaders(webui.Handler())
 	s.mux.Handle("/assets/", ui)
@@ -68,7 +80,7 @@ func (s *Server) routes() {
 			r.URL.Path != "/og-card.svg" &&
 			r.URL.Path != "/site.webmanifest" {
 			switch {
-			case r.URL.Path == "/login" || r.URL.Path == "/auth" || r.URL.Path == "/providers" || r.URL.Path == "/model-pool" || strings.HasPrefix(r.URL.Path, "/model-pool/") || r.URL.Path == "/access" || r.URL.Path == "/accounts" || r.URL.Path == "/system" || r.URL.Path == "/logs" || r.URL.Path == "/keys" || r.URL.Path == "/usage":
+			case r.URL.Path == "/login" || r.URL.Path == "/auth" || r.URL.Path == "/providers" || r.URL.Path == "/model-pool" || strings.HasPrefix(r.URL.Path, "/model-pool/") || r.URL.Path == "/access" || r.URL.Path == "/accounts" || r.URL.Path == "/checkins" || r.URL.Path == "/system" || r.URL.Path == "/logs" || r.URL.Path == "/keys" || r.URL.Path == "/usage":
 			default:
 				http.NotFound(w, r)
 				return
@@ -80,6 +92,10 @@ func (s *Server) routes() {
 			return
 		}
 		setUISecurityHeaders(w)
+		// The SPA shell names the current hashed bundle, so it must be
+		// revalidated on every navigation; the bundles it points at are
+		// immutable.
+		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(data)
 	})

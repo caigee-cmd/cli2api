@@ -1,0 +1,44 @@
+id: opencode
+label: OpenCode
+runtime: in_process
+auth:
+  type: pat
+  login: paste
+auth_types: [pat]
+dialect: openai_chat
+native_entries: [chat]
+capabilities:
+  chat: true
+  stream: true
+  tools: true
+  images: true
+  reasoning: false
+  model_catalog: true
+  usage: true
+  login: false
+  browser_login: false
+  pat_login: true
+  import_export: true
+regions:
+  - id: go
+    label: Go
+    chat_base: https://opencode.ai/zen/go/v1
+    billing_base: https://opencode.ai/zen/go/v1
+    auth_base: https://opencode.ai/zen/go/v1
+    default_domain: opencode.ai
+  - id: zen
+    label: Zen
+    chat_base: https://opencode.ai/zen/v1
+    billing_base: https://opencode.ai/zen/v1
+    auth_base: https://opencode.ai/zen/v1
+    default_domain: opencode.ai
+default_region: go
+catalog:
+  source: api
+  path: /v1/models
+transform_profile: compat
+quota:
+  probe: api
+error_map: openai
+credential_formats:
+  - opencode-key-v1

@@ -6,6 +6,106 @@ import (
 	"testing"
 )
 
+func TestResponsesTextDeltaPayloadGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		text    bool
+		reason  bool
+	}{
+		{"text tight", `{"type":"response.output_text.delta","delta":"hi"}`, true, false},
+		{"text spaced", `{"type": "response.output_text.delta","delta":"hi"}`, true, false},
+		{"reasoning summary", `{"type":"response.reasoning_summary_text.delta","delta":"think"}`, false, true},
+		{"reasoning text", `{"type":"response.reasoning_text.delta","delta":"think"}`, false, true},
+		{"completed", `{"type":"response.completed","response":{}}`, false, false},
+		{"tool args", `{"type":"response.function_call_arguments.delta","delta":"{"}`, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := responsesTextDeltaPayload(tc.payload); got != tc.text {
+				t.Fatalf("responsesTextDeltaPayload=%v want %v", got, tc.text)
+			}
+			if got := responsesReasoningDeltaPayload(tc.payload); got != tc.reason {
+				t.Fatalf("responsesReasoningDeltaPayload=%v want %v", got, tc.reason)
+			}
+		})
+	}
+	if d, ok := responsesPlainDelta(`{"type":"response.output_text.delta","delta":"hi"}`); !ok || d != "hi" {
+		t.Fatalf("responsesPlainDelta=%q ok=%v", d, ok)
+	}
+}
+
+func TestAggregateOmitsInventedFinishReason(t *testing.T) {
+	sse := strings.Join([]string{
+		`event: response.output_text.delta`,
+		`data: {"type":"response.output_text.delta","delta":"hi"}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1},"output":[]}}`,
+		``,
+	}, "\n")
+	outcome, err := aggregate(strings.NewReader(sse), "gpt-5.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.Content != "hi" {
+		t.Fatalf("content=%q", outcome.Content)
+	}
+	// Pass-through: Responses completed must not invent finish_reason "stop".
+	if outcome.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", outcome.FinishReason)
+	}
+	if outcome.UsageSource != "upstream" || outcome.PromptTokens != 1 || outcome.CompletionTokens != 1 {
+		t.Fatalf("present usage must pass through: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+}
+
+func TestAggregateOmitsInventedUsageSource(t *testing.T) {
+	sse := strings.Join([]string{
+		`event: response.output_text.delta`,
+		`data: {"type":"response.output_text.delta","delta":"hi"}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","output":[]}}`,
+		``,
+	}, "\n")
+	outcome, err := aggregate(strings.NewReader(sse), "gpt-5.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: omit invented usage.source when Responses sent no usage.
+	if outcome.UsageSource != "" || outcome.PromptTokens != 0 || outcome.CompletionTokens != 0 {
+		t.Fatalf("must not invent usage: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+}
+
+func TestRewriteStreamOmitsInventedFinishReason(t *testing.T) {
+	sse := strings.Join([]string{
+		`event: response.output_text.delta`,
+		`data: {"type":"response.output_text.delta","delta":"hi"}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1},"output":[]}}`,
+		``,
+	}, "\n")
+	stream, err := rewriteStream(strings.NewReader(sse), "gpt-5.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(stream.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	if !strings.Contains(text, `"content":"hi"`) {
+		t.Fatalf("missing content: %s", text)
+	}
+	// Pass-through: Responses completed must not invent finish_reason "stop".
+	if strings.Contains(text, `"finish_reason":"stop"`) {
+		t.Fatalf("must not invent finish_reason stop: %s", text)
+	}
+}
+
 // A Codex stream announces the tool name on response.output_item.added and then
 // sends the arguments in separate events that carry only the item id. The relay
 // must announce the tool call with that name: a client cannot dispatch a call
@@ -44,6 +144,12 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
 	}
 	if !strings.Contains(out, `"arguments":"{\"city\":\"Tokyo\"}"`) {
 		t.Fatalf("tool call lost its arguments: %s", out)
+	}
+	if !strings.Contains(out, `"finish_reason":"tool_calls"`) {
+		t.Fatalf("expected tool_calls finish_reason: %s", out)
+	}
+	if strings.Contains(out, `"finish_reason":"stop"`) {
+		t.Fatalf("must not invent finish_reason stop with tools: %s", out)
 	}
 }
 

@@ -37,16 +37,18 @@ type Account struct {
 	// Nil defers to the global CLI2API_PERCENT_FLOOR; a non-nil value (including
 	// 0, which disables the percent floor for this account) overrides it.
 	PercentFloor *float64 `json:"percent_floor"`
-	// DropSystemPrompt drops caller system prompts before provider-native chat.
-	DropSystemPrompt bool `json:"drop_system_prompt"`
 	// NoCooldown is pool mode: transient failures (rate limit, unavailable,
 	// not ready, quota) do not take this account out of rotation. Auth
 	// failures still cool down. Quota and floor filtering is unaffected.
 	NoCooldown bool `json:"no_cooldown"`
-	// ModelAliases maps a client-facing name to this account's real catalog
-	// model. Routing matches the alias; the request is rewritten to the real
-	// model only after this account is picked.
-	ModelAliases map[string]string `json:"model_aliases,omitempty"`
+	// AvailableStart / AvailableEnd are a daily HH:mm window. Both empty means
+	// always available. Cross-midnight windows use start > end (e.g. 22:00–06:00).
+	// The end minute is exclusive. AvailableTimezone is IANA (empty = process local).
+	// AvailableDays is comma-separated Go weekdays 0–6 (empty = every day).
+	AvailableStart    string `json:"available_start,omitempty"`
+	AvailableEnd      string `json:"available_end,omitempty"`
+	AvailableTimezone string `json:"available_timezone,omitempty"`
+	AvailableDays     string `json:"available_days,omitempty"`
 	// EnabledModels limits which catalog models this account may serve.
 	// ModelsRestricted reports whether the operator saved a list; an empty
 	// list then serves nothing, while an unset list serves the catalog.
@@ -95,8 +97,10 @@ type CheckinAllResult struct {
 	Message   string `json:"message,omitempty"`
 }
 
-// CheckinStatusUpdate persists an upstream status read. CheckinAt is only set
-// when upstream confirms today's check-in; AutoTime is the derived HH:MM slot.
+// CheckinStatusUpdate persists a read-only upstream status observation and the
+// time it was verified. CheckinAt is empty for status syncs: LastCheckinAt is
+// reserved for a real local check-in attempt, so an upstream "already" result
+// cannot fabricate a claim timestamp. AutoTime is the derived HH:MM slot.
 type CheckinStatusUpdate struct {
 	Status    string
 	Message   string
@@ -117,12 +121,14 @@ type CreateAccount struct {
 	Priority             int
 	CreditFloor          *float64
 	PercentFloor         *float64
-	DropSystemPrompt     *bool
 	NoCooldown           *bool
+	AvailableStart       string
+	AvailableEnd         string
+	AvailableTimezone    string
+	AvailableDays        string
 	WorkBuddyAutoCheckin *bool
 	WorkBuddyCheckinTime string
 	ProxyURL             string
-	ModelAliases         map[string]string
 	EnabledModels        []string
 	SetModelRouting      bool
 }
@@ -142,17 +148,21 @@ type UpdateAccount struct {
 	// SetCreditFloor/SetPercentFloor let a caller explicitly clear an override
 	// (store NULL) while leaving PATCH fields absent untouched. Without these,
 	// a JSON null would be indistinguishable from an omitted field in *float64.
-	SetCreditFloor       bool
-	SetPercentFloor      bool
-	DropSystemPrompt     *bool
-	NoCooldown           *bool
+	SetCreditFloor    bool
+	SetPercentFloor   bool
+	NoCooldown        *bool
+	AvailableStart    *string
+	AvailableEnd      *string
+	AvailableTimezone *string
+	AvailableDays     *string
+	// SetAvailableWindow clears or replaces the schedule when true.
+	// Without it, omitted JSON fields leave the stored window untouched.
+	SetAvailableWindow   bool
 	WorkBuddyAutoCheckin *bool
 	WorkBuddyCheckinTime *string
 	ProxyURL             *string
-	// ModelAliases and EnabledModels replace the stored routing when
-	// SetModelRouting is true. Nil aliases clear the map; nil enabled models
-	// mean the account can serve its whole catalog.
-	ModelAliases    map[string]string
+	// EnabledModels replaces the stored allowlist when SetModelRouting is
+	// true. Nil means the account can serve its whole catalog.
 	EnabledModels   []string
 	SetModelRouting bool
 }
@@ -173,12 +183,25 @@ type ImportAccount struct {
 	Priority             int
 	CreditFloor          *float64
 	PercentFloor         *float64
-	DropSystemPrompt     *bool
 	NoCooldown           *bool
+	AvailableStart       string
+	AvailableEnd         string
+	AvailableTimezone    string
+	AvailableDays        string
 	WorkBuddyAutoCheckin *bool
 	WorkBuddyCheckinTime string
 	ProxyURL             string
 	Credential           NativeCredential
+}
+
+// LiveAccountMeta is the store-side slice of /api/live: identity and capacity
+// without quota JSON, credentials, or routing tables.
+type LiveAccountMeta struct {
+	ID          string
+	Name        string
+	Provider    string
+	Enabled     bool
+	MaxInFlight int
 }
 
 type AccountView struct {
@@ -187,14 +210,24 @@ type AccountView struct {
 	Hot      bool `json:"hot"`
 	InFlight int  `json:"in_flight"`
 	// InFlightSince is RFC3339 when the pool slot went busy (0→1); empty when idle.
-	InFlightSince       string            `json:"in_flight_since,omitempty"`
-	Restarts            int               `json:"restarts"`
-	RuntimeState        string            `json:"runtime_state,omitempty"`
-	NextRestartAt       string            `json:"next_restart_at,omitempty"`
-	RestartBackoffLevel int               `json:"restart_backoff_level,omitempty"`
-	DownUntil           string            `json:"down_until,omitempty"`
-	ModelCooldowns      map[string]string `json:"model_cooldowns,omitempty"`
-	Quota               *QuotaSnapshot    `json:"quota,omitempty"`
+	InFlightSince       string `json:"in_flight_since,omitempty"`
+	Restarts            int    `json:"restarts"`
+	RuntimeState        string `json:"runtime_state,omitempty"`
+	NextRestartAt       string `json:"next_restart_at,omitempty"`
+	RestartBackoffLevel int    `json:"restart_backoff_level,omitempty"`
+	DownUntil           string `json:"down_until,omitempty"`
+	// UpstreamDownUntil / GatewayDownUntil are the split account-wide clocks.
+	// DownUntil remains the later of the two for callers that only need "is cooling".
+	UpstreamDownUntil string            `json:"upstream_down_until,omitempty"`
+	GatewayDownUntil  string            `json:"gateway_down_until,omitempty"`
+	ModelCooldowns    map[string]string `json:"model_cooldowns,omitempty"`
+	// ModelCooldownSources maps an active model id onto upstream|gateway.
+	ModelCooldownSources map[string]string `json:"model_cooldown_sources,omitempty"`
+	Quota                *QuotaSnapshot    `json:"quota,omitempty"`
+	// QuotaSupported is false only when the provider adapter proves that no
+	// quota endpoint exists. Nil means the capability is unknown, so the UI
+	// must not turn missing data into a fake zero balance.
+	QuotaSupported *bool `json:"quota_supported,omitempty"`
 	// OverageWritable is set for Kiro. False means this login cannot name a
 	// profile, so the console keeps the switch disabled. Nil means the
 	// provider has no overage switch.
@@ -211,21 +244,44 @@ type ProviderModelSetting struct {
 	ReasoningEffort string
 }
 
+// CheckinRecord is one persisted check-in claim attempt with its provider
+// request id, verified reward/time and failure reason.
 type CheckinRecord struct {
-	ID        string    `json:"id"`
-	AccountID string    `json:"account_id"`
-	Status    string    `json:"status"`
-	Message   string    `json:"message"`
-	CreatedAt time.Time `json:"created_at"`
+	ID                string    `json:"id"`
+	AccountID         string    `json:"account_id"`
+	Status            string    `json:"status"`
+	Message           string    `json:"message"`
+	CreatedAt         time.Time `json:"created_at"`
+	ProviderRequestID string    `json:"provider_request_id,omitempty"`
+	Reward            *float64  `json:"reward,omitempty"`
+	VerifiedAt        string    `json:"verified_at,omitempty"`
+	FailureReason     string    `json:"failure_reason,omitempty"`
+}
+
+// CheckinContractRecord is the write side for one claim attempt. The legacy
+// RecordCheckin signature stays compatible by wrapping this with an empty
+// contract.
+type CheckinContractRecord struct {
+	Status            string
+	Message           string
+	At                time.Time
+	ProviderRequestID string
+	Reward            *float64
+	VerifiedAt        string
+	FailureReason     string
+	Source            string
+	CanWriteClaimTime bool
 }
 
 // CooldownRow is one persisted cooldown: account-wide when Model is empty,
 // scoped to a single canonical model otherwise. ModelKind holds the
 // per-model previous failure kind (empty for the account-wide row) so the
 // backoff ladder can resume after a restart without cross-model confusion.
+// Source is upstream|gateway (see CooldownSource*).
 type CooldownRow struct {
 	AccountID    string
 	Model        string
+	Source       string
 	DownUntil    time.Time
 	BackoffLevel int
 	Kind         string

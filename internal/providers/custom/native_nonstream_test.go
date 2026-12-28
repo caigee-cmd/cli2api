@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	// Install the production Spec+Hooks seam exactly as app.New does; without
+	// it PrepareLive is a no-op and this test misses force_stream regressions.
+	_ "github.com/caigee-cmd/cli2api/internal/adapters/openaicompat"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )

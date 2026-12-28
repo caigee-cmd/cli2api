@@ -42,6 +42,22 @@ func TestCheckerTargetsLatestReleaseAndReportsSkippedVersions(t *testing.T) {
 	}
 }
 
+func TestCheckerUsesCurrentCommitForFixedVersionRefresh(t *testing.T) {
+	source := &releaseSourceStub{releases: []Release{{
+		TagName:         "v0.8.19",
+		TargetCommitish: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		PublishedAt:     "2026-12-22T04:30:00Z",
+	}}}
+	checker := NewChecker("v0.8.19", source, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "2026-12-22T04:00:00Z")
+	info, err := checker.Check(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.HasUpdate || !info.SameVersion || info.NextVersion != "v0.8.19" {
+		t.Fatalf("info = %+v", info)
+	}
+}
+
 func TestCheckerDisablesDevelopmentBuilds(t *testing.T) {
 	source := &releaseSourceStub{releases: []Release{{TagName: "v0.2.2"}}}
 	checker := NewChecker("dev", source)

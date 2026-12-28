@@ -8,13 +8,20 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
 )
 
 func TestUnixAgentClientSubmitsFixedUpdateRequest(t *testing.T) {
-	socketPath := filepath.Join(os.TempDir(), "cli2api-updater-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".sock")
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket transport is not used by the Windows updater")
+	}
+	// AF_UNIX paths have a small platform-dependent length limit. The Windows
+	// runner may provide a deeply nested temp directory, so keep this socket
+	// path relative and short on platforms that use the Unix transport.
+	socketPath := filepath.Join(".", "cli2api-updater-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".sock")
 	t.Cleanup(func() { _ = os.Remove(socketPath) })
 	listener, err := net.Listen("unix", socketPath)
 	if err != nil {
@@ -81,5 +88,15 @@ func TestHTTPAgentClientRejectsUnknownProtocol(t *testing.T) {
 	status, err := client.Status(context.Background())
 	if err == nil || status.Available {
 		t.Fatalf("status = %+v err = %v", status, err)
+	}
+}
+
+func TestHTTPAgentClientUsesSharedTransportAndRefusesRedirects(t *testing.T) {
+	client := NewHTTPAgentClient("http://host.docker.internal:3011", "")
+	if err := client.client.CheckRedirect(&http.Request{}, nil); err != http.ErrUseLastResponse {
+		t.Fatalf("CheckRedirect=%v want ErrUseLastResponse", err)
+	}
+	if client.client.Transport == nil || client.client.Timeout != 8*time.Second {
+		t.Fatalf("client transport=%T timeout=%s", client.client.Transport, client.client.Timeout)
 	}
 }

@@ -1,7 +1,6 @@
 package console
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -32,10 +31,20 @@ const (
 )
 
 func (h *Handler) HandleModelsAPI(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or HEAD only")
+		return
+	}
 	refresh := r.URL.Query().Get("refresh") == "1"
 	mode := control.CatalogModeMerge
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("view")), "regional") {
 		mode = control.CatalogModeExpand
+	}
+	// catalog=upstream|allowed selects the raw provider catalog vs the
+	// gateway-allowed view (enabled_models / key grants). Default is allowed.
+	if catalog := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("catalog"))); catalog != "" && catalog != "upstream" && catalog != "allowed" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "catalog must be upstream or allowed")
+		return
 	}
 	models, err := h.fetchDisplayModels(refresh, h.requestedAccount(r), mode)
 	if err != nil {
@@ -43,7 +52,7 @@ func (h *Handler) HandleModelsAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filtered := h.filterModels(r, models)
-	// Collapse proven/alias/cache duplicates that share provider, region and
+	// Collapse proven/cache duplicates that share provider, region and
 	// public id before pagination and aggregation folding.
 	filtered = control.DedupeModelEntries(filtered, mode == control.CatalogModeExpand)
 	data := h.decorateModels(r.Context(), filtered)
@@ -64,6 +73,11 @@ func (h *Handler) HandleModelsAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := map[string]any{"object": "list", "data": data}
+	// A pool-wide read serves existing L0 immediately and fills missing
+	// accounts in the background; tell clients so they can re-read when done.
+	if h.Control != nil && h.Control.Catalog != nil && h.Control.Catalog.Status().Refreshing {
+		body["catalog_refreshing"] = true
+	}
 	if paged {
 		total := len(data)
 		totalPages := (total + pageSize - 1) / pageSize
@@ -131,10 +145,9 @@ func (h *Handler) HandleCatalogStatus(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// HandleCatalogCoverage reports, per account, which catalog models are known,
-// which aliases point outside the account catalog, and which enabled models
-// disappeared from the latest snapshot. It is read-only and never blocks a
-// request; routing already falls back to the native id for a dangling alias.
+// HandleCatalogCoverage reports, per account, which catalog models are known
+// and which enabled models disappeared from the latest snapshot. It is
+// read-only and never blocks a request.
 func (h *Handler) HandleCatalogCoverage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
@@ -145,30 +158,8 @@ func (h *Handler) HandleCatalogCoverage(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusServiceUnavailable, "catalog_failed", err.Error())
 		return
 	}
-	report := control.BuildCoverageReport(models, h.coverageAccounts())
+	report := control.BuildCoverageReport(models, control.AccountModelAllowsFromPool(h.Pool))
 	writeJSON(w, http.StatusOK, report)
-}
-
-func (h *Handler) coverageAccounts() []control.AccountModelAllow {
-	if h == nil || h.Pool == nil {
-		return nil
-	}
-	items := h.Pool.Items()
-	out := make([]control.AccountModelAllow, 0, len(items))
-	for _, item := range items {
-		out = append(out, control.AccountModelAllow{
-			AccountID:        item.ID,
-			Provider:         item.Provider,
-			Region:           item.Region,
-			ModelsRestricted: item.ModelsRestricted,
-			EnabledModels:    item.EnabledModels,
-			Aliases:          item.ModelAliases,
-			ProvenModels:     item.ProvenModels,
-			Models:           item.Models,
-			ModelsAt:         item.ModelsAt,
-		})
-	}
-	return out
 }
 
 func (h *Handler) HandleModelSetting(w http.ResponseWriter, r *http.Request) {
@@ -186,25 +177,13 @@ func (h *Handler) HandleModelSetting(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, modelSettingResponse(setting))
 	case http.MethodPatch:
-		var input struct {
-			ContextLength   *int    `json:"context_length"`
-			MaxMode         *bool   `json:"max_mode"`
-			ReasoningEffort *string `json:"reasoning_effort"`
-		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsoleBodyBytes)).Decode(&input); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
-		setting, err := h.Control.Settings.UpdateModelSetting(r.Context(), provider, modelKey, input.ContextLength, control.ProviderModelSettingPatch{
-			MaxMode: input.MaxMode, ReasoningEffort: input.ReasoningEffort,
-		})
-		if err != nil {
-			writeOperationError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, modelSettingResponse(setting))
+		// Catalog-only: context / max_mode / reasoning_effort overlays no longer
+		// affect chat. Harnesses send levels explicitly; /v1/models still ads
+		// upstream capabilities. Reject writes so the console cannot pretend
+		// to set chat defaults.
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "model settings are catalog-only; chat uses client-sent context and reasoning")
 	default:
-		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or PATCH only")
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
 	}
 }
 

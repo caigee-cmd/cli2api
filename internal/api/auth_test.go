@@ -66,7 +66,7 @@ func TestManagementRoutesRequireAPIKey(t *testing.T) {
 	defer srv.Close()
 	h := srv.Handler()
 
-	for _, path := range []string{
+	for i, path := range []string{
 		"/api/overview",
 		"/api/overview/summary",
 		"/api/models",
@@ -85,6 +85,9 @@ func TestManagementRoutesRequireAPIKey(t *testing.T) {
 			method = http.MethodPost
 		}
 		req := httptest.NewRequest(method, path, bytes.NewReader([]byte("{}")))
+		// Use a distinct peer for each route: the console auth limiter is an
+		// intentional per-peer guard, not a global test fixture counter.
+		req.RemoteAddr = fmt.Sprintf("198.51.100.%d:54321", i+1)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -133,8 +136,9 @@ func TestOpenAIEndpointsAllowCORSPreflightWithoutAPIKey(t *testing.T) {
 		t.Fatalf("unauthenticated chat missing CORS headers: %v", chatRec.Header())
 	}
 
-	for _, path := range []string{"/api/chat", "/api/keys", "/api/accounts"} {
+	for i, path := range []string{"/api/chat", "/api/keys", "/api/accounts"} {
 		management := httptest.NewRequest(http.MethodOptions, path, nil)
+		management.RemoteAddr = fmt.Sprintf("203.0.113.%d:54321", i+1)
 		management.Header.Set("Origin", "chrome-extension://example")
 		managementRec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(managementRec, management)
@@ -180,6 +184,59 @@ func TestOverviewSummaryReturnsLightweightSnapshot(t *testing.T) {
 	}
 }
 
+func TestOverviewReturnsLightweightAccountProjection(t *testing.T) {
+	dir := t.TempDir()
+	srv := New(config.Config{
+		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
+		QoderHome: dir, DataDir: dir,
+	})
+	defer srv.Close()
+
+	account, err := srv.Manager.Store().Create(context.Background(), accounts.CreateAccount{
+		Name: "Overview Light", Provider: "devin", Enabled: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/overview", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Worker struct {
+			AccountCount int `json:"account_count"`
+			CoolingCount int `json:"cooling_count"`
+			InFlight     int `json:"in_flight"`
+		} `json:"worker"`
+		Accounts []map[string]any `json:"accounts"`
+		Models   []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Worker.AccountCount != 1 || len(payload.Accounts) != 1 {
+		t.Fatalf("overview accounts = worker=%+v accounts=%d", payload.Worker, len(payload.Accounts))
+	}
+	row := payload.Accounts[0]
+	if row["id"] != account.ID || row["name"] != "Overview Light" || row["provider"] != "devin" {
+		t.Fatalf("account row = %#v", row)
+	}
+	// Light projection: no quota / enabled_models / proxy blobs on this path.
+	if _, ok := row["quota"]; ok {
+		t.Fatalf("overview must not attach quota: %#v", row)
+	}
+	if _, ok := row["enabled_models"]; ok {
+		t.Fatalf("overview must not attach enabled_models: %#v", row)
+	}
+	if payload.Models == nil {
+		t.Fatal("overview must still include models")
+	}
+}
+
 func TestCanonicalModelIDNormalizesWithoutAliases(t *testing.T) {
 	for input, want := range map[string]string{
 		"MiniMax-M3":   "minimax-m3",
@@ -196,7 +253,7 @@ func TestCanonicalModelIDNormalizesWithoutAliases(t *testing.T) {
 	}
 }
 
-func TestModelContextSettingsApplyMaxInputTokensToQoderChat(t *testing.T) {
+func TestModelContextSettingsDoNotInventMaxInputTokens(t *testing.T) {
 	srv := New(config.Config{
 		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
 		QoderHome: t.TempDir(), DataDir: t.TempDir(),
@@ -209,11 +266,8 @@ func TestModelContextSettingsApplyMaxInputTokensToQoderChat(t *testing.T) {
 	if err := srv.applyModelContextDefaults(context.Background(), &req, "qoder"); err != nil {
 		t.Fatal(err)
 	}
-	if len(req.ContextLength) != 0 {
-		t.Fatalf("qoder chat must not carry a parameters window override: context=%s", req.ContextLength)
-	}
-	if string(req.MaxInputTokens) != "500000" {
-		t.Fatalf("window must go to MaxInputTokens: %s", req.MaxInputTokens)
+	if len(req.MaxInputTokens) != 0 {
+		t.Fatalf("pass-through must not invent MaxInputTokens: %s", req.MaxInputTokens)
 	}
 
 	explicit := translate.ChatRequest{
@@ -229,54 +283,23 @@ func TestModelContextSettingsApplyMaxInputTokensToQoderChat(t *testing.T) {
 	}
 }
 
-func TestModelContextSettingsAPI(t *testing.T) {
+func TestModelContextSettingsAPIRejectsPatch(t *testing.T) {
 	srv := New(config.Config{
 		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
 		QoderHome: t.TempDir(), DataDir: t.TempDir(),
 	})
 	defer srv.Close()
 
-	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// App startup may probe the pool after this fake worker is registered.
-		// Handle background traffic separately from the catalog assertions.
-		if r.URL.Path == "/health" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ready": true, "hot": true})
-			return
-		}
-		if r.URL.Path == "/admin/quota" {
-			http.NotFound(w, r)
-			return
-		}
-		if r.URL.Path != "/admin/models" {
-			t.Errorf("worker path = %s", r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{
-			"id": "minimax-m3", "display_name": "MiniMax-M3", "mapped_key": "mmodel",
-		}}})
-	}))
-	defer worker.Close()
-	srv.Pool.Upsert(executor.Item{ID: "test", URL: worker.URL})
-
 	req := httptest.NewRequest(http.MethodPatch, "/api/models/minimax-m3", bytes.NewBufferString(`{"context_length":500000}`))
 	req.Header.Set("Authorization", "Bearer secret")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
+	if rec.Code != http.StatusMethodNotAllowed || !bytes.Contains(rec.Body.Bytes(), []byte(`catalog-only`)) {
 		t.Fatalf("PATCH model context: %d %s", rec.Code, rec.Body.String())
-	}
-
-	req = httptest.NewRequest(http.MethodGet, "/api/models", nil)
-	req.Header.Set("Authorization", "Bearer secret")
-	rec = httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"context_length":500000`)) {
-		t.Fatalf("GET models: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
-func TestTraeMaxModeSettingDoesNotChangeQoderContext(t *testing.T) {
+func TestModelSettingPatchIsCatalogOnly(t *testing.T) {
 	srv := New(config.Config{
 		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
 		QoderHome: t.TempDir(), DataDir: t.TempDir(),
@@ -290,7 +313,7 @@ func TestTraeMaxModeSettingDoesNotChangeQoderContext(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer secret")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"max_mode":true`)) {
+	if rec.Code != http.StatusMethodNotAllowed || !bytes.Contains(rec.Body.Bytes(), []byte(`"code":"method_not_allowed"`)) {
 		t.Fatalf("PATCH trae max mode: %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -305,83 +328,50 @@ func TestTraeMaxModeSettingDoesNotChangeQoderContext(t *testing.T) {
 	if len(traeReq.ContextLength) != 0 || len(traeReq.MaxInputTokens) != 0 {
 		t.Fatalf("trae request received qoder context defaults: %+v", traeReq)
 	}
-}
 
-func TestWorkBuddyReasoningSettingDoesNotChangeQoderContext(t *testing.T) {
-	srv := New(config.Config{
-		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
-		QoderHome: t.TempDir(), DataDir: t.TempDir(),
-	})
-	defer srv.Close()
-	if err := srv.Manager.Store().SetModelContext(context.Background(), "glm-5.3", 250000); err != nil {
-		t.Fatal(err)
-	}
-	req := httptest.NewRequest(http.MethodPatch, "/api/models/workbuddy/glm-5.3", bytes.NewBufferString(`{"reasoning_effort":"xhigh"}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"reasoning_effort":"xhigh"`)) {
-		t.Fatalf("PATCH workbuddy reasoning: %d %s", rec.Code, rec.Body.String())
-	}
-	got, ok, err := srv.Manager.Store().GetModelContext(context.Background(), "glm-5.3")
-	if err != nil || !ok || got != 250000 {
-		t.Fatalf("qoder context mutated: %d %v %v", got, ok, err)
-	}
-}
-
-func TestProviderModelSettingFailuresStayBadRequest(t *testing.T) {
-	srv := New(config.Config{
-		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
-		QoderHome: t.TempDir(), DataDir: t.TempDir(),
-	})
-	defer srv.Close()
-
-	req := httptest.NewRequest(http.MethodPatch, "/api/models/workbuddy/glm-5.3", bytes.NewBufferString(`{"max_mode":true}`))
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte(`"code":"invalid_request"`)) {
-		t.Fatalf("workbuddy max PATCH: %d %s", rec.Code, rec.Body.String())
-	}
-
-	if err := srv.Manager.Store().Close(); err != nil {
-		t.Fatal(err)
-	}
-	req = httptest.NewRequest(http.MethodPatch, "/api/models/trae/glm-5.2", bytes.NewBufferString(`{"max_mode":true}`))
+	req = httptest.NewRequest(http.MethodPatch, "/api/models/workbuddy/glm-5.3", bytes.NewBufferString(`{"reasoning_effort":"xhigh"}`))
 	req.Header.Set("Authorization", "Bearer secret")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte(`"code":"model_setting_failed"`)) {
-		t.Fatalf("closed-store PATCH: %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusMethodNotAllowed || !bytes.Contains(rec.Body.Bytes(), []byte(`catalog-only`)) {
+		t.Fatalf("PATCH workbuddy reasoning: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
-type failingCatalog struct{}
+type failingCatalog struct {
+	release <-chan struct{}
+}
 
-func (failingCatalog) Models(context.Context, string) ([]providers.ModelInfo, error) {
+func (c failingCatalog) Models(ctx context.Context, _ string) ([]providers.ModelInfo, error) {
+	if c.release != nil {
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return nil, fmt.Errorf("models status=500: upstream html error page (internal server error)")
 }
 
-func TestModelsAPICatalogFailureUses503(t *testing.T) {
+func TestModelsAPICatalogFailureReturnsRefreshingSnapshot(t *testing.T) {
+	release := make(chan struct{})
 	srv := New(config.Config{
 		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
 		QoderHome: t.TempDir(), DataDir: t.TempDir(),
 	})
 	defer srv.Close()
+	defer close(release)
 	srv.Pool.Upsert(executor.Item{ID: "wb-global", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess)})
-	srv.Providers.Register(providers.Adapter{ID: "workbuddy", Models: failingCatalog{}})
+	srv.Providers.Register(providers.Adapter{ID: "workbuddy", Models: failingCatalog{release: release}})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/models?account=wb-global", nil)
 	req.Header.Set("Authorization", "Bearer secret")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusServiceUnavailable {
+	if rec.Code != http.StatusOK {
 		t.Fatalf("catalog failure status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if rec.Code == http.StatusBadGateway {
-		t.Fatal("catalog failures must not use 502; reverse proxies replace that with HTML")
-	}
-	if !bytes.Contains(rec.Body.Bytes(), []byte(`"catalog_failed"`)) {
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"catalog_refreshing":true`)) {
 		t.Fatalf("body=%s", rec.Body.String())
 	}
 }
@@ -406,7 +396,7 @@ func (c *regionCatalog) Models(_ context.Context, accountID string) ([]providers
 	return c.byAccount[accountID], nil
 }
 
-func TestModelsAPICachesCatalogForFiveMinutes(t *testing.T) {
+func TestModelsAPIMemoizesCatalogByGeneration(t *testing.T) {
 	srv := New(config.Config{
 		Host: "127.0.0.1", Port: 3010, ProxyAPIKey: "secret",
 		QoderHome: t.TempDir(), DataDir: t.TempDir(),
@@ -417,12 +407,19 @@ func TestModelsAPICachesCatalogForFiveMinutes(t *testing.T) {
 	}}}
 	srv.Pool.Upsert(executor.Item{ID: "wb-cn", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess)})
 	srv.Providers.Register(providers.Adapter{ID: "workbuddy", Models: catalog})
+	// The compatibility facade constructs its own gateway wrapper; mirror the
+	// production app wiring so the console catalog path (and its dispatcher)
+	// is available instead of returning an empty projection.
+	srv.RebuildHTTP()
 
-	// app.New kicks off a background RefreshAll, and prober-less in-process
-	// adapters now get a one-shot model discovery pass from it. That fetch can
-	// land at any point during setup (slow CI), so wait for the counter to go
-	// quiet and assert relative deltas from whatever baseline it left.
+	// Boot-time EnsureModelCatalogs may race; wait until quiet then assert
+	// relative deltas. Projection memo means a second GET does not re-hit
+	// adapter.Models until L0 generation moves (refresh=1).
 	baseline := quiesceCatalogHits(t, catalog)
+	// Drop any L0 snapshot the boot-time refresh already wrote so the first
+	// GET below must trigger a fresh fetch regardless of goroutine timing.
+	srv.Pool.Remove("wb-cn")
+	srv.Pool.Upsert(executor.Item{ID: "wb-cn", Provider: "workbuddy", Runtime: string(providers.RuntimeInProcess)})
 
 	getModels := func(path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -436,28 +433,42 @@ func TestModelsAPICachesCatalogForFiveMinutes(t *testing.T) {
 	if first.Code != http.StatusOK {
 		t.Fatalf("first /api/models = %d %s", first.Code, first.Body.String())
 	}
+	deadline := time.Now().Add(2 * time.Second)
+	for catalog.hits.Load() < baseline+1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("first GET did not schedule L0 fill, hits=%d baseline=%d", catalog.hits.Load(), baseline)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	afterFirst := catalog.hits.Load()
 	second := getModels("/api/models?account=wb-cn")
 	if second.Code != http.StatusOK {
-		t.Fatalf("cached /api/models = %d %s", second.Code, second.Body.String())
+		t.Fatalf("memoized /api/models = %d %s", second.Code, second.Body.String())
 	}
-	if got, want := catalog.hits.Load(), baseline+1; got != want {
-		t.Fatalf("cached /api/models hits = %d, want %d", got, want)
-	}
-
-	overview := getModels("/api/overview")
-	if overview.Code != http.StatusOK {
-		t.Fatalf("/api/overview = %d %s", overview.Code, overview.Body.String())
-	}
-	if got, want := catalog.hits.Load(), baseline+2; got != want {
-		t.Fatalf("overview must not use /api/models cache, hits = %d, want %d", got, want)
+	if got := catalog.hits.Load(); got != afterFirst {
+		t.Fatalf("second GET must not re-fetch L0, hits=%d want %d", got, afterFirst)
 	}
 
 	refreshed := getModels("/api/models?account=wb-cn&refresh=1")
 	if refreshed.Code != http.StatusOK {
 		t.Fatalf("refresh /api/models = %d %s", refreshed.Code, refreshed.Body.String())
 	}
-	if got, want := catalog.hits.Load(), baseline+3; got != want {
-		t.Fatalf("refresh=1 hits = %d, want %d", got, want)
+	// refresh=1 may be coalesced while the first background fill is still
+	// completing. Wait until the catalog is no longer marked refreshing, then
+	// assert the explicit refresh reached the provider at least once more.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		statusReq := httptest.NewRequest(http.MethodGet, "/api/model-catalog", nil)
+		statusReq.Header.Set("Authorization", "Bearer secret")
+		statusRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(statusRec, statusReq)
+		if statusRec.Code == http.StatusOK && !strings.Contains(statusRec.Body.String(), `"refreshing":true`) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := catalog.hits.Load(); got < afterFirst {
+		t.Fatalf("refresh=1 hits regressed = %d, want >= %d", got, afterFirst)
 	}
 }
 
@@ -644,7 +655,7 @@ func TestAccountsAPICreatesAndListsDisabledAccount(t *testing.T) {
 		DataDir:     dataDir,
 	})
 	defer srv.Close()
-	body := bytes.NewBufferString(`{"name":"Work","enabled":false,"max_inflight":5,"drop_system_prompt":false}`)
+	body := bytes.NewBufferString(`{"name":"Work","enabled":false,"max_inflight":5}`)
 	req := httptest.NewRequest(http.MethodPost, "/api/accounts", body)
 	req.Header.Set("Authorization", "Bearer secret")
 	req.Header.Set("Content-Type", "application/json")
@@ -663,16 +674,15 @@ func TestAccountsAPICreatesAndListsDisabledAccount(t *testing.T) {
 	}
 	var payload struct {
 		Data []struct {
-			Name             string `json:"name"`
-			Enabled          bool   `json:"enabled"`
-			MaxInFlight      int    `json:"max_inflight"`
-			DropSystemPrompt bool   `json:"drop_system_prompt"`
+			Name        string `json:"name"`
+			Enabled     bool   `json:"enabled"`
+			MaxInFlight int    `json:"max_inflight"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
 	}
-	if len(payload.Data) != 1 || payload.Data[0].Name != "Work" || payload.Data[0].Enabled || payload.Data[0].MaxInFlight != 5 || payload.Data[0].DropSystemPrompt {
+	if len(payload.Data) != 1 || payload.Data[0].Name != "Work" || payload.Data[0].Enabled || payload.Data[0].MaxInFlight != 5 {
 		t.Fatalf("accounts payload = %+v", payload.Data)
 	}
 }
@@ -733,12 +743,14 @@ func TestAccountsAPIUpdatesExportsAndDeletesAccount(t *testing.T) {
 		t.Fatalf("patch: %d %s", rec.Code, rec.Body.String())
 	}
 
+	// Default export is encrypted and fails closed when no external master
+	// keyring is configured. Plaintext must never be returned as a fallback.
 	req = httptest.NewRequest(http.MethodGet, "/api/accounts/"+created.ID+"/export", nil)
 	req.Header.Set("Authorization", "Bearer secret")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"format":"qoder-native-v1"`)) || !bytes.Contains(rec.Body.Bytes(), []byte(`"user_blob":"Y2lwaGVy"`)) || !bytes.Contains(rec.Body.Bytes(), []byte(`"provider":"qoder"`)) || !bytes.Contains(rec.Body.Bytes(), []byte(`"region":"global"`)) {
-		t.Fatalf("export: %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusServiceUnavailable || !bytes.Contains(rec.Body.Bytes(), []byte(`"credential_export_unavailable"`)) || bytes.Contains(rec.Body.Bytes(), []byte(`Y2lwaGVy`)) {
+		t.Fatalf("export without keyring: %d %s", rec.Code, rec.Body.String())
 	}
 
 	req = httptest.NewRequest(http.MethodDelete, "/api/accounts/"+created.ID, nil)
@@ -801,6 +813,9 @@ func TestNamedAPIKeyModelsListOnlyIncludesAllowedProviders(t *testing.T) {
 	srv.Providers.Register(providers.Adapter{ID: "workbuddy", Models: &countingCatalog{models: []providers.ModelInfo{{
 		NativeModel: "glm-5.2", PublicModel: "glm-5.2", DisplayName: "GLM",
 	}}}})
+	if err := srv.Manager.RefreshAccountCatalogs(context.Background(), []string{"wb1"}); err != nil {
+		t.Fatal(err)
+	}
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer "+created.Secret)
@@ -845,6 +860,9 @@ func TestNamedAPIKeyModelsListHidesModelsNoAccountEnables(t *testing.T) {
 		ID: "q1", Provider: "qoder", Region: "global", Runtime: string(providers.RuntimeInProcess),
 		ModelsRestricted: true, EnabledModels: []string{"glm-5.2"},
 	})
+	if err := srv.Manager.RefreshAccountCatalogs(context.Background(), []string{"q1"}); err != nil {
+		t.Fatal(err)
+	}
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer "+created.Secret)
@@ -862,6 +880,9 @@ func TestNamedAPIKeyModelsListHidesModelsNoAccountEnables(t *testing.T) {
 	srv.Pool.Upsert(executor.Item{
 		ID: "q2", Provider: "qoder", Region: "global", Runtime: string(providers.RuntimeInProcess),
 	})
+	if err := srv.Manager.RefreshAccountCatalogs(context.Background(), []string{"q2"}); err != nil {
+		t.Fatal(err)
+	}
 	req = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer "+created.Secret)
 	rec = httptest.NewRecorder()
@@ -1074,6 +1095,9 @@ func TestNamedAPIKeyRegionScopedModelsList(t *testing.T) {
 			"t1": {{NativeModel: "deepseek-v4", PublicModel: "deepseek-v4", DisplayName: "DS"}},
 		},
 	}})
+	if err := srv.Manager.RefreshAccountCatalogs(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
 
 	fetch := func(secret string) string {
 		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)

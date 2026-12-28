@@ -1,0 +1,100 @@
+name: Privacy and Backup Regression
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: Additional local Go packages for focused backup tests (space-separated)
+        type: string
+        required: false
+        default: ""
+  pull_request:
+    paths:
+      - "internal/store/**"
+      - "internal/api/**"
+      - "internal/auth/**"
+      - "internal/console/**"
+      - "internal/logs/**"
+      - "internal/server/**"
+      - "internal/gateway/**"
+      - "internal/secrets/**"
+      - "internal/update/**"
+      - "internal/updater/**"
+      - "internal/contract/**"
+      - ".github/workflows/privacy-regression.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: privacy-regression-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  privacy-and-backup:
+    name: Privacy / data isolation / backup-restore
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Encrypted credentials, isolation and backup-restore (race)
+        id: privacy
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          set -euo pipefail
+          read -r -a extra <<< "$PACKAGES"
+          for pkg in "${extra[@]}"; do
+            [[ "$pkg" == ./* ]] || { echo 'Use local package paths starting with ./' >&2; exit 1; }
+          done
+          go test -race -count=1 -run 'TestBackup|TestTwoStores|TestSecureStoreBackups' ./internal/store/... "${extra[@]}"
+
+      - name: HTTP privacy, access control and identity isolation (race)
+        id: http
+        run: go test -race -count=1 -run 'TestDefaultRequestLogsAndBackups|TestManagementRoutesEnforceConsoleKey|TestIdentitiesCannotReadEachOthers' ./internal/api
+
+      - name: Full store and secrets suites (race)
+        id: store
+        run: go test -race -count=1 ./internal/store/... ./internal/secrets/...
+
+      - name: Updater fault-injection matrix (race)
+        id: updater
+        run: go test -race -count=1 ./internal/update/... ./internal/updater/...
+
+      - name: Contract freeze
+        id: contract
+        run: go test -count=1 ./internal/contract/... ./internal/core/...
+
+      - name: Benchstat hot-path regression check (>10%, incl. -benchmem)
+        id: bench
+        run: bash ./scripts/check-benchstat.sh
+
+      - name: Privacy regression summary
+        if: always()
+        env:
+          PRIVACY: ${{ steps.privacy.outcome }}
+          HTTP: ${{ steps.http.outcome }}
+          STORE: ${{ steps.store.outcome }}
+          UPDATER: ${{ steps.updater.outcome }}
+          CONTRACT: ${{ steps.contract.outcome }}
+          BENCH: ${{ steps.bench.outcome }}
+        run: |
+          {
+            echo '## Privacy and Backup Regression'
+            echo
+            echo '| Check | Result |'
+            echo '|-------|--------|'
+            echo "| Privacy, isolation, backup-restore | ${PRIVACY:-skipped} |"
+            echo "| HTTP privacy and identity isolation | ${HTTP:-skipped} |"
+            echo "| Store and secrets | ${STORE:-skipped} |"
+            echo "| Updater fault-injection matrix | ${UPDATER:-skipped} |"
+            echo "| Contract freeze | ${CONTRACT:-skipped} |"
+            echo "| Benchstat hot-path (incl. -benchmem) | ${BENCH:-skipped} |"
+          } >> "$GITHUB_STEP_SUMMARY"

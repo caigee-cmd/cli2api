@@ -14,10 +14,12 @@ import (
 func (c *Client) chatRequest(ctx context.Context, credential Credential, req translate.ChatRequest, accountID string) (*http.Request, providers.ResolvedChat, error) {
 	model := strings.TrimSpace(req.Model)
 	caps := capsFor(model)
-	if stored := c.storedReasoning(ctx, model); stored != "" && len(req.ReasoningEffort) == 0 {
-		req.ReasoningEffort = []byte(`"` + stored + `"`)
+	if len(req.ReasoningEffort) == 0 {
+		if locked := providers.LockedReasoningDefault(caps); locked != "" {
+			req.ReasoningEffort = []byte(`"` + locked + `"`)
+		}
 	}
-	body, resolved, err := buildBody(req, caps)
+	body, resolved, err := buildBody(ctx, accountID, req, caps)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -27,7 +29,6 @@ func (c *Client) chatRequest(ctx context.Context, credential Credential, req tra
 		return nil, providers.ResolvedChat{}, err
 	}
 	setChatHeaders(httpReq.Header, credential.Bearer())
-	_ = accountID
 	return httpReq, resolved, nil
 }
 
@@ -36,30 +37,46 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
-	httpReq, resolved, err := c.chatRequest(ctx, credential, req, accountID)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
 	client.Timeout = 0
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return providers.ChatOutcome{}, err
+	authRetried := false
+	for {
+		httpReq, resolved, err := c.chatRequest(ctx, credential, req, accountID)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		if isAuthStatus(resp.StatusCode) && !authRetried && canRemint(credential) {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			fresh, remintErr := c.forceRemint(ctx, accountID, credential.Bearer())
+			if remintErr == nil {
+				credential = fresh
+				authRetried = true
+				continue
+			}
+			return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
+		}
+		if resp.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
+		}
+		resp = providers.CollectedBody(resp, c.streamIdleTimeout)
+		defer resp.Body.Close()
+		outcome, err := aggregate(resp.Body, req.Model)
+		if err != nil {
+			return providers.ChatOutcome{}, err
+		}
+		outcome.ReasoningLevel = resolved.ReasoningLevel
+		return outcome, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return providers.ChatOutcome{}, classifiedError(resp.StatusCode, body)
-	}
-	outcome, err := aggregate(resp.Body, req.Model)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	outcome.ReasoningLevel = resolved.ReasoningLevel
-	return outcome, nil
 }
 
 func (c *Client) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
@@ -67,29 +84,43 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	httpReq, resolved, err := c.chatRequest(ctx, credential, req, accountID)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	client.Timeout = 0
-	resp, err := client.Do(httpReq)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
+	authRetried := false
+	for {
+		httpReq, resolved, err := c.chatRequest(ctx, credential, req, accountID)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
+		if isAuthStatus(resp.StatusCode) && !authRetried && canRemint(credential) {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			fresh, remintErr := c.forceRemint(ctx, accountID, credential.Bearer())
+			if remintErr == nil {
+				credential = fresh
+				authRetried = true
+				continue
+			}
+			return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
+		}
+		if resp.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
+		}
+		stream, err := rewriteStream(resp.Body, req.Model)
+		if err != nil {
+			resp.Body.Close()
+			return nil, providers.ResolvedChat{}, err
+		}
+		resp.Body = &responseBody{Reader: stream.Reader, closer: resp.Body}
+		return resp, resolved, nil
 	}
-	if resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
-	}
-	stream, err := rewriteStream(resp.Body, req.Model)
-	if err != nil {
-		resp.Body.Close()
-		return nil, providers.ResolvedChat{}, err
-	}
-	resp.Body = &responseBody{Reader: stream.Reader, closer: resp.Body}
-	return resp, resolved, nil
 }

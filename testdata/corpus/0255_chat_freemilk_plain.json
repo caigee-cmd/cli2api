@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "freemilk", "live": false, "body": {"model": "freemilk-m3", "messages": [{"role": "user", "content": "hi-255"}], "stream": false}}

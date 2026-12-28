@@ -28,6 +28,14 @@ func (c *Client) refreshCredential(ctx context.Context, accountID string, cred C
 	if !cred.needsRefresh() {
 		return cred, nil
 	}
+	return c.forceRefresh(ctx, accountID, "")
+}
+
+// forceRefresh rotates tokens now, ignoring the expiry heuristic.
+// failedAccess is the bearer that got 401/403; if a peer already rotated past
+// it under the refresh lock, reuse the stored pair instead of burning the
+// refresh token again.
+func (c *Client) forceRefresh(ctx context.Context, accountID, failedAccess string) (Credential, error) {
 	unlock, err := lockRefresh(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
@@ -42,7 +50,10 @@ func (c *Client) refreshCredential(ctx context.Context, accountID string, cred C
 	if err != nil {
 		return Credential{}, err
 	}
-	if !latest.needsRefresh() {
+	if failedAccess != "" && latest.AccessToken != "" && latest.AccessToken != failedAccess {
+		return latest, nil
+	}
+	if failedAccess == "" && !latest.needsRefresh() {
 		return latest, nil
 	}
 	client, err := c.httpClient(ctx, accountID)

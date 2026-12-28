@@ -15,7 +15,7 @@ func TestWalkUpstreamDoneDoesNotRequireEOF(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 	done := make(chan error, 1)
-	go func() { done <- walkUpstream(r, func(map[string]any) error { return nil }) }()
+	go func() { done <- walkUpstreamCosy(r, func(cosyPayload) error { return nil }) }()
 	written := make(chan error, 1)
 	go func() {
 		_, err := io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"fixture\"}}]}\n\ndata: [DONE]\n\n")

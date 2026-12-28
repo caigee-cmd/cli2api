@@ -480,11 +480,9 @@ export function AccessPage() {
         <Tabs.ListContainer className="w-fit">
           <Tabs.List aria-label={t('accessTabsLabel')}>
             <Tab id="chat" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               {t('accessTabChat')}
             </Tab>
             <Tab id="raw" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               {t('accessTabApi')}
             </Tab>
           </Tabs.List>

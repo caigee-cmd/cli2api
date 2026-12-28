@@ -11,8 +11,58 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
+
+// Regression: concurrent near-expiry credential loads must share one
+// ExchangeToken round-trip so waiters do not race SaveCredentialPayload or
+// replay a rotated refresh token on the legacy fallback path.
+func TestConcurrentCredentialRefreshSingleFlights(t *testing.T) {
+	expiring := Credential{
+		AccessToken: "old-at", RefreshToken: "rt", UID: "u1",
+		MachineID: "machine", DeviceID: "1234567890123456",
+		ExpiresAt: time.Now().Unix(),
+	}
+	payload, err := expiring.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refreshCalls int32
+	client, store := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != pathExchangeCode {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		atomic.AddInt32(&refreshCalls, 1)
+		time.Sleep(25 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(map[string]any{"Result": map[string]any{
+			"Token": "device-bound-at", "TokenExpireAt": 4102444800,
+		}})
+	}))
+	store.items = map[string][]byte{"acc1": payload}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			credential, err := client.credential(context.Background(), "acc1")
+			if err != nil {
+				t.Errorf("goroutine %d: %v", slot, err)
+				return
+			}
+			if credential.AccessToken != "device-bound-at" {
+				t.Errorf("goroutine %d got stale credential %+v", slot, credential)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if got := atomic.LoadInt32(&refreshCalls); got != 1 {
+		t.Fatalf("refresh calls=%d, want 1", got)
+	}
+}
 
 func TestExchangeTokenUsesDeviceBoundRenewal(t *testing.T) {
 	client, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

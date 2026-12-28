@@ -24,7 +24,7 @@ func writeOpenAIStream(body io.ReadCloser, model string, names map[string]string
 	return &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-		Body:       io.NopCloser(pr),
+		Body:       pr,
 	}
 }
 
@@ -38,21 +38,25 @@ func writeConsumed(w io.Writer, model string, source eventSource, names map[stri
 	var credits, contextPct float64
 	sawCredits := false
 	var produced tokenCounter
-	finish := "stop"
+	// Pass-through: do not invent finish_reason "stop" when upstream omitted it.
+	finish := ""
 	err := consumeEvents(source, &streamCallbacks{
 		OnText: func(text string, thinking bool) {
 			produced.add(text)
-			field := "content"
+			delta := openAIStreamDelta{}
 			if thinking {
-				field = "reasoning_content"
-			}
-			if !thinking {
+				delta.ReasoningContent = text
+			} else {
 				text = filter.push(text)
+				if text == "" {
+					return
+				}
+				delta.Content = text
 			}
-			if text == "" {
+			if delta.Content == "" && delta.ReasoningContent == "" {
 				return
 			}
-			writeChunk(w, model, map[string]any{field: text}, nil, "")
+			writeChunk(w, model, delta, nil, "")
 		},
 		OnToolUse: func(tool toolUse) {
 			finish = "tool_calls"
@@ -63,7 +67,7 @@ func writeConsumed(w io.Writer, model string, source eventSource, names map[stri
 			arguments, _ := json.Marshal(tool.Input)
 			produced.add(tool.Name)
 			produced.add(string(arguments))
-			writeChunk(w, model, map[string]any{}, []map[string]any{toolChunk(index, tool.ID, tool.Name, string(arguments))}, "")
+			writeChunk(w, model, openAIStreamDelta{}, []openAIToolCall{toolChunk(index, tool.ID, tool.Name, string(arguments))}, "")
 			index++
 		},
 		OnComplete: func(input, output int) { inputTokens, outputTokens = input, output },
@@ -73,7 +77,7 @@ func writeConsumed(w io.Writer, model string, source eventSource, names map[stri
 		OnContextUsage: func(pct float64) { contextPct = pct },
 	})
 	if tail := filter.flush(); tail != "" && err == nil {
-		writeChunk(w, model, map[string]any{"content": tail}, nil, "")
+		writeChunk(w, model, openAIStreamDelta{Content: tail}, nil, "")
 	}
 	for _, tool := range filter.rescued(err == nil) {
 		finish = "tool_calls"
@@ -84,55 +88,99 @@ func writeConsumed(w io.Writer, model string, source eventSource, names map[stri
 			tool.ID = newToolID()
 		}
 		arguments, _ := json.Marshal(tool.Input)
-		writeChunk(w, model, map[string]any{}, []map[string]any{toolChunk(index, tool.ID, tool.Name, string(arguments))}, "")
+		writeChunk(w, model, openAIStreamDelta{}, []openAIToolCall{toolChunk(index, tool.ID, tool.Name, string(arguments))}, "")
 		index++
 	}
 	if err != nil {
-		payload, _ := json.Marshal(map[string]any{"error": map[string]any{"message": err.Error(), "type": "upstream_error"}})
+		payload, _ := json.Marshal(struct {
+			Error struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+			} `json:"error"`
+		}{Error: struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		}{Message: err.Error(), Type: "upstream_error"}})
 		fmt.Fprintf(w, "data: %s\n\n", payload)
 	}
 	usage := streamUsage(model, inputTokens, outputTokens, contextPct, produced.total(), credits, sawCredits, cache.estimate())
 	if err == nil {
 		cache.commit()
 	}
-	done := map[string]any{
-		"id": "chatcmpl-kiro", "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model,
-		"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": finish}},
+	done := openAIStreamChunk{
+		ID:      "chatcmpl-kiro",
+		Object:  "chat.completion.chunk",
+		Created: time.Now().Unix(),
+		Model:   model,
+		Choices: []openAIStreamChoice{{Index: 0, Delta: openAIStreamDelta{}, FinishReason: finish}},
 	}
 	if len(usage) > 0 {
-		done["usage"] = usage
+		done.Usage = usage
 	}
 	encoded, _ := json.Marshal(done)
 	fmt.Fprintf(w, "data: %s\n\n", encoded)
 	io.WriteString(w, "data: [DONE]\n\n")
 }
 
-func writeChunk(w io.Writer, model string, delta map[string]any, tools []map[string]any, finish string) {
+type openAIStreamChunk struct {
+	ID      string               `json:"id"`
+	Object  string               `json:"object"`
+	Created int64                `json:"created"`
+	Model   string               `json:"model"`
+	Choices []openAIStreamChoice `json:"choices"`
+	Usage   any                  `json:"usage,omitempty"`
+}
+
+type openAIStreamChoice struct {
+	Index        int               `json:"index"`
+	Delta        openAIStreamDelta `json:"delta"`
+	FinishReason string            `json:"finish_reason,omitempty"`
+}
+
+type openAIStreamDelta struct {
+	Content          string           `json:"content,omitempty"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
+}
+
+type openAIToolCall struct {
+	Index    int                `json:"index"`
+	ID       string             `json:"id"`
+	Type     string             `json:"type"`
+	Function openAIToolFunction `json:"function"`
+}
+
+type openAIToolFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+func writeChunk(w io.Writer, model string, delta openAIStreamDelta, tools []openAIToolCall, finish string) {
 	if len(tools) > 0 {
-		delta["tool_calls"] = tools
+		delta.ToolCalls = tools
 	}
-	payload := map[string]any{
-		"id": "chatcmpl-kiro", "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model,
-		"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": nil}},
+	chunk := openAIStreamChunk{
+		ID:      "chatcmpl-kiro",
+		Object:  "chat.completion.chunk",
+		Created: time.Now().Unix(),
+		Model:   model,
+		Choices: []openAIStreamChoice{{Index: 0, Delta: delta, FinishReason: finish}},
 	}
-	if finish != "" {
-		payload["choices"] = []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}}
-	}
-	encoded, err := json.Marshal(payload)
+	encoded, err := json.Marshal(chunk)
 	if err != nil {
 		return
 	}
 	fmt.Fprintf(w, "data: %s\n\n", encoded)
 }
 
-func toolChunk(index int, id, name, arguments string) map[string]any {
-	return map[string]any{
-		"index": index,
-		"id":    id,
-		"type":  "function",
-		"function": map[string]any{
-			"name":      name,
-			"arguments": arguments,
+func toolChunk(index int, id, name, arguments string) openAIToolCall {
+	return openAIToolCall{
+		Index: index,
+		ID:    id,
+		Type:  "function",
+		Function: openAIToolFunction{
+			Name:      name,
+			Arguments: arguments,
 		},
 	}
 }

@@ -309,7 +309,7 @@ func TestBuildBodyReasoningClamp(t *testing.T) {
 		Messages:        []translate.ChatMessage{{Role: "user", Content: "hi"}},
 		ReasoningEffort: json.RawMessage(`"max"`),
 	}
-	body, resolved, err := buildBody(req, caps)
+	body, resolved, err := buildBody(req, caps, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,8 +321,11 @@ func TestBuildBodyReasoningClamp(t *testing.T) {
 	if json.Unmarshal(body, &obj) != nil {
 		t.Fatal("body not json")
 	}
-	if obj["model"] != "gpt-5.5" || obj["stream"] != true || obj["instructions"] != "" || obj["store"] != false {
+	if obj["model"] != "gpt-5.5" || obj["stream"] != true || obj["store"] != false {
 		t.Fatalf("body %v", obj)
+	}
+	if _, ok := obj["instructions"]; ok {
+		t.Fatalf("pass-through must omit invented empty instructions: %v", obj)
 	}
 	if _, ok := obj["temperature"]; ok {
 		t.Fatalf("temperature forwarded: %v", obj["temperature"])
@@ -346,7 +349,7 @@ func TestBuildBodyToolCallItems(t *testing.T) {
 			{Role: "tool", ToolCallID: "call_1", Content: "done"},
 		},
 	}
-	body, _, err := buildBody(req, capsFor("gpt-5.5"))
+	body, _, err := buildBody(req, capsFor("gpt-5.5"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +379,7 @@ func TestBuildBodyDropsCodexRejectedChatFields(t *testing.T) {
 		TopP:        json.RawMessage(`0.9`),
 		Tools:       json.RawMessage(`[{"type":"function","function":{"name":"run","parameters":{"type":"object","properties":{}}}}]`),
 	}
-	body, _, err := buildBody(req, capsFor("gpt-5.5"))
+	body, _, err := buildBody(req, capsFor("gpt-5.5"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,8 +392,11 @@ func TestBuildBodyDropsCodexRejectedChatFields(t *testing.T) {
 			t.Errorf("rejected field %q forwarded", field)
 		}
 	}
-	if obj["store"] != false || obj["parallel_tool_calls"] != true {
-		t.Fatalf("store=%v parallel=%v", obj["store"], obj["parallel_tool_calls"])
+	if obj["store"] != false {
+		t.Fatalf("store=%v", obj["store"])
+	}
+	if _, ok := obj["parallel_tool_calls"]; ok {
+		t.Fatalf("omit must not invent parallel_tool_calls: %v", obj["parallel_tool_calls"])
 	}
 	input, _ := json.Marshal(obj["input"])
 	if strings.Contains(string(input), `"role":"system"`) || !strings.Contains(string(input), `"role":"developer"`) {

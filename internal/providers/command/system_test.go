@@ -3,6 +3,7 @@ package command
 import (
 	"testing"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -26,9 +27,29 @@ func chatRequestWithSystem(system string) translate.ChatRequest {
 //     or " ". Upstream answers "" / " " by injecting ~7.5K tokens of the CLI's
 //     own default agent prompt, which replaces the caller's instructions.
 func TestWireSystemKeepsBlocksAndOmitsEmpty(t *testing.T) {
+	t.Setenv("CLI2API_SHADOW_INVENT", "1")
+	policy.RefreshShadowInvent()
+	policy.ResetInvent()
+	t.Cleanup(func() {
+		t.Setenv("CLI2API_SHADOW_INVENT", "")
+		policy.RefreshShadowInvent()
+		policy.ResetInvent()
+	})
+
 	if got := wireSystem(nil); got != "" {
 		t.Fatalf("empty system must wire as \"\" (null is rejected upstream), got %#v", got)
 	}
+	found := false
+	for _, ev := range policy.RecentInvent() {
+		if ev.Provider == "command" && ev.Field == "system" && ev.Source == "protocol_required" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("empty system must LogInvent protocol_required, got %+v", policy.RecentInvent())
+	}
+	policy.ResetInvent()
 	if got := wireSystem([]string{"   "}); got != "" {
 		t.Fatalf("blank system must wire as \"\", got %#v", got)
 	}

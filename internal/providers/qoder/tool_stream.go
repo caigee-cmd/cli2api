@@ -2,213 +2,169 @@ package qoder
 
 import (
 	"encoding/json"
-	"fmt"
-	"io"
 	"strings"
 )
 
-// recoverToolTagStream rewrites a Cosy SSE body so fake-XML `<tool_call>`
-// content echoes become structured tool_calls before writeOpenAIChunks sees
-// them (hub e6e7622). Undeclared tools pass through unchanged.
-func recoverToolTagStream(src io.Reader, names ...map[string]struct{}) io.Reader {
-	var allowed map[string]struct{}
-	if len(names) > 0 {
-		allowed = names[0]
-	}
-	if len(allowed) == 0 {
-		return src
-	}
-	pr, pw := io.Pipe()
-	go func() {
-		err := rewriteToolTagFrames(pw, src, allowed)
-		_ = pw.CloseWithError(err)
-	}()
-	return pr
+// toolTagRecovery rewrites fake-XML tool_call content echoes into structured
+// tool_calls before the chunk writer sees them (hub e6e7622). This is a
+// fallback only: once the upstream has already emitted structured tool_calls
+// (with or without finish/usage), content is never held for tag recovery.
+// Undeclared tools pass through unchanged.
+//
+// It consumes and produces typed Cosy frames, so recovery runs inside the one
+// upstream walk. The previous shape walked the stream into maps, remarshalled
+// a synthetic Cosy envelope through an io.Pipe, and decoded that again.
+type toolTagRecovery struct {
+	allowed            map[string]struct{}
+	hold               strings.Builder
+	holding            bool
+	holdTail           string
+	sawStructuredTools bool
 }
 
-func rewriteToolTagFrames(w io.Writer, src io.Reader, allowed map[string]struct{}) error {
-	var hold strings.Builder
-	holding := false
-	var holdTail string
-	finished := false
-
-	emitBody := func(body map[string]any) error {
-		payload, err := json.Marshal(map[string]any{"body": body})
-		if err != nil {
-			return err
-		}
-		_, err = fmt.Fprintf(w, "data: %s\n\n", payload)
-		return err
+// cosyDelta builds the single-choice Cosy frame the recovery stage emits.
+// An empty finish string is the same as the old "finish_reason": null.
+func cosyDelta(part cosyPart, finish string, usage json.RawMessage) cosyPayload {
+	return cosyPayload{
+		Usage:   usage,
+		Choices: []cosyChoice{{FinishReason: finish, Delta: &part}},
 	}
+}
 
-	flushHold := func(finish string) error {
-		buf := hold.String() + holdTail
-		hold.Reset()
-		holdTail = ""
-		holding = false
-		if buf == "" {
-			return nil
-		}
-		if clean, tools, ok := recoverToolTagsFromContent(buf, nil, allowed); ok {
-			if clean != "" {
-				if err := emitBody(map[string]any{
-					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": clean}, "finish_reason": nil}},
-				}); err != nil {
-					return err
-				}
-			}
-			var decoded any
-			if json.Unmarshal(tools, &decoded) == nil {
-				if err := emitBody(map[string]any{
-					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"tool_calls": decoded}, "finish_reason": nil}},
-				}); err != nil {
-					return err
-				}
-			}
-			if finish == "" || finish == "stop" {
-				finish = "tool_calls"
-			}
-			if finish != "" {
-				finished = true
-				return emitBody(map[string]any{
-					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}},
-				})
-			}
-			return nil
-		}
-		return emitBody(map[string]any{
-			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": buf}, "finish_reason": emptyOrNil(finish)}},
-		})
-	}
-
-	err := walkUpstream(src, func(body map[string]any) error {
-		frame := frameFromBody(body, nil)
-		// Pass errors / usage / structured tools / reasoning through; only
-		// content is subject to tool-tag hold.
-		if frame.errText != "" && frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
-			if holding {
-				if err := flushHold(""); err != nil {
-					return err
-				}
-			}
-			return emitBody(body)
-		}
-		if len(frame.tools) > 0 {
-			if holding {
-				if err := flushHold(""); err != nil {
-					return err
-				}
-			}
-			frame.tools = repairToolCallArgumentsJSON(frame.tools)
-			var decoded any
-			_ = json.Unmarshal(frame.tools, &decoded)
-			delta := map[string]any{}
-			if frame.reasoning != "" {
-				delta["reasoning_content"] = frame.reasoning
-			}
-			if decoded != nil {
-				delta["tool_calls"] = decoded
-			}
-			out := map[string]any{
-				"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": emptyOrNil(frame.finish)}},
-			}
-			if len(frame.usage) > 0 {
-				var usage any
-				if json.Unmarshal(frame.usage, &usage) == nil {
-					out["usage"] = usage
-				}
-			}
-			if frame.finish != "" {
-				finished = true
-			}
-			return emitBody(out)
-		}
-
-		piece := holdTail + frame.content
-		holdTail = ""
-
-		if !holding {
-			tail := toolTagTailHold(piece)
-			bodyText := piece
-			if tail != "" {
-				bodyText = piece[:len(piece)-len(tail)]
-			}
-			candidate := bodyText + tail
-			if strings.Contains(strings.ToLower(candidate), toolCallOpen) || (tail != "" && strings.Contains(candidate, "<")) {
-				if toolTagCandidate(candidate) || strings.Contains(strings.ToLower(candidate), toolCallOpen) {
-					holding = true
-					hold.WriteString(bodyText)
-					holdTail = tail
-					if frame.reasoning != "" {
-						if err := emitBody(map[string]any{
-							"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"reasoning_content": frame.reasoning}, "finish_reason": nil}},
-						}); err != nil {
-							return err
-						}
-					}
-					if frame.finish != "" {
-						return flushHold(frame.finish)
-					}
-					if len(frame.usage) > 0 {
-						var usage any
-						if json.Unmarshal(frame.usage, &usage) == nil {
-							_ = emitBody(map[string]any{"usage": usage, "choices": []any{}})
-						}
-					}
-					return nil
-				}
-			}
-			holdTail = tail
-			out := map[string]any{}
-			delta := map[string]any{}
-			if bodyText != "" {
-				delta["content"] = bodyText
-			}
-			if frame.reasoning != "" {
-				delta["reasoning_content"] = frame.reasoning
-			}
-			out["choices"] = []any{map[string]any{"index": 0, "delta": delta, "finish_reason": emptyOrNil(frame.finish)}}
-			if len(frame.usage) > 0 {
-				var usage any
-				if json.Unmarshal(frame.usage, &usage) == nil {
-					out["usage"] = usage
-				}
-			}
-			if frame.finish != "" {
-				finished = true
-			}
-			if bodyText == "" && frame.reasoning == "" && frame.finish == "" && frame.usage == nil {
-				return nil
-			}
-			return emitBody(out)
-		}
-
-		hold.WriteString(piece)
-		if frame.reasoning != "" {
-			if err := emitBody(map[string]any{
-				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"reasoning_content": frame.reasoning}, "finish_reason": nil}},
-			}); err != nil {
+// step handles one upstream frame and emits zero or more frames downstream.
+func (t *toolTagRecovery) step(payload cosyPayload, emit func(cosyPayload) error) error {
+	frame := frameFromCosy(payload, nil)
+	// Pass errors / usage / structured tools / reasoning through; only
+	// content is subject to tool-tag hold, and only as a fallback.
+	if frame.errText != "" && frame.content == "" && frame.reasoning == "" && len(frame.tools) == 0 {
+		if t.holding {
+			if err := t.flushHold("", emit); err != nil {
 				return err
 			}
 		}
-		if frame.finish != "" {
-			return flushHold(frame.finish)
-		}
-		if !toolTagCandidate(hold.String()) {
-			return flushHold("")
-		}
-		return nil
-	})
-	if err != nil {
-		return err
+		return emit(payload)
 	}
-	if holding {
-		if err := flushHold(""); err != nil {
+	if len(frame.tools) > 0 {
+		t.sawStructuredTools = true
+		if t.holding {
+			// Structured tools win: abandon any tag hold as plain content.
+			buf := t.hold.String() + t.holdTail
+			t.hold.Reset()
+			t.holdTail = ""
+			t.holding = false
+			if strings.TrimSpace(buf) != "" {
+				if err := emit(cosyDelta(cosyPart{Content: buf}, "", nil)); err != nil {
+					return err
+				}
+			}
+		}
+		tools := repairToolCallArgumentsJSON(frame.tools)
+		return emit(cosyDelta(cosyPart{ReasoningContent: frame.reasoning, ToolCalls: tools}, frame.finish, frame.usage))
+	}
+
+	// Upstream already spoke structured tools: never hold later content for
+	// fake-XML recovery, and never rewrite finish/usage that Cosy sent.
+	if t.sawStructuredTools {
+		return t.passthroughContent(frame, payload, emit)
+	}
+
+	piece := t.holdTail + frame.content
+	t.holdTail = ""
+
+	if !t.holding {
+		tail := toolTagTailHold(piece)
+		bodyText := piece
+		if tail != "" {
+			bodyText = piece[:len(piece)-len(tail)]
+		}
+		candidate := bodyText + tail
+		if strings.Contains(strings.ToLower(candidate), toolCallOpen) || (tail != "" && strings.Contains(candidate, "<")) {
+			if toolTagCandidate(candidate) || strings.Contains(strings.ToLower(candidate), toolCallOpen) {
+				t.holding = true
+				t.hold.WriteString(bodyText)
+				t.holdTail = tail
+				if frame.reasoning != "" {
+					if err := emit(cosyDelta(cosyPart{ReasoningContent: frame.reasoning}, "", nil)); err != nil {
+						return err
+					}
+				}
+				if frame.finish != "" {
+					return t.flushHold(frame.finish, emit)
+				}
+				if len(frame.usage) > 0 {
+					_ = emit(cosyPayload{Usage: frame.usage})
+				}
+				return nil
+			}
+		}
+		t.holdTail = tail
+		if bodyText == "" && frame.reasoning == "" && frame.finish == "" && len(frame.usage) == 0 {
+			return nil
+		}
+		return emit(cosyDelta(cosyPart{Content: bodyText, ReasoningContent: frame.reasoning}, frame.finish, frame.usage))
+	}
+
+	t.hold.WriteString(piece)
+	if frame.reasoning != "" {
+		if err := emit(cosyDelta(cosyPart{ReasoningContent: frame.reasoning}, "", nil)); err != nil {
 			return err
 		}
 	}
-	if !finished {
-		// writeOpenAIChunks salvages missing finish; nothing else to emit.
+	if frame.finish != "" {
+		return t.flushHold(frame.finish, emit)
+	}
+	if !toolTagCandidate(t.hold.String()) {
+		return t.flushHold("", emit)
 	}
 	return nil
+}
+
+// flush releases any content still held when the upstream stream ends.
+func (t *toolTagRecovery) flush(emit func(cosyPayload) error) error {
+	if t.holding {
+		return t.flushHold("", emit)
+	}
+	// The chunk writer salvages tool_calls when tools were present and
+	// upstream never sent a finish; it does not invent finish_reason "stop".
+	return nil
+}
+
+func (t *toolTagRecovery) flushHold(finish string, emit func(cosyPayload) error) error {
+	buf := t.hold.String() + t.holdTail
+	t.hold.Reset()
+	t.holdTail = ""
+	t.holding = false
+	if buf == "" {
+		return nil
+	}
+	if clean, tools, ok := recoverToolTagsFromContent(buf, nil, t.allowed); ok {
+		if clean != "" {
+			if err := emit(cosyDelta(cosyPart{Content: clean}, "", nil)); err != nil {
+				return err
+			}
+		}
+		if json.Valid(tools) {
+			if err := emit(cosyDelta(cosyPart{ToolCalls: tools}, "", nil)); err != nil {
+				return err
+			}
+		}
+		if finish == "" || finish == "stop" {
+			finish = "tool_calls"
+		}
+		return emit(cosyDelta(cosyPart{}, finish, nil))
+	}
+	return emit(cosyDelta(cosyPart{Content: buf}, finish, nil))
+}
+
+// passthroughContent forwards a frame once upstream has spoken structured
+// tools. The original payload is preferred when the frame carries no text of
+// its own so unknown choice/usage members survive the passthrough.
+func (t *toolTagRecovery) passthroughContent(frame upstreamFrame, payload cosyPayload, emit func(cosyPayload) error) error {
+	if frame.content == "" && frame.reasoning == "" && frame.finish == "" && len(frame.usage) == 0 {
+		return nil
+	}
+	if frame.content == "" && frame.reasoning == "" {
+		return emit(payload)
+	}
+	return emit(cosyDelta(cosyPart{Content: frame.content, ReasoningContent: frame.reasoning}, frame.finish, frame.usage))
 }

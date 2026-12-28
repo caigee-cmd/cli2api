@@ -161,10 +161,10 @@ export function ChatMessageView({ message }: { message: ThreadMessage }) {
         <PageAlert status="danger" title={t('requestFailed')} description={message.error || ''} />
       ) : showSkeleton ? (
         <div className="space-y-2 pt-0.5">
-          <Skeleton className="h-3 w-28 rounded-md" />
-          <Skeleton className="h-3 w-full rounded-md" />
-          <Skeleton className="h-3 w-[86%] rounded-md" />
-          <Skeleton className="h-3 w-[68%] rounded-md" />
+          <Skeleton className="h-3 w-28 rounded-lg" />
+          <Skeleton className="h-3 w-full rounded-lg" />
+          <Skeleton className="h-3 w-[86%] rounded-lg" />
+          <Skeleton className="h-3 w-[68%] rounded-lg" />
         </div>
       ) : message.content ? (
         <div className="access-bubble access-bubble--assistant px-0.5 py-0">

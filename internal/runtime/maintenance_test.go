@@ -5,6 +5,12 @@ import (
 	"time"
 )
 
+// checkinDue is the enabled-account form of checkinDueFor used by the schedule
+// tests; production always goes through checkinDueFor with the runtime policy.
+func checkinDue(account Account, configuredTime string, now time.Time) bool {
+	return checkinDueFor(account, configuredTime, now, false)
+}
+
 func TestCheckinSchedule(t *testing.T) {
 	location := time.FixedZone("CST", 8*3600)
 	base := time.Date(2026, 9, 19, 8, 0, 0, 0, location)
@@ -37,6 +43,23 @@ func TestCheckinSchedule(t *testing.T) {
 	}
 	if !checkinDue(account, "09:00", base.Add(26*time.Hour)) {
 		t.Fatal("previous day suppressed next day")
+	}
+}
+
+func TestCheckinScheduleUsesUpstreamAlreadySyncWithoutClaimTimestamp(t *testing.T) {
+	location := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 9, 19, 22, 0, 0, 0, location)
+	account := Account{
+		ID: "account", Enabled: true, AutoCheckin: true,
+		LastCheckinStatus: "already", LastCheckinSource: "upstream",
+		LastCheckinSyncedAt: now.Add(-time.Minute).Format(time.RFC3339Nano),
+	}
+	if checkinDue(account, "09:00", now) {
+		t.Fatal("same-day upstream already status scheduled another claim")
+	}
+	account.LastCheckinSyncedAt = now.Add(-24 * time.Hour).Format(time.RFC3339Nano)
+	if !checkinDue(account, "09:00", now) {
+		t.Fatal("previous-day upstream status suppressed today's scheduled claim")
 	}
 }
 

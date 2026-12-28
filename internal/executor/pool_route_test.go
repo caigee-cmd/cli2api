@@ -5,12 +5,14 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
-	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 func TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect(t *testing.T) {
 	p := NewPool(nil, nil)
-	p.Upsert(Item{ID: "c1", Provider: "codearts", Models: []string{"GLM-5.2"}})
+	p.Upsert(Item{
+		ID: "c1", Provider: "codearts", Models: []string{"GLM-5.2"},
+		NativeModels: map[string]string{"glm-5.2": "glm5-native"},
+	})
 	p.Upsert(Item{ID: "w1", Provider: "workbuddy", Models: []string{"auto"}})
 	p.Upsert(Item{ID: "unknown", Provider: "workbuddy"})
 
@@ -21,7 +23,7 @@ func TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect(t *testing.T) {
 	if got := p.LenRoute(q); got != 3 {
 		t.Fatalf("auto candidates = %d, want 3", got)
 	}
-	if got := AccountModelID(Item{ID: "c1", Models: []string{"GLM-5.2"}}, "auto"); got != "GLM-5.2" {
+	if got := AccountModelID(Item{ID: "c1", Models: []string{"GLM-5.2"}, NativeModels: map[string]string{"glm-5.2": "glm5-native"}}, "auto"); got != "glm5-native" {
 		t.Fatalf("codearts auto rewrite = %q", got)
 	}
 	if got := AccountModelID(Item{ID: "w1", Models: []string{"auto"}}, "auto"); got != "auto" {
@@ -32,6 +34,61 @@ func TestAutoModelUsesConcreteModelWhenAccountCannotAutoSelect(t *testing.T) {
 	}
 }
 
+func TestRestrictedAutoOnlySelectsEnabledRoutableModel(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{
+		ID: "limited", Provider: "qoder",
+		Models:        []string{"disabled-first", "enabled-public", "fallback-public"},
+		NativeModels:  map[string]string{"enabled-public": "enabled-native", "fallback-public": "fallback-native"},
+		EnabledModels: []string{"enabled-public", "fallback-public"}, ModelsRestricted: true,
+	})
+	p.MarkClassified("limited", Classified{Kind: KindRateLimit, Model: "enabled-native", Cooldown: time.Hour})
+
+	item, ok := p.PickRoute(RouteQuery{PublicModel: "auto"})
+	if !ok || item.ID != "limited" {
+		t.Fatalf("restricted auto route = %+v ok=%v", item, ok)
+	}
+	if got := AccountModelID(item, "auto"); got != "fallback-native" {
+		t.Fatalf("restricted auto selected %q, want healthy enabled native model", got)
+	}
+
+	noEnabled := NewPool(nil, nil)
+	noEnabled.Upsert(Item{
+		ID: "empty-allowlist", Provider: "qoder", Models: []string{"disabled-first"},
+		ModelsRestricted: true,
+	})
+	if _, ok := noEnabled.PickRoute(RouteQuery{PublicModel: "auto"}); ok {
+		t.Fatal("restricted auto routed an account with no enabled models")
+	}
+
+	staleEnabled := NewPool(nil, nil)
+	staleEnabled.Upsert(Item{
+		ID: "stale-allowlist", Provider: "qoder", Models: []string{"disabled-first"},
+		EnabledModels: []string{"missing-model"}, ModelsRestricted: true,
+	})
+	if _, ok := staleEnabled.PickRoute(RouteQuery{PublicModel: "auto"}); ok {
+		t.Fatal("restricted auto routed an account whose enabled model is absent from its known catalog")
+	}
+}
+
+func TestRestrictedAutoUsesShortestModelCooldownWhenAllEnabledModelsAreDown(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{
+		ID: "limited", Provider: "qoder",
+		Models:        []string{"first", "second"},
+		EnabledModels: []string{"first", "second"}, ModelsRestricted: true,
+	})
+	p.MarkClassified("limited", Classified{Kind: KindRateLimit, Model: "first", Cooldown: time.Hour})
+	p.MarkClassified("limited", Classified{Kind: KindRateLimit, Model: "second", Cooldown: 30 * time.Minute})
+	item, ok := p.PickRoute(RouteQuery{PublicModel: "auto"})
+	if !ok {
+		t.Fatal("all-model cooldown hint was hidden")
+	}
+	if retry := p.RetryAfter(item, "auto"); retry <= 0 || retry > 31*time.Minute {
+		t.Fatalf("RetryAfter=%s, want earliest enabled model cooldown near 30m", retry)
+	}
+}
+
 func TestPickRouteRespectsProviderFamilyAndCooldown(t *testing.T) {
 	p := NewPool(nil, nil)
 	p.Upsert(Item{ID: "q1", URL: "http://q1", Provider: "qoder", Runtime: "child_process"})
@@ -39,8 +96,9 @@ func TestPickRouteRespectsProviderFamilyAndCooldown(t *testing.T) {
 	p.Upsert(Item{ID: "w1", Provider: "workbuddy", Runtime: "in_process"})
 	p.Upsert(Item{ID: "w2", Provider: "workbuddy", Runtime: "in_process"})
 
-	// Baseline failover stays inside one provider family.
-	p.MarkClassified("w1", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Message: "429", Failover: true})
+	// Baseline failover stays inside one provider family. Account-wide park
+	// (auth) so provider-only picks without a PublicModel still skip w1.
+	p.MarkClassified("w1", Classified{Kind: KindAuth, Cooldown: time.Hour, Message: "401", Failover: true})
 	next, ok := p.PickRoute(RouteQuery{ProviderFilter: "workbuddy"})
 	if !ok || next.ID != "w2" {
 		t.Fatalf("workbuddy failover = %+v ok=%v", next, ok)
@@ -61,64 +119,6 @@ func TestPickRouteRespectsProviderFamilyAndCooldown(t *testing.T) {
 	// Excluded accounts shrink the candidate count, not the whole pool.
 	if got := p.LenRoute(RouteQuery{ProviderFilter: "workbuddy", Excluded: map[string]struct{}{"w2": {}}}); got != 1 {
 		t.Fatalf("workbuddy candidates after exclusion = %d", got)
-	}
-}
-
-func TestAccountAliasRoutesToItsOwnModel(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "q1", Provider: "qoder", Models: []string{"kimi-k2.6"},
-		ModelAliases: map[string]string{"kimi-k3": "kimi-k2.6"},
-	})
-	p.Upsert(Item{
-		ID: "w1", Provider: "workbuddy", Models: []string{"kimi-k2.5"},
-		ModelAliases: map[string]string{"kimi-k3": "kimi-k2.5"},
-	})
-	p.Upsert(Item{ID: "plain", Provider: "qoder", Models: []string{"glm-5.2"}})
-
-	first, ok := p.PickRoute(RouteQuery{PublicModel: "kimi-k3"})
-	if !ok || (first.ID != "q1" && first.ID != "w1") {
-		t.Fatalf("alias pick = %+v ok=%v", first, ok)
-	}
-	if got := AccountModelID(first, "kimi-k3"); got == "kimi-k3" || got == "" {
-		t.Fatalf("rewrite = %q", got)
-	}
-	if NativeModelID(first, AccountModelID(first, "kimi-k3")) == "kimi-k3" {
-		t.Fatal("native id stayed on the alias")
-	}
-	if _, ok := p.PickRoute(RouteQuery{PublicModel: "kimi-k3", Excluded: map[string]struct{}{first.ID: {}}}); !ok {
-		t.Fatal("second account with the same alias was not a candidate")
-	}
-	if _, ok := p.PickRoute(RouteQuery{PublicModel: "kimi-k3", PreferAccount: "plain"}); ok {
-		t.Fatal("account without the alias was selected")
-	}
-}
-
-// The same client-facing alias can resolve to a different real model per
-// provider. A bare cross-provider route must rotate across those providers;
-// the region latch is only for a single-provider regional pool.
-func TestAccountAliasCrossProviderDoesNotLatchRegion(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "q1", Provider: "qoder", Region: "global",
-		Models:       []string{"glm-5.2-native"},
-		ModelAliases: map[string]string{"glm-5.2": "glm-5.2-native"},
-	})
-	p.Upsert(Item{
-		ID: "w1", Provider: "workbuddy", Region: "cn",
-		Models:       []string{"glm-5.2-intl"},
-		ModelAliases: map[string]string{"glm-5.2": "glm-5.2-intl"},
-	})
-	counts := map[string]int{}
-	for i := 0; i < 10; i++ {
-		item, ok := p.PickRoute(RouteQuery{PublicModel: "glm-5.2"})
-		if !ok {
-			t.Fatal("no alias route")
-		}
-		counts[item.Provider]++
-	}
-	if counts["qoder"] == 0 || counts["workbuddy"] == 0 {
-		t.Fatalf("alias route latched one provider: %v", counts)
 	}
 }
 
@@ -144,162 +144,6 @@ func TestCrossProviderRoundRobinDoesNotLatchRegion(t *testing.T) {
 	}
 }
 
-// Aliases are one-way: the key is the client-facing request name and the
-// value is the real model on this account. Mapping A to B means "a request
-// for A is served by real model B"; it does not rename A, and a request for
-// B still reaches the account's real B (or another account that really has B).
-// A dangling alias must not turn a valid native id into "model not found".
-func TestDanglingAliasFallsBackToNativeModel(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "a1", Provider: "qoder",
-		Models:           []string{"native-real"},
-		ModelsRestricted: true,
-		EnabledModels:    []string{"native-real"},
-		ModelAliases:     map[string]string{"native-real": "missing-target"},
-	})
-	item, ok := p.PickRoute(RouteQuery{PublicModel: "native-real"})
-	if !ok || item.ID != "a1" {
-		t.Fatalf("native model must stay routable when its alias target is missing: %+v ok=%v", item, ok)
-	}
-	if got := AccountModelID(item, "native-real"); got != "native-real" {
-		t.Fatalf("dangling alias rewrite = %q, want the native id", got)
-	}
-	// The alias itself still cannot invent a model the account does not have.
-	if _, ok := p.PickRoute(RouteQuery{PublicModel: "missing-target"}); ok {
-		t.Fatal("a dangling alias must not create a ghost route")
-	}
-}
-
-func TestAccountAliasDirectionIsPublicToReal(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "a1", Provider: "qoder",
-		Models:       []string{"model-a", "model-b"},
-		ModelAliases: map[string]string{"model-a": "model-b"},
-	})
-
-	item, ok := p.PickRoute(RouteQuery{PublicModel: "model-a"})
-	if !ok || item.ID != "a1" {
-		t.Fatalf("alias A pick = %+v ok=%v", item, ok)
-	}
-	if got := AccountModelID(item, "model-a"); got != "model-b" {
-		t.Fatalf("alias A rewrite = %q want model-b", got)
-	}
-
-	item, ok = p.PickRoute(RouteQuery{PublicModel: "model-b"})
-	if !ok || item.ID != "a1" {
-		t.Fatalf("real B pick = %+v ok=%v", item, ok)
-	}
-	if got := AccountModelID(item, "model-b"); got != "model-b" {
-		t.Fatalf("real B rewrite = %q want model-b (alias must not apply in reverse)", got)
-	}
-}
-
-// To expose real model A under the client-facing name B, the alias must be
-// B -> A. That is also the direction cross-provider aggregation relies on:
-// one public name, a different real model per provider.
-func TestAccountAliasCrossProviderAggregationUsesPublicToReal(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "q1", Provider: "qoder", Region: "global",
-		Models:       []string{"model-a"},
-		ModelAliases: map[string]string{"model-b": "model-a"},
-	})
-	p.Upsert(Item{
-		ID: "w1", Provider: "workbuddy", Region: "cn",
-		Models: []string{"model-b"},
-	})
-
-	counts := map[string]int{}
-	for i := 0; i < 10; i++ {
-		item, ok := p.PickRoute(RouteQuery{PublicModel: "model-b"})
-		if !ok {
-			t.Fatal("no cross-provider aggregation route")
-		}
-		counts[item.ID]++
-	}
-	if counts["q1"] == 0 || counts["w1"] == 0 {
-		t.Fatalf("public model-b did not aggregate both providers: %v", counts)
-	}
-
-	q1, _ := p.ByID("q1")
-	w1, _ := p.ByID("w1")
-	if got := AccountModelID(q1, "model-b"); got != "model-a" {
-		t.Fatalf("q1 rewrite = %q want model-a", got)
-	}
-	if got := AccountModelID(w1, "model-b"); got != "model-b" {
-		t.Fatalf("w1 rewrite = %q want model-b", got)
-	}
-}
-
-// The inverse configuration (A -> B) cannot put real A behind a request for
-// B. B only reaches accounts that really serve B; this is the footgun the
-// operator sees as "requesting B returns B, not A".
-func TestAccountAliasInverseDirectionDoesNotAggregate(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "q1", Provider: "qoder", Region: "global",
-		Models:       []string{"model-a"},
-		ModelAliases: map[string]string{"model-a": "model-b"},
-	})
-	p.Upsert(Item{
-		ID: "w1", Provider: "workbuddy", Region: "cn",
-		Models: []string{"model-b"},
-	})
-
-	counts := map[string]int{}
-	for i := 0; i < 10; i++ {
-		item, ok := p.PickRoute(RouteQuery{PublicModel: "model-b"})
-		if !ok {
-			t.Fatal("real model-b route missing")
-		}
-		counts[item.ID]++
-	}
-	if counts["q1"] != 0 || counts["w1"] != 10 {
-		t.Fatalf("inverse alias unexpectedly reached q1: %v", counts)
-	}
-}
-
-// A logical aggregation member is a public model name. Per-account aliases
-// must still rewrite it after the member is picked, so one logical model can
-// bind qoder's real model-a and workbuddy's real model-b.
-func TestAggregateMemberHonorsAccountAliasAfterPick(t *testing.T) {
-	plan := aggPlan(
-		accounts.AggregationMember{Provider: "qoder", Model: "model-b", Priority: 0},
-		accounts.AggregationMember{Provider: "workbuddy", Model: "model-b", Priority: 1},
-	)
-	loop := routeLoop{resolver: plan.resolver()}
-	q1 := Item{
-		ID: "q1", Provider: "qoder", Models: []string{"model-a"},
-		ModelAliases: map[string]string{"model-b": "model-a"},
-	}
-	w1 := Item{
-		ID: "w1", Provider: "workbuddy", Models: []string{"model-b"},
-	}
-
-	if member, ok := plan.matchMember(q1); !ok || member.Model != "model-b" {
-		t.Fatalf("q1 aggregate member = %+v ok=%v, want model-b", member, ok)
-	}
-	if member, ok := plan.matchMember(w1); !ok || member.Model != "model-b" {
-		t.Fatalf("w1 aggregate member = %+v ok=%v, want model-b", member, ok)
-	}
-
-	for _, tc := range []struct {
-		item Item
-		want string
-	}{
-		{q1, "model-a"},
-		{w1, "model-b"},
-	} {
-		req := translate.ChatRequest{Model: "logical-model-b"}
-		got := sanitizeForItem(tc.item, loop.dispatchRequest(tc.item, req))
-		if got.Model != tc.want {
-			t.Fatalf("%s aggregate model = %q want %q", tc.item.ID, got.Model, tc.want)
-		}
-	}
-}
-
 func TestRestrictedAccountOnlyServesEnabledModels(t *testing.T) {
 	p := NewPool(nil, nil)
 	p.Upsert(Item{
@@ -315,32 +159,6 @@ func TestRestrictedAccountOnlyServesEnabledModels(t *testing.T) {
 	}
 }
 
-// Unchecking an alias target in the available-model list must not take the
-// alias itself offline. A direct request for that target stays rejected.
-func TestAliasStaysRoutableWhenTargetIsUnchecked(t *testing.T) {
-	p := NewPool(nil, nil)
-	p.Upsert(Item{
-		ID: "wb", Provider: "workbuddy", Region: "global",
-		Models: []string{"deepseek-v4.1-flash-intl", "deepseek-v4.1-flash"},
-		ModelAliases: map[string]string{
-			"deepseek-v4.1-flash-intl": "deepseek-v4.1-flash",
-		},
-		EnabledModels:    []string{"deepseek-v4.1-flash-intl"},
-		ModelsRestricted: true,
-	})
-
-	got, ok := p.PickRoute(RouteQuery{PublicModel: "deepseek-v4.1-flash-intl"})
-	if !ok || got.ID != "wb" {
-		t.Fatalf("alias pick = %+v ok=%v", got, ok)
-	}
-	if rewritten := AccountModelID(got, "deepseek-v4.1-flash-intl"); rewritten != "deepseek-v4.1-flash" {
-		t.Fatalf("alias rewrite = %q", rewritten)
-	}
-	if _, ok := p.PickRoute(RouteQuery{PublicModel: "deepseek-v4.1-flash"}); ok {
-		t.Fatal("unchecked target was routed directly")
-	}
-}
-
 func TestNormalizeProviderRegionAndAllowlist(t *testing.T) {
 	if got := NormalizeProviderFamily(""); got != "qoder" {
 		t.Fatalf("empty provider = %q", got)
@@ -348,29 +166,29 @@ func TestNormalizeProviderRegionAndAllowlist(t *testing.T) {
 	if got := NormalizeRegion(""); got != "global" {
 		t.Fatalf("empty region = %q", got)
 	}
-	if !ProviderAllowed("", []string{"qoder"}) {
+	if !accounts.ProviderAllowed("", []string{"qoder"}) {
 		t.Fatal("empty account provider must match a qoder allowlist")
 	}
-	if ProviderAllowed("trae", []string{"qoder"}) {
+	if accounts.ProviderAllowed("trae", []string{"qoder"}) {
 		t.Fatal("trae must not match a qoder allowlist")
 	}
-	if !ProviderAllowed("workbuddy", nil) {
+	if !accounts.ProviderAllowed("workbuddy", nil) {
 		t.Fatal("empty allowlist must admit every family")
 	}
-	if !ProviderAllowed("Qoder", []string{"qoder"}) || !ProviderAllowed("qoder", []string{"QODER"}) {
+	if !accounts.ProviderAllowed("Qoder", []string{"qoder"}) || !accounts.ProviderAllowed("qoder", []string{"QODER"}) {
 		t.Fatal("provider allowlists must match case-insensitively")
 	}
 
 	ready := Item{ID: "a", Models: []string{"hy3"}, ProvenModels: []string{"glm-5.2"}}
-	if !ItemHasModel(ready, "glm-5.2") {
-		t.Fatal("proven models must satisfy ItemHasModel")
+	if !itemHasModel(ready, "glm-5.2") {
+		t.Fatal("proven models must satisfy itemHasModel")
 	}
-	if ItemHasModel(Item{ID: "b", Models: []string{"hy3"}}, "glm-5.2") {
-		t.Fatal("catalog without the model must fail ItemHasModel")
+	if itemHasModel(Item{ID: "b", Models: []string{"hy3"}}, "glm-5.2") {
+		t.Fatal("catalog without the model must fail itemHasModel")
 	}
 	coolingUnknown := Item{ID: "c", DownUntil: time.Now().Add(time.Hour)}
-	if ItemHasModel(coolingUnknown, "glm-5.2") {
-		t.Fatal("cooling empty catalog must fail ItemHasModel")
+	if itemHasModel(coolingUnknown, "glm-5.2") {
+		t.Fatal("cooling empty catalog must fail itemHasModel")
 	}
 	if !ItemCouldServeModel(coolingUnknown, "glm-5.2") {
 		t.Fatal("cooling empty catalog must still belong on the model route")
@@ -476,7 +294,7 @@ func TestPickRouteKeepsQoderFailoverInsideRegion(t *testing.T) {
 	p.Upsert(Item{ID: "g2", URL: "http://g2", Provider: "qoder", Region: "global", Runtime: "child_process"})
 	p.Upsert(Item{ID: "c1", URL: "http://c1", Provider: "qoder", Region: "cn", Runtime: "child_process"})
 
-	p.MarkClassified("g1", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Message: "429", Failover: true})
+	p.MarkClassified("g1", Classified{Kind: KindAuth, Cooldown: time.Hour, Message: "401", Failover: true})
 	next, ok := p.PickRoute(RouteQuery{ProviderFilter: "qoder", RegionFilter: "global"})
 	if !ok || next.ID != "g2" {
 		t.Fatalf("global failover = %+v ok=%v", next, ok)
@@ -487,7 +305,7 @@ func TestPickRouteKeepsQoderFailoverInsideRegion(t *testing.T) {
 		t.Fatalf("cn pick = %+v ok=%v", cn, ok)
 	}
 
-	p.MarkClassified("c1", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Message: "429", Failover: true})
+	p.MarkClassified("c1", Classified{Kind: KindAuth, Cooldown: time.Hour, Message: "401", Failover: true})
 	escaped, ok := p.PickRoute(RouteQuery{ProviderFilter: "qoder", RegionFilter: "cn", PreferAccount: "c1"})
 	if !ok || escaped.Region == "global" {
 		t.Fatalf("cooling CN pin escaped to %+v ok=%v", escaped, ok)
@@ -610,9 +428,10 @@ func TestPickRouteRegionScopedFailoverStaysInsideGrant(t *testing.T) {
 	p.Upsert(Item{ID: "wc2", Provider: "workbuddy", Region: "cn", Runtime: "in_process"})
 	p.Upsert(Item{ID: "wg1", Provider: "workbuddy", Region: "global", Runtime: "in_process"})
 
-	// Failover after a cn account 429 must land on the other cn account,
-	// never on the global one.
-	p.MarkClassified("wc1", Classified{Kind: KindRateLimit, Cooldown: time.Hour, Message: "429", Failover: true})
+	// Failover after a cn account park must land on the other cn account,
+	// never on the global one. Excluded already drops wc1; auth park covers
+	// PreferAccount paths that omit PublicModel.
+	p.MarkClassified("wc1", Classified{Kind: KindAuth, Cooldown: time.Hour, Message: "401", Failover: true})
 	got, ok := p.PickRoute(RouteQuery{AllowedProviders: []string{"workbuddy:cn"}, Excluded: map[string]struct{}{"wc1": {}}})
 	if !ok || got.ID != "wc2" {
 		t.Fatalf("failover inside grant = %+v ok=%v, want wc2", got, ok)

@@ -1,0 +1,1 @@
+{"protocol": "chat", "provider": "openaicompat", "live": false, "body": {"model": "openaicompat-m4", "messages": [{"role": "user", "content": "hi-417"}], "stream": false}}

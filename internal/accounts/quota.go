@@ -65,6 +65,12 @@ type QuotaSnapshot struct {
 	ResourcePackageUnit      string         `json:"resource_package_unit"`
 	ResourcePackageAvailable *bool          `json:"resource_package_available,omitempty"`
 	FetchedAt                string         `json:"fetched_at"`
+	// Confidence and HasRemaining carry the provider's quota evidence into
+	// routing. Unknown confidence must not participate in floor/exhaustion
+	// blocking; HasRemaining distinguishes an explicit upstream zero balance
+	// from an omitted remaining field.
+	Confidence   string `json:"confidence,omitempty"`
+	HasRemaining bool   `json:"has_remaining,omitempty"`
 	// Plan is the upstream subscription tier. Empty means not reported.
 	Plan string `json:"plan,omitempty"`
 	// Overage fields are the upstream overage switch. Kiro fills them.

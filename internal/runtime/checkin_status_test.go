@@ -73,7 +73,7 @@ func TestSyncCheckinStatusPublishesStatusNotClaim(t *testing.T) {
 	}
 }
 
-func TestSyncCheckinStatusPersistsUpstreamAlreadyAndAutoTime(t *testing.T) {
+func TestSyncCheckinStatusAlreadyDoesNotInventCheckinAt(t *testing.T) {
 	manager, account := newStatusManager(t, checkinStatusFunc(func(context.Context, string) (providers.CheckinResult, error) {
 		return providers.CheckinResult{Status: "already", Message: "今日已签到", EarliestCheckin: "10:00"}, nil
 	}))
@@ -84,11 +84,33 @@ func TestSyncCheckinStatusPersistsUpstreamAlreadyAndAutoTime(t *testing.T) {
 	}
 	if updated.LastCheckinStatus != "already" || updated.LastCheckinSource != "upstream" ||
 		updated.LastCheckinSyncedAt == "" || updated.CheckinAutoTime != "11:00" ||
-		updated.LastCheckinAt == "" {
+		updated.LastCheckinAt != "" {
 		t.Fatalf("synced=%+v", updated)
 	}
 	if len(mustCheckinRecords(t, manager, account.ID)) != 0 {
 		t.Fatal("status sync must not add a check-in history record")
+	}
+}
+
+func TestSyncCheckinStatusAlreadyPreservesPreviousLocalCheckinAt(t *testing.T) {
+	manager, account := newStatusManager(t, checkinStatusFunc(func(context.Context, string) (providers.CheckinResult, error) {
+		return providers.CheckinResult{Status: "already", Message: "今日已签到"}, nil
+	}))
+	previous := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
+	if err := manager.store.RecordCheckin(context.Background(), account.ID, "success", "previous local claim", previous); err != nil {
+		t.Fatal(err)
+	}
+
+	manager.SyncCheckinStatuses(context.Background())
+	updated, err := manager.store.Get(context.Background(), account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.LastCheckinStatus != "already" || updated.LastCheckinSource != "upstream" || updated.LastCheckinSyncedAt == "" {
+		t.Fatalf("status sync did not persist observation metadata: %+v", updated)
+	}
+	if want := previous.Format(time.RFC3339Nano); updated.LastCheckinAt != want {
+		t.Fatalf("status sync changed LastCheckinAt=%q, want previous local timestamp %q", updated.LastCheckinAt, want)
 	}
 }
 

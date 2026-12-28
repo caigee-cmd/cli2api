@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "qwenwork", "live": false, "body": {"model": "qwenwork-m1", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-571"}], "stream": true}}

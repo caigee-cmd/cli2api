@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "codearts", "live": false, "body": {"model": "codearts-m0", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-25"}], "stream": true}}

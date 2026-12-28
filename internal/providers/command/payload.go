@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/policy"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -61,9 +62,15 @@ type cmdTool struct {
 
 // buildGenerateRequest converts an internal chat request into the strict
 // /alpha/generate envelope. model must already be resolved to a catalog id.
-func buildGenerateRequest(req translate.ChatRequest, model string) ([]byte, error) {
+// ceiling is the model's declared context window, or 0 when the catalog has no
+// entry for it; it bounds max_tokens so an over-large client limit cannot
+// exceed what the model declares.
+func buildGenerateRequest(req translate.ChatRequest, model string, ceiling int) ([]byte, error) {
 	systemParts, messages := buildMessages(req.Messages)
 	tools := buildTools(req.Tools)
+	// Protocol scaffolding: config/memory/permissionMode/stream are always
+	// required envelope fields (not client chat params). Fill silently — do not
+	// LogInvent per request (would flood shadow invent on every generate).
 	envelope := generateRequest{
 		Config:         staticConfig(),
 		Memory:         "",
@@ -75,7 +82,7 @@ func buildGenerateRequest(req translate.ChatRequest, model string) ([]byte, erro
 			System:          wireSystem(systemParts),
 			Messages:        messages,
 			Tools:           tools,
-			MaxTokens:       parseMaxTokens(req),
+			MaxTokens:       parseMaxTokens(req, ceiling),
 			Temperature:     parseTemperature(req),
 			Stream:          true,
 			ReasoningEffort: parseReasoningEffort(req),
@@ -110,6 +117,7 @@ func wireSystem(parts []string) any {
 	if len(blocks) == 0 {
 		// params.system is required and upstream rejects null outright ("expected
 		// string, received null"). "" is what the CLI sends with no system.
+		policy.LogInvent("command", "system", "protocol_required", "")
 		return ""
 	}
 	return blocks
@@ -151,7 +159,11 @@ func buildMessages(messages []translate.ChatMessage) ([]string, []cmdMessage) {
 				out = append(out, cmdMessage{Role: "assistant", Content: parts})
 			}
 		case "tool":
-			part := toolResultPart(msg, toolNameByID)
+			// Pass-through: drop id-less tool_result rather than invent "".
+			part, ok := toolResultPart(msg, toolNameByID)
+			if !ok {
+				continue
+			}
 			if last := len(out) - 1; last >= 0 && out[last].Role == "tool" {
 				out[last].Content = append(out[last].Content, part)
 			} else {
@@ -250,18 +262,23 @@ func assistantContent(msg translate.ChatMessage, toolNameByID map[string]string)
 	return parts
 }
 
-func toolResultPart(msg translate.ChatMessage, toolNameByID map[string]string) map[string]any {
+func toolResultPart(msg translate.ChatMessage, toolNameByID map[string]string) (map[string]any, bool) {
 	callID := strings.TrimSpace(msg.ToolCallID)
-	name := toolNameByID[callID]
-	if name == "" {
-		name = "unknown"
+	if callID == "" {
+		// Pass-through: drop id-less tool_result rather than invent "".
+		return nil, false
 	}
-	return map[string]any{
+	part := map[string]any{
 		"type":       "tool-result",
 		"toolCallId": callID,
-		"toolName":   name,
 		"output":     map[string]any{"type": "text", "value": translate.ContentToString(msg.Content)},
 	}
+	// Pass-through: do not invent toolName "unknown" when the prior assistant
+	// turn never declared this call id.
+	if name := strings.TrimSpace(toolNameByID[callID]); name != "" {
+		part["toolName"] = name
+	}
+	return part, true
 }
 
 type openAIToolCall struct {
@@ -332,24 +349,16 @@ func buildTools(raw json.RawMessage) []cmdTool {
 	return out
 }
 
-func parseMaxTokens(req translate.ChatRequest) int {
-	for _, raw := range []json.RawMessage{req.MaxCompletionTokens, req.MaxTokens} {
-		if len(raw) == 0 {
-			continue
-		}
-		var n int
-		if json.Unmarshal(raw, &n) == nil && n > 0 {
-			return n
-		}
-		var s string
-		if json.Unmarshal(raw, &s) == nil {
-			var parsed int
-			if _, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &parsed); err == nil && parsed > 0 {
-				return parsed
-			}
-		}
+// parseMaxTokens resolves the wire max_tokens. /alpha/generate rejects an
+// omitted max_tokens, so DefaultMaxTokens fills that protocol gap; the declared
+// ceiling then bounds whatever the client asked for, including that default.
+func parseMaxTokens(req translate.ChatRequest, ceiling int) int {
+	limit := providers.RequestedMaxOutputTokens(req)
+	if limit <= 0 {
+		policy.LogInvent("command", "max_tokens", "protocol_required", fmt.Sprintf("%d", DefaultMaxTokens))
+		limit = DefaultMaxTokens
 	}
-	return DefaultMaxTokens
+	return providers.ClampToCeiling(limit, ceiling)
 }
 
 func parseTemperature(req translate.ChatRequest) *float64 {

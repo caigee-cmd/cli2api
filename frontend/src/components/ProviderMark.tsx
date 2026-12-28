@@ -4,7 +4,6 @@ import { CodexMark } from '@/components/CodexMark'
 import { CustomMark } from '@/components/CustomMark'
 import { DevinMark } from '@/components/DevinMark'
 import { FreeMilkMark } from '@/components/FreeMilkMark'
-import { DoubaoworkMark } from '@/components/DoubaoworkMark'
 import { KiroMark } from '@/components/KiroMark'
 import { KimiMark } from '@/components/KimiMark'
 import { MiniMaxCodeMark } from '@/components/MiniMaxCodeMark'
@@ -57,9 +56,6 @@ export function ProviderMark({ provider, size = 16, className = '' }: Props) {
   }
   if (id === 'meta' || id === 'muse') {
     return <MuseMark size={size} className={className} />
-  }
-  if (id === 'doubaowork') {
-    return <DoubaoworkMark size={size} className={className} />
   }
   if (id === 'minimaxcode') {
     return <MiniMaxCodeMark size={size} className={className} />

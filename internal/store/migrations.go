@@ -13,6 +13,9 @@ type sqliteMigration struct {
 	filename        string
 	sql             string
 	legacyChecksums []string
+	// apply overrides sql execution for migrations that must tolerate schema
+	// drift from pre-release builds. sql remains the canonical checksum input.
+	apply func(context.Context, *sql.Tx) error
 }
 
 var sqliteMigrations = []sqliteMigration{
@@ -300,6 +303,68 @@ ALTER TABLE aggregation_models ADD COLUMN document TEXT NOT NULL DEFAULT '';`},
 ALTER TABLE accounts ADD COLUMN no_cooldown INTEGER NOT NULL DEFAULT 0;`},
 	{filename: "037_api_key_secret.sql", sql: `
 ALTER TABLE api_keys ADD COLUMN secret_ciphertext TEXT NOT NULL DEFAULT '';`},
+	{filename: "038_account_cooldown_source.sql", sql: `
+CREATE TABLE account_cooldowns_v2 (
+  account_id TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'upstream',
+  down_until TEXT NOT NULL,
+  backoff_level INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT '',
+  message TEXT NOT NULL DEFAULT '',
+  model_kind TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (account_id, model, source)
+);
+INSERT INTO account_cooldowns_v2 (account_id, model, source, down_until, backoff_level, kind, message, model_kind, updated_at)
+SELECT account_id, model, 'upstream', down_until, backoff_level, kind, message, model_kind, updated_at
+FROM account_cooldowns;
+DROP TABLE account_cooldowns;
+ALTER TABLE account_cooldowns_v2 RENAME TO account_cooldowns;
+CREATE INDEX IF NOT EXISTS account_cooldowns_until ON account_cooldowns(down_until);`},
+	{filename: "039_drop_account_model_aliases.sql", sql: `
+DROP TABLE IF EXISTS account_model_aliases;`},
+	{filename: "040_account_available_window.sql", sql: `
+ALTER TABLE accounts ADD COLUMN available_start TEXT NOT NULL DEFAULT '';
+ALTER TABLE accounts ADD COLUMN available_end TEXT NOT NULL DEFAULT '';`},
+	{filename: "041_account_available_schedule.sql", sql: `
+ALTER TABLE accounts ADD COLUMN available_timezone TEXT NOT NULL DEFAULT '';
+ALTER TABLE accounts ADD COLUMN available_days TEXT NOT NULL DEFAULT '';`},
+	{filename: "042_request_logs_created_id.sql", sql: `
+CREATE INDEX IF NOT EXISTS request_logs_created_at_id ON request_logs(created_at DESC, id DESC);`},
+	{filename: "043_drop_unused_request_log_indexes.sql", sql: `
+DROP INDEX IF EXISTS request_logs_created_at;
+DROP INDEX IF EXISTS request_logs_provider;
+DROP INDEX IF EXISTS request_logs_routing;`},
+	{filename: "044_request_log_gateway_timing.sql", sql: `
+ALTER TABLE request_logs ADD COLUMN parse_ms INTEGER;
+ALTER TABLE request_logs ADD COLUMN upstream_start_ms INTEGER;`},
+	{filename: "045_request_attempt_details.sql", sql: `
+ALTER TABLE request_attempts ADD COLUMN error_code TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_attempts ADD COLUMN route_model TEXT NOT NULL DEFAULT '';`,
+		apply: ensureRequestAttemptDetailColumns},
+	{filename: "046_secret_migration_state.sql", sql: `
+CREATE TABLE IF NOT EXISTS secret_migration_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  master_key_id TEXT NOT NULL DEFAULT '',
+  completed_at TEXT NOT NULL DEFAULT ''
+);`},
+	{filename: "047_credential_payload_composite_key.sql", sql: `
+CREATE TABLE account_credential_payloads_v2 (
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  format TEXT NOT NULL,
+  payload BLOB NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (account_id, format)
+);
+INSERT OR REPLACE INTO account_credential_payloads_v2 (account_id, format, payload, updated_at)
+SELECT account_id, format, payload, updated_at
+FROM account_credential_payloads;
+DROP TABLE account_credential_payloads;
+ALTER TABLE account_credential_payloads_v2 RENAME TO account_credential_payloads;`,
+		apply: ensureCredentialPayloadCompositeKey},
+	{filename: requestLifecycleMigrationFilename, sql: requestLifecycleMigrationSQL, apply: applyRequestLifecycleMigration},
+	{filename: secretMigrationMetadataFilename, sql: secretMigrationMetadataSQL, apply: ensureSecretMigrationMetadataColumns},
 }
 
 const schemaMigrationsDDL = `
@@ -341,7 +406,11 @@ func (s *Store) applyMigration(ctx context.Context, migration sqliteMigration) e
 		return fmt.Errorf("read migration %s: %w", migration.filename, err)
 	}
 
-	if _, err := tx.ExecContext(ctx, migration.sql); err != nil {
+	if migration.apply != nil {
+		if err := migration.apply(ctx, tx); err != nil {
+			return fmt.Errorf("apply migration %s: %w", migration.filename, err)
+		}
+	} else if _, err := tx.ExecContext(ctx, migration.sql); err != nil {
 		return fmt.Errorf("apply migration %s: %w", migration.filename, err)
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (filename, checksum, applied_at) VALUES (?, ?, ?)", migration.filename, checksum, formatTime(time.Now().UTC())); err != nil {
@@ -349,6 +418,114 @@ func (s *Store) applyMigration(ctx context.Context, migration sqliteMigration) e
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit migration %s: %w", migration.filename, err)
+	}
+	return nil
+}
+
+// ensureRequestAttemptDetailColumns tolerates databases produced by pre-release
+// builds that already contain these columns without a recorded migration. Each
+// column is checked independently so a partially drifted schema converges.
+func ensureRequestAttemptDetailColumns(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(request_attempts)`)
+	if err != nil {
+		return err
+	}
+	existing := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			typ        string
+			notNull    int
+			defaultV   any
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultV, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	columns := []struct {
+		name       string
+		definition string
+	}{
+		{name: "error_code", definition: "error_code TEXT NOT NULL DEFAULT ''"},
+		{name: "route_model", definition: "route_model TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, column := range columns {
+		if existing[column.name] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE request_attempts ADD COLUMN `+column.definition); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureCredentialPayloadCompositeKey tolerates a pre-release database that
+// already has the composite (account_id, format) primary key without a
+// recorded migration row. The canonical SQL stays unchanged for checksums.
+func ensureCredentialPayloadCompositeKey(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(account_credential_payloads)`)
+	if err != nil {
+		return err
+	}
+	pk := make([]string, 0, 2)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			typ        string
+			notNull    int
+			defaultV   any
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultV, &primaryKey); err != nil {
+			rows.Close()
+			return err
+		}
+		if primaryKey > 0 {
+			pk = append(pk, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(pk) == 2 && pk[0] == "account_id" && pk[1] == "format" {
+		return nil
+	}
+	statements := []string{
+		`DROP TABLE IF EXISTS account_credential_payloads_v2`,
+		`CREATE TABLE account_credential_payloads_v2 (
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  format TEXT NOT NULL,
+  payload BLOB NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (account_id, format)
+)`,
+		`INSERT OR REPLACE INTO account_credential_payloads_v2 (account_id, format, payload, updated_at)
+SELECT account_id, format, payload, updated_at
+FROM account_credential_payloads`,
+		`DROP TABLE account_credential_payloads`,
+		`ALTER TABLE account_credential_payloads_v2 RENAME TO account_credential_payloads`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return err
+		}
 	}
 	return nil
 }

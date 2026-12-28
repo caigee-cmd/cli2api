@@ -398,6 +398,82 @@ func TestQuotaUnknownPlan(t *testing.T) {
 	}
 }
 
+func TestNormalizeFinishReasonOmitsInventedStop(t *testing.T) {
+	if got := normalizeFinishReason("stop", true); got != "tool_calls" {
+		t.Fatalf("stop+tools=%q", got)
+	}
+	if got := normalizeFinishReason("", true); got != "tool_calls" {
+		t.Fatalf("empty+tools=%q", got)
+	}
+	if got := normalizeFinishReason("length", true); got != "length" {
+		t.Fatalf("length must stay: %q", got)
+	}
+	if got := normalizeFinishReason("stop", false); got != "stop" {
+		t.Fatalf("stop without tools=%q", got)
+	}
+	// Pass-through: upstream omit must not invent finish_reason "stop".
+	if got := normalizeFinishReason("", false); got != "" {
+		t.Fatalf("must not invent finish_reason: %q", got)
+	}
+}
+
+func TestAggregateOmitsInventedFinishReason(t *testing.T) {
+	body := ndjson(
+		`{"type":"text-delta","id":"t0","text":"hi"}`,
+		`{"type":"finish","usage":{"inputTokens":1,"outputTokens":1}}`,
+	)
+	outcome, err := aggregateResponse(strings.NewReader(body), "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outcome.FinishReason != "" {
+		t.Fatalf("must not invent finish_reason: %q", outcome.FinishReason)
+	}
+	if outcome.Content != "hi" {
+		t.Fatalf("content = %q", outcome.Content)
+	}
+	if outcome.UsageSource != "upstream" || outcome.PromptTokens != 1 || outcome.CompletionTokens != 1 {
+		t.Fatalf("present usage must pass through: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+}
+
+func TestAggregateOmitsInventedUsageSource(t *testing.T) {
+	body := ndjson(
+		`{"type":"text-delta","id":"t0","text":"hi"}`,
+		`{"type":"finish","finishReason":"stop"}`,
+	)
+	outcome, err := aggregateResponse(strings.NewReader(body), "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pass-through: omit invented usage.source when finish carried no usage.
+	if outcome.UsageSource != "" || outcome.PromptTokens != 0 || outcome.CompletionTokens != 0 {
+		t.Fatalf("must not invent usage: source=%q tokens=%d/%d", outcome.UsageSource, outcome.PromptTokens, outcome.CompletionTokens)
+	}
+	if outcome.FinishReason != "stop" {
+		t.Fatalf("finish = %q", outcome.FinishReason)
+	}
+}
+
+func TestStreamOmitsInventedFinishReason(t *testing.T) {
+	body := ndjson(
+		`{"type":"text-delta","id":"t0","text":"hi"}`,
+		`{"type":"finish","usage":{"inputTokens":1,"outputTokens":1}}`,
+	)
+	srv, _, _ := generateServer(t, 0, body)
+	client, _ := newTestClient(t, srv)
+	resp, _, err := client.ChatStream(t.Context(), "acc-1", chatReq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	text := string(raw)
+	if strings.Contains(text, `"finish_reason":"stop"`) {
+		t.Fatalf("must not invent finish_reason stop:\n%s", text)
+	}
+}
+
 // TestUsagePrefersFinishStepAndFallsBackToFinish mirrors the real upstream
 // stream, which sends both finish-step (usage) and finish (totalUsage).
 func TestUsagePrefersFinishStepAndFallsBackToFinish(t *testing.T) {

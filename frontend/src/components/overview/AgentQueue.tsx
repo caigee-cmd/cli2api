@@ -830,19 +830,6 @@ export function AgentQueue({
 
   const progressOf = (j: QueueJob) =>
     j.status === 'done' || j.status === 'failed' ? 1 : j.status !== 'running' ? 0 : clamp(j.progress ?? (j.startedAt !== undefined && j.estimate ? (now - j.startedAt) / j.estimate : 0.5), 0.015, 1)
-  const describe = (p: Placed) => {
-    const j = p.job
-    const bits = [j.name, labels.kind[j.kind]]
-    if (j.status === 'queued') bits.push(`${labels.waiting} ${took(now - j.enqueuedAt)}`, labels.formatPosition((p.index ?? 0) + 1, order.length))
-    if (j.status === 'running') {
-      const halted = j.worker ? workerHalted(j.worker) : limited
-      bits.push(halted ? labels.paused : `${labels.running} ${took(now - (j.startedAt ?? now))}, ${Math.round(progressOf(j) * 100)}%`)
-    }
-    if (j.priority === 'high') bits.push(labels.high)
-    if (j.priority === 'low') bits.push(labels.low)
-    if ((j.attempt ?? 1) > 1) bits.push(labels.formatAttempt(j.attempt ?? 1, j.maxAttempts))
-    return bits.join(', ')
-  }
   const job = (p: Placed) => {
     const j = p.job
     const gone = p.shape === 'gone'
@@ -873,7 +860,6 @@ export function AgentQueue({
         data-estimate={j.status === 'running' && j.progress == null ? j.estimate : undefined}
         tabIndex={!gone && activeId === j.id ? 0 : -1}
         aria-hidden={gone || undefined}
-        aria-label={describe(p)}
         aria-haspopup="dialog"
         aria-expanded={wantOpen === j.id}
         style={{ translate: `${p.box.x}px ${p.box.y}px`, width: p.box.w, height: p.box.h, '--p': p.p ?? progressOf(j), animationDelay: `${enter}ms` } as CSSProperties}
@@ -888,21 +874,21 @@ export function AgentQueue({
         onKeyDown={(e) => onKey(e, j)}
       >
         <span className="ui-agqc__fill" aria-hidden="true" />
-        <span className="ui-agqc__job-in" aria-hidden="true">
+        <span className="ui-agqc__job-in">
           <span className="ui-agqc__job-icon" data-logo={j.icon ? '' : undefined}>
-            {j.icon ?? <KindGlyph kind={j.kind} />}
+            {j.icon ? <span aria-hidden="true">{j.icon}</span> : <span aria-hidden="true"><KindGlyph kind={j.kind} /></span>}
           </span>
           <span className="ui-agqc__job-name" dir="auto">
             {j.name}
           </span>
           {j.priority === 'high' && (
             <span className="ui-agqc__badge" data-kind="high" title={labels.high}>
-              <ArrowUp size={10} weight="bold" />
+              <ArrowUp size={10} weight="bold" aria-hidden="true" />
             </span>
           )}
           {attempt > 1 && (
             <span className="ui-agqc__badge" data-kind="retry" title={labels.formatAttempt(attempt, j.maxAttempts)}>
-              <ArrowClockwise size={10} weight="bold" />
+              <ArrowClockwise size={10} weight="bold" aria-hidden="true" />
               {attempt}
             </span>
           )}
@@ -1473,7 +1459,7 @@ const css = /* css */ `
 }
 .ui-agqc__job[data-halted] .ui-agqc__fill { opacity: 0.55; }
 .ui-agqc__job[data-halted] .ui-agqc__fill::before, .ui-agqc__job[data-halted] .ui-agqc__fill::after { opacity: 0; animation-play-state: paused; }
-.ui-agqc__job[data-halted] .ui-agqc__job-meta { color: var(--ui-agqc-muted); }
+.ui-agqc__job[data-halted] .ui-agqc__job-meta { color: var(--k-ink); }
 @keyframes ui-agqc-drop { from { opacity: 0; transform: translateY(-10px) scale(0.6); } }
 @keyframes ui-agqc-slot { from { opacity: 0; transform: translateX(-8px); } }
 @keyframes ui-agqc-grow { from { clip-path: inset(0 100% 0 0 round 6px); } }

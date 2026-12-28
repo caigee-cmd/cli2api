@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/transport"
 	"github.com/caigee-cmd/cli2api/internal/providers"
-	proxyutil "github.com/caigee-cmd/cli2api/internal/proxy"
 )
 
 // Store is the persistence surface this adapter needs. It never imports
@@ -24,10 +24,6 @@ type Store interface {
 
 type SecretReader interface {
 	GetSecret(context.Context, string) (string, bool, error)
-}
-
-type ModelSettingReader interface {
-	GetProviderModelSetting(context.Context, string, string) (accounts.ProviderModelSetting, error)
 }
 
 type catalogCache struct {
@@ -54,25 +50,28 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	transports proxyutil.TransportCache
-	nowFn      func() time.Time
+	nowFn func() time.Time
 
 	mu       sync.Mutex
 	catalogs map[string]catalogCache
 	locks    map[string]*sync.Mutex
 	logins   map[string]*loginState
+	// streamIdleTimeout bounds silence while ChatNonStream buffers a response
+	// body. Zero resolves CLI2API_STREAM_IDLE_MS at use time.
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(store Store) *Client {
 	return &Client{
 		store: store,
-		http: &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-		catalogs: map[string]catalogCache{},
-		locks:    map[string]*sync.Mutex{},
-		logins:   map[string]*loginState{},
-		nowFn:    time.Now,
+		http: providers.NewHTTPClientWithRedirect(0, func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}),
+		catalogs:          map[string]catalogCache{},
+		locks:             map[string]*sync.Mutex{},
+		logins:            map[string]*loginState{},
+		nowFn:             time.Now,
+		streamIdleTimeout: providers.ResolveStreamIdleTimeout(),
 	}
 }
 
@@ -114,15 +113,11 @@ func (c *Client) httpClient(ctx context.Context, accountID string) (*http.Client
 	if err != nil {
 		return nil, err
 	}
-	client := *c.http
-	transport, err := c.transports.Get(rawProxy)
+	client, err := transport.Default().ClientWithBase(c.http, rawProxy)
 	if err != nil {
 		return nil, err
 	}
-	if transport != nil {
-		client.Transport = transport
-	}
-	return &client, nil
+	return providers.ApplyCloudDialGuard(client), nil
 }
 
 func (c *Client) accountLock(accountID string) *sync.Mutex {
@@ -200,13 +195,19 @@ func (c *Client) credential(ctx context.Context, accountID string) (Credential, 
 }
 
 // forceRefresh is used on a 401 retry. It ignores the expiry heuristic.
-func (c *Client) forceRefresh(ctx context.Context, accountID string) (Credential, error) {
+// failedAccess is the bearer that got 401; if another caller already rotated
+// past it, reuse the stored pair instead of burning the single-use refresh
+// token again under the account lock.
+func (c *Client) forceRefresh(ctx context.Context, accountID, failedAccess string) (Credential, error) {
 	lock := c.accountLock(accountID)
 	lock.Lock()
 	defer lock.Unlock()
 	current, err := c.loadCredential(ctx, accountID)
 	if err != nil {
 		return Credential{}, err
+	}
+	if failedAccess != "" && current.AccessToken != "" && current.AccessToken != failedAccess {
+		return current, nil
 	}
 	refreshed, err := c.refreshToken(ctx, accountID, current)
 	if err != nil {
@@ -232,30 +233,22 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 	return providers.AccountHealth{Ready: true, Hot: true, UID: credential.UserID}, nil
 }
 
-func (c *Client) storedReasoning(ctx context.Context, model string) string {
-	reader, ok := c.store.(ModelSettingReader)
-	if !ok {
-		return ""
-	}
-	stored, err := reader.GetProviderModelSetting(ctx, ProviderID, accounts.CanonicalModelID(model))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(stored.ReasoningEffort)
-}
-
 func (c *Client) Adapter() providers.Adapter {
 	return providers.Adapter{
-		ID:            ProviderID,
-		Credential:    credentialCodec{},
-		Login:         c,
-		Chat:          c,
-		Models:        c,
-		Classifier:    classifier{},
-		ImportExport:  importer{},
-		Prober:        c,
-		Checkin:       c,
-		CheckinStatus: c,
+		ID:                       ProviderID,
+		Credential:               credentialCodec{},
+		Login:                    c,
+		Chat:                     c,
+		Models:                   c,
+		Classifier:               classifier{},
+		ImportExport:             importer{},
+		Prober:                   c,
+		Checkin:                  c,
+		CheckinStatus:            c,
+		UpstreamDialect:          providers.DialectAnthropicMessages,
+		NativeEntries:            []providers.NativeEntry{providers.NativeEntryMessages},
+		NativeAnthropic:          c,
+		NativeAnthropicNonStream: c,
 	}
 }
 

@@ -6,9 +6,9 @@ export type APIKeyRecord = {
   prefix: string
   providers: string[]
   enabled: boolean
-  /** 0 means unlimited. */
-  max_inflight: number
-  /** When true, /v1/models exposes only provider-neutral account aliases. */
+  /** Deprecated compatibility field; no longer enforced by the gateway. */
+  max_inflight?: number
+  /** When true, /v1/models exposes only enabled logical model-pool IDs. */
   model_aggregation: boolean
   last_used_at?: string
   created_at: string
@@ -22,7 +22,6 @@ export type APIKeyInput = {
   name: string
   providers: string[]
   enabled?: boolean
-  max_inflight: number
   model_aggregation?: boolean
 }
 

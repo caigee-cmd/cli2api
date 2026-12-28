@@ -1,5 +1,4 @@
-import { ApiError } from './client'
-import { readStoredApiKey } from '@/hooks/useApiKey'
+import { apiFetch, ApiError } from './client'
 import type { AccountQuota } from './types'
 
 // The server emits a keepalive comment every 15 seconds. A 45-second silence
@@ -17,6 +16,10 @@ export type AccountStateEvent = {
   runtime_state?: string
   ready?: boolean
   cooldown_until?: string
+  upstream_down_until?: string
+  gateway_down_until?: string
+  model_cooldowns?: Record<string, string> | null
+  model_cooldown_sources?: Record<string, string> | null
   last_error?: string
   last_kind?: string
 }
@@ -125,8 +128,6 @@ function parseFrame(frame: string): { id?: number; event?: string; data?: string
  */
 export async function openEventStream(opts: StreamOptions): Promise<void> {
   const headers: Record<string, string> = { Accept: 'text/event-stream' }
-  const key = readStoredApiKey().trim()
-  if (key) headers.Authorization = `Bearer ${key}`
   if (opts.lastSeq > 0) headers['Last-Event-ID'] = String(opts.lastSeq)
   const url = opts.lastSeq > 0 ? `/api/events?last_seq=${opts.lastSeq}` : '/api/events'
 
@@ -149,7 +150,7 @@ export async function openEventStream(opts: StreamOptions): Promise<void> {
   try {
     let res: Response
     try {
-      res = await fetch(url, { headers, signal: controller.signal, cache: 'no-store' })
+      res = await apiFetch(url, { headers, signal: controller.signal, cache: 'no-store' })
     } catch (error) {
       if (opts.signal.aborted) return
       if (connectTimedOut) throw new ApiError('event stream connection timed out', 0, 'timeout')

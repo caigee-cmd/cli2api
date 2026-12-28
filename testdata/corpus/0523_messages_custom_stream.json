@@ -1,0 +1,1 @@
+{"protocol": "messages", "provider": "custom", "live": false, "body": {"model": "custom-m3", "max_tokens": 64, "messages": [{"role": "user", "content": "hi-523"}], "stream": true}}

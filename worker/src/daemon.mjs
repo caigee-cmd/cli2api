@@ -344,7 +344,7 @@ async function prepareUpstream(reqBody) {
     model: requestedModel,
     modelConfig: catalogModel,
     system: reqBody.system,
-    maxTokens: reqBody.max_tokens || 32000,
+    maxTokens: reqBody.max_tokens,
     template,
     enableReasoning: wantsReasoning(reqBody),
     enableThinking: typeof reqBody.enable_thinking === "boolean" ? reqBody.enable_thinking : undefined,

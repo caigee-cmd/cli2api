@@ -19,10 +19,10 @@ var ErrNoLocalCredential = errors.New("no local Kimi Code credential found")
 // relocate their data directory.
 const kimiCodeHomeEnv = "KIMI_CODE_HOME"
 
-// LocalCredentialPaths lists the credential files the Kimi Code clients write,
+// localCredentialPaths lists the credential files the Kimi Code clients write,
 // most specific first: KIMI_CODE_HOME, then the default ~/.kimi-code home, then
 // the legacy kimi-cli ~/.kimi home.
-func LocalCredentialPaths() []string {
+func localCredentialPaths() []string {
 	var paths []string
 	add := func(home string) {
 		home = strings.TrimSpace(home)
@@ -48,7 +48,7 @@ func LocalCredentialPaths() []string {
 // login the user already completed with the official client.
 func LoadLocalCredential() (Credential, error) {
 	var lastErr error
-	for _, path := range LocalCredentialPaths() {
+	for _, path := range localCredentialPaths() {
 		payload, err := os.ReadFile(path)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {

@@ -96,6 +96,47 @@ func TestWorkerClientHealthModelsQuotaAndAdmin(t *testing.T) {
 	}
 }
 
+func TestWorkerClientBoundsAdminAndQuotaResponses(t *testing.T) {
+	oversized := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, strings.Repeat("x", 16))
+	}))
+	defer oversized.Close()
+
+	// Helper bound is exact: limit bytes pass, limit+1 fails.
+	if _, err := readWorkerResponse(strings.NewReader("12345678"), 8, "test"); err != nil {
+		t.Fatalf("exact limit rejected: %v", err)
+	}
+	if _, err := readWorkerResponse(strings.NewReader("123456789"), 8, "test"); err == nil {
+		t.Fatal("over-limit response must fail")
+	}
+
+	// Wiring: Admin and Quota reject responses over their configured caps.
+	big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		chunk := strings.Repeat("x", 64<<10)
+		switch r.URL.Path {
+		case "/admin/quota":
+			for written := 0; written <= maxWorkerQuotaResponseBytes; written += len(chunk) {
+				_, _ = io.WriteString(w, chunk)
+			}
+		default:
+			for written := 0; written <= maxWorkerAdminResponseBytes; written += len(chunk) {
+				_, _ = io.WriteString(w, chunk)
+			}
+		}
+	}))
+	defer big.Close()
+
+	client := WorkerClient{HTTP: big.Client()}
+	if _, err := client.Quota(context.Background(), big.URL, false); err == nil {
+		t.Fatal("oversized worker quota response must be rejected")
+	}
+	if _, _, _, err := client.Admin(context.Background(), big.URL, http.MethodPost, "/admin/login/device", "", nil); err == nil {
+		t.Fatal("oversized worker admin response must be rejected")
+	}
+}
+
 func TestWorkerClientHealthTransportAndDecode(t *testing.T) {
 	client := WorkerClient{HTTP: &http.Client{Timeout: 50 * time.Millisecond}}
 	_, status, err := client.Health(context.Background(), "http://127.0.0.1:1")

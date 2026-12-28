@@ -22,16 +22,6 @@ type Props = {
   onSaved: (policy: ProviderPolicy) => void
 }
 
-function defaultDropSystemPrompt(provider: string) {
-  const value = provider.toLowerCase()
-  return !['trae', 'kimi', 'codearts', 'minimaxcode', 'opencode', 'deveco'].includes(value)
-}
-
-function supportsDropSwitch(provider: string) {
-  const value = provider.toLowerCase()
-  return value === 'workbuddy' || value === 'trae'
-}
-
 export function ProviderSettingsModal({
   provider,
   region,
@@ -52,13 +42,6 @@ export function ProviderSettingsModal({
   )
   const [percentFloor, setPercentFloor] = useState<number>(policy.percent_floor ?? 0)
   const [proxyUrl, setProxyUrl] = useState(policy.proxy_url || '')
-  const [dropSystemPrompt, setDropSystemPrompt] = useState(
-    policy.drop_system_prompt ?? defaultDropSystemPrompt(provider),
-  )
-  const [aliases, setAliases] = useState<Array<{ alias: string; model: string }>>(
-    Object.entries(policy.model_aliases || {}).map(([alias, model]) => ({ alias, model })),
-  )
-  const [aliasDraft, setAliasDraft] = useState({ alias: '', model: '' })
   const [restrictModels, setRestrictModels] = useState(
     Boolean(policy.models_restricted) || Boolean((policy.enabled_models || []).length),
   )
@@ -66,9 +49,6 @@ export function ProviderSettingsModal({
   const { mounted: pickerMounted, outerRef: pickerOuterRef, innerRef: pickerInnerRef } = useCollapse(restrictModels)
   const [catalog, setCatalog] = useState<string[] | null>(null)
   const [catalogError, setCatalogError] = useState('')
-  const aliasGaps = catalog && catalog.length > 0
-    ? aliases.filter((item) => item.model.trim() && !catalog.includes(item.model.trim()))
-    : []
   const [checkinTime, setCheckinTime] = useState(policy.checkin_time || (provider.toLowerCase() === 'qoder' ? '11:00' : '01:00'))
   const [checkinAuto, setCheckinAuto] = useState(policy.checkin_auto !== false)
   const [saving, setSaving] = useState(false)
@@ -117,12 +97,6 @@ export function ProviderSettingsModal({
         credit_floor: creditFloorMode === 'custom' ? creditFloor : null,
         percent_floor: percentFloorMode === 'custom' ? percentFloor : null,
         proxy_url: proxyUrl.trim(),
-        drop_system_prompt: dropSystemPrompt,
-        model_aliases: Object.fromEntries(
-          aliases
-            .filter((item) => item.alias.trim() && item.model.trim())
-            .map((item) => [item.alias.trim(), item.model.trim()]),
-        ),
         enabled_models: restrictModels ? enabledModels : [],
         models_restricted: restrictModels,
         checkin_time: checkinSupported ? checkinTime : '',
@@ -276,42 +250,6 @@ export function ProviderSettingsModal({
                     </div>
                   </FormRow>
                 ) : null}
-                {supportsDropSwitch(provider) ? (
-                  <FormRow label={t('dropSystemPrompt')} hint={t(provider === 'trae' ? 'dropSystemPromptTraeHint' : 'dropSystemPromptHint')}>
-                    <CompactSwitch
-                      isSelected={dropSystemPrompt}
-                      isDisabled={saving}
-                      ariaLabel={t('dropSystemPrompt')}
-                      onChange={setDropSystemPrompt}
-                    />
-                  </FormRow>
-                ) : null}
-                <FormRow align="start" label={t('accountModelAliases')} hint={t('accountModelAliasesHint')}>
-                  <div className="space-y-2">
-                    {aliasGaps.length > 0 ? (
-                      <Alert status="warning">
-                        <Alert.Indicator />
-                        <Alert.Content>
-                          <Alert.Title>{t('modelAliasTargetMissing', { models: aliasGaps.map((item) => item.model).join(', ') })}</Alert.Title>
-                        </Alert.Content>
-                      </Alert>
-                    ) : null}
-                    {aliases.map((item) => (
-                      <div key={item.alias} className="flex items-center justify-between gap-2">
-                        <span className="mono min-w-0 truncate text-body">{item.alias} → {item.model}</span>
-                        <Button size="sm" variant="ghost" isDisabled={saving} onPress={() => setAliases((current) => current.filter((row) => row.alias !== item.alias))}>{t('modelAliasRemove')}</Button>
-                      </div>
-                    ))}
-                    <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
-                      <Input aria-label={t('modelAliasName')} value={aliasDraft.alias} onChange={(event) => setAliasDraft((current) => ({ ...current, alias: event.target.value }))} placeholder={t('modelAliasPlaceholder')} disabled={saving} />
-                      <Input aria-label={t('modelAliasTarget')} value={aliasDraft.model} onChange={(event) => setAliasDraft((current) => ({ ...current, model: event.target.value }))} placeholder={t('accountModelAliasTargetPlaceholder')} disabled={saving} />
-                      <Button size="sm" variant="secondary" isDisabled={saving || !aliasDraft.alias.trim() || !aliasDraft.model.trim()} onPress={() => {
-                        setAliases((current) => [...current.filter((row) => row.alias !== aliasDraft.alias.trim()), { alias: aliasDraft.alias.trim(), model: aliasDraft.model.trim() }])
-                        setAliasDraft({ alias: '', model: '' })
-                      }}>{t('modelAliasAdd')}</Button>
-                    </div>
-                  </div>
-                </FormRow>
                 <section className="space-y-3 pt-1">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">

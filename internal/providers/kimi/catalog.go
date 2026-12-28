@@ -20,6 +20,7 @@ func init() {
 	// line in the background while keeping ClientVersion as the fallback.
 	versionfeed.Register(versionChannel, ClientVersion, versionfeed.NPMSource{
 		Package: "@moonshot-ai/kimi-code",
+		Client:  providers.NewVersionFeedHTTPClient(),
 	})
 }
 

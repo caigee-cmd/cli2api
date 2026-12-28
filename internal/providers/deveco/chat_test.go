@@ -133,6 +133,40 @@ func TestChatNonStreamAggregates(t *testing.T) {
 	}
 }
 
+func TestChatStreamRewritesOverflowSSE(t *testing.T) {
+	h := &chatServerHarness{stream: "data: {\"error\":{\"type\":\"OverLimitRequestBody\",\"code\":\"400\",\"message\":\"当前对话达到上下文容量上限\"}}\ndata: [DONE]\n"}
+	server := h.server(t)
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	resp, _, err := client.ChatStream(context.Background(), "acct", translate.ChatRequest{Model: "GLM-5.3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "context_length_exceeded") {
+		t.Fatalf("stream body = %s", raw)
+	}
+}
+
+func TestChatNonStreamOverflowError(t *testing.T) {
+	h := &chatServerHarness{stream: "data: {\"error\":{\"type\":\"OverLimitRequestBody\",\"code\":\"400\",\"message\":\"too long\"}}\ndata: [DONE]\n"}
+	server := h.server(t)
+	defer server.Close()
+	client, _ := newTestClient(t, server)
+	_, err := client.ChatNonStream(context.Background(), "acct", translate.ChatRequest{Model: "GLM-5.3"})
+	if err == nil {
+		t.Fatal("expected overflow error")
+	}
+	perr, ok := err.(*providers.Error)
+	if !ok || perr.Code != "context_length_exceeded" {
+		t.Fatalf("error = %#v", err)
+	}
+}
+
 func TestChatStreamErrorClassified(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/sse/codeGenie/exitSessionQueue") {
