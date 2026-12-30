@@ -1,3 +1,4 @@
+import { CodeBlock, CodeBlockCopyButton, CodeBlockHeader } from '@/components/ui/CodeBlock'
 import { toast } from '@/lib/toast'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
@@ -629,11 +630,9 @@ export function LogsPage() {
         <Tabs.ListContainer className="w-fit">
           <Tabs.List>
             <Tab id="requests" className="gap-1.5">
-              <Tabs.Indicator className="transition-none" />
               <Scroll size={13} />{t('logsRequests')}
             </Tab>
             <Tab id="runtime" className="gap-1.5">
-              <Tabs.Indicator className="transition-none" />
               <TerminalWindow size={13} />{t('logsRuntime')}
             </Tab>
           </Tabs.List>
@@ -916,18 +915,12 @@ export function LogsPage() {
             ) : (
               <div className="divide-y divide-separator">
                 {runtime.map((entry) => (
-                  <div
+                  <Button
                     key={entry.id}
-                    className="grid cursor-pointer gap-2 px-5 py-3 transition-colors hover:bg-surface-secondary/55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:grid-cols-[150px_72px_minmax(0,1fr)] sm:items-start"
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => openRuntimeDetail(entry)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault()
-                        openRuntimeDetail(entry)
-                      }
-                    }}
+                    variant="ghost"
+                    fullWidth
+                    className="grid h-auto min-w-0 grid-cols-1 justify-stretch gap-2 whitespace-normal rounded-none px-5 py-3 text-left font-normal transition-colors hover:bg-surface-secondary/55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:grid-cols-[150px_72px_minmax(0,1fr)] sm:items-start"
+                    onPress={() => openRuntimeDetail(entry)}
                   >
                     <div className="mono text-caption text-muted">{formatTime(entry.time, lang)}</div>
                     <div className="flex items-center gap-2 text-xs">
@@ -938,7 +931,7 @@ export function LogsPage() {
                       {entry.account_id ? <div className="mono mb-1 text-caption text-muted">{entry.account_id}</div> : null}
                       <div className="mono break-all text-xs leading-5 text-foreground">{entry.message}</div>
                     </div>
-                  </div>
+                  </Button>
                 ))}
               </div>
             )}
@@ -997,10 +990,13 @@ export function LogsPage() {
                   ))}
                 </dl>
                 <section className="space-y-2">
-                  <div className="text-xs font-medium text-muted">{t('logsRuntimeMessage')}</div>
-                  <pre className="mono max-h-[min(38rem,60vh)] overflow-auto whitespace-pre-wrap break-words rounded-lg bg-surface-secondary px-4 py-3 text-xs leading-6 text-foreground">
+                  <CodeBlockHeader>
+                    {t('logsRuntimeMessage')}
+                    <CodeBlockCopyButton value={selectedRuntime?.message || ''} />
+                  </CodeBlockHeader>
+                  <CodeBlock className="max-h-[min(38rem,60vh)] rounded-lg bg-surface-secondary px-4 py-3">
                     {selectedRuntime?.message || '—'}
-                  </pre>
+                  </CodeBlock>
                 </section>
               </Modal.Body>
             </Modal.Dialog>

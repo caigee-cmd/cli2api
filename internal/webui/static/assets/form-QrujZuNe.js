@@ -1,0 +1,1 @@
+import{n as e}from"./shim-mfK0Rmj6.js";import{a as t}from"./label-TlUVekMh.js";var n=e(),r=({...e})=>(0,n.jsx)(t,{...e}),i=Object.assign(r,{Root:r});export{i as t};

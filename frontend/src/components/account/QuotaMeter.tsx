@@ -1,7 +1,6 @@
-import { useRef, useState } from 'react'
+import { useRef } from 'react'
 import { useFillReveal } from '@/hooks/useFillReveal'
-import { Button, Meter, Tooltip } from '@heroui/react'
-import { CaretDown, CaretUp } from '@phosphor-icons/react'
+import { Disclosure, Meter, Tooltip } from '@heroui/react'
 import type { AccountQuota, AccountQuotaWindow } from '@/api/types'
 import {
   codexPlanLabel,
@@ -134,9 +133,6 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
   const periodEndDate = quota.period_end_date || (isCodeArts
     ? windows.find(w => /^\d{4}-\d{2}-\d{2}$/.test(w.reset_at ?? ''))?.reset_at
     : undefined)
-  const [showAllWindows, setShowAllWindows] = useState(false)
-  const visibleWindows = showAllWindows ? windows : windows.slice(0, COLLAPSED_WINDOW_COUNT)
-  const hiddenWindowCount = Math.max(0, windows.length - COLLAPSED_WINDOW_COUNT)
   const plan = provider === 'codex' || provider === 'kiro' ? codexPlanLabel(quota.plan) : ''
   const ratio = quotaUsedRatio(quota)
   const tone = quotaTone(quota)
@@ -157,6 +153,17 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
     : `${usedLabel} ${used} ${unit} · ${remainingLabel} ${remaining} ${unit}${extra.length ? ` · ${extra.join(' · ')}` : ''}`
 
   if (windows.length > 0) {
+    const meters = windows.map((window, index) => (
+      <WindowMeter
+        key={window.id || String(index)}
+        window={window}
+        t={t}
+        resetAt={isCodeArts ? undefined : window.reset_at}
+        extra={index === 0 ? extra : undefined}
+        amountLine={provider === 'kiro' || provider === 'qwenwork' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
+      />
+    ))
+    const overflow = meters.slice(COLLAPSED_WINDOW_COUNT)
     return (
       <div ref={rootRef} className="account-quota-windows flex w-full min-w-0 flex-col gap-3">
         {isCodeArts && (periodEndDate || quota.expiring_soon_credits != null) && (
@@ -173,28 +180,21 @@ export function QuotaMeter({ quota, t, label, usedLabel, remainingLabel, addOnLa
             <span className="font-medium text-foreground">{plan}</span>
           </div>
         ) : null}
-        {visibleWindows.map((window, index) => (
-          <div key={window.id || String(index)} className="w-full min-w-0">
-            <WindowMeter
-              window={window}
-              t={t}
-              resetAt={isCodeArts ? undefined : window.reset_at}
-              extra={index === 0 ? extra : undefined}
-	              amountLine={provider === 'kiro' || provider === 'qwenwork' ? windowAmountLine(window, usedLabel, remainingLabel) : undefined}
-            />
-          </div>
-        ))}
-        {hiddenWindowCount > 0 ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="mx-auto -my-1 min-w-0 px-2 text-caption text-muted"
-            aria-expanded={showAllWindows}
-            onPress={() => setShowAllWindows((current) => !current)}
-          >
-            {showAllWindows ? <CaretUp size={13} /> : <CaretDown size={13} />}
-            {t(showAllWindows ? 'quotaWindowsCollapse' : 'quotaWindowsExpand', { count: hiddenWindowCount })}
-          </Button>
+        {meters.slice(0, COLLAPSED_WINDOW_COUNT)}
+        {overflow.length > 0 ? (
+          <Disclosure>
+            {({ isExpanded }) => (
+              <>
+                <Disclosure.Content>
+                  <div className="flex flex-col gap-3 pb-3">{overflow}</div>
+                </Disclosure.Content>
+                <Disclosure.Trigger className="mx-auto flex items-center gap-1 px-2 py-1 text-caption text-muted">
+                  <Disclosure.Indicator className="ms-0 size-3.5" />
+                  {t(isExpanded ? 'quotaWindowsCollapse' : 'quotaWindowsExpand', { count: overflow.length })}
+                </Disclosure.Trigger>
+              </>
+            )}
+          </Disclosure>
         ) : null}
       </div>
     )

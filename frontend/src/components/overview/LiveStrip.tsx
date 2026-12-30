@@ -1,4 +1,5 @@
 import type { LiveSnapshot } from '@/api/live'
+import { Button, Meter } from '@heroui/react'
 import { useLiveFrame, type LiveSample } from '@/hooks/useLive'
 import { LiveSparkline } from '@/components/overview/LiveSparkline'
 
@@ -28,9 +29,9 @@ export function LiveStrip({
         <span className={`mono tabular text-body font-semibold ${saturated ? 'text-warning' : 'text-foreground'}`}>
           {inFlight ?? '—'}<span className="font-normal text-muted">/{live ? capacity : '—'}</span>
         </span>
-        <span className="inline-block h-[3px] w-12 overflow-hidden rounded-[2px] bg-separator">
-          <span className={`block h-full ${saturated ? 'bg-warning' : 'bg-foreground/60'}`} style={{ width: `${Math.min(100, load * 100)}%` }} />
-        </span>
+        <Meter aria-label={t('liveConcurrency')} size="sm" className="w-12" value={load * 100} color={saturated ? 'warning' : 'accent'}>
+          <Meter.Track><Meter.Fill /></Meter.Track>
+        </Meter>
       </span>
     </>
   )
@@ -43,15 +44,15 @@ export function LiveStrip({
         <span className="status-dot" data-state={inFlight == null ? '' : saturated ? 'warn' : inFlight > 0 ? 'ok' : ''} />
       </span>
       {onConcurrencyClick ? (
-        <button
-          type="button"
+        <Button
+          variant="ghost"
+          className="inline-flex h-auto min-h-0 flex-col items-start gap-1 rounded-lg px-0 text-left text-caption text-muted outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus sm:flex-row sm:items-center sm:gap-2"
           data-testid="live-strip-concurrency"
-          onClick={onConcurrencyClick}
-          className="inline-flex flex-col gap-1 rounded-lg text-left outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-focus sm:flex-row sm:items-center sm:gap-2"
+          onPress={onConcurrencyClick}
           aria-label={t('inflightExpandFromConcurrency')}
         >
           {concurrencyInner}
-        </button>
+        </Button>
       ) : (
         <span className="inline-flex flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
           {concurrencyInner}
@@ -104,9 +105,9 @@ export function AccountInFlight({
     <div className="flex items-center gap-1.5" title={saturated ? saturatedLabel : label} data-testid="account-inflight">
       <span className="text-caption text-muted sm:hidden">{label}</span>
       <span className={`mono text-caption tabular ${saturated ? 'text-warning' : 'text-muted'}`}>{inFlight}/{max}</span>
-      <span className="inline-block h-[2px] w-10 overflow-hidden rounded-[1px] bg-separator">
-        <span className={`block h-full ${saturated ? 'bg-warning' : 'bg-foreground/50'}`} style={{ width: `${Math.min(100, max > 0 ? (inFlight / max) * 100 : 0)}%` }} />
-      </span>
+      <Meter aria-label={label} size="sm" className="w-10" maxValue={max} value={inFlight} color={saturated ? 'warning' : 'accent'}>
+        <Meter.Track className="h-0.5"><Meter.Fill /></Meter.Track>
+      </Meter>
     </div>
   )
 }

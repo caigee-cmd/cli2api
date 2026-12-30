@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { Navigate, useLocation, useNavigate } from 'react-router-dom'
-import { Button, Card, InputGroup, Label, TextField, Toolbar, Tooltip } from '@heroui/react'
+import { Button, Card, Form, InputGroup, Label, TextField, Toolbar, Tooltip } from '@heroui/react'
 import { ArrowRight, Eye, EyeSlash, Globe, Moon, Sun } from '@phosphor-icons/react'
 import { BrandMark } from '@/components/BrandMark'
 import { InflightLiveCard } from '@/components/overview/InflightLiveCard'
@@ -64,19 +64,15 @@ export function LoginPage() {
             </div>
             <Toolbar isAttached>
               <Tooltip>
-                <Tooltip.Trigger>
-                  <Button isIconOnly size="sm" variant="ghost" onPress={() => setLang(lang === 'zh' ? 'en' : 'zh')} aria-label={lang === 'zh' ? 'English' : '中文'}>
-                    <Globe size={15} />
-                  </Button>
-                </Tooltip.Trigger>
+                <Button isIconOnly size="sm" variant="ghost" onPress={() => setLang(lang === 'zh' ? 'en' : 'zh')} aria-label={lang === 'zh' ? 'English' : '中文'}>
+                  <Globe size={15} />
+                </Button>
                 <Tooltip.Content>{lang === 'zh' ? 'English' : '中文'}</Tooltip.Content>
               </Tooltip>
               <Tooltip>
-                <Tooltip.Trigger>
-                  <Button isIconOnly size="sm" variant="ghost" onPress={toggleTheme} aria-label={theme === 'dark' ? 'Light mode' : 'Dark mode'}>
-                    {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
-                  </Button>
-                </Tooltip.Trigger>
+                <Button isIconOnly size="sm" variant="ghost" onPress={toggleTheme} aria-label={theme === 'dark' ? 'Light mode' : 'Dark mode'}>
+                  {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+                </Button>
                 <Tooltip.Content>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</Tooltip.Content>
               </Tooltip>
             </Toolbar>
@@ -94,7 +90,7 @@ export function LoginPage() {
 
         <section className="flex items-center px-5 py-10 sm:px-8 lg:px-8 xl:px-10">
           <Card data-gsap-reveal variant="transparent" className="w-full bg-transparent p-0 shadow-none">
-            <form onSubmit={(event) => void onSubmit(event)}>
+            <Form onSubmit={(event) => void onSubmit(event)}>
               <Card.Header className="px-2 py-6 sm:px-4">
                 <div className="flex min-w-0 items-center gap-3">
                   <BrandMark size={28} loading={busy} />
@@ -139,7 +135,7 @@ export function LoginPage() {
                   {!busy ? <ArrowRight size={17} /> : null}
                 </Button>
               </Card.Content>
-            </form>
+            </Form>
           </Card>
         </section>
       </main>

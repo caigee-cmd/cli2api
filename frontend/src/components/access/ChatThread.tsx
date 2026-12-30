@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { Button, ScrollShadow } from '@heroui/react'
 import { ChatCircleDots } from '@phosphor-icons/react'
 import { EmptyPanel } from '@/components/ui/EmptyPanel'
 import { useI18n } from '@/hooks/useI18n'
@@ -15,17 +16,20 @@ export function ChatThread({
   onLoadDemo?: () => void
 }) {
   const { t } = useI18n()
-  const bottomRef = useRef<HTMLDivElement>(null)
+  const viewport = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ block: 'end' })
+    const el = viewport.current
+    if (el) el.scrollTop = el.scrollHeight
   }, [messages, busy])
 
   const empty = !messages.length
 
   return (
-    <div
-      className={`access-thread min-h-0 flex-1 overflow-y-auto px-4 sm:px-6 ${
+    <ScrollShadow
+      ref={viewport}
+      size={12}
+      className={`access-thread min-h-0 flex-1 overscroll-contain px-4 sm:px-6 ${
         empty ? 'py-5 sm:py-6' : 'pb-2 pt-4 sm:pb-2.5 sm:pt-5'
       }`}
       aria-live="polite"
@@ -39,13 +43,14 @@ export function ChatThread({
           hint={t('chatTryEmptyHint')}
           action={
             onLoadDemo ? (
-              <button
-                type="button"
-                className="inline-flex h-8 items-center rounded-[10px] px-2.5 text-caption font-medium text-muted transition-colors hover:bg-[var(--sidebar-hover)] hover:text-foreground"
-                onClick={onLoadDemo}
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-8 rounded-[10px] px-2.5 text-caption font-medium text-muted transition-colors hover:bg-[var(--sidebar-hover)] hover:text-foreground"
+                onPress={onLoadDemo}
               >
                 {t('chatDemoLoad')}
-              </button>
+              </Button>
             ) : undefined
           }
         />
@@ -56,7 +61,6 @@ export function ChatThread({
           ))}
         </div>
       )}
-      <div ref={bottomRef} />
-    </div>
+    </ScrollShadow>
   )
 }

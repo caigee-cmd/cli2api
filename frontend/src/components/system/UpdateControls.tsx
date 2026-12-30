@@ -1,4 +1,4 @@
-import { Button } from '@heroui/react'
+import { Alert, Button } from '@heroui/react'
 import { ArrowCircleUp } from '@phosphor-icons/react'
 import type { SystemUpdateController } from '@/hooks/useSystemUpdate'
 import { useI18n } from '@/hooks/useI18n'
@@ -7,6 +7,7 @@ import { useI18n } from '@/hooks/useI18n'
 export function UpdateControls({ update }: { update: SystemUpdateController }) {
   const { t } = useI18n()
   const { info, submitting, reloadIn, elapsed, readyToApply, busy, justUpdated, targetVersion, newerThanPrepared, updateStateText, canPrepare, canApply, canCancel, primaryLabel, statusHint, prepareUpdate, confirmUpdate, cancelPreparedUpdate } = update
+  const updateError = info?.update?.error || info?.agent?.error
   return (
     <>
         <div className="grid overflow-hidden rounded-lg bg-surface-secondary sm:grid-cols-[1fr_auto_1fr]">
@@ -37,12 +38,15 @@ export function UpdateControls({ update }: { update: SystemUpdateController }) {
         {!info?.agent?.available && !busy ? <p className="mt-3 text-right text-caption text-muted">{t('updateUnavailableHint')}</p> : null}
         {info?.agent?.available && !info.agent.staged_update && !busy ? <p className="mt-3 text-right text-caption text-muted">{t('updateLegacyOneShotHint')}</p> : null}
         {readyToApply || busy || reloadIn != null || justUpdated ? (
-          <div className={`mt-4 rounded-lg border px-3 py-3 ${readyToApply || justUpdated ? 'border-separator bg-surface-secondary' : 'border-separator bg-surface-secondary'}`} role="status" aria-live="polite">
-            {updateStateText ? <p className="text-caption font-medium text-foreground">{updateStateText}{targetVersion ? ` · ${targetVersion}` : ''}{elapsed ? ` · ${t('updateElapsed', { seconds: elapsed })}` : ''}</p> : null}
-            <p className="mt-1 text-caption leading-5 text-muted">{statusHint}</p>
-            {newerThanPrepared ? <p className="mt-1 text-caption leading-5 text-warning">{t('updateNewerReleaseHint', { latest: info?.next_version || '' })}</p> : null}
-            {info?.update?.error || info?.agent?.error ? <p className="mt-1 text-caption leading-5 text-danger">{info?.update?.error || info?.agent?.error}</p> : null}
-          </div>
+          <Alert className="mt-4" role="status" aria-live="polite" status={updateError ? 'danger' : newerThanPrepared ? 'warning' : justUpdated ? 'success' : 'default'}>
+            <Alert.Indicator />
+            <Alert.Content>
+              {updateStateText ? <Alert.Title>{updateStateText}{targetVersion ? ` · ${targetVersion}` : ''}{elapsed ? ` · ${t('updateElapsed', { seconds: elapsed })}` : ''}</Alert.Title> : null}
+              <Alert.Description>{statusHint}</Alert.Description>
+              {newerThanPrepared && <Alert.Description>{t('updateNewerReleaseHint', { latest: info?.next_version || '' })}</Alert.Description>}
+              {updateError && <Alert.Description>{updateError}</Alert.Description>}
+            </Alert.Content>
+          </Alert>
         ) : null}
     </>
   )

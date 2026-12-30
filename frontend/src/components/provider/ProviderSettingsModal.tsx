@@ -5,7 +5,6 @@ import { ProviderMark } from '@/components/ProviderMark'
 import { FormRow } from '@/components/ui/FormRow'
 import { CompactSwitch } from '@/components/ui/CompactSwitch'
 import { ModelPicker } from '@/components/account/ModelPicker'
-import { useCollapse } from '@/hooks/useCollapse'
 import { fetchProviderCatalog, updateProviderPolicy, type ProviderPolicy } from '@/api/providerSettings'
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
@@ -63,7 +62,6 @@ export function ProviderSettingsModal({
     Boolean(policy.models_restricted) || Boolean((policy.enabled_models || []).length),
   )
   const [enabledModels, setEnabledModels] = useState<string[]>(policy.enabled_models || [])
-  const { mounted: pickerMounted, outerRef: pickerOuterRef, innerRef: pickerInnerRef } = useCollapse(restrictModels)
   const [catalog, setCatalog] = useState<string[] | null>(null)
   const [catalogError, setCatalogError] = useState('')
   const aliasGaps = catalog && catalog.length > 0
@@ -320,19 +318,15 @@ export function ProviderSettingsModal({
                     </div>
                     <CompactSwitch isSelected={restrictModels} isDisabled={saving} ariaLabel={t('restrictModels')} label={restrictModels ? t('restrictModels') : t('allModels')} onChange={setRestrictModels} />
                   </div>
-                  {pickerMounted ? (
-                    <div ref={pickerOuterRef}>
-                      <div ref={pickerInnerRef}>
-                        <ModelPicker
-                          catalog={catalog}
-                          selected={enabledModels}
-                          onChange={setEnabledModels}
-                          isDisabled={saving}
-                          t={t}
-                        />
-                      </div>
-                    </div>
-                  ) : null}
+                  {restrictModels && (
+                    <ModelPicker
+                      catalog={catalog}
+                      selected={enabledModels}
+                      onChange={setEnabledModels}
+                      isDisabled={saving}
+                      t={t}
+                    />
+                  )}
                 </section>
               </Form>
             </Modal.Body>

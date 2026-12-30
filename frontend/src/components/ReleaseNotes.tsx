@@ -1,4 +1,6 @@
 import { useMemo } from 'react'
+import { Link } from '@heroui/react'
+import { CodeBlock } from '@/components/ui/CodeBlock'
 import { parseInline, parseMarkdown, type InlineNode } from '@/lib/releaseNotes'
 
 function InlineText({ text }: { text: string }) {
@@ -17,7 +19,7 @@ function InlineNodeView({ node }: { node: InlineNode }) {
   if (node.type === 'strong') return <strong>{node.value}</strong>
   if (node.type === 'em') return <em>{node.value}</em>
   if (node.type === 'link') {
-    return <a href={node.href} target="_blank" rel="noreferrer">{node.value}</a>
+    return <Link href={node.href} target="_blank" rel="noreferrer">{node.value}</Link>
   }
   return node.value
 }
@@ -44,7 +46,7 @@ export function ReleaseNotes({ markdown, emptyLabel }: { markdown: string; empty
           )
         }
         if (block.type === 'code') {
-          return <pre key={`c-${index}`}><code>{block.text}</code></pre>
+          return <CodeBlock key={`c-${index}`}>{block.text}</CodeBlock>
         }
         if (block.type === 'quote') {
           return <blockquote key={`q-${index}`}><InlineText text={block.text} /></blockquote>

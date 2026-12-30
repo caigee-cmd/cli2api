@@ -243,10 +243,11 @@ export function UsageCostPanel({ apiKeyFilter = '' }: { apiKeyFilter?: string })
                         <Table.Cell><span className="mono text-xs">{formatCompact(model.total_tokens)}</span></Table.Cell>
                         <Table.Cell>
                           {multiProvider ? (
-                            <button
-                              type="button"
+                            <Button
+                              size="sm"
+                              variant="ghost"
                               className="text-xs font-medium text-accent hover:underline"
-                              onClick={() => setProviderBreakdown({
+                              onPress={() => setProviderBreakdown({
                                 modelLabel: model.label || model.id,
                                 rows: providers.map((provider) => ({
                                   provider: provider.provider,
@@ -257,7 +258,7 @@ export function UsageCostPanel({ apiKeyFilter = '' }: { apiKeyFilter?: string })
                               })}
                             >
                               {t('usageProviderCreditsView', { n: providers.length })}
-                            </button>
+                            </Button>
                           ) : (
                             <span className="mono text-xs font-semibold">{formatCredits(providers[0]?.credits ?? model.credits)}</span>
                           )}

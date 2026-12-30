@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { NavLink } from 'react-router-dom'
-import { Drawer, Button, Chip, Separator, Tooltip } from '@heroui/react'
+import { Button, Card, Chip, Drawer, Separator, Tooltip } from '@heroui/react'
 import { ArrowsSplit, ChartBar, Cube, Gauge, GearSix, Key, Lightning, Scroll, SidebarSimple, UsersThree, X } from '@phosphor-icons/react'
 import { SidebarUpdateItem } from '@/components/layout/SidebarUpdateItem'
 import { BrandMark } from '@/components/BrandMark'
@@ -101,7 +101,7 @@ function Brand({ compact = false }: { compact?: boolean }) {
 
 function SidebarStatusSkeleton({ label }: { label: string }) {
   return (
-    <div className="rounded-xl bg-surface shadow-surface p-3" aria-busy="true" aria-label={label}>
+    <Card className="gap-0 rounded-xl p-3" aria-busy="true" aria-label={label}>
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <SkeletonBlock className="size-2" />
@@ -119,7 +119,7 @@ function SidebarStatusSkeleton({ label }: { label: string }) {
           <SkeletonBlock className="mt-1.5 h-4 w-10" />
         </div>
       </div>
-    </div>
+    </Card>
   )
 }
 
@@ -202,11 +202,9 @@ export function AppSidebar({ mobileOpen, onClose }: Props) {
       {collapsed ? (
         <div className="flex justify-center">
         <Tooltip>
-          <Tooltip.Trigger>
-            <Button isIconOnly size="sm" variant="ghost" aria-label={t('runtimeSnapshot')}>
-              {showStatusSkeleton ? <SkeletonBlock className="size-2" /> : <span className="status-dot" data-state={healthy ? 'ok' : 'danger'} />}
-            </Button>
-          </Tooltip.Trigger>
+          <Button isIconOnly size="sm" variant="ghost" aria-label={t('runtimeSnapshot')}>
+            {showStatusSkeleton ? <SkeletonBlock className="size-2" /> : <span className="status-dot" data-state={healthy ? 'ok' : 'danger'} />}
+          </Button>
           <Tooltip.Content>{showStatusSkeleton ? t('refreshing') : healthy ? t('running') : t('degraded')}</Tooltip.Content>
         </Tooltip>
         </div>

@@ -1,6 +1,7 @@
+import { FileUpload } from '@/components/ui/FileUpload'
 import { toast } from '@/lib/toast'
 import { copyText } from '@/lib/clipboard'
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Label, ListBox, Select } from '@heroui/react'
 import {
   ArrowsClockwise,
@@ -385,6 +386,7 @@ export function AccountsPage() {
     return filteredRows.slice(start, start + pageSize)
   }, [currentPage, filteredRows, pageSize])
 
+  const importDisabled = bundleImporting || bundleConfirmOpen || batchImporting || batchConfirmOpen || bundleExporting
   if (accountsLoading && !hasAccounts) return <AccountsPageSkeleton />
 
   async function run(id: string, kind: AccountBusyKind, action: () => Promise<void>) {
@@ -496,9 +498,7 @@ export function AccountsPage() {
     setBundleImportFileName('')
   }
 
-  async function onBundleImportFile(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0]
-    event.target.value = ''
+  async function onBundleImportFile([file]: File[]) {
     if (!file) return
     try {
       const raw = await file.text()
@@ -662,9 +662,7 @@ export function AccountsPage() {
     setBatchFileName('')
   }
 
-  async function onBatchImportFile(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0]
-    event.target.value = ''
+  async function onBatchImportFile([file]: File[]) {
     if (!file) return
     try {
       const raw = await file.text()
@@ -922,26 +920,12 @@ export function AccountsPage() {
           <Button size="sm" variant="secondary" isPending={bundleExporting} isDisabled={batchImporting || batchConfirmOpen || bundleImporting || bundleConfirmOpen} onPress={() => void onExportAll()}>
             <DownloadSimple size={14} />{t('exportAll')}
           </Button>
-          {/*
-            Separate file picker for full account migration bundles. Kept
-            distinct from the credential "batch import" below on purpose.
-          */}
-          <label
-            htmlFor="accounts-bundle-import-file"
-            className={`button button--sm button--secondary inline-flex items-center gap-1.5 ${
-              bundleImporting || bundleConfirmOpen || batchImporting || batchConfirmOpen || bundleExporting ? 'pointer-events-none opacity-60' : 'cursor-pointer'
-            }`}
-          >
-            {bundleImporting ? <BrandMark size={14} loading /> : <DownloadSimple size={14} />}
-            {t('importAll')}
-          </label>
-          <input
+          <FileUpload
             id="accounts-bundle-import-file"
-            type="file"
-            accept=".json,application/json,text/json"
-            disabled={bundleImporting || bundleConfirmOpen || batchImporting || batchConfirmOpen || bundleExporting}
-            className="sr-only"
-            onChange={(event) => void onBundleImportFile(event)}
+            label={t('importAll')}
+            icon={bundleImporting ? <BrandMark size={14} loading /> : <DownloadSimple size={14} />}
+            isDisabled={importDisabled}
+            onFilesAdded={onBundleImportFile}
           />
           <Button size="sm" variant="secondary" isPending={checkinAllRunning} isDisabled={quotaRefreshing} onPress={() => void onCheckinAll()}>
             <CalendarCheck size={14} />{t('checkinAll')}
@@ -949,28 +933,12 @@ export function AccountsPage() {
           <Button size="sm" variant="secondary" isPending={quotaRefreshing} isDisabled={checkinAllRunning} onPress={() => void onRefreshCredits()}>
             <ArrowsClockwise size={14} />{t('refreshCredits')}
           </Button>
-          {/*
-            Mobile Safari ignores programmatic input.click() from React Aria
-            onPress when the file input is display:none. Associate a real
-            label with an sr-only input so the picker opens from a direct
-            user gesture (same detect → confirm → WorkBuddy path).
-          */}
-          <label
-            htmlFor="accounts-batch-import-file"
-            className={`button button--sm button--secondary inline-flex items-center gap-1.5 ${
-              batchImporting || batchConfirmOpen || bundleImporting || bundleConfirmOpen || bundleExporting ? 'pointer-events-none opacity-60' : 'cursor-pointer'
-            }`}
-          >
-            {batchImporting ? <BrandMark size={14} loading /> : <UploadSimple size={14} />}
-            {t('batchImport')}
-          </label>
-          <input
+          <FileUpload
             id="accounts-batch-import-file"
-            type="file"
-            accept=".json,application/json,text/json"
-            disabled={batchImporting || batchConfirmOpen || bundleImporting || bundleConfirmOpen || bundleExporting}
-            className="sr-only"
-            onChange={(event) => void onBatchImportFile(event)}
+            label={t('batchImport')}
+            icon={batchImporting ? <BrandMark size={14} loading /> : <UploadSimple size={14} />}
+            isDisabled={importDisabled}
+            onFilesAdded={onBatchImportFile}
           />
           <Button size="sm" onPress={() => setAddOpen(true)}><Plus size={14} />{t('addAccount')}</Button>
         </div>

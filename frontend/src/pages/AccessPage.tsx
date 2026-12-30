@@ -1,7 +1,6 @@
-import { CopyIcon } from '@/components/motion/CopyIcon'
-import { copyText } from '@/lib/clipboard'
+import { CodeBlockCopyButton } from '@/components/ui/CodeBlock'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Button, Chip, Tab, Tabs } from '@heroui/react'
+import { Chip, Tab, Tabs } from '@heroui/react'
 import { ArrowsClockwise } from '@phosphor-icons/react'
 import { useI18n } from '@/hooks/useI18n'
 import { useOverview } from '@/hooks/useOverview'
@@ -136,7 +135,6 @@ export function AccessPage() {
   const [output, setOutput] = useState('')
   const [requestState, setRequestState] = useState<RequestState>('idle')
   const [elapsedMs, setElapsedMs] = useState<number | null>(null)
-  const [copied, setCopied] = useState<'base' | 'curl' | ''>('')
   const selectedAccount = accountId || ''
   const catalogReady = !selectedAccount || accountCatalog?.accountId === selectedAccount
   const models = selectedAccount ? (catalogReady ? accountCatalog?.models || [] : []) : poolModels
@@ -193,12 +191,6 @@ export function AccessPage() {
   )
 
   if (loading && !overview) return <AccessPageSkeleton />
-
-  async function copy(value: string, kind: 'base' | 'curl') {
-    await copyText(value)
-    setCopied(kind)
-    window.setTimeout(() => setCopied(''), 1100)
-  }
 
   async function onTest() {
     const startedAt = performance.now()
@@ -452,9 +444,7 @@ export function AccessPage() {
         <div className="flex min-w-0 flex-1 items-center gap-1.5 text-caption text-muted">
           <span className="shrink-0">{t('baseUrl')}</span>
           <code className="mono min-w-0 truncate font-medium text-foreground">{base}</code>
-          <Button isIconOnly size="sm" variant="ghost" className="size-6 min-w-6 shrink-0" aria-label={t('copyBaseUrl')} onPress={() => void copy(base, 'base')}>
-            <CopyIcon copied={copied === 'base'} size={13} />
-          </Button>
+          <CodeBlockCopyButton value={base} isIconOnly label={t('copyBaseUrl')} className="size-6 min-w-6 shrink-0" />
         </div>
         <div className="flex items-center gap-2 text-caption text-muted">
           <span className="status-dot" data-state={readyAccounts.length ? 'ok' : undefined} />
@@ -480,11 +470,9 @@ export function AccessPage() {
         <Tabs.ListContainer className="w-fit">
           <Tabs.List aria-label={t('accessTabsLabel')}>
             <Tab id="chat" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               {t('accessTabChat')}
             </Tab>
             <Tab id="raw" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               {t('accessTabApi')}
             </Tab>
           </Tabs.List>
@@ -542,8 +530,6 @@ export function AccessPage() {
             output={output}
             responseStatus={responseStatus}
             curl={curl}
-            copiedCurl={copied === 'curl'}
-            onCopyCurl={() => void copy(curl, 'curl')}
             canSend={Boolean(prompt.trim() && selectedModel && !modelsLoading)}
             accountValue={selectedAccount || 'auto'}
             onAccountChange={(next) => setAccountId(next === 'auto' ? '' : next)}

@@ -1,3 +1,4 @@
+import { Button, Dropdown, Separator, Toolbar } from '@heroui/react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { ArrowsIn, Cube, GitBranch, Lightning, MagnifyingGlassMinus, MagnifyingGlassPlus, Plus, Stack, TrashSimple, Tray, User } from '@phosphor-icons/react'
 import { ProviderMark } from '@/components/ProviderMark'
@@ -110,7 +111,6 @@ export function DispatchCanvas({
   const vpRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<View>({ x: 220, y: 36, k: 1 })
   const [view, setView] = useState<View>(viewRef.current)
-  const [menu, setMenu] = useState<{ parentPathId: string | null; x: number; y: number } | null>(null)
   const [drag, setDrag] = useState<{ id: string; x: number; y: number; moved: boolean } | null>(null)
   const [panning, setPanning] = useState(false)
   const [ghost, setGhost] = useState<{ kind: SeatKind; x: number; y: number; over: boolean; drop: DropAt | null } | null>(null)
@@ -236,20 +236,8 @@ export function DispatchCanvas({
     }
   }
 
-  function openMenu(parentPathId: string | null, anchor: HTMLElement) {
-    const rect = anchor.getBoundingClientRect()
-    const host = vpRef.current?.getBoundingClientRect()
-    const width = host?.width ?? 0
-    const height = host?.height ?? 0
-    let x = rect.left - (host?.left ?? 0)
-    let y = rect.bottom - (host?.top ?? 0) + 8
-    if (y + 150 > height) y = rect.top - (host?.top ?? 0) - 150
-    if (x + 188 > width) x = width - 196
-    setMenu({ parentPathId, x: Math.max(8, x), y: Math.max(8, y) })
-  }
-
   function onPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (event.button !== 0) return
+    if (event.button !== 0 || !event.currentTarget.contains(event.target as Node)) return
     const target = event.target as HTMLElement
     if (target.closest('button, a, input, textarea')) return
     const card = target.closest<HTMLElement>('[data-node]')
@@ -265,7 +253,6 @@ export function DispatchCanvas({
       return
     }
     gesture.current = { type: 'pan', sx: event.clientX, sy: event.clientY, ox: viewRef.current.x, oy: viewRef.current.y, moved: false }
-    setMenu(null)
   }
 
   function onPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
@@ -310,9 +297,12 @@ export function DispatchCanvas({
     setDrag(null)
   }
 
-  function startPalette(kind: SeatKind, event: ReactPointerEvent<HTMLButtonElement>) {
+  // The drag gesture and the button can both see pointerup when a drag ends
+  // back on its source. Only ordinary presses should insert at the selection.
+  const paletteDragged = useRef(false)
+  function startPalette(kind: SeatKind, event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0 || busy) return
-    event.stopPropagation()
+    paletteDragged.current = false
     const pending = { kind, sx: event.clientX, sy: event.clientY, id: event.pointerId, started: false }
     const place = (clientX: number, clientY: number, over: boolean) => {
       const host = vpRef.current?.getBoundingClientRect()
@@ -329,7 +319,7 @@ export function DispatchCanvas({
     const move = (e: PointerEvent) => {
       if (e.pointerId !== pending.id) return
       if (!pending.started && Math.hypot(e.clientX - pending.sx, e.clientY - pending.sy) < 5) return
-      pending.started = true
+      paletteDragged.current = pending.started = true
       const host = vpRef.current?.getBoundingClientRect()
       const pal = vpRef.current?.querySelector('.dg-pal')?.getBoundingClientRect()
       const inside = !!host && e.clientX >= host.left && e.clientX <= host.right && e.clientY >= host.top && e.clientY <= host.bottom
@@ -345,10 +335,7 @@ export function DispatchCanvas({
       const pal = vpRef.current?.querySelector('.dg-pal')?.getBoundingClientRect()
       const inside = !!host && e.clientX >= host.left && e.clientX <= host.right && e.clientY >= host.top && e.clientY <= host.bottom
       const onPalette = !!pal && e.clientX >= pal.left && e.clientX <= pal.right && e.clientY >= pal.top && e.clientY <= pal.bottom
-      if (!pending.started) {
-        const parent = contextParent(laidRef.current.items, selected)
-        onInsert(parent, kind)
-      } else if (e.type !== 'pointercancel' && inside && !onPalette) {
+      if (pending.started && e.type !== 'pointercancel' && inside && !onPalette) {
         const point = worldAt(e.clientX, e.clientY)
         const drop = dropAt(laidRef.current.items, point.x, point.y)
         onInsert(drop.parentPathId, kind, drop.index)
@@ -360,6 +347,11 @@ export function DispatchCanvas({
     window.addEventListener('pointercancel', up)
   }
 
+  const palette = [
+    ['member', labels.model, labels.modelLine],
+    ['group', labels.group, labels.groupLine],
+    ['branch', labels.intent, labels.intentLine],
+  ] as const
   const grid = 22 * view.k
 
   return (
@@ -430,88 +422,70 @@ export function DispatchCanvas({
                 <span key={port} className="dg-port dg-port-out" style={{ left: `${port * 100}%` }} />
               ))}
               {node.kind !== 'request' && node.kind !== 'strategy' ? (
-                <button
-                  type="button"
+                <Button
+                  isIconOnly
+                  size="sm"
+                  variant="ghost"
                   className="dg-x"
                   aria-label={labels.remove}
-                  disabled={busy}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onClick={(event) => {
-                    event.stopPropagation()
-                    onRemove(node.id)
-                  }}
+                  isDisabled={busy}
+                  onPress={() => onRemove(node.id)}
                 >
                   <TrashSimple size={12} />
-                </button>
+                </Button>
               ) : null}
             </article>
           ))}
           {laid.adds.map((spot) => (
-            <button
-              key={spot.key}
-              type="button"
-              className="dg-add"
-              data-place={spot.place}
-              style={{ left: spot.x - 11, top: spot.y - 11 }}
-              aria-label={labels.add}
-              disabled={busy}
-              onPointerDown={(event) => event.stopPropagation()}
-              onClick={(event) => {
-                event.stopPropagation()
-                openMenu(spot.parentPathId, event.currentTarget)
-              }}
-            >
-              <Plus size={12} weight="bold" />
-            </button>
+            <Dropdown key={spot.key}>
+              <Button
+                isIconOnly
+                size="sm"
+                className="dg-add"
+                data-place={spot.place}
+                style={{ left: spot.x - 11, top: spot.y - 11 }}
+                aria-label={labels.add}
+                isDisabled={busy}
+              >
+                <Plus size={12} weight="bold" />
+              </Button>
+              <Dropdown.Popover placement="bottom start">
+                <Dropdown.Menu aria-label={labels.add}>
+                  {palette.map(([kind, title]) => (
+                    <Dropdown.Item key={kind} id={kind} textValue={title} isDisabled={busy} onAction={() => onInsert(spot.parentPathId, kind)}>
+                      {kindIcon(kind)}{title}
+                    </Dropdown.Item>
+                  ))}
+                </Dropdown.Menu>
+              </Dropdown.Popover>
+            </Dropdown>
           ))}
         </div>
 
         <aside className="dg-pal" onPointerDown={(event) => event.stopPropagation()}>
           <p className="dg-pal-title">{labels.palette}</p>
           <p className="dg-pal-hint">{labels.hint}</p>
-          {([
-            ['member', labels.model, labels.modelLine],
-            ['group', labels.group, labels.groupLine],
-            ['branch', labels.intent, labels.intentLine],
-          ] as const).map(([kind, title, line]) => (
-            <button
-              key={kind}
-              type="button"
-              className="dg-pal-item"
-              disabled={busy}
-              onPointerDown={(event) => startPalette(kind, event)}
-            >
-              <span className="dg-tile" data-kind={kind}>{kindIcon(kind)}</span>
-              <span>
-                <b>{title}</b>
-                <small>{line}</small>
-              </span>
-            </button>
-          ))}
-        </aside>
-
-        {menu ? (
-          <div className="dg-menu" style={{ left: menu.x, top: menu.y }} onPointerDown={(event) => event.stopPropagation()}>
-            {([
-              ['member', labels.model],
-              ['group', labels.group],
-              ['branch', labels.intent],
-            ] as const).map(([kind, title]) => (
-              <button
-                key={kind}
-                type="button"
-                disabled={busy}
-                onClick={() => {
-                  onInsert(menu.parentPathId, kind)
-                  setMenu(null)
+          {palette.map(([kind, title, line]) => (
+            <div key={kind} onPointerDownCapture={(event) => startPalette(kind, event)}>
+              <Button
+                variant="ghost"
+                className="dg-pal-item h-auto w-full justify-start text-left"
+                isDisabled={busy}
+                onPress={(event) => {
+                  if (event.pointerType === 'keyboard' || event.pointerType === 'virtual' || !paletteDragged.current) {
+                    onInsert(contextParent(laidRef.current.items, selected), kind)
+                  }
                 }}
               >
                 <span className="dg-tile" data-kind={kind}>{kindIcon(kind)}</span>
-                {title}
-              </button>
-            ))}
-          </div>
-        ) : null}
+                <span>
+                  <b>{title}</b>
+                  <small>{line}</small>
+                </span>
+              </Button>
+            </div>
+          ))}
+        </aside>
 
         {ghost ? (
           <div className="dg-ghost" data-over={ghost.over ? '' : undefined} style={{ left: ghost.x, top: ghost.y }}>
@@ -523,29 +497,29 @@ export function DispatchCanvas({
           </div>
         ) : null}
 
-        <div className="dg-tb" onPointerDown={(event) => event.stopPropagation()}>
-          <button type="button" aria-label={labels.zoomOut} onClick={() => {
+        <Toolbar className="dg-tb" aria-label={labels.fit}>
+          <Button isIconOnly size="sm" variant="ghost" aria-label={labels.zoomOut} onPress={() => {
             held.current = true
             const host = vpRef.current?.getBoundingClientRect()
             zoomAt(1 / 1.12, (host?.width ?? 0) / 2, (host?.height ?? 0) / 2)
           }}>
             <MagnifyingGlassMinus size={15} />
-          </button>
-          <button type="button" className="dg-zoom" onClick={() => { held.current = true; zoomAt(1 / viewRef.current.k, (vpRef.current?.clientWidth ?? 0) / 2, (vpRef.current?.clientHeight ?? 0) / 2) }}>
+          </Button>
+          <Button size="sm" variant="ghost" className="mono text-caption" onPress={() => { held.current = true; zoomAt(1 / viewRef.current.k, (vpRef.current?.clientWidth ?? 0) / 2, (vpRef.current?.clientHeight ?? 0) / 2) }}>
             {Math.round(view.k * 100)}%
-          </button>
-          <button type="button" aria-label={labels.zoomIn} onClick={() => {
+          </Button>
+          <Button isIconOnly size="sm" variant="ghost" aria-label={labels.zoomIn} onPress={() => {
             held.current = true
             const host = vpRef.current?.getBoundingClientRect()
             zoomAt(1.12, (host?.width ?? 0) / 2, (host?.height ?? 0) / 2)
           }}>
             <MagnifyingGlassPlus size={15} />
-          </button>
-          <i />
-          <button type="button" aria-label={labels.fit} onClick={fit}>
+          </Button>
+          <Separator orientation="vertical" className="mx-1 h-4" />
+          <Button isIconOnly size="sm" variant="ghost" aria-label={labels.fit} onPress={fit}>
             <ArrowsIn size={15} />
-          </button>
-        </div>
+          </Button>
+        </Toolbar>
       </div>
     </div>
   )
@@ -866,10 +840,10 @@ const css = `
 .dg-port { position: absolute; left: 50%; width: 8px; height: 8px; border-radius: 50%; background: var(--surface); box-shadow: 0 0 0 1px color-mix(in oklch, var(--foreground) 32%, transparent); }
 .dg-port-in { top: -4px; translate: -50% 0; }
 .dg-port-out { bottom: -4px; translate: -50% 0; }
-.dg-x { position: absolute; top: 8px; right: 8px; display: grid; width: 22px; height: 22px; place-items: center; border: 0; border-radius: 7px; background: var(--surface); color: var(--muted); opacity: 0; box-shadow: 0 0 0 0.5px var(--border); }
-.dg-node:hover .dg-x, .dg-node[data-selected] .dg-x { opacity: 1; }
+.dg-x { min-width: 0; padding: 0; position: absolute; top: 8px; right: 8px; display: grid; width: 22px; height: 22px; place-items: center; border: 0; border-radius: 7px; background: var(--surface); color: var(--muted); opacity: 0; box-shadow: 0 0 0 0.5px var(--border); }
+.dg-x:focus-visible, .dg-node:hover .dg-x, .dg-node[data-selected] .dg-x { opacity: 1; }
 .dg-x:hover { color: var(--danger); }
-.dg-add { position: absolute; z-index: 2; display: grid; width: 22px; height: 22px; place-items: center; border: 0; border-radius: 50%; background: var(--accent); color: var(--accent-foreground); }
+.dg-add { min-width: 0; padding: 0; overflow: visible; position: absolute; z-index: 2; display: grid; width: 22px; height: 22px; place-items: center; border: 0; border-radius: 50%; background: var(--accent); color: var(--accent-foreground); }
 .dg-add[data-place="under"]::before { content: ""; position: absolute; bottom: 100%; left: 10px; width: 1px; height: 16px; background: color-mix(in oklch, var(--foreground) 28%, transparent); }
 .dg-add[data-place="end"]::before { content: ""; position: absolute; top: 10px; right: 100%; width: 16px; height: 1px; background: color-mix(in oklch, var(--foreground) 28%, transparent); }
 .dg-add:hover { transform: scale(1.08); }
@@ -877,20 +851,13 @@ const css = `
 .dg-pal { position: absolute; top: 12px; bottom: 64px; left: 12px; z-index: 3; display: flex; flex-direction: column; gap: 6px; width: 216px; padding: 12px; overflow: auto; border-radius: 16px; background: var(--surface); cursor: default; box-shadow: 0 0 0 0.5px var(--border), 0 12px 28px -16px color-mix(in oklch, var(--foreground) 24%, transparent); }
 .dg-pal-title { margin: 0; font-size: 13px; font-weight: 600; }
 .dg-pal-hint { margin: 0 0 4px; font-size: 11px; line-height: 15px; color: var(--muted); }
-.dg-pal-item, .dg-menu button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 6px 8px; border: 0; border-radius: 10px; background: transparent; color: var(--foreground); text-align: left; }
 .dg-pal-item { cursor: grab; }
-.dg-pal-item span, .dg-menu button { min-width: 0; }
-.dg-pal-item b, .dg-menu button { font-size: 13px; font-weight: 500; }
+.dg-pal-item span { min-width: 0; }
+.dg-pal-item b { font-size: 13px; font-weight: 500; }
 .dg-pal-item small { display: block; overflow: hidden; color: var(--muted); font-size: 11px; line-height: 14px; white-space: nowrap; text-overflow: ellipsis; }
-.dg-pal-item:hover, .dg-menu button:hover { background: var(--surface-secondary); }
-.dg-menu { position: absolute; z-index: 4; display: flex; flex-direction: column; gap: 2px; width: 180px; padding: 6px; border-radius: 14px; background: var(--surface); box-shadow: 0 0 0 0.5px var(--border), 0 16px 32px -18px color-mix(in oklch, var(--foreground) 30%, transparent); }
 .dg-ghost { position: absolute; z-index: 5; width: 180px; height: 64px; padding: 10px; border-radius: 12px; background: var(--surface); pointer-events: none; translate: -90px -28px; box-shadow: 0 0 0 1px var(--accent), 0 16px 32px -18px color-mix(in oklch, var(--foreground) 28%, transparent); }
 .dg-ghost:not([data-over]) { opacity: 0.45; }
 .dg-tb { position: absolute; bottom: 14px; left: calc(50% + 108px); z-index: 3; display: flex; align-items: center; gap: 2px; padding: 4px; border-radius: 12px; background: var(--surface); translate: -50% 0; box-shadow: 0 0 0 0.5px var(--border); }
-.dg-tb button { display: grid; width: 28px; height: 28px; place-items: center; border: 0; border-radius: 8px; background: transparent; color: var(--muted); }
-.dg-tb button:hover { background: var(--surface-secondary); color: var(--foreground); }
-.dg-zoom { width: auto !important; padding: 0 6px; font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; }
-.dg-tb i { width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
 @media (max-width: 720px) {
   .dg-pal { width: 168px; }
   .dg-tb { left: calc(50% + 84px); }

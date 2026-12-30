@@ -107,17 +107,19 @@ export function ChatHistoryRail({
           items.map((item) => {
             const active = item.id === activeId
             return (
-              <button
+              <Button
                 key={item.id}
-                type="button"
+                size="sm"
+                variant="ghost"
+                fullWidth
                 data-active={active ? 'true' : undefined}
-                className={`access-hist-item flex h-8 w-full items-center rounded-[10px] px-2.5 text-left text-caption leading-5 ${
+                className={`access-hist-item flex h-8 w-full items-center justify-start rounded-[10px] px-2.5 text-left text-caption leading-5 ${
                   active ? 'font-medium text-foreground' : 'font-normal text-muted'
                 }`}
-                onClick={() => onSelect(item.id)}
+                onPress={() => onSelect(item.id)}
               >
                 <span className="line-clamp-1 tracking-tight">{item.title || t('chatHistoryUntitled')}</span>
-              </button>
+              </Button>
             )
           })
         )}

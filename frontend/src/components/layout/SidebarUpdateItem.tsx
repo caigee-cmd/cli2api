@@ -1,3 +1,4 @@
+import { Button, Tooltip } from '@heroui/react'
 import { Suspense, lazy, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ArrowCircleUp, Notebook } from '@phosphor-icons/react'
@@ -27,21 +28,23 @@ export function SidebarUpdateItem({ collapsed, onNavigate }: { collapsed: boolea
 
   return (
     <>
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        aria-label={label}
-        title={collapsed ? label : undefined}
-        data-sidebar-item
-        className={`flex h-10 w-full items-center gap-3 rounded-[10px] text-nav transition-colors ${collapsed ? 'mx-auto w-10 justify-center px-0' : 'px-3'} ${hasUpdate ? 'font-medium text-accent' : 'text-muted hover:text-foreground'}`}
-      >
-        <span ref={nudgeRef} className="relative inline-flex shrink-0 will-change-transform">
-          <Icon size={20} weight={hasUpdate ? 'fill' : 'regular'} />
-          {hasUpdate && collapsed ? <span className="absolute -right-0.5 -top-0.5 size-1.5 rounded-full bg-accent" /> : null}
-        </span>
-        {!collapsed && <span className="truncate">{label}</span>}
-        {!collapsed && !hasUpdate && version ? <span className="mono ml-auto text-caption">{version}</span> : null}
-      </button>
+      <Tooltip isDisabled={!collapsed}>
+        <Button
+          variant="ghost"
+          onPress={() => setOpen(true)}
+          aria-label={label}
+          data-sidebar-item
+          className={`flex h-10 w-full items-center gap-3 rounded-[10px] text-nav transition-colors ${collapsed ? 'mx-auto w-10 justify-center px-0' : 'justify-start px-3'} ${hasUpdate ? 'font-medium text-accent' : 'text-muted hover:text-foreground'}`}
+        >
+          <span ref={nudgeRef} className="relative inline-flex shrink-0 will-change-transform">
+            <Icon size={20} weight={hasUpdate ? 'fill' : 'regular'} />
+            {hasUpdate && collapsed ? <span className="absolute -right-0.5 -top-0.5 size-1.5 rounded-full bg-accent" /> : null}
+          </span>
+          {!collapsed && <span className="truncate">{label}</span>}
+          {!collapsed && !hasUpdate && version ? <span className="mono ml-auto text-caption">{version}</span> : null}
+        </Button>
+        <Tooltip.Content placement="right">{label}</Tooltip.Content>
+      </Tooltip>
 
       {hasUpdate ? <UpdateNudge targetRef={nudgeRef} /> : null}
 

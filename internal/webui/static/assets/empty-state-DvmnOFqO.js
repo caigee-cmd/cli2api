@@ -1,0 +1,1 @@
+import{n as e}from"./shim-mfK0Rmj6.js";import{H as t,V as n}from"./SelectionIndicator-D7jSJgOZ.js";var r=n({base:`empty-state`}),i=e(),a=({children:e,className:n,...a})=>(0,i.jsx)(t.div,{className:r({className:n}),"data-slot":`empty-state`,...a,children:e||`No results found`}),o=Object.assign(a,{Root:a});export{o as t};

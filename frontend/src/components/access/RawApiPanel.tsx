@@ -1,10 +1,10 @@
-import { CopyIcon } from '@/components/motion/CopyIcon'
+import { CodeBlock, CodeBlockCopyButton, CodeBlockHeader } from '@/components/ui/CodeBlock'
 import { EmptyPanel } from '@/components/ui/EmptyPanel'
 import { FilterToggle } from '@/components/ui/FilterToggle'
 import { PageAlert } from '@/components/ui/PageAlert'
 import { CompactSelect, type ComposerOption } from '@/components/access/ChatComposer'
 import type { RawApiFormat } from '@/api/overview'
-import { Button, Chip, Skeleton, TextArea } from '@heroui/react'
+import { Button, Card, Chip, Skeleton, TextArea } from '@heroui/react'
 import { CheckCircle, Clock, PaperPlaneTilt } from '@phosphor-icons/react'
 import { useI18n } from '@/hooks/useI18n'
 
@@ -22,8 +22,6 @@ export function RawApiPanel({
   output,
   responseStatus,
   curl,
-  copiedCurl,
-  onCopyCurl,
   canSend,
   accountValue,
   onAccountChange,
@@ -45,8 +43,6 @@ export function RawApiPanel({
   output: string
   responseStatus: string
   curl: string
-  copiedCurl: boolean
-  onCopyCurl: () => void
   canSend: boolean
   accountValue: string
   onAccountChange: (value: string) => void
@@ -63,7 +59,7 @@ export function RawApiPanel({
     <div className="space-y-4">
       <p className="px-1 text-caption leading-5 text-muted">{t('rawFormatHint')}</p>
 
-      <div className="access-raw-panel overflow-hidden rounded-2xl">
+      <Card className="gap-0 overflow-hidden p-0">
         <div className="grid xl:grid-cols-[minmax(420px,.92fr)_minmax(0,1.08fr)]">
           <div className="xl:border-r xl:border-[color-mix(in_oklab,var(--foreground)_6%,transparent)]">
             <div className="px-4 py-3.5 sm:px-5">
@@ -75,7 +71,6 @@ export function RawApiPanel({
               <div className="space-y-2">
                 <div className="text-caption font-medium text-muted">{t('rawFormatLabel')}</div>
                 <FilterToggle
-                  className="access-format-chips"
                   ariaLabel={t('rawFormatLabel')}
                   value={format}
                   onChange={(value) => onFormatChange(value as RawApiFormat)}
@@ -140,7 +135,7 @@ export function RawApiPanel({
           </div>
 
           <div
-            className="access-raw-panel__inspector flex min-h-[440px] min-w-0 flex-col"
+            className="flex min-h-[440px] min-w-0 flex-col bg-surface-secondary/35"
             aria-live="polite"
             aria-busy={requestState === 'loading'}
           >
@@ -188,35 +183,28 @@ export function RawApiPanel({
                 </div>
               ) : (
                 <div>
-                  <div className="mb-3 flex items-center gap-2 text-caption font-medium text-success">
-                    <CheckCircle size={14} weight="fill" />
-                    {t('responseReceived')}
-                  </div>
-                  <pre className="mono overflow-x-auto whitespace-pre-wrap break-words text-caption leading-6 text-muted">
-                    {output}
-                  </pre>
+                  <CodeBlockHeader className="mb-3">
+                    <span className="flex items-center gap-2 text-success"><CheckCircle size={14} weight="fill" />{t('responseReceived')}</span>
+                    <CodeBlockCopyButton value={output} />
+                  </CodeBlockHeader>
+                  <CodeBlock className="text-muted">{output}</CodeBlock>
                 </div>
               )}
             </div>
           </div>
         </div>
-      </div>
+      </Card>
 
-      <section className="access-raw-panel overflow-hidden rounded-2xl">
-        <div className="flex items-center justify-between gap-4 px-4 py-3 sm:px-5">
+      <Card className="gap-0 overflow-hidden p-0">
+        <CodeBlockHeader className="gap-4 px-4 py-3 text-foreground sm:px-5">
           <div className="min-w-0">
             <div className="text-body font-semibold">{t('curlExample')}</div>
             <div className="mt-0.5 truncate text-caption text-muted">{t('curlGeneratedHint')}</div>
           </div>
-          <Button size="sm" variant="ghost" onPress={onCopyCurl}>
-            <CopyIcon copied={copiedCurl} />
-            {copiedCurl ? t('copied') : t('copy')}
-          </Button>
-        </div>
-        <pre className="mono max-h-72 overflow-auto whitespace-pre-wrap px-4 pb-4 text-caption leading-6 text-muted sm:px-5 sm:pb-5">
-          {curl}
-        </pre>
-      </section>
+          <CodeBlockCopyButton value={curl} />
+        </CodeBlockHeader>
+        <CodeBlock className="max-h-72 px-4 pb-4 text-muted sm:px-5 sm:pb-5">{curl}</CodeBlock>
+      </Card>
     </div>
   )
 }

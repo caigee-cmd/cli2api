@@ -1,40 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import { PageAlert } from '@/components/ui/PageAlert'
-import { Button, Skeleton } from '@heroui/react'
-import { FileText } from '@phosphor-icons/react'
-import { CopyIcon } from '@/components/motion/CopyIcon'
+import { Skeleton } from '@heroui/react'
+import { Bubble, BubbleContent } from '@/components/ui/Bubble'
+import { ChatAttachments } from './ChatAttachments'
+import { CodeBlockCopyButton } from '@/components/ui/CodeBlock'
 import { ProviderMark } from '@/components/ProviderMark'
 import { useI18n } from '@/hooks/useI18n'
-import { copyText } from '@/lib/clipboard'
 import { formatCompact, formatCredits } from '@/lib/format'
 import { LatencyStats } from '@/components/ui/LatencyStats'
 import { duration, gsap, prefersReducedMotion } from '@/lib/motion'
 import { ThinkingBlock } from './ThinkingBlock'
 import { ToolCallList } from './ToolCallCard'
 import type { ThreadMessage } from './types'
-
-function AttachmentStrip({ message }: { message: ThreadMessage }) {
-  if (!message.attachments?.length) return null
-  return (
-    <div className="mt-2 flex flex-wrap gap-1.5">
-      {message.attachments.map((file) => (
-        <span
-          key={file.id}
-          className="inline-flex max-w-[12rem] items-center gap-1.5 rounded-xl bg-surface/70 px-1.5 py-1 text-caption text-muted"
-        >
-          {file.kind === 'image' && file.dataUrl ? (
-            <img src={file.dataUrl} alt="" className="size-7 shrink-0 rounded-lg object-cover" />
-          ) : (
-            <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-surface">
-              <FileText size={12} />
-            </span>
-          )}
-          <span className="truncate">{file.name}</span>
-        </span>
-      ))}
-    </div>
-  )
-}
 
 function UsageFoot({ message }: { message: ThreadMessage }) {
   const { t } = useI18n()
@@ -108,7 +85,6 @@ function useEnterFade<T extends HTMLElement>() {
 
 export function ChatMessageView({ message }: { message: ThreadMessage }) {
   const { t } = useI18n()
-  const [copied, setCopied] = useState(false)
   const isUser = message.role === 'user'
   // Enter fade only for user bubbles — assistant starts as skeleton/stream and
   // must not re-fade when content replaces the skeleton (no fade-after-skeleton flash).
@@ -116,14 +92,12 @@ export function ChatMessageView({ message }: { message: ThreadMessage }) {
 
   if (isUser) {
     return (
-      <div ref={rootRef} className="ml-auto max-w-[92%] sm:max-w-[78%]">
-        <div className="access-bubble access-bubble--user rounded-2xl rounded-br-md px-3.5 py-2.5">
-          {message.content ? (
-            <div className="whitespace-pre-wrap break-words text-body leading-[1.65] text-foreground">{message.content}</div>
-          ) : null}
-          <AttachmentStrip message={message} />
-        </div>
-      </div>
+      <Bubble ref={rootRef} align="end">
+        <BubbleContent>
+          {message.content && <div className="whitespace-pre-wrap">{message.content}</div>}
+          <ChatAttachments files={message.attachments} />
+        </BubbleContent>
+      </Bubble>
     )
   }
 
@@ -135,15 +109,8 @@ export function ChatMessageView({ message }: { message: ThreadMessage }) {
     message.status === 'done' &&
     (message.latency_ms != null || message.ttfb_ms != null || typeof message.usage?.completion_tokens === 'number')
 
-  async function onCopy() {
-    if (!message.content) return
-    await copyText(message.content)
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 1200)
-  }
-
   return (
-    <div className="group/access-msg max-w-[96%] space-y-1.5 sm:max-w-[88%]">
+    <Bubble variant="ghost" className="group/access-msg gap-1.5">
       <div className="flex items-center gap-1.5 px-0.5">
         <span className="grid size-5 shrink-0 place-items-center rounded-lg border border-border bg-surface-secondary">
           <ProviderMark provider={message.provider} size={13} />
@@ -167,23 +134,15 @@ export function ChatMessageView({ message }: { message: ThreadMessage }) {
           <Skeleton className="h-3 w-[68%] rounded-md" />
         </div>
       ) : message.content ? (
-        <div className="access-bubble access-bubble--assistant px-0.5 py-0">
+        <BubbleContent>
           <ContentSegments text={message.content} streaming={streaming} />
-        </div>
+        </BubbleContent>
       ) : null}
       {(canCopy || showUsage || showLatency) ? (
         <div className="access-msg-foot space-y-1 px-0.5 pt-0.5">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             {canCopy ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-5 min-h-5 gap-1 px-1.5 text-caption text-muted/80"
-                onPress={() => void onCopy()}
-              >
-                <CopyIcon copied={copied} size={12} />
-                {copied ? t('copied') : t('copy')}
-              </Button>
+              <CodeBlockCopyButton value={message.content} className="h-5 min-h-5 gap-1 px-1.5 text-caption text-muted/80" />
             ) : null}
             <UsageFoot message={message} />
           </div>
@@ -204,6 +163,6 @@ export function ChatMessageView({ message }: { message: ThreadMessage }) {
           ) : null}
         </div>
       ) : null}
-    </div>
+    </Bubble>
   )
 }

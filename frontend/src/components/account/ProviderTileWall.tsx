@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from 'react'
-import { Skeleton } from '@heroui/react'
+import { Card, EmptyState, ListBox, Skeleton } from '@heroui/react'
 import { ProviderMark } from '@/components/ProviderMark'
 import { SearchBar } from '@/components/ui/SearchBar'
 import { useI18n } from '@/hooks/useI18n'
@@ -10,7 +10,7 @@ export type ProviderTileOption = {
   label: string
   /** Short line under the title (region / endpoint style). */
   subtitle?: string
-  /** Full description for the native tooltip. */
+  /** Full description for the provider option. */
   hint?: string
 }
 
@@ -67,48 +67,18 @@ export function ProviderTileWallSkeleton({ ariaLabel }: { ariaLabel: string }) {
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             {Array.from({ length: section === 0 ? 5 : 6 }, (_, index) => (
-              <div key={index} className="card flex flex-row items-center gap-3.5 rounded-xl bg-surface px-4 py-3.5">
+              <Card key={index} className="flex flex-row items-center gap-3.5 rounded-xl bg-surface px-4 py-3.5">
                 <Skeleton className="size-10 shrink-0 rounded-lg" />
                 <div className="min-w-0 flex-1 space-y-1.5">
                   <Skeleton className="h-3.5 w-28 rounded-lg" />
                   <Skeleton className="h-3 w-36 rounded-lg" />
                 </div>
-              </div>
+              </Card>
             ))}
           </div>
         </div>
       ))}
     </div>
-  )
-}
-
-function ProviderTile({
-  tile,
-  disabled,
-  onSelect,
-}: {
-  tile: ProviderTileOption
-  disabled?: boolean
-  onSelect: (id: string) => void
-}) {
-  return (
-    <button
-      type="button"
-      disabled={disabled}
-      title={tile.hint || tile.subtitle || tile.label}
-      onClick={() => onSelect(tile.id)}
-      className="card flex min-w-0 flex-row items-center gap-3 rounded-xl bg-surface px-3.5 py-3 text-left transition-[transform,opacity,background-color] duration-200 ease-out hover:bg-surface-secondary active:translate-y-px active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:translate-y-0 motion-reduce:active:scale-100 disabled:cursor-not-allowed disabled:opacity-50 disabled:active:translate-y-0 disabled:active:scale-100"
-    >
-      <span className="grid size-9 shrink-0 place-items-center rounded-lg text-foreground [&_svg]:size-[18px]">
-        <ProviderMark provider={tile.provider} size={18} />
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-body font-medium leading-5 text-foreground">{tile.label}</span>
-        {tile.subtitle ? (
-          <span className="mt-0.5 block truncate text-caption leading-4 text-muted">{tile.subtitle}</span>
-        ) : null}
-      </span>
-    </button>
   )
 }
 
@@ -122,8 +92,8 @@ function SectionBlock({
   title: string
   subtitle: string
   tiles: ProviderTileOption[]
-  disabled?: boolean
   onSelect: (id: string) => void
+  disabled?: boolean
 }) {
   if (!tiles.length) return null
   return (
@@ -132,11 +102,28 @@ function SectionBlock({
         <h3 className="text-[10px] font-semibold tracking-[0.12em] uppercase text-muted">{title}</h3>
         {subtitle ? <p className="text-caption leading-5 text-muted">{subtitle}</p> : null}
       </div>
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      <ListBox
+        aria-label={title}
+        layout="grid"
+        className="grid grid-cols-1 gap-3 p-1 sm:grid-cols-2"
+        onAction={(key) => onSelect(String(key))}
+      >
         {tiles.map((tile) => (
-          <ProviderTile key={tile.id} tile={tile} disabled={disabled} onSelect={onSelect} />
+          <ListBox.Item
+            key={tile.id}
+            id={tile.id}
+            textValue={tile.label}
+            isDisabled={disabled}
+            className="min-w-0 gap-3 rounded-xl bg-surface px-3.5 py-3 shadow-surface"
+          >
+            <ProviderMark provider={tile.provider} size={18} />
+            <span className="min-w-0 flex-1" title={tile.hint || tile.subtitle || tile.label}>
+              <span className="block truncate text-body font-medium">{tile.label}</span>
+              {tile.subtitle && <span className="mt-0.5 block truncate text-caption text-muted">{tile.subtitle}</span>}
+            </span>
+          </ListBox.Item>
         ))}
-      </div>
+      </ListBox>
     </section>
   )
 }
@@ -187,7 +174,7 @@ export function ProviderTileWall({
   const visibleCount = sections.reduce((sum, section) => sum + section.tiles.length, 0)
 
   return (
-    <div className="space-y-8" role="listbox" aria-label={ariaLabel}>
+    <div className="space-y-8" role="group" aria-label={ariaLabel}>
       <SearchBar
         value={query}
         onChange={setQuery}
@@ -196,7 +183,7 @@ export function ProviderTileWall({
         className="max-w-sm"
       />
       {visibleCount === 0 ? (
-        empty || <p className="rounded-lg bg-surface-secondary/45 px-3.5 py-3 text-caption leading-5 text-muted">{t('providerFindEmpty')}</p>
+        empty || <EmptyState>{t('providerFindEmpty')}</EmptyState>
       ) : (
         sections.map((section) => (
           <SectionBlock
@@ -204,8 +191,8 @@ export function ProviderTileWall({
             title={t(section.titleKey)}
             subtitle={t(section.subtitleKey)}
             tiles={section.tiles}
-            disabled={disabled}
             onSelect={onSelect}
+            disabled={disabled}
           />
         ))
       )}

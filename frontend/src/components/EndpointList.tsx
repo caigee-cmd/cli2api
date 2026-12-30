@@ -1,7 +1,6 @@
-import { CopyIcon } from '@/components/motion/CopyIcon'
-import { copyText } from '@/lib/clipboard'
-import { useMemo, useState } from 'react'
-import { Button, Chip } from '@heroui/react'
+import { CodeBlockCopyButton } from '@/components/ui/CodeBlock'
+import { useMemo } from 'react'
+import { Button, Card, Chip } from '@heroui/react'
 import { ArrowSquareOut, BracketsCurly, Heartbeat, ListBullets, PaperPlaneTilt } from '@phosphor-icons/react'
 import type { Overview } from '@/api/types'
 import { useI18n } from '@/hooks/useI18n'
@@ -13,7 +12,6 @@ type EndpointListProps = {
 
 export function EndpointList({ access }: EndpointListProps) {
   const { t } = useI18n()
-  const [copiedEndpoint, setCopiedEndpoint] = useState('')
   const base = absUrl(access?.openai_base_url || '/v1')
   const endpoints = useMemo(() => [
     { name: t('endpointOpenAI'), url: base, method: 'BASE', hint: t('endpointBaseHint'), icon: <BracketsCurly size={15} /> },
@@ -25,7 +23,7 @@ export function EndpointList({ access }: EndpointListProps) {
   ], [access, base, t])
 
   return (
-    <section className="overflow-hidden rounded-3xl bg-surface shadow-surface">
+    <Card className="gap-0 overflow-hidden p-0">
       <div className="flex items-start justify-between gap-4 px-5 py-4 sm:px-6">
         <div>
           <div className="flex items-center gap-2">
@@ -52,9 +50,7 @@ export function EndpointList({ access }: EndpointListProps) {
             <div className="mt-2 flex items-center justify-between gap-2">
               <span className="text-caption font-medium text-muted">{item.method === 'BASE' ? t('endpointBaseLabel') : t('endpointAuthLabel')}</span>
               <div className="flex gap-1">
-                <Button isIconOnly size="sm" variant="ghost" aria-label={t('copy')} onPress={() => { void copyText(item.url); setCopiedEndpoint(item.name); window.setTimeout(() => setCopiedEndpoint(''), 1100) }}>
-                  <CopyIcon copied={copiedEndpoint === item.name} />
-                </Button>
+                <CodeBlockCopyButton value={item.url} isIconOnly />
                 <Button isIconOnly size="sm" variant="ghost" aria-label={t('open')} onPress={() => window.open(item.url, '_blank', 'noopener,noreferrer')}>
                   <ArrowSquareOut size={14} />
                 </Button>
@@ -63,6 +59,6 @@ export function EndpointList({ access }: EndpointListProps) {
           </div>
         ))}
       </div>
-    </section>
+    </Card>
   )
 }

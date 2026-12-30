@@ -1,4 +1,3 @@
-import { copyText } from '@/lib/clipboard'
 import { useEffect, useMemo, useState } from 'react'
 import { Button, Card, Chip, Description, Input, Label, ListBox, Modal, Select, Tab, Tabs } from '@heroui/react'
 import { useSearchParams } from 'react-router-dom'
@@ -7,7 +6,6 @@ import {
   ArrowCircleUp,
   ArrowsSplit,
   CheckCircle,
-  Copy,
   Database,
   GearSix,
   Key,
@@ -25,6 +23,7 @@ import { FormRow } from '@/components/ui/FormRow'
 import { SystemPageSkeleton } from '@/components/ui/PageSkeletons'
 import { useI18n } from '@/hooks/useI18n'
 import { CompactSwitch } from '@/components/ui/CompactSwitch'
+import { CodeBlock, CodeBlockCopyButton } from '@/components/ui/CodeBlock'
 import { UpdateControls } from '@/components/system/UpdateControls'
 import { useSystemUpdate } from '@/hooks/useSystemUpdate'
 import { VersionHistory } from '@/components/VersionHistory'
@@ -49,7 +48,6 @@ export function SystemPage() {
   const [consoleBusy, setConsoleBusy] = useState(false)
   const [rotateOpen, setRotateOpen] = useState(false)
   const [rotatedSecret, setRotatedSecret] = useState('')
-  const [copied, setCopied] = useState(false)
   const [restoreTarget, setRestoreTarget] = useState('')
   const update = useSystemUpdate()
   const { info, loading, checking, submitting, error, setError, load, canRollback, rollbackTo } = update
@@ -162,19 +160,15 @@ export function SystemPage() {
         <Tabs.ListContainer className="w-fit max-w-full overflow-x-auto">
           <Tabs.List aria-label={t('systemSettingsTitle')}>
             <Tab id="general" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
               <GearSix size={13} />{t('settingsTabGeneral')}
             </Tab>
             <Tab id="routing" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
               <ArrowsSplit size={13} />{t('settingsTabRouting')}
             </Tab>
             <Tab id="security" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
               <ShieldCheck size={13} />{t('settingsTabSecurity')}
             </Tab>
             <Tab id="updates" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator />
               <ArrowCircleUp size={13} />{t('settingsTabUpdates')}
             </Tab>
           </Tabs.List>
@@ -306,7 +300,7 @@ export function SystemPage() {
                 </div>
               </div>
             </div>
-            <code className="mono mt-4 block rounded-lg bg-surface-secondary px-3 py-2 text-caption text-muted">{consoleKey?.prefix || '—'}</code>
+            <CodeBlock className="mt-4 rounded-lg bg-surface-secondary px-3 py-2 text-muted">{consoleKey?.prefix || '—'}</CodeBlock>
             <p className="mt-3 text-caption leading-5 text-muted">{t('consoleKeyLead')}</p>
             <div className="mt-4 flex justify-end">
               <Button size="sm" variant="ghost" isPending={consoleBusy} onPress={() => setRotateOpen(true)}>{t('consoleKeyRotate')}</Button>
@@ -422,17 +416,11 @@ export function SystemPage() {
                 <Modal.CloseTrigger aria-label={t('close')} className="grid size-9 place-items-center rounded-lg text-muted hover:bg-surface-secondary"><X size={18} /></Modal.CloseTrigger>
               </Modal.Header>
               <Modal.Body className="px-6 pb-2">
-                <code className="mono block break-all rounded-lg bg-surface-secondary px-3 py-3 text-body">{rotatedSecret}</code>
+                <CodeBlock className="break-all rounded-lg bg-surface-secondary p-3 text-body">{rotatedSecret}</CodeBlock>
               </Modal.Body>
               <Modal.Footer className="justify-end">
                 <Button variant="ghost" onPress={() => setRotatedSecret('')}>{t('close')}</Button>
-                <Button onPress={() => {
-                  void copyText(rotatedSecret)
-                  setCopied(true)
-                  window.setTimeout(() => setCopied(false), 1200)
-                }}>
-                  <Copy size={14} />{copied ? t('copied') : t('copy')}
-                </Button>
+                <CodeBlockCopyButton value={rotatedSecret} variant="primary" size="md" />
               </Modal.Footer>
             </Modal.Dialog>
           </Modal.Container>
