@@ -679,6 +679,14 @@ CI 的 `push` 事件在当前提交检出后解析 `origin/main`，该远端跟�
 
 验证覆盖脚本语法检查和最新 CI 的完整 8 个热点包比较。
 
+### 2.94 Qoder PAT Bridge 代理配置并发读写竞态（本地修复）
+
+`internal/providers/qoder/pat.go` 在缓存 Bridge 锁内读取账号和全局代理设置，然后直接写入 Bridge 的 `ProxyURL`。请求路径同时在 `proxyCtx` 中无锁读取该字段。代理配置刷新与 Qoder 目录、配额、签到或聊天并发时会触发 Go race，并可能读取到不一致的代理字符串。缓存锁还包住了代理配置读取，导致不同账号的 Bridge 获取互相排队。
+
+现在 Bridge 用独立的读写锁保护代理值，缓存条目只串行化同一账号的 PAT/region 替换与代理刷新，SQLite 代理读取发生在全局 Bridge 缓存锁之外。新增 race 回归覆盖并发代理更新与 qauth 请求上下文创建。
+
+核对 [Bifrost transport v2.10.0](https://github.com/maximhq/bifrost/releases/tag/transports/v2.10.0) 的网络配置说明和 [LiteLLM HTTP client 缓存问题](https://github.com/BerriAI/litellm/issues/24929) 后，保留了请求级代理解析和显式生命周期边界，没有把可变代理配置写进共享无锁 client 状态。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

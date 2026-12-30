@@ -109,6 +109,7 @@ last-updated: 2026-12-30
 | R103 | OpenAI 流式拒答文本跨协议转换丢失 | 协议兼容 | 本地完成 |
 | R104 | 缺少工具调用索引时不同调用被合并 | 协议正确性 | 本地完成 |
 | R105 | 主分支性能门禁使用自身作为基线 | CI 正确性 | 本地完成 |
+| R106 | Qoder PAT Bridge 代理配置并发读写竞态 | 运行时正确性 | 本地完成 |
 
 ---
 
@@ -825,6 +826,12 @@ last-updated: 2026-12-30
 - `push` 事件检出主分支提交后，`origin/main` 与 candidate `HEAD` 指向同一提交，Benchstat 不再对比新提交与先前版本。
 - PR 继续以目标分支为基线；主分支 push 与本地 `main` 自比较时改用 `HEAD^`。显式 `BENCH_BASE` 可覆盖自动选择。
 - 验证：检查 Bash 语法，并通过最新主分支 CI 的热点基准作业对 8 个包完成比较。
+
+## R106 Qoder PAT Bridge 代理配置并发读写竞态（本地完成）
+
+- 缓存 Bridge 的 `ProxyURL` 在配置刷新时写入，在 qauth 请求上下文创建时读取，两个路径没有共享同步。账号 Bridge 获取还在全局缓存锁内读取 SQLite 代理设置。
+- 使用 Bridge 自己的读写锁保护有效代理值，并把同账号缓存条目更新与全局缓存 map 操作分开。代理读取不再占用全局 Bridge 缓存锁。
+- 验证：`go test -race ./internal/providers/qoder -run TestBridgeProxyURLConcurrentReadAndUpdate -count=10`。
 
 ## 历史执行顺序
 

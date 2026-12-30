@@ -73,6 +73,7 @@ type PATStore interface {
 }
 
 type cachedBridge struct {
+	mu     sync.Mutex
 	bridge *Bridge
 	patSig string // sha256 of PAT+region, to invalidate on rotate
 }

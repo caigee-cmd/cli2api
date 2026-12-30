@@ -36,10 +36,9 @@ type Bridge struct {
 	// PAT is the long-lived personal access token. Set at construction; never
 	// mutated.
 	PAT string
-	// ProxyURL is the Effective account/global proxy for qauth egress. Updated
-	// when the Bridge is resolved so operator proxy changes apply without
-	// invalidating the PAT cache entry.
-	ProxyURL string
+	// proxyMu protects the effective account/global proxy used by qauth egress.
+	proxyMu  sync.RWMutex
+	proxyURL string
 
 	// machineID / machineToken / machineType are derived from the account uid
 	// so they are stable across restarts. They are read concurrently from
@@ -150,7 +149,16 @@ func (b *Bridge) proxyCtx(ctx context.Context) context.Context {
 	if b == nil {
 		return ctx
 	}
-	return qauth.WithProxyURL(ctx, b.ProxyURL)
+	b.proxyMu.RLock()
+	proxyURL := b.proxyURL
+	b.proxyMu.RUnlock()
+	return qauth.WithProxyURL(ctx, proxyURL)
+}
+
+func (b *Bridge) setProxyURL(proxyURL string) {
+	b.proxyMu.Lock()
+	b.proxyURL = proxyURL
+	b.proxyMu.Unlock()
 }
 
 func (b *Bridge) Bootstrap(ctx context.Context) error {

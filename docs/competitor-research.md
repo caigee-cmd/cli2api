@@ -19,8 +19,8 @@ last-updated: 2026-12-30
 | Sub2API | [v0.2.33](https://github.com/Wei-Shaw/sub2api/releases/tag/v0.2.33) | 核对了发布说明中有关首段输出超时和切换的改动。CLI2API 新增角色声明帧之后收到可重试错误的回归。 |
 | Bifrost | [路由插件 v1.4.6](https://github.com/maximhq/bifrost/releases/tag/plugins/routing/v1.4.6) | 对照 [流式回归用例](https://github.com/maximhq/bifrost/blob/74ee83a43a9b656f7fb4623e8badeae00e7fb822/core/streamfallback_test.go)，验证响应已提交后继续使用当前流的错误语义。 |
 | CC Switch | [v4.0.65](https://github.com/farion1231/cc-switch/releases/tag/v4.0.65) | 对照 [客户端配置入口](https://github.com/farion1231/cc-switch/blob/0263bbd149451920325bb4fcaa30c52ce78e9a8b/README.md)，让控制台使用客户端自己的密钥测试对应协议和权限。 |
-| LiteLLM | [v1.116.0](https://github.com/BerriAI/litellm/releases/tag/v1.116.0) · 2026-12-29 | 发布说明和 [工具名重建器](https://github.com/BerriAI/litellm/blob/2bcc4599be251664695a92a41050165bf97aea86/litellm/litellm_core_utils/streaming_chunk_builder_utils.py) 核对了 refusal 分片保留与工具名 piece assembly。CLI2API 新增三协议回归并修复名称截断与 refusal 文本丢失。 |
-| Bifrost | [transport v2.10.0](https://github.com/maximhq/bifrost/releases/tag/transports/v2.10.0) · 2026-12-28 | 最新 transport 发布继续修复流式执行和路由边界。本轮保持首个输出后的终止和错误诊断回归，不以项目宣传性能数作本机对照。 |
+| LiteLLM | [v1.116.0](https://github.com/BerriAI/litellm/releases/tag/v1.116.0) · 2026-12-29 | 发布说明和 [工具名重建器](https://github.com/BerriAI/litellm/blob/2bcc4599be251664695a92a41050165bf97aea86/litellm/litellm_core_utils/streaming_chunk_builder_utils.py) 核对了 refusal 分片保留与工具名 piece assembly。另读了 [HTTP client TTL issue #24929](https://github.com/BerriAI/litellm/issues/24929)，将共享客户端缓存的淘汰与生命周期列为审查重点。CLI2API 新增三协议回归并修复名称截断、refusal 文本丢失和 Qoder Bridge 代理竞态。 |
+| Bifrost | [transport v2.10.0](https://github.com/maximhq/bifrost/releases/tag/transports/v2.10.0) · 2026-12-28 | 对照 [网络配置说明](https://github.com/maximhq/bifrost/blob/dev/docs/deployment-guides/config-json/client.mdx)，复核代理配置与共享 transport 的边界。最新 transport 发布继续修复流式执行和路由边界，本轮保持首个输出后的终止和错误诊断回归，不以项目宣传性能数作本机对照。 |
 
 ## 0. 核查深度说明
 

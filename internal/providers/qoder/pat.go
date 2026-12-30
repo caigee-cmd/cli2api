@@ -142,7 +142,10 @@ func patSignature(pat, region string) string {
 }
 
 func (c *Client) resolveEffectiveProxy(ctx context.Context, accountID string) string {
-	store, ok := any(c.patStore).(accountProxyLookup)
+	c.mu.RLock()
+	patStore := c.patStore
+	c.mu.RUnlock()
+	store, ok := any(patStore).(accountProxyLookup)
 	if !ok || store == nil {
 		return ""
 	}
@@ -196,20 +199,29 @@ func (c *Client) Bridge(ctx context.Context, accountID string) (*Bridge, error) 
 	}
 	sig := patSignature(pat, region)
 	c.bridgesMu.Lock()
-	defer c.bridgesMu.Unlock()
-	proxyURL := c.resolveEffectiveProxy(ctx, accountID)
-	if cached, ok := c.bridges[accountID]; ok && cached.patSig == sig {
-		cached.bridge.ProxyURL = proxyURL
-		return cached.bridge, nil
-	}
-	machineID, machineToken, machineType := deriveMachineIdentity(pat)
-	b := NewBridge(pat, qauth.RegionByName(region), machineID, machineToken, machineType)
-	b.ProxyURL = proxyURL
 	if c.bridges == nil {
 		c.bridges = make(map[string]*cachedBridge)
 	}
-	c.bridges[accountID] = &cachedBridge{bridge: b, patSig: sig}
-	return b, nil
+	cached := c.bridges[accountID]
+	if cached == nil {
+		cached = &cachedBridge{}
+		c.bridges[accountID] = cached
+	}
+	c.bridgesMu.Unlock()
+
+	cached.mu.Lock()
+	defer cached.mu.Unlock()
+	proxyURL := c.resolveEffectiveProxy(ctx, accountID)
+	if cached.bridge != nil && cached.patSig == sig {
+		cached.bridge.setProxyURL(proxyURL)
+		return cached.bridge, nil
+	}
+	machineID, machineToken, machineType := deriveMachineIdentity(pat)
+	bridge := NewBridge(pat, qauth.RegionByName(region), machineID, machineToken, machineType)
+	bridge.setProxyURL(proxyURL)
+	cached.bridge = bridge
+	cached.patSig = sig
+	return bridge, nil
 }
 
 func (c *Client) bridge(ctx context.Context, accountID string) (*Bridge, error) {
