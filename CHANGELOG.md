@@ -3,6 +3,22 @@
 Published user-facing notes for GitHub Releases and the console update page.
 Write upcoming notes as bilingual files in `changelog/unreleased/`.
 
+## 0.8.19 - 2026-12-30
+
+### English
+
+- Codex requests present the official stable CLI identity, `codex_cli_rs/0.180.0`.
+- Use the keyboard to choose an account provider, switch sign-in methods, and edit reasoning levels in a model pool.
+- Chat now has a single send or stop button, consistent attachment previews, and copy actions for tool arguments and runtime logs.
+- DevEco Code login on a deployed console now accepts the callback the operator copies from the browser: the `tempToken` / `siteId` / `code` form fields (DevTools Form Data), a "Copy as cURL" block in either the bash or the Windows cmd/PowerShell dialect, or the callback URL. Since the browser's redirect goes to `127.0.0.1` on the operator's own machine, the console's own loopback listener cannot receive it — the account card and the add-account wizard now show the copy-from-DevTools step in bold.
+
+### 中文
+
+- Codex 请求使用官方稳定版 CLI 身份 `codex_cli_rs/0.180.0`。
+- 添加账号时可用键盘选择供应商、切换登录方式，编辑调度组时也可用键盘选择思考档位。
+- 聊天的发送和停止共用一个按钮，输入框和消息里的附件预览保持一致。工具参数和运行日志支持一键复制。
+- 云端部署时 DevEco Code 登录可以粘贴浏览器里复制出来的回调：`tempToken` / `siteId` / `code` 表单字段（DevTools 的 Form Data）、bash 或 Windows cmd/PowerShell 两种格式的「Copy as cURL」文本，或回调 URL。浏览器跳转的 `127.0.0.1` 是操作者本机的回环地址，控制台的 loopback 监听收不到；账号卡片和添加账号向导现在会把「从开发者工具复制」这一步加粗提示。
+
 ## 0.8.18 - 2026-12-16
 
 ### English
