@@ -1062,7 +1062,12 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 				}
 			}
 			if choice.FinishReason != "" {
+				pendingIndexes := make([]int, 0, len(pendingToolNames))
 				for index := range pendingToolNames {
+					pendingIndexes = append(pendingIndexes, index)
+				}
+				sort.Ints(pendingIndexes)
+				for _, index := range pendingIndexes {
 					if err := startToolBlock(index, current.toolCalls[index]); err != nil {
 						return err
 					}
@@ -1081,7 +1086,13 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 	if err := closeText(); err != nil {
 		return stats, err
 	}
-	for index, call := range output.toolCalls {
+	toolIndexes := make([]int, 0, len(output.toolCalls))
+	for index := range output.toolCalls {
+		toolIndexes = append(toolIndexes, index)
+	}
+	sort.Ints(toolIndexes)
+	for _, index := range toolIndexes {
+		call := output.toolCalls[index]
 		if err := startToolBlock(index, call); err != nil {
 			return stats, err
 		}
