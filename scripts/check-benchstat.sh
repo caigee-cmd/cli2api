@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Compare hot-path benchmarks against the PR base or main (or $BENCH_BASE)
+# Compare against the PR base, push parent, local main, or explicit $BENCH_BASE.
 # and fail when a benchmark regresses significantly by more than 10%.
 # Works on shallow PR checkouts and when no local main ref exists.
+first_parent_base() {
+  local parent_sha
+  parent_sha="$(git rev-parse --verify --quiet 'HEAD^' 2>/dev/null || true)"
+  if [ -z "$parent_sha" ]; then
+    echo "benchstat: HEAD has no first parent baseline" >&2
+    exit 1
+  fi
+  printf '%s\n' "$parent_sha"
+}
+
 resolve_base() {
   if [ -n "${BENCH_BASE:-}" ]; then
     printf '%s\n' "$BENCH_BASE"
@@ -13,11 +23,23 @@ resolve_base() {
     printf 'origin/%s\n' "$GITHUB_BASE_REF"
     return
   fi
+  if [ "${GITHUB_EVENT_NAME:-}" = "push" ]; then
+    first_parent_base
+    return
+  fi
   if git rev-parse --verify --quiet origin/main >/dev/null; then
+    if [ "$(git rev-parse --verify 'origin/main^{commit}')" = "$(git rev-parse --verify 'HEAD^{commit}')" ]; then
+      first_parent_base
+      return
+    fi
     printf 'origin/main\n'
     return
   fi
   if git rev-parse --verify --quiet main >/dev/null; then
+    if [ "$(git rev-parse --verify 'main^{commit}')" = "$(git rev-parse --verify 'HEAD^{commit}')" ]; then
+      first_parent_base
+      return
+    fi
     printf 'main\n'
     return
   fi
@@ -37,6 +59,8 @@ if [ -z "$base_sha" ]; then
   echo "benchstat: baseline ${base} is unavailable; set BENCH_BASE to a valid commit SHA" >&2
   exit 1
 fi
+head_sha="$(git rev-parse --verify 'HEAD^{commit}')"
+echo "benchstat: comparing ${base_sha} against ${head_sha}"
 
 work="$(mktemp -d)"
 cleanup() {

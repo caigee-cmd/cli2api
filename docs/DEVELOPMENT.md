@@ -33,6 +33,7 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...  # expect no reachable vu
 # deadcode from cmd/server roots lists adapters/api facade hooks by design — docs/deadcode-allowlist.md
 
 # Hot-path benches (routing + prepare + ingress + session affinity + SSE; keep when touching these paths)
+# CI compares pull requests with their base branch and pushes with the first parent.
 go test ./internal/executor -bench='BenchmarkPickRoute|BenchmarkPool' -benchmem -count=1
 go test ./internal/core/route -bench=BenchmarkSelect -benchmem -count=1
 go test ./internal/accounts -bench='BenchmarkCanonicalModelID|BenchmarkNormalizeModelName' -benchmem -count=1
