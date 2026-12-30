@@ -1,5 +1,6 @@
+import { Button, Chip, CloseButton, NumberField, Popover, ToggleButton, Tooltip } from '@heroui/react'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
-import { ArrowClockwise, ArrowUp, Check, Cube, Minus, Pause, Play, Plus, Sparkle, Stack, User, Warning, Wrench, X } from '@phosphor-icons/react'
+import { ArrowClockwise, ArrowUp, Check, Cube, Pause, Play, Sparkle, Stack, User, Warning, Wrench, X } from '@phosphor-icons/react'
 
 /**
  * Queue flow for the overview live panel.
@@ -215,7 +216,7 @@ const took = (ms: number) => {
 
 /** Elapsed labels move on the frame clock. A setState here redraws the depth
  * chart and every job node; under live traffic that freezes the tab. */
-function paintLiveTimes(root: HTMLElement, now: number, pausedLabel: string) {
+function paintLiveTimes(root: HTMLElement, overlay: HTMLElement | null, now: number, pausedLabel: string) {
   for (const job of root.querySelectorAll<HTMLElement>('.ui-agqc__job')) {
     const status = job.dataset.status
     if (status !== 'queued' && status !== 'running') continue
@@ -240,7 +241,7 @@ function paintLiveTimes(root: HTMLElement, now: number, pausedLabel: string) {
       }
     }
   }
-  for (const el of root.querySelectorAll<HTMLElement>('[data-live-clock]')) {
+  for (const el of overlay?.querySelectorAll<HTMLElement>('[data-live-clock]') ?? []) {
     const enqueued = Number(el.dataset.enqueued)
     const started = Number(el.dataset.started)
     const text = el.dataset.liveClock === 'queue'
@@ -723,7 +724,7 @@ export function AgentQueue({
         if (root) {
           const anchor = clockAnchor.current
           const clock = anchor.at ? anchor.now + (performance.now() - anchor.at) : anchor.now
-          paintLiveTimes(root, clock, live.current.pausedLabel)
+          paintLiveTimes(root, popRef.current, clock, live.current.pausedLabel)
         }
       }
       if (live.current.needClock && t - lastClock > 1000) {
@@ -775,30 +776,8 @@ export function AgentQueue({
     onOpenChange?.(id, id ? jobs.find((j) => j.id === id) : undefined)
   }
   const [hover, setHover] = useState<string | null>(null)
-  const live2 = placed.filter((p) => p.shape !== 'gone')
-  const openPlaced = wantOpen ? live2.find((p) => p.job.id === wantOpen) : undefined
-  const hoverPlaced = !openPlaced && hover ? live2.find((p) => p.job.id === hover) : undefined
-  const cardOf = openPlaced ?? hoverPlaced
   useEffect(() => {
-    if (wantOpen && !openPlaced) setOpen(null)
-  })
-  useEffect(() => {
-    if (!openPlaced) return
-    const away = (e: PointerEvent) => {
-      const t = e.target as Node
-      if (popRef.current?.contains(t) || [...jobEls.current.values()].some((el) => el.contains(t))) return
-      setOpen(null)
-    }
-    document.addEventListener('pointerdown', away)
-    return () => document.removeEventListener('pointerdown', away)
-  })
-
-  const [popH, setPopH] = useState(120)
-  // Re-measure the popover after every render; state only updates when the height changed materially.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useLayoutEffect(() => {
-    const h = popRef.current?.offsetHeight
-    if (h && Math.abs(h - popH) > 1) setPopH(h)
+    if (wantOpen && !placed.some((p) => p.shape !== 'gone' && p.job.id === wantOpen)) setOpen(null)
   })
 
   const walkOrder = [
@@ -821,7 +800,6 @@ export function AgentQueue({
       ArrowLeft: () => focusJob(walkOrder[i - 1]),
       Home: () => focusJob(walkOrder[0]),
       End: () => focusJob(walkOrder[walkOrder.length - 1]),
-      Escape: () => wantOpen && setOpen(null),
     }
     if (!keys[e.key]) return
     e.preventDefault()
@@ -852,69 +830,84 @@ export function AgentQueue({
       j.status === 'queued' ? took(now - j.enqueuedAt) : j.status === 'running' ? (halted ? labels.paused : took(now - (j.startedAt ?? now))) : j.status === 'done' ? labels.done : labels.failed
     const s = mem.current.seen.get(j.id)
     const enter = s && !s.fresh ? Math.min(420, (p.index ?? 0) * 22) : 0
+    const pinned = !gone && wantOpen === j.id
+    const preview = !gone && !wantOpen && hover === j.id
     return (
-      <button
-        key={j.id}
-        ref={(el) => {
-          if (el) jobEls.current.set(j.id, el)
-          else jobEls.current.delete(j.id)
-        }}
-        type="button"
-        className="ui-agqc__job"
-        data-shape={p.shape}
-        data-kind={j.kind}
-        data-status={j.status}
-        data-flash={p.flash ? '' : undefined}
-        data-halted={halted ? '' : undefined}
-        data-priority={j.priority && j.priority !== 'normal' ? j.priority : undefined}
-        data-open={wantOpen === j.id ? '' : undefined}
-        data-enqueued={j.enqueuedAt}
-        data-started={j.startedAt}
-        data-estimate={j.status === 'running' && j.progress == null ? j.estimate : undefined}
-        tabIndex={!gone && activeId === j.id ? 0 : -1}
-        aria-hidden={gone || undefined}
-        aria-label={describe(p)}
-        aria-haspopup="dialog"
-        aria-expanded={wantOpen === j.id}
-        style={{ translate: `${p.box.x}px ${p.box.y}px`, width: p.box.w, height: p.box.h, '--p': p.p ?? progressOf(j), animationDelay: `${enter}ms` } as CSSProperties}
-        onPointerEnter={() => !gone && setHover(j.id)}
-        onPointerLeave={() => setHover((h) => (h === j.id ? null : h))}
-        onFocus={() => setActive(j.id)}
-        onClick={() => {
-          if (gone) return
-          setActive(j.id)
-          setOpen(wantOpen === j.id ? null : j.id)
-        }}
-        onKeyDown={(e) => onKey(e, j)}
-      >
-        <span className="ui-agqc__fill" aria-hidden="true" />
-        <span className="ui-agqc__job-in" aria-hidden="true">
-          <span className="ui-agqc__job-icon" data-logo={j.icon ? '' : undefined}>
-            {j.icon ?? <KindGlyph kind={j.kind} />}
-          </span>
-          <span className="ui-agqc__job-name" dir="auto">
-            {j.name}
-          </span>
-          {j.priority === 'high' && (
-            <span className="ui-agqc__badge" data-kind="high" title={labels.high}>
-              <ArrowUp size={10} weight="bold" />
+      <Popover key={j.id} isOpen={pinned} onOpenChange={(open) => {
+        setHover(null)
+        if (open) setActive(j.id)
+        setOpen(open ? j.id : null)
+      }}>
+        <Tooltip
+          delay={150}
+          closeDelay={0}
+          isDisabled={gone || Boolean(wantOpen)}
+          isOpen={preview}
+          onOpenChange={(open) => setHover((id) => open ? j.id : id === j.id ? null : id)}
+        >
+          <Button
+            variant="ghost"
+            ref={(el) => {
+              if (el) jobEls.current.set(j.id, el)
+              else jobEls.current.delete(j.id)
+            }}
+            type="button"
+            className="ui-agqc__job"
+            data-shape={p.shape}
+            data-kind={j.kind}
+            data-status={j.status}
+            data-flash={p.flash ? '' : undefined}
+            data-halted={halted ? '' : undefined}
+            data-priority={j.priority && j.priority !== 'normal' ? j.priority : undefined}
+            data-open={wantOpen === j.id ? '' : undefined}
+            data-enqueued={j.enqueuedAt}
+            data-started={j.startedAt}
+            data-estimate={j.status === 'running' && j.progress == null ? j.estimate : undefined}
+            excludeFromTabOrder={gone || activeId !== j.id}
+            aria-hidden={gone || undefined}
+            aria-label={describe(p)}
+            isDisabled={gone}
+            style={{ translate: `${p.box.x}px ${p.box.y}px`, width: p.box.w, height: p.box.h, '--p': p.p ?? progressOf(j), animationDelay: `${enter}ms` } as CSSProperties}
+            onFocus={() => setActive(j.id)}
+            onKeyDown={(e) => onKey(e, j)}
+          >
+            <span className="ui-agqc__fill" aria-hidden="true" />
+            <span className="ui-agqc__job-in" aria-hidden="true">
+              <span className="ui-agqc__job-icon" data-logo={j.icon ? '' : undefined}>
+                {j.icon ?? <KindGlyph kind={j.kind} />}
+              </span>
+              <span className="ui-agqc__job-name" dir="auto">
+                {j.name}
+              </span>
+              {j.priority === 'high' && (
+                <span className="ui-agqc__badge" data-kind="high" title={labels.high}>
+                  <ArrowUp size={10} weight="bold" />
+                </span>
+              )}
+              {attempt > 1 && (
+                <span className="ui-agqc__badge" data-kind="retry" title={labels.formatAttempt(attempt, j.maxAttempts)}>
+                  <ArrowClockwise size={10} weight="bold" />
+                  {attempt}
+                </span>
+              )}
+              <span className="ui-agqc__job-meta">{meta}</span>
             </span>
-          )}
-          {attempt > 1 && (
-            <span className="ui-agqc__badge" data-kind="retry" title={labels.formatAttempt(attempt, j.maxAttempts)}>
-              <ArrowClockwise size={10} weight="bold" />
-              {attempt}
-            </span>
-          )}
-          <span className="ui-agqc__job-meta">{meta}</span>
-        </span>
-      </button>
+          </Button>
+          <Tooltip.Content placement="bottom start" className="max-w-[calc(100vw-2rem)] bg-overlay p-3 text-foreground">
+            {preview && details(p, false)}
+          </Tooltip.Content>
+        </Tooltip>
+        <Popover.Content placement="bottom start" className="max-w-[calc(100vw-2rem)]">
+          <Popover.Dialog aria-label={j.name} className="p-3">
+            {pinned && details(p, true)}
+          </Popover.Dialog>
+        </Popover.Content>
+      </Popover>
     )
   }
 
-  const pop = (p: Placed) => {
+  const details = (p: Placed, pinned: boolean) => {
     const j = p.job
-    const pinned = !!openPlaced
     const attempt = j.attempt ?? 1
     const worker = j.worker ? workers.find((w) => w.id === j.worker) : undefined
     const rows: { k: string; v: string; clock?: 'queue' | 'run'; enqueued?: number; started?: number }[] = [
@@ -929,91 +922,58 @@ export function AgentQueue({
       { k: labels.priority, v: j.priority === 'high' ? labels.high : j.priority === 'low' ? labels.low : labels.normal },
       { k: labels.attempt, v: labels.formatAttempt(attempt, j.maxAttempts) },
     ]
-    const w = Math.min(L.narrow ? width - 2 * L.pad : 280, width - 16)
-    const below = p.box.y + p.box.h + 6
-    const y = below + popH > L.height + 120 && p.box.y - popH - 6 > 0 ? p.box.y - popH - 6 : below
-    const x = clamp(p.box.x, 8, width - w - 8)
     const halted = j.status === 'running' && (j.worker ? workerHalted(j.worker) : limited)
     const pill = halted ? labels.paused : labels.status[j.status]
     return (
-      <div
-        key={j.id}
-        ref={popRef}
-        className="ui-agqc__pop"
-        role={pinned ? 'dialog' : 'tooltip'}
-        aria-label={j.name}
-        data-pinned={pinned ? '' : undefined}
-        data-kind={j.kind}
-        data-status={halted ? 'halted' : j.status}
-        style={{ translate: `${x}px ${y}px`, width: w }}
-        onKeyDown={(e) => {
-          if (e.key !== 'Escape') return
-          e.stopPropagation()
-          setOpen(null)
-          jobEls.current.get(j.id)?.focus()
-        }}
-      >
-        <div className="ui-agqc__pop-head">
-          <span className="ui-agqc__pop-icon" data-logo={j.icon ? '' : undefined}>
+      <div ref={popRef} className="grid w-64 max-w-full gap-2.5 text-caption text-foreground">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-surface-secondary [&>svg]:size-4">
             {j.icon ?? <KindGlyph kind={j.kind} />}
           </span>
-          <span className="ui-agqc__pop-who">
-            <span className="ui-agqc__pop-name" dir="auto">{j.name}</span>
-            <span className="ui-agqc__pop-kind" dir="auto">
+          <span className="grid min-w-0 flex-1">
+            <span className="font-medium wrap-anywhere" dir="auto">{j.name}</span>
+            <span className="truncate text-muted" dir="auto">
               {labels.kind[j.kind]}
               {j.detail ? ` · ${j.detail}` : ''}
             </span>
           </span>
-          <span className="ui-agqc__pill" data-status={halted ? 'halted' : j.status}>{pill}</span>
-          {pinned && (
-            <button
-              type="button"
-              className="ui-agqc__close"
-              aria-label={labels.close}
-              onClick={() => {
-                setOpen(null)
-                jobEls.current.get(j.id)?.focus()
-              }}
-            >
-              <X size={14} />
-            </button>
-          )}
+          <Chip size="sm" variant="soft" color={halted ? 'warning' : j.status === 'failed' ? 'danger' : j.status === 'done' ? 'success' : 'default'}>{pill}</Chip>
+          {pinned && <CloseButton aria-label={labels.close} slot="close" />}
         </div>
-        <dl className="ui-agqc__pop-stats">
+        <dl className="grid grid-cols-2 gap-x-3 gap-y-2 rounded-lg bg-surface-secondary p-2.5">
           {rows.map((row) => (
             <div key={row.k}>
-              <dt>{row.k}</dt>
-              <dd data-live-clock={row.clock} data-enqueued={row.enqueued} data-started={row.started}>{row.v}</dd>
+              <dt className="text-muted">{row.k}</dt>
+              <dd className="truncate font-medium tabular-nums" data-live-clock={row.clock} data-enqueued={row.enqueued} data-started={row.started}>{row.v}</dd>
             </div>
           ))}
         </dl>
         {j.error && (
-          <p className="ui-agqc__pop-error">
+          <p className="flex gap-2 rounded-lg bg-danger/10 p-2 text-danger wrap-anywhere">
             <Warning size={12} />
             <span dir="auto">{j.error}</span>
           </p>
         )}
         {pinned && (onPromote || onCancel) && (j.status === 'queued' || j.status === 'running') && (
-          <div className="ui-agqc__pop-actions">
+          <div className="flex gap-2">
             {onPromote && j.status === 'queued' && (p.index ?? 0) > 0 && (
-              <button type="button" className="ui-agqc__btn" onClick={() => onPromote(j)}>
+              <Button size="sm" variant="secondary" onPress={() => onPromote(j)}>
                 <ArrowUp size={12} weight="bold" />
                 {labels.high}
-              </button>
+              </Button>
             )}
             {onCancel && (
-              <button
-                type="button"
-                className="ui-agqc__btn"
-                data-kind="danger"
-                onClick={() => {
+              <Button
+                size="sm"
+                variant="danger-soft"
+                onPress={() => {
                   onCancel(j)
                   setOpen(null)
                 }}
               >
                 <X size={10} />
                 {labels.failed}
-              </button>
+              </Button>
             )}
           </div>
         )}
@@ -1047,8 +1007,6 @@ export function AgentQueue({
   ]
   const left = activeLimit ? Math.max(0, Math.ceil((activeLimit.until - now) / 1000)) : 0
   const pillText = state === 'paused' ? labels.paused : state === 'live' ? labels.live : labels.idle
-  const canLess = workers.length > minConcurrency
-  const canMore = workers.length < maxConcurrency
 
   return (
     <div
@@ -1075,21 +1033,25 @@ export function AgentQueue({
         </span>
         <span className="ui-agqc__tools">
           {onPausedChange && (
-            <button type="button" className="ui-agqc__btn" aria-pressed={paused} aria-label={paused ? labels.live : labels.paused} onClick={() => onPausedChange(!paused)}>
+            <ToggleButton size="sm" isSelected={paused} aria-label={paused ? labels.live : labels.paused} onChange={onPausedChange}>
               {paused ? <Play size={14} /> : <Pause size={14} />}
-              <span className="ui-agqc__btn-text">{paused ? labels.live : labels.paused}</span>
-            </button>
+              {paused ? labels.live : labels.paused}
+            </ToggleButton>
           )}
           {onConcurrencyChange && (
-            <span className="ui-agqc__stepper" role="group" aria-label={labels.workers}>
-              <button type="button" aria-label={labels.workers} disabled={!canLess} onClick={() => canLess && onConcurrencyChange(workers.length - 1)}>
-                <Minus size={14} />
-              </button>
-              <output className="ui-agqc__stepper-value" aria-live="polite">{workers.length}</output>
-              <button type="button" aria-label={labels.workers} disabled={!canMore} onClick={() => canMore && onConcurrencyChange(workers.length + 1)}>
-                <Plus size={14} />
-              </button>
-            </span>
+            <NumberField
+              aria-label={labels.workers}
+              minValue={minConcurrency}
+              maxValue={maxConcurrency}
+              value={workers.length}
+              onChange={(value) => { if (Number.isFinite(value)) onConcurrencyChange(value) }}
+            >
+              <NumberField.Group>
+                <NumberField.DecrementButton />
+                <NumberField.Input className="w-8 text-center" />
+                <NumberField.IncrementButton />
+              </NumberField.Group>
+            </NumberField>
           )}
         </span>
       </header>
@@ -1173,7 +1135,6 @@ export function AgentQueue({
           <div className="ui-agqc__jobs" role="group" aria-label={`${labels.running} ${busyCount}, ${labels.waiting} ${order.length}`}>
             {placed.map(job)}
           </div>
-          {cardOf && pop(cardOf)}
         </div>
 
         <div className="ui-agqc__chart" style={{ '--ui-agqc-gutter': `${gutter}px` } as CSSProperties}>
@@ -1282,7 +1243,6 @@ const css = /* css */ `
   --ui-agqc-focus: var(--focus, var(--foreground));
   --ui-agqc-shadow: 0 0 0 0.5px var(--border), 0 1px 2px color-mix(in oklab, var(--foreground) 6%, transparent);
   --ui-agqc-lift: 0 0 0 0.5px var(--border), 0 1px 2px color-mix(in oklab, var(--foreground) 5%, transparent);
-  --ui-agqc-pop: 0 0 0 0.5px var(--border), 0 12px 28px -10px color-mix(in oklab, var(--foreground) 18%, transparent);
   --ui-agqc-ease: cubic-bezier(0.32, 0.72, 0.24, 1);
   position: relative;
   box-sizing: border-box;
@@ -1304,8 +1264,6 @@ const css = /* css */ `
 .ui-agqc[data-embedded] { background: transparent; box-shadow: none; border-radius: 0; }
 .ui-agqc[data-embedded] .ui-agqc__head { display: none; }
 .ui-agqc *, .ui-agqc *::before, .ui-agqc *::after { box-sizing: border-box; }
-:where(.ui-agqc) button { margin: 0; padding: 0; border: 0; background: none; font: inherit; color: inherit; text-align: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
-.ui-agqc button:focus-visible { outline: 2px solid var(--ui-agqc-focus); outline-offset: 2px; }
 .ui-agqc :is(p, dl, dd) { margin: 0; }
 .ui-agqc svg { display: block; flex: none; }
 .ui-agqc__num { font-variant-numeric: tabular-nums; }
@@ -1321,16 +1279,6 @@ const css = /* css */ `
 .ui-agqc__pill[data-status="failed"] { background: var(--ui-agqc-error-bg); color: var(--ui-agqc-error-ink); }
 .ui-agqc__pulse { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: ui-agqc-pulse 1400ms ease-in-out infinite; }
 .ui-agqc__tools { display: flex; flex: none; align-items: center; gap: 8px; margin-left: auto; }
-.ui-agqc__btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px 0 6px; border-radius: calc(var(--aui-radius, 7px) - 1px); background: var(--surface); box-shadow: var(--ui-agqc-shadow); font-size: 13px; font-weight: 500; color: var(--ui-agqc-strong); white-space: nowrap; transition: background-color 140ms ease; }
-.ui-agqc__btn > svg { width: 16px; height: 16px; color: var(--muted); }
-.ui-agqc__btn:hover { background: color-mix(in oklab, var(--foreground) 3%, var(--surface)); }
-.ui-agqc__btn[aria-pressed="true"], .ui-agqc__btn[aria-pressed="true"] > svg { color: var(--ui-agqc-brand-fg); }
-.ui-agqc__btn[data-kind="danger"], .ui-agqc__btn[data-kind="danger"] > svg { color: var(--ui-agqc-error-ink); }
-.ui-agqc__stepper { display: inline-flex; align-items: center; height: 28px; padding: 0 2px 0 10px; border-radius: calc(var(--aui-radius, 7px) - 1px); background: var(--surface); box-shadow: var(--ui-agqc-shadow); }
-.ui-agqc__stepper button { display: grid; place-items: center; width: 24px; height: 24px; border-radius: calc(var(--aui-radius-sm, 5px) - 1px); color: var(--muted); transition: background-color 140ms ease, color 140ms ease; }
-.ui-agqc__stepper button:hover:not(:disabled) { background: var(--ui-agqc-fill); color: var(--ui-agqc-ink); }
-.ui-agqc__stepper button:disabled { opacity: 0.35; cursor: default; }
-.ui-agqc__stepper-value { min-width: 18px; font-weight: 500; color: var(--ui-agqc-strong); text-align: center; font-variant-numeric: tabular-nums; }
 .ui-agqc__card { position: relative; }
 .ui-agqc__stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 12px 0; border-bottom: 0.5px solid var(--ui-agqc-line); }
 .ui-agqc__stat { display: grid; gap: 2px; min-width: 0; padding: 0 16px; }
@@ -1385,6 +1333,10 @@ const css = /* css */ `
 .ui-agqc .ui-agqc__job[data-status="done"] { --k-bg: var(--ui-agqc-ok-bg); --k-edge: var(--ui-agqc-ok-edge); --k-ink: var(--ui-agqc-ok-fg); --k-sq: var(--ui-agqc-ok-edge); }
 .ui-agqc__jobs { position: absolute; inset: 0; pointer-events: none; }
 .ui-agqc__job {
+  min-width: 0;
+  padding: 0;
+  text-align: inherit;
+  color: inherit;
   z-index: 1;
   display: block;
   overflow: hidden;
@@ -1420,25 +1372,6 @@ const css = /* css */ `
 .ui-agqc__job[data-shape="bar"] .ui-agqc__fill::before { transition: opacity 300ms var(--ui-agqc-ease); content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, var(--ui-agqc-card), transparent) -60px 0 / 60px 100% no-repeat; opacity: 0.7; animation: ui-agqc-sweep 1500ms linear infinite; }
 .ui-agqc__job[data-shape="bar"] .ui-agqc__fill::after { transition: opacity 300ms var(--ui-agqc-ease); content: ""; position: absolute; top: 0; bottom: 0; left: calc(var(--p) * 100% - 28px); width: 28px; background: linear-gradient(90deg, transparent, var(--k-edge)); animation: ui-agqc-glow 1100ms ease-in-out infinite alternate; }
 .ui-agqc__job[data-shape="gone"] .ui-agqc__fill { opacity: 0; }
-.ui-agqc__pop { z-index: 5; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px; border-radius: var(--aui-radius-lg, 10px); background: var(--overlay, var(--ui-agqc-card)); box-shadow: var(--ui-agqc-pop); pointer-events: none; transition: translate ${MOVE}ms var(--ui-agqc-ease); animation: ui-agqc-open 200ms var(--ui-agqc-ease) both; }
-.ui-agqc__pop[data-pinned] { pointer-events: auto; }
-.ui-agqc__pop-head { display: flex; align-items: center; min-width: 0; }
-.ui-agqc__pop-icon { display: grid; flex: none; place-items: center; width: 28px; height: 28px; margin-right: 10px; border-radius: 6px; background: var(--k-bg); color: var(--k-ink); }
-.ui-agqc__pop-icon[data-logo] { background: var(--ui-agqc-card); box-shadow: var(--ui-agqc-shadow); }
-.ui-agqc__pop-icon > svg { width: 15px; height: 15px; }
-.ui-agqc__pop-who { display: grid; flex: 1; min-width: 0; }
-.ui-agqc__pop-name { font-weight: 500; line-height: 18px; color: var(--ui-agqc-strong); overflow-wrap: anywhere; }
-.ui-agqc__pop-kind { display: -webkit-box; overflow: hidden; font-size: 12px; line-height: 16px; color: var(--ui-agqc-muted); overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.ui-agqc__pop-head .ui-agqc__pill { height: 18px; margin-left: 8px; padding: 0 6px; border-radius: calc(var(--aui-radius-sm, 5px) - 1px); font-size: 11px; }
-.ui-agqc__close { display: grid; flex: none; place-items: center; width: 28px; height: 28px; margin: -2px -4px 0 4px; border-radius: calc(var(--aui-radius-sm, 5px) + 1px); color: var(--ui-agqc-muted); transition: background-color 140ms ease, color 140ms ease; }
-.ui-agqc__close:hover { background: var(--ui-agqc-fill); color: var(--ui-agqc-ink); }
-.ui-agqc__pop-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; padding: 8px 10px; border-radius: 8px; background: color-mix(in oklab, var(--foreground) 3%, transparent); box-shadow: inset 0 0 0 0.5px var(--ui-agqc-line); }
-.ui-agqc__pop-stats dt { font-size: 10px; font-weight: 500; line-height: 16px; letter-spacing: 0.5px; text-transform: uppercase; color: var(--ui-agqc-muted); }
-.ui-agqc__pop-stats dd { overflow: hidden; font-weight: 500; line-height: 20px; color: var(--ui-agqc-ink); white-space: nowrap; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
-.ui-agqc__pop-error { display: flex; gap: 8px; min-width: 0; overflow-wrap: anywhere; padding: 8px 10px; border-radius: 8px; background: var(--ui-agqc-error-bg); font-size: 12px; line-height: 16px; color: var(--ui-agqc-error-ink); }
-.ui-agqc__pop-error > svg { margin-top: 2px; }
-.ui-agqc__pop-actions { display: flex; gap: 8px; }
-.ui-agqc__pop-actions .ui-agqc__btn > svg { width: 12px; height: 12px; }
 .ui-agqc__chart { padding: 12px 16px 12px; }
 .ui-agqc__chart-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; line-height: 16px; white-space: nowrap; }
 .ui-agqc__chart-title { font-size: 10px; font-weight: 500; letter-spacing: 0.5px; text-transform: uppercase; color: var(--ui-agqc-muted); }
@@ -1480,7 +1413,6 @@ const css = /* css */ `
 @keyframes ui-agqc-sweep { to { background-position: calc(100% + 60px) 0; } }
 @keyframes ui-agqc-glow { from { filter: opacity(0.45); } to { filter: opacity(1); } }
 @keyframes ui-agqc-pulse { 50% { opacity: 0.35; } }
-@keyframes ui-agqc-open { from { opacity: 0; transform: translateY(-4px) scale(0.97); } }
 @keyframes ui-agqc-hit { 0% { opacity: 0.45; transform: scale(1); } 100% { opacity: 0; transform: scale(1.45); } }
 @keyframes ui-agqc-ping { 0% { opacity: 0.5; transform: scale(1); } 100% { opacity: 0; transform: scale(2.8); } }
 @keyframes ui-agqc-shake { 20% { transform: translateX(-3px); } 40% { transform: translateX(3px); } 60% { transform: translateX(-2px); } 80% { transform: translateX(1px); } }

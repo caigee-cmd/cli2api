@@ -1,9 +1,9 @@
-import { CopyIcon } from '@/components/motion/CopyIcon'
+import { FileUpload } from '@/components/ui/FileUpload'
+import { CodeBlockCopyButton } from '@/components/ui/CodeBlock'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { duration, ease, gsap } from '@/lib/motion'
-import { Button, Description, Input, Label, Modal, NumberField, TextArea } from '@heroui/react'
-import { ArrowSquareOut, CaretLeft, CaretRight, CheckCircle, FileCode, Key, ShieldCheck, X } from '@phosphor-icons/react'
-import { copyText } from '@/lib/clipboard'
+import { Button, Card, Description, Disclosure, Input, Label, Modal, NumberField, TextArea } from '@heroui/react'
+import { ArrowSquareOut, CaretLeft, CheckCircle, FileCode, Key, ShieldCheck, X } from '@phosphor-icons/react'
 import { BrandMark } from '@/components/BrandMark'
 import { CaiaiSoftLink } from '@/components/CaiaiSoftLink'
 import { ProviderMark } from '@/components/ProviderMark'
@@ -178,7 +178,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   const [phase, setPhase] = useState<Phase>('idle')
   const [message, setMessage] = useState('')
   const [authUrl, setAuthUrl] = useState('')
-  const [authCopied, setAuthCopied] = useState(false)
   const [callbackUrl, setCallbackUrl] = useState('')
   const [codexLoginMethod, setCodexLoginMethod] = useState<'cli' | 'chatgpt'>('cli')
   const [kiroLoginMethod, setKiroLoginMethod] = useState<'builder_id' | 'idc' | 'sso' | 'microsoft'>('builder_id')
@@ -188,7 +187,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
   const prevStep = useRef<Step | null>(null)
   const createdId = useRef<string>('')
   const pollTimer = useRef<number | null>(null)
-  const fileInput = useRef<HTMLInputElement>(null)
 
   function stopPolling() {
     if (pollTimer.current !== null) {
@@ -294,7 +292,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
     setPhase('idle')
     setMessage('')
     setAuthUrl('')
-    setAuthCopied(false)
     setCallbackUrl('')
     setCodexLoginMethod('cli')
     createdId.current = ''
@@ -634,17 +631,12 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
     }
   }
 
-  function onPickFile() {
-    fileInput.current?.click()
-  }
-
-  function onFileChange(event: React.ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0]
-    if (!file) return
-    const reader = new FileReader()
-    reader.onload = () => setJson(String(reader.result || ''))
-    reader.readAsText(file)
-    event.target.value = ''
+  async function onFileChange([file]: File[]) {
+    try {
+      setJson(await file.text())
+    } catch {
+      setMessage(t('wizardBadJson'))
+    }
   }
 
   const tabPending = (key: TabKey) => busy && tab === key
@@ -723,7 +715,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                 </>
               ) : (
                 <>
-                  <div className="card flex flex-row items-center gap-3 rounded-xl bg-surface px-3 py-2.5">
+                  <Card className="flex-row items-center gap-3 rounded-xl px-3 py-2.5">
                     <span className="shrink-0"><ProviderMark provider={activeOption?.provider} size={18} /></span>
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-body font-medium text-foreground">{activeOption ? optionLabel(activeOption, t) : t('accountType')}</div>
@@ -732,7 +724,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                     <Button size="sm" variant="ghost" onPress={() => setStep('method')} isDisabled={busy || Boolean(createdId.current)}>
                       <CaretLeft size={12} />{t('wizardBack')}
                     </Button>
-                  </div>
+                  </Card>
                   <div className="mt-4 space-y-3">
                     <div className="flex flex-col gap-1.5">
                       <Label className="text-body font-medium text-muted">{t('accountName')}</Label>
@@ -745,68 +737,67 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                         autoFocus
                       />
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setAdvancedOpen((open) => !open)}
-                      aria-expanded={advancedOpen}
-                      className="inline-flex items-center gap-1 text-caption font-medium text-muted transition-colors hover:text-foreground"
-                    >
-                      <CaretRight size={12} className={`transition-transform duration-200 ${advancedOpen ? 'rotate-90' : ''}`} />
-                      {t('wizardAdvanced')}
-                    </button>
-                    {advancedOpen ? (
-                      <div className="card gap-3 rounded-xl bg-surface px-3.5 py-3.5">
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                          <div className="space-y-1.5">
-                            <Label className="text-body font-medium text-muted">{t('maxInflight')}</Label>
-                            <NumberField
-                              value={maxInFlight}
-                              onChange={(value) => setMaxInFlight(value ?? 4)}
-                              minValue={1}
-                              maxValue={32}
-                              isDisabled={settingsLocked}
-                              isRequired
-                            >
-                              <NumberField.Group className="w-full">
-                                <NumberField.DecrementButton />
-                                <NumberField.Input aria-label={t('maxInflight')} />
-                                <NumberField.IncrementButton />
-                              </NumberField.Group>
-                            </NumberField>
-                            <Description className="text-caption leading-5 text-muted">{t('maxInflightHint')}</Description>
+                    <Disclosure isExpanded={advancedOpen} onExpandedChange={setAdvancedOpen}>
+                      <Disclosure.Heading>
+                        <Disclosure.Trigger className="inline-flex items-center gap-1 text-caption font-medium text-muted hover:text-foreground">
+                          {t('wizardAdvanced')}
+                          <Disclosure.Indicator />
+                        </Disclosure.Trigger>
+                      </Disclosure.Heading>
+                      <Disclosure.Content>
+                        <Card className="mt-2 gap-3 rounded-xl p-3.5">
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div className="space-y-1.5">
+                              <Label className="text-body font-medium text-muted">{t('maxInflight')}</Label>
+                              <NumberField
+                                value={maxInFlight}
+                                onChange={(value) => setMaxInFlight(value ?? 4)}
+                                minValue={1}
+                                maxValue={32}
+                                isDisabled={settingsLocked}
+                                isRequired
+                              >
+                                <NumberField.Group className="w-full">
+                                  <NumberField.DecrementButton />
+                                  <NumberField.Input aria-label={t('maxInflight')} />
+                                  <NumberField.IncrementButton />
+                                </NumberField.Group>
+                              </NumberField>
+                              <Description className="text-caption leading-5 text-muted">{t('maxInflightHint')}</Description>
+                            </div>
+                            <div className="space-y-1.5">
+                              <Label className="text-body font-medium text-muted">{t('priority')}</Label>
+                              <NumberField
+                                value={priority}
+                                onChange={(value) => setPriority(value ?? 50)}
+                                minValue={1}
+                                maxValue={100}
+                                isDisabled={settingsLocked}
+                                isRequired
+                              >
+                                <NumberField.Group className="w-full">
+                                  <NumberField.DecrementButton />
+                                  <NumberField.Input aria-label={t('priority')} />
+                                  <NumberField.IncrementButton />
+                                </NumberField.Group>
+                              </NumberField>
+                              <Description className="text-caption leading-5 text-muted">{t('priorityHint')}</Description>
+                            </div>
                           </div>
                           <div className="space-y-1.5">
-                            <Label className="text-body font-medium text-muted">{t('priority')}</Label>
-                            <NumberField
-                              value={priority}
-                              onChange={(value) => setPriority(value ?? 50)}
-                              minValue={1}
-                              maxValue={100}
-                              isDisabled={settingsLocked}
-                              isRequired
-                            >
-                              <NumberField.Group className="w-full">
-                                <NumberField.DecrementButton />
-                                <NumberField.Input aria-label={t('priority')} />
-                                <NumberField.IncrementButton />
-                              </NumberField.Group>
-                            </NumberField>
-                            <Description className="text-caption leading-5 text-muted">{t('priorityHint')}</Description>
+                            <Label className="text-body font-medium text-muted">{t('proxyUrl')}</Label>
+                            <Input
+                              value={proxyUrl}
+                              onChange={(event) => setProxyUrl(event.target.value)}
+                              placeholder={t('proxyUrlPlaceholder')}
+                              aria-label={t('proxyUrl')}
+                              disabled={settingsLocked}
+                            />
+                            <Description className="text-caption leading-5 text-muted">{t('accountProxyUrlHint')}</Description>
                           </div>
-                        </div>
-                        <div className="space-y-1.5">
-                          <Label className="text-body font-medium text-muted">{t('proxyUrl')}</Label>
-                          <Input
-                            value={proxyUrl}
-                            onChange={(event) => setProxyUrl(event.target.value)}
-                            placeholder={t('proxyUrlPlaceholder')}
-                            aria-label={t('proxyUrl')}
-                            disabled={settingsLocked}
-                          />
-                          <Description className="text-caption leading-5 text-muted">{t('accountProxyUrlHint')}</Description>
-                        </div>
-                      </div>
-                    ) : null}
+                        </Card>
+                      </Disclosure.Content>
+                    </Disclosure>
                   </div>
 
                   {isZhipu ? (
@@ -902,7 +893,6 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                         setTab(next as TabKey)
                         setMessage('')
                         setAuthUrl('')
-                        setAuthCopied(false)
                       }
                     }}
                     ariaLabel={t('authentication')}
@@ -951,32 +941,19 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                           </>
                         ) : null}
                         {authUrl ? (
-                          <div className="card rounded-xl bg-surface px-3 py-2.5">
+                          <Card className="gap-2 rounded-xl px-3 py-2.5">
                             <div className="flex items-center gap-2 text-caption">
                               <StatusIcon phase={phase} busy={busy} tab={tab} forTab="browser" />
                               <span className="text-muted">{message || t('loginOpenMsg')}</span>
                             </div>
-                            <code className="mono mt-2 block break-all text-caption leading-5 text-foreground">{authUrl}</code>
-                            <div className="mt-2 flex flex-wrap gap-2">
+                            <code className="mono block break-all text-caption leading-5 text-foreground">{authUrl}</code>
+                            <div className="flex flex-wrap gap-2">
                               <Button size="sm" variant="secondary" onPress={() => window.open(authUrl, '_blank', 'noopener,noreferrer')}>
                                 <ArrowSquareOut size={14} />{t('openAuthUrl')}
                               </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onPress={() => {
-                                  void copyText(authUrl).then((ok) => {
-                                    if (!ok) return
-                                    setAuthCopied(true)
-                                    window.setTimeout(() => setAuthCopied(false), 1100)
-                                  })
-                                }}
-                              >
-                                <CopyIcon copied={authCopied} />
-                                {authCopied ? t('copied') : t('copy')}
-                              </Button>
+                              <CodeBlockCopyButton value={authUrl} />
                             </div>
-                          </div>
+                          </Card>
                         ) : null}
                         {message && !authUrl ? (
                           <p className="flex items-center gap-2 rounded-lg bg-surface-secondary px-3 py-2 text-caption">{isDone ? <CheckCircle size={14} className="shrink-0 text-success" /> : null}<span className={isDone ? 'font-medium text-foreground' : 'text-muted'}>{message}</span></p>
@@ -1018,8 +995,7 @@ export function AddAccountModal({ isOpen, onClose, onAdded }: Props) {
                       <>
                         <div className="flex items-center justify-between gap-3">
                           <span className="text-caption font-medium text-muted">JSON</span>
-                          <Button size="sm" variant="secondary" onPress={onPickFile} isDisabled={busy}><FileCode size={13} />{t('wizardChooseFile')}</Button>
-                          <input ref={fileInput} type="file" accept="application/json,.json" className="hidden" onChange={onFileChange} />
+                          <FileUpload label={t('wizardChooseFile')} icon={<FileCode size={13} />} isDisabled={busy} onFilesAdded={onFileChange} />
                         </div>
                         <TextArea className="min-h-32 font-mono text-caption" value={json} onChange={(event) => setJson(event.target.value)} placeholder={t('wizardImportPh')} aria-label={t('tabImport')} disabled={busy} />
                         {message ? (

@@ -1,3 +1,4 @@
+import { Button } from '@heroui/react'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { CountUp } from '@/components/overview/CountUp'
 import { formatPercent } from '@/lib/format'
@@ -102,16 +103,16 @@ export function UsageShare({
       </div>
       <div className="usage-share__bar">
         {shown.map((part) => (
-          <button
+          <Button
             key={part.id}
-            type="button"
+            size="sm" variant="ghost"
             className="usage-share__seg"
             style={{ flexGrow: part.value, background: colorFor(part.id) }}
             data-active={active === part.id ? '' : undefined}
             aria-label={`${part.label} ${format(part.value)}`}
-            onMouseEnter={() => focus(part.id)}
+            onHoverStart={() => focus(part.id)}
             onFocus={() => focus(part.id)}
-            onClick={part.id === OTHER_ID || !onOpen ? undefined : () => onOpen(part.id)}
+            onPress={part.id === OTHER_ID || !onOpen ? undefined : () => onOpen(part.id)}
           />
         ))}
       </div>
@@ -128,12 +129,12 @@ export function UsageShare({
               className="usage-share__row"
               data-active={active === part.id ? '' : undefined}
             >
-              <button
-                type="button"
+              <Button
+                size="sm" variant="ghost"
                 className="usage-share__hit"
-                onMouseEnter={() => focus(part.id)}
+                onHoverStart={() => focus(part.id)}
                 onFocus={() => focus(part.id)}
-                onClick={open}
+                onPress={open}
               >
                 <span className="usage-share__swatch" style={{ background: colorFor(part.id) }} />
                 <span className="min-w-0 flex-1 truncate text-body">{part.label}</span>
@@ -141,7 +142,7 @@ export function UsageShare({
                 <span className="mono inline-flex w-16 justify-end text-body">
                   <CountUp value={part.value} kind="compact" />
                 </span>
-              </button>
+              </Button>
             </li>
           )
         })}

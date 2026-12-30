@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { Card, Tab, Table, Tabs, type TableSortDirection } from '@heroui/react'
+import { Button, Card, Tab, Table, Tabs, type TableSortDirection } from '@heroui/react'
 import { ChartBar, Cube, Stack, UsersThree } from '@phosphor-icons/react'
 import { fetchRequestStats, type RequestStats, type RequestStatsDim, type RequestStatsNamed } from '@/api/logs'
 import { fetchAccounts } from '@/api/overview'
@@ -259,9 +259,9 @@ export function UsagePage() {
           <Tabs selectedKey={dim} onSelectionChange={(key) => setDim(String(key) as RequestStatsDim)}>
             <Tabs.ListContainer className="w-fit">
               <Tabs.List aria-label={t('usageTitle')}>
-                <Tab id="model" className="gap-1.5 whitespace-nowrap"><Tabs.Indicator className="transition-none" /><Cube size={14} />{t('usageByModel')}</Tab>
-                <Tab id="account" className="gap-1.5 whitespace-nowrap"><Tabs.Indicator className="transition-none" /><UsersThree size={14} />{t('usageByAccount')}</Tab>
-                <Tab id="provider" className="gap-1.5 whitespace-nowrap"><Tabs.Indicator className="transition-none" /><Stack size={14} />{t('usageByProvider')}</Tab>
+                <Tab id="model" className="gap-1.5 whitespace-nowrap"><Cube size={14} />{t('usageByModel')}</Tab>
+                <Tab id="account" className="gap-1.5 whitespace-nowrap"><UsersThree size={14} />{t('usageByAccount')}</Tab>
+                <Tab id="provider" className="gap-1.5 whitespace-nowrap"><Stack size={14} />{t('usageByProvider')}</Tab>
               </Tabs.List>
             </Tabs.ListContainer>
           </Tabs>
@@ -334,17 +334,16 @@ export function UsagePage() {
                 return (
                   <article
                     key={row.key}
-                    className={`space-y-3 px-5 py-4 ${clickable ? 'cursor-pointer' : ''} ${shareActive === row.key ? 'usage-row--hot' : ''}`}
-                    onClick={clickable ? () => openLogsFor(row) : undefined}
-                    onKeyDown={clickable ? (event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault()
-                        openLogsFor(row)
-                      }
-                    } : undefined}
-                    role={clickable ? 'button' : undefined}
-                    tabIndex={clickable ? 0 : undefined}
+                    className={`relative space-y-3 px-5 py-4 ${shareActive === row.key ? 'usage-row--hot' : ''}`}
                   >
+                    {clickable && (
+                      <Button
+                        variant="ghost"
+                        aria-label={`${t('navLogs')}: ${row.label}`}
+                        className="absolute inset-0 m-0 h-full w-full rounded-none"
+                        onPress={() => openLogsFor(row)}
+                      />
+                    )}
                     <div className="flex min-w-0 items-center gap-2">
                       {dim === 'provider' && row.filter ? <ProviderMark provider={row.key} size={14} /> : null}
                       <span className="truncate text-body font-medium">{row.label}</span>
@@ -355,17 +354,14 @@ export function UsagePage() {
                         <div key={metric.label} className="min-w-0 space-y-1">
                           <div className="text-caption text-muted">{metric.label}</div>
                           {metric.creditAction ? (
-                            <button
-                              type="button"
-                              className="text-left text-body font-medium text-accent hover:underline"
-                              onClick={(event) => {
-                                event.stopPropagation()
-                                openProviderCredits(row)
-                              }}
-                              onKeyDown={(event) => event.stopPropagation()}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="relative z-10 h-auto min-h-0 justify-start p-0 text-left text-body font-medium text-accent hover:underline"
+                              onPress={() => openProviderCredits(row)}
                             >
                               {t('usageProviderCreditsView', { n: row.providerCredits?.length ?? 0 })}
-                            </button>
+                            </Button>
                           ) : (
                             <div className={`mono text-body ${metric.tone ?? 'text-foreground'}`}>{metric.value}</div>
                           )}
@@ -426,17 +422,14 @@ export function UsagePage() {
                         <Table.Cell className="mono text-right text-body">{formatCompact(row.cache_write)}</Table.Cell>
                         <Table.Cell className="text-right">
                           {dim === 'model' && (row.providerCredits?.length ?? 0) > 1 ? (
-                            <button
-                              type="button"
-                              className="text-right text-body font-medium text-accent hover:underline"
-                              onClick={(event) => {
-                                event.stopPropagation()
-                                openProviderCredits(row)
-                              }}
-                              onKeyDown={(event) => event.stopPropagation()}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-auto min-h-0 justify-end p-0 text-right text-body font-medium text-accent hover:underline"
+                              onPress={() => openProviderCredits(row)}
                             >
                               {t('usageProviderCreditsView', { n: row.providerCredits?.length ?? 0 })}
-                            </button>
+                            </Button>
                           ) : (
                             <span className="mono text-body">{formatCredits(modelCreditValue(row))}</span>
                           )}
@@ -481,11 +474,9 @@ export function UsagePage() {
         <Tabs.ListContainer className="w-fit">
           <Tabs.List aria-label={t('usageTitle')}>
             <Tab id="stats" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               {t('usageStatsTab')}
             </Tab>
             <Tab id="cost" className="gap-1.5 whitespace-nowrap">
-              <Tabs.Indicator className="transition-none" />
               {t('usageCostTab')}
             </Tab>
           </Tabs.List>

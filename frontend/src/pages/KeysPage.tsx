@@ -10,10 +10,11 @@ import { fetchProviders, type ProviderDescriptor } from '@/api/overview'
 import { BrandMark } from '@/components/BrandMark'
 import { ProviderMark } from '@/components/ProviderMark'
 import { CompactSwitch } from '@/components/ui/CompactSwitch'
+import { CodeBlock, CodeBlockCopyButton } from '@/components/ui/CodeBlock'
 import { EmptyPanel } from '@/components/ui/EmptyPanel'
 import { FormRow } from '@/components/ui/FormRow'
 import { PageAlert } from '@/components/ui/PageAlert'
-import { KeysPageSkeleton, SkeletonBlock } from '@/components/ui/PageSkeletons'
+import { KeysListSkeleton, KeysPageSkeleton } from '@/components/ui/PageSkeletons'
 import { useI18n } from '@/hooks/useI18n'
 import { accountProviderFamilyLabel, accountProviderLabel } from '@/lib/provider'
 
@@ -105,7 +106,6 @@ export function KeysPage() {
   const [createOpen, setCreateOpen] = useState(false)
   const [editKey, setEditKey] = useState<APIKeyRecord | null>(null)
   const [revealed, setRevealed] = useState<APIKeyRecord | null>(null)
-  const [copied, setCopied] = useState(false)
   const [copyKey, setCopyKey] = useState<APIKeyRecord | null>(null)
   const [verifySecret, setVerifySecret] = useState('')
   const [verifyError, setVerifyError] = useState('')
@@ -148,8 +148,6 @@ export function KeysPage() {
       toast({ type: 'error', title: t('keysCopyFailed') })
       return false
     }
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 1200)
     return true
   }
 
@@ -226,16 +224,7 @@ export function KeysPage() {
       {optionsError ? <PageAlert title={t('keysProvidersLoadFailed', { message: optionsError })} /> : null}
 
       {loading ? (
-        <section className="grid gap-2.5 lg:grid-cols-2 xl:grid-cols-3" aria-busy>
-          {Array.from({ length: Math.max(3, keys.length) }, (_, index) => (
-            <div key={index} className="overflow-hidden rounded-3xl bg-surface shadow-surface p-3">
-              <SkeletonBlock className="h-4 w-28" />
-              <SkeletonBlock className="mt-2 h-3 w-40" />
-              <SkeletonBlock className="mt-4 h-6 w-24" />
-              <SkeletonBlock className="mt-6 h-8 w-full" />
-            </div>
-          ))}
-        </section>
+        <KeysListSkeleton count={Math.max(3, keys.length)} />
       ) : !keys.length ? (
         <EmptyPanel
           className="rounded-3xl bg-surface-secondary"
@@ -357,13 +346,11 @@ export function KeysPage() {
                   <Alert.Indicator />
                   <Alert.Content><Alert.Title>{t('keysSecretOnce')}</Alert.Title></Alert.Content>
                 </Alert>
-                <code className="mono block break-all rounded-lg bg-surface-secondary px-3 py-3 text-body">{revealed?.secret}</code>
+                <CodeBlock className="break-all rounded-lg bg-surface-secondary p-3 text-body">{revealed?.secret}</CodeBlock>
               </Modal.Body>
               <Modal.Footer className="justify-end">
                 <Button variant="ghost" onPress={() => setRevealed(null)}>{t('close')}</Button>
-                <Button onPress={() => { if (revealed?.secret) void copySecret(revealed.secret) }}>
-                  <Copy size={14} />{copied ? t('copied') : t('copy')}
-                </Button>
+                <CodeBlockCopyButton value={revealed?.secret ?? ''} variant="primary" size="md" />
               </Modal.Footer>
             </Modal.Dialog>
           </Modal.Container>

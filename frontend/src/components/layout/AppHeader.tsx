@@ -43,44 +43,36 @@ export function AppHeader({
 
         <Toolbar isAttached>
           <Tooltip>
-            <Tooltip.Trigger>
-              <Button isIconOnly size="sm" variant="ghost" isPending={loading} onPress={() => void refresh().catch(() => undefined)} aria-label={t('refresh')}>
-                <ArrowClockwise size={15} />
-              </Button>
-            </Tooltip.Trigger>
+            <Button isIconOnly size="sm" variant="ghost" isPending={loading} onPress={() => void refresh().catch(() => undefined)} aria-label={t('refresh')}>
+              <ArrowClockwise size={15} />
+            </Button>
             <Tooltip.Content>{t('refresh')}</Tooltip.Content>
           </Tooltip>
           <Tooltip>
-            <Tooltip.Trigger>
-              <Button isIconOnly size="sm" variant="ghost" onPress={() => setLang(lang === 'zh' ? 'en' : 'zh')} aria-label={lang === 'zh' ? 'English' : '中文'}>
-                <Globe size={15} />
-              </Button>
-            </Tooltip.Trigger>
+            <Button isIconOnly size="sm" variant="ghost" onPress={() => setLang(lang === 'zh' ? 'en' : 'zh')} aria-label={lang === 'zh' ? 'English' : '中文'}>
+              <Globe size={15} />
+            </Button>
             <Tooltip.Content>{lang === 'zh' ? 'English' : '中文'}</Tooltip.Content>
           </Tooltip>
           <Tooltip>
-            <Tooltip.Trigger>
-              <Button isIconOnly size="sm" variant="ghost" onPress={toggleTheme} aria-label={theme === 'dark' ? 'Light mode' : 'Dark mode'}>
-                {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
-              </Button>
-            </Tooltip.Trigger>
+            <Button isIconOnly size="sm" variant="ghost" onPress={toggleTheme} aria-label={theme === 'dark' ? 'Light mode' : 'Dark mode'}>
+              {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            </Button>
             <Tooltip.Content>{theme === 'dark' ? 'Light mode' : 'Dark mode'}</Tooltip.Content>
           </Tooltip>
           <Tooltip>
-            <Tooltip.Trigger>
-              <Button
-                isIconOnly
-                size="sm"
-                variant="ghost"
-                onPress={() => {
-                  signOut()
-                  navigate('/login', { replace: true })
-                }}
-                aria-label={t('signOut')}
-              >
-                <SignOut size={15} />
-              </Button>
-            </Tooltip.Trigger>
+            <Button
+              isIconOnly
+              size="sm"
+              variant="ghost"
+              onPress={() => {
+                signOut()
+                navigate('/login', { replace: true })
+              }}
+              aria-label={t('signOut')}
+            >
+              <SignOut size={15} />
+            </Button>
             <Tooltip.Content>{t('signOut')}</Tooltip.Content>
           </Tooltip>
         </Toolbar>

@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { Card } from '@heroui/react'
+import { Button, Card, Disclosure } from '@heroui/react'
 import { ArrowUpRight, CaretRight } from '@phosphor-icons/react'
 import { liveQueueKey, type LiveSnapshot, type LiveSticky } from '@/api/live'
 import {
@@ -209,6 +209,20 @@ function InflightLiveCardInner({
   const mockBadge = useMockFallback && mockDemoEnabled && !live
   const stickyBindings = sticky?.bindings ?? 0
 
+  const queue = expanded ? (
+    <AgentQueue
+      embedded={!bare}
+      jobs={model.jobs}
+      workers={model.workers}
+      now={modelNow}
+      rateLimits={model.rateLimits}
+      backpressure={snap.backpressure}
+      totals={snap.totals}
+      title={t('inflightTitle')}
+      labels={labels}
+    />
+  ) : null
+
   return (
     <Card
       data-testid="inflight-live-card"
@@ -217,58 +231,52 @@ function InflightLiveCardInner({
       variant={bare ? 'transparent' : undefined}
       className={`group overflow-hidden p-0 ${bare ? 'bg-transparent shadow-none' : ''}`}
     >
-      {bare ? null : (
-        <div className="flex items-start justify-between gap-3 px-4 py-3">
-          <button
-            type="button"
-            data-testid="inflight-live-toggle"
-            aria-expanded={expanded}
-            aria-controls="inflight-live-body"
-            onClick={() => setExpanded(!expanded)}
-            className="flex min-w-0 flex-1 items-start gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-          >
-            <CaretRight
-              size={14}
-              aria-hidden
-              className={`mt-1 shrink-0 text-muted transition-transform duration-200 ${expanded ? 'rotate-90' : ''}`}
-            />
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="font-semibold">{t('inflightTitle')}</h3>
-                <span className="mono inline-flex items-center gap-1 rounded-[3px] px-1.5 py-0.5 text-caption text-muted">
-                  <span className="status-dot" data-state={liveBadge ? 'ok' : ''} />
-                  {liveBadge ? t('inflightLiveBadge') : mockBadge ? t('inflightMockBadge') : t('inflightIdleBadge')}
+      {bare ? queue : (
+        <Disclosure isExpanded={expanded} onExpandedChange={setExpanded}>
+          <div className="flex items-start justify-between gap-3 px-4 py-3">
+            <Disclosure.Heading className="min-w-0 flex-1">
+              <Disclosure.Trigger
+                data-testid="inflight-live-toggle"
+                className="flex w-full items-start gap-2 text-left font-normal whitespace-normal"
+              >
+                <Disclosure.Indicator className="mt-1 ms-0 size-3.5 shrink-0 text-muted" />
+                <span className="min-w-0">
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">{t('inflightTitle')}</span>
+                    <span className="mono inline-flex items-center gap-1 px-1.5 py-0.5 text-caption text-muted">
+                      <span className="status-dot" data-state={liveBadge ? 'ok' : ''} />
+                      {liveBadge ? t('inflightLiveBadge') : mockBadge ? t('inflightMockBadge') : t('inflightIdleBadge')}
+                    </span>
+                    {expanded && stickyBindings > 0 ? (
+                      <span className="mono text-caption text-muted">{t('inflightStickyBindings', { n: stickyBindings })}</span>
+                    ) : null}
+                  </span>
+                  <span className="mt-0.5 block text-caption text-muted">{t('inflightHint')}</span>
                 </span>
-                {expanded && stickyBindings > 0 ? (
-                  <span className="mono text-caption text-muted">{t('inflightStickyBindings', { n: stickyBindings })}</span>
-                ) : null}
-              </div>
-              <p className="mt-0.5 text-caption text-muted">{t('inflightHint')}</p>
-            </div>
-          </button>
-          <div className="flex shrink-0 flex-col items-end gap-2">
-            {expanded ? (
-              <Link
-                to="/live"
-                className="inline-flex shrink-0 items-center gap-1 text-caption text-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
-                aria-label={t('inflightCardAria')}
-                onClick={(e) => e.stopPropagation()}
-              >
-                {t('inflightOpen')}
-                <ArrowUpRight size={14} aria-hidden />
-              </Link>
-            ) : (
-              <button
-                type="button"
-                className="inline-flex shrink-0 items-center gap-1 text-caption text-muted transition-colors hover:text-foreground"
-                onClick={() => setExpanded(true)}
-              >
-                {t('inflightExpand')}
-                <CaretRight size={14} aria-hidden />
-              </button>
-            )}
-            {expanded && !controlled ? (
-              <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+              </Disclosure.Trigger>
+            </Disclosure.Heading>
+            <div className="flex shrink-0 flex-col items-end gap-2">
+              {expanded ? (
+                <Link
+                  to="/live"
+                  className="inline-flex shrink-0 items-center gap-1 text-caption text-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus"
+                  aria-label={t('inflightCardAria')}
+                >
+                  {t('inflightOpen')}
+                  <ArrowUpRight size={14} aria-hidden />
+                </Link>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-auto min-h-0 shrink-0 gap-1 px-0 text-caption text-muted transition-colors hover:text-foreground"
+                  onPress={() => setExpanded(true)}
+                >
+                  {t('inflightExpand')}
+                  <CaretRight size={14} aria-hidden />
+                </Button>
+              )}
+              {expanded && !controlled ? (
                 <CompactSwitch
                   size="sm"
                   isSelected={mockDemoEnabled}
@@ -276,27 +284,12 @@ function InflightLiveCardInner({
                   label={t('inflightMockToggle')}
                   onChange={setMockDemoPref}
                 />
-              </div>
-            ) : null}
+              ) : null}
+            </div>
           </div>
-        </div>
+          <Disclosure.Content>{queue}</Disclosure.Content>
+        </Disclosure>
       )}
-
-      {expanded ? (
-        <div id="inflight-live-body">
-          <AgentQueue
-            embedded={!bare}
-            jobs={model.jobs}
-            workers={model.workers}
-            now={modelNow}
-            rateLimits={model.rateLimits}
-            backpressure={snap.backpressure}
-            totals={snap.totals}
-            title={t('inflightTitle')}
-            labels={labels}
-          />
-        </div>
-      ) : null}
     </Card>
   )
 }

@@ -4,7 +4,8 @@ import { AppHeader } from './AppHeader'
 import { AppSidebar } from './AppSidebar'
 import { RouteFallback } from '@/components/ui/RouteFallback'
 import { useI18n } from '@/hooks/useI18n'
-import { Toaster } from '@/components/motion/Toaster'
+import { Toast } from '@heroui/react'
+import { consoleToasts } from '@/lib/toast'
 
 const routeKey: Record<string, string> = {
   '/': 'home',
@@ -54,7 +55,7 @@ export function AppLayout() {
           </main>
         </div>
       </div>
-      <Toaster />
+      <Toast.Provider queue={consoleToasts} placement="bottom end" />
     </div>
   )
 }

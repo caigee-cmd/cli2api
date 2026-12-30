@@ -1,7 +1,6 @@
-import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
-import { Button, Card, Chip, Table, Tooltip } from '@heroui/react'
-import { ArrowClockwise, CaretRight, MagnifyingGlass, Info, Lightning, GearSix } from '@phosphor-icons/react'
-import { useCollapse } from '@/hooks/useCollapse'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Button, Card, Chip, Disclosure, EmptyState, Table, Tooltip } from '@heroui/react'
+import { ArrowClockwise, MagnifyingGlass, Info, Lightning, GearSix } from '@phosphor-icons/react'
 import { useI18n } from '@/hooks/useI18n'
 import { useOverview } from '@/hooks/useOverview'
 import { checkModels, fetchAccounts, fetchModelsCached, fetchProviders, reloadModels, refreshModels, updateProviderMaxMode, type ModelProbeResponse, type ModelProbeResult, type ProviderDescriptor } from '@/api/overview'
@@ -265,149 +264,136 @@ function ProviderGroupCard({
   onToggleTraeMax: (model: ModelInfo, selected: boolean) => void
   onDetails: (model: ModelInfo) => void
 }) {
-  const bodyId = useId()
-  const open = collapsible ? !collapsed : true
-  const { mounted, outerRef, innerRef } = useCollapse(open)
-
+  const open = !collapsible || !collapsed
   return (
     <Card className="overflow-hidden p-0">
-      <div className={`flex min-w-0 items-center gap-3 bg-surface-secondary px-4 py-3 ${mounted ? 'border-b border-separator' : ''}`}>
-        {collapsible ? (
-          <button
-            type="button"
-            className="flex min-w-0 flex-1 items-center justify-between gap-3 rounded-lg text-left outline-none focus-visible:ring-2 focus-visible:ring-focus"
-            aria-expanded={!collapsed}
-            aria-controls={bodyId}
-            aria-label={`${collapsed ? t('providerExpand') : t('providerCollapse')} ${group.label}`}
-            onClick={onToggle}
-          >
-            <ProviderGroupIdentity group={group} t={t} />
-            <CaretRight
-              size={16}
-              className={`shrink-0 text-muted transition-transform ${collapsed ? '' : 'rotate-90'}`}
-              aria-hidden
-            />
-          </button>
-        ) : (
-          <div className="flex min-w-0 flex-1 items-center">
-            <ProviderGroupIdentity group={group} t={t} />
-          </div>
-        )}
-        <Button className="shrink-0" size="sm" variant="ghost" isDisabled={settingsDisabled} onPress={onSettings}>
-          <GearSix size={14} />
-          {t('providerSettingsOpen')}
-        </Button>
-      </div>
-      {mounted ? (
-        <div id={bodyId} ref={outerRef} className="min-w-0">
-          <div ref={innerRef}>
-            {group.models.length === 0 ? (
-              <div className="px-4 py-8 text-center text-caption text-muted">{t('noModelsYet')}</div>
-            ) : (
-              <>
-                <div className="divide-y divide-separator lg:hidden">
-                  {group.models.map((model) => {
-                    const key = modelSettingsKey(model)
-                    const saving = savingKey === key
-                    const credits = modelCreditsText(model)
-                    const free = modelIsFree(model)
-                    return (
-                      <article key={modelRowKey(model)} className="space-y-3 px-4 py-4">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex min-w-0 items-start gap-3">
-                            <span className="status-dot mt-1.5" data-state={model.stale ? undefined : 'ok'} />
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <div className="truncate font-medium">{model.display_name || model.id}</div>
-                                {free ? <Chip size="sm" variant="soft" color="success">{t('modelFree')}</Chip> : null}
-                                {credits ? <span className="mono text-caption text-muted">{credits}</span> : null}
-                              </div>
-                              <div className="mono mt-0.5 truncate text-caption text-muted">{model.id}</div>
-                              {routedModelName(model) ? <div className="mt-0.5 text-caption text-muted">{t('routedTo', { model: routedModelName(model) })}</div> : null}
-                            </div>
-                          </div>
-                          {modelCheckChip(model)}
-                        </div>
-                        <div className="mono break-all text-caption text-muted">{model.mapped_key || model.native_model || model.id}</div>
-                        <ModelContextControls
-                          model={model}
-                          saving={saving}
-                          t={t}
-                          variant="card"
-                          onToggleTraeMax={onToggleTraeMax}
-                        />
-                        <ModelActions
-                          model={model}
-                          t={t}
-                          onDetails={onDetails}
-                        />
-                      </article>
-                    )
-                  })}
-                </div>
-                <Table className="hidden min-w-0 lg:block">
-                  <Table.ScrollContainer className="min-w-0 overflow-x-auto">
-                    <Table.Content aria-label={`${group.label} ${t('availableModels')}`} className="min-w-[58rem]">
-                      <Table.Header>
-                        <Table.Column isRowHeader>{t('modelCol')}</Table.Column>
-                        <Table.Column>{t('requestIdCol')}</Table.Column>
-                        <Table.Column>{t('qoderKeyCol')}</Table.Column>
-                        <Table.Column>{t('modelDefaultsCol')}</Table.Column>
-                        <Table.Column>{t('stateCol')}</Table.Column>
-                        <Table.Column>{t('modelDetailsCol')}</Table.Column>
-                      </Table.Header>
-                      <Table.Body>
-                        {group.models.map((model) => {
-                          const key = modelSettingsKey(model)
-                          const saving = savingKey === key
-                          const credits = modelCreditsText(model)
-                          const free = modelIsFree(model)
-                          return (
-                            <Table.Row key={modelRowKey(model)}>
-                              <Table.Cell>
-                                <div className="flex items-center gap-3 py-1">
-                                  <span className="status-dot" data-state={model.stale ? undefined : 'ok'} />
-                                  <div className="min-w-0">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <div className="font-medium">{model.display_name || model.id}</div>
-                                      {free ? <Chip size="sm" variant="soft" color="success">{t('modelFree')}</Chip> : null}
-                                      {credits ? <span className="mono text-caption text-muted">{credits}</span> : null}
-                                    </div>
-                                    {routedModelName(model) ? <div className="mt-0.5 text-caption text-muted">{t('routedTo', { model: routedModelName(model) })}</div> : null}
-                                  </div>
-                                </div>
-                              </Table.Cell>
-                              <Table.Cell><span className="mono text-caption font-medium">{model.id}</span></Table.Cell>
-                              <Table.Cell><span className="mono text-caption text-muted">{model.mapped_key || model.native_model || model.id}</span></Table.Cell>
-                              <Table.Cell>
-                                <ModelContextControls
-                                  model={model}
-                                  saving={saving}
-                                  t={t}
-                                  variant="table"
-                                  onToggleTraeMax={onToggleTraeMax}
-                                />
-                              </Table.Cell>
-                              <Table.Cell>{modelCheckChip(model)}</Table.Cell>
-                              <Table.Cell>
-                                <ModelActions
-                                  model={model}
-                                  t={t}
-                                  onDetails={onDetails}
-                                />
-                              </Table.Cell>
-                            </Table.Row>
-                          )
-                        })}
-                      </Table.Body>
-                    </Table.Content>
-                  </Table.ScrollContainer>
-                </Table>
-              </>
-            )}
-          </div>
+      <Disclosure isExpanded={open} onExpandedChange={onToggle}>
+        <div className={`flex min-w-0 items-center gap-3 bg-surface-secondary px-4 py-3 ${open ? 'border-b border-separator' : ''}`}>
+          {collapsible ? (
+            <Disclosure.Trigger
+              className="flex min-w-0 flex-1 items-center justify-between gap-3 rounded-lg text-left"
+              aria-label={`${collapsed ? t('providerExpand') : t('providerCollapse')} ${group.label}`}
+            >
+              <ProviderGroupIdentity group={group} t={t} />
+              <Disclosure.Indicator className="text-muted" />
+            </Disclosure.Trigger>
+          ) : (
+            <div className="flex min-w-0 flex-1 items-center">
+              <ProviderGroupIdentity group={group} t={t} />
+            </div>
+          )}
+          <Button className="shrink-0" size="sm" variant="ghost" isDisabled={settingsDisabled} onPress={onSettings}>
+            <GearSix size={14} />
+            {t('providerSettingsOpen')}
+          </Button>
         </div>
-      ) : null}
+        <Disclosure.Content className="min-w-0" aria-label={group.label}>
+          {group.models.length === 0 ? (
+            <EmptyState>{t('noModelsYet')}</EmptyState>
+          ) : (
+            <>
+              <div className="divide-y divide-separator lg:hidden">
+                {group.models.map((model) => {
+                  const key = modelSettingsKey(model)
+                  const saving = savingKey === key
+                  const credits = modelCreditsText(model)
+                  const free = modelIsFree(model)
+                  return (
+                    <article key={modelRowKey(model)} className="space-y-3 px-4 py-4">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex min-w-0 items-start gap-3">
+                          <span className="status-dot mt-1.5" data-state={model.stale ? undefined : 'ok'} />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <div className="truncate font-medium">{model.display_name || model.id}</div>
+                              {free ? <Chip size="sm" variant="soft" color="success">{t('modelFree')}</Chip> : null}
+                              {credits ? <span className="mono text-caption text-muted">{credits}</span> : null}
+                            </div>
+                            <div className="mono mt-0.5 truncate text-caption text-muted">{model.id}</div>
+                            {routedModelName(model) ? <div className="mt-0.5 text-caption text-muted">{t('routedTo', { model: routedModelName(model) })}</div> : null}
+                          </div>
+                        </div>
+                        {modelCheckChip(model)}
+                      </div>
+                      <div className="mono break-all text-caption text-muted">{model.mapped_key || model.native_model || model.id}</div>
+                      <ModelContextControls
+                        model={model}
+                        saving={saving}
+                        t={t}
+                        variant="card"
+                        onToggleTraeMax={onToggleTraeMax}
+                      />
+                      <ModelActions
+                        model={model}
+                        t={t}
+                        onDetails={onDetails}
+                      />
+                    </article>
+                  )
+                })}
+              </div>
+              <Table className="hidden min-w-0 lg:block">
+                <Table.ScrollContainer className="min-w-0 overflow-x-auto">
+                  <Table.Content aria-label={`${group.label} ${t('availableModels')}`} className="min-w-[58rem]">
+                    <Table.Header>
+                      <Table.Column isRowHeader>{t('modelCol')}</Table.Column>
+                      <Table.Column>{t('requestIdCol')}</Table.Column>
+                      <Table.Column>{t('qoderKeyCol')}</Table.Column>
+                      <Table.Column>{t('modelDefaultsCol')}</Table.Column>
+                      <Table.Column>{t('stateCol')}</Table.Column>
+                      <Table.Column>{t('modelDetailsCol')}</Table.Column>
+                    </Table.Header>
+                    <Table.Body>
+                      {group.models.map((model) => {
+                        const key = modelSettingsKey(model)
+                        const saving = savingKey === key
+                        const credits = modelCreditsText(model)
+                        const free = modelIsFree(model)
+                        return (
+                          <Table.Row key={modelRowKey(model)}>
+                            <Table.Cell>
+                              <div className="flex items-center gap-3 py-1">
+                                <span className="status-dot" data-state={model.stale ? undefined : 'ok'} />
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <div className="font-medium">{model.display_name || model.id}</div>
+                                    {free ? <Chip size="sm" variant="soft" color="success">{t('modelFree')}</Chip> : null}
+                                    {credits ? <span className="mono text-caption text-muted">{credits}</span> : null}
+                                  </div>
+                                  {routedModelName(model) ? <div className="mt-0.5 text-caption text-muted">{t('routedTo', { model: routedModelName(model) })}</div> : null}
+                                </div>
+                              </div>
+                            </Table.Cell>
+                            <Table.Cell><span className="mono text-caption font-medium">{model.id}</span></Table.Cell>
+                            <Table.Cell><span className="mono text-caption text-muted">{model.mapped_key || model.native_model || model.id}</span></Table.Cell>
+                            <Table.Cell>
+                              <ModelContextControls
+                                model={model}
+                                saving={saving}
+                                t={t}
+                                variant="table"
+                                onToggleTraeMax={onToggleTraeMax}
+                              />
+                            </Table.Cell>
+                            <Table.Cell>{modelCheckChip(model)}</Table.Cell>
+                            <Table.Cell>
+                              <ModelActions
+                                model={model}
+                                t={t}
+                                onDetails={onDetails}
+                              />
+                            </Table.Cell>
+                          </Table.Row>
+                        )
+                      })}
+                    </Table.Body>
+                  </Table.Content>
+                </Table.ScrollContainer>
+              </Table>
+            </>
+          )}
+        </Disclosure.Content>
+      </Disclosure>
     </Card>
   )
 }
@@ -781,12 +767,10 @@ export function ProvidersPage() {
               {busy ? t('refreshing') : t('refresh')}
             </Button>
             <Tooltip>
-              <Tooltip.Trigger>
-                <Button size="sm" variant="secondary" isPending={checking} isDisabled={busy || models.length === 0} onPress={() => void onCheckAllModels()}>
-                  <Lightning size={14} />
-                  {checking ? t('checkingModels') : t('checkAllModels')}
-                </Button>
-              </Tooltip.Trigger>
+              <Button size="sm" variant="secondary" isPending={checking} isDisabled={busy || models.length === 0} onPress={() => void onCheckAllModels()}>
+                <Lightning size={14} />
+                {checking ? t('checkingModels') : t('checkAllModels')}
+              </Button>
               <Tooltip.Content><p className="max-w-xs text-caption leading-5">{t('checkModelsHint')}</p></Tooltip.Content>
             </Tooltip>
           </div>

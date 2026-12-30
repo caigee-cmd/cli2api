@@ -51,25 +51,23 @@ export function HoldToConfirm({
 
   return (
     <Tooltip delay={300}>
-      <Tooltip.Trigger>
-        <Button
-          isIconOnly
-          size="sm"
-          variant="ghost"
-          aria-label={label}
-          isPending={isPending}
-          className="relative overflow-hidden"
-          onPressStart={start}
-          onPressEnd={cancel}
-        >
-          <span
-            ref={fillRef}
-            aria-hidden
-            className="pointer-events-none absolute inset-0 origin-left scale-x-0 bg-danger/20"
-          />
-          <span className="relative inline-flex">{children}</span>
-        </Button>
-      </Tooltip.Trigger>
+      <Button
+        isIconOnly
+        size="sm"
+        variant="ghost"
+        aria-label={label}
+        isPending={isPending}
+        className="relative overflow-hidden"
+        onPressStart={start}
+        onPressEnd={cancel}
+      >
+        <span
+          ref={fillRef}
+          aria-hidden
+          className="pointer-events-none absolute inset-0 origin-left scale-x-0 bg-danger/20"
+        />
+        <span className="relative inline-flex">{children}</span>
+      </Button>
       <Tooltip.Content>{label}</Tooltip.Content>
     </Tooltip>
   )

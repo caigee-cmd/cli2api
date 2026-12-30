@@ -1,4 +1,4 @@
-import { Skeleton } from '@heroui/react'
+import { Card, Skeleton } from '@heroui/react'
 
 export function SkeletonBlock({ className }: { className: string }) {
   return <Skeleton className={`rounded-lg ${className}`} />
@@ -82,7 +82,7 @@ export function OverviewPageSkeleton() {
           <SkeletonBlock className="ml-auto h-4 w-20" />
         </div>
       </section>
-      <section className="grid overflow-hidden rounded-3xl bg-surface shadow-surface sm:grid-cols-2 xl:grid-cols-4">
+      <Card className="grid overflow-hidden gap-0 p-0 sm:grid-cols-2 xl:grid-cols-4">
         {Array.from({ length: 4 }, (_, index) => (
           <div key={index} className="min-h-32 space-y-5 border-separator p-5 first:border-0 sm:border-l sm:first:border-0">
             <SkeletonBlock className="h-4 w-24" />
@@ -90,34 +90,34 @@ export function OverviewPageSkeleton() {
             <SkeletonBlock className="h-3 w-36" />
           </div>
         ))}
-      </section>
-      <section className="overflow-hidden rounded-3xl bg-surface shadow-surface p-5">
+      </Card>
+      <Card className="overflow-hidden gap-0 p-5">
         <SkeletonBlock className="h-5 w-24" />
         <SkeletonBlock className="mt-2 h-3 w-48" />
         <SkeletonBlock className="mt-6 h-56 w-full" />
         <div className="mt-5 grid grid-cols-4 gap-3">
           {Array.from({ length: 4 }, (_, index) => <SkeletonBlock key={index} className="h-10 w-full" />)}
         </div>
-      </section>
+      </Card>
       <section className="grid gap-5 xl:grid-cols-2">
         {Array.from({ length: 2 }, (_, index) => (
-          <div key={index} className="overflow-hidden rounded-3xl bg-surface shadow-surface">
+          <Card key={index} className="overflow-hidden gap-0 p-0">
             <div className="border-b border-separator px-5 py-4">
               <SkeletonBlock className="h-5 w-28" />
               <SkeletonBlock className="mt-2 h-3 w-40" />
             </div>
             <RankListSkeleton />
-          </div>
+          </Card>
         ))}
       </section>
       <section className="grid gap-5 xl:grid-cols-2 2xl:grid-cols-3">
         {Array.from({ length: 3 }, (_, index) => (
-          <div key={index} className="overflow-hidden rounded-3xl bg-surface shadow-surface">
+          <Card key={index} className="overflow-hidden gap-0 p-0">
             <div className="border-b border-separator px-5 py-4">
               <SkeletonBlock className="h-5 w-28" />
             </div>
             <RankListSkeleton rows={4} />
-          </div>
+          </Card>
         ))}
       </section>
     </div>
@@ -126,7 +126,7 @@ export function OverviewPageSkeleton() {
 
 export function AccountCardSkeleton() {
   return (
-    <article className="overflow-hidden rounded-3xl bg-surface shadow-surface">
+    <Card className="overflow-hidden gap-0 p-0">
       <div className="space-y-2 px-3 pt-2.5 pb-1.5">
         <div className="flex items-start justify-between gap-2.5">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -163,7 +163,7 @@ export function AccountCardSkeleton() {
         <SkeletonBlock className="size-7" />
         <SkeletonBlock className="ml-auto h-[18px] w-[74px]" />
       </div>
-    </article>
+    </Card>
   )
 }
 
@@ -210,10 +210,25 @@ export function ProvidersPageSkeleton() {
           <SkeletonBlock className="h-8 w-24" />
         </div>
       </section>
-      <div className="overflow-hidden rounded-3xl bg-surface shadow-surface">
+      <Card className="overflow-hidden gap-0 p-0">
         <ProvidersTableSkeleton />
-      </div>
+      </Card>
     </div>
+  )
+}
+
+export function KeysListSkeleton({ count = 3 }: { count?: number }) {
+  return (
+    <section className="grid gap-2.5 lg:grid-cols-2 xl:grid-cols-3" aria-busy>
+      {Array.from({ length: count }, (_, index) => (
+        <Card key={index} className="overflow-hidden gap-0 p-3">
+          <SkeletonBlock className="h-4 w-28" />
+          <SkeletonBlock className="mt-2 h-3 w-40" />
+          <SkeletonBlock className="mt-4 h-6 w-24" />
+          <SkeletonBlock className="mt-6 h-8 w-full" />
+        </Card>
+      ))}
+    </section>
   )
 }
 
@@ -227,16 +242,7 @@ export function KeysPageSkeleton() {
         </div>
         <SkeletonBlock className="h-8 w-28" />
       </section>
-      <section className="grid gap-2.5 lg:grid-cols-2 xl:grid-cols-3">
-        {Array.from({ length: 3 }, (_, index) => (
-          <div key={index} className="overflow-hidden rounded-3xl bg-surface shadow-surface p-3">
-            <SkeletonBlock className="h-4 w-28" />
-            <SkeletonBlock className="mt-2 h-3 w-40" />
-            <SkeletonBlock className="mt-4 h-6 w-24" />
-            <SkeletonBlock className="mt-6 h-8 w-full" />
-          </div>
-        ))}
-      </section>
+      <KeysListSkeleton />
     </div>
   )
 }
@@ -252,7 +258,7 @@ export function AccessPageSkeleton() {
         </div>
         <SkeletonBlock className="h-7 w-24" />
       </section>
-      <section className="grid overflow-hidden rounded-3xl bg-surface shadow-surface sm:grid-cols-3">
+      <Card className="grid overflow-hidden gap-0 p-0 sm:grid-cols-3">
         <div className="space-y-3 border-b border-separator p-5 sm:col-span-2 sm:border-r sm:border-b-0">
           <SkeletonBlock className="h-3 w-20" />
           <SkeletonBlock className="h-4 w-72 max-w-full" />
@@ -261,8 +267,8 @@ export function AccessPageSkeleton() {
           <SkeletonBlock className="h-4 w-24" />
           <SkeletonBlock className="h-4 w-28" />
         </div>
-      </section>
-      <section className="grid min-h-[620px] overflow-hidden rounded-3xl bg-surface shadow-surface xl:grid-cols-[minmax(440px,.92fr)_minmax(0,1.08fr)]">
+      </Card>
+      <Card className="grid min-h-[620px] overflow-hidden gap-0 p-0 xl:grid-cols-[minmax(440px,.92fr)_minmax(0,1.08fr)]">
         <div className="space-y-6 border-b border-separator p-7 xl:border-r xl:border-b-0">
           <div className="flex items-center gap-3">
             <SkeletonBlock className="size-9" />
@@ -296,11 +302,11 @@ export function AccessPageSkeleton() {
           <SkeletonBlock className="h-3 w-full" />
           <SkeletonBlock className="h-3 w-[86%]" />
         </div>
-      </section>
-      <section className="overflow-hidden rounded-3xl bg-surface shadow-surface p-5">
+      </Card>
+      <Card className="overflow-hidden gap-0 p-5">
         <SkeletonBlock className="h-4 w-36" />
         <SkeletonBlock className="mt-5 h-24 w-full" />
-      </section>
+      </Card>
     </div>
   )
 }
@@ -361,9 +367,9 @@ export function LogsPageSkeleton() {
         </div>
         <SkeletonBlock className="h-4 w-20" />
       </div>
-      <div className="overflow-hidden rounded-3xl bg-surface shadow-surface">
+      <Card className="overflow-hidden gap-0 p-0">
         <LogsRequestListSkeleton />
-      </div>
+      </Card>
     </div>
   )
 }
@@ -371,22 +377,22 @@ export function LogsPageSkeleton() {
 export function SystemBodySkeleton() {
   return (
     <div className="grid gap-5 xl:grid-cols-[minmax(0,1.18fr)_minmax(360px,.82fr)]">
-      <div className="overflow-hidden rounded-3xl bg-surface shadow-surface p-5">
+      <Card className="overflow-hidden gap-0 p-5">
         <SkeletonBlock className="h-5 w-28" />
         <SkeletonBlock className="mt-2 h-3 w-48" />
         <SkeletonBlock className="mt-6 h-24 w-full" />
         <SkeletonBlock className="mt-5 h-48 w-full" />
-      </div>
+      </Card>
       <div className="space-y-5">
-        <div className="overflow-hidden rounded-3xl bg-surface shadow-surface p-5">
+        <Card className="overflow-hidden gap-0 p-5">
           <SkeletonBlock className="h-5 w-32" />
           <SkeletonBlock className="mt-4 h-10 w-full" />
           <SkeletonBlock className="mt-3 h-3 w-40" />
-        </div>
-        <div className="overflow-hidden rounded-3xl bg-surface shadow-surface p-5">
+        </Card>
+        <Card className="overflow-hidden gap-0 p-5">
           <SkeletonBlock className="h-5 w-28" />
           <SkeletonBlock className="mt-4 h-10 w-full" />
-        </div>
+        </Card>
       </div>
     </div>
   )

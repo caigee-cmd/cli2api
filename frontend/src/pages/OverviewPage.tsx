@@ -1,10 +1,8 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import gsap from 'gsap'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Button, Card, Chip, Tooltip } from '@heroui/react'
+import { Card, Chip, Disclosure, EmptyState, Meter, ToggleButton, Tooltip } from '@heroui/react'
 import {
   ArrowUpRight,
-  CaretRight,
   ChartLineUp,
   Pause,
   Play,
@@ -126,7 +124,7 @@ function coolingUntil(account: AccountRow, now: number) {
 function quotaTone(percentage?: number, exceeded?: boolean) {
   if (exceeded) return 'danger'
   if ((percentage ?? 0) >= 80) return 'warning'
-  return 'ok'
+  return 'success'
 }
 
 function OverviewLive({
@@ -166,7 +164,6 @@ export function OverviewPage() {
   const [resources, setResources] = useState<SystemResources | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const [inflightOpen, setInflightOpen] = useState(false)
-  const [coolingOpen, setCoolingOpen] = useState(false)
 
   const proxyOk = Boolean(overview?.proxy?.ok)
   const workerOk = Boolean(overview?.worker?.ok)
@@ -350,16 +347,16 @@ export function OverviewPage() {
             t={t}
           />
           <Tooltip delay={300}>
-            <Button
+            <ToggleButton
               isIconOnly
               size="sm"
               variant="ghost"
               aria-label={paused ? t('statsRefreshResume') : t('statsRefreshPause')}
-              aria-pressed={paused}
-              onPress={() => setPaused((value) => !value)}
+              isSelected={paused}
+              onChange={setPaused}
             >
               {paused ? <Play size={14} /> : <Pause size={14} />}
-            </Button>
+            </ToggleButton>
             <Tooltip.Content>{paused ? t('statsRefreshPaused') : t('statsRefreshAuto')}</Tooltip.Content>
           </Tooltip>
           <div className="text-left sm:text-right">
@@ -465,70 +462,68 @@ export function OverviewPage() {
 
       <section className="grid gap-3 xl:grid-cols-[minmax(0,1.15fr)_minmax(0,.85fr)]">
         <Card data-gsap-reveal className="overflow-hidden p-0">
-          <div className="flex items-center justify-between gap-3 border-b border-separator px-4 py-3">
-            <div>
-              <h3 className="font-semibold">{t('statsPool')}</h3>
-              <p className="mt-0.5 text-caption text-muted">{t('statsPoolHint')}</p>
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              {!accountsLoading && coolingRows.length ? (
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 rounded-2xl bg-surface-secondary px-2 py-0.5 text-caption text-muted transition-colors hover:text-foreground"
-                  aria-expanded={coolingOpen}
-                  aria-label={t('statsCoolingChip', { count: coolingRows.length })}
-                  onClick={() => setCoolingOpen((open) => !open)}
-                >
-                  <span className="status-dot shrink-0" data-state="warn" />
-                  <span className="mono tabular">{t('statsCoolingChip', { count: coolingRows.length })}</span>
-                  <CaretRight size={10} className={`transition-transform duration-200 ${coolingOpen ? 'rotate-90' : ''}`} aria-hidden />
-                </button>
-              ) : null}
-              <Link to="/accounts" className="inline-flex items-center gap-1 text-caption font-medium text-muted hover:text-foreground">
-                {t('navAccounts')}
-                <ArrowUpRight size={12} />
-              </Link>
-            </div>
-          </div>
-          <div className="grid grid-cols-2 gap-y-1 border-b border-separator sm:grid-cols-4 sm:gap-y-0">
-            {[
-              [t('ready'), readyAccounts, 'ok'],
-              [t('hot'), hotAccounts, hotAccounts ? 'ok' : ''],
-              [t('inFlight'), 'live', ''],
-              [t('statsAffinityHit'), affinityHitRate == null ? '—' : formatPercent(affinityHitRate), '', affinity ? t('statsAffinityHint', { hits: affinity.hits ?? 0, misses: affinity.misses ?? 0, bindings: affinity.bindings ?? 0 }) : ''],
-            ].map(([label, value, state, hint]) => (
-              <div key={String(label)} className="px-4 py-3 sm:py-2.5" title={hint ? String(hint) : undefined}>
-                <div className="text-caption text-muted">{label}</div>
-                <div className="mt-1.5 flex items-center gap-2 sm:mt-1">
-                  {value === 'live' ? (
-                    <LivePoolInFlight fallback={overview?.worker?.in_flight ?? 0} />
-                  ) : (
-                    <>
-                      <span className="mono text-section font-semibold">{value}</span>
-                      {state ? <span className="status-dot" data-state={state} /> : null}
-                    </>
-                  )}
-                </div>
+          <Disclosure>
+            <div className="flex items-center justify-between gap-3 border-b border-separator px-4 py-3">
+              <div>
+                <h3 className="font-semibold">{t('statsPool')}</h3>
+                <p className="mt-0.5 text-caption text-muted">{t('statsPoolHint')}</p>
               </div>
-            ))}
-          </div>
-          {coolingOpen && coolingRows.length ? (
-            <div className="border-b border-separator bg-surface-secondary/50 px-4 py-2">
-              <div className="text-caption text-muted">{t('statsCoolingDetails')}</div>
-              <div className="mt-1.5 space-y-1">
-                {coolingRows.map(({ account, until }) => (
-                  <div key={account.id} className="flex min-w-0 items-center gap-2 text-caption">
-                    <span className="min-w-0 flex-1 truncate text-foreground/80">{account.name || account.id}</span>
-                    <span className="mono shrink-0 text-muted">{account.last_error_kind ? errorLabel(account.last_error_kind, t) : t('statsUnknown')}</span>
-                    <span className="mono shrink-0 tabular text-muted sm:w-16 sm:text-right">{formatRemaining(until, now) ?? '—'}</span>
-                    <span className="mono hidden shrink-0 text-muted sm:inline sm:w-10 sm:text-right" title={t('statsBackoffLevel')}>
-                      {account.restart_backoff_level ? `L${account.restart_backoff_level}` : '—'}
-                    </span>
+              <div className="flex shrink-0 items-center gap-2">
+                {!accountsLoading && coolingRows.length ? (
+                  <Disclosure.Trigger className="inline-flex items-center gap-1 rounded-2xl bg-surface-secondary px-2 py-1 text-caption text-muted hover:text-foreground">
+                    <span className="status-dot shrink-0" data-state="warn" />
+                    <span className="mono tabular">{t('statsCoolingChip', { count: coolingRows.length })}</span>
+                    <Disclosure.Indicator className="ms-0 size-3" />
+                  </Disclosure.Trigger>
+                ) : null}
+                <Link to="/accounts" className="inline-flex items-center gap-1 text-caption font-medium text-muted hover:text-foreground">
+                  {t('navAccounts')}
+                  <ArrowUpRight size={12} />
+                </Link>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-y-1 border-b border-separator sm:grid-cols-4 sm:gap-y-0">
+              {[
+                [t('ready'), readyAccounts, 'ok'],
+                [t('hot'), hotAccounts, hotAccounts ? 'ok' : ''],
+                [t('inFlight'), 'live', ''],
+                [t('statsAffinityHit'), affinityHitRate == null ? '—' : formatPercent(affinityHitRate), '', affinity ? t('statsAffinityHint', { hits: affinity.hits ?? 0, misses: affinity.misses ?? 0, bindings: affinity.bindings ?? 0 }) : ''],
+              ].map(([label, value, state, hint]) => (
+                <div key={String(label)} className="px-4 py-3 sm:py-2.5" title={hint ? String(hint) : undefined}>
+                  <div className="text-caption text-muted">{label}</div>
+                  <div className="mt-1.5 flex items-center gap-2 sm:mt-1">
+                    {value === 'live' ? (
+                      <LivePoolInFlight fallback={overview?.worker?.in_flight ?? 0} />
+                    ) : (
+                      <>
+                        <span className="mono text-section font-semibold">{value}</span>
+                        {state ? <span className="status-dot" data-state={state} /> : null}
+                      </>
+                    )}
                   </div>
-                ))}
-              </div>
+                </div>
+              ))}
             </div>
-          ) : null}
+            {hasCooling ? (
+              <Disclosure.Content>
+                <div className="border-b border-separator bg-surface-secondary/50 px-4 py-2">
+                  <div className="text-caption text-muted">{t('statsCoolingDetails')}</div>
+                  <div className="mt-1.5 space-y-1">
+                    {coolingRows.map(({ account, until }) => (
+                      <div key={account.id} className="flex min-w-0 items-center gap-2 text-caption">
+                        <span className="min-w-0 flex-1 truncate text-foreground/80">{account.name || account.id}</span>
+                        <span className="mono shrink-0 text-muted">{account.last_error_kind ? errorLabel(account.last_error_kind, t) : t('statsUnknown')}</span>
+                        <span className="mono shrink-0 tabular text-muted sm:w-16 sm:text-right">{formatRemaining(until, now) ?? '—'}</span>
+                        <span className="mono hidden shrink-0 text-muted sm:inline sm:w-10 sm:text-right" title={t('statsBackoffLevel')}>
+                          {account.restart_backoff_level ? `L${account.restart_backoff_level}` : '—'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </Disclosure.Content>
+            ) : null}
+          </Disclosure>
           <div className="divide-y divide-separator">
             {accountsLoading ? (
               <RankListSkeleton />
@@ -567,12 +562,9 @@ export function OverviewPage() {
                       <div className="flex items-center gap-1.5" title={t('quota')}>
                         <span className="text-caption text-muted sm:hidden">{t('quota')}</span>
                         <span className="mono text-caption tabular text-muted">{Math.round(quota.percentage ?? 0)}%</span>
-                        <span className="inline-block h-[2px] w-10 overflow-hidden rounded-[1px] bg-separator">
-                          <span
-                            className={`block h-full ${tone === 'danger' ? 'bg-danger' : tone === 'warning' ? 'bg-warning' : 'bg-success'}`}
-                            style={{ width: `${Math.min(100, Math.max(0, quota.percentage ?? 0))}%` }}
-                          />
-                        </span>
+                        <Meter size="sm" aria-label={t('quota')} className="w-10" value={quota.percentage ?? 0} color={tone}>
+                          <Meter.Track className="h-0.5"><Meter.Fill /></Meter.Track>
+                        </Meter>
                       </div>
                     ) : null}
                   </div>
@@ -767,38 +759,13 @@ function RankList({
   empty: string
   danger?: boolean
 }) {
-  const rootRef = useRef<HTMLDivElement>(null)
   const peak = Math.max(1, ...items.map((item) => item.count))
-  const signature = items.map((item) => `${item.key}:${item.count}`).join('|')
-
-  useLayoutEffect(() => {
-    const root = rootRef.current
-    if (!root) return
-    const context = gsap.context(() => {
-      const media = gsap.matchMedia()
-      media.add('(prefers-reduced-motion: reduce)', () => {
-        gsap.set('[data-rank-fill]', { clearProps: 'transform' })
-      })
-      media.add('(prefers-reduced-motion: no-preference)', () => {
-        const fills = gsap.utils.toArray<HTMLElement>('[data-rank-fill]')
-        if (!fills.length) return
-        gsap.fromTo(fills, { scaleX: 0 }, {
-          scaleX: 1,
-          duration: 0.38,
-          ease: 'power2.out',
-          stagger: 0.05,
-          transformOrigin: '0% 50%',
-        })
-      })
-    }, root)
-    return () => context.revert()
-  }, [signature])
 
   if (!items.length) {
-    return <div className="px-4 py-6 text-body text-muted">{empty}</div>
+    return <EmptyState className="px-4 py-6 text-body text-muted">{empty}</EmptyState>
   }
   return (
-    <div ref={rootRef} className="divide-y divide-separator">
+    <div className="divide-y divide-separator">
       {items.map((item) => {
         const body = (
           <>
@@ -811,13 +778,9 @@ function RankList({
                 {item.meta ? `${item.count} · ${item.meta}` : item.count}
               </div>
             </div>
-            <div className="mt-2 h-1 overflow-hidden rounded-[2px] bg-separator">
-              <div
-                data-rank-fill
-                className={`h-full origin-left rounded-[2px] ${danger ? 'bg-danger' : 'bg-success'}`}
-                style={{ width: `${Math.max(6, (item.count / peak) * 100)}%` }}
-              />
-            </div>
+            <Meter size="sm" className="mt-2" aria-label={item.label} value={item.count} maxValue={peak} color={danger ? 'danger' : 'success'}>
+              <Meter.Track><Meter.Fill /></Meter.Track>
+            </Meter>
           </>
         )
         return item.href ? (

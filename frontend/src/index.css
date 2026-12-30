@@ -57,8 +57,6 @@
   --muted: oklch(0.556 0 0);
   --default: oklch(0.97 0 0);
   --default-foreground: oklch(0.205 0 0);
-  --segment: oklch(1 0 0);
-  --segment-foreground: oklch(0.145 0 0);
   --border: oklch(0.922 0 0);
   --separator: oklch(0.922 0 0);
   --link: var(--foreground);
@@ -66,8 +64,8 @@
   --accent: oklch(0.205 0 0);
   --accent-foreground: oklch(0.985 0 0);
   --focus: oklch(0.708 0 0);
-  --accent-soft: oklch(0.97 0 0);
-  --accent-soft-hover: oklch(0.94 0 0);
+  --accent-soft: color-mix(in oklab, var(--accent) 28%, transparent);
+  --accent-soft-hover: color-mix(in oklab, var(--accent) 32%, transparent);
   --accent-soft-foreground: oklch(0.205 0 0);
 
   --field-background: oklch(1 0 0);
@@ -117,16 +115,14 @@
   --muted: oklch(0.708 0 0);
   --default: oklch(0.269 0 0);
   --default-foreground: oklch(0.985 0 0);
-  --segment: oklch(0.32 0 0);
-  --segment-foreground: oklch(0.985 0 0);
   --border: oklch(1 0 0 / 10%);
   --separator: oklch(1 0 0 / 10%);
 
   --accent: oklch(0.922 0 0);
   --accent-foreground: oklch(0.205 0 0);
   --focus: oklch(0.556 0 0);
-  --accent-soft: oklch(0.269 0 0);
-  --accent-soft-hover: oklch(0.31 0 0);
+  --accent-soft: color-mix(in oklab, var(--accent) 22%, transparent);
+  --accent-soft-hover: color-mix(in oklab, var(--accent) 26%, transparent);
   --accent-soft-foreground: oklch(0.985 0 0);
 
   --field-background: oklch(1 0 0 / 4.5%);
@@ -296,16 +292,7 @@ body {
   }
 }
 
-/* Access chat Flat cohesion (AffectUI feel, cli2api cold tokens only — no cream / AI chroma).
-   Hierarchy: page continuous with stage + hist rail (soft cold wash ~33% + quiet hairline) as peers →
-   quieter composer strip hairline → composer well / fields ONLY recessed.
-   Hist items speak AppSidebar language (sidebar-hover / sidebar-active + rim; rounded-[10px]).
-   Raw uses .access-raw-panel hairline. Overview/modal keep .card solid-glass. */
-.access-chat-shell {
-  /* Kept for any leftover refs; Flat cohesion removes the inset shell framing. */
-  background: transparent;
-  box-shadow: none;
-}
+/* Chat history and composer */
 .access-chat-stage {
   /* Stage stays continuous with the page — no inset shell / solid surface boxing. */
   background: transparent;
@@ -340,45 +327,12 @@ body {
   border: 1px solid color-mix(in oklab, var(--field-border) 78%, var(--foreground));
   box-shadow: none;
 }
-.access-raw-panel {
-  /* Same-page hairline panel — not .card solid-glass (Overview/modal keep .card). */
-  background: var(--surface);
-  box-shadow: 0 0 0 1px color-mix(in oklab, var(--foreground) 7%, transparent);
-}
-.access-raw-panel__inspector {
-  /* Soft wash peer with hist rail — not a heavy secondary slab */
-  background: color-mix(in oklab, var(--surface-secondary) 33%, transparent);
-}
-.access-bubble--user {
-  /* Soft cold contrast vs continuous stage (quiet Flat, not muddy lift) */
-  background: color-mix(in oklab, var(--surface-secondary) 90%, var(--foreground));
-  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--foreground) 4.5%, transparent);
-  color: var(--foreground);
-}
-.access-bubble--assistant {
-  /* Flush to stage — no pill; sits with the page wash */
-  background: transparent;
-}
 .access-msg-foot {
   transition: opacity 0.2s cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 .access-latency-inline {
   /* Dense mono hover line — matches AppSidebar caption density */
   letter-spacing: -0.01em;
-}
-.access-format-chips.filter-toggle {
-  padding: 1px;
-  border-radius: 10px;
-}
-.access-format-chips .toggle-button-group .toggle-button {
-  min-height: 1.75rem;
-  height: 1.75rem;
-  padding-inline: 0.625rem;
-  font-size: var(--text-caption);
-  border-radius: 9px;
-}
-.access-format-chips .filter-toggle__pill {
-  border-radius: 9px;
 }
 .access-stream-seg {
   animation-timing-function: cubic-bezier(0.2, 0.7, 0.2, 1);
@@ -774,30 +728,16 @@ body {
     background: transparent;
     color: var(--muted);
   }
-  .toggle-button-group .toggle-button[data-selected="true"] {
-    color: var(--foreground);
-    background: var(--segment);
-    box-shadow: 0 0 0 1px var(--hairline), var(--surface-shadow);
-  }
-  /* FilterToggle draws the track on its wrapper and one sliding pill. */
-  .filter-toggle {
-    padding: 2px;
-    border-radius: calc(var(--radius) - 1px);
-    background: var(--default);
-  }
-  .filter-toggle .toggle-button-group {
-    padding: 0;
-    background: transparent;
-  }
-  .filter-toggle .toggle-button-group .toggle-button[data-selected="true"] {
-    background: transparent;
-    box-shadow: none;
+  .toggle-button-group .toggle-button[data-selected="true"],
+  .tabs__tab[data-selected="true"] {
+    background: var(--accent-soft);
+    color: var(--accent-soft-foreground);
   }
   .toggle-button-group__separator {
     display: none;
   }
 
-  /* Tabs: same segmented track, the indicator is a raised white pane. */
+  /* Tabs share the segmented track and selected state. */
   .tabs__list-container {
     border-radius: calc(var(--radius) - 1px);
     background: var(--default);
@@ -807,15 +747,6 @@ body {
     border-radius: calc(var(--radius) - 3px);
     font-size: var(--text-body);
   }
-  .tabs__tab[data-selected="true"] {
-    color: var(--foreground);
-  }
-  .tabs__indicator {
-    border-radius: calc(var(--radius) - 3px);
-    background: var(--segment);
-    box-shadow: 0 0 0 1px var(--hairline), var(--surface-shadow);
-  }
-
   /* Chips: small pills, h-5. */
   .chip {
     border-radius: 999px;
@@ -847,13 +778,6 @@ body {
 .mono,
 .card .text-metric {
   font-variant-numeric: tabular-nums;
-}
-
-/* Filter toggle sliding pill (FilterToggle.tsx) matches the tab indicator. */
-.filter-toggle__pill {
-  border-radius: calc(var(--radius) - 3px);
-  background: var(--segment);
-  box-shadow: 0 0 0 1px var(--hairline), var(--surface-shadow);
 }
 
 /* Trend chip (metric cards): solid ink for up, soft red for down. */

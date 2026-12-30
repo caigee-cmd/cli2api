@@ -1,5 +1,5 @@
-import { useLayoutEffect, useRef, type ReactNode } from 'react'
-import gsap from 'gsap'
+import type { ReactNode } from 'react'
+import { Label, Radio, RadioGroup } from '@heroui/react'
 
 type Option<T extends string> = {
   value: T
@@ -32,58 +32,24 @@ export function OptionTiles<T extends string>({
   columns = 2,
   className = '',
 }: Props<T>) {
-  const root = useRef<HTMLDivElement>(null)
-
-  useLayoutEffect(() => {
-    const group = root.current
-    if (!group) return
-    const context = gsap.context(() => {
-      const media = gsap.matchMedia()
-      media.add('(prefers-reduced-motion: reduce)', () => {
-        gsap.set('[data-option-tile]', { autoAlpha: 1, y: 0 })
-      })
-      media.add('(prefers-reduced-motion: no-preference)', () => {
-        gsap.fromTo(
-          '[data-option-tile]',
-          { autoAlpha: 0, y: 8 },
-          { autoAlpha: 1, y: 0, duration: 0.32, stagger: 0.035, ease: 'power3.out', overwrite: true },
-        )
-      })
-    }, group)
-    return () => context.revert()
-  }, [options.length])
-
   return (
-    <div
-      ref={root}
-      role="radiogroup"
+    <RadioGroup
       aria-label={ariaLabel}
+      value={value}
+      onChange={(next) => onChange(next as T)}
       className={`grid gap-3 ${columnClass[columns]} ${className}`.trim()}
     >
-      {options.map((option) => {
-        const selected = option.value === value
-        return (
-          <button
-            key={option.value}
-            type="button"
-            role="radio"
-            aria-checked={selected}
-            data-option-tile=""
-            data-selected={selected || undefined}
-            disabled={option.disabled}
-            title={option.hint}
-            onClick={() => onChange(option.value)}
-            className="flex h-16 min-w-0 items-center gap-3 rounded-xl bg-surface shadow-surface px-4 text-left transition-colors hover:bg-surface-secondary disabled:cursor-not-allowed disabled:opacity-50 data-selected:border-accent data-selected:bg-accent-soft"
-          >
-            {option.icon ? (
-              <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-surface-secondary text-foreground [&_svg]:size-[18px]">
-                {option.icon}
-              </span>
-            ) : null}
-            <span className="min-w-0 flex-1 truncate text-body font-medium leading-5 text-foreground">{option.label}</span>
-          </button>
-        )
-      })}
-    </div>
+      {options.map((option) => (
+        <Radio key={option.value} value={option.value} isDisabled={option.disabled} className="mt-0 min-w-0">
+          <Radio.Content className="w-full min-w-0 gap-2 rounded-xl bg-surface px-3 py-3 shadow-surface transition-colors hover:bg-surface-secondary data-selected:bg-accent-soft">
+            <Radio.Control><Radio.Indicator /></Radio.Control>
+            {option.icon}
+            <Label className="min-w-0 flex-1 text-body leading-5">
+              <span title={option.hint}>{option.label}</span>
+            </Label>
+          </Radio.Content>
+        </Radio>
+      ))}
+    </RadioGroup>
   )
 }
