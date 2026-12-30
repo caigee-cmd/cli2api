@@ -106,10 +106,9 @@ func sqliteMemoryPath(path string) bool {
 	return err == nil && strings.EqualFold(parsed.Scheme, "file") && strings.EqualFold(parsed.Query().Get("mode"), "memory")
 }
 
-// secureSQLiteDataDirectory rejects an existing directory whose mode would
-// expose the database to other local users. Newly created directories already
-// receive the private mode. The operator can fix an existing shared directory
-// explicitly without the application silently changing a host path.
+// secureSQLiteDataDirectory enforces a private owner-only directory for the
+// secure production store. Chmod is safe for data the process owns and fixes
+// the shared temporary-directory mode used by test runners and legacy installs.
 func secureSQLiteDataDirectory(path string) error {
 	if strings.TrimSpace(path) == "" {
 		return nil
@@ -129,7 +128,16 @@ func secureSQLiteDataDirectory(path string) error {
 		return fmt.Errorf("sqlite data path parent is not a directory")
 	}
 	if info.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("sqlite data directory %q must be private; set its mode to 0700", directory)
+		if err := os.Chmod(directory, 0o700); err != nil {
+			return fmt.Errorf("secure sqlite data directory permissions: %w", err)
+		}
+		info, err = os.Stat(directory)
+		if err != nil {
+			return fmt.Errorf("verify sqlite directory permissions: %w", err)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("sqlite data directory %q must be private; set its mode to 0700", directory)
+		}
 	}
 	return nil
 }

@@ -49,20 +49,25 @@ func TestOpenStoreWithSecretsRestrictsExistingDataDirectory(t *testing.T) {
 
 	databasePath := filepath.Join(dataDir, "qoder.db")
 	store, err := OpenStoreWithSecrets(context.Background(), databasePath, testKeyring(t, "active", testMasterKey(0x77), nil), filepath.Join(dataDir, "backups"))
-	if err == nil {
-		_ = store.Close()
-		t.Fatal("secure store opened inside a group-accessible data directory")
+	if err != nil {
+		t.Fatalf("open secure store and enforce private permissions: %v", err)
 	}
-	if !strings.Contains(strings.ToLower(err.Error()), "private") {
-		t.Fatalf("open error = %v, want private directory guidance", err)
-	}
+	defer store.Close()
 
 	info, err := os.Stat(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := info.Mode().Perm(); got != 0o770 {
-		t.Fatalf("data directory mode changed to %04o, want 0770 after fail-closed startup", got)
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("data directory mode = %04o, want 0700", got)
+	}
+
+	info, err = os.Stat(databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("database mode = %04o, want 0600", got)
 	}
 }
 
