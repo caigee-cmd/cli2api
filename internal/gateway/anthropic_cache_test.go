@@ -84,14 +84,14 @@ func TestAnthropicMessageResponseOmitsInventedEmptyTextAndStop(t *testing.T) {
 
 func TestNativeAnthropicUsageAddsCachedShareToPrompt(t *testing.T) {
 	raw := []byte(`{"id":"msg_1","type":"message","usage":{"input_tokens":10,"output_tokens":7,"cache_read_input_tokens":100,"cache_creation_input_tokens":5}}`)
-	prompt, completion, cacheRead, cacheWrite, ok := nativeAnthropicUsage(raw)
+	prompt, completion, cacheRead, cacheWrite, _, ok := nativeAnthropicUsage(raw)
 	if !ok || prompt != 115 || completion != 7 {
 		t.Fatalf("usage = %d/%d ok=%v", prompt, completion, ok)
 	}
 	if cacheRead == nil || *cacheRead != 100 || cacheWrite == nil || *cacheWrite != 5 {
 		t.Fatalf("cache = %v/%v", cacheRead, cacheWrite)
 	}
-	if _, _, _, _, ok := nativeAnthropicUsage([]byte(`{"id":"msg_1"}`)); ok {
+	if _, _, _, _, _, ok := nativeAnthropicUsage([]byte(`{"id":"msg_1"}`)); ok {
 		t.Fatal("missing usage must report ok=false")
 	}
 }
@@ -107,7 +107,7 @@ func TestNativeChatUsageReadsProviderCacheAliases(t *testing.T) {
 		{"anthropic-style alias", `{"usage":{"prompt_tokens":120,"completion_tokens":8,"cache_read_input_tokens":70}}`, 70},
 		{"input details", `{"usage":{"prompt_tokens":120,"completion_tokens":8,"input_tokens_details":{"cached_tokens":60}}}`, 60},
 	} {
-		prompt, completion, cached := nativeChatUsage([]byte(tc.body))
+		prompt, completion, cached, _ := nativeChatUsage([]byte(tc.body))
 		if prompt == nil || *prompt != 120 || completion == nil || *completion != 8 {
 			t.Fatalf("%s: tokens = %v/%v", tc.name, prompt, completion)
 		}

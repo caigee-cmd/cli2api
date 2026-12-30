@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
 import { Button, Card, Chip, Table } from '@heroui/react'
-import { ArrowUp, Plus, TrashSimple } from '@phosphor-icons/react'
+import { ArrowUp } from '@phosphor-icons/react/dist/csr/ArrowUp'
+import { Plus } from '@phosphor-icons/react/dist/csr/Plus'
+import { TrashSimple } from '@phosphor-icons/react/dist/csr/TrashSimple'
 import {
   deleteAggregation,
   fetchAggregations,

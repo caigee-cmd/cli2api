@@ -201,11 +201,11 @@ func buildApp(cfg config.Config, store *sqlstore.Store, keyring *secrets.Keyring
 	// there.
 	sinks := io.MultiWriter(os.Stderr, ring)
 	log.SetOutput(applogs.RedactingWriter(sinks))
-	// Single-process SQLite deployment: any request row still open at startup
-	// belongs to a previous process that was replaced or crashed. Reconcile it
-	// before serving so stale started/streaming rows do not linger forever.
+	// A rolling upgrade can briefly have two gateway processes sharing this
+	// store. Leave recent rows to their owning process and let the regular stale
+	// sweep reconcile requests abandoned beyond the maximum drain window.
 	reconcileCtx, cancelReconcile := context.WithTimeout(context.Background(), 5*time.Second)
-	reconciled, reconcileErr := store.ReconcileOpenRequestLogs(reconcileCtx, time.Now().UTC())
+	reconciled, reconcileErr := store.ReconcileStaleRequestLogs(reconcileCtx, time.Now().UTC(), applogs.StaleRequestThreshold)
 	cancelReconcile()
 	if reconcileErr != nil {
 		log.Printf("reconcile open request logs: %v", reconcileErr)

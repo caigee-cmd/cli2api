@@ -283,11 +283,8 @@ func (a *Aggregations) Resolve(ctx context.Context, id string, allowedGrants []s
 		if raw := strings.ToLower(strings.TrimSpace(member.Provider)); raw == "" {
 			provider = ""
 		}
-		// Empty provider must not inherit the qoder family default under grants.
-		if !ignoreMemberGrants {
-			if provider == "" || !accounts.GrantsAllowed(provider, member.Region, allowedGrants) {
-				continue
-			}
+		if !ignoreMemberGrants && !accounts.AggregationMemberAllowed(provider, member.Region, allowedGrants) {
+			continue
 		}
 		if provider != "" {
 			member.Provider = provider

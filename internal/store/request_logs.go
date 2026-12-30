@@ -106,7 +106,9 @@ func (s *Store) InsertRequestAttempt(ctx context.Context, attempt accounts.Reque
 INSERT OR IGNORE INTO request_attempts (
   id, request_id, attempt_index, account_id, started_at, finished_at, status, http_status,
   error_kind, error_code, error_message, route_model, latency_ms, prompt_tokens, completion_tokens, usage_source
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE NOT EXISTS (SELECT 1 FROM request_logs WHERE id = ?2 AND detail_expired = 1)`,
 		attempt.ID, attempt.RequestID, attempt.AttemptIndex, attempt.AccountID,
 		formatTime(attempt.StartedAt), finished, attempt.Status, nullableInt(attempt.HTTPStatus),
 		attempt.ErrorKind, attempt.ErrorCode, attempt.ErrorMessage, attempt.RouteModel, nullableInt(attempt.LatencyMs),
@@ -116,7 +118,8 @@ INSERT OR IGNORE INTO request_attempts (
 	}
 	if attempt.UpstreamStartMs != nil {
 		if _, err := tx.ExecContext(ctx, `
-UPDATE request_logs SET upstream_start_ms = COALESCE(upstream_start_ms, ?) WHERE id = ?`,
+UPDATE request_logs SET upstream_start_ms = COALESCE(upstream_start_ms, ?)
+WHERE id = ? AND detail_expired = 0`,
 			*attempt.UpstreamStartMs, attempt.RequestID); err != nil {
 			return fmt.Errorf("record upstream start: %w", err)
 		}
@@ -138,9 +141,14 @@ func (s *Store) ListRequestLogs(ctx context.Context, filter accounts.RequestLogF
 	}
 
 	where, args := buildRequestLogWhere(filter)
+	tx, err := s.readHandle().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return accounts.RequestLogList{}, fmt.Errorf("begin request logs read: %w", err)
+	}
+	defer tx.Rollback()
 	countQuery := "SELECT COUNT(*) FROM request_logs" + where
 	var total int
-	if err := s.readHandle().QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
+	if err := tx.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
 		return accounts.RequestLogList{}, fmt.Errorf("count request logs: %w", err)
 	}
 
@@ -148,12 +156,12 @@ func (s *Store) ListRequestLogs(ctx context.Context, filter accounts.RequestLogF
 			SELECT request_logs.id, request_logs.created_at, finished_at, stream, status, requested_model, mapped_model, requested_reasoning, resolved_reasoning, account_id, api_key_id,
 			       COALESCE(NULLIF(request_logs.provider, ''), rac.rac_provider, ''), routing,
 			       prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_source,
-			       COALESCE(request_logs.credits, rud.credit),
+			       ` + creditExprNullable + `,
 			       latency_ms, ttfb_ms, parse_ms, upstream_start_ms, error_kind, error_code, error_message, attempt_count, detail_expired, message_count, empty_message_indexes, message_roles
 			FROM request_logs
 			LEFT JOIN request_usage_details AS rud ON rud.request_id = request_logs.id` + requestLogsAccountJoin + where + ` ORDER BY request_logs.created_at DESC, request_logs.id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
-	rows, err := s.readHandle().QueryContext(ctx, query, args...)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return accounts.RequestLogList{}, fmt.Errorf("list request logs: %w", err)
 	}
@@ -176,9 +184,9 @@ func (s *Store) ListRequestLogs(ctx context.Context, filter accounts.RequestLogF
 // providerKeyExpr is the effective provider of a request log row: the logged
 // provider, else the account's provider, else "(unknown)". Shared by the stats
 // grouping and the provider filter so drill-downs match the ranking keys.
-// creditExprNullable resolves credits for a row without inventing a zero:
-// native request_logs.credits, else request_usage_details.credit, else NULL.
-// NULL means "unobserved" and is how SummarizeRequestUsage excludes samples.
+// creditExprNullable prefers a confirmed reconciliation, then the request
+// log's own credits, then the usage detail. NULL keeps unobserved requests
+// out of the credit sample count.
 // creditExprOrZero adds the trailing 0 used by SummarizeRequestLogs (#361) so
 // traffic totals never see NULL. Keep these two as one expression and wrapper.
 //
@@ -193,7 +201,10 @@ const requestLogsAccountJoin = ` LEFT JOIN (SELECT id AS rac_id, provider AS rac
 
 // sqliteSecondLayout is the timestamp prefix stored for created_at bounds.
 const sqliteSecondLayout = "2006-01-02T15:04:05"
-const creditExprNullable = `COALESCE(request_logs.credits, rud.credit)`
+const creditExprNullable = `COALESCE(
+  CASE WHEN rud.reconciled <> 0 AND rud.estimated = 0 AND rud.source <> ''
+    THEN COALESCE(rud.credit, rud.value) END,
+  request_logs.credits, rud.credit, rud.value)`
 const creditExprOrZero = `COALESCE(` + creditExprNullable + `, 0)`
 
 // creditExpr is the #361 alias used by SummarizeRequestLogs / namedStats.
@@ -255,11 +266,16 @@ func percentileNearestRank(sorted []int, percentile int) int {
 }
 
 func (s *Store) GetRequestLog(ctx context.Context, id string) (accounts.RequestLog, error) {
-	row := s.readHandle().QueryRowContext(ctx, `
+	tx, err := s.readHandle().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return accounts.RequestLog{}, fmt.Errorf("begin request log detail read: %w", err)
+	}
+	defer tx.Rollback()
+	row := tx.QueryRowContext(ctx, `
 			SELECT request_logs.id, request_logs.created_at, finished_at, stream, status, requested_model, mapped_model, requested_reasoning, resolved_reasoning, account_id, api_key_id,
 			       COALESCE(NULLIF(request_logs.provider, ''), rac.rac_provider, ''), routing,
 			       prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens, usage_source,
-			       COALESCE(request_logs.credits, rud.credit),
+			       `+creditExprNullable+`,
 			       latency_ms, ttfb_ms, parse_ms, upstream_start_ms, error_kind, error_code, error_message, attempt_count, detail_expired, message_count, empty_message_indexes, message_roles
 			FROM request_logs`+requestLogsCreditJoin+requestLogsAccountJoin+` WHERE request_logs.id = ?`, strings.TrimSpace(id))
 	log, err := scanRequestLog(row)
@@ -269,17 +285,20 @@ func (s *Store) GetRequestLog(ctx context.Context, id string) (accounts.RequestL
 	if err != nil {
 		return accounts.RequestLog{}, fmt.Errorf("get request log: %w", err)
 	}
-	attempts, err := s.listRequestAttempts(ctx, log.ID)
+	if log.DetailExpired {
+		return log, nil
+	}
+	attempts, err := listRequestAttempts(ctx, tx, log.ID)
 	if err != nil {
 		return accounts.RequestLog{}, err
 	}
 	log.Attempts = attempts
-	diagnostic, err := s.getRequestStreamDiagnostic(ctx, log.ID)
+	diagnostic, err := readRequestStreamDiagnostic(ctx, tx, log.ID)
 	if err != nil {
 		return accounts.RequestLog{}, err
 	}
 	log.StreamDiagnostic = diagnostic
-	usageDetail, err := s.getRequestUsageDetail(ctx, log.ID)
+	usageDetail, err := readRequestUsageDetail(ctx, tx, log.ID)
 	if err != nil {
 		return accounts.RequestLog{}, err
 	}
@@ -295,32 +314,21 @@ func (s *Store) InsertRequestUsageDetail(ctx context.Context, detail accounts.Re
 		detail.CreatedAt = time.Now().UTC()
 	}
 	detail = accounts.NormalizeUsageDetail(detail)
-	// A later unknown/estimated observation must never erase a confirmed
-	// upstream value. Only confirmed (non-estimated, sourced) samples can
-	// overwrite an existing confirmed row; unknown fills an empty slot only.
-	current, err := s.getRequestUsageDetail(ctx, detail.RequestID)
-	if err != nil {
-		return err
-	}
-	if current != nil && current.EffectiveValue() != nil && !current.Estimated && strings.TrimSpace(current.Source) != "" {
-		currentConfirmed := true
-		incomingConfirmed := !detail.Estimated && strings.TrimSpace(detail.Source) != "" && detail.EffectiveValue() != nil
-		if !incomingConfirmed && !detail.Reconciled {
-			return nil
-		}
-		if currentConfirmed && !incomingConfirmed {
-			// Includes Reconciled=true with EffectiveValue()==nil: an empty
-			// reconciliation receipt is not a new usage measurement.
-			return nil
-		}
-	}
-	_, err = s.db.ExecContext(ctx, `
+	// Check the committed observation at write time. Only a sourced numeric
+	// measurement can replace a confirmed measurement.
+	_, err := s.db.ExecContext(ctx, `
 INSERT INTO request_usage_details (request_id, created_at, provider, credit, unit, value, source, estimated, reconciled)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE NOT EXISTS (SELECT 1 FROM request_logs WHERE id = ?1 AND detail_expired = 1)
 ON CONFLICT(request_id) DO UPDATE SET
   provider = excluded.provider, credit = excluded.credit, unit = excluded.unit,
   value = excluded.value, source = excluded.source, estimated = excluded.estimated,
-  reconciled = excluded.reconciled`,
+  reconciled = excluded.reconciled
+WHERE COALESCE(request_usage_details.value, request_usage_details.credit) IS NULL
+   OR request_usage_details.estimated <> 0
+   OR TRIM(request_usage_details.source) = ''
+   OR (COALESCE(excluded.value, excluded.credit) IS NOT NULL
+       AND excluded.estimated = 0 AND excluded.source <> '')`,
 		detail.RequestID, formatTime(detail.CreatedAt), detail.Provider, nullableFloat(detail.Credit),
 		detail.Unit, nullableFloat(detail.Value), detail.Source, boolToInt(detail.Estimated), boolToInt(detail.Reconciled),
 	)
@@ -330,12 +338,16 @@ ON CONFLICT(request_id) DO UPDATE SET
 	return nil
 }
 
-func (s *Store) getRequestUsageDetail(ctx context.Context, requestID string) (*accounts.RequestUsageDetail, error) {
+type requestLogRowQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func readRequestUsageDetail(ctx context.Context, reader requestLogRowQueryer, requestID string) (*accounts.RequestUsageDetail, error) {
 	var detail accounts.RequestUsageDetail
 	var created string
 	var credit, value sql.NullFloat64
 	var estimated, reconciled int
-	err := s.readHandle().QueryRowContext(ctx, `
+	err := reader.QueryRowContext(ctx, `
 SELECT request_id, created_at, provider, credit, unit, value, source, estimated, reconciled
 FROM request_usage_details WHERE request_id = ?`, requestID).Scan(
 		&detail.RequestID, &created, &detail.Provider, &credit, &detail.Unit,
@@ -377,19 +389,26 @@ func (s *Store) InsertRequestStreamDiagnostic(ctx context.Context, diagnostic ac
 INSERT INTO request_stream_diagnostics (
   request_id, created_at, finished_at, upstream_status, upstream_request_id, context_err,
   cancellation_source, relay_error, sse_event_count, bytes_read, content_length,
-  last_event, saw_done
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  last_event, saw_done, finish_reason,
+  requested_max_output_tokens, catalog_max_output_tokens, sent_max_output_tokens
+)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE NOT EXISTS (SELECT 1 FROM request_logs WHERE id = ?1 AND detail_expired = 1)
 ON CONFLICT(request_id) DO UPDATE SET
   finished_at = excluded.finished_at, upstream_status = excluded.upstream_status,
   upstream_request_id = excluded.upstream_request_id, context_err = excluded.context_err,
   cancellation_source = excluded.cancellation_source, relay_error = excluded.relay_error,
   sse_event_count = excluded.sse_event_count, bytes_read = excluded.bytes_read,
   content_length = excluded.content_length, last_event = excluded.last_event,
-  saw_done = excluded.saw_done`,
+  saw_done = excluded.saw_done, finish_reason = excluded.finish_reason,
+  requested_max_output_tokens = excluded.requested_max_output_tokens,
+  catalog_max_output_tokens = excluded.catalog_max_output_tokens,
+  sent_max_output_tokens = excluded.sent_max_output_tokens`,
 		diagnostic.RequestID, formatTime(diagnostic.CreatedAt), finished, nullableInt(diagnostic.UpstreamStatus),
 		diagnostic.UpstreamRequestID, diagnostic.ContextErr, diagnostic.CancellationSource, diagnostic.RelayError,
 		diagnostic.SSEEventCount, diagnostic.BytesRead, diagnostic.ContentLength, diagnostic.LastEvent,
-		boolToInt(diagnostic.SawDone),
+		boolToInt(diagnostic.SawDone), diagnostic.FinishReason, nullableInt(diagnostic.RequestedMaxOutputTokens),
+		nullableInt(diagnostic.CatalogMaxOutputTokens), nullableInt(diagnostic.SentMaxOutputTokens),
 	)
 	if err != nil {
 		return fmt.Errorf("insert request stream diagnostic: %w", err)
@@ -397,19 +416,23 @@ ON CONFLICT(request_id) DO UPDATE SET
 	return nil
 }
 
-func (s *Store) getRequestStreamDiagnostic(ctx context.Context, requestID string) (*accounts.RequestStreamDiagnostic, error) {
+func readRequestStreamDiagnostic(ctx context.Context, reader requestLogRowQueryer, requestID string) (*accounts.RequestStreamDiagnostic, error) {
 	var diagnostic accounts.RequestStreamDiagnostic
-	var created, finished, upstreamRequestID, contextErr, cancellationSource, relayError string
+	var created, upstreamRequestID, contextErr, cancellationSource, relayError string
+	var finished sql.NullString
 	var upstreamStatus sql.NullInt64
+	var requestedLimit, catalogLimit, sentLimit sql.NullInt64
 	var sawDone int
-	err := s.readHandle().QueryRowContext(ctx, `
+	err := reader.QueryRowContext(ctx, `
 SELECT request_id, created_at, finished_at, upstream_status, upstream_request_id, context_err,
        cancellation_source, relay_error, sse_event_count, bytes_read, content_length,
-       last_event, saw_done
+       last_event, saw_done, finish_reason,
+       requested_max_output_tokens, catalog_max_output_tokens, sent_max_output_tokens
 FROM request_stream_diagnostics WHERE request_id = ?`, requestID).Scan(
 		&diagnostic.RequestID, &created, &finished, &upstreamStatus, &upstreamRequestID, &contextErr,
 		&cancellationSource, &relayError, &diagnostic.SSEEventCount, &diagnostic.BytesRead,
-		&diagnostic.ContentLength, &diagnostic.LastEvent, &sawDone,
+		&diagnostic.ContentLength, &diagnostic.LastEvent, &sawDone, &diagnostic.FinishReason,
+		&requestedLimit, &catalogLimit, &sentLimit,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -418,8 +441,8 @@ FROM request_stream_diagnostics WHERE request_id = ?`, requestID).Scan(
 		return nil, fmt.Errorf("get request stream diagnostic: %w", err)
 	}
 	diagnostic.CreatedAt = parseTime(created)
-	if finished != "" {
-		parsed := parseTime(finished)
+	if finished.Valid && finished.String != "" {
+		parsed := parseTime(finished.String)
 		diagnostic.FinishedAt = &parsed
 	}
 	if upstreamStatus.Valid {
@@ -428,11 +451,14 @@ FROM request_stream_diagnostics WHERE request_id = ?`, requestID).Scan(
 	diagnostic.UpstreamRequestID, diagnostic.ContextErr = upstreamRequestID, contextErr
 	diagnostic.CancellationSource, diagnostic.RelayError = cancellationSource, relayError
 	diagnostic.SawDone = sawDone != 0
+	diagnostic.RequestedMaxOutputTokens = nullIntPtr(requestedLimit)
+	diagnostic.CatalogMaxOutputTokens = nullIntPtr(catalogLimit)
+	diagnostic.SentMaxOutputTokens = nullIntPtr(sentLimit)
 	return &diagnostic, nil
 }
 
-func (s *Store) listRequestAttempts(ctx context.Context, requestID string) ([]accounts.RequestAttempt, error) {
-	rows, err := s.readHandle().QueryContext(ctx, `
+func listRequestAttempts(ctx context.Context, reader sqlQueryer, requestID string) ([]accounts.RequestAttempt, error) {
+	rows, err := reader.QueryContext(ctx, `
 SELECT id, request_id, attempt_index, account_id, started_at, finished_at, status, http_status,
        error_kind, error_code, error_message, route_model, latency_ms, prompt_tokens, completion_tokens, usage_source
 FROM request_attempts WHERE request_id = ? ORDER BY attempt_index ASC, started_at ASC`, requestID)
@@ -508,7 +534,7 @@ func (s *Store) ExpireRequestLogDetail(ctx context.Context, olderThan time.Durat
 	}
 	defer tx.Rollback()
 
-	expired, err := expireRequestLogDetailWhere(ctx, tx, "created_at < ?", cutoff)
+	expired, err := expireRequestLogDetailWhere(ctx, tx, "request_logs.created_at < ?", cutoff)
 	if err != nil {
 		return 0, err
 	}
@@ -522,6 +548,17 @@ func (s *Store) ExpireRequestLogDetail(ctx context.Context, olderThan time.Durat
 // detail-only columns for the selected live-detail logs. Totals stay on the
 // request_logs row so usage and cost aggregates remain exact.
 func expireRequestLogDetailWhere(ctx context.Context, tx *sql.Tx, where string, args ...any) (int64, error) {
+	// The detail may hold the only numeric observation or a correction to
+	// the original log. Preserve the value used by the read paths.
+	if _, err := tx.ExecContext(ctx, `
+UPDATE request_logs SET credits = `+creditExprNullable+`
+FROM request_usage_details AS rud
+WHERE request_logs.id = rud.request_id
+  AND request_logs.detail_expired = 0
+  AND request_logs.credits IS NOT (`+creditExprNullable+`)
+  AND `+where, args...); err != nil {
+		return 0, fmt.Errorf("preserve expiring request credits: %w", err)
+	}
 	for _, table := range requestLogChildTables {
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM `+table+` WHERE request_id IN (

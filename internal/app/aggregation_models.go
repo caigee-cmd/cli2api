@@ -23,5 +23,17 @@ func (a *App) aggregationKeyModels(ctx context.Context, r *http.Request, models 
 	if a.Control != nil {
 		lister = a.Control.Aggregations
 	}
-	return control.AggregationKeyModels(ctx, lister, models, identity.AllowedProviders)
+	return control.AggregationKeyModelsWithRegionalMembers(ctx, lister, models, identity.AllowedProviders, func() []map[string]any {
+		return control.GatewayAggregationMembers(a.accountModelAllows(), identity)
+	})
+}
+
+func (a *App) mergeGatewayAggregationModels(ctx context.Context, r *http.Request, models []map[string]any) []map[string]any {
+	if a.Control == nil {
+		return models
+	}
+	identity := a.requestIdentity(r)
+	return control.MergeAggregationModelsWithRegionalMembers(ctx, a.Control.Aggregations, models, identity.AllowedProviders, func() []map[string]any {
+		return control.GatewayAggregationMembers(a.accountModelAllows(), identity)
+	})
 }

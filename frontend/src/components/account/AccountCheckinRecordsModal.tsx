@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Button, Chip, Modal } from '@heroui/react'
-import { ArrowClockwise, X } from '@phosphor-icons/react'
+import { ArrowClockwise } from '@phosphor-icons/react/dist/csr/ArrowClockwise'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 import { fetchCheckinRecords } from '@/api/overview'
 import type { CheckinRecord } from '@/api/types'
 import { EmptyPanel } from '@/components/ui/EmptyPanel'

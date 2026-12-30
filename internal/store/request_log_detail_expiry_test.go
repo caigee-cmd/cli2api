@@ -196,6 +196,125 @@ func TestExpireRequestLogDetailIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestExpiredRequestLogRejectsLateDetailWrites(t *testing.T) {
+	ctx := t.Context()
+	s, err := OpenStore(filepath.Join(t.TempDir(), "late-detail.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	const id = "expired"
+	old := time.Now().UTC().Add(-30 * 24 * time.Hour)
+	seedExpiringLog(t, s, id, old, 7.5)
+	if expired, err := s.ExpireRequestLogDetail(ctx, 7*24*time.Hour); err != nil || expired != 1 {
+		t.Fatalf("expired=%d, error=%v", expired, err)
+	}
+
+	upstreamStart := 12
+	credit := 9.0
+	for _, err := range []error{
+		s.InsertRequestAttempt(ctx, accounts.RequestAttempt{
+			ID: "late-attempt", RequestID: id, StartedAt: old, Status: accounts.AttemptStatusOK, UpstreamStartMs: &upstreamStart,
+		}),
+		s.InsertRequestStreamDiagnostic(ctx, accounts.RequestStreamDiagnostic{
+			RequestID: id, CreatedAt: old, SSEEventCount: 3,
+		}),
+		s.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+			RequestID: id, CreatedAt: old, Credit: &credit, Source: "reconcile", Reconciled: true,
+		}),
+	} {
+		if err != nil {
+			t.Fatalf("late write should complete without a retry: %v", err)
+		}
+	}
+	for _, table := range requestLogChildTables {
+		if count := countRows(t, s, `SELECT COUNT(*) FROM `+table+` WHERE request_id = ?`, id); count != 0 {
+			t.Errorf("%s regained %d rows after detail expiry", table, count)
+		}
+	}
+	log, err := s.GetRequestLog(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !log.DetailExpired || log.Credits == nil || *log.Credits != 7.5 || log.UpstreamStartMs != nil {
+		t.Fatalf("late writes changed expired summary: %+v", log)
+	}
+}
+
+func TestEffectiveCreditsSurviveRequestLogDetailExpiry(t *testing.T) {
+	ctx := t.Context()
+	s, err := OpenStore(filepath.Join(t.TempDir(), "effective-credits.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	now := time.Now().UTC()
+	old := now.Add(-30 * 24 * time.Hour)
+	seedExpiringLog(t, s, "reconciled", old, 12.5)
+	credit := 1.5
+	if err := s.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "reconciled", CreatedAt: old, Credit: &credit, Source: "reconcile", Reconciled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertRequestLog(ctx, accounts.RequestLog{
+		ID: "detail-only", CreatedAt: old, FinishedAt: &old, Status: accounts.RequestStatusOK, RequestedModel: "glm-5.3",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	if err := s.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+		RequestID: "detail-only", CreatedAt: old, Credit: &zero, Source: "upstream",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertCredits := func(expired bool) {
+		t.Helper()
+		want := map[string]float64{"reconciled": credit, "detail-only": zero}
+		page, err := s.ListRequestLogs(ctx, accounts.RequestLogFilter{})
+		if err != nil || len(page.Items) != len(want) {
+			t.Fatalf("list expired=%v: %+v, error=%v", expired, page, err)
+		}
+		for _, row := range page.Items {
+			if value, exists := want[row.ID]; !exists || row.Credits == nil || *row.Credits != value {
+				t.Fatalf("listed wrong credits for %q with expired=%v: %v", row.ID, expired, row.Credits)
+			}
+			detail, err := s.GetRequestLog(ctx, row.ID)
+			if err != nil || detail.Credits == nil || *detail.Credits != want[row.ID] || detail.DetailExpired != expired {
+				t.Fatalf("detail for %q with expired=%v: %+v, error=%v", row.ID, expired, detail, err)
+			}
+		}
+		from := old.Add(-time.Hour)
+		usage, err := s.SummarizeRequestUsage(ctx, from, now, "")
+		if err != nil || usage.Totals.Credits != credit || usage.Totals.CreditSamples != 2 {
+			t.Fatalf("usage expired=%v: %+v, error=%v", expired, usage.Totals, err)
+		}
+		stats, err := s.SummarizeRequestLogs(ctx, from, now)
+		if err != nil || stats.Totals.Credits != credit {
+			t.Fatalf("stats expired=%v: %+v, error=%v", expired, stats.Totals, err)
+		}
+		costs, err := s.SummarizeModelCosts(ctx, from, now, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var total float64
+		for _, entry := range costs {
+			total += entry.Credits
+		}
+		if total != credit {
+			t.Fatalf("model costs expired=%v: got %v, want %v", expired, total, credit)
+		}
+	}
+	assertCredits(false)
+	if expired, err := s.ExpireRequestLogDetail(ctx, 7*24*time.Hour); err != nil || expired != 2 {
+		t.Fatalf("expired=%d, error=%v", expired, err)
+	}
+	assertCredits(true)
+}
+
 // The detail cap must not delete totals-only rows, otherwise raising the
 // retention window still loses history as soon as traffic grows.
 func TestPurgeRequestLogsCapIgnoresTotalsOnlyRows(t *testing.T) {

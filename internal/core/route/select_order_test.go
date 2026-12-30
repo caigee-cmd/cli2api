@@ -53,3 +53,21 @@ func TestSelectStatefulAggPriorityKeepsPoolOrder(t *testing.T) {
 		t.Fatalf("pick = %+v, want a top-tier candidate", got)
 	}
 }
+
+func TestCandidateRegionShapeKeepsNormalizedIdentity(t *testing.T) {
+	crossProvider, singleRegion, firstRegion := candidateRegionShape([]Candidate{
+		{ID: "a", Provider: " QODER ", Region: "gl"},
+		{ID: "b", Provider: "qoder", Region: "global"},
+	})
+	if crossProvider || !singleRegion || firstRegion != "global" {
+		t.Fatalf("shape = (%v, %v, %q), want (false, true, global)", crossProvider, singleRegion, firstRegion)
+	}
+
+	crossProvider, singleRegion, _ = candidateRegionShape([]Candidate{
+		{ID: "a", Provider: "qoder", Region: "global"},
+		{ID: "b", Provider: "workbuddy", Region: "global"},
+	})
+	if !crossProvider || !singleRegion {
+		t.Fatalf("cross-provider shape = (%v, %v), want (true, true)", crossProvider, singleRegion)
+	}
+}

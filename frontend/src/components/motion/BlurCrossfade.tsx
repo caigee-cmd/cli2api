@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { duration, prefersReducedMotion } from '@/lib/motion'
+import { duration } from '@/lib/motion'
+import { prefersReducedMotion } from '@/lib/motionPreferences'
 
 const SWAP_MS = duration.slow * 1000
 const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)'

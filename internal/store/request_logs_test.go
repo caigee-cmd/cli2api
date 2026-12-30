@@ -52,11 +52,14 @@ func TestRequestLogsInsertListGetAndPurge(t *testing.T) {
 		t.Fatal(err)
 	}
 	upstreamStatus := 200
+	requestedLimit, catalogLimit, sentLimit := 0, 4096, 4096
 	if err := store.InsertRequestStreamDiagnostic(ctx, accounts.RequestStreamDiagnostic{
 		RequestID: parentID, CreatedAt: now, FinishedAt: &finished, UpstreamStatus: &upstreamStatus,
 		ContextErr: "context canceled", CancellationSource: "request_context_canceled",
 		RelayError: "stream read error: context canceled", SSEEventCount: 4, BytesRead: 512,
 		ContentLength: -1, LastEvent: "message", SawDone: false,
+		FinishReason: "length", RequestedMaxOutputTokens: &requestedLimit,
+		CatalogMaxOutputTokens: &catalogLimit, SentMaxOutputTokens: &sentLimit,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -104,6 +107,12 @@ func TestRequestLogsInsertListGetAndPurge(t *testing.T) {
 	if got.StreamDiagnostic == nil || got.StreamDiagnostic.UpstreamStatus == nil || *got.StreamDiagnostic.UpstreamStatus != 200 ||
 		got.StreamDiagnostic.CancellationSource != "request_context_canceled" || got.StreamDiagnostic.SSEEventCount != 4 || got.StreamDiagnostic.SawDone {
 		t.Fatalf("stream diagnostic = %+v", got.StreamDiagnostic)
+	}
+	diagnostic := got.StreamDiagnostic
+	if diagnostic.FinishReason != "length" || diagnostic.RequestedMaxOutputTokens == nil || *diagnostic.RequestedMaxOutputTokens != 0 ||
+		diagnostic.CatalogMaxOutputTokens == nil || *diagnostic.CatalogMaxOutputTokens != 4096 ||
+		diagnostic.SentMaxOutputTokens == nil || *diagnostic.SentMaxOutputTokens != 4096 {
+		t.Fatalf("output limit diagnostic = %+v", diagnostic)
 	}
 	if got.UsageDetail == nil || got.UsageDetail.Credit == nil || *got.UsageDetail.Credit != 0.75 ||
 		got.UsageDetail.Unit != "credits" || got.UsageDetail.Provider != "workbuddy" {
@@ -277,7 +286,7 @@ func TestUsageDetailBackfillUsesProviderThenAccountFallback(t *testing.T) {
 	if err := store.runMigrations(ctx); err != nil {
 		t.Fatal(err)
 	}
-	explicitDetail, err := store.getRequestUsageDetail(ctx, rows[0].ID)
+	explicitDetail, err := readRequestUsageDetail(ctx, store.readHandle(), rows[0].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +294,7 @@ func TestUsageDetailBackfillUsesProviderThenAccountFallback(t *testing.T) {
 		t.Fatalf("explicit provider row = %+v, want trae", explicitDetail)
 	}
 
-	fallbackDetail, err := store.getRequestUsageDetail(ctx, rows[1].ID)
+	fallbackDetail, err := readRequestUsageDetail(ctx, store.readHandle(), rows[1].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +305,7 @@ func TestUsageDetailBackfillUsesProviderThenAccountFallback(t *testing.T) {
 		t.Fatalf("account fallback credit/unit = %+v", fallbackDetail)
 	}
 
-	missingDetail, err := store.getRequestUsageDetail(ctx, rows[2].ID)
+	missingDetail, err := readRequestUsageDetail(ctx, store.readHandle(), rows[2].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1191,5 +1200,68 @@ func TestRequestUsageDetailUnknownIsNotZero(t *testing.T) {
 	}
 	if got.Credits != nil {
 		t.Fatalf("unknown credits became %v", *got.Credits)
+	}
+}
+
+func TestConcurrentUsageEstimatePreservesCommittedProviderValue(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	s, err := OpenStore(filepath.Join(t.TempDir(), "usage-concurrent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	const id = "concurrent-usage"
+	created := time.Now().UTC()
+	if err := s.InsertRequestLog(ctx, accounts.RequestLog{ID: id, CreatedAt: created, Status: accounts.RequestStatusOK}); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// A legacy credit-only row can record zero as a confirmed measurement.
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO request_usage_details (request_id, created_at, credit, source)
+		VALUES (?, ?, 0, 'upstream')`, id, formatTime(created)); err != nil {
+		t.Fatal(err)
+	}
+
+	// The estimate begins while the provider measurement is still
+	// uncommitted. Wait until it queues behind the occupied write connection.
+	waitCount := s.db.Stats().WaitCount
+	written := make(chan error, 1)
+	go func() {
+		estimate := 1.5
+		written <- s.InsertRequestUsageDetail(ctx, accounts.RequestUsageDetail{
+			RequestID: id, Value: &estimate, Estimated: true,
+		})
+	}()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for s.db.Stats().WaitCount == waitCount {
+		select {
+		case err := <-written:
+			t.Fatalf("estimate returned before waiting for the writer: %v", err)
+		case <-ctx.Done():
+			t.Fatal("estimate never reached the write connection")
+		case <-ticker.C:
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+
+	log, err := s.GetRequestLog(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail := log.UsageDetail; detail == nil || detail.Value == nil || *detail.Value != 0 || detail.Estimated || detail.Source != "upstream" {
+		t.Fatalf("provider measurement was replaced: %+v", detail)
 	}
 }

@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Accordion, Button, Card, Chip, Table } from '@heroui/react'
-import { ArrowClockwise } from '@phosphor-icons/react'
+import { ArrowClockwise } from '@phosphor-icons/react/dist/csr/ArrowClockwise'
 import { fetchUsageCost, fetchUsagePricing, type CostBreakdown, type PricingCatalog } from '@/api/usage'
 import { EmptyPanel } from '@/components/ui/EmptyPanel'
 import { FilterToggle } from '@/components/ui/FilterToggle'

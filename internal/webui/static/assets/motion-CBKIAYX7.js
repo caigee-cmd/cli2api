@@ -1,0 +1,1 @@
+import{t as e}from"./motionPreferences-BuOfD9bb.js";var t={instant:.12,fast:.18,base:.28,slow:.42,calm:.6},n={out:`power3.out`,inOut:`power2.inOut`,emphasized:`expo.out`,soft:`back.out(1.2)`,linear:`none`},r={tight:.03,base:.045};function i(t){return e()?0:t}export{r as i,n,i as r,t};

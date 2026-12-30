@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	applogs "github.com/caigee-cmd/cli2api/internal/logs"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -289,6 +291,35 @@ func TestHandleGeminiGenerateContentStreamUsesGeminiStream(t *testing.T) {
 	arrayBody := strings.TrimSpace(rec2.Body.String())
 	if rec2.Code != http.StatusOK || !strings.HasPrefix(arrayBody, "[") || !strings.HasSuffix(arrayBody, "]") || !strings.Contains(arrayBody, `"text":"hel"`) {
 		t.Fatalf("array status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestGeminiLogsOutputLimitAsIncomplete(t *testing.T) {
+	limited := providers.GeminiResponse{Candidates: []providers.GeminiCandidate{{FinishReason: "MAX_TOKENS"}}}
+	stopped := providers.GeminiCandidate{Index: 1, FinishReason: "STOP"}
+	for _, action := range []string{"generateContent", "streamGenerateContent?alt=sse"} {
+		t.Run(action, func(t *testing.T) {
+			provider := &endpointGeminiTestProvider{
+				response: providers.GeminiResponse{
+					Candidates: []providers.GeminiCandidate{limited.Candidates[0], stopped},
+				},
+				streamResponses: []providers.GeminiResponse{limited, {Candidates: []providers.GeminiCandidate{stopped}}},
+			}
+			h := newEndpointCapabilityHandler(t, "testgemini", "gemini-test", providers.Adapter{ID: "testgemini", Gemini: provider})
+			store := &recordingRequestStore{}
+			h.Recorder = applogs.NewRequestRecorder(store)
+			defer h.Recorder.Close()
+			req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-test:"+action, strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+			rec := httptest.NewRecorder()
+			h.HandleGeminiGenerateContent(rec, req)
+			h.Recorder.Close()
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "MAX_TOKENS") {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if entry := latestCacheUsageLog(t, store); entry.Status != accounts.RequestStatusIncomplete {
+				t.Fatalf("log status=%s, want incomplete", entry.Status)
+			}
+		})
 	}
 }
 

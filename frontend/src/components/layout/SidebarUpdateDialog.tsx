@@ -1,5 +1,5 @@
 import { Button, Modal } from '@heroui/react'
-import { X } from '@phosphor-icons/react'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 import { PageAlert } from '@/components/ui/PageAlert'
 import { ReleaseNotes } from '@/components/ReleaseNotes'
 import { UpdateControls } from '@/components/system/UpdateControls'

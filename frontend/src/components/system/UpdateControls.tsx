@@ -1,5 +1,5 @@
 import { Button } from '@heroui/react'
-import { ArrowCircleUp } from '@phosphor-icons/react'
+import { ArrowCircleUp } from '@phosphor-icons/react/dist/csr/ArrowCircleUp'
 import type { SystemUpdateController } from '@/hooks/useSystemUpdate'
 import { useI18n } from '@/hooks/useI18n'
 

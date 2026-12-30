@@ -329,6 +329,11 @@ func TestCatalogErrorLogPreservesProviderEnvelope(t *testing.T) {
 func TestEnsureModelCatalogsCoalescesConcurrentAutomaticPasses(t *testing.T) {
 	now := time.Date(2026, 12, 19, 14, 0, 0, 0, time.UTC)
 	manager := newCatalogTestManager(&now)
+	var clockReads atomic.Int64
+	manager.catalogClock = func() time.Time {
+		clockReads.Add(1)
+		return now
+	}
 	provider := &blockingModelsProvider{started: make(chan struct{}), release: make(chan struct{})}
 	registry := providers.NewRegistry()
 	registry.Register(providers.Adapter{ID: "custom", Models: provider})
@@ -351,6 +356,11 @@ func TestEnsureModelCatalogsCoalescesConcurrentAutomaticPasses(t *testing.T) {
 	}
 	if calls := provider.calls.Load(); calls != 1 {
 		t.Fatalf("provider calls while first pass is blocked = %d, want 1", calls)
+	}
+	before := clockReads.Load()
+	manager.EnsureModelCatalogs(context.Background(), false)
+	if reads := clockReads.Load() - before; reads != 0 {
+		t.Errorf("automatic pass read the catalog clock %d times before checking the in-flight pass", reads)
 	}
 	close(provider.release)
 	manager.bgWG.Wait()

@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Card, Tab, Table, Tabs, type TableSortDirection } from '@heroui/react'
-import { ChartBar, Cube, Stack, UsersThree } from '@phosphor-icons/react'
+import { ChartBar } from '@phosphor-icons/react/dist/csr/ChartBar'
+import { Cube } from '@phosphor-icons/react/dist/csr/Cube'
+import { Stack } from '@phosphor-icons/react/dist/csr/Stack'
+import { UsersThree } from '@phosphor-icons/react/dist/csr/UsersThree'
 import { fetchRequestStats, type RequestStats, type RequestStatsDim, type RequestStatsNamed } from '@/api/logs'
 import { fetchAccounts } from '@/api/overview'
 import type { Overview } from '@/api/types'
@@ -19,7 +22,7 @@ import type { DateRangeValue } from '@/components/ui/timeRange'
 import { useI18n } from '@/hooks/useI18n'
 import { useMediaQuery } from '@/hooks/useMediaQuery'
 import { useApiKeyOptions } from '@/hooks/useApiKeyOptions'
-import { formatCompact, formatCredits, formatLatency, formatPercent } from '@/lib/format'
+import { formatCompact, formatCredits, formatLatency, formatPercent, requestCompletionRate } from '@/lib/format'
 import { logsHref } from '@/lib/logsLink'
 import { accountProviderFamilyLabel } from '@/lib/provider'
 import { UsageCostPanel } from '@/components/usage/UsageCostPanel'
@@ -60,7 +63,7 @@ function toUsageRow(item: RequestStatsNamed, dim: RequestStatsDim, label: string
     key: item.key,
     label,
     count: item.count,
-    success: item.count ? item.ok / item.count : 0,
+    success: requestCompletionRate(item.ok, item.count, item.canceled),
     p95: item.latency_p95_ms ?? null,
     tokens: prompt + completion,
     prompt,
@@ -206,6 +209,7 @@ export function UsagePage() {
   }
 
   const totals = stats?.totals
+  const completionRate = totals?.completion_rate ?? (totals ? requestCompletionRate(totals.ok, totals.requests, totals.canceled) : 0)
   const tokens = stats?.tokens
   // A selection change renders once before the effect sets `loading`; treat
   // stats from a different dim/window/key as pending so old rows never flash
@@ -252,7 +256,7 @@ export function UsagePage() {
       <section className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-5">
         {([
           { label: t('usageColRequests'), text: totals ? formatCompact(totals.requests) : '—', detail: t('statsWindowHint', { window: t(STATS_WINDOW_LABEL[statsWindow]) }), roll: totals ? { value: totals.requests, kind: 'compact' as const } : null },
-          { label: t('usageColSuccess'), text: totals ? formatPercent(totals.success_rate) : '—', detail: totals ? `${totals.ok} / ${totals.requests}` : '', roll: totals ? { value: totals.success_rate, kind: 'percent' as const } : null },
+          { label: t('usageColSuccess'), text: totals ? formatPercent(completionRate) : '—', detail: totals ? `${totals.ok} / ${Math.max(0, totals.requests - totals.canceled)}` : '', roll: totals ? { value: completionRate, kind: 'percent' as const } : null },
           { label: t('usageColTokens'), text: tokens ? formatCompact(tokens.total) : '—', detail: tokens ? `${formatCompact(tokens.prompt)} / ${formatCompact(tokens.completion)}` : '', roll: tokens ? { value: tokens.total, kind: 'compact' as const } : null },
           { label: t('usageColCacheWrite'), text: tokens ? formatCompact(tokens.cache_write ?? 0) : '—', detail: tokens ? `${t('chartCacheRead')} ${formatCompact(tokens.cache_read)}` : '', roll: tokens ? { value: tokens.cache_write ?? 0, kind: 'compact' as const } : null },
           { label: t('usageColCredits'), text: totals ? formatCredits(totals.credits ?? 0) : '—', detail: t('usageCreditsHint'), roll: null },

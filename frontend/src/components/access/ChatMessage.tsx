@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { PageAlert } from '@/components/ui/PageAlert'
 import { Button, Skeleton } from '@heroui/react'
-import { FileText } from '@phosphor-icons/react'
+import { FileText } from '@phosphor-icons/react/dist/csr/FileText'
 import { CopyIcon } from '@/components/motion/CopyIcon'
 import { ProviderMark } from '@/components/ProviderMark'
 import { useI18n } from '@/hooks/useI18n'

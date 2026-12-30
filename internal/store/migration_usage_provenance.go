@@ -7,10 +7,8 @@ import (
 	"strings"
 )
 
-// 051 is appended through init so previously published migration SQL bytes
-// and checksums remain unchanged. Its canonical SQL is checksummed like every
-// earlier migration; applyUsageProvenanceCheckinContract tolerates databases
-// that already have part of these columns from a pre-release build.
+// applyUsageProvenanceCheckinContract tolerates databases that already
+// have part of these columns from a pre-release build.
 const usageProvenanceCheckinContractFilename = "051_usage_provenance_checkin_contract.sql"
 
 const usageProvenanceCheckinContractSQL = `
@@ -23,13 +21,6 @@ ALTER TABLE checkin_records ADD COLUMN reward REAL;
 ALTER TABLE checkin_records ADD COLUMN verified_at TEXT NOT NULL DEFAULT '';
 ALTER TABLE checkin_records ADD COLUMN failure_reason TEXT NOT NULL DEFAULT '';`
 
-func init() {
-	sqliteMigrations = append(sqliteMigrations, sqliteMigration{
-		filename: usageProvenanceCheckinContractFilename,
-		sql:      usageProvenanceCheckinContractSQL,
-		apply:    applyUsageProvenanceCheckinContract,
-	})
-}
 func applyUsageProvenanceCheckinContract(ctx context.Context, tx *sql.Tx) error {
 	columns := []struct {
 		table      string

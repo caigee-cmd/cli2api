@@ -402,7 +402,7 @@ data: [DONE]
 			}))
 			defer server.Close()
 			client := NewClient(store)
-			client.rememberCatalog([]providers.ModelInfo{{NativeModel: "glm-5.2", Capabilities: providers.ModelCapabilities{ReasoningOptions: []string{"none", "medium"}}}})
+			client.rememberCatalog("acc1", Credential{UID: "u1", Domain: "codebuddy.cn"}, time.Now(), []providers.ModelInfo{{NativeModel: "glm-5.2", Capabilities: providers.ModelCapabilities{ReasoningOptions: []string{"none", "medium"}}}})
 			client.http = server.Client()
 			client.http.Transport = rewriteTransport{server: server.URL, round: server.Client().Transport}
 
@@ -451,7 +451,7 @@ func TestChatNonStreamReadLifecycle(t *testing.T) {
 			}))
 			payload, _ := (Credential{AccessToken: "at", UID: "u1", Domain: "codebuddy.cn", ExpiresAt: 4102444800}).Encode()
 			store.items = map[string][]byte{"acc1": payload}
-			client.rememberCatalog([]providers.ModelInfo{{NativeModel: "glm-5.2", Capabilities: providers.ModelCapabilities{ReasoningOptions: []string{"low", "high"}}}})
+			client.rememberCatalog("acc1", Credential{UID: "u1", Domain: "codebuddy.cn"}, time.Now(), []providers.ModelInfo{{NativeModel: "glm-5.2", Capabilities: providers.ModelCapabilities{ReasoningOptions: []string{"low", "high"}}}})
 			client.http.Timeout = 10 * time.Millisecond
 			out, err := client.ChatNonStream(ctx, "acc1", translate.ChatRequest{
 				Model: "glm-5.2", Messages: []translate.ChatMessage{{Role: "user", Content: "hi"}},
@@ -858,25 +858,186 @@ func TestChatRequestKeepsNativeDeepseekWhenCatalogHasIt(t *testing.T) {
 
 func TestUpstreamModelIDUsesCatalogNativeWithoutHardcodedRewrite(t *testing.T) {
 	client := NewClient(&memStore{items: map[string][]byte{}})
-	if got := client.upstreamModelID("deepseek-v4.1-flash"); got != "deepseek-v4.1-flash" {
+	model := func() string {
+		return client.chatModel(context.Background(), "", Credential{}, "deepseek-v4.1-flash").NativeModel
+	}
+	if got := model(); got != "deepseek-v4.1-flash" {
 		t.Fatalf("cold catalog rewrite = %q", got)
 	}
-	client.rememberCatalog([]providers.ModelInfo{{
+	client.rememberCatalog("", Credential{}, time.Now(), []providers.ModelInfo{{
 		NativeModel: "deepseek-v4.1-flash",
 		PublicModel: "deepseek-v4.1-flash",
 		DisplayName: "Deepseek-V4.1-Flash",
 	}})
-	if got := client.upstreamModelID("deepseek-v4.1-flash"); got != "deepseek-v4.1-flash" {
+	if got := model(); got != "deepseek-v4.1-flash" {
 		t.Fatalf("native catalog rewrite = %q", got)
 	}
 	// Without an invented public alias entry, requesting deepseek must stay deepseek.
-	client.rememberCatalog([]providers.ModelInfo{{
+	client.rememberCatalog("", Credential{}, time.Now(), []providers.ModelInfo{{
 		NativeModel: "deep-model",
 		PublicModel: "deep-model",
 		DisplayName: "Deep",
 	}})
-	if got := client.upstreamModelID("deepseek-v4.1-flash"); got != "deepseek-v4.1-flash" {
+	if got := model(); got != "deepseek-v4.1-flash" {
 		t.Fatalf("unexpected rewrite = %q", got)
+	}
+}
+
+func TestChatOutputLimitUsesSelectedAccountCatalog(t *testing.T) {
+	ctx := context.Background()
+	client := NewClient(nil)
+	started := time.Now()
+	credential := Credential{UID: "u1", Domain: "codebuddy.cn"}
+	for _, account := range []struct {
+		id      string
+		native  string
+		maximum int
+	}{
+		{id: "cn", native: "native-cn", maximum: 4096},
+		{id: "global", native: "native-global", maximum: 8192},
+	} {
+		client.rememberCatalog(account.id, credential, started, []providers.ModelInfo{{
+			NativeModel: account.native,
+			PublicModel: "shared-model",
+			Capabilities: providers.ModelCapabilities{
+				MaxOutput: account.maximum,
+			},
+		}})
+	}
+	// An older fetch that finishes later must not replace the current CN catalog.
+	client.rememberCatalog("cn", credential, started.Add(-time.Second), []providers.ModelInfo{{
+		NativeModel: "stale", PublicModel: "shared-model", Capabilities: providers.ModelCapabilities{MaxOutput: 64},
+	}})
+
+	request := translate.ChatRequest{Model: "SHARED_MODEL", MaxTokens: json.RawMessage(`16384`)}
+	upstream, resolved, err := client.chatRequest(ctx, "cn", credential, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Body.Close()
+	var body struct {
+		Model     string `json:"model"`
+		MaxTokens int    `json:"max_tokens"`
+	}
+	if err := json.NewDecoder(upstream.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Model != "native-cn" || body.MaxTokens != 4096 {
+		t.Fatalf("upstream request used wrong catalog: %+v", body)
+	}
+	if want := (providers.OutputTokenLimit{Requested: 16384, Catalog: 4096, Sent: 4096}); resolved.OutputTokenLimit == nil || *resolved.OutputTokenLimit != want {
+		t.Fatalf("output token limit = %+v, want %+v", resolved.OutputTokenLimit, want)
+	}
+	if client.freshCatalog("cn", Credential{UID: "u2", Domain: credential.Domain}) != nil {
+		t.Fatal("relinked account reused the previous user's catalog")
+	}
+}
+
+func TestChatUnknownModelReusesFreshCatalog(t *testing.T) {
+	var hits atomic.Int32
+	client, store := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "catalog unreachable", http.StatusServiceUnavailable)
+	}))
+	credential := Credential{AccessToken: "at", UID: "u1", Domain: "codebuddy.cn", ExpiresAt: 4102444800}
+	payload, err := credential.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.items = map[string][]byte{"acc1": payload}
+	client.rememberCatalog("acc1", credential, time.Now(), []providers.ModelInfo{{NativeModel: "known-model"}})
+
+	for range 3 {
+		model := client.chatModel(context.Background(), "acc1", credential, "unknown-model")
+		if model.NativeModel != "unknown-model" || model.Capabilities.MaxOutput != 0 {
+			t.Fatalf("unexpected fallback model: %+v", model)
+		}
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("fresh catalog miss made %d upstream requests, want 0", got)
+	}
+}
+
+type catalogWaitContext struct {
+	context.Context
+	waiting func()
+}
+
+func (ctx catalogWaitContext) Done() <-chan struct{} {
+	ctx.waiting()
+	return ctx.Context.Done()
+}
+
+func TestCatalogRefreshContinuesForWaiterAfterCallerCancels(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	releaseFetch := sync.OnceFunc(func() { close(release) })
+	defer releaseFetch()
+	client, store := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-release:
+			_, _ = io.WriteString(w, `{"data":{"models":[{"id":"test-model","maxOutputTokens":4096}]}}`)
+		}
+	}))
+	credential := Credential{AccessToken: "at", UID: "u1", Domain: "codebuddy.cn", ExpiresAt: 4102444800}
+	payload, err := credential.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.items = map[string][]byte{"acc1": payload}
+
+	budget, cancelBudget := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelBudget()
+	first, cancelFirst := context.WithCancel(budget)
+	defer cancelFirst()
+	firstErr := make(chan error, 1)
+	go func() {
+		_, err := client.Models(first, "acc1")
+		firstErr <- err
+	}()
+	select {
+	case <-started:
+	case <-budget.Done():
+		t.Fatal("catalog fetch did not start")
+	}
+
+	waiting := make(chan struct{})
+	waiterCtx := catalogWaitContext{Context: budget, waiting: sync.OnceFunc(func() { close(waiting) })}
+	result := make(chan providers.ModelInfo, 1)
+	go func() {
+		result <- client.chatModel(waiterCtx, "acc1", credential, "test-model")
+	}()
+	select {
+	case <-waiting:
+	case <-budget.Done():
+		t.Fatal("chat did not wait for the catalog")
+	}
+	cancelFirst()
+	select {
+	case err := <-firstErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("first waiter error = %v, want context.Canceled", err)
+		}
+	case <-budget.Done():
+		t.Fatal("first waiter did not return after cancellation")
+	}
+	releaseFetch()
+	select {
+	case model := <-result:
+		if model.NativeModel != "test-model" || model.Capabilities.MaxOutput != 4096 {
+			t.Fatalf("chat did not receive refreshed catalog: %+v", model)
+		}
+	case <-budget.Done():
+		t.Fatal("chat did not receive a catalog result")
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("catalog requests = %d, want 1", got)
 	}
 }
 
@@ -1185,6 +1346,16 @@ func TestSemanticErrorCodesWinBeforeHTTP400Fallback(t *testing.T) {
 	}
 }
 
+func TestTemporaryModelOutageOverridesHTTP400(t *testing.T) {
+	const body = `{"code":11134,"msg":"the model provider is temporarily unavailable","extError":{"code":"service_unavailable","type":"service_unavailable_error"}}`
+	for _, payload := range []string{body, strings.Repeat(" ", 512) + body[:len(body)-1] + `,"detail":"` + strings.Repeat("x", 512) + `"}`} {
+		got, ok := classifiedError(http.StatusBadRequest, []byte(payload)).(*providers.Error)
+		if !ok || got.Kind != accounts.KindUnavailable || got.Status != http.StatusServiceUnavailable || got.Code != "11134" {
+			t.Fatalf("provider error = %#v, want unavailable status 503 with upstream code 11134", got)
+		}
+	}
+}
+
 func TestCopySanitizedSSEDropsEmptyThinkingDeltas(t *testing.T) {
 	input := strings.Join([]string{
 		`data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":"think","function_call":null,"refusal":"","tool_calls":[],"extra_fields":null},"logprobs":null,"finish_reason":""}]}`,
@@ -1338,17 +1509,23 @@ func TestApplyMaxOutputLimitUsesAndClampsCatalogLimit(t *testing.T) {
 		name    string
 		request translate.ChatRequest
 		maximum int
+		client  int
 		want    int
 	}{
 		{name: "omitted uses catalog maximum", maximum: 128000, want: 128000},
-		{name: "lower client limit is preserved", request: translate.ChatRequest{MaxTokens: json.RawMessage(`32000`)}, maximum: 128000, want: 32000},
-		{name: "higher client limit is clamped", request: translate.ChatRequest{MaxTokens: json.RawMessage(`256000`)}, maximum: 128000, want: 128000},
-		{name: "completion spelling is forwarded", request: translate.ChatRequest{MaxCompletionTokens: json.RawMessage(`64000`)}, maximum: 128000, want: 64000},
+		{name: "lower client limit is preserved", request: translate.ChatRequest{MaxTokens: json.RawMessage(`32000`)}, maximum: 128000, client: 32000, want: 32000},
+		{name: "higher client limit is clamped", request: translate.ChatRequest{MaxTokens: json.RawMessage(`256000`)}, maximum: 128000, client: 256000, want: 128000},
+		{name: "completion spelling is forwarded", request: translate.ChatRequest{MaxCompletionTokens: json.RawMessage(`64000`)}, maximum: 128000, client: 64000, want: 64000},
+		{name: "no declaration leaves upstream default"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			body := map[string]any{}
-			applyMaxOutputLimit(body, test.request, test.maximum)
-			if body["max_tokens"] != test.want {
+			limit := applyMaxOutputLimit(body, test.request, test.maximum)
+			if want := (providers.OutputTokenLimit{Requested: test.client, Catalog: test.maximum, Sent: test.want}); *limit != want {
+				t.Fatalf("output limit = %+v, want %+v", limit, want)
+			}
+			got, present := body["max_tokens"]
+			if present != (test.want > 0) || (present && got != test.want) {
 				t.Fatalf("max_tokens=%v, want %d", body["max_tokens"], test.want)
 			}
 			if _, ok := body["max_completion_tokens"]; ok {

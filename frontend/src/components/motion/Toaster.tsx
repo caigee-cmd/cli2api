@@ -1,5 +1,9 @@
 import { useLayoutEffect, useRef, useSyncExternalStore } from 'react'
-import { CheckCircle, Info, Spinner, WarningCircle, X } from '@phosphor-icons/react'
+import { CheckCircle } from '@phosphor-icons/react/dist/csr/CheckCircle'
+import { Info } from '@phosphor-icons/react/dist/csr/Info'
+import { Spinner } from '@phosphor-icons/react/dist/csr/Spinner'
+import { WarningCircle } from '@phosphor-icons/react/dist/csr/WarningCircle'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 import { dismissToast, getToasts, removeToast, subscribeToasts, type ToastItem } from '@/lib/toast'
 import { duration, ease, gsap, prefersReducedMotion } from '@/lib/motion'
 

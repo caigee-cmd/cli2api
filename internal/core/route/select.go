@@ -123,7 +123,7 @@ func SelectStateful(q Query, items []Candidate, st *State) (Candidate, error) {
 		}
 		return pickRoundRobin(cands, st), nil
 	case StrategyFEFO:
-		return pickRoundRobin(narrowFEFO(cands), st), nil
+		return pickFEFO(cands, st), nil
 	case StrategyAdaptive:
 		return AdaptivePickWeighted(cands, stateLastID(st), stateRoll(st)), nil
 	case StrategyAggPriority:
@@ -248,6 +248,102 @@ func pickRoundRobin(cands []Candidate, st *State) Candidate {
 	return cands[idx]
 }
 
+// pickFEFO keeps the common single-family route allocation-free. The older
+// narrowFEFO helpers build a survivor slice, which is useful for the general
+// multi-family case but unnecessary when the route has one provider family.
+// Candidates are already ID-sorted by filterCandidates, so the successor can
+// be found with one scan over the qualifying entries.
+func pickFEFO(cands []Candidate, st *State) Candidate {
+	if len(cands) < 2 {
+		return cands[0]
+	}
+	firstFamily := providerFamily(cands[0])
+	for _, it := range cands[1:] {
+		if providerFamily(it) != firstFamily {
+			return pickRoundRobin(narrowFEFO(cands), st)
+		}
+	}
+
+	hasKnownDay := false
+	var minDay int64
+	for _, it := range cands {
+		if it.FEFOExpiry <= 0 {
+			continue
+		}
+		day := fefoCreditDay(it.FEFOExpiry)
+		if !hasKnownDay || day < minDay {
+			minDay = day
+			hasKnownDay = true
+		}
+	}
+
+	anySignal := false
+	for _, it := range cands {
+		if (!hasKnownDay || (it.FEFOExpiry > 0 && fefoCreditDay(it.FEFOExpiry) == minDay)) &&
+			(it.FEFORemainingKnown || it.FEFOResetAt > 0) {
+			anySignal = true
+			break
+		}
+	}
+
+	useReset := false
+	var minReset int64
+	if anySignal {
+		remainingKnown := true
+		remainingSet := false
+		equalRemaining := true
+		resetKnown := true
+		var remaining float64
+		changed := false
+		for _, it := range cands {
+			if hasKnownDay && (it.FEFOExpiry <= 0 || fefoCreditDay(it.FEFOExpiry) != minDay) {
+				continue
+			}
+			if !it.FEFORemainingKnown {
+				remainingKnown = false
+				equalRemaining = false
+			} else if !remainingSet {
+				remaining = it.FEFORemaining
+				remainingSet = true
+			} else if !sameFEFORemaining(remaining, it.FEFORemaining) {
+				equalRemaining = false
+			}
+			if it.FEFOResetAt <= 0 {
+				resetKnown = false
+			} else if minReset == 0 {
+				minReset = it.FEFOResetAt
+			} else if it.FEFOResetAt < minReset {
+				minReset = it.FEFOResetAt
+				changed = true
+			} else if it.FEFOResetAt > minReset {
+				changed = true
+			}
+		}
+		useReset = remainingKnown && equalRemaining && resetKnown && changed && minReset > 0
+	}
+
+	lastID := stateLastID(st)
+	var first Candidate
+	found := false
+	for _, it := range cands {
+		if (hasKnownDay && (it.FEFOExpiry <= 0 || fefoCreditDay(it.FEFOExpiry) != minDay)) ||
+			(useReset && it.FEFOResetAt != minReset) {
+			continue
+		}
+		if !found {
+			first = it
+			found = true
+		}
+		if lastID == "" || it.ID > lastID {
+			return it
+		}
+	}
+	if found {
+		return first
+	}
+	return cands[0]
+}
+
 // pickLeastBusy is the only least-busy implementation: the pool's live pick
 // runs this through SelectStateful. Minimum InFlight wins, ties rotate from
 // LastID among the ID-sorted candidate set.
@@ -336,12 +432,13 @@ func candidateAdmissible(it Candidate) bool {
 }
 
 func applyRegionLatch(cands []Candidate, st *State) []Candidate {
-	if crossProvider(cands) {
+	crossProvider, single, firstRegion := candidateRegionShape(cands)
+	if crossProvider {
 		return cands
 	}
-	if singleRegion(cands) {
+	if single {
 		if st != nil && st.LatchRegion == "" {
-			st.LatchRegion = normRegion(cands[0].Region)
+			st.LatchRegion = firstRegion
 		}
 		return cands
 	}
@@ -365,38 +462,55 @@ func applyRegionLatch(cands []Candidate, st *State) []Candidate {
 	return filterRegion(cands, preferred)
 }
 
-func singleRegion(cands []Candidate) bool {
-	if len(cands) <= 1 {
-		return true
+func candidateRegionShape(cands []Candidate) (crossProvider, singleRegion bool, firstRegion string) {
+	if len(cands) == 0 {
+		return false, true, ""
 	}
-	first := normRegion(cands[0].Region)
+	firstProvider := normalizeLowerTrimmed(cands[0].Provider)
+	firstRegion = normRegion(cands[0].Region)
+	singleRegion = true
 	for _, it := range cands[1:] {
-		if normRegion(it.Region) != first {
-			return false
+		if !crossProvider && normalizeLowerTrimmed(it.Provider) != firstProvider {
+			crossProvider = true
+		}
+		if singleRegion && normRegion(it.Region) != firstRegion {
+			singleRegion = false
+		}
+		if crossProvider && !singleRegion {
+			break
 		}
 	}
-	return true
-}
-
-func crossProvider(cands []Candidate) bool {
-	if len(cands) < 2 {
-		return false
-	}
-	first := strings.ToLower(strings.TrimSpace(cands[0].Provider))
-	for _, it := range cands[1:] {
-		if strings.ToLower(strings.TrimSpace(it.Provider)) != first {
-			return true
-		}
-	}
-	return false
+	return crossProvider, singleRegion, firstRegion
 }
 
 func normRegion(region string) string {
-	r := strings.ToLower(strings.TrimSpace(region))
+	r := normalizeLowerTrimmed(region)
 	if r == "" || r == "gl" {
 		return "global"
 	}
 	return r
+}
+
+func normalizeLowerTrimmed(value string) string {
+	canonical := true
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= 0x80 || (c >= 'A' && c <= 'Z') {
+			canonical = false
+			break
+		}
+		switch c {
+		case ' ', '\t', '\n', '\v', '\f', '\r':
+			canonical = false
+		}
+		if !canonical {
+			break
+		}
+	}
+	if canonical {
+		return value
+	}
+	return strings.ToLower(strings.TrimSpace(value))
 }
 
 func filterRegion(cands []Candidate, region string) []Candidate {
@@ -443,9 +557,9 @@ func regionMaxCount(cands []Candidate) int {
 
 func providerFamily(it Candidate) string {
 	if it.ProviderFamily != "" {
-		return strings.ToLower(strings.TrimSpace(it.ProviderFamily))
+		return normalizeLowerTrimmed(it.ProviderFamily)
 	}
-	return strings.ToLower(strings.TrimSpace(it.Provider))
+	return normalizeLowerTrimmed(it.Provider)
 }
 
 func fefoCreditDay(expiry int64) int64 {

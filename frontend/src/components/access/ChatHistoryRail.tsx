@@ -1,6 +1,8 @@
 import { useEffect, useRef } from 'react'
 import { Button } from '@heroui/react'
-import { CaretLeft, Plus, SidebarSimple } from '@phosphor-icons/react'
+import { CaretLeft } from '@phosphor-icons/react/dist/csr/CaretLeft'
+import { Plus } from '@phosphor-icons/react/dist/csr/Plus'
+import { SidebarSimple } from '@phosphor-icons/react/dist/csr/SidebarSimple'
 import { useI18n } from '@/hooks/useI18n'
 import { duration, gsap, prefersReducedMotion } from '@/lib/motion'
 

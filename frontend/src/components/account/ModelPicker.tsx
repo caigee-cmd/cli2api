@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react'
 import { Button, Checkbox, SearchField } from '@heroui/react'
-import { CheckSquare, Square, X } from '@phosphor-icons/react'
+import { CheckSquare } from '@phosphor-icons/react/dist/csr/CheckSquare'
+import { Square } from '@phosphor-icons/react/dist/csr/Square'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string
 

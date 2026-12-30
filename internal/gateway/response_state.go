@@ -109,11 +109,7 @@ func normalizeResponsesInputItems(raw json.RawMessage) ([]json.RawMessage, error
 	if err := json.Unmarshal(trimmed, &items); err != nil {
 		return nil, &chatHTTPError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "input must be a string or an array"}
 	}
-	out := make([]json.RawMessage, len(items))
-	for i := range items {
-		out[i] = append(json.RawMessage(nil), items[i]...)
-	}
-	return out, nil
+	return items, nil
 }
 
 func rawJSONStringGateway(raw []byte) (string, bool) {
@@ -152,9 +148,18 @@ func (h *Handler) resolveResponsesState(r *http.Request, native *translate.Nativ
 			Message: "previous_response_id and conversation cannot be combined; choose one response state selector",
 		}
 	}
+	hasStateSelector := previousID != "" || conversationID != ""
+	persist, explicitStorage := native.StorePreference()
+	stateStore := h.responseStates()
+	if !hasStateSelector && (stateStore == nil || !persist ||
+		!explicitStorage && native.InputSize() > maxResponseStateInputBytes) {
+		// A complete client-supplied history can be forwarded under the
+		// ingress body budget without keeping an additional state snapshot.
+		return native, nil, nil
+	}
 	sessionID, sessionFallback := responseStateSessionID(r, native, responseStateAPIKeyID(r), native.Model())
 	state := &responseStateContext{
-		Store:           h.responseStates(),
+		Store:           stateStore,
 		APIKeyID:        responseStateAPIKeyID(r),
 		SessionID:       sessionID,
 		SessionFallback: sessionFallback,
@@ -171,7 +176,7 @@ func (h *Handler) resolveResponsesState(r *http.Request, native *translate.Nativ
 	if conversationID != "" && state.Store == nil {
 		return nil, nil, NewFieldCapabilityUnsupportedError("conversation", "response_state_store", http.StatusNotImplemented)
 	}
-	currentItems, err := normalizeResponsesInputItems(native.Fields()["input"])
+	currentItems, err := normalizeResponsesInputItems(native.Input())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -216,9 +221,12 @@ func (h *Handler) resolveResponsesState(r *http.Request, native *translate.Nativ
 		totalItems += len(item)
 	}
 	if totalItems > maxResponseStateInputBytes {
+		if !hasStateSelector && !explicitStorage {
+			return native, nil, nil
+		}
 		return nil, nil, &chatHTTPError{Status: http.StatusRequestEntityTooLarge, Code: "response_state_too_large", Message: "merged response state exceeds size limit"}
 	}
-	if previousID == "" && conversationID == "" {
+	if !hasStateSelector {
 		return native, state, nil
 	}
 	if conversationID != "" && state.SessionID == "" {
@@ -235,6 +243,9 @@ func (h *Handler) resolveResponsesState(r *http.Request, native *translate.Nativ
 	resolved, err := translate.RebuildNativeResponses(fields)
 	if err != nil {
 		return nil, nil, &chatHTTPError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "resolved responses state is invalid: " + err.Error()}
+	}
+	if !persist && conversationID == "" {
+		return resolved, nil, nil
 	}
 	return resolved, state, nil
 }
@@ -324,13 +335,13 @@ func (h *Handler) saveResponsesState(ctx context.Context, state *responseStateCo
 // SSE terminal response objects. It lets the gateway persist the same output
 // the client receives without buffering the whole stream.
 type responseStateCaptureWriter struct {
-	dst              http.ResponseWriter
-	lines            []string
-	responseID       string
-	outputItems      []json.RawMessage
-	totalOutputBytes int
-	terminal         bool
-	overflow         bool
+	dst         http.ResponseWriter
+	lines       []string
+	partialLine []byte
+	frameBytes  int
+	responseID  string
+	outputItems []json.RawMessage
+	overflow    bool
 }
 
 func newResponseStateCaptureWriter(dst http.ResponseWriter) *responseStateCaptureWriter {
@@ -356,84 +367,98 @@ func (w *responseStateCaptureWriter) Write(p []byte) (int, error) {
 }
 
 func (w *responseStateCaptureWriter) observe(chunk []byte) {
-	if w.overflow || w.totalOutputBytes > maxResponseStateCaptureBytes || len(chunk) == 0 {
-		return
-	}
-	for len(chunk) > 0 {
+	for len(chunk) > 0 && !w.overflow && w.responseID == "" {
 		newline := bytes.IndexByte(chunk, '\n')
-		if newline < 0 {
-			w.lines = append(w.lines, string(chunk))
-			w.checkOverflow()
+		fragment := chunk
+		if newline >= 0 {
+			fragment = chunk[:newline]
+		}
+		if len(fragment) > maxResponseStateCaptureBytes-w.frameBytes-len(w.partialLine) {
+			w.overflow = true
+			w.lines = nil
+			w.partialLine = nil
 			return
 		}
-		line := string(bytes.TrimSuffix(chunk[:newline], []byte{'\r'}))
+		if newline < 0 {
+			w.partialLine = append(w.partialLine, fragment...)
+			return
+		}
 		chunk = chunk[newline+1:]
-		if line == "" {
-			w.flushFrame()
-			continue
+		if len(w.partialLine) > 0 {
+			fragment = append(w.partialLine, fragment...)
+			w.partialLine = w.partialLine[:0]
 		}
-		if strings.HasPrefix(line, ":") {
-			continue
-		}
-		w.lines = append(w.lines, line)
-		w.checkOverflow()
+		w.observeLine(fragment)
 	}
 }
 
-func (w *responseStateCaptureWriter) checkOverflow() {
-	total := w.totalOutputBytes
-	for _, line := range w.lines {
-		total += len(line) + 1
-		if total > maxResponseStateCaptureBytes {
-			w.overflow = true
-			w.lines = nil
-			return
-		}
+func (w *responseStateCaptureWriter) observeLine(line []byte) {
+	line = bytes.TrimSuffix(line, []byte{'\r'})
+	if len(line) == 0 {
+		w.flushFrame()
+		return
 	}
+	if !bytes.HasPrefix(line, []byte("data:")) && !bytes.HasPrefix(line, []byte("event:")) {
+		return
+	}
+	w.frameBytes += len(line) + 1
+	if w.frameBytes > maxResponseStateCaptureBytes {
+		w.overflow = true
+		w.lines = nil
+		w.partialLine = nil
+		return
+	}
+	w.lines = append(w.lines, string(line))
 }
 
 func (w *responseStateCaptureWriter) flushFrame() {
 	if len(w.lines) == 0 {
 		return
 	}
-	_, data := corestream.ParseFrame(w.lines)
+	eventName, data := corestream.ParseFrame(w.lines)
+	clear(w.lines)
 	w.lines = w.lines[:0]
-	if strings.TrimSpace(data) == "" || strings.TrimSpace(data) == "[DONE]" {
-		return
+	w.frameBytes = 0
+	var event struct {
+		Type     string          `json:"type"`
+		Response json.RawMessage `json:"response"`
 	}
-	var event map[string]json.RawMessage
 	if json.Unmarshal([]byte(data), &event) != nil {
 		return
 	}
-	responseRaw, ok := event["response"]
-	if !ok || string(bytes.TrimSpace(responseRaw)) == "null" {
+	if event.Type == "" {
+		event.Type = eventName
+	}
+	if event.Type != "response.completed" && event.Type != "response.incomplete" {
 		return
 	}
-	id, output, err := extractResponsesState(responseRaw)
+	id, output, err := extractResponsesState(event.Response)
 	if err != nil || id == "" {
 		return
 	}
 	w.responseID = id
 	w.outputItems = output
-	w.terminal = true
-	w.totalOutputBytes += len(data)
+	w.lines = nil
+	w.partialLine = nil
 }
 
-func (w *responseStateCaptureWriter) Finish() {
-	if w == nil || w.overflow {
-		return
+func (w *responseStateCaptureWriter) Result() (string, []json.RawMessage, error) {
+	if !w.overflow && w.responseID == "" {
+		if len(w.partialLine) > 0 {
+			w.observeLine(w.partialLine)
+			w.partialLine = nil
+		}
+		if !w.overflow {
+			w.flushFrame()
+		}
 	}
-	if len(w.lines) > 0 {
-		w.flushFrame()
+	if w.overflow {
+		return "", nil, &chatHTTPError{Status: http.StatusRequestEntityTooLarge, Code: "response_state_too_large", Message: "response state capture overflow"}
 	}
-}
-
-func (w *responseStateCaptureWriter) Result() (string, []json.RawMessage, bool) {
-	w.Finish()
-	if w.overflow || w.totalOutputBytes > maxResponseStateCaptureBytes {
-		return "", nil, false
+	if w.responseID == "" {
+		return "", nil, &chatHTTPError{Status: http.StatusBadGateway, Code: "response_state_missing_terminal", Message: "stream lacks a terminal response object for state storage"}
 	}
-	return w.responseID, w.outputItems, true
+	return w.responseID, w.outputItems, nil
 }
 
 // responseStateFallbackSession derives a stable, non-empty session scope when

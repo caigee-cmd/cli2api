@@ -6,7 +6,7 @@ status: canonical
 read-when: 本地构建 / 跑测试 / 发布维护者版本时
 summary: 本地构建与校验命令，以及维护者发布流程（workflow_dispatch、unreleased fragments、归档 PR）。
 related: [CONTRIBUTING.md, docs/ARCHITECTURE_SUMMARY.md]
-last-updated: 2026-12-26
+last-updated: 2026-12-29
 ---
 
 # Development
@@ -48,11 +48,11 @@ go test ./internal/translate -bench='BenchmarkSanitizeChatToolNames|BenchmarkNat
 #   BenchmarkPickRoutePreferAccount     ~1.1 µs/op  ~896 B     1 alloc
 #   BenchmarkPickRouteWeightedRoundRobin ~27 µs/op  ~32 B      2 allocs
 #   BenchmarkPickRouteAdaptive          ~25 µs/op   ~24 B      1 alloc
-#   BenchmarkPoolAcquireRelease64       ~125 ns/op  112 B      1 alloc (O(1) byID lookup)
+#   BenchmarkPoolAcquireRelease64       ~42 ns/op   0 B        0 allocs (2026-12-29 remeasure, below account limit)
 #   BenchmarkPoolMarkOK64               ~230 ns/op  32 B       2 allocs (O(1) byID lookup)
 #   BenchmarkSelectWRR                  ~1.40 µs/op  0 B       0 allocs
-#   BenchmarkSelectFEFO                 ~2.5 µs/op  ~1.4 KB    1 alloc (single-family fast path, no reset maps without signal)
-#   BenchmarkSelectRoundRobin           ~0.72 µs/op  0 B       0 allocs
+#   BenchmarkSelectFEFO                 ~1.5 µs/op   0 B       0 allocs (2026-12-29 remeasure)
+#   BenchmarkSelectRoundRobin           ~0.68 µs/op  0 B       0 allocs (2026-12-29 remeasure)
 #   BenchmarkSelectAdaptive             ~1.03 µs/op  0 B       0 allocs
 #   BenchmarkSelectLeastBusy            ~0.80 µs/op  0 B       0 allocs
 #   BenchmarkCanonicalModelID           ~105 ns/op  72 B       3 allocs (non-canonical input)

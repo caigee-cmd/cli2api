@@ -5,8 +5,10 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
 
@@ -42,6 +44,90 @@ func TestCatalogProjectsFromSnapshotAndMemoizesByGeneration(t *testing.T) {
 	if catalog.CachedCount("acc", CatalogModeMerge) != 0 {
 		t.Fatal("memo should miss after generation bump")
 	}
+}
+
+func TestCatalogWarmProjectionFollowsPoolMembership(t *testing.T) {
+	pool := executor.NewPool(nil, nil)
+	pool.Upsert(executor.Item{ID: "cn", Provider: "workbuddy", Region: "cn", Catalog: []providers.ModelInfo{{
+		PublicModel: "m", Capabilities: providers.ModelCapabilities{ReasoningOptionValues: []string{"high"}},
+	}}})
+	snapshots := 0
+	catalog := NewCatalog(func() []AccountModelAllow {
+		snapshots++
+		return AccountModelAllowsFromPool(pool)
+	}, nil, pool.CatalogGeneration)
+	t.Cleanup(catalog.Stop)
+	get := func() []map[string]any {
+		t.Helper()
+		got, err := catalog.Get(false, "", CatalogModeMerge)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	first := get()
+	first[0]["regions"].([]string)[0] = "changed"
+	first[0]["reasoning_option_values"].([]string)[0] = "changed"
+	warm := get()
+	if snapshots != 1 || warm[0]["regions"].([]string)[0] != "cn" || warm[0]["reasoning_option_values"].([]string)[0] != "high" {
+		t.Fatalf("warm projection=%v snapshots=%d", warm, snapshots)
+	}
+	if got, err := catalog.Get(false, "*", CatalogModeMerge); err == nil {
+		t.Fatalf("unknown account matched the merged projection: %v", got)
+	}
+	pool.Upsert(executor.Item{ID: "global", Provider: "workbuddy", Region: "global", Models: []string{"new"}})
+	if got := get(); len(got) != 2 {
+		t.Fatalf("new account missing from projection: %v", got)
+	}
+	pool.Remove("cn")
+	if got := get(); len(got) != 1 || got[0]["id"] != "new" {
+		t.Fatalf("removed account still in projection: %v", got)
+	}
+}
+
+func TestCatalogWarmProjectionSchedulesRefreshWhenItAges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := executor.NewPool(nil, nil)
+		pool.Upsert(executor.Item{ID: "acc", Provider: "workbuddy", Region: "cn", Models: []string{"old"}, ModelsAt: time.Now()})
+		refreshes := make(chan []string, 1)
+		catalog := NewCatalog(func() []AccountModelAllow { return AccountModelAllowsFromPool(pool) },
+			func(_ context.Context, ids []string, force bool) error {
+				if force {
+					t.Error("expired memo forced an upstream refresh")
+				}
+				pool.MergeCatalog("acc", []providers.ModelInfo{{PublicModel: "new"}}, "", "")
+				refreshes <- ids
+				return nil
+			}, pool.CatalogGeneration)
+		defer catalog.Stop()
+		catalog.L0TTL = time.Minute
+		if _, err := catalog.Get(false, "", CatalogModeMerge); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(refreshes) != 0 {
+			t.Fatal("fresh entry scheduled a refresh")
+		}
+		time.Sleep(time.Minute)
+		stale, err := catalog.Get(false, "", CatalogModeMerge)
+		if err != nil || len(stale) != 1 || stale[0]["id"] != "old" {
+			t.Fatalf("aged read=%v err=%v", stale, err)
+		}
+		synctest.Wait()
+		select {
+		case ids := <-refreshes:
+			if len(ids) != 1 || ids[0] != "acc" {
+				t.Fatalf("refreshed accounts=%v", ids)
+			}
+		default:
+			t.Fatal("aged projection did not schedule a refresh")
+		}
+		current, err := catalog.Get(false, "", CatalogModeMerge)
+		if err != nil || len(current) != 1 || current[0]["id"] != "new" {
+			t.Fatalf("refreshed read=%v err=%v", current, err)
+		}
+	})
 }
 
 func TestCatalogUnknownAccountErrors(t *testing.T) {

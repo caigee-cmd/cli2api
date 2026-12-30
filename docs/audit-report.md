@@ -6,7 +6,7 @@ status: canonical
 read-when: 需要了解本轮审计范围、证据来源、已修复与未修复缺陷时
 summary: 基于生产快照、基准测试和代码走查的项目审计结论；缺陷按证据分级，修复项标注提交。
 related: [docs/ARCHITECTURE_TARGET.md, docs/ARCHITECTURE_SUMMARY.md, docs/refactoring-plan.md, docs/competitor-research.md, docs/PERF.md]
-last-updated: 2026-12-23
+last-updated: 2026-12-29
 ---
 
 # CLI2API 审计报告
@@ -605,6 +605,30 @@ updater 现在在异步准备/apply 前持久化状态；重启时恢复 host �
 
 2026-12-23（UTC）在生产主机执行托管 prepare/apply，目标提交 `babd2bd277528223bab12623f4298f398b7e5d3b`，镜像 digest `sha256:059c3834f2b2466572645a81c3f565b0102e965e1d79c0c975b8581dee26391a`。实测采样：apply 初期旧容器 `/ready` 与 `/v1/models` 均返回 503；新容器 `checking` 阶段 `/ready` 返回 200（`ready=true, maintenance=true`），同刻 `/v1/models` 仍为 503；updater 进入 `succeeded` 后 `/ready` 返回 200（`maintenance=false`）、`/v1/models` 返回 401（已解除 `service_updating` 门禁而非业务放行遗漏）、`/health` 报告 commit `babd2bd2`、容器 healthy 且 RestartCount=0。apply 前生成的 `/data/backups/qoder-20261223T161013.017296017Z.db`（33.5 MiB）存在，更新后主机只保留 `ghcr.io/guyu233/cli2api:v0.8.20` 一个 cli2api 镜像。
 
+### 2.82 代理 API 密钥轮换部分失败后 worker 密钥不一致（运行时正确性，已修复）
+
+代理 API 密钥轮换按账号逐个重启。若较后的账号启动失败，旧路径只恢复 Manager 与 starter 配置，先前已重启的 worker 仍带新密钥，而控制台密钥持久化尚未提交。现在失败路径恢复旧配置并逆序重启本次已触碰的账号；回滚失败会和原始错误一并返回。`TestReplaceProxyAPIKeyRestoresWorkersAfterPartialRestartFailure` 验证部分失败后全部相关 worker 使用旧密钥。
+
+### 2.83 WorkBuddy 临时上游故障被当成客户端错误（本地修复）
+
+2026-12-29 23:34 UTC 左右的生产 v0.8.23 快照中，最近 24 小时有 8 次 WorkBuddy `11134` 被写成 `invalid_request`，每次只有一次尝试。上游信封标记为 `service_unavailable`，适配器却落入通用 HTTP 400 分支。本地按 `11134` 归为服务暂时不可用并保留原码。回归覆盖聚合路由切换、保留模型目录和重复故障后的模型级冷却。
+
+### 2.84 流式请求在发出响应头前取消被记为错误（本地修复）
+
+同一快照中有两条 `request_canceled` 的最终状态为 `error`。流在发出响应头前失败时，处理器传入通用错误状态，公共日志入口此前只写入取消错误码。现在公共入口依据已分类的取消错误写入 `canceled`，保持请求状态与错误分类一致。
+
+同一时段有 192 次 WorkBuddy `hy4.1-flash-free` 流式响应被记为 `incomplete`。日志显示输出已送达、流已结束并带 `finish_reason=length`，其中 190 次生成 4,096 token，另 2 次生成 64 token。现有记录无法还原客户端声明、模型目录上限和实际发送的上限，4,096 的来源待确认。
+
+本地新增 WorkBuddy 流式诊断字段 `requested_max_output_tokens`、`catalog_max_output_tokens`、`sent_max_output_tokens` 和 `completion_tokens`。前三项的 0 表示该阶段没有正整数上限。部署后可在同一条流式日志中核对实际生成量、上限及终止原因。
+
+### 2.85 WorkBuddy 账号之间覆盖模型能力缓存（本地修复）
+
+同一 WorkBuddy 适配器服务多个账号，原先每次拉取目录都覆盖全局映射。两个账号的同名模型声明不同上限时，先刷新的账号可能使用后刷新账号的限制。本地改为按账号记录目录，并校验目录所属登录用户和域。聊天请求从同一个目录条目取得模型 ID 和能力，迟到的旧刷新也无法覆盖较新的目录。回归测试使用两个目录重现该情形。历史生产请求仍缺少当时的目录值，无法确认这一缺陷是否触发了 4,096 token 截断。
+
+### 2.86 WorkBuddy 并发请求重复刷新目录（本地修复）
+
+目录仍在有效期内却未收录请求模型时，原先每个聊天请求都会重新向上游拉取整份目录。冷缓存下，聊天与后台目录刷新也会并发发起相同请求。现在聊天复用有效目录，同一账号、登录身份和 CLI 版本的并发刷新共享一次上游操作。各调用方独立取消等待，后台和显式刷新仍可更新目录。回归测试覆盖三次未收录的请求产生零次目录调用，以及两个调用分享一次刷新时其中一方取消的结果。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
@@ -629,6 +653,10 @@ updater 现在在异步准备/apply 前持久化状态；重启时恢复 host �
 | `BenchmarkResponseToolNamesFromBody` → `BenchmarkNativeResponsesToolNames`（120 轮 Codex 形态请求体） | 215 µs / 48 KB / 132 allocs | 13.9 µs / 6.8 KB / 122 allocs |
 | `BenchmarkAnthropicStreamConversionLongText`（约 205 KB 文本） | 4.37 ms / 3.59 MB / 6992 allocs | 3.58 ms / 2.68 MB / 6962 allocs |
 
+2026-12-29 在 Windows 11 / amd64、i5-12500 上补充验证叶节点优化。统计时间桶快速索引将 50,000 行 stats 基准的分配从约 662,518 降至约 615,700。FEFO 选择器稳定在 1.44–1.61 µs/op、0 B/op、0 allocs/op。路由扫描基准在多次运行中为 21.7–23.9 µs/op、24 B/op、1 alloc/op，单次延迟受本机负载波动影响，不将其作为稳定的延迟提升结论。控制台按路由加载图标、认证后 shell、英文文案和账号弹窗。此前账号页脚本资源为 1,770,291 B，加入 AppLayout / route 分块、英文文案动态加载及 GSAP 懒加载后，登录页脚本为 684,955 B，账号页脚本为 986,067 B。Playwright 分别验证登录页不加载认证 shell、reduced-motion 下不加载 GSAP、系统动效偏好切换时 reveal 清理、默认中文首屏不加载英文文案与账号弹窗，以及用户触发后的资源加载；页面资源数字按登录和账号路由分别记录。
+
+2026-12-29 对 `core/route` 的 provider / region token 比较增加规范 ASCII 零分配快路径，并合并重复的候选 provider 与 region 扫描。`BenchmarkSelectRoundRobin` 五次为 673–698 ns/op、0 B/op、0 allocs/op。Go 漏洞扫描通过当前 Go 1.26.12 标准库的构建二进制与源码扫描，未发现可达漏洞；首次扫描期间 Go 命令未继承 Git 使用的本地 HTTP 代理，设置进程级 `HTTP_PROXY` / `HTTPS_PROXY` 指向现有 `127.0.0.1:17897` 后扫描完成。
+
 说明：`BenchmarkRelayOpenAIStream` 是唯一在修改前后都存在的基准，因此只有它有同口径的前后对比；会话标识与工具名两项是新增基准，修改前的数值由“同函数走整包解析分支”的对照基准给出（`...BodyAlias` 即为该分支）。
 
 2026-12-23 对当前主线提交 `d1cdace1` 与其父提交 `b4c6310a` 复测路由和流式热点，命令使用 `-run '^$' -bench ... -benchmem -count=3`，下表记录三次中位数。样本中路由基准高约 6%–21%，网关流式基准变化在 4% 以内；分配数相同。该小样本受本机负载影响，作为当前基线记录。
@@ -646,7 +674,7 @@ updater 现在在异步准备/apply 前持久化状态；重启时恢复 host �
 ## 5. 未覆盖或无法在本环境验证的部分
 
 - 真实上游协议回归：本机没有可用账号凭据，无法对所有 provider 做在线回放。生产容器日志显示 workbuddy / trae / codearts 三条链路在运行，但本轮未对其做协议级断言。
-- `go test -race ./...` 已在 Windows/amd64 本机完整执行并通过（2026-12-23）。
+- `go test -race ./...` 已在 Windows/amd64 本机完整执行并通过（2026-12-29）。
 - 前端视觉验收：已在生产真实数据下完成 9 个主页面 × 深浅色 × 1280/768/420 共 54 组，以及登录、错误态和两个弹窗；未使用真实移动设备，420px 为 Chromium viewport 模拟。详见 §6。
 - 真实账号行为：按要求不在本机使用任何真实供应商账号；线上行为只通过云服务器部署后的日志与指标观察。
 - 未验证“生产环境是否真的出现过由 2.1 导致的 502”：审计时的生产快照里 1,440 条 `incomplete` 中有 1,435 条 `upstream_terminal` / `downstream_terminal` / `flush_state` 全为空，无法据此判断是旧版本写入的行还是本轮修复能覆盖的真实缺陷。2.1 的结论来自代码路径与新增回归测试，不来自生产错误码统计。

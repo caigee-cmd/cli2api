@@ -6,15 +6,63 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
+
+func TestRequestBodyReadTimeoutUsesProtocolError(t *testing.T) {
+	h := &Handler{}
+	for _, test := range []struct {
+		path, encoding, marker string
+		handle                 http.HandlerFunc
+	}{
+		{"/v1/chat/completions", "", "request_timeout", h.HandleChatCompletions},
+		{"/v1/chat/completions", "gzip", "request_timeout", h.HandleChatCompletions},
+		{"/v1/messages", "", "api_error", h.HandleAnthropicMessages},
+		{"/v1/responses", "", "request_timeout", h.HandleResponses},
+		{"/v1/embeddings", "", "request_timeout", func(w http.ResponseWriter, r *http.Request) {
+			h.ReadEmbeddingsRequest(w, r)
+		}},
+		{"/v1beta/models/mock:generateContent", "", "request_timeout", func(w http.ResponseWriter, r *http.Request) {
+			h.ReadGeminiGenerateContentRequest(w, r, "mock", false)
+		}},
+	} {
+		t.Run(test.path+" "+test.encoding, func(t *testing.T) {
+			err := &net.OpError{
+				Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded,
+				Addr: &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 3010},
+			}
+			req := httptest.NewRequest(http.MethodPost, test.path, iotest.ErrReader(err))
+			req.Header.Set("Content-Encoding", test.encoding)
+			w := httptest.NewRecorder()
+			test.handle.ServeHTTP(w, req)
+			var body struct {
+				Error struct {
+					Code, Type, Message string
+				}
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			marker := body.Error.Code
+			if test.path == "/v1/messages" {
+				marker = body.Error.Type
+			}
+			if w.Code != http.StatusRequestTimeout || marker != test.marker || body.Error.Message != "timed out reading request body" {
+				t.Fatalf("status = %d, body = %s", w.Code, w.Body)
+			}
+		})
+	}
+}
 
 func gzipBody(t *testing.T, payload []byte) []byte {
 	t.Helper()

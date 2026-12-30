@@ -38,6 +38,7 @@ type statsNamedAgg struct {
 	count        int
 	ok           int
 	errorCount   int
+	canceled     int
 	prompt       int64
 	completion   int64
 	cacheRead    int64
@@ -55,6 +56,8 @@ func (agg *statsNamedAgg) add(status string, latency, prompt, completion, cacheR
 		agg.ok++
 	case accounts.RequestStatusError:
 		agg.errorCount++
+	case accounts.RequestStatusCanceled:
+		agg.canceled++
 	}
 	addNullableInt(&agg.prompt, prompt)
 	addNullableInt(&agg.completion, completion)
@@ -234,8 +237,7 @@ FROM request_logs`+requestLogsCreditJoin+requestLogsAccountJoin+where, args...)
 			addNamed(providers, prov, status, latency, prompt, completion, cacheRead, cacheWrite, credit)
 		}
 
-		createdAt := parseTime(created).UTC()
-		if index, ok := plan.index[plan.key(createdAt)]; ok {
+		if index, ok := plan.indexForCreatedAt(created); ok {
 			point := &stats.Series[index]
 			point.Requests++
 			switch status {
@@ -243,6 +245,10 @@ FROM request_logs`+requestLogsCreditJoin+requestLogsAccountJoin+where, args...)
 				point.OK++
 			case accounts.RequestStatusError:
 				point.Error++
+			case accounts.RequestStatusIncomplete:
+				point.Incomplete++
+			case accounts.RequestStatusCanceled:
+				point.Canceled++
 			}
 			addNullableInt(&point.PromptTokens, prompt)
 			addNullableInt(&point.CompletionTokens, completion)
@@ -311,6 +317,37 @@ FROM request_logs`+requestLogsCreditJoin+requestLogsAccountJoin+where, args...)
 	return stats, nil
 }
 
+func (plan statsSeriesPlan) indexForCreatedAt(value string) (int, bool) {
+	if len(value) >= len(sqliteSecondLayout)+1 && strings.HasSuffix(value, "Z") &&
+		value[4] == '-' && value[7] == '-' && value[10] == 'T' &&
+		value[13] == ':' && value[16] == ':' {
+		switch {
+		case plan.daily:
+			if index, ok := plan.index[value[:10]]; ok {
+				return index, true
+			}
+		case plan.quarter:
+			if value[14] >= '0' && value[14] <= '5' && value[15] >= '0' && value[15] <= '9' {
+				minute := int(value[14]-'0')*10 + int(value[15]-'0')
+				minute = minute / 15 * 15
+				var key [16]byte
+				copy(key[:14], value[:14])
+				key[14] = byte('0' + minute/10)
+				key[15] = byte('0' + minute%10)
+				if index, ok := plan.index[string(key[:])]; ok {
+					return index, true
+				}
+			}
+		default:
+			if index, ok := plan.index[value[:13]]; ok {
+				return index, true
+			}
+		}
+	}
+	index, ok := plan.index[plan.key(parseTime(value).UTC())]
+	return index, ok
+}
+
 func addNamed(rows map[string]*statsNamedAgg, key, status string, latency, prompt, completion, cacheRead, cacheWrite sql.NullInt64, credit sql.NullFloat64) {
 	agg := rows[key]
 	if agg == nil {
@@ -359,6 +396,7 @@ func statsNamedFromAggsOrder(rows map[string]*statsNamedAgg, limit int, byCredit
 			Count:            agg.count,
 			OK:               agg.ok,
 			Error:            agg.errorCount,
+			Canceled:         agg.canceled,
 			LatencyAvgMs:     averagePtr(agg.latencySum, agg.latencyCount),
 			PromptTokens:     agg.prompt,
 			CompletionTokens: agg.completion,

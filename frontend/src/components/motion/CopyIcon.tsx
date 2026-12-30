@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from 'react'
-import { Check, Copy } from '@phosphor-icons/react'
+import { Check } from '@phosphor-icons/react/dist/csr/Check'
+import { Copy } from '@phosphor-icons/react/dist/csr/Copy'
 import { duration, ease, gsap, prefersReducedMotion } from '@/lib/motion'
 
 // Copy → check feedback after arc's copy-button: the old glyph shrinks into a

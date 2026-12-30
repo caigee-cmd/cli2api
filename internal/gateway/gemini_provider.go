@@ -240,7 +240,7 @@ func geminiProviderContentToWire(content providers.GeminiContent) GeminiContent 
 	return out
 }
 
-func updateGeminiStreamStats(stats *StreamRelayStats, response GeminiGenerateContentResponse) {
+func updateGeminiResponseStats(stats *StreamRelayStats, response GeminiGenerateContentResponse) {
 	if stats == nil {
 		return
 	}
@@ -252,6 +252,9 @@ func updateGeminiStreamStats(stats *StreamRelayStats, response GeminiGenerateCon
 		stats.UsageSource = "upstream"
 	}
 	for _, candidate := range response.Candidates {
+		if incompleteFinishReason(stats.FinishReason) != "" {
+			break
+		}
 		if strings.TrimSpace(candidate.FinishReason) != "" {
 			stats.FinishReason = candidate.FinishReason
 		}
@@ -354,7 +357,7 @@ func (h *Handler) handleGeminiProviderStream(w http.ResponseWriter, r *http.Requ
 			break
 		}
 		wire := geminiProviderResponse(response, firstNonEmpty(parsed.Model, execution.PublicModel), execution.RequestID)
-		updateGeminiStreamStats(&stats, wire)
+		updateGeminiResponseStats(&stats, wire)
 		if err := writer.write(wire); err != nil {
 			relayErr = err
 			break

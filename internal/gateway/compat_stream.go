@@ -583,14 +583,16 @@ type openAIToolCallDelta struct {
 // accumulator and both streaming converters, so each frame is decoded once
 // instead of once per consumer.
 type openAIDeltaFrame struct {
-	Choices []struct {
-		FinishReason string `json:"finish_reason"`
-		Delta        struct {
-			Content          string                `json:"content"`
-			ReasoningContent string                `json:"reasoning_content"`
-			ToolCalls        []openAIToolCallDelta `json:"tool_calls"`
-		} `json:"delta"`
-	} `json:"choices"`
+	Choices []openAIStreamChoice `json:"choices"`
+}
+
+type openAIStreamChoice struct {
+	FinishReason string `json:"finish_reason"`
+	Delta        struct {
+		Content          string                `json:"content"`
+		ReasoningContent string                `json:"reasoning_content"`
+		ToolCalls        []openAIToolCallDelta `json:"tool_calls"`
+	} `json:"delta"`
 }
 
 type streamedChatOutput struct {
@@ -804,6 +806,46 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 	scanner := bufio.NewScanner(countedBody)
 	scanner.Buffer(*scanBuf, maxSSELineSize)
 	var frame []string
+	var textPrefix stream.EmptyThinkingPrefix
+	reasoningStarted := false
+	consumeChunk := func(chunk *openAIDeltaFrame) error {
+		for i := range chunk.Choices {
+			choice := &chunk.Choices[i]
+			delta := &choice.Delta
+			delta.Content = textPrefix.WriteText(delta.Content)
+			if choice.FinishReason != "" || len(delta.ToolCalls) > 0 {
+				delta.Content += textPrefix.Finish()
+			}
+			if strings.TrimSpace(delta.ReasoningContent) != "" {
+				reasoningStarted = true
+			} else if !reasoningStarted {
+				delta.ReasoningContent = ""
+			}
+			if delta.Content != "" || len(delta.ToolCalls) > 0 {
+				reasoningStarted = false
+			}
+		}
+		beforeContent := output.textBytes
+		beforeFinish := output.finishReason
+		sawOutput := output.apply(chunk)
+		stats.SawOutput = stats.SawOutput || sawOutput
+		if stats.SawUpstreamDone && output.finishReason != beforeFinish {
+			stats.DoneBeforeFinish = true
+		}
+		if stats.FirstTokenAt == nil && output.textBytes > beforeContent {
+			now := time.Now()
+			stats.FirstTokenAt = &now
+		}
+		return handle(chunk, &output)
+	}
+	flushText := func() error {
+		if pending := textPrefix.Finish(); pending != "" {
+			var choice openAIStreamChoice
+			choice.Delta.Content = pending
+			return consumeChunk(&openAIDeltaFrame{Choices: []openAIStreamChoice{choice}})
+		}
+		return nil
+	}
 	flush := func() error {
 		if len(frame) == 0 {
 			return nil
@@ -820,7 +862,7 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 		}
 		if payloadText == "[DONE]" {
 			stats.SawUpstreamDone = true
-			return nil
+			return flushText()
 		}
 		payload := json.RawMessage(payloadText)
 		// json.Unmarshal validates the payload itself; a separate json.Valid
@@ -834,25 +876,11 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 				stats.SawDone = usage.SawDone
 			}
 		}
-		beforeContent := output.textBytes
 		var chunk openAIDeltaFrame
-		decoded := json.Unmarshal(payload, &chunk) == nil
-		if decoded {
-			beforeFinish := output.finishReason
-			sawOutput := output.apply(&chunk)
-			stats.SawOutput = stats.SawOutput || sawOutput
-			if stats.SawUpstreamDone && output.finishReason != beforeFinish {
-				stats.DoneBeforeFinish = true
-			}
-		}
-		if stats.FirstTokenAt == nil && output.textBytes > beforeContent {
-			now := time.Now()
-			stats.FirstTokenAt = &now
-		}
-		if !decoded {
+		if json.Unmarshal(payload, &chunk) != nil {
 			return nil
 		}
-		return handle(&chunk, &output)
+		return consumeChunk(&chunk)
 	}
 	for scanner.Scan() {
 		line := strings.TrimSuffix(scanner.Text(), "\r")
@@ -868,6 +896,9 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 		return stats, output, executor.StreamReadError(err)
 	}
 	if err := flush(); err != nil {
+		return stats, output, err
+	}
+	if err := flushText(); err != nil {
 		return stats, output, err
 	}
 	if !stats.SawUpstreamDone {
@@ -1005,6 +1036,7 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 	if err != nil {
 		return stats, err
 	}
+	stats.FinishReason = output.finishReason
 	if err := closeThinking(); err != nil {
 		return stats, err
 	}

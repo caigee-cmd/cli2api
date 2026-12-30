@@ -1,6 +1,7 @@
 import { Suspense, lazy, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { ArrowCircleUp, Notebook } from '@phosphor-icons/react'
+import { ArrowCircleUp } from '@phosphor-icons/react/dist/csr/ArrowCircleUp'
+import { Notebook } from '@phosphor-icons/react/dist/csr/Notebook'
 import { useSystemUpdate } from '@/hooks/useSystemUpdate'
 import { duration, ease, gsap } from '@/lib/motion'
 import { useI18n } from '@/hooks/useI18n'

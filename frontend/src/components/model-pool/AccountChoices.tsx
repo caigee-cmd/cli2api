@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { Button, Checkbox, SearchField } from '@heroui/react'
-import { X } from '@phosphor-icons/react'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 import type { AccountRow } from '@/components/model-pool/options'
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string

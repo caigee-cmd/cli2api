@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -66,6 +67,85 @@ func TestChat401RefreshesOnceAndRetriesSameAccount(t *testing.T) {
 	}
 	if store.lastKind == accounts.KindAuth {
 		t.Fatal("recovered account must not be marked auth-dead")
+	}
+}
+
+func TestChat401ReturnsLimitsFromRetriedRequest(t *testing.T) {
+	for _, raw := range []bool{false, true} {
+		name := "translated"
+		if raw {
+			name = "raw"
+		}
+		t.Run(name, func(t *testing.T) {
+			credential := Credential{AccessToken: "old", RefreshToken: "rt", UID: "u1", Domain: DomainCN, ExpiresAt: 4102444800}
+			wireModel := alignReq.Model
+			if raw {
+				wireModel = "selected-native-model"
+			}
+			models := func(limit int) []providers.ModelInfo {
+				return []providers.ModelInfo{{NativeModel: wireModel, Capabilities: providers.ModelCapabilities{MaxOutput: limit}}}
+			}
+			var client *Client
+			client, _ = newAlignClient(t, credential, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case pathTokenRefresh:
+					client.rememberCatalog("acc1", credential, time.Now(), models(8192))
+					_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"new","expiresIn":3600}}`))
+				case pathChat:
+					var body struct {
+						Model     string `json:"model"`
+						MaxTokens int    `json:"max_tokens"`
+						Extension string `json:"extension"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if raw && body.Extension != "keep" {
+						t.Errorf("raw extension = %q, want keep", body.Extension)
+					}
+					if body.Model != wireModel {
+						t.Errorf("wire model = %q, want %q", body.Model, wireModel)
+					}
+					if r.Header.Get("Authorization") == "Bearer old" {
+						if body.MaxTokens != 4096 {
+							t.Errorf("initial wire limit = %d, want 4096", body.MaxTokens)
+						}
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					if body.MaxTokens != 8192 {
+						t.Errorf("retry wire limit = %d, want 8192", body.MaxTokens)
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte(chatSSE))
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+			client.rememberCatalog("acc1", credential, time.Now(), models(4096))
+			req := alignReq
+			req.MaxCompletionTokens = json.RawMessage(`12000`)
+			var resp *http.Response
+			var resolved providers.ResolvedChat
+			var err error
+			if raw {
+				body := json.RawMessage(`{"model":"glm-5.2","max_completion_tokens":12000,"messages":[{"role":"user","content":"hi"}],"extension":"keep"}`)
+				resp, resolved, err = client.ChatStreamRaw(context.Background(), "acc1", body, req, providers.RequestOptions{Model: wireModel})
+			} else {
+				resp, resolved, err = client.ChatStream(context.Background(), "acc1", req)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			want := providers.OutputTokenLimit{Requested: 12000, Catalog: 8192, Sent: 8192}
+			if resolved.OutputTokenLimit == nil || *resolved.OutputTokenLimit != want {
+				t.Fatalf("reported retry limits = %+v, want %+v", resolved.OutputTokenLimit, want)
+			}
+		})
 	}
 }
 

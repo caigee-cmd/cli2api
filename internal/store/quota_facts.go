@@ -40,24 +40,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS quota_facts_account_version ON quota_facts(acc
 CREATE INDEX IF NOT EXISTS quota_facts_account_observed ON quota_facts(account_id, observed_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS quota_facts_observed_at ON quota_facts(observed_at);`
 
-func init() {
-	// Register 050 strictly after 049 and before 051 regardless of Go file order.
-	pos := len(sqliteMigrations)
-	for i, migration := range sqliteMigrations {
-		if migration.filename == secretMigrationMetadataFilename {
-			pos = i + 1
-			break
-		}
-	}
-	migration := sqliteMigration{
-		filename: quotaFactsMigrationFilename,
-		sql:      quotaFactsMigrationSQL,
-		apply:    migrateQuotaFacts,
-	}
-	sqliteMigrations = append(sqliteMigrations, sqliteMigration{})
-	copy(sqliteMigrations[pos+1:], sqliteMigrations[pos:])
-	sqliteMigrations[pos] = migration
-}
 func migrateQuotaFacts(ctx context.Context, tx *sql.Tx) error {
 	statements := []string{
 		`CREATE TABLE IF NOT EXISTS quota_facts (

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { CaretRight, CircleNotch } from '@phosphor-icons/react'
+import { CaretRight } from '@phosphor-icons/react/dist/csr/CaretRight'
+import { CircleNotch } from '@phosphor-icons/react/dist/csr/CircleNotch'
 import { useI18n } from '@/hooks/useI18n'
 import { duration, ease, gsap, prefersReducedMotion } from '@/lib/motion'
 

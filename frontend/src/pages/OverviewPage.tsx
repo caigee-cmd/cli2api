@@ -2,15 +2,13 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import gsap from 'gsap'
 import { Link, useNavigate } from 'react-router-dom'
 import { Button, Card, Chip, Tooltip } from '@heroui/react'
-import {
-  ArrowUpRight,
-  CaretRight,
-  ChartLineUp,
-  Pause,
-  Play,
-  TrendDown,
-  TrendUp,
-} from '@phosphor-icons/react'
+import { ArrowUpRight } from '@phosphor-icons/react/dist/csr/ArrowUpRight'
+import { CaretRight } from '@phosphor-icons/react/dist/csr/CaretRight'
+import { ChartLineUp } from '@phosphor-icons/react/dist/csr/ChartLineUp'
+import { Pause } from '@phosphor-icons/react/dist/csr/Pause'
+import { Play } from '@phosphor-icons/react/dist/csr/Play'
+import { TrendDown } from '@phosphor-icons/react/dist/csr/TrendDown'
+import { TrendUp } from '@phosphor-icons/react/dist/csr/TrendUp'
 import { fetchRequestStats, type RequestStats } from '@/api/logs'
 import { fetchSystemResources, type SystemResources } from '@/api/system'
 import type { Overview } from '@/api/types'
@@ -29,7 +27,7 @@ import { useSharedClock } from '@/hooks/useSharedClock'
 import { logsHref } from '@/lib/logsLink'
 import { useOverview } from '@/hooks/useOverview'
 import { fetchAccounts, fetchModels } from '@/api/overview'
-import { formatBytes, formatCompact, formatLatency, formatPercent } from '@/lib/format'
+import { formatBytes, formatCompact, formatLatency, formatPercent, requestCompletionRate } from '@/lib/format'
 import { accountProviderFamilyLabel, accountProviderLabel } from '@/lib/provider'
 import { ProviderMark } from '@/components/ProviderMark'
 import { AccountInFlight, LivePoolInFlight, LiveStrip } from '@/components/overview/LiveStrip'
@@ -336,17 +334,22 @@ export function OverviewPage() {
   // Display-only trend: second half of the selected window vs the first half,
   // derived from the series the page already loads (no extra API call).
   const half = Math.floor(traffic.series.length / 2)
-  const sum = (points: typeof traffic.series, key: 'requests' | 'ok') => points.reduce((total, point) => total + point[key], 0)
+  const sum = (points: typeof traffic.series, key: 'requests' | 'ok' | 'canceled') => points.reduce((total, point) => total + (point[key] ?? 0), 0)
   const firstHalf = traffic.series.slice(0, half)
   const secondHalf = traffic.series.slice(half)
   const change = (before: number, after: number) => (before > 0 ? (after - before) / before : null)
   const requestTrend = change(sum(firstHalf, 'requests'), sum(secondHalf, 'requests'))
-  const firstRate = sum(firstHalf, 'requests') ? sum(firstHalf, 'ok') / sum(firstHalf, 'requests') : null
-  const secondRate = sum(secondHalf, 'requests') ? sum(secondHalf, 'ok') / sum(secondHalf, 'requests') : null
-  const successTrend = firstRate != null && secondRate != null ? secondRate - firstRate : null
+  const firstEligible = sum(firstHalf, 'requests') - sum(firstHalf, 'canceled')
+  const secondEligible = sum(secondHalf, 'requests') - sum(secondHalf, 'canceled')
+  const completionTrend = firstEligible > 0 && secondEligible > 0
+    ? requestCompletionRate(sum(secondHalf, 'ok'), secondEligible) - requestCompletionRate(sum(firstHalf, 'ok'), firstEligible)
+    : null
+  const eligibleRequests = traffic.totals.requests - traffic.totals.canceled
+  const completionRate = traffic.totals.completion_rate ?? requestCompletionRate(traffic.totals.ok, traffic.totals.requests, traffic.totals.canceled)
+  const completionHealthy = eligibleRequests <= 0 || completionRate >= 0.9
   const metrics = [
     { label: t('metricRequests'), value: traffic.totals.requests as number | null, kind: 'compact' as const, detail: t('statsWindowHint', { window: t(STATS_WINDOW_LABEL[statsWindow]) }), ok: traffic.totals.requests > 0, trend: requestTrend },
-    { label: t('metricSuccess'), value: traffic.totals.success_rate, kind: 'percent' as const, detail: `${traffic.totals.ok} ${t('logsFilterOk')} · ${traffic.totals.incomplete} ${t('logsFilterIncomplete')} · ${traffic.totals.error} ${t('logsFilterError')}`, ok: traffic.totals.requests === 0 || traffic.totals.success_rate >= 0.9, trend: successTrend },
+    { label: t('metricSuccess'), value: completionRate, kind: 'percent' as const, detail: `${traffic.totals.ok} / ${Math.max(0, eligibleRequests)}`, ok: completionHealthy, trend: completionTrend },
     { label: t('metricLatency'), value: traffic.latency.p95_ms ?? traffic.latency.avg_ms, kind: 'ms' as const, detail: `p50 ${formatLatency(traffic.latency.p50_ms)} · avg ${formatLatency(traffic.latency.avg_ms)}`, ok: traffic.latency.p95_ms == null || traffic.latency.p95_ms < 8000, trend: null as number | null },
     { label: t('metricTokens'), value: traffic.tokens.total, kind: 'compact' as const, detail: `${formatCompact(traffic.tokens.prompt)} / ${formatCompact(traffic.tokens.completion)}`, ok: true, trend: null as number | null },
   ]
@@ -449,8 +452,8 @@ export function OverviewPage() {
               <h3 className="font-semibold">{t('statsTraffic')}</h3>
               <p className="mt-0.5 text-caption text-muted">{t('statsTrafficHint')}</p>
             </div>
-            <Chip size="sm" variant="soft" color={traffic.totals.error ? 'warning' : 'success'}>
-              {formatPercent(traffic.totals.success_rate)}
+            <Chip size="sm" variant="soft" color={completionHealthy ? 'success' : 'warning'}>
+              {formatPercent(completionRate)}
             </Chip>
           </div>
           <div className="space-y-4 p-4">
@@ -466,6 +469,8 @@ export function OverviewPage() {
                   emptyLabel={t('statsEmptyTraffic')}
                   okLabel={t('logsFilterOk')}
                   errorLabel={t('logsFilterError')}
+                  incompleteLabel={t('logsFilterIncomplete')}
+                  canceledLabel={t('logsFilterCanceled')}
                   selectHint={t('statsDragHint')}
                   labels={chartLabels}
                   onSelectRange={selectChartRange}

@@ -16,7 +16,9 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/app"
 	"github.com/caigee-cmd/cli2api/internal/config"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/providers/qoder"
+	"github.com/caigee-cmd/cli2api/internal/translate"
 	"github.com/caigee-cmd/cli2api/internal/update"
 )
 
@@ -45,6 +47,58 @@ func serveRegressionFrom(h http.Handler, method, path, key, body, remoteAddr str
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w
+}
+
+type catalogProbeAdapter struct {
+	chatRequests    atomic.Int32
+	catalogRequests atomic.Int32
+}
+
+func (p *catalogProbeAdapter) ChatNonStream(context.Context, string, translate.ChatRequest) (providers.ChatOutcome, error) {
+	p.chatRequests.Add(1)
+	return providers.ChatOutcome{Content: "ok"}, nil
+}
+
+func (*catalogProbeAdapter) ChatStream(context.Context, string, translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	return nil, providers.ResolvedChat{}, providers.ErrUnsupported
+}
+
+func (p *catalogProbeAdapter) Models(context.Context, string) ([]providers.ModelInfo, error) {
+	p.catalogRequests.Add(1)
+	return nil, providers.ErrUnsupported
+}
+
+func TestConsoleModelProbeUsesCurrentPoolCatalog(t *testing.T) {
+	probe := &catalogProbeAdapter{}
+	a := regressionApp(t)
+	a.Providers.Register(providers.Adapter{ID: "custom", Chat: probe, Models: probe})
+	a.Pool.Upsert(executor.Item{
+		ID: "probe-test", Provider: "custom", Region: "global", Runtime: string(providers.RuntimeInProcess),
+	})
+	a.Pool.MergeHealth("probe-test", true, true, 0, 0, "")
+
+	for _, model := range []string{"old-model", "updated-model"} {
+		a.Pool.MergeCatalog("probe-test", []providers.ModelInfo{{PublicModel: model}}, "", "")
+		response := serveRegression(a.Handler(), http.MethodPost, "/api/models/check", "old-key", "{}")
+		if response.Code != http.StatusOK {
+			t.Fatalf("probe returned status %d: %s", response.Code, response.Body.String())
+		}
+		var payload struct {
+			Results []executor.ProbeModelResult `json:"results"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if len(payload.Results) != 1 || payload.Results[0].Model != model || !payload.Results[0].OK {
+			t.Fatalf("probe results=%+v, want successful probe of %q", payload.Results, model)
+		}
+		if _, err := a.FetchDisplayModelsFor(false, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if chats, catalogs := probe.chatRequests.Load(), probe.catalogRequests.Load(); chats != 2 || catalogs != 0 {
+		t.Fatalf("upstream requests: chat=%d catalog=%d, want 2 chats and 0 catalog requests", chats, catalogs)
+	}
 }
 
 func TestConsoleKeyRotationUpdatesExistingHandlerAndWorkerRequests(t *testing.T) {

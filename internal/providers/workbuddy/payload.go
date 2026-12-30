@@ -126,13 +126,13 @@ func chatRequestWireMap(req translate.ChatRequest) (map[string]any, error) {
 	return obj, nil
 }
 
-func applyMaxOutputLimit(body map[string]any, request translate.ChatRequest, maximum int) {
-	limit := providers.ResolveMaxOutputTokens(request, maximum, 0)
-	if limit <= 0 {
-		return
+func applyMaxOutputLimit(body map[string]any, request translate.ChatRequest, maximum int) *providers.OutputTokenLimit {
+	limit := providers.ResolveOutputTokenLimit(request, maximum, 0)
+	if limit.Sent > 0 {
+		body["max_tokens"] = limit.Sent
+		delete(body, "max_completion_tokens")
 	}
-	body["max_tokens"] = limit
-	delete(body, "max_completion_tokens")
+	return &limit
 }
 
 func putRaw(obj map[string]any, key string, raw json.RawMessage) {

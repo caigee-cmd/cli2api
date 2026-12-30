@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	corepolicy "github.com/caigee-cmd/cli2api/internal/core/policy"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -38,20 +40,9 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	var req translate.ChatRequest
 	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()
-	if body.err != nil {
-		writeRequestBodyError(w, body.err)
-		return
-	}
-	rawBody, readErr := readConversationBody(body, h.maxInflatedBodyBytes())
-	if readErr == nil {
-		readErr = chargeRequestAnalysisBytes(r.Context(), int64(len(rawBody)))
-	}
+	rawBody, readErr := body.readForParsing(r.Context(), h.maxInflatedBodyBytes())
 	if readErr != nil {
-		if isRequestBodyTooLarge(readErr) {
-			writeRequestBodyError(w, readErr)
-			return
-		}
-		writeErr(w, http.StatusBadRequest, "invalid_request", readErr.Error())
+		writeRequestBodyError(w, readErr)
 		return
 	}
 	fields, mediaErr := inspectCompatibilityMedia(rawBody, "chat")
@@ -177,7 +168,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		}
 		stats, relayErr := relayOpenAIClientStream(w, upstream, firstNonEmpty(publicModel, req.Model), execution.ToolNames)
 		status := streamLogStatus(relayErr, stats.SawDone, r.Context().Err() != nil)
-		h.recordStreamDiagnostic(requestID, upstream.Response, started, stats, relayErr, r.Context().Err())
+		h.recordStreamDiagnostic(requestID, upstream, started, stats, relayErr, r.Context().Err())
 		ttfb := upstream.TTFBMs
 		if stats.FirstTokenAt != nil {
 			ttfb = int(stats.FirstTokenAt.Sub(started).Milliseconds())
@@ -233,10 +224,10 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		if rewritten, err := translate.RewriteJSONModel(body, publicModel); err == nil {
 			body = rewritten
 		}
-		nativePrompt, nativeCompletion, nativeCached := nativeChatUsage(body)
+		nativePrompt, nativeCompletion, nativeCached, finishReason := nativeChatUsage(body)
 		h.finishRequestLog(requestID, started, req, publicModel, res.AccountID, firstNonEmpty(res.Provider, providerFilter), res.Routing, accounts.RequestStatusOK, 0, &StreamRelayStats{
 			PromptTokens: nativePrompt, CompletionTokens: nativeCompletion, CachedTokens: nativeCached,
-			UsageSource: "native", Model: publicModel,
+			UsageSource: "native", Model: publicModel, FinishReason: finishReason,
 		}, nil, res.AttemptCount, res.ReasoningLevel)
 		if res.AccountID != "" {
 			w.Header().Set("X-Qoder-Account", res.AccountID)
@@ -254,7 +245,7 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		PromptTokens: ptrInt(res.PromptTokens), CompletionTokens: ptrInt(res.CompletionTokens),
 		CacheReadTokens: res.CacheReadTokens, CacheWriteTokens: res.CacheWriteTokens,
 		CachedTokens: res.CachedTokens, UsageSource: res.UsageSource, Credits: res.Credits,
-		ConsumedCredits: res.ConsumedCredits, Model: res.Model,
+		ConsumedCredits: res.ConsumedCredits, Model: res.Model, FinishReason: res.FinishReason,
 	}, nil, res.AttemptCount, res.ReasoningLevel)
 	message := map[string]any{
 		"role":    "assistant",
@@ -308,6 +299,9 @@ func (h *Handler) finishRequestLog(requestID string, started time.Time, req tran
 	if h.Recorder == nil || requestID == "" {
 		return
 	}
+	if status == accounts.RequestStatusOK && stats != nil && incompleteFinishReason(stats.FinishReason) != "" {
+		status = accounts.RequestStatusIncomplete
+	}
 	entry := accounts.RequestLog{
 		ID:                 requestID,
 		CreatedAt:          started,
@@ -359,6 +353,9 @@ func (h *Handler) finishRequestLog(requestID string, started time.Time, req tran
 		entry.ErrorKind = classified.Kind
 		entry.ErrorCode = classified.Code
 		entry.ErrorMessage = classified.Message
+		if entry.Status == accounts.RequestStatusError && classified.Kind == accounts.KindCanceled {
+			entry.Status = accounts.RequestStatusCanceled
+		}
 	}
 	h.Recorder.Finish(entry)
 	logCacheDiagnostics(entry, routing)
@@ -387,7 +384,7 @@ func (h *Handler) finishRequestLog(requestID string, started time.Time, req tran
 	}
 }
 
-func (h *Handler) recordStreamDiagnostic(requestID string, response *http.Response, started time.Time, stats StreamRelayStats, relayErr, contextErr error) {
+func (h *Handler) recordStreamDiagnostic(requestID string, upstream executor.StreamResult, started time.Time, stats StreamRelayStats, relayErr, contextErr error) {
 	if h.Recorder == nil || requestID == "" {
 		return
 	}
@@ -400,8 +397,9 @@ func (h *Handler) recordStreamDiagnostic(requestID string, response *http.Respon
 		BytesRead:     stats.BytesRead,
 		LastEvent:     stats.LastEvent,
 		SawDone:       stats.SawDone,
+		FinishReason:  providers.RedactUpstreamBody(stats.FinishReason, 128),
 	}
-	if response != nil {
+	if response := upstream.Response; response != nil {
 		status := response.StatusCode
 		diagnostic.UpstreamStatus = &status
 		if response.ContentLength >= 0 {
@@ -434,10 +432,18 @@ func (h *Handler) recordStreamDiagnostic(requestID string, response *http.Respon
 	default:
 		diagnostic.CancellationSource = "completed"
 	}
+	var outputLimit string
+	if limit := upstream.OutputTokenLimit; limit != nil {
+		diagnostic.RequestedMaxOutputTokens = &limit.Requested
+		diagnostic.CatalogMaxOutputTokens = &limit.Catalog
+		diagnostic.SentMaxOutputTokens = &limit.Sent
+		outputLimit = fmt.Sprintf(" requested_max_output_tokens=%d catalog_max_output_tokens=%d sent_max_output_tokens=%d completion_tokens=%v",
+			limit.Requested, limit.Catalog, limit.Sent, optionalInt(stats.CompletionTokens))
+	}
 	h.Recorder.StreamDiagnostic(diagnostic)
-	log.Printf("stream diagnostic request_id=%q upstream_status=%v events=%d bytes=%d last_event=%q upstream_done=%t gateway_synthesized_done=%t client_done=%t finish_reason=%q output=%t done_before_finish=%t terminal_write=%q cancel_source=%q relay_error=%q",
+	log.Printf("stream diagnostic request_id=%q upstream_status=%v events=%d bytes=%d last_event=%q upstream_done=%t gateway_synthesized_done=%t client_done=%t finish_reason=%q output=%t done_before_finish=%t terminal_write=%q cancel_source=%q relay_error=%q%s",
 		requestID, optionalInt(diagnostic.UpstreamStatus), stats.SSEEventCount, stats.BytesRead, stats.LastEvent, stats.SawUpstreamDone, stats.GatewaySynthesizedDone, stats.SawDone,
-		stats.FinishReason, stats.SawOutput, stats.DoneBeforeFinish, streamTerminalWriteResult(relayErr), diagnostic.CancellationSource, diagnostic.RelayError)
+		diagnostic.FinishReason, stats.SawOutput, stats.DoneBeforeFinish, streamTerminalWriteResult(relayErr), diagnostic.CancellationSource, diagnostic.RelayError, outputLimit)
 }
 
 func streamTerminalWriteResult(err error) string {
@@ -503,8 +509,11 @@ func optionalInt(value *int) any {
 // nativeChatUsage reads the OpenAI usage object from a buffered
 // chat.completion. A native response is relayed byte-for-byte, so without this
 // the request log would report zero tokens for every non-stream call.
-func nativeChatUsage(raw []byte) (prompt, completion, cached *int) {
+func nativeChatUsage(raw []byte) (prompt, completion, cached *int, finishReason string) {
 	var body struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
 		Usage *struct {
 			PromptTokens         *int `json:"prompt_tokens"`
 			CompletionTokens     *int `json:"completion_tokens"`
@@ -520,8 +529,17 @@ func nativeChatUsage(raw []byte) (prompt, completion, cached *int) {
 			} `json:"input_tokens_details"`
 		} `json:"usage"`
 	}
-	if err := json.Unmarshal(raw, &body); err != nil || body.Usage == nil {
-		return nil, nil, nil
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, nil, nil, ""
+	}
+	for _, choice := range body.Choices {
+		if incompleteFinishReason(choice.FinishReason) != "" {
+			finishReason = choice.FinishReason
+			break
+		}
+	}
+	if body.Usage == nil {
+		return nil, nil, nil, finishReason
 	}
 	u := body.Usage
 	prompt = u.PromptTokens
@@ -532,7 +550,7 @@ func nativeChatUsage(raw []byte) (prompt, completion, cached *int) {
 	} else if u.InputTokensDetails != nil && u.InputTokensDetails.CachedTokens != nil {
 		cached = u.InputTokensDetails.CachedTokens
 	}
-	return prompt, completion, cached
+	return prompt, completion, cached, finishReason
 }
 
 func firstNonNilInt(values ...*int) *int {

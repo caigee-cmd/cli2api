@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/core/route"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 )
@@ -66,6 +67,12 @@ var inheritedAggregationFields = []string{
 // The catalog slices passed in/out are plain value maps, so this never mutates
 // the shared catalog cache.
 func MergeAggregationModels(ctx context.Context, lister AggregationLister, models []map[string]any) []map[string]any {
+	return MergeAggregationModelsWithRegionalMembers(ctx, lister, models, nil, nil)
+}
+
+// MergeAggregationModelsWithRegionalMembers can use local regional rows for
+// member resolution while keeping the display catalog merged.
+func MergeAggregationModelsWithRegionalMembers(ctx context.Context, lister AggregationLister, models []map[string]any, allowedGrants []string, regionalModels func() []map[string]any) []map[string]any {
 	if lister == nil || len(models) == 0 {
 		return models
 	}
@@ -74,7 +81,7 @@ func MergeAggregationModels(ctx context.Context, lister AggregationLister, model
 		return models
 	}
 
-	index := aggregationCatalogIndex(models)
+	index := aggregationMemberIndex(models, regionalModels)
 	aggCatalog := aggregationCatalogByID(aggs)
 	hidden := map[string]bool{}
 	entries := make([]map[string]any, 0, len(aggs))
@@ -86,16 +93,16 @@ func MergeAggregationModels(ctx context.Context, lister AggregationLister, model
 		if !ok || len(routingMembers) == 0 {
 			continue
 		}
-		members := resolveAggregationCatalogMembers(routingMembers, index)
-		if len(members) == 0 {
+		coverage := resolveAggregationCatalogMembers(routingMembers, index, allowedGrants)
+		if len(coverage.visible) == 0 {
 			// Every member is filtered out by the caller's provider policy. Do
 			// not advertise a logical ID that cannot route to any real model.
 			continue
 		}
-		for _, member := range members {
+		for _, member := range coverage.visible {
 			hidden[member.id] = true
 		}
-		entries = append(entries, buildAggregationEntry(agg, members, len(routingMembers)))
+		entries = append(entries, buildAggregationEntry(agg, coverage, len(routingMembers)))
 	}
 	if len(entries) == 0 && len(hidden) == 0 {
 		return models
@@ -130,6 +137,12 @@ func MergeAggregationModels(ctx context.Context, lister AggregationLister, model
 // enabled logical model; real provider grants expose a logical model only when
 // at least one of its members is allowed.
 func AggregationKeyModels(ctx context.Context, lister AggregationLister, models []map[string]any, allowedGrants []string) []map[string]any {
+	return AggregationKeyModelsWithRegionalMembers(ctx, lister, models, allowedGrants, nil)
+}
+
+// AggregationKeyModelsWithRegionalMembers enriches logical entries with local
+// regional rows when the supplied display catalog merged those regions.
+func AggregationKeyModelsWithRegionalMembers(ctx context.Context, lister AggregationLister, models []map[string]any, allowedGrants []string, regionalModels func() []map[string]any) []map[string]any {
 	if lister == nil {
 		return []map[string]any{}
 	}
@@ -137,9 +150,11 @@ func AggregationKeyModels(ctx context.Context, lister AggregationLister, models 
 	if err != nil || len(aggs) == 0 {
 		return []map[string]any{}
 	}
-	index := aggregationCatalogIndex(models)
+	index := aggregationMemberIndex(models, regionalModels)
 	aggCatalog := aggregationCatalogByID(aggs)
-	ignoreGrants := len(allowedGrants) == 0 || accounts.IsAggregationOnly(allowedGrants)
+	if accounts.IsAggregationOnly(allowedGrants) {
+		allowedGrants = nil
+	}
 	out := make([]map[string]any, 0, len(aggs))
 	seen := make(map[string]bool, len(aggs))
 	for _, agg := range aggs {
@@ -150,15 +165,15 @@ func AggregationKeyModels(ctx context.Context, lister AggregationLister, models 
 		if !ok || len(routingMembers) == 0 {
 			continue
 		}
-		if !ignoreGrants && !aggregationMembersHaveGrant(routingMembers, allowedGrants) {
-			continue
-		}
 		if strings.TrimSpace(agg.ID) == "" || seen[agg.ID] {
 			continue
 		}
+		coverage := resolveAggregationCatalogMembers(routingMembers, index, allowedGrants)
+		if coverage.eligible == 0 {
+			continue
+		}
 		seen[agg.ID] = true
-		members := resolveAggregationCatalogMembers(routingMembers, index)
-		out = append(out, buildAggregationEntry(agg, members, len(routingMembers)))
+		out = append(out, buildAggregationEntry(agg, coverage, len(routingMembers)))
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		left, _ := out[i]["id"].(string)
@@ -191,19 +206,6 @@ func aggregationRoutingMembers(agg accounts.Aggregation, catalog map[string]acco
 	return members, true
 }
 
-func aggregationMembersHaveGrant(members []accounts.AggregationMember, allowedGrants []string) bool {
-	for _, member := range members {
-		provider := accounts.NormalizeProviderFamily(member.Provider)
-		if raw := strings.ToLower(strings.TrimSpace(member.Provider)); raw == "" {
-			provider = ""
-		}
-		if provider != "" && accounts.GrantsAllowed(provider, member.Region, allowedGrants) {
-			return true
-		}
-	}
-	return false
-}
-
 // aggregationCatalogIndex groups catalog rows by (provider family, canonical
 // model name). The shared catalog keeps one row per provider, so an index keyed
 // by id alone would let whichever provider was appended last win.
@@ -223,6 +225,28 @@ func aggregationCatalogIndex(models []map[string]any) map[string][]map[string]an
 	return index
 }
 
+func aggregationMemberIndex(models []map[string]any, regionalModels func() []map[string]any) map[string][]map[string]any {
+	index := aggregationCatalogIndex(models)
+	if regionalModels == nil {
+		return index
+	}
+	var regional map[string][]map[string]any
+	for _, model := range models {
+		if len(EntryModelRegions(model)) <= 1 {
+			continue
+		}
+		if regional == nil {
+			regional = aggregationCatalogIndex(regionalModels())
+		}
+		id, _ := model["id"].(string)
+		key := aggregationCatalogKey(modelEntryProvider(model), modelAllowKey(id))
+		if rows := regional[key]; len(rows) > 0 {
+			index[key] = rows
+		}
+	}
+	return index
+}
+
 func aggregationCatalogKey(provider, modelKey string) string {
 	provider = accounts.NormalizeProviderFamily(provider)
 	if provider == "" || modelKey == "" {
@@ -231,15 +255,31 @@ func aggregationCatalogKey(provider, modelKey string) string {
 	return provider + "\x00" + modelKey
 }
 
-func resolveAggregationCatalogMembers(members []accounts.AggregationMember, index map[string][]map[string]any) []aggregationCatalogMember {
-	resolved := make([]aggregationCatalogMember, 0, len(members))
+type aggregationCatalogCoverage struct {
+	visible  []aggregationCatalogMember
+	eligible int
+	matched  int
+}
+
+func resolveAggregationCatalogMembers(members []accounts.AggregationMember, index map[string][]map[string]any, allowedGrants []string) aggregationCatalogCoverage {
+	coverage := aggregationCatalogCoverage{visible: make([]aggregationCatalogMember, 0, len(members))}
+	identity := auth.Identity{AllowedProviders: allowedGrants}
 	for _, member := range members {
+		region := strings.TrimSpace(member.Region)
+		if len(allowedGrants) > 0 && !accounts.AggregationMemberAllowed(member.Provider, region, allowedGrants) {
+			continue
+		}
+		coverage.eligible++
 		key := aggregationCatalogKey(member.Provider, modelAllowKey(member.Model))
 		if key == "" {
 			continue
 		}
+		before := len(coverage.visible)
 		for _, candidate := range index[key] {
-			if member.Region != "" && !accountServesRegion(member.Region, EntryModelRegions(candidate)) {
+			if region != "" && !accountServesRegion(region, EntryModelRegions(candidate)) {
+				continue
+			}
+			if len(allowedGrants) > 0 && !identityAllowsAnyModelRegion(identity, candidate) {
 				continue
 			}
 			id, _ := candidate["id"].(string)
@@ -250,10 +290,13 @@ func resolveAggregationCatalogMembers(members []accounts.AggregationMember, inde
 			// regions. Keep every candidate so the advertised capability
 			// intersection covers all of them. IDs may repeat across those
 			// rows; the hidden set below deduplicates them.
-			resolved = append(resolved, aggregationCatalogMember{id: id, entry: candidate})
+			coverage.visible = append(coverage.visible, aggregationCatalogMember{id: id, entry: candidate})
+		}
+		if len(coverage.visible) > before {
+			coverage.matched++
 		}
 	}
-	return resolved
+	return coverage
 }
 
 func summarizeAggregationCapabilities(members []aggregationCatalogMember) aggregationCapabilities {
@@ -400,17 +443,21 @@ func constrainAggregationReasoningOptions(configured []string, caps aggregationC
 }
 
 // buildAggregationEntry derives one provider-neutral catalog row. Numeric
-// overrides retain their configured values. Reasoning options are restricted
-// to the conservative intersection declared by every resolved member.
-func buildAggregationEntry(agg accounts.Aggregation, members []aggregationCatalogMember, configuredMemberCount int) map[string]any {
+// overrides are bounded by known member limits. Inferred capabilities
+// require a catalog match for every eligible member.
+func buildAggregationEntry(agg accounts.Aggregation, coverage aggregationCatalogCoverage, configuredMemberCount int) map[string]any {
 	entry := map[string]any{"object": "model"}
 	caps := aggregationCapabilities{}
+	members := coverage.visible
+	complete := coverage.eligible > 0 && coverage.matched == coverage.eligible
 	if len(members) > 0 {
+		caps = summarizeAggregationCapabilities(members)
+	}
+	if complete {
 		entry = CloneModelEntry(members[0].entry)
 		for _, field := range inheritedAggregationFields {
 			delete(entry, field)
 		}
-		caps = summarizeAggregationCapabilities(members)
 	}
 
 	entry["id"] = agg.ID
@@ -423,7 +470,7 @@ func buildAggregationEntry(agg accounts.Aggregation, members []aggregationCatalo
 	entry["context_editable"] = false
 
 	window := agg.ContextLength
-	if caps.hasWindow && (window <= 0 || window > caps.window) {
+	if caps.hasWindow && (window > caps.window || (complete && window <= 0)) {
 		window = caps.window
 	}
 	if window > 0 {
@@ -438,17 +485,20 @@ func buildAggregationEntry(agg accounts.Aggregation, members []aggregationCatalo
 	}
 
 	maxOutput := agg.MaxOutputTokens
-	if caps.hasMaxOutput && (maxOutput <= 0 || maxOutput > caps.maxOutput) {
+	if caps.hasMaxOutput && (maxOutput > caps.maxOutput || (complete && maxOutput <= 0)) {
 		maxOutput = caps.maxOutput
 	}
 	if maxOutput > 0 {
 		entry["max_output_tokens"] = maxOutput
 	}
-	if caps.hasPromptMax {
+	if complete && caps.hasPromptMax {
 		entry["prompt_max_tokens"] = caps.promptMax
 	}
 
-	options := constrainAggregationReasoningOptions(agg.ReasoningOptions, caps)
+	var options []string
+	if complete {
+		options = constrainAggregationReasoningOptions(agg.ReasoningOptions, caps)
+	}
 	if len(options) > 0 {
 		entry["reasoning_options"] = options
 	}
@@ -460,13 +510,13 @@ func buildAggregationEntry(agg accounts.Aggregation, members []aggregationCatalo
 		entry["reasoning_default"] = effort
 		entry["reasoning_effort"] = effort
 	}
-	if caps.hasReasoningType {
+	if complete && caps.hasReasoningType {
 		entry["reasoning_type"] = caps.reasoningType
 	}
 	// Both flags are failover-safe only when every member declares them: a
 	// client trusts them for every retry hop, not just the first attempt.
-	entry["supports_images"] = caps.images
-	if caps.canDisableThink {
+	entry["supports_images"] = complete && caps.images
+	if complete && caps.canDisableThink {
 		entry["can_disable_thinking"] = true
 	}
 	return entry

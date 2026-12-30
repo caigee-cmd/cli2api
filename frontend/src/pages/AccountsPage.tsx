@@ -1,23 +1,16 @@
 import { toast } from '@/lib/toast'
 import { copyText } from '@/lib/clipboard'
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { Button, Label, ListBox, Select } from '@heroui/react'
-import {
-  ArrowsClockwise,
-  CalendarCheck,
-  DownloadSimple,
-  MagnifyingGlass,
-  Plus,
-  UploadSimple,
-} from '@phosphor-icons/react'
+import { ArrowsClockwise } from '@phosphor-icons/react/dist/csr/ArrowsClockwise'
+import { CalendarCheck } from '@phosphor-icons/react/dist/csr/CalendarCheck'
+import { DownloadSimple } from '@phosphor-icons/react/dist/csr/DownloadSimple'
+import { MagnifyingGlass } from '@phosphor-icons/react/dist/csr/MagnifyingGlass'
+import { Plus } from '@phosphor-icons/react/dist/csr/Plus'
+import { UploadSimple } from '@phosphor-icons/react/dist/csr/UploadSimple'
 import { type AccountBusyKind, type CheckinFeedback } from '@/components/account/AccountCard'
 import { AccountCardRow, type CardAction } from '@/components/account/AccountCardRow'
-import { AccountCheckinRecordsModal } from '@/components/account/AccountCheckinRecordsModal'
-import { AccountModelsModal } from '@/components/account/AccountModelsModal'
-import { EditAccountModal } from '@/components/account/EditAccountModal'
-import { AddAccountModal } from '@/components/AddAccountModal'
 import { BrandMark } from '@/components/BrandMark'
-import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyPanel } from '@/components/ui/EmptyPanel'
 import { CaiaiSoftLink } from '@/components/CaiaiSoftLink'
 import { PageAlert } from '@/components/ui/PageAlert'
@@ -68,7 +61,6 @@ import {
 } from '@/lib/accountSync'
 import { accountProviderFamilyLabel } from '@/lib/provider'
 import { ProviderMark } from '@/components/ProviderMark'
-import { BatchImportConfirmModal } from '@/components/account/BatchImportConfirmModal'
 import {
   detectImportBundle,
   kiroRegionOf,
@@ -83,8 +75,15 @@ import {
   type WorkbuddyImportResult,
 } from '@/lib/workbuddyImport'
 import { downloadAccountBundle, parseAccountBundleText } from '@/lib/accountBundle'
-import { AccountBundleImportModal } from '@/components/account/AccountBundleImportModal'
 import type { AccountBundle } from '@/api/overview'
+
+const AccountCheckinRecordsModal = lazy(() => import('@/components/account/AccountCheckinRecordsModal').then((module) => ({ default: module.AccountCheckinRecordsModal })))
+const AccountModelsModal = lazy(() => import('@/components/account/AccountModelsModal').then((module) => ({ default: module.AccountModelsModal })))
+const EditAccountModal = lazy(() => import('@/components/account/EditAccountModal').then((module) => ({ default: module.EditAccountModal })))
+const AddAccountModal = lazy(() => import('@/components/AddAccountModal').then((module) => ({ default: module.AddAccountModal })))
+const BatchImportConfirmModal = lazy(() => import('@/components/account/BatchImportConfirmModal').then((module) => ({ default: module.BatchImportConfirmModal })))
+const AccountBundleImportModal = lazy(() => import('@/components/account/AccountBundleImportModal').then((module) => ({ default: module.AccountBundleImportModal })))
+const ConfirmDialog = lazy(() => import('@/components/ui/ConfirmDialog').then((module) => ({ default: module.ConfirmDialog })))
 
 function kiroImportEntries(bundle: Record<string, unknown>): Record<string, unknown>[] {
   if (!Array.isArray(bundle.accounts)) return [bundle]
@@ -1170,57 +1169,83 @@ export function AccountsPage() {
         </div>
       </section>
 
-      <AddAccountModal isOpen={addOpen} onClose={() => setAddOpen(false)} onAdded={() => { toast({ type: 'success', title: t('toastAccountAdded') }); void reloadAccounts(false) }} />
-      <AccountBundleImportModal
-        isOpen={bundleConfirmOpen}
-        bundle={bundleImportData}
-        fileName={bundleImportFileName}
-        isPending={bundleImporting}
-        t={t}
-        onClose={closeBundleConfirm}
-        onConfirm={() => { void onBundleImportConfirm() }}
-      />
-      <BatchImportConfirmModal
-        isOpen={batchConfirmOpen}
-        detection={batchDetection}
-        fileName={batchFileName}
-        isPending={batchImporting}
-        t={t}
-        onClose={closeBatchConfirm}
-        onConfirm={(region) => { void onBatchImportConfirm(region) }}
-      />
-      <AccountModelsModal key={modelsId ?? 'closed'} account={modelsAccount} t={t} onClose={() => setModelsId(null)} />
-      <AccountCheckinRecordsModal key={checkinHistoryId ?? 'closed'} account={checkinHistoryAccount} t={t} onClose={() => setCheckinHistoryId(null)} />
-      <EditAccountModal
-        key={editId ?? 'closed'}
-        account={editAccount}
-        busy={Boolean(editId && busyById[editId] === 'settings')}
-        t={t}
-        onClose={() => setEditId(null)}
-        onSave={(input) => onSaveSettings(editId || '', input)}
-      />
-
-      <ConfirmDialog
-        isOpen={Boolean(confirmAccount)}
-        title={t('delete')}
-        description={t('deleteAccountConfirm', { name: confirmAccount?.name || confirmAccount?.id || '' })}
-        confirmLabel={t('delete')}
-        cancelLabel={t('cancel')}
-        closeLabel={t('close')}
-        isPending={Boolean(confirmId && busyById[confirmId] === 'delete')}
-        onClose={() => setConfirmId(null)}
-        onConfirm={() => {
-          if (!confirmAccount) return
-          const id = confirmAccount.id
-          setConfirmId(null)
-          void run(id, 'delete', async () => {
-            await deleteAccount(id)
-            await reloadAccounts(false)
-          }).then((ok) => {
-            if (ok) toast({ type: 'success', title: t('toastAccountDeleted') })
-          })
-        }}
-      />
+      {addOpen ? (
+        <Suspense fallback={null}>
+          <AddAccountModal isOpen onClose={() => setAddOpen(false)} onAdded={() => { toast({ type: 'success', title: t('toastAccountAdded') }); void reloadAccounts(false) }} />
+        </Suspense>
+      ) : null}
+      {bundleConfirmOpen ? (
+        <Suspense fallback={null}>
+          <AccountBundleImportModal
+            isOpen
+            bundle={bundleImportData}
+            fileName={bundleImportFileName}
+            isPending={bundleImporting}
+            t={t}
+            onClose={closeBundleConfirm}
+            onConfirm={() => { void onBundleImportConfirm() }}
+          />
+        </Suspense>
+      ) : null}
+      {batchConfirmOpen ? (
+        <Suspense fallback={null}>
+          <BatchImportConfirmModal
+            isOpen
+            detection={batchDetection}
+            fileName={batchFileName}
+            isPending={batchImporting}
+            t={t}
+            onClose={closeBatchConfirm}
+            onConfirm={(region) => { void onBatchImportConfirm(region) }}
+          />
+        </Suspense>
+      ) : null}
+      {modelsId ? (
+        <Suspense fallback={null}>
+          <AccountModelsModal key={modelsId} account={modelsAccount} t={t} onClose={() => setModelsId(null)} />
+        </Suspense>
+      ) : null}
+      {checkinHistoryId ? (
+        <Suspense fallback={null}>
+          <AccountCheckinRecordsModal key={checkinHistoryId} account={checkinHistoryAccount} t={t} onClose={() => setCheckinHistoryId(null)} />
+        </Suspense>
+      ) : null}
+      {editId ? (
+        <Suspense fallback={null}>
+          <EditAccountModal
+            key={editId}
+            account={editAccount}
+            busy={busyById[editId] === 'settings'}
+            t={t}
+            onClose={() => setEditId(null)}
+            onSave={(input) => onSaveSettings(editId, input)}
+          />
+        </Suspense>
+      ) : null}
+      {confirmAccount ? (
+        <Suspense fallback={null}>
+          <ConfirmDialog
+            isOpen
+            title={t('delete')}
+            description={t('deleteAccountConfirm', { name: confirmAccount.name || confirmAccount.id })}
+            confirmLabel={t('delete')}
+            cancelLabel={t('cancel')}
+            closeLabel={t('close')}
+            isPending={Boolean(confirmId && busyById[confirmId] === 'delete')}
+            onClose={() => setConfirmId(null)}
+            onConfirm={() => {
+              const id = confirmAccount.id
+              setConfirmId(null)
+              void run(id, 'delete', async () => {
+                await deleteAccount(id)
+                await reloadAccounts(false)
+              }).then((ok) => {
+                if (ok) toast({ type: 'success', title: t('toastAccountDeleted') })
+              })
+            }}
+          />
+        </Suspense>
+      ) : null}
 
 
       {!hasAccounts ? (

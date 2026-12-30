@@ -15,6 +15,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/auth"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	applogs "github.com/caigee-cmd/cli2api/internal/logs"
+	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
 // When the heartbeat commits before the upstream head arrives, the client must
@@ -459,6 +460,26 @@ func TestResponsesHeartbeatCommitsAccountHeadersOnLiveStream(t *testing.T) {
 	if !sawKeepalive {
 		t.Fatal("expected Responses stream heartbeat before upstream body")
 	}
+}
+
+func TestFinishRequestLogPreservesCanceledClassification(t *testing.T) {
+	store := &recordingRequestStore{}
+	recorder := applogs.NewRequestRecorder(store)
+	defer recorder.Close()
+	handler := &Handler{Recorder: recorder}
+	req := translate.ChatRequest{Model: "mock", Stream: true}
+	started := time.Now()
+	recorder.Start(accounts.RequestLog{ID: "canceled-before-headers", CreatedAt: started, Stream: true, Status: accounts.RequestStatusStarted})
+	handler.finishRequestLog("canceled-before-headers", started, req, "mock", "", "", "",
+		accounts.RequestStatusError, 0, nil, context.Canceled, 0, "")
+	recorder.Close()
+
+	for _, entry := range store.updates {
+		if entry.ErrorCode == "request_canceled" && entry.Status == accounts.RequestStatusCanceled {
+			return
+		}
+	}
+	t.Fatalf("expected a terminal canceled entry, got %+v", store.updates)
 }
 
 type recordingRequestStore struct {

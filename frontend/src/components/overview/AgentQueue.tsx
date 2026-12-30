@@ -1,5 +1,18 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react'
-import { ArrowClockwise, ArrowUp, Check, Cube, Minus, Pause, Play, Plus, Sparkle, Stack, User, Warning, Wrench, X } from '@phosphor-icons/react'
+import { ArrowClockwise } from '@phosphor-icons/react/dist/csr/ArrowClockwise'
+import { ArrowUp } from '@phosphor-icons/react/dist/csr/ArrowUp'
+import { Check } from '@phosphor-icons/react/dist/csr/Check'
+import { Cube } from '@phosphor-icons/react/dist/csr/Cube'
+import { Minus } from '@phosphor-icons/react/dist/csr/Minus'
+import { Pause } from '@phosphor-icons/react/dist/csr/Pause'
+import { Play } from '@phosphor-icons/react/dist/csr/Play'
+import { Plus } from '@phosphor-icons/react/dist/csr/Plus'
+import { Sparkle } from '@phosphor-icons/react/dist/csr/Sparkle'
+import { Stack } from '@phosphor-icons/react/dist/csr/Stack'
+import { User } from '@phosphor-icons/react/dist/csr/User'
+import { Warning } from '@phosphor-icons/react/dist/csr/Warning'
+import { Wrench } from '@phosphor-icons/react/dist/csr/Wrench'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 
 /**
  * Queue flow for the overview live panel.

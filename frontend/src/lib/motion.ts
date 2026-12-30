@@ -1,6 +1,9 @@
 // Shared motion tokens for every GSAP animation in the console.
 // Durations are in seconds; eases are GSAP ease strings.
 import gsap from 'gsap'
+import { prefersReducedMotion } from './motionPreferences'
+
+export { prefersReducedMotion } from './motionPreferences'
 
 export const duration = {
   instant: 0.12,
@@ -22,10 +25,6 @@ export const stagger = {
   tight: 0.03,
   base: 0.045,
 } as const
-
-export function prefersReducedMotion(): boolean {
-  return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-}
 
 /** Returns `value` unless the user asked for reduced motion, in which case 0. */
 export function motionDuration(value: number): number {

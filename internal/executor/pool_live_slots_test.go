@@ -30,3 +30,22 @@ func TestPoolLiveSlotsOccupancyAndModelCool(t *testing.T) {
 		t.Fatalf("model cool missing: %+v", slot.ModelDownUntil)
 	}
 }
+
+func TestPoolUpsertPreservesLiveOccupancy(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", MaxInFlight: 2})
+	if !p.Acquire("a") {
+		t.Fatal("acquire failed")
+	}
+	before := p.LiveSlots()["a"]
+	p.Upsert(Item{ID: "a", MaxInFlight: 1})
+	after := p.LiveSlots()["a"]
+	if before.InFlightSince.IsZero() || after.InFlight != 1 || after.InFlightSince != before.InFlightSince {
+		t.Fatalf("upsert changed live occupancy: before %+v, after %+v", before, after)
+	}
+	p.Release("a")
+	idle := p.LiveSlots()["a"]
+	if idle.InFlight != 0 || !idle.InFlightSince.IsZero() {
+		t.Fatalf("release did not clear live occupancy: %+v", idle)
+	}
+}

@@ -89,11 +89,11 @@ function mockStats() {
   const from = new Date(to.getTime() - 86_400_000)
   return {
     window: { from: from.toISOString(), to: to.toISOString(), hours: 24 },
-    totals: { requests: 12, ok: 10, incomplete: 1, error: 1, canceled: 0, streaming: 8, success_rate: 10 / 12, credits: 3.5 },
+    totals: { requests: 14, ok: 10, incomplete: 1, error: 1, canceled: 2, streaming: 8, success_rate: 10 / 14, completion_rate: 10 / 12, credits: 3.5 },
     latency: { avg_ms: 320, p50_ms: 280, p95_ms: 640, ttfb_avg_ms: 90 },
     gateway: { parse_avg_ms: 2, parse_p50_ms: 2, parse_p95_ms: 5, upstream_start_avg_ms: 10, upstream_start_p50_ms: 9, upstream_start_p95_ms: 20 },
     tokens: { prompt: 1200, completion: 2400, cache_read: 300, cache_write: 100, total: 3600 },
-    status: [{ key: 'ok', count: 10 }, { key: 'error', count: 1 }],
+    status: [{ key: 'ok', count: 10 }, { key: 'error', count: 1 }, { key: 'incomplete', count: 1 }, { key: 'canceled', count: 2 }],
     errors: [{ key: 'rate_limit', count: 1 }],
     models: [{
       key: 'claude-3-5-sonnet', count: 8, ok: 7, error: 1,
@@ -108,7 +108,7 @@ function mockStats() {
       'claude-3-5-sonnet': [{ key: 'qoder', count: 8, ok: 7, error: 1, prompt_tokens: 800, completion_tokens: 1600, credits: 2.5 }],
     },
     series: [{
-      at: new Date(to.getTime() - 3_600_000).toISOString(), requests: 8, ok: 7, error: 1,
+      at: new Date(to.getTime() - 3_600_000).toISOString(), requests: 14, ok: 10, error: 1, incomplete: 1, canceled: 2,
       prompt_tokens: 800, completion_tokens: 1600, latency_p50_ms: 280, latency_p95_ms: 620,
     }],
   }
@@ -213,6 +213,18 @@ const server = createServer((req, res) => {
     }
     if (apiPath === '/api/logs/requests') {
       respond(200, mockRequestLogs)
+      return
+    }
+    if (apiPath === '/api/logs/requests/req-aaa-1') {
+      respond(200, {
+        ...mockRequestLogs.items[0],
+        status: 'incomplete',
+        stream_diagnostic: {
+          request_id: 'req-aaa-1', upstream_status: 200, saw_done: true,
+          sse_event_count: 5, bytes_read: 320, content_length: 320, finish_reason: 'length',
+          requested_max_output_tokens: 0, catalog_max_output_tokens: 4096, sent_max_output_tokens: 4096,
+        },
+      })
       return
     }
     if (apiPath === '/api/events') {
@@ -387,8 +399,8 @@ async function firstScreenMetrics(target) {
     const paint = performance.getEntriesByType('paint')
     const resources = performance.getEntriesByType('resource')
     const bytes = (entry) => entry.encodedBodySize || entry.transferSize || 0
-    const scriptBytes = resources
-      .filter((entry) => entry.initiatorType === 'script' || entry.name.includes('.js'))
+    const scripts = resources.filter((entry) => entry.initiatorType === 'script' || entry.name.includes('.js'))
+    const scriptBytes = scripts
       .reduce((total, entry) => total + bytes(entry), 0)
     const styleBytes = resources
       .filter((entry) => entry.name.includes('.css'))
@@ -397,6 +409,7 @@ async function firstScreenMetrics(target) {
     return {
       resourceCount: resources.length,
       scriptBytes,
+      scriptUrls: scripts.map((entry) => new URL(entry.name).pathname),
       styleBytes,
       htmlBytes: nav ? bytes(nav) : 0,
       domContentLoaded: nav ? Math.round(nav.domContentLoadedEventEnd) : null,
@@ -419,6 +432,30 @@ try {
 
   await page.goto(`${origin}/login`, { waitUntil: 'networkidle' })
   await page.locator('main').waitFor()
+  const loginFirstScreen = await firstScreenMetrics(page)
+  assert.equal(
+    loginFirstScreen.scriptUrls.some((url) => /AppLayout|AccountsPage|OverviewPage/.test(url)),
+    false,
+    'login must not load authenticated route chunks',
+  )
+  assert.equal(
+    loginFirstScreen.scriptUrls.some((url) => /gsap/.test(url)),
+    false,
+    'reduced-motion login must not load GSAP',
+  )
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await page.waitForFunction(() => performance.getEntriesByType('resource').some((entry) => /gsap/.test(entry.name)), null, { timeout: 8000 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.waitForFunction(() => {
+    const reveal = document.querySelector('[data-gsap-reveal]')
+    if (!(reveal instanceof HTMLElement)) return false
+    const style = getComputedStyle(reveal)
+    return style.opacity === '1' && style.transform === 'none'
+  }, null, { timeout: 8000 })
+  process.stderr.write(
+    `PERF login-screen resources=${loginFirstScreen.resourceCount} script=${loginFirstScreen.scriptBytes}B `
+    + `style=${loginFirstScreen.styleBytes}B html=${loginFirstScreen.htmlBytes}B\n`,
+  )
   assert.equal(await page.locator('main').count(), 1, 'login must expose one main landmark')
   assert.equal(await page.locator('h1').count(), 0, 'login must not invent a duplicate h1')
   assert.equal(await page.getByRole('textbox', { name: /console api key|控制台 api 密钥|api key/i }).count(), 0)
@@ -448,12 +485,23 @@ try {
   await validResp
   await page.waitForURL((url) => !url.pathname.endsWith('/login'), { timeout: 10000 })
   await page.getByRole('main').waitFor()
+  assert.ok(
+    await page.evaluate(() => performance.getEntriesByType('resource').some((entry) => entry.name.includes('AppLayout'))),
+    'authenticated navigation must load the app shell chunk',
+  )
   assert.ok(!page.url().endsWith('/login'), 'valid key must reach the console')
   assert.equal(await page.locator('main').count(), 1, 'console must expose one main landmark')
   assert.equal(await page.locator('h1').count(), 1, 'console header must own one h1')
   assert.equal(await page.getByRole('button', { name: /^menu$/i }).count(), 0, 'desktop menu trigger is hidden')
   await assertNoHorizontalOverflow(page, 'console desktop')
   await axe(page, 'console desktop')
+
+  await page.getByRole('button', { name: 'English' }).click()
+  await page.locator('html[lang="en"]').waitFor({ state: 'attached', timeout: 8000 })
+  await page.getByRole('heading', { name: 'Overview' }).waitFor({ state: 'visible', timeout: 8000 })
+  await page.getByRole('button', { name: '中文' }).click()
+  await page.locator('html[lang="zh-CN"]').waitFor({ state: 'attached', timeout: 8000 })
+  await page.getByRole('heading', { name: '概览' }).waitFor({ state: 'visible', timeout: 8000 })
 
   // Low-width layout: labelled menu trigger opens the drawer, no overflow.
   await page.setViewportSize({ width: 375, height: 812 })
@@ -513,6 +561,14 @@ try {
   await page.getByRole('main').waitFor()
   await page.getByText('claude-3-5-sonnet', { exact: true }).waitFor({ state: 'visible' })
   await page.getByText('gpt-4o', { exact: true }).waitFor({ state: 'visible' })
+  await page.getByRole('row').filter({ hasText: 'claude-3-5-sonnet' }).click()
+  const requestDetail = page.getByRole('dialog')
+  await requestDetail.getByText('length', { exact: true }).waitFor({ state: 'visible' })
+  await requestDetail.getByText('未指定', { exact: true }).waitFor({ state: 'visible' })
+  await requestDetail.getByText('发往上游的输出上限', { exact: true }).waitFor({ state: 'visible' })
+  assert.equal(await requestDetail.getByText('4096', { exact: true }).count(), 2)
+  await requestDetail.getByRole('button', { name: '关闭' }).click()
+  await requestDetail.waitFor({ state: 'hidden' })
   await assertNoHorizontalOverflow(page, 'logs desktop')
   await axe(page, 'logs desktop')
 
@@ -670,6 +726,7 @@ try {
   await page.goto(`${origin}/usage`, { waitUntil: 'domcontentloaded' })
   await page.getByRole('main').waitFor()
   await page.getByText('claude-3-5-sonnet', { exact: true }).first().waitFor({ state: 'visible', timeout: 10_000 })
+  await page.getByText('10 / 12', { exact: true }).waitFor({ state: 'visible' })
   assert.ok(await page.getByRole('tab', { name: '模型' }).count() > 0, 'default console language must be Chinese')
   const accountsTab = page.getByRole('tab', { name: /^(accounts|账号)$/i })
   await accountsTab.focus()
@@ -726,9 +783,16 @@ try {
   const englishErrors: string[] = []
   englishPage.on('pageerror', (error) => englishErrors.push(error.message))
   await englishPage.goto(`${origin}/login`, { waitUntil: 'domcontentloaded' })
+  await englishPage.getByRole('button', { name: 'Continue', exact: true }).waitFor()
+  await englishPage.locator('#console-password').waitFor({ state: 'visible' })
   await englishPage.locator('#console-password').fill('valid-console-key')
+  const englishLoginResponse = englishPage.waitForResponse((response) => response.url().includes('/api/'))
   await englishPage.locator('#console-password').press('Enter')
-  await englishPage.waitForURL((url) => !url.pathname.endsWith('/login'))
+  await englishLoginResponse
+  await englishPage.waitForURL((url) => !url.pathname.endsWith('/login'), { timeout: 10_000 })
+  await englishPage.getByText('83%', { exact: true }).filter({ visible: true }).first().waitFor()
+  await englishPage.getByText('10 / 12', { exact: true }).waitFor()
+  await assertNoHorizontalOverflow(englishPage, 'overview english dark')
   await englishPage.goto(`${origin}/usage`, { waitUntil: 'domcontentloaded' })
   await englishPage.getByRole('tab', { name: 'Models' }).waitFor({ state: 'visible', timeout: 10_000 })
   await englishPage.getByText('claude-3-5-sonnet', { exact: true }).first().waitFor({ state: 'visible', timeout: 10_000 })
@@ -759,6 +823,12 @@ try {
   await metricPage.getByText('Test Account Alpha').waitFor({ state: 'visible', timeout: 15_000 })
   const operableMs = Date.now() - navigationStart
   const firstScreen = await firstScreenMetrics(metricPage)
+  const accountDialogModule = /(?:AddAccountModal|AccountBundleImportModal|BatchImportConfirmModal|AccountModelsModal|AccountCheckinRecordsModal|EditAccountModal|ConfirmDialog)/
+  assert.equal(
+    firstScreen.scriptUrls.some((url) => accountDialogModule.test(url)),
+    false,
+    'account dialogs should stay unloaded on the first screen',
+  )
   const interactionStart = Date.now()
   await metricPage.getByRole('button', { name: /^(more actions|更多操作)$/i }).first().focus()
   await metricPage.keyboard.press('Enter')
@@ -766,13 +836,32 @@ try {
   const interactionMs = Date.now() - interactionStart
   await metricPage.keyboard.press('Escape')
   await metricPage.getByRole('menu').waitFor({ state: 'hidden', timeout: 8000 })
+  await metricPage.getByRole('button', { name: /more actions|更多操作/i }).first().focus()
+  await metricPage.keyboard.press('Enter')
+  await metricPage.getByRole('menu').waitFor({ state: 'visible', timeout: 8000 })
+  await metricPage.getByRole('menu').getByText(/available models|可用模型/i).click()
+  await metricPage.getByRole('heading', { name: /models on test account alpha|test account alpha 的模型/i }).waitFor({ state: 'visible', timeout: 8000 })
+  assert.ok(
+    await metricPage.evaluate(() => performance.getEntriesByType('resource').some((entry) => entry.name.includes('AccountModelsModal'))),
+    'opening account models must load its dialog chunk',
+  )
+  await metricPage.getByText(/live catalog from this account|该账号的实时目录/i).waitFor({ state: 'visible', timeout: 8000 })
+  await metricPage.getByRole('button', { name: /close|关闭/i }).last().click()
+  await metricPage.getByRole('dialog').waitFor({ state: 'hidden', timeout: 8000 })
+  await metricPage.getByRole('button', { name: /add account|添加账号/i }).click()
+  await metricPage.getByRole('heading', { name: /add account|添加账号/i }).waitFor({ state: 'visible', timeout: 8000 })
+  assert.ok(
+    await metricPage.evaluate(() => performance.getEntriesByType('resource').some((entry) => entry.name.includes('AddAccountModal'))),
+    'opening Add Account must load its dialog chunk',
+  )
+  await metricPage.getByRole('button', { name: /close|关闭/i }).last().click()
+  await metricPage.getByRole('dialog').waitFor({ state: 'hidden', timeout: 8000 })
   const firstScreenBytes = firstScreen.scriptBytes + firstScreen.styleBytes + firstScreen.htmlBytes
   assert.ok(firstScreen.resourceCount > 0, 'first screen must report resource entries')
   assert.ok(firstScreenBytes > 0, 'first screen must report a non-zero payload')
-  // Uncompressed payload for the accounts route: react + heroui + charts +
-  // icons vendor chunks plus the route chunk. Measured 2.34 MB in this run;
-  // the ceiling only guards against an accidental doubling, not against
-  // ordinary growth.
+  // The accounts route includes the shared shell and its route-specific
+  // modules. Keep a generous ceiling so an accidental eager preload of the
+  // other route chunks cannot pass unnoticed.
   assert.ok(firstScreenBytes < 3_000_000, `first-screen payload too large: ${firstScreenBytes} bytes`)
   assert.ok(operableMs < 20_000, `accounts page took ${operableMs}ms to become operable`)
   assert.ok(interactionMs < 5_000, `card menu took ${interactionMs}ms to open`)

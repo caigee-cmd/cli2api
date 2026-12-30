@@ -37,6 +37,11 @@ export function formatPercent(rate: number | null | undefined) {
   return `${pct >= 10 ? pct.toFixed(0) : pct.toFixed(1)}%`
 }
 
+export function requestCompletionRate(completed: number, requests: number, canceled = 0) {
+  const eligible = requests - canceled
+  return eligible > 0 ? Math.min(completed, eligible) / eligible : 0
+}
+
 export function formatCountKind(value: number, kind: 'int' | 'compact' | 'percent' | 'ms') {
   if (kind === 'compact') return formatCompact(value)
   if (kind === 'percent') return formatPercent(value)

@@ -33,6 +33,10 @@ export type RequestStreamDiagnostic = {
   content_length: number
   last_event?: string
   saw_done: boolean
+  finish_reason?: string
+  requested_max_output_tokens?: number
+  catalog_max_output_tokens?: number
+  sent_max_output_tokens?: number
 }
 
 export type RequestUsageDetail = {
@@ -118,6 +122,7 @@ export type RequestStatsTotals = {
   canceled: number
   streaming: number
   success_rate: number
+  completion_rate?: number
   credits?: number
 }
 
@@ -155,6 +160,7 @@ export type RequestStatsNamed = {
   count: number
   ok: number
   error: number
+  canceled?: number
   latency_avg_ms?: number | null
   latency_p95_ms?: number | null
   prompt_tokens?: number
@@ -169,6 +175,8 @@ export type RequestStatsPoint = {
   requests: number
   ok: number
   error: number
+  incomplete?: number
+  canceled?: number
   prompt_tokens?: number
   completion_tokens?: number
   cache_read_tokens?: number

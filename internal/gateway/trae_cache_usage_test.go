@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -250,5 +252,43 @@ func TestGatewayNonTraeStreamDoesNotCallTraeBilling(t *testing.T) {
 	}
 	if log.CacheReadTokens == nil || *log.CacheReadTokens != 0 {
 		t.Fatalf("non-Trae cache read = %v, want 0", log.CacheReadTokens)
+	}
+}
+
+func TestGatewayStreamLogsOutputTokenLimit(t *testing.T) {
+	var stderr bytes.Buffer
+	original := log.Writer()
+	log.SetOutput(&stderr)
+	t.Cleanup(func() { log.SetOutput(original) })
+
+	diagnostics := make(chan accounts.RequestStreamDiagnostic, 1)
+	recorder := applogs.NewRequestRecorder(&recordingRequestStore{diagnostics: diagnostics})
+	adapter := providers.Adapter{Chat: &matrixProvider{
+		streamBody: strings.Replace(matrixOpenAISSE, `"finish_reason":"stop"`, `"finish_reason":"length"`, 1),
+		streamResolved: providers.ResolvedChat{
+			OutputTokenLimit: &providers.OutputTokenLimit{Requested: 8192, Catalog: 4096, Sent: 4096},
+		},
+	}}
+	rec := runCacheUsageGateway(t, adapter, "workbuddy", "/v1/chat/completions",
+		`{"model":"m","stream":true,"max_tokens":8192,"messages":[{"role":"user","content":"hi"}]}`, recorder)
+	recorder.Close()
+	log.SetOutput(original)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"finish_reason":"length"`) {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	want := "requested_max_output_tokens=8192 catalog_max_output_tokens=4096 sent_max_output_tokens=4096 completion_tokens=4"
+	if !strings.Contains(stderr.String(), want) {
+		t.Fatalf("stream diagnostic missing %q: %s", want, stderr.String())
+	}
+	select {
+	case diagnostic := <-diagnostics:
+		if diagnostic.FinishReason != "length" ||
+			derefInt(diagnostic.RequestedMaxOutputTokens) != 8192 ||
+			derefInt(diagnostic.CatalogMaxOutputTokens) != 4096 ||
+			derefInt(diagnostic.SentMaxOutputTokens) != 4096 {
+			t.Fatalf("unexpected output limit diagnostic: %+v", diagnostic)
+		}
+	default:
+		t.Fatal("missing stream diagnostic")
 	}
 }

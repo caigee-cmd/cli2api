@@ -74,6 +74,21 @@ func TestRequestStatusMetricsAgreeAcrossEndpoints(t *testing.T) {
 	if math.Abs(stats.Totals.CompletionRate-want) > 1e-9 {
 		t.Fatalf("stats completion_rate = %v, want %v", stats.Totals.CompletionRate, want)
 	}
+	for _, group := range [][]accounts.RequestStatsNamed{stats.Accounts, stats.Models, stats.Providers} {
+		if len(group) != 1 || group[0].Count != 4 || group[0].Canceled != 1 {
+			t.Fatalf("unexpected grouped cancellation count: %+v", group)
+		}
+	}
+	var ok, incomplete, canceled, failed int
+	for _, point := range stats.Series {
+		ok += point.OK
+		incomplete += point.Incomplete
+		canceled += point.Canceled
+		failed += point.Error
+	}
+	if ok != 1 || incomplete != 1 || canceled != 1 || failed != 1 {
+		t.Fatalf("unexpected chart counts: ok=%d incomplete=%d canceled=%d error=%d", ok, incomplete, canceled, failed)
+	}
 }
 
 // TestRequestStatusMetricsHandleCancelOnlyAndEmptyWindows keeps the shared rate

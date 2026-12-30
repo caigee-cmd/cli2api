@@ -133,6 +133,12 @@ type RequestStreamDiagnostic struct {
 	ContentLength      int        `json:"content_length"`
 	LastEvent          string     `json:"last_event,omitempty"`
 	SawDone            bool       `json:"saw_done"`
+	FinishReason       string     `json:"finish_reason,omitempty"`
+	// Nil means the adapter did not report limits. Zero means the adapter
+	// reported that the corresponding stage had no positive limit.
+	RequestedMaxOutputTokens *int `json:"requested_max_output_tokens,omitempty"`
+	CatalogMaxOutputTokens   *int `json:"catalog_max_output_tokens,omitempty"`
+	SentMaxOutputTokens      *int `json:"sent_max_output_tokens,omitempty"`
 }
 
 type RequestAttempt struct {
@@ -282,6 +288,7 @@ type RequestStatsNamed struct {
 	Count        int    `json:"count"`
 	OK           int    `json:"ok"`
 	Error        int    `json:"error"`
+	Canceled     int    `json:"canceled"`
 	LatencyAvgMs *int   `json:"latency_avg_ms,omitempty"`
 	LatencyP95Ms *int   `json:"latency_p95_ms,omitempty"`
 	// Usage totals for the group.
@@ -293,10 +300,12 @@ type RequestStatsNamed struct {
 }
 
 type RequestStatsPoint struct {
-	At       time.Time `json:"at"`
-	Requests int       `json:"requests"`
-	OK       int       `json:"ok"`
-	Error    int       `json:"error"`
+	At         time.Time `json:"at"`
+	Requests   int       `json:"requests"`
+	OK         int       `json:"ok"`
+	Error      int       `json:"error"`
+	Incomplete int       `json:"incomplete"`
+	Canceled   int       `json:"canceled"`
 	// Per-bucket usage and latency for the traffic chart's metric switch.
 	PromptTokens     int64 `json:"prompt_tokens"`
 	CompletionTokens int64 `json:"completion_tokens"`

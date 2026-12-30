@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,8 +40,14 @@ type catalogWindows struct {
 	dev, max int
 }
 
+type catalogKey struct {
+	accountID string
+	mode      CatalogMode
+}
+
 type catalogMemo struct {
 	generation uint64
+	refreshAt  time.Time
 	models     []map[string]any
 	// windows indexes ModelContextKey → windows for the default merged memo
 	// so ModelContextWindows is O(1) after a warm Get.
@@ -61,7 +68,7 @@ type Catalog struct {
 	Health     *CatalogHealth
 
 	mu         sync.Mutex
-	memo       map[string]catalogMemo
+	memo       map[catalogKey]catalogMemo
 	syncedAt   time.Time
 	lastErr    string
 	refreshing int
@@ -84,7 +91,7 @@ func NewCatalog(snapshot CatalogSnapshotFunc, refresh CatalogRefreshFunc, genera
 		Snapshot:   snapshot,
 		RefreshL0:  refresh,
 		Generation: generation,
-		memo:       map[string]catalogMemo{},
+		memo:       map[catalogKey]catalogMemo{},
 		bgCtx:      ctx,
 		bgCancel:   cancel,
 	}
@@ -121,18 +128,7 @@ func (c *Catalog) l0TTL() time.Duration {
 	return defaultCatalogL0TTL
 }
 
-func CatalogCacheKey(accountID string, mode CatalogMode) string {
-	view := "merged"
-	if mode == CatalogModeExpand {
-		view = "regional"
-	}
-	if strings.TrimSpace(accountID) == "" {
-		return "*@" + view
-	}
-	return accountID + "@" + view
-}
-
-func defaultCatalogKey() string { return CatalogCacheKey("", CatalogModeMerge) }
+var defaultCatalogKey = catalogKey{mode: CatalogModeMerge}
 
 func CloneModelList(models []map[string]any) []map[string]any {
 	if models == nil {
@@ -142,6 +138,9 @@ func CloneModelList(models []map[string]any) []map[string]any {
 	for _, model := range models {
 		item := make(map[string]any, len(model))
 		for key, value := range model {
+			if list, ok := value.([]string); ok {
+				value = slices.Clone(list)
+			}
 			item[key] = value
 		}
 		out = append(out, item)
@@ -160,7 +159,7 @@ func (c *Catalog) CachedCount(accountID string, mode CatalogMode) int {
 	if c == nil {
 		return 0
 	}
-	key := CatalogCacheKey(accountID, mode)
+	key := catalogKey{accountID: strings.TrimSpace(accountID), mode: mode}
 	gen := c.gen()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -215,7 +214,7 @@ func (c *Catalog) lookupContextWindows(modelKey string) (dev, max int, found, me
 	gen := c.gen()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry, hit := c.memo[defaultCatalogKey()]
+	entry, hit := c.memo[defaultCatalogKey]
 	if !hit || entry.generation != gen {
 		return 0, 0, false, false
 	}
@@ -264,21 +263,24 @@ func buildContextWindowsIndex(models []map[string]any) map[string]catalogWindows
 	return out
 }
 
-// Peek returns a memoized projection when the generation still matches. It
-// never starts an L0 refresh.
+// Peek reads the display catalog from the current local snapshot, reusing a
+// projection when possible. It never starts an upstream refresh.
 func (c *Catalog) Peek(accountID string, mode CatalogMode) []map[string]any {
 	if c == nil {
 		return nil
 	}
-	key := CatalogCacheKey(accountID, mode)
+	key := catalogKey{accountID: strings.TrimSpace(accountID), mode: mode}
 	gen := c.gen()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	entry, ok := c.memo[key]
-	if !ok || entry.generation != gen {
+	c.mu.Unlock()
+	if ok && entry.generation == gen {
+		return CloneModelList(entry.models)
+	}
+	if c.Snapshot == nil {
 		return nil
 	}
-	return CloneModelList(entry.models)
+	return CloneModelList(ProjectModels(c.Snapshot(), key.accountID, mode))
 }
 
 // Get returns the L1 projection. refresh=true forces runtime to rewrite L0
@@ -291,10 +293,20 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 		return nil, nil
 	}
 	accountID = strings.TrimSpace(accountID)
+	key := catalogKey{accountID: accountID, mode: mode}
 	// Read generation before snapshot: a background refresh that lands between
 	// snapshot and memo write then leaves the memo under the older generation,
 	// so it misses instead of serving a stale projection under the new one.
 	gen := c.gen()
+	now := time.Now()
+	if !refresh && c.Generation != nil {
+		c.mu.Lock()
+		entry, ok := c.memo[key]
+		c.mu.Unlock()
+		if ok && entry.generation == gen && (entry.refreshAt.IsZero() || now.Before(entry.refreshAt)) {
+			return CloneModelList(entry.models), nil
+		}
+	}
 	snap := c.Snapshot()
 	if accountID != "" {
 		found := false
@@ -313,17 +325,6 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 		}
 	}
 	var refreshErr error
-	now := time.Now()
-	ttl := c.l0TTL()
-	needed := accountsNeedingL0(snap, accountID, now, ttl)
-
-	// Ordinary reads never wait on provider /models. Missing and stale L0
-	// entries share one coalesced background fill with a persisted failure
-	// backoff. The caller gets the current projection immediately and can read
-	// Status for the refresh error. Explicit refresh=1 remains synchronous.
-	if !refresh && c.RefreshL0 != nil && len(needed) > 0 {
-		c.scheduleL0Fill(needed)
-	}
 	if refresh && c.RefreshL0 != nil {
 		ids := []string(nil)
 		if accountID != "" {
@@ -335,6 +336,15 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 		}
 		gen = c.gen()
 		snap = c.Snapshot()
+		now = time.Now()
+	}
+	var refreshAt time.Time
+	if c.RefreshL0 != nil {
+		var needed []string
+		needed, refreshAt = catalogFreshness(snap, accountID, now, c.l0TTL())
+		if !refresh && len(needed) > 0 {
+			c.scheduleL0Fill(needed)
+		}
 	}
 	models := ProjectModels(snap, accountID, mode)
 	if accountID != "" && len(models) == 0 && refreshErr != nil {
@@ -343,28 +353,26 @@ func (c *Catalog) Get(refresh bool, accountID string, mode CatalogMode) ([]map[s
 		c.mu.Unlock()
 		return nil, refreshErr
 	}
-	key := CatalogCacheKey(accountID, mode)
-	// ProjectModels always allocates fresh maps. Memo keeps an independent
-	// clone; the caller receives the projection itself (one clone, not two).
-	memoModels := CloneModelList(models)
-	memo := catalogMemo{generation: gen, models: memoModels}
-	if key == defaultCatalogKey() {
-		memo.windows = buildContextWindowsIndex(memoModels)
+	memo := catalogMemo{generation: gen, refreshAt: refreshAt, models: models}
+	if key == defaultCatalogKey {
+		memo.windows = buildContextWindowsIndex(models)
 	}
 	c.mu.Lock()
-	c.memo[key] = memo
-	if key == defaultCatalogKey() {
-		c.syncedAt = time.Now()
+	if current, exists := c.memo[key]; !exists || current.generation <= gen {
+		c.memo[key] = memo
+		if key == defaultCatalogKey {
+			c.syncedAt = now
+		}
+	}
+	if refresh && key == defaultCatalogKey {
 		if refreshErr != nil {
 			c.lastErr = refreshErr.Error()
-		} else if refresh {
-			// A non-forced read only scheduled asynchronous work. Do not clear a
-			// failure that the background fill may have just published.
+		} else {
 			c.lastErr = ""
 		}
 	}
 	c.mu.Unlock()
-	return models, nil
+	return CloneModelList(models), nil
 }
 
 // scheduleL0Fill refreshes missing or stale accounts in the background. One
@@ -418,7 +426,8 @@ func (c *Catalog) scheduleL0Fill(missing []string) {
 		err := c.refreshL0(ids, false)
 		stillStale := map[string]bool{}
 		if err != nil && snapshot != nil {
-			for _, id := range accountsNeedingL0(snapshot(), "", time.Now(), ttl) {
+			needed, _ := catalogFreshness(snapshot(), "", time.Now(), ttl)
+			for _, id := range needed {
 				stillStale[id] = true
 			}
 		}
@@ -456,25 +465,26 @@ func (c *Catalog) clearL0Retry(ids []string) {
 	}
 }
 
-// accountsNeedingL0 lists pool members with no trustworthy L0 age or a
-// snapshot older than ttl. Legacy populated snapshots with a zero ModelsAt
-// need a background refresh too, so console reads do not depend on gateway
-// traffic to establish their freshness.
-func accountsNeedingL0(snap []AccountModelAllow, accountID string, now time.Time, ttl time.Duration) []string {
-	ids := make([]string, 0, len(snap))
+// catalogFreshness returns accounts due for refresh and the earliest deadline
+// for reusing the projected list. Legacy entries without ModelsAt are due now.
+func catalogFreshness(snap []AccountModelAllow, accountID string, now time.Time, ttl time.Duration) ([]string, time.Time) {
+	var ids []string
+	var refreshAt time.Time
 	for _, item := range snap {
 		if accountID != "" && item.AccountID != accountID {
 			continue
 		}
-		if item.Catalog == nil && item.Models == nil {
+		expires := item.ModelsAt.Add(ttl)
+		if (item.Catalog == nil && item.Models == nil) || item.ModelsAt.IsZero() || !now.Before(expires) {
 			ids = append(ids, item.AccountID)
+			refreshAt = now
 			continue
 		}
-		if ttl > 0 && (item.ModelsAt.IsZero() || now.Sub(item.ModelsAt) >= ttl) {
-			ids = append(ids, item.AccountID)
+		if refreshAt.IsZero() || expires.Before(refreshAt) {
+			refreshAt = expires
 		}
 	}
-	return ids
+	return ids, refreshAt
 }
 
 // Status reports projection sync state plus per-provider L0 health.
@@ -584,6 +594,6 @@ func (c *Catalog) Invalidate() {
 		return
 	}
 	c.mu.Lock()
-	c.memo = map[string]catalogMemo{}
+	c.memo = map[catalogKey]catalogMemo{}
 	c.mu.Unlock()
 }

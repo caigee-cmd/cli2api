@@ -33,8 +33,8 @@ type Handler struct {
 	FilterModels       func(*http.Request, []map[string]any) []map[string]any
 	DecorateModels     func(context.Context, []map[string]any) []map[string]any
 	FetchDisplayModels func(refresh bool, accountID string, mode appsvc.CatalogMode) ([]map[string]any, error)
-	// PeekDisplayModels is memo-only: it never starts an L0 refresh. Used by
-	// diagnostic endpoints that must not trigger upstream catalog work.
+	// PeekDisplayModels reads the local snapshot for diagnostic endpoints
+	// without starting an upstream refresh.
 	PeekDisplayModels func(accountID string, mode appsvc.CatalogMode) []map[string]any
 	ConsoleKey        func() string
 	// Resources returns the latest server+worker process usage snapshot. app

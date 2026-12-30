@@ -35,16 +35,20 @@ func anthropicUsage(promptTokens, completionTokens int, cacheReadTokens, cacheWr
 // nativeAnthropicUsage reads the usage object of a buffered Messages reply and
 // returns OpenAI-style totals (prompt includes the cached share), matching the
 // convention used by anthropicUsage's inverse above.
-func nativeAnthropicUsage(raw []byte) (prompt, completion int, cacheRead, cacheWrite *int, ok bool) {
+func nativeAnthropicUsage(raw []byte) (prompt, completion int, cacheRead, cacheWrite *int, stopReason string, ok bool) {
 	var body struct {
-		Usage *anthropicSSEUsage `json:"usage"`
+		Usage      *anthropicSSEUsage `json:"usage"`
+		StopReason string             `json:"stop_reason"`
 	}
-	if json.Unmarshal(raw, &body) != nil || body.Usage == nil {
-		return 0, 0, nil, nil, false
+	if json.Unmarshal(raw, &body) != nil {
+		return 0, 0, nil, nil, "", false
+	}
+	if body.Usage == nil {
+		return 0, 0, nil, nil, body.StopReason, false
 	}
 	usage := body.Usage
 	cacheRead = usage.CacheReadInputTokens
 	cacheWrite = usage.CacheCreationInputTokens
 	prompt = usage.InputTokens + derefInt(cacheRead) + derefInt(cacheWrite)
-	return prompt, usage.OutputTokens, cacheRead, cacheWrite, true
+	return prompt, usage.OutputTokens, cacheRead, cacheWrite, body.StopReason, true
 }

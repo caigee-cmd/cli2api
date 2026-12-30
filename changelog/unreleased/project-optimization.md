@@ -1,0 +1,63 @@
+### English
+
+- Reduce first-screen JavaScript by loading route icons and account dialogs only when needed.
+- Load English console translations only when English is selected.
+- Roll back already restarted workers when proxy API key rotation fails partway through.
+- Keep the elapsed time for in-flight requests visible when account settings refresh.
+- End queued streaming requests at the route deadline and retry selection when account updates make another route available.
+- Preserve terminal output for Responses API follow-ups when SSE arrives in fragments, and finish native streams as soon as the terminal event reaches the client.
+- Treat WorkBuddy error 11134 as a temporary upstream outage so eligible requests can use another route.
+- Record canceled requests as canceled even when they end before streaming headers are sent.
+- Include requested, catalog, and sent output token limits in WorkBuddy stream diagnostics.
+- Use the selected WorkBuddy account's catalog for upstream model IDs, reasoning settings, and output limits.
+- Share overlapping WorkBuddy catalog refreshes and reuse fresh catalogs when a requested model is absent.
+- Reuse the display catalog between refreshes and invalidate it when accounts are added or removed.
+- Let console model probes discover models from the local account catalog on startup and after refreshes.
+- Build public model capabilities from accounts that the API key can use for that model.
+- Advertise the selected region's capabilities for region-pinned aggregation members.
+- Wait for catalog data from all eligible aggregation members before advertising inferred capabilities.
+- Let region-scoped keys use unpinned aggregation members through accounts in the granted region.
+- Keep request log pages and details consistent during concurrent writes, including stream diagnostics without a finish time.
+- Preserve confirmed usage when an estimate is written concurrently.
+- Show confirmed usage corrections in logs and totals, and retain credits when old details expire.
+- Keep expired request logs summarized when delayed detail writes arrive.
+- Use the same completion rate in Overview and Usage, and show incomplete and canceled requests separately in the traffic chart.
+- Count output-limited responses as incomplete across the gateway's chat protocols.
+- Show stream finish reasons and reported output limits in request log details.
+- Return HTTP 408 with a clear error when an incoming request body times out.
+- Remove empty thinking tags at the start of Responses text, including tags split across streaming events.
+- Apply the public request limit to complete Responses histories when state storage is optional.
+- Report the WorkBuddy output limit from the successful retry and resolve capabilities using the sent model.
+- Preserve recent request-log rows during a rolling gateway restart.
+
+### 中文
+
+- 按页面加载图标，并在打开时再加载账号弹窗，减小首屏 JavaScript 资源体积。
+- 仅在切换为英文时加载英文控制台文案。
+- 代理 API 密钥轮换中途失败时，回滚此前已重启的 worker。
+- 刷新账号设置时，保留进行中请求的耗时显示。
+- 流式请求排队时遵守路由时限，账号更新提供其他可用线路时重新选号。
+- Responses API 的 SSE 数据分段到达时，保留终止事件中的输出供后续请求续接。原生流送达终止事件后立即收尾。
+- 将 WorkBuddy 错误 11134 识别为上游暂时不可用，使符合条件的请求可切换到其他线路。
+- 即使流式响应头尚未发出，请求取消也会正确记为已取消。
+- 在 WorkBuddy 流式诊断中记录客户端请求、模型目录和发往上游的输出 token 上限。
+- 依据选中的 WorkBuddy 账号目录解析上游模型 ID、推理设置和输出上限。
+- 合并 WorkBuddy 的并发目录刷新。请求模型未被目录收录时，复用仍在有效期内的目录。
+- 在刷新间隔内复用展示目录，账号增删时立即使其失效。
+- 控制台模型探测在启动后及目录刷新后可从本地账号目录发现模型。
+- 公共模型列表依据 API 密钥可用且启用了该模型的账号计算模型能力。
+- 固定地域的聚合成员按所选地域公布模型能力。
+- 等待聚合组所有可用成员的目录数据齐备后，再公布从目录推导的能力。
+- 地域受限的密钥可通过获授权地域的账号使用未固定地域的聚合成员。
+- 并发写入时保持请求日志分页和详情一致，并兼容缺少结束时间的流诊断。
+- 并发写入估算用量时保留已确认的用量。
+- 日志和汇总使用已确认的用量补录值，旧明细到期后仍保留用量。
+- 迟到的明细写入会跳过已过期的请求日志，保留清理时的汇总值。
+- 概览和用量统一显示完成率，流量图分别显示未完成和取消的请求。
+- 网关各聊天协议统一把达到输出上限的响应记为未完成。
+- 请求日志详情显示流式结束原因和适配器报告的输出上限。
+- 请求体读取超时时统一返回 HTTP 408 和明确错误。
+- 清理 Responses 正文开头的空思考标签，包括分布在多个流式事件中的标签。
+- 无需强制保存状态时，Responses 完整历史按公共请求体额度处理。
+- WorkBuddy 按实际发送的模型解析能力，重试成功后记录最终发送上限。
+- Rolling gateway 升级期间保留另一实例正在处理的请求日志。

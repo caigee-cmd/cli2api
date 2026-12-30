@@ -73,9 +73,10 @@ type Client struct {
 	store Store
 	http  *http.Client
 
-	mu          sync.Mutex
-	loginStates map[string]string
-	catalog     map[string]providers.ModelInfo
+	mu           sync.Mutex
+	loginStates  map[string]string
+	catalogs     map[string]accountCatalog
+	catalogCalls map[catalogCallKey]*catalogCall
 	// refresh singleflights token refresh by account. WorkBuddy rotates the
 	// refresh token; a second exchange with the consumed token reads as
 	// session-dead and disables the account.
@@ -508,12 +509,15 @@ func (c *Client) fetchProductConfig(ctx context.Context, accountID string, crede
 }
 
 func (c *Client) Models(ctx context.Context, accountID string) ([]providers.ModelInfo, error) {
+	started := time.Now()
 	credential, err := c.resolvedCredential(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
-	channel := catalogVersionChannel(credential.IsGlobal())
-	version := versionfeed.Get(channel)
+	return c.refreshCatalog(ctx, accountID, credential, started, false)
+}
+
+func (c *Client) fetchModels(ctx context.Context, accountID string, credential Credential, channel, version string) ([]providers.ModelInfo, error) {
 	versionfeed.WarmAsync(channel)
 	fetchModels := func(cliVersion string) ([]providers.ModelInfo, error) {
 		body, status, requestErr := c.fetchProductConfig(ctx, accountID, credential, cliVersion)
@@ -562,11 +566,7 @@ func (c *Client) Models(ctx context.Context, accountID string) ([]providers.Mode
 			err = fallbackErr
 		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	c.rememberCatalog(models)
-	return models, nil
+	return models, err
 }
 
 // catalogDegraded reports whether a discovered catalog dropped more than a
@@ -643,14 +643,8 @@ func parseProductConfig(body []byte) ([]providers.ModelInfo, error) {
 }
 
 func (c *Client) chatRequest(ctx context.Context, accountID string, credential Credential, req translate.ChatRequest) (*http.Request, providers.ResolvedChat, error) {
-	caps := c.capsFor(req.Model)
-	// Warm the live catalog before resolving the upstream model id and
-	// reasoning caps. Catalog entries are authoritative; we do not invent
-	// aliases when a requested id is missing.
-	if (!c.hasCatalogEntry(req.Model) || len(caps.ReasoningOptions) == 0) && accountID != "" {
-		_, _ = c.Models(ctx, accountID)
-		caps = c.capsFor(req.Model)
-	}
+	model := c.chatModel(ctx, accountID, credential, req.Model)
+	caps := model.Capabilities
 	// Typed sanitize + wire map (no Marshal→map). prepareBodyObj mutates the
 	// same map; unknown top-level members still need ChatStreamRaw.
 	req.Messages = translate.SanitizeChatMessages(req.Messages)
@@ -658,9 +652,11 @@ func (c *Client) chatRequest(ctx context.Context, accountID string, credential C
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	body["model"] = c.upstreamModelID(req.Model)
-	applyMaxOutputLimit(body, req, caps.MaxOutput)
-	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, "", caps)}
+	body["model"] = model.NativeModel
+	resolved := providers.ResolvedChat{
+		OutputTokenLimit: applyMaxOutputLimit(body, req, caps.MaxOutput),
+		ReasoningLevel:   applyChatReasoning(body, req, "", caps),
+	}
 	if err := prepareBodyObj(ctx, body); err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -679,15 +675,7 @@ func (c *Client) chatRequest(ctx context.Context, accountID string, credential C
 }
 
 func (c *Client) ChatNonStream(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
-	credential, err := c.resolvedCredential(ctx, accountID)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	httpReq, resolved, err := c.chatRequest(ctx, accountID, credential, req)
-	if err != nil {
-		return providers.ChatOutcome{}, err
-	}
-	resp, err := c.sendChat(ctx, accountID, credential, req, httpReq, nil)
+	resp, resolved, err := c.sendTypedChat(ctx, accountID, req)
 	if err != nil {
 		return providers.ChatOutcome{}, err
 	}
@@ -710,19 +698,17 @@ func (c *Client) ChatNonStream(ctx context.Context, accountID string, req transl
 }
 
 func (c *Client) ChatStream(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
-	credential, err := c.resolvedCredential(ctx, accountID)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	httpReq, resolved, err := c.chatRequest(ctx, accountID, credential, req)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	resp, err := c.sendChat(ctx, accountID, credential, req, httpReq, nil)
+	resp, resolved, err := c.sendTypedChat(ctx, accountID, req)
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	return rewriteChatStream(resp), resolved, nil
+}
+
+func (c *Client) sendTypedChat(ctx context.Context, accountID string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	return c.sendChat(ctx, accountID, func(credential Credential) (*http.Request, providers.ResolvedChat, error) {
+		return c.chatRequest(ctx, accountID, credential, req)
+	})
 }
 
 // ChatStreamRaw relays the client's OpenAI chat body. WorkBuddy speaks the
@@ -731,28 +717,37 @@ func (c *Client) ChatStream(ctx context.Context, accountID string, req translate
 // so the raw body survives. Only model/stream and the reasoning field are
 // replaced for this account.
 func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.RawMessage, req translate.ChatRequest, options providers.RequestOptions) (*http.Response, providers.ResolvedChat, error) {
-	credential, err := c.resolvedCredential(ctx, accountID)
+	raw, _ = translate.SanitizeOpenAIChatBody(raw)
+	resp, resolved, err := c.sendChat(ctx, accountID, func(credential Credential) (*http.Request, providers.ResolvedChat, error) {
+		return c.rawChatRequest(ctx, accountID, credential, raw, req, options)
+	})
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	caps := c.capsFor(req.Model)
-	if (!c.hasCatalogEntry(req.Model) || len(caps.ReasoningOptions) == 0) && accountID != "" {
-		_, _ = c.Models(ctx, accountID)
-		caps = c.capsFor(req.Model)
-	}
+	return rewriteChatStream(resp), resolved, nil
+}
+
+func (c *Client) rawChatRequest(ctx context.Context, accountID string, credential Credential, raw json.RawMessage, req translate.ChatRequest, options providers.RequestOptions) (*http.Request, providers.ResolvedChat, error) {
 	var body map[string]any
-	raw, _ = translate.SanitizeOpenAIChatBody(raw)
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
 	model := strings.TrimSpace(options.Model)
-	if model == "" {
-		model = c.upstreamModelID(req.Model)
+	catalogID := model
+	if catalogID == "" {
+		catalogID = req.Model
 	}
+	catalogModel := c.chatModel(ctx, accountID, credential, catalogID)
+	if model == "" {
+		model = catalogModel.NativeModel
+	}
+	caps := catalogModel.Capabilities
 	body["model"] = model
 	body["stream"] = true
-	applyMaxOutputLimit(body, req, caps.MaxOutput)
-	resolved := providers.ResolvedChat{ReasoningLevel: applyChatReasoning(body, req, "", caps)}
+	resolved := providers.ResolvedChat{
+		OutputTokenLimit: applyMaxOutputLimit(body, req, caps.MaxOutput),
+		ReasoningLevel:   applyChatReasoning(body, req, "", caps),
+	}
 	if err := prepareBodyObj(ctx, body); err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
@@ -765,14 +760,7 @@ func (c *Client) ChatStreamRaw(ctx context.Context, accountID string, raw json.R
 	if err != nil {
 		return nil, providers.ResolvedChat{}, err
 	}
-	refreshBuild := func(fresh Credential) (*http.Request, error) {
-		return c.newChatHTTPRequest(ctx, fresh, prepared)
-	}
-	resp, err := c.sendChat(ctx, accountID, credential, req, httpReq, refreshBuild)
-	if err != nil {
-		return nil, providers.ResolvedChat{}, err
-	}
-	return rewriteChatStream(resp), resolved, nil
+	return httpReq, resolved, nil
 }
 
 func (c *Client) newChatHTTPRequest(ctx context.Context, credential Credential, payload []byte) (*http.Request, error) {
@@ -794,60 +782,60 @@ func (c *Client) newChatHTTPRequest(ctx context.Context, credential Credential, 
 // so the pool applies short cooldown + failover without marking the account
 // login_required. TLS certificate verification failures are deterministic
 // configuration errors and are reported without retry.
-func (c *Client) sendChat(ctx context.Context, accountID string, credential Credential, req translate.ChatRequest, httpReq *http.Request, rebuild func(Credential) (*http.Request, error)) (*http.Response, error) {
+func (c *Client) sendChat(ctx context.Context, accountID string, build func(Credential) (*http.Request, providers.ResolvedChat, error)) (*http.Response, providers.ResolvedChat, error) {
+	credential, err := c.resolvedCredential(ctx, accountID)
+	if err != nil {
+		return nil, providers.ResolvedChat{}, err
+	}
 	client, err := c.httpClient(ctx, accountID)
 	if err != nil {
-		return nil, err
+		return nil, providers.ResolvedChat{}, err
 	}
 	client.Timeout = 0
 	refreshed := false
 	for {
+		httpReq, resolved, err := build(credential)
+		if err != nil {
+			return nil, providers.ResolvedChat{}, err
+		}
 		// Fail over when the upstream accepts but never sends a response head
 		// (see ttfb.go). Kept inside sendChat so the 401 refresh loop still runs.
 		resp, err := providers.DoWithFirstByteTimeout(client, httpReq, resolveFirstByteTimeout())
 		if err != nil {
-			return nil, wrapTransportError(err)
+			return nil, providers.ResolvedChat{}, wrapTransportError(err)
 		}
 		if resp.StatusCode < 300 {
-			return resp, nil
+			return resp, resolved, nil
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusUnauthorized || refreshed || credential.RefreshToken == "" {
-			return nil, classifiedError(resp.StatusCode, body)
+			return nil, providers.ResolvedChat{}, classifiedError(resp.StatusCode, body)
 		}
 		refreshed = true
 		fresh, refreshErr := c.singleFlightRefresh(ctx, accountID, credential, true)
 		if refreshErr != nil {
 			if tlsErr := tlsVerifyError(refreshErr); tlsErr != nil {
-				return nil, tlsErr
+				return nil, providers.ResolvedChat{}, tlsErr
 			}
 			if refreshFailureIsAuth(refreshErr) {
 				out := classifiedError(resp.StatusCode, body)
 				if pe, ok := out.(*providers.Error); ok && pe.Kind == accounts.KindAuth {
 					pe.Message = "token refresh after 401 failed; re-login required"
 				}
-				return nil, out
+				return nil, providers.ResolvedChat{}, out
 			}
 			// Non-auth refresh failure (transport / 5xx / etc.): keep the
 			// account out of login_required; pool short-cools via Unavailable.
 			summary := refreshErr.Error()
 			_ = c.store.Observe(ctx, accountID, credential.UID, "error", "token refresh after 401: "+summary, accounts.KindUnavailable)
-			return nil, &providers.Error{
+			return nil, providers.ResolvedChat{}, &providers.Error{
 				Kind:    accounts.KindUnavailable,
 				Status:  http.StatusBadGateway,
 				Message: "token refresh after 401 unavailable: " + summary,
 			}
 		}
-		credential = fresh
-		if rebuild != nil {
-			httpReq, err = rebuild(fresh)
-		} else {
-			httpReq, _, err = c.chatRequest(ctx, accountID, credential, req)
-		}
-		if err != nil {
-			return nil, err
-		}
+		credential = c.overlayRegion(ctx, accountID, fresh)
 	}
 }
 
@@ -1009,10 +997,10 @@ type ClassifiedError = providers.Error
 
 // Classify maps WorkBuddy HTTP/error bodies onto the internal taxonomy.
 func Classify(status int, body string) providers.ClassifiedError {
-	body = providers.RedactUpstreamBody(body, 500)
-	text := strings.ToLower(body)
 	var env envelope
 	hasEnvelope := json.Unmarshal([]byte(body), &env) == nil && env.Code != 0
+	body = providers.RedactUpstreamBody(body, 500)
+	text := strings.ToLower(body)
 	if hasEnvelope {
 		if classified, ok := classifyEnvelopeError(status, env, body); ok {
 			return classified
@@ -1075,6 +1063,10 @@ func classifyEnvelopeError(status int, env envelope, body string) (providers.Cla
 	case modelUnavailableCode:
 		return providers.ClassifiedError{
 			Kind: accounts.KindModelNotAvailable, Status: firstNonEmptyStatus(status, 400), Message: message,
+		}, true
+	case modelProviderOutageCode:
+		return providers.ClassifiedError{
+			Kind: accounts.KindUnavailable, Status: http.StatusServiceUnavailable, Message: message,
 		}, true
 	case sessionDeadCode:
 		return providers.ClassifiedError{
@@ -1680,38 +1672,4 @@ type classifier struct{}
 
 func (classifier) Classify(status int, body string) providers.ClassifiedError {
 	return Classify(status, body)
-}
-
-func (c *Client) hasCatalogEntry(model string) bool {
-	model = strings.TrimSpace(model)
-	if model == "" || c == nil {
-		return false
-	}
-	canonical := accounts.CanonicalModelID(model)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, ok := c.catalog[model]; ok {
-		return true
-	}
-	_, ok := c.catalog[canonical]
-	return ok
-}
-
-// upstreamModelID returns the catalog NativeModel when the request model is a
-// known catalog entry; otherwise it sends the request model unchanged. There
-// is no hardcoded id rewrite table.
-func (c *Client) upstreamModelID(model string) string {
-	canonical := accounts.CanonicalModelID(model)
-	if c != nil {
-		c.mu.Lock()
-		info, ok := c.catalog[model]
-		if !ok {
-			info, ok = c.catalog[canonical]
-		}
-		c.mu.Unlock()
-		if ok && strings.TrimSpace(info.NativeModel) != "" {
-			return info.NativeModel
-		}
-	}
-	return model
 }

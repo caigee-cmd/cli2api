@@ -2,25 +2,23 @@ import { CopyIcon } from '@/components/motion/CopyIcon'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useSharedClock } from '@/hooks/useSharedClock'
 import { Button, Card, Chip, Dropdown, Input, Label, TextArea, TextField, Tooltip } from '@heroui/react'
-import {
-  ArrowClockwise,
-  ArrowCounterClockwise,
-  ArrowSquareOut,
-  CalendarCheck,
-  CheckCircle,
-  Copy,
-  Cube,
-  DotsThreeVertical,
-  GraduationCap,
-  Key,
-  ListBullets,
-  PencilSimple,
-  ShieldCheck,
-  Timer,
-  TrashSimple,
-  WarningCircle,
-  XCircle,
-} from '@phosphor-icons/react'
+import { ArrowClockwise } from '@phosphor-icons/react/dist/csr/ArrowClockwise'
+import { ArrowCounterClockwise } from '@phosphor-icons/react/dist/csr/ArrowCounterClockwise'
+import { ArrowSquareOut } from '@phosphor-icons/react/dist/csr/ArrowSquareOut'
+import { CalendarCheck } from '@phosphor-icons/react/dist/csr/CalendarCheck'
+import { CheckCircle } from '@phosphor-icons/react/dist/csr/CheckCircle'
+import { Copy } from '@phosphor-icons/react/dist/csr/Copy'
+import { Cube } from '@phosphor-icons/react/dist/csr/Cube'
+import { DotsThreeVertical } from '@phosphor-icons/react/dist/csr/DotsThreeVertical'
+import { GraduationCap } from '@phosphor-icons/react/dist/csr/GraduationCap'
+import { Key } from '@phosphor-icons/react/dist/csr/Key'
+import { ListBullets } from '@phosphor-icons/react/dist/csr/ListBullets'
+import { PencilSimple } from '@phosphor-icons/react/dist/csr/PencilSimple'
+import { ShieldCheck } from '@phosphor-icons/react/dist/csr/ShieldCheck'
+import { Timer } from '@phosphor-icons/react/dist/csr/Timer'
+import { TrashSimple } from '@phosphor-icons/react/dist/csr/TrashSimple'
+import { WarningCircle } from '@phosphor-icons/react/dist/csr/WarningCircle'
+import { XCircle } from '@phosphor-icons/react/dist/csr/XCircle'
 import gsap from 'gsap'
 import { ProviderMark } from '@/components/ProviderMark'
 import { CompactSwitch } from '@/components/ui/CompactSwitch'

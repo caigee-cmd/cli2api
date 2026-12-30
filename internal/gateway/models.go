@@ -54,7 +54,7 @@ func (h *Handler) HandleModels(w http.ResponseWriter, r *http.Request) {
 	} else {
 		if h != nil && h.crossProviderPoolOn() && h.MergeAggregationModels != nil {
 			ctx := r.Context()
-			models = h.MergeAggregationModels(ctx, models)
+			models = h.MergeAggregationModels(ctx, r, models)
 		}
 		if !h.crossProviderPoolOn() && !identity.ModelAggregation {
 			// The gateway refuses bare ids with the pool off; serve prefixed ids so

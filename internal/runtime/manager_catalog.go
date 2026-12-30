@@ -270,6 +270,9 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	if m == nil || m.pool == nil {
 		return
 	}
+	if !force && m.catalogEnsureRunning.Load() {
+		return
+	}
 	now := m.catalogNow()
 	var stale []Item
 	// Scan under the pool lock; retain only the identity fields fetchAccountModels
@@ -308,25 +311,15 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 	// Coalesce the automatic fan-out itself. Per-account refreshes already
 	// singleflight upstream calls, but without this gate every request during a
 	// slow refresh would still spawn a goroutine that waits on the same leader.
-	if !force {
-		m.catalogMu.Lock()
-		if m.catalogEnsureRunning {
-			m.catalogMu.Unlock()
-			return
-		}
-		m.catalogEnsureRunning = true
-		m.catalogMu.Unlock()
+	if !force && !m.catalogEnsureRunning.CompareAndSwap(false, true) {
+		return
 	}
 	// Keep the caller non-blocking (request prepare calls this on the hot path)
 	// but run the fan-out under the Manager lifecycle so Close waits for the
 	// fetch goroutines before the store closes.
-	m.goBackground(func() {
+	scheduled := m.goBackground(func() {
 		if !force {
-			defer func() {
-				m.catalogMu.Lock()
-				m.catalogEnsureRunning = false
-				m.catalogMu.Unlock()
-			}()
+			defer m.catalogEnsureRunning.Store(false)
 		}
 		runCtx := m.runCtx
 		if runCtx == nil {
@@ -335,28 +328,31 @@ func (m *Manager) EnsureModelCatalogs(ctx context.Context, force bool) {
 		const maxConcurrent = 4
 		sem := make(chan struct{}, maxConcurrent)
 		var wg sync.WaitGroup
+	schedule:
 		for _, item := range stale {
-			if runCtx.Err() != nil {
-				break
+			select {
+			case sem <- struct{}{}:
+			case <-runCtx.Done():
+				break schedule
 			}
-			wg.Add(1)
-			go func(it Item) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-					// Catalog failures are recorded on the account by fetchAccountModels.
-					if force {
-						_ = m.refreshAccountModelsForced(runCtx, it, true)
-					} else {
-						_ = m.refreshAccountModels(runCtx, it)
-					}
-				case <-runCtx.Done():
+			wg.Go(func() {
+				defer func() { <-sem }()
+				if runCtx.Err() != nil {
+					return
 				}
-			}(item)
+				// Catalog failures are recorded on the account by fetchAccountModels.
+				if force {
+					_ = m.refreshAccountModelsForced(runCtx, item, true)
+				} else {
+					_ = m.refreshAccountModels(runCtx, item)
+				}
+			})
 		}
 		wg.Wait()
 	})
+	if !scheduled && !force {
+		m.catalogEnsureRunning.Store(false)
+	}
 }
 
 // RefreshAccountCatalogs refreshes the named accounts synchronously. It keeps

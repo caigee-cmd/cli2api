@@ -131,11 +131,12 @@ type StreamResult struct {
 	AttemptedModel string
 	// UsageSource labels streamed usage frames that carry accounting but omit
 	// source. Empty preserves sourceless (e.g. locally estimated) usage.
-	UsageSource    string
-	AttemptCount   int
-	TTFBMs         int
-	Routing        string
-	ReasoningLevel string
+	UsageSource      string
+	AttemptCount     int
+	TTFBMs           int
+	Routing          string
+	ReasoningLevel   string
+	OutputTokenLimit *providers.OutputTokenLimit
 	// NativeResponses marks the body as an upstream OpenAI Responses SSE stream
 	// that /v1/responses can relay verbatim instead of translating.
 	NativeResponses bool
@@ -1785,6 +1786,13 @@ func (l *routeLoop) selectNext(e ChatExecutor, publicModel string) (Item, error)
 		if err == nil || !capacityError(err) || changed == nil {
 			return item, err
 		}
+		// Streaming routes keep their client context for the response body.
+		// Apply the routing deadline locally once the request has to queue.
+		if deadline, ok := waitCtx.Deadline(); !l.deadline.IsZero() && (!ok || l.deadline.Before(deadline)) {
+			var cancel context.CancelFunc
+			waitCtx, cancel = context.WithDeadline(waitCtx, l.deadline)
+			defer cancel()
+		}
 		select {
 		case <-changed:
 			continue
@@ -2994,7 +3002,8 @@ func (e ChatExecutor) chatInProcessStreamAttempt(ctx context.Context, item Item,
 		Response: resp, AccountID: item.ID, PoolAccountID: item.ID, Provider: item.Provider,
 		AttemptedModel: req.Model, UsageSource: adapter.DefaultStreamUsageSource(),
 		TTFBMs: ttfb, ReasoningLevel: resolved.ReasoningLevel,
-		NativeResponses: nativeResponses, NativeAnthropic: nativeAnthropic,
+		OutputTokenLimit: resolved.OutputTokenLimit,
+		NativeResponses:  nativeResponses, NativeAnthropic: nativeAnthropic,
 		StreamFormat: streamFormat,
 	}, Classified{}, nil
 }

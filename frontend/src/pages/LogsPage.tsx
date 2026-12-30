@@ -10,14 +10,12 @@ import {
   Table,
   Tabs,
 } from '@heroui/react'
-import {
-  ArrowClockwise,
-  MagnifyingGlass,
-  Scroll,
-  TerminalWindow,
-  TrashSimple,
-  X,
-} from '@phosphor-icons/react'
+import { ArrowClockwise } from '@phosphor-icons/react/dist/csr/ArrowClockwise'
+import { MagnifyingGlass } from '@phosphor-icons/react/dist/csr/MagnifyingGlass'
+import { Scroll } from '@phosphor-icons/react/dist/csr/Scroll'
+import { TerminalWindow } from '@phosphor-icons/react/dist/csr/TerminalWindow'
+import { TrashSimple } from '@phosphor-icons/react/dist/csr/TrashSimple'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 import {
   clearRequestLogs,
   fetchRequestLog,
@@ -1158,6 +1156,16 @@ export function LogsPage() {
                                 <DetailField mono label={t('logsSSEEvents')} value={selected.stream_diagnostic.sse_event_count} />
                                 <DetailField mono label={t('logsBytesRead')} value={formatBytes(selected.stream_diagnostic.bytes_read)} />
                                 <DetailField mono label={t('logsLastEvent')} value={selected.stream_diagnostic.last_event || '—'} />
+                                {selected.stream_diagnostic.finish_reason ? (
+                                  <DetailField mono label={t('logsFinishReason')} value={selected.stream_diagnostic.finish_reason} />
+                                ) : null}
+                                {([
+                                  ['logsRequestedOutputLimit', selected.stream_diagnostic.requested_max_output_tokens],
+                                  ['logsCatalogOutputLimit', selected.stream_diagnostic.catalog_max_output_tokens],
+                                  ['logsSentOutputLimit', selected.stream_diagnostic.sent_max_output_tokens],
+                                ] as const).map(([label, limit]) => limit == null ? null : (
+                                  <DetailField key={label} mono label={t(label)} value={limit === 0 ? t('logsNoOutputLimit') : limit} />
+                                ))}
                                 {selected.stream_diagnostic.context_err ? (
                                   <DetailField mono wide label="context" value={selected.stream_diagnostic.context_err} />
                                 ) : null}

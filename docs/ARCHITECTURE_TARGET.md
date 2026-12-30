@@ -6,7 +6,7 @@ status: current
 read-when: 需要在本轮审计结论之上做结构性改动（协议解析合并、安全策略入口、调度扩展）时
 summary: 现状分层核对 + 目标边界与请求生命周期；不替代 ARCHITECTURE_SUMMARY.md，也不复制本地详细契约。
 related: [docs/ARCHITECTURE_SUMMARY.md, docs/audit-report.md, docs/refactoring-plan.md, docs/CONTRACT.md]
-last-updated: 2026-12-23
+last-updated: 2026-12-29
 ---
 
 # 架构核对与目标边界
@@ -35,7 +35,7 @@ cmd/server
 
 - 依赖方向与 `docs/ARCHITECTURE_SUMMARY.md` 一致，未发现反向依赖；`accounts` 不 import `runtime` / `executor`；`gateway` / `console` / `server` 不 import `store` / `runtime.Manager`。
 - `executor.Prepare` 不接收 `*http.Request`，也不 import `store`；gateway/console 不 import `internal/api`（该包仍是 test-only 门面）。
-- 唯一存在的嵌套锁序是 `runtime.Manager.mu → executor.Pool.mu`（`manager_recovery.go`），反方向不存在；`Pool` 的 observer 在释放锁之后回调，这条隐式契约**没有文档化**（见 §4.3）。
+- `Manager.mu` 与 `Pool.mu` 当前没有嵌套持有。`manager_recovery.go` 先在 Manager 锁下检查 generation，再释放该锁后更新状态机或 Pool；Pool observer 也在释放 Pool 锁后回调。`Pool.ForEach` 回调期间持有 Pool 锁，因此不得回调 Manager（见 §4.2）。
 - 数据面（`gateway` → `executor` → provider）与管理面（`console` → `control` → `store`）在代码上分开，共享同一个 SQLite 文件；store 使用一个写连接和四个 `query_only=1` 只读连接（R19）。
 
 ### 1.2 请求生命周期（以 `/v1/chat/completions` 流式为例）
@@ -131,19 +131,15 @@ cmd/server
 
 ## 4. 已知结构性问题（记录，不在本轮改动）
 
-### 4.1 `Pool` 与 `Manager` 的锁耦合
+### 4.1 `Pool` 热路径的多次入锁
 
-`Manager.mu` 在 `manager_process.go:114` 处跨越 `store.Get` 调用持有；这是管理员路径，不影响数据面，但一旦 `store` 变慢就会阻塞 `watchAccount` 退出与 liveness 探测。
+单次非流式成功请求会多次获取 `p.mu`。`PickRoute` 仍需扫描候选账号，`ByID`、`Acquire`、`Release` 和 `MarkOK` 使用账号 ID 索引。2026-12-29 的优化减少了候选目录与授权检查的重复工作。释放槽位时，账号从满载恢复到有空位才通知等待请求。通知 channel 在获取快照时创建。
 
-### 4.2 `Pool` 热路径的多次入锁
+### 4.2 `Pool.ForEach` 回调边界
 
-单次非流式成功请求要进 `p.mu` 6–8 次（`ByID` / `PickRoute` / `RetryAfter` / `Acquire` / `Release` / `MarkOK` / `ObserveAdaptiveLatency`），每次都是 O(accounts) 扫描。账号数量少时无感，但这是“账号数一多就退化”的形状。
+`Pool.ForEach` 在持有 Pool 锁时调用回调。回调不得调用 Manager 或其他会回调 Pool 的路径，否则可能形成锁等待。Pool observer 在解锁后调用，不受这条回调契约影响。
 
-### 4.3 未文档化的隐式契约
-
-`Pool.ForEach` 的回调里不得回调 `Manager`（observer 在解锁后触发）。这条契约是 `executor` 与 `runtime` 之间唯一的隐式耦合点，应写进包文档。
-
-### 4.4 五份 `writeErr` 契约
+### 4.3 五份 `writeErr` 契约
 
 `gateway/http.go`（带分类头）、`console/http.go`、`server/http.go`、`update/coordinator.go`、`updater/service.go` 各有一份 JSON 错误写出，头策略不同。收敛时要注意 `X-CLI2API-Error-Source` 的语义（gateway 发起 vs 上游返回）。
 

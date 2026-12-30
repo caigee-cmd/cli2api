@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { ChatCircleDots } from '@phosphor-icons/react'
+import { ChatCircleDots } from '@phosphor-icons/react/dist/csr/ChatCircleDots'
 import { EmptyPanel } from '@/components/ui/EmptyPanel'
 import { useI18n } from '@/hooks/useI18n'
 import { ChatMessageView } from './ChatMessage'

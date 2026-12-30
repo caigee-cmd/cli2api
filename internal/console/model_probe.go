@@ -62,9 +62,8 @@ func (h *Handler) HandleModelProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	models := trimSpaceSlice(input.Models)
 	if len(models) == 0 {
-		// Cache-only enumeration: probing must never start a catalog fetch or
-		// background refresh. Merge view is the persisted/restored snapshot, so
-		// it is the stable source of model IDs for a diagnostic batch.
+		// Enumerate the current local catalog without scheduling upstream
+		// catalog work.
 		catalog := h.peekDisplayModels("", appsvc.CatalogModeMerge)
 		for _, entry := range catalog {
 			if id, ok := entry["id"].(string); ok && strings.TrimSpace(id) != "" {

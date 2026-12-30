@@ -99,9 +99,10 @@ const (
 	// modelUnavailableCode means this account's product configuration does not
 	// contain the requested model. It is model-scoped availability, not a bad
 	// client request, so another member of an aggregation may still serve it.
-	modelUnavailableCode   = 11102
-	sensitiveContentCodeCN = 12001
-	sensitiveContentCodeEN = 12002
+	modelUnavailableCode    = 11102
+	modelProviderOutageCode = 11134
+	sensitiveContentCodeCN  = 12001
+	sensitiveContentCodeEN  = 12002
 
 	// rateLimitCode marks a usage limit whose response carries the absolute
 	// reset timestamp. Cooling down for the generic rate-limit fallback would

@@ -177,6 +177,8 @@ type ResolvedChat struct {
 	// ReasoningLevel is the clamped reasoning level actually sent upstream,
 	// empty when the provider did not include one in the payload.
 	ReasoningLevel string
+	// OutputTokenLimit is provided by adapters that report their wire limit.
+	OutputTokenLimit *OutputTokenLimit
 }
 
 // ProviderChat executes chat for one account. Stream implementations return

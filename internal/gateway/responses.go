@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
+	"github.com/caigee-cmd/cli2api/internal/core/stream"
 	"github.com/caigee-cmd/cli2api/internal/executor"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
@@ -34,24 +34,9 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	maxBody := h.maxInflatedBodyBytes()
 	bodyReader := decodeRequestBody(w, r, h.maxRequestBodyBytes(), maxBody)
 	defer bodyReader.Close()
-	if bodyReader.err != nil {
-		writeRequestBodyError(w, bodyReader.err)
-		return
-	}
-	body, err := io.ReadAll(io.LimitReader(bodyReader, maxBody+1))
-	if err == nil {
-		err = chargeRequestAnalysisBytes(r.Context(), int64(len(body)))
-	}
+	body, err := bodyReader.readForParsing(r.Context(), maxBody)
 	if err != nil {
-		if isRequestBodyTooLarge(err) {
-			writeRequestBodyError(w, err)
-			return
-		}
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
-		return
-	}
-	if int64(len(body)) > maxBody {
-		writeErr(w, http.StatusRequestEntityTooLarge, "invalid_request", "request body too large")
+		writeRequestBodyError(w, err)
 		return
 	}
 	fields, mediaErr := inspectCompatibilityMedia(body, "responses")
@@ -257,8 +242,13 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 		}
 		markCommitted()
 	}
-	capture := newResponseStateCaptureWriter(w)
-	writer := compatibilityStreamWriter(capture)
+	var capture *responseStateCaptureWriter
+	var destination http.ResponseWriter = w
+	if stateCtx != nil && stateCtx.Store != nil {
+		capture = newResponseStateCaptureWriter(w)
+		destination = capture
+	}
+	writer := compatibilityStreamWriter(destination)
 	var stats StreamRelayStats
 	var relayErr error
 	if upstream.NativeResponses {
@@ -280,7 +270,7 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 			diagnosticErr = errors.Join(relayErr, writeErr)
 		}
 	}
-	h.recordStreamDiagnostic(execution.RequestID, upstream.Response, execution.Started, stats, diagnosticErr, r.Context().Err())
+	h.recordStreamDiagnostic(execution.RequestID, upstream, execution.Started, stats, diagnosticErr, r.Context().Err())
 	ttfb := streamTTFB(execution.Started, upstream.TTFBMs, stats)
 	logErr := relayErr
 	switch status {
@@ -289,19 +279,15 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 	case accounts.RequestStatusOK:
 		logErr = nil
 	}
-	if relayErr == nil && stateCtx != nil && stateCtx.Store != nil {
-		responseID, outputItems, ok := capture.Result()
-		if !ok {
-			log.Printf("streaming response state capture overflow; refusing partial state save")
+	if relayErr == nil && capture != nil {
+		responseID, outputItems, captureErr := capture.Result()
+		if captureErr == nil {
+			captureErr = h.saveResponsesState(execution.Context, stateCtx, responseID, outputItems)
+		}
+		if captureErr != nil {
+			log.Printf("save streaming response state: %v", captureErr)
 			status = accounts.RequestStatusError
-			logErr = &chatHTTPError{Status: http.StatusRequestEntityTooLarge, Code: "response_state_too_large", Message: "response state capture overflow"}
-		} else {
-			responseID = firstNonEmpty(responseID, "resp_"+execution.RequestID)
-			if saveErr := h.saveResponsesState(execution.Context, stateCtx, responseID, outputItems); saveErr != nil {
-				log.Printf("save streaming response state: %v", saveErr)
-				status = accounts.RequestStatusError
-				logErr = saveErr
-			}
+			logErr = captureErr
 		}
 	}
 	h.finishCompatibility(execution, upstream.AccountID, upstream.Provider, upstream.Routing, status, ttfb, &stats, logErr, upstream.AttemptCount, upstream.ReasoningLevel)
@@ -313,7 +299,8 @@ func (h *Handler) handleResponsesStream(w http.ResponseWriter, r *http.Request, 
 }
 
 func restoreNativeResponseJSON(raw json.RawMessage, names map[string]translate.ResponseToolName) []byte {
-	if len(names) == 0 {
+	needsTextCleanup := mightContainTextMarkup(string(raw))
+	if len(names) == 0 && !needsTextCleanup {
 		return raw
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -322,7 +309,12 @@ func restoreNativeResponseJSON(raw json.RawMessage, names map[string]translate.R
 	if decoder.Decode(&value) != nil {
 		return raw
 	}
-	if !translate.RestoreResponseToolNames(value, names) {
+	changed := translate.RestoreResponseToolNames(value, names)
+	if needsTextCleanup {
+		response, _ := value.(map[string]any)
+		changed = cleanResponsesOutput(response) || changed
+	}
+	if !changed {
 		return raw
 	}
 	encoded, err := json.Marshal(value)
@@ -339,38 +331,32 @@ type responsesTerminal struct {
 }
 
 func responsesTerminalForFinishReason(finishReason string) responsesTerminal {
+	reason := incompleteFinishReason(finishReason)
+	if reason == "" {
+		return responsesTerminal{status: "completed", event: "response.completed"}
+	}
+	return responsesTerminal{
+		status:            "incomplete",
+		event:             "response.incomplete",
+		incompleteDetails: map[string]any{"reason": reason},
+	}
+}
+
+func incompleteFinishReason(finishReason string) string {
 	switch strings.ToLower(strings.TrimSpace(finishReason)) {
 	case "length", "max_tokens", "max_output_tokens":
-		return responsesTerminal{
-			status: "incomplete",
-			event:  "response.incomplete",
-			incompleteDetails: map[string]any{
-				"reason": "max_output_tokens",
-			},
-		}
+		return "max_output_tokens"
 	case "refusal", "content_filter":
-		return responsesTerminal{
-			status: "incomplete",
-			event:  "response.incomplete",
-			incompleteDetails: map[string]any{
-				"reason": "content_filter",
-			},
-		}
+		return "content_filter"
 	case "model_context_window_exceeded", "context_window_exceeded":
-		return responsesTerminal{
-			status: "incomplete",
-			event:  "response.incomplete",
-			incompleteDetails: map[string]any{
-				"reason": "model_context_window_exceeded",
-			},
-		}
+		return "model_context_window_exceeded"
 	default:
-		return responsesTerminal{status: "completed", event: "response.completed"}
+		return ""
 	}
 }
 
 func responsesRequestStatus(finishReason string) string {
-	if responsesTerminalForFinishReason(finishReason).status == "incomplete" {
+	if incompleteFinishReason(finishReason) != "" {
 		return accounts.RequestStatusIncomplete
 	}
 	return accounts.RequestStatusOK
@@ -396,8 +382,9 @@ func responsesResponse(
 }
 
 func responsesOutputItems(requestID, content, reasoning string, toolCalls []proxyToolCall) []any {
+	content = stream.StripEmptyThinkingPrefix(content)
 	items := make([]any, 0, 2+len(toolCalls))
-	if reasoning != "" {
+	if strings.TrimSpace(reasoning) != "" {
 		items = append(items, map[string]any{"id": "rs_" + requestID, "type": "reasoning", "status": "completed", "summary": []any{map[string]any{"type": "summary_text", "text": reasoning}}})
 	}
 	if content != "" || len(toolCalls) == 0 {

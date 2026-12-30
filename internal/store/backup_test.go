@@ -150,6 +150,7 @@ func TestPublishedMigrationsKeepOrderedFilenameAndSQLDigest(t *testing.T) {
 		{"049_secret_migration_backup.sql", "0dd4c14704e12a422fa916e83912627881ed25fe0787f69cec195368fb7909a2"},
 		{"050_quota_facts.sql", "e9de61180ceae7f5da5258d9cd75758cee1dbe422360eeb3e91ee9c0ac0a9c95"},
 		{"051_usage_provenance_checkin_contract.sql", "de0c2d3d91d9040a4980523da89e7efd0aca445a8802d2d8bba91571dd72cafc"},
+		{"052_stream_output_diagnostics.sql", "32574ef382407336b5e515086a6f6f68dc4029d3328bf780df2f898a3bbc2cfa"},
 	}
 	if len(sqliteMigrations) != len(want) {
 		t.Fatalf("migration count = %d, want %d", len(sqliteMigrations), len(want))
@@ -244,6 +245,51 @@ func TestPruneSQLiteBackupsRemovesDeployCutoverResidue(t *testing.T) {
 	}
 	if got[dropName] || got["qoder.db.pre-old.db-wal"] || got[keepName+"-wal"] || got[keepName+"-shm"] {
 		t.Fatalf("deploy residue still present (%v)", got)
+	}
+}
+
+func TestStreamOutputDiagnosticsMigrationPreservesExistingRows(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "stream-diagnostics.db")
+	db, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatal(err)
+	}
+	previous := &Store{db: db, path: path}
+	for _, migration := range sqliteMigrations {
+		if migration.filename == "052_stream_output_diagnostics.sql" {
+			break
+		}
+		if err := previous.applyMigration(ctx, migration); err != nil {
+			t.Fatalf("apply %s: %v", migration.filename, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO request_logs (id, created_at, status) VALUES ('old', '2026-01-01T00:00:00Z', 'ok')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO request_stream_diagnostics (request_id, created_at, saw_done) VALUES ('old', '2026-01-01T00:00:00Z', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	entry, err := s.GetRequestLog(ctx, "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := entry.StreamDiagnostic
+	if d == nil || !d.SawDone || d.FinishReason != "" ||
+		d.RequestedMaxOutputTokens != nil || d.CatalogMaxOutputTokens != nil || d.SentMaxOutputTokens != nil {
+		t.Fatalf("legacy diagnostic after migration: %+v", d)
 	}
 }
 

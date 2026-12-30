@@ -235,7 +235,7 @@ type Manager struct {
 	catalogLogs          map[string]catalogLogState
 	catalogFailures      map[string]int
 	catalogInflight      map[string]*catalogAttempt
-	catalogEnsureRunning bool
+	catalogEnsureRunning atomic.Bool
 	catalogClock         func() time.Time
 }
 

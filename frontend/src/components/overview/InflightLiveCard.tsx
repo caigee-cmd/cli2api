@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Card } from '@heroui/react'
-import { CaretRight } from '@phosphor-icons/react'
+import { CaretRight } from '@phosphor-icons/react/dist/csr/CaretRight'
 import { liveQueueKey, type LiveSnapshot, type LiveSticky } from '@/api/live'
 import {
   applyLiveProjection,
@@ -14,7 +14,7 @@ import {
 import { AgentQueue, type AgentQueueLabels } from '@/components/overview/AgentQueue'
 import { useInflightQueueModel } from '@/components/overview/projectInflightQueue'
 import { CompactSwitch } from '@/components/ui/CompactSwitch'
-import { prefersReducedMotion } from '@/lib/motion'
+import { prefersReducedMotion } from '@/lib/motionPreferences'
 
 const MOCK_DEMO_STORAGE_KEY = 'cli2api_inflight_mock_demo'
 

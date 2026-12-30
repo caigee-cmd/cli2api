@@ -14,16 +14,10 @@ func (a *App) fetchDisplayModels(refresh bool, accountID string, mode control.Ca
 	return a.Control.Catalog.Get(refresh, accountID, mode)
 }
 
-// peekDisplayModels is memo-only. It never starts an L0 refresh.
+// peekDisplayModels reads the local catalog without refreshing upstream.
 func (a *App) peekDisplayModels(accountID string, mode control.CatalogMode) []map[string]any {
 	if a == nil || a.Control == nil || a.Control.Catalog == nil {
 		return nil
 	}
-	if models := a.Control.Catalog.Peek(accountID, mode); len(models) > 0 {
-		return models
-	}
-	if mode == control.CatalogModeExpand {
-		return a.Control.Catalog.Peek("", control.CatalogModeMerge)
-	}
-	return nil
+	return a.Control.Catalog.Peek(accountID, mode)
 }

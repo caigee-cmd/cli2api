@@ -80,6 +80,40 @@ func TestAggregationKeyModelsUsesConfiguredSetWithoutFullCatalog(t *testing.T) {
 	}
 }
 
+func TestAggregationCapabilitiesRequireCatalogCoverageOfGrantedMembers(t *testing.T) {
+	models := []map[string]any{{
+		"id": "visible", "provider": "workbuddy", "region": "cn",
+		"catalog_context_length": 200000, "max_output_tokens": 4096,
+		"supports_images": true, "reasoning_options": []string{"high"},
+	}}
+	list := aggregationCatalogLister{{
+		ID: "logical", Name: "Logical", Enabled: true,
+		Members: []accounts.AggregationMember{
+			{Provider: "workbuddy", Model: "visible"},
+			{Provider: "workbuddy", Region: "global", Model: "pending"},
+		},
+	}}
+	for _, got := range [][]map[string]any{
+		MergeAggregationModels(context.Background(), list, models),
+		AggregationKeyModels(context.Background(), list, models, nil),
+	} {
+		entry := aggregationTestEntry(got, "logical")
+		if entry == nil {
+			t.Fatal("partial catalog hid the logical model")
+		}
+		if entry["max_output_tokens"] != nil || entry["catalog_context_length"] != nil ||
+			entry["supports_images"] != false || entry["reasoning_options"] != nil {
+			t.Fatalf("partial catalog advertised capabilities for the whole group: %#v", entry)
+		}
+	}
+
+	got := AggregationKeyModels(context.Background(), list, models, []string{"workbuddy:cn"})
+	entry := aggregationTestEntry(got, "logical")
+	if entry == nil || entry["max_output_tokens"] != 4096 || entry["supports_images"] != true {
+		t.Fatalf("CN grant did not resolve the region-wide member independently: %#v", got)
+	}
+}
+
 func TestAggregationKeyModelsFiltersDocumentMembersByProviderGrant(t *testing.T) {
 	list := aggregationCatalogLister{{
 		ID: "logical-document", Name: "Logical document", Enabled: true,

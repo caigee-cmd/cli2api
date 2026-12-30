@@ -283,6 +283,47 @@ func TestPoolStateChangedBroadcastsOnSlotRelease(t *testing.T) {
 	default:
 		t.Fatal("Release did not wake a waiter")
 	}
+	available := p.StateChanged()
+	if !p.Acquire("a") {
+		t.Fatal("acquire after release should succeed")
+	}
+	p.Release("a")
+	select {
+	case <-available:
+	default:
+		t.Fatal("the next capacity change did not wake a new waiter")
+	}
+}
+
+func TestPoolReleaseNotifiesOnlyWhenCapacityReturns(t *testing.T) {
+	p := NewPool(nil, nil)
+	p.Upsert(Item{ID: "a", MaxInFlight: 3})
+	for range 3 {
+		if !p.Acquire("a") {
+			t.Fatal("acquire before limit reduction should succeed")
+		}
+	}
+	p.Upsert(Item{ID: "a", MaxInFlight: 2})
+	changed := p.StateChanged()
+	p.Release("a")
+	select {
+	case <-changed:
+		t.Fatal("account is still at its limit")
+	default:
+	}
+	p.Release("a")
+	select {
+	case <-changed:
+	default:
+		t.Fatal("account has room for another request")
+	}
+	changed = p.StateChanged()
+	p.Release("a")
+	select {
+	case <-changed:
+		t.Fatal("account already had capacity before release")
+	default:
+	}
 }
 
 func TestWeightedRotationIsProportional(t *testing.T) {

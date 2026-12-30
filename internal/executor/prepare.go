@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
@@ -471,8 +472,16 @@ func latestUserText(req translate.ChatRequest) string {
 // already-namespaced id ("command/deepseek/…"). The list is the registry's,
 // not a second copy: PrefixModelEntries publishes "<id>/<model>" for every
 // registered family, and a missing entry makes that id fail closed.
+var (
+	providerPrefixesOnce sync.Once
+	providerPrefixList   []string
+)
+
 func providerPrefixes() []string {
-	return providers.RoutePrefixes()
+	providerPrefixesOnce.Do(func() {
+		providerPrefixList = providers.RoutePrefixes()
+	})
+	return providerPrefixList
 }
 
 // regionDashSuffixes are the region qualifiers that may be appended to a

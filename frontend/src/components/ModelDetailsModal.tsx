@@ -1,5 +1,5 @@
 import { Chip, Modal } from '@heroui/react'
-import { X } from '@phosphor-icons/react'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 import type { ReactNode } from 'react'
 import type { ModelInfo } from '@/api/types'
 import { formatTokens, modelIsFree } from '@/lib/format'

@@ -203,20 +203,9 @@ func (h *Handler) ReadEmbeddingsRequest(w http.ResponseWriter, r *http.Request) 
 	}
 	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()
-	if body.err != nil {
-		writeRequestBodyError(w, body.err)
-		return EmbeddingsRequest{}, nil, false
-	}
-	raw, err := readConversationBody(body, h.maxInflatedBodyBytes())
-	if err == nil {
-		err = chargeRequestAnalysisBytes(r.Context(), int64(len(raw)))
-	}
+	raw, err := body.readForParsing(r.Context(), h.maxInflatedBodyBytes())
 	if err != nil {
-		if isRequestBodyTooLarge(err) {
-			writeRequestBodyError(w, err)
-		} else {
-			writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
-		}
+		writeRequestBodyError(w, err)
 		return EmbeddingsRequest{}, nil, false
 	}
 	req, err := ParseEmbeddingsRequest(raw)

@@ -1,5 +1,5 @@
 import { Button, Modal } from '@heroui/react'
-import { X } from '@phosphor-icons/react'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 import type { AccountBundle } from '@/api/overview'
 
 type Props = {

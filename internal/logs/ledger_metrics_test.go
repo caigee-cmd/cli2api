@@ -87,7 +87,7 @@ func TestRequestLedgerMetrics(t *testing.T) {
 	// A stale-open row left by a crashed worker must be terminalized by the
 	// recurring reconcile path rather than lingering in the ledger.
 	staleID := "ledger_stale_open"
-	old := time.Now().UTC().Add(-staleRequestThreshold - time.Hour)
+	old := time.Now().UTC().Add(-StaleRequestThreshold - time.Hour)
 	if err := store.StartRequest(ctx, accounts.RequestLog{
 		ID:             staleID,
 		CreatedAt:      old,

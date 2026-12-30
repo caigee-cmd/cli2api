@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -105,5 +106,93 @@ func TestReadPoolServesRequestLogViewsDuringWriterTransaction(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("read pool was blocked by the open writer transaction")
+	}
+}
+
+func TestRequestLogViewsUseOneReadSnapshot(t *testing.T) {
+	ctx := t.Context()
+	s, err := OpenStore(filepath.Join(t.TempDir(), "read-snapshot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	const id = "snapshot-request"
+	const attemptID = "snapshot-attempt"
+	now := time.Now().UTC()
+	if err := s.InsertRequestLog(ctx, accounts.RequestLog{ID: id, CreatedAt: now, Status: accounts.RequestStatusError, ErrorMessage: "0"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertRequestAttempt(ctx, accounts.RequestAttempt{ID: attemptID, RequestID: id, StartedAt: now, Status: accounts.AttemptStatusError, ErrorMessage: "0"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertRequestStreamDiagnostic(ctx, accounts.RequestStreamDiagnostic{RequestID: id, CreatedAt: now, RelayError: "0"}); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(marker string) error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		for _, statement := range []string{
+			"UPDATE request_logs SET error_message = ? WHERE id = ?",
+			"UPDATE request_attempts SET error_message = ? WHERE request_id = ?",
+			"UPDATE request_stream_diagnostics SET relay_error = ? WHERE request_id = ?",
+		} {
+			if _, err := tx.ExecContext(ctx, statement, marker, id); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE request_logs SET status = CASE status WHEN 'ok' THEN 'error' ELSE 'ok' END WHERE id = ?`, id); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	stop := make(chan struct{})
+	writerDone := make(chan error, 1)
+	go func() {
+		for tick := 1; ; tick++ {
+			select {
+			case <-stop:
+				writerDone <- nil
+				return
+			default:
+			}
+			if err := write(strconv.Itoa(tick)); err != nil {
+				writerDone <- err
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		if err := <-writerDone; err != nil {
+			t.Errorf("update snapshot fixture: %v", err)
+		}
+	}()
+
+	for range 100 {
+		detail, err := s.GetRequestLog(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(detail.Attempts) != 1 || detail.StreamDiagnostic == nil {
+			t.Fatalf("missing detail rows: %+v", detail)
+		}
+		if detail.StreamDiagnostic.FinishedAt != nil {
+			t.Fatalf("unset diagnostic end time became %v", detail.StreamDiagnostic.FinishedAt)
+		}
+		if detail.ErrorMessage != detail.Attempts[0].ErrorMessage || detail.ErrorMessage != detail.StreamDiagnostic.RelayError {
+			t.Fatalf("detail mixed snapshots: request=%q attempt=%q stream=%q", detail.ErrorMessage, detail.Attempts[0].ErrorMessage, detail.StreamDiagnostic.RelayError)
+		}
+		page, err := s.ListRequestLogs(ctx, accounts.RequestLogFilter{Status: accounts.RequestStatusOK})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != len(page.Items) {
+			t.Fatalf("list mixed snapshots: total=%d rows=%d", page.Total, len(page.Items))
+		}
 	}
 }

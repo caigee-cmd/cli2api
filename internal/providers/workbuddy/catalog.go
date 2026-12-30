@@ -1,12 +1,15 @@
 package workbuddy
 
 import (
+	"context"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/providers"
+	"github.com/caigee-cmd/cli2api/internal/versionfeed"
 )
 
 type catalogReasoning struct {
@@ -178,33 +181,129 @@ func containsLevel(options []string, level string) bool {
 	return false
 }
 
-func (c *Client) rememberCatalog(models []providers.ModelInfo) {
+const catalogTTL = 30 * time.Minute
+
+type accountCatalog struct {
+	started time.Time
+	uid     string
+	domain  string
+	models  map[string]providers.ModelInfo
+}
+
+type catalogCallKey struct {
+	accountID string
+	uid       string
+	domain    string
+	version   string
+}
+
+type catalogCall struct {
+	done   chan struct{}
+	models []providers.ModelInfo
+	err    error
+}
+
+func (c *Client) refreshCatalog(ctx context.Context, accountID string, credential Credential, started time.Time, reuseFresh bool) ([]providers.ModelInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	channel := catalogVersionChannel(credential.IsGlobal())
+	key := catalogCallKey{
+		accountID: accountID, uid: credential.UID, domain: credential.Domain,
+		version: versionfeed.Get(channel),
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.catalog = make(map[string]providers.ModelInfo, len(models)*2)
+	call := c.catalogCalls[key]
+	if call == nil {
+		if reuseFresh && c.catalogs[accountID].isFresh(credential) {
+			c.mu.Unlock()
+			return nil, nil
+		}
+		call = &catalogCall{done: make(chan struct{})}
+		if c.catalogCalls == nil {
+			c.catalogCalls = make(map[catalogCallKey]*catalogCall)
+		}
+		c.catalogCalls[key] = call
+		// One canceled waiter must not interrupt another request's catalog
+		// lookup. The budget allows both the current and fallback CLI version.
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*catalogTimeout)
+		go func() {
+			defer cancel()
+			call.models, call.err = c.fetchModels(fetchCtx, accountID, credential, channel, key.version)
+			if call.err == nil {
+				c.rememberCatalog(accountID, credential, started, call.models)
+			}
+			c.mu.Lock()
+			delete(c.catalogCalls, key)
+			close(call.done)
+			c.mu.Unlock()
+		}()
+	}
+	c.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-call.done:
+		return call.models, call.err
+	}
+}
+
+func (c *Client) rememberCatalog(accountID string, credential Credential, started time.Time, models []providers.ModelInfo) {
+	index := make(map[string]providers.ModelInfo, len(models)*2)
 	for _, model := range models {
 		for _, key := range []string{model.NativeModel, model.PublicModel} {
 			if strings.TrimSpace(key) == "" {
 				continue
 			}
-			c.catalog[key] = model
-			c.catalog[strings.ToLower(key)] = model
+			index[key] = model
+			index[strings.ToLower(key)] = model
 		}
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.catalogs == nil {
+		c.catalogs = make(map[string]accountCatalog)
+	}
+	if c.catalogs[accountID].started.After(started) {
+		return
+	}
+	cutoff := time.Now().Add(-catalogTTL)
+	for id, catalog := range c.catalogs {
+		if catalog.started.Before(cutoff) {
+			delete(c.catalogs, id)
+		}
+	}
+	c.catalogs[accountID] = accountCatalog{started: started, uid: credential.UID, domain: credential.Domain, models: index}
 }
 
-func (c *Client) capsFor(model string) providers.ModelCapabilities {
-	model = strings.TrimSpace(model)
+func (catalog accountCatalog) isFresh(credential Credential) bool {
+	return catalog.uid == credential.UID && catalog.domain == credential.Domain && time.Since(catalog.started) < catalogTTL
+}
+
+func (c *Client) freshCatalog(accountID string, credential Credential) map[string]providers.ModelInfo {
 	c.mu.Lock()
-	info, ok := c.catalog[model]
-	if !ok {
-		// Public model IDs may arrive underscored or mixed-case; the console
-		// canonical form (lowercase, _ folded to -) is the stable join key.
-		info, ok = c.catalog[accounts.CanonicalModelID(model)]
-	}
+	catalog := c.catalogs[accountID]
 	c.mu.Unlock()
-	if ok {
-		return info.Capabilities
+	if catalog.isFresh(credential) {
+		return catalog.models
 	}
-	return providers.ModelCapabilities{}
+	return nil
+}
+
+func (c *Client) chatModel(ctx context.Context, accountID string, credential Credential, model string) providers.ModelInfo {
+	catalog := c.freshCatalog(accountID, credential)
+	if catalog == nil && accountID != "" {
+		_, _ = c.refreshCatalog(ctx, accountID, credential, time.Now(), true)
+		catalog = c.freshCatalog(accountID, credential)
+	}
+	// The published index is immutable, so the lookup stays outside the lock.
+	key := strings.TrimSpace(model)
+	info, ok := catalog[key]
+	if !ok {
+		info = catalog[accounts.CanonicalModelID(key)]
+	}
+	if strings.TrimSpace(info.NativeModel) == "" {
+		info.NativeModel = model
+	}
+	return info
 }

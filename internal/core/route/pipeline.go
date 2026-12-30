@@ -78,7 +78,7 @@ func CollectPipeline(id, document string, catalog map[string]accounts.Aggregatio
 // labels maps ClassifierTarget.Key to the label a classifier returned. An
 // empty label falls through to keywords and then the fallback path.
 // allowedGrants is the caller's API key grant list (nil/empty = no filter).
-// Region-scoped entries are honored per member/seat via GrantsAllowed.
+// Region-scoped grants constrain pinned members and candidate accounts.
 func CompilePipeline(agg accounts.Aggregation, catalog map[string]accounts.Aggregation, text string, labels map[string]string, allowedGrants []string) (accounts.Aggregation, []accounts.RouteSeat, string, error) {
 	if strings.TrimSpace(agg.Document) == "" {
 		return agg, nil, "", nil
@@ -563,7 +563,7 @@ func filterMembers(members []accounts.AggregationMember, allowedGrants []string)
 	}
 	out := make([]accounts.AggregationMember, 0, len(members))
 	for _, member := range members {
-		if memberGrantAllowed(member.Provider, member.Region, allowedGrants) {
+		if accounts.AggregationMemberAllowed(member.Provider, member.Region, allowedGrants) {
 			out = append(out, member)
 		}
 	}
@@ -578,7 +578,7 @@ func filterSeats(seats []accounts.RouteSeat, allowedGrants []string) []accounts.
 	for _, seat := range seats {
 		switch seat.Kind {
 		case "member":
-			if memberGrantAllowed(seat.Member.Provider, seat.Member.Region, allowedGrants) {
+			if accounts.AggregationMemberAllowed(seat.Member.Provider, seat.Member.Region, allowedGrants) {
 				out = append(out, seat)
 			}
 		case "group":
@@ -590,18 +590,6 @@ func filterSeats(seats []accounts.RouteSeat, allowedGrants []string) []accounts.
 		}
 	}
 	return out
-}
-
-// memberGrantAllowed accepts both a stored provider family and its raw
-// spelling, and honors region-scoped API key grants. An empty provider never
-// inherits accounts.NormalizeProviderFamily's qoder default: an unnamed member
-// must not become an allowed qoder route.
-func memberGrantAllowed(provider, region string, allowedGrants []string) bool {
-	raw := strings.ToLower(strings.TrimSpace(provider))
-	if raw == "" {
-		return false
-	}
-	return accounts.GrantsAllowed(raw, region, allowedGrants)
 }
 
 func hasGroup(seats []accounts.RouteSeat) bool {

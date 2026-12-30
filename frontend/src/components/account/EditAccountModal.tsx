@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Alert, Button, Chip, Form, Input, Modal, NumberField } from '@heroui/react'
-import { X } from '@phosphor-icons/react'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 import { fetchUsageQuery, saveUsageQuery } from '@/api/overview'
 import { ProviderMark } from '@/components/ProviderMark'
 import { UsageQueryFields } from '@/components/account/UsageQueryFields'

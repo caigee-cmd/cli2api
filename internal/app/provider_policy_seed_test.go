@@ -9,6 +9,7 @@ import (
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/app"
 	"github.com/caigee-cmd/cli2api/internal/config"
+	applogs "github.com/caigee-cmd/cli2api/internal/logs"
 	sqlstore "github.com/caigee-cmd/cli2api/internal/store"
 )
 
@@ -97,7 +98,7 @@ func TestAppStartupReconcilesAbandonedRequestLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	started := time.Now().UTC().Add(-time.Hour)
+	started := time.Now().UTC().Add(-applogs.StaleRequestThreshold - time.Minute)
 	if err := store.InsertRequestLog(ctx, accounts.RequestLog{
 		ID: "req_abandoned", CreatedAt: started, Stream: true,
 		Status: accounts.RequestStatusStreaming, RequestedModel: "deepseek-v4.1-flash",
@@ -121,5 +122,37 @@ func TestAppStartupReconcilesAbandonedRequestLogs(t *testing.T) {
 		row.ErrorCode != accounts.RequestErrorCodeGatewayRestart ||
 		row.FinishedAt == nil {
 		t.Fatalf("abandoned row not reconciled on startup: %+v", row)
+	}
+}
+
+func TestAppStartupPreservesRecentRequestFromDrainingProcess(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	store, err := sqlstore.OpenStore(filepath.Join(dataDir, "qoder.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now().UTC()
+	const requestID = "req_still_draining"
+	if err := store.InsertRequestLog(ctx, accounts.RequestLog{
+		ID: requestID, CreatedAt: started, Stream: true,
+		Status: accounts.RequestStatusStreaming, RequestedModel: "deepseek-v4.1-flash",
+	}); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	app := app.New(config.Config{ProxyAPIKey: "key", QoderHome: t.TempDir(), DataDir: dataDir, RuntimeDir: t.TempDir()})
+	defer app.Close()
+
+	row, err := app.Recorder.Store().GetRequestLog(ctx, requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Status != accounts.RequestStatusStreaming || row.FinishedAt != nil || row.ErrorCode != "" {
+		t.Fatalf("recent request was changed by the new process: %+v", row)
 	}
 }

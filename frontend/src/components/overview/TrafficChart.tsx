@@ -39,6 +39,8 @@ export type TrafficMetric = 'requests' | 'tokens' | 'latency'
 type ChartRow = RequestStatsPoint & {
   okCount: number
   errorCount: number
+  incompleteCount: number
+  canceledCount: number
   inputTokens: number
   outputTokens: number
   cacheTokens: number
@@ -51,11 +53,12 @@ type SeriesSpec = { key: keyof ChartRow; label: string; color: string; area?: bo
 /** Derives the plotted fields for every metric from one stats point. */
 function toChartRow(point: RequestStatsPoint): ChartRow {
   const okCount = Math.max(0, point.ok ?? (point.requests - point.error))
-  const errorCount = Math.min(Math.max(0, point.requests - okCount), Math.max(0, point.requests))
   return {
     ...point,
     okCount,
-    errorCount,
+    errorCount: point.error,
+    incompleteCount: point.incomplete ?? 0,
+    canceledCount: point.canceled ?? 0,
     inputTokens: point.prompt_tokens ?? 0,
     outputTokens: point.completion_tokens ?? 0,
     cacheTokens: point.cache_read_tokens ?? 0,
@@ -112,6 +115,8 @@ export const TrafficChart = memo(function TrafficChart({
   emptyLabel,
   okLabel,
   errorLabel,
+  incompleteLabel,
+  canceledLabel,
   onSelectRange,
   selectHint,
   labels,
@@ -122,6 +127,8 @@ export const TrafficChart = memo(function TrafficChart({
   emptyLabel: string
   okLabel: string
   errorLabel: string
+  incompleteLabel: string
+  canceledLabel: string
   /** Labels for the metric switch and its series. */
   labels?: {
     requests: string
@@ -146,14 +153,6 @@ export const TrafficChart = memo(function TrafficChart({
   // Draw the lines in once per mount; background refreshes must not replay it.
   const playedRef = useRef(false)
   const rootRef = useRef<HTMLDivElement>(null)
-  // 修复：成功/失败折线必须各自取自己的计数。
-  // 之前红色折线/面积用的是 requests（总请求数），与成功线在几乎无报错时重合，
-  // 看起来就像"成功和失败数据一模一样"。这里显式派生两个序列：
-  // - okCount: 成功数（后端 ok 字段；缺省时用 requests - error 兜底）
-  // - errorCount: 未成功数 = requests - okCount（含 error/incomplete/canceled）。
-  //   不能只用后端 error 字段：canceled（客户端断开）等状态会被顶掉，
-  //   导致 tooltip 出现 total 37 / 成功 1 / 失败 0、红线却贴底的缺口。
-  //   与概览卡片"成功率 = ok/total"的口径保持一致，红线垫平剩余部分。
   const data = useMemo<ChartRow[]>(() => series.map(toChartRow), [series])
   const first = data[0]
   const last = data[data.length - 1]
@@ -177,6 +176,8 @@ export const TrafficChart = memo(function TrafficChart({
       : [
           { key: 'okCount', label: okLabel, color: 'var(--success)', area: true, width: 1.75 },
           { key: 'errorCount', label: errorLabel, color: 'var(--danger)', area: true, width: 1.25, opacity: 0.7 },
+          { key: 'incompleteCount', label: incompleteLabel, color: 'var(--warning)', width: 1.25 },
+          { key: 'canceledCount', label: canceledLabel, color: 'var(--muted)', width: 1.25 },
         ]
   const format = (value: number | null) => (value == null ? '—' : metric === 'latency' ? formatLatency(value) : formatCompact(value))
   const total = metric === 'requests'

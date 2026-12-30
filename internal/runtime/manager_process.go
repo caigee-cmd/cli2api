@@ -137,17 +137,36 @@ func (m *Manager) ReplaceProxyAPIKey(ctx context.Context, key string) error {
 	if starter, ok := m.starter.(APIKeyConfigurableStarter); ok {
 		starter.SetProxyAPIKey(key)
 	}
+	restarted := make([]Account, 0, len(accounts))
 	for _, account := range accounts {
+		restarted = append(restarted, account)
 		if err := m.stopAccount(account.ID); err != nil {
-			m.restoreProxyAPIKeyConfig(previousKey)
-			return err
+			return m.rollbackProxyAPIKeyReload(ctx, previousKey, restarted, err)
 		}
 		if err := m.startAccountWithRecovery(ctx, account); err != nil {
-			m.restoreProxyAPIKeyConfig(previousKey)
-			return err
+			return m.rollbackProxyAPIKeyReload(ctx, previousKey, restarted, err)
 		}
 	}
 	return nil
+}
+
+func (m *Manager) rollbackProxyAPIKeyReload(ctx context.Context, previousKey string, accounts []Account, cause error) error {
+	m.restoreProxyAPIKeyConfig(previousKey)
+	var rollbackErr error
+	for i := len(accounts) - 1; i >= 0; i-- {
+		account := accounts[i]
+		if err := m.stopAccount(account.ID); err != nil {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("stop account %s during proxy API key rollback: %w", account.ID, err))
+			continue
+		}
+		if err := m.startAccountWithRecovery(ctx, account); err != nil {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restart account %s during proxy API key rollback: %w", account.ID, err))
+		}
+	}
+	if rollbackErr != nil {
+		return errors.Join(cause, fmt.Errorf("proxy API key rollback incomplete: %w", rollbackErr))
+	}
+	return cause
 }
 
 // restoreProxyAPIKeyConfig rolls the manager and starter configuration back

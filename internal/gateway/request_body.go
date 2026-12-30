@@ -2,9 +2,11 @@ package gateway
 
 import (
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 
@@ -142,6 +144,20 @@ type requestBodyReader struct {
 	err    error
 }
 
+func (b requestBodyReader) readForParsing(ctx context.Context, limit int64) ([]byte, error) {
+	if b.err != nil {
+		return nil, b.err
+	}
+	data, err := readConversationBody(b, limit)
+	if err != nil {
+		return nil, err
+	}
+	if err := chargeRequestAnalysisBytes(ctx, int64(len(data))); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
 // Close releases the gzip reader and the underlying body.
 func (b requestBodyReader) Close() error {
 	var firstErr error
@@ -175,10 +191,7 @@ func isRequestBodyTooLarge(err error) bool {
 	return errors.As(err, &maxBytes)
 }
 
-// writeRequestBodyError turns a body-decoding failure into the OpenAI error
-// shape. An encoding the gateway cannot decode is a client contract problem
-// (415), not a malformed request; an over-limit body is 413; everything else
-// is the existing 400 path so callers keep the message they had before.
+// writeRequestBodyError reports ingress failures in the OpenAI error envelope.
 func writeRequestBodyError(w http.ResponseWriter, err error) {
 	status, code, msg := classifyRequestBodyError(err)
 	writeErr(w, status, code, msg)
@@ -188,7 +201,11 @@ func writeRequestBodyError(w http.ResponseWriter, err error) {
 // and message, but the Anthropic error envelope this endpoint already uses.
 func writeAnthropicRequestBodyError(w http.ResponseWriter, err error) {
 	status, _, msg := classifyRequestBodyError(err)
-	writeAnthropicError(w, status, "invalid_request_error", msg)
+	kind := "invalid_request_error"
+	if status == http.StatusRequestTimeout {
+		kind = "api_error"
+	}
+	writeAnthropicError(w, status, kind, msg)
 }
 
 func classifyRequestBodyError(err error) (status int, code, msg string) {
@@ -201,6 +218,10 @@ func classifyRequestBodyError(err error) (status int, code, msg string) {
 	}
 	if isRequestBodyTooLarge(err) {
 		return http.StatusRequestEntityTooLarge, "invalid_request", "request body too large"
+	}
+	var networkError net.Error
+	if errors.As(err, &networkError) && networkError.Timeout() {
+		return http.StatusRequestTimeout, "request_timeout", "timed out reading request body"
 	}
 	return http.StatusBadRequest, "invalid_request", err.Error()
 }

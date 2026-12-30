@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1086,8 +1087,14 @@ func TestNamedAPIKeyRegionScopedModelsList(t *testing.T) {
 	// genuinely serves a distinct model set.
 	srv.Providers.Register(providers.Adapter{ID: "workbuddy", Models: &regionCatalog{
 		byAccount: map[string][]providers.ModelInfo{
-			"wc1": {{NativeModel: "glm-5.2", PublicModel: "glm-5.2", DisplayName: "GLM"}},
-			"wg1": {{NativeModel: "kimi-k3", PublicModel: "kimi-k3", DisplayName: "Kimi"}},
+			"wc1": {
+				{NativeModel: "glm-5.2", PublicModel: "glm-5.2", DisplayName: "GLM"},
+				{NativeModel: "shared-cn", PublicModel: "shared", Capabilities: providers.ModelCapabilities{MaxOutput: 4096}},
+			},
+			"wg1": {
+				{NativeModel: "kimi-k3", PublicModel: "kimi-k3", DisplayName: "Kimi"},
+				{NativeModel: "shared-global", PublicModel: "shared", Capabilities: providers.ModelCapabilities{MaxOutput: 8192}},
+			},
 		},
 	}})
 	srv.Providers.Register(providers.Adapter{ID: "trae", Models: &regionCatalog{
@@ -1156,6 +1163,35 @@ func TestNamedAPIKeyRegionScopedModelsList(t *testing.T) {
 	if !bytes.Contains([]byte(bareBody), []byte(`"id":"glm-5.2"`)) {
 		t.Fatalf("bare family entry must still list glm-5.2: %s", bareBody)
 	}
+	assertShared := func(body, native string, limit int, regions ...string) {
+		t.Helper()
+		var payload struct {
+			Data []struct {
+				ID        string   `json:"id"`
+				Native    string   `json:"native_model"`
+				MaxOutput int      `json:"max_output_tokens"`
+				Regions   []string `json:"regions"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(body), &payload); err != nil {
+			t.Fatal(err)
+		}
+		for _, model := range payload.Data {
+			if model.ID == "shared" {
+				if model.MaxOutput != limit || !slices.Equal(model.Regions, regions) || (native != "" && model.Native != native) {
+					t.Fatalf("shared model = %+v, want native %q, max output %d, regions %v", model, native, limit, regions)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing shared model: %s", body)
+	}
+	assertShared(cnBody, "shared-cn", 4096, "cn")
+	assertShared(globalBody, "shared-global", 8192, "global")
+	assertShared(bareBody, "", 4096, "cn", "global")
+
+	srv.Pool.SetModelRouting("wg1", []string{"kimi-k3"}, true)
+	assertShared(fetch(bareKey.Secret), "shared-cn", 4096, "cn")
 	if bytes.Contains([]byte(bareBody), []byte(`"deepseek-v4"`)) {
 		t.Fatalf("bare workbuddy entry must not list trae models: %s", bareBody)
 	}

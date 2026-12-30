@@ -213,6 +213,7 @@ func TestCompilePipelineHonorsRegionScopedGrants(t *testing.T) {
 	doc := `{"version":1,"steps":[
 	  {"id":"g","kind":"member","provider":"workbuddy","region":"global","model":"m"},
 	  {"id":"c","kind":"member","provider":"workbuddy","region":"cn","model":"m"},
+	  {"id":"w","kind":"member","provider":"workbuddy","model":"regional-model"},
 	  {"id":"q","kind":"member","provider":"qoder","region":"cn","model":"m"}
 	]}`
 	agg, seats, _, err := route.CompilePipeline(
@@ -225,7 +226,8 @@ func TestCompilePipelineHonorsRegionScopedGrants(t *testing.T) {
 	if seats != nil {
 		t.Fatalf("flat path should not become seats: %+v", seats)
 	}
-	if len(agg.Members) != 1 || agg.Members[0].Provider != "workbuddy" || agg.Members[0].Region != "cn" {
-		t.Fatalf("region-scoped grant must keep only workbuddy:cn, got %+v", agg.Members)
+	if len(agg.Members) != 2 || agg.Members[0].Provider != "workbuddy" || agg.Members[0].Region != "cn" ||
+		agg.Members[1].Provider != "workbuddy" || agg.Members[1].Region != "" || agg.Members[1].Model != "regional-model" {
+		t.Fatalf("region-scoped grant must keep the CN and unpinned members, got %+v", agg.Members)
 	}
 }

@@ -297,6 +297,29 @@ func (r *NativeResponsesRequest) HasServerState() bool {
 	return r != nil && (r.PreviousResponseID() != "" || r.ConversationID() != "")
 }
 
+// InputSize reports the encoded input member's size without copying it.
+func (r *NativeResponsesRequest) InputSize() int {
+	return len(r.fields["input"])
+}
+
+// Input returns a private copy of the original input member.
+func (r *NativeResponsesRequest) Input() json.RawMessage {
+	return bytes.Clone(r.fields["input"])
+}
+
+// StorePreference reports whether the client explicitly requested or disabled
+// response storage.
+func (r *NativeResponsesRequest) StorePreference() (store, explicit bool) {
+	switch string(bytes.TrimSpace(r.fields["store"])) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	default:
+		return true, false
+	}
+}
+
 // Fields returns a private copy of the top-level members for one attempt. The
 // map and every value slice are fresh, so the caller may rewrite them freely.
 func (r *NativeResponsesRequest) Fields() map[string]json.RawMessage {

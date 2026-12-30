@@ -16,6 +16,21 @@ import (
 
 func TestAggregateStreamFailsOverWorkBuddyModelUnavailable(t *testing.T) {
 	const unavailableBody = `{"code":11102,"msg":"model [DeepSeek-V4.1-Flash] service info not found","displayMsg":{"en":"Model unavailable. Please switch models"}}`
+	testAggregateStreamWorkBuddyFailover(t, &providers.Error{
+		Kind: accounts.KindModelNotAvailable, Status: http.StatusBadRequest,
+		Code: "11102", Message: unavailableBody,
+	})
+}
+
+func TestAggregateStreamFailsOverTemporaryWorkBuddyOutage(t *testing.T) {
+	testAggregateStreamWorkBuddyFailover(t, &providers.Error{
+		Kind: accounts.KindUnavailable, Status: http.StatusServiceUnavailable,
+		Code: "11134", Message: "the model provider is temporarily unavailable",
+	})
+}
+
+func testAggregateStreamWorkBuddyFailover(t *testing.T, upstreamErr *providers.Error) {
+	t.Helper()
 
 	var workbuddyHits, customHits atomic.Int32
 	registry := providers.NewRegistry()
@@ -24,10 +39,7 @@ func TestAggregateStreamFailsOverWorkBuddyModelUnavailable(t *testing.T) {
 		if req.Model != "real-workbuddy" {
 			t.Fatalf("workbuddy model=%q, want dispatched concrete model", req.Model)
 		}
-		return nil, providers.ResolvedChat{}, &providers.Error{
-			Kind: accounts.KindModelNotAvailable, Status: http.StatusBadRequest,
-			Code: "11102", Message: unavailableBody,
-		}
+		return nil, providers.ResolvedChat{}, upstreamErr
 	})})
 	registry.Register(providers.Adapter{ID: "custom", Chat: fakeInProcessStreamFunc(func(_ context.Context, _ string, req translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
 		customHits.Add(1)
@@ -84,17 +96,29 @@ func TestAggregateStreamFailsOverWorkBuddyModelUnavailable(t *testing.T) {
 	}
 
 	item, ok := pool.ByID("workbuddy-a")
-	if !ok || ItemCouldServeModel(item, "real-workbuddy") {
-		t.Fatalf("unavailable model was not evicted from the WorkBuddy account: %+v", item)
+	if !ok {
+		t.Fatal("WorkBuddy account missing after failover")
 	}
-	if until := item.ModelUpstreamDownUntil["real-workbuddy"]; until.IsZero() || !time.Now().Before(until) {
-		t.Fatalf("unavailable model was not placed on a hold: %+v", item.ModelUpstreamDownUntil)
+	modelShouldRemain := upstreamErr.Kind == accounts.KindUnavailable
+	if ItemCouldServeModel(item, "real-workbuddy") != modelShouldRemain {
+		t.Fatalf("model eligibility after %s = %+v, want retained=%v", upstreamErr.Code, item, modelShouldRemain)
+	}
+	if modelShouldRemain {
+		if item.ModelLastKind["real-workbuddy"] != accounts.KindUnavailable {
+			t.Fatalf("temporary outage must be attributed to the dispatched model: %+v", item.ModelLastKind)
+		}
+		// A second transient failure crosses the existing soft-open threshold.
+		ex.markClassified(item.ID, ClassifyError(upstreamErr), "real-workbuddy")
+		item, _ = pool.ByID(item.ID)
+	}
+	if until := item.ModelUpstreamDownUntil["real-workbuddy"]; !time.Now().Before(until) {
+		t.Fatalf("model hold is missing: %+v", item.ModelUpstreamDownUntil)
 	}
 	if !item.DownUntil.IsZero() {
 		t.Fatalf("model-unavailable hold must not cool the whole account: %+v", item)
 	}
 	if len(attempts) != 2 || attempts[0].Status != accounts.AttemptStatusFailover ||
-		attempts[0].ErrorKind != accounts.KindModelNotAvailable || attempts[0].ErrorCode != "11102" ||
+		attempts[0].ErrorKind != upstreamErr.Kind || attempts[0].ErrorCode != upstreamErr.Code ||
 		attempts[1].Status != accounts.AttemptStatusOK {
 		t.Fatalf("attempts=%+v", attempts)
 	}

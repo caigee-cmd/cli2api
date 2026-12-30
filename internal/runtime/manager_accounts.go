@@ -143,10 +143,7 @@ func (m *Manager) SyncAccount(ctx context.Context, before, after Account) error 
 				return m.startAccountWithRecovery(ctx, after)
 			}
 		}
-		if item, ok := m.pool.ByID(after.ID); ok {
-			item.MaxInFlight = after.MaxInFlight
-			m.pool.Upsert(item)
-		}
+		m.pool.SetMaxInFlight(after.ID, after.MaxInFlight)
 		return nil
 	}
 	return nil

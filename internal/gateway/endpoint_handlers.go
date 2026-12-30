@@ -125,7 +125,7 @@ func (h *Handler) HandleGeminiModels(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			if h.crossProviderPoolOn() && h.MergeAggregationModels != nil {
-				models = h.MergeAggregationModels(r.Context(), models)
+				models = h.MergeAggregationModels(r.Context(), r, models)
 			}
 			if !h.crossProviderPoolOn() && !identity.ModelAggregation {
 				models = control.PrefixModelEntries(models)
@@ -357,9 +357,11 @@ func (h *Handler) HandleGeminiGenerateContent(w http.ResponseWriter, r *http.Req
 	}
 	response := geminiProviderResponse(result.Response, firstNonEmpty(parsed.Model, execution.PublicModel), execution.RequestID)
 	setGeminiUpstreamHeaders(w, result.AccountID, firstNonEmpty(result.Provider, execution.ProviderFilter))
-	h.finishRequestLog(execution.RequestID, execution.Started, execution.Request, execution.PublicModel, result.AccountID, firstNonEmpty(result.Provider, execution.ProviderFilter), result.Routing, accounts.RequestStatusOK, 0, &StreamRelayStats{
+	stats := StreamRelayStats{
 		PromptTokens: ptrInt(result.Response.UsageMetadata.PromptTokenCount), CompletionTokens: ptrInt(result.Response.UsageMetadata.CandidatesTokenCount), UsageSource: "upstream",
-	}, nil, result.AttemptCount, "")
+	}
+	updateGeminiResponseStats(&stats, response)
+	h.finishRequestLog(execution.RequestID, execution.Started, execution.Request, execution.PublicModel, result.AccountID, firstNonEmpty(result.Provider, execution.ProviderFilter), result.Routing, accounts.RequestStatusOK, 0, &stats, nil, result.AttemptCount, "")
 	WriteGeminiGenerateContentResponse(w, response)
 }
 

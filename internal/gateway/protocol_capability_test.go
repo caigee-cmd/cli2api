@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/auth"
@@ -214,14 +215,18 @@ func TestResponsesStreamPersistsStateForFollowup(t *testing.T) {
 		t.Fatalf("followup status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	last := provider.last()
-	if !strings.Contains(translate.ContentToString(last.Messages[0].Content), "stream start") {
+	if len(last.Messages) != 3 ||
+		translate.ContentToString(last.Messages[0].Content) != "stream start" ||
+		last.Messages[1].Role != "assistant" || translate.ContentToString(last.Messages[1].Content) != "streamed" ||
+		translate.ContentToString(last.Messages[2].Content) != "followup" {
 		t.Fatalf("stream history not merged: %+v", last.Messages)
 	}
 }
 
 type nativeResponsesTestProvider struct {
-	mu   sync.Mutex
-	body []byte
+	mu            sync.Mutex
+	body          []byte
+	afterTerminal io.Reader
 }
 
 func (p *nativeResponsesTestProvider) ResponsesStream(_ context.Context, _ string, req *translate.NativeResponsesRequest, _ providers.RequestOptions) (*http.Response, providers.ResolvedChat, error) {
@@ -239,7 +244,37 @@ func (p *nativeResponsesTestProvider) ResponsesStream(_ context.Context, _ strin
 		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"native reply\"}\n\n" +
 		"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"native reply\"}]}}\n\n" +
 		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_native\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"" + model + "\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"native reply\"}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":2,\"total_tokens\":4}}}\n\n"
-	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(sse))}, providers.ResolvedChat{}, nil
+	var body io.Reader = strings.NewReader(sse)
+	if p.afterTerminal != nil {
+		body = io.MultiReader(body, p.afterTerminal)
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(body)}, providers.ResolvedChat{}, nil
+}
+
+func TestNativeResponsesStreamSavesHistoryAtTerminalEvent(t *testing.T) {
+	provider := &nativeResponsesTestProvider{afterTerminal: iotest.ErrReader(errors.New("read after terminal"))}
+	h := newNativeResponsesHandler(t, provider)
+	states := newMemoryResponseStateStore()
+	h.ResponseStates = states
+	request := responsesRequestWithKey(t, `{"model":"m","input":"hello","stream":true,"conversation":"conv-1"}`, "key-a")
+	rec := httptest.NewRecorder()
+	h.HandleResponses(rec, request)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "event: response.completed") || strings.Contains(rec.Body.String(), "event: response.failed") {
+		t.Fatalf("unexpected stream status %d body %s", rec.Code, rec.Body.String())
+	}
+	for _, id := range []string{"resp_native", responseConversationStateID} {
+		data, found, err := states.LoadResponseState(t.Context(), "key-a", "conv-1", id)
+		if err != nil || !found {
+			t.Fatalf("state %s found=%v error=%v", id, found, err)
+		}
+		payload, err := decodeResponseStatePayload(data)
+		if err != nil || len(payload.Items) != 2 || !strings.Contains(string(payload.Items[1]), "native reply") {
+			t.Fatalf("state %s payload=%+v error=%v", id, payload, err)
+		}
+	}
+	if h.Pool.AnyInFlight() {
+		t.Fatal("native stream left its slot occupied")
+	}
 }
 
 func jsonString(raw json.RawMessage) (string, bool) {
@@ -482,6 +517,37 @@ func TestResponsesStateRejectsMergedInputOverLimit(t *testing.T) {
 	}
 	if len(provider.messages) != 0 {
 		t.Fatalf("over-limit request reached upstream: %+v", provider.last().Messages)
+	}
+}
+
+func TestResponsesStatelessInputUsesRequestLimit(t *testing.T) {
+	provider := &capabilityChatProvider{}
+	states := newMemoryResponseStateStore()
+	h := newCapabilityChatHandler(t, provider, states)
+	h.MaxRequestBodyBytes = 12 << 20
+	input := strings.Repeat("x", maxResponseStateInputBytes+64)
+	request := "{\"model\":\"m\",\"input\":\"" + input + "\",\"max_output_tokens\":16}"
+	rec := httptest.NewRecorder()
+	h.HandleResponses(rec, responsesRequestWithKey(t, request, "key-a"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s, want accepted stateless input", rec.Code, rec.Body.String())
+	}
+	if got := translate.ContentToString(provider.last().Messages[0].Content); got != input {
+		t.Fatalf("routed input length=%d, want %d", len(got), len(input))
+	}
+	if len(states.rows) != 0 {
+		t.Fatal("over-budget history was written to response state")
+	}
+}
+
+func TestResponsesStoreFalseSkipsLocalResponseState(t *testing.T) {
+	provider := &capabilityChatProvider{}
+	states := newMemoryResponseStateStore()
+	h := newCapabilityChatHandler(t, provider, states)
+	rec := httptest.NewRecorder()
+	h.HandleResponses(rec, responsesRequestWithKey(t, "{\"model\":\"m\",\"input\":\"hi\",\"store\":false}", "key-a"))
+	if rec.Code != http.StatusOK || len(states.rows) != 0 {
+		t.Fatalf("status=%d persisted states=%d, want a stateless response", rec.Code, len(states.rows))
 	}
 }
 

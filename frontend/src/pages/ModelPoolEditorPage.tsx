@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { Button, Card, Input, InputGroup, Label, NumberField, Separator, TextField } from '@heroui/react'
-import { ArrowLeft, Check, Plus, TrashSimple } from '@phosphor-icons/react'
+import { ArrowLeft } from '@phosphor-icons/react/dist/csr/ArrowLeft'
+import { Check } from '@phosphor-icons/react/dist/csr/Check'
+import { Plus } from '@phosphor-icons/react/dist/csr/Plus'
+import { TrashSimple } from '@phosphor-icons/react/dist/csr/TrashSimple'
 import {
   createAggregation,
   previewAggregation,

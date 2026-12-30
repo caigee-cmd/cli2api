@@ -32,20 +32,9 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	defer releaseAdmission()
 	body := decodeRequestBody(w, r, h.maxRequestBodyBytes(), h.maxInflatedBodyBytes())
 	defer body.Close()
-	if body.err != nil {
-		writeAnthropicRequestBodyError(w, body.err)
-		return
-	}
-	rawBody, readErr := readConversationBody(body, h.maxInflatedBodyBytes())
-	if readErr == nil {
-		readErr = chargeRequestAnalysisBytes(r.Context(), int64(len(rawBody)))
-	}
+	rawBody, readErr := body.readForParsing(r.Context(), h.maxInflatedBodyBytes())
 	if readErr != nil {
-		if isRequestBodyTooLarge(readErr) {
-			writeAnthropicRequestBodyError(w, readErr)
-			return
-		}
-		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", readErr.Error())
+		writeAnthropicRequestBodyError(w, readErr)
 		return
 	}
 	if _, mediaErr := inspectCompatibilityMedia(rawBody, "anthropic_messages"); mediaErr != nil {
@@ -144,7 +133,8 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			return
 		}
 		h.finishCompatibility(execution, nativeResult.AccountID, nativeResult.Provider, nativeResult.Routing, accounts.RequestStatusOK, 0, &StreamRelayStats{
-			PromptTokens: nativeResult.PromptTokens, CompletionTokens: nativeResult.OutputTokens, CachedTokens: nativeResult.CachedTokens, UsageSource: "upstream",
+			PromptTokens: nativeResult.PromptTokens, CompletionTokens: nativeResult.OutputTokens, CachedTokens: nativeResult.CachedTokens,
+			UsageSource: "upstream", FinishReason: nativeResult.FinishReason,
 		}, nil, nativeResult.AttemptCount, nativeResult.ReasoningLevel)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -161,12 +151,14 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		PromptTokens: ptrInt(result.PromptTokens), CompletionTokens: ptrInt(result.CompletionTokens),
 		CacheReadTokens: result.CacheReadTokens, CacheWriteTokens: result.CacheWriteTokens,
 		CachedTokens: result.CachedTokens, UsageSource: result.UsageSource, Credits: result.Credits,
-		ConsumedCredits: result.ConsumedCredits, Model: result.Model,
+		ConsumedCredits: result.ConsumedCredits, Model: result.Model, FinishReason: result.FinishReason,
 	}
 	if len(result.NativeAnthropicJSON) > 0 {
 		// A native Messages reply is relayed as-is; read its usage so request
 		// logs and cache-hit metrics are not zero for non-stream calls.
-		if prompt, completion, cacheRead, cacheWrite, ok := nativeAnthropicUsage(result.NativeAnthropicJSON); ok {
+		prompt, completion, cacheRead, cacheWrite, stopReason, ok := nativeAnthropicUsage(result.NativeAnthropicJSON)
+		stats.FinishReason = stopReason
+		if ok {
 			stats.PromptTokens = ptrInt(prompt)
 			stats.CompletionTokens = ptrInt(completion)
 			stats.CacheReadTokens = cacheRead
@@ -266,7 +258,7 @@ func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.R
 		)
 	}
 	status := streamLogStatus(relayErr, stats.SawDone, r.Context().Err() != nil)
-	h.recordStreamDiagnostic(execution.RequestID, upstream.Response, execution.Started, stats, relayErr, r.Context().Err())
+	h.recordStreamDiagnostic(execution.RequestID, upstream, execution.Started, stats, relayErr, r.Context().Err())
 	ttfb := streamTTFB(execution.Started, upstream.TTFBMs, stats)
 	logErr := relayErr
 	switch status {

@@ -37,6 +37,7 @@ func TestAggregationResolveHonorsRegionScopedGrants(t *testing.T) {
 			{Provider: "workbuddy", Region: "global", Model: "m", Priority: 0},
 			{Provider: "workbuddy", Region: "cn", Model: "m", Priority: 1},
 			{Provider: "qoder", Region: "cn", Model: "m", Priority: 2},
+			{Provider: "workbuddy", Model: "regional-model", Priority: 3},
 		},
 	}}
 	svc := NewAggregations(store)
@@ -44,8 +45,9 @@ func TestAggregationResolveHonorsRegionScopedGrants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
-	if len(got.Members) != 1 || got.Members[0].Provider != "workbuddy" || got.Members[0].Region != "cn" {
-		t.Fatalf("region-scoped grant must keep only workbuddy:cn, got %+v", got.Members)
+	if len(got.Members) != 2 || got.Members[0].Provider != "workbuddy" || got.Members[0].Region != "cn" ||
+		got.Members[1].Provider != "workbuddy" || got.Members[1].Region != "" || got.Members[1].Model != "regional-model" {
+		t.Fatalf("region-scoped grant must keep the CN and unpinned members, got %+v", got.Members)
 	}
 }
 

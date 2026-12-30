@@ -2,21 +2,19 @@ import { copyText } from '@/lib/clipboard'
 import { useEffect, useMemo, useState } from 'react'
 import { Button, Card, Chip, Description, Input, Label, ListBox, Modal, NumberField, Select, Tab, Tabs } from '@heroui/react'
 import { useSearchParams } from 'react-router-dom'
-import {
-  ArrowClockwise,
-  ArrowCircleUp,
-  ArrowsSplit,
-  CheckCircle,
-  Copy,
-  Database,
-  ChartBar,
-  GearSix,
-  Key,
-  Lightning,
-  ShieldCheck,
-  SlidersHorizontal,
-  X,
-} from '@phosphor-icons/react'
+import { ArrowClockwise } from '@phosphor-icons/react/dist/csr/ArrowClockwise'
+import { ArrowCircleUp } from '@phosphor-icons/react/dist/csr/ArrowCircleUp'
+import { ArrowsSplit } from '@phosphor-icons/react/dist/csr/ArrowsSplit'
+import { CheckCircle } from '@phosphor-icons/react/dist/csr/CheckCircle'
+import { Copy } from '@phosphor-icons/react/dist/csr/Copy'
+import { Database } from '@phosphor-icons/react/dist/csr/Database'
+import { ChartBar } from '@phosphor-icons/react/dist/csr/ChartBar'
+import { GearSix } from '@phosphor-icons/react/dist/csr/GearSix'
+import { Key } from '@phosphor-icons/react/dist/csr/Key'
+import { Lightning } from '@phosphor-icons/react/dist/csr/Lightning'
+import { ShieldCheck } from '@phosphor-icons/react/dist/csr/ShieldCheck'
+import { SlidersHorizontal } from '@phosphor-icons/react/dist/csr/SlidersHorizontal'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 import { fetchConsoleKey, rotateConsoleKey, type ConsoleKeyView } from '@/api/keys'
 import { fetchSystemSettings, updateSystemSettings, type ReliabilitySettings, type SystemSettings } from '@/api/system'
 import { useApiKey } from '@/hooks/useApiKey'

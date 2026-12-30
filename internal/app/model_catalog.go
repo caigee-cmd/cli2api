@@ -41,6 +41,14 @@ func (a *App) filterModelsForIdentity(r *http.Request, models []map[string]any) 
 	return models
 }
 
+func (a *App) filterGatewayCatalog(r *http.Request, models []map[string]any) []map[string]any {
+	identity := a.requestIdentity(r)
+	if catalogView(r) == catalogViewUpstream && identity.Console() {
+		return models
+	}
+	return control.FilterGatewayCatalog(models, a.accountModelAllows(), identity)
+}
+
 // accountModelAllows is the routing allowlist the public model list consults.
 func (a *App) accountModelAllows() []control.AccountModelAllow {
 	return control.AccountModelAllowsFromPool(a.Pool)

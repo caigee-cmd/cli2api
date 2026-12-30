@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/caigee-cmd/cli2api/internal/providers"
@@ -36,6 +37,120 @@ func TestRouteWallClockBlocksFailover(t *testing.T) {
 	}
 	if loop.canFailover(Classified{Kind: KindUnavailable, Failover: true}) {
 		t.Fatal("expired wall clock must block failover")
+	}
+}
+
+func TestChatStreamQueueHonorsRouteDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := NewPool(nil, nil)
+		pool.Upsert(Item{ID: "a", Provider: "qoder", Models: []string{"m"}, MaxInFlight: 1})
+		if !pool.Acquire("a") {
+			t.Fatal("acquire account slot")
+		}
+		defer pool.Release("a")
+		ex := NewChatExecutor(pool, "")
+		ex.RouteWallClock = 50 * time.Millisecond
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		started := time.Now()
+		result, err := ex.ChatStreamProxy(ctx, translate.ChatRequest{Model: "m", Stream: true}, "", "")
+		var executionErr *ExecutionError
+		if !errors.As(err, &executionErr) || executionErr.Classified.Code != "route_deadline" || executionErr.Classified.Status != http.StatusGatewayTimeout {
+			t.Fatalf("got error %v, want route_deadline gateway timeout", err)
+		}
+		if elapsed := time.Since(started); elapsed != ex.RouteWallClock || result.AttemptCount != 0 || ctx.Err() != nil {
+			t.Fatalf("queue wait=%s attempts=%d client context=%v", elapsed, result.AttemptCount, ctx.Err())
+		}
+	})
+}
+
+func TestQueuedRouteReselectsOnAccountUpdate(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(*Item)
+		update  func(*Pool)
+	}{
+		{
+			name:    "raised concurrency cap",
+			prepare: func(item *Item) { item.MaxInFlight = 1 },
+			update:  func(pool *Pool) { pool.SetMaxInFlight("b", 2) },
+		},
+		{
+			name:    "catalog refresh",
+			prepare: func(item *Item) { item.Models = []string{"other"} },
+			update:  func(pool *Pool) { pool.MergeModels("b", []string{"m"}) },
+		},
+		{
+			name: "model allowlist",
+			prepare: func(item *Item) {
+				item.ModelsRestricted = true
+				item.EnabledModels = []string{"other"}
+			},
+			update: func(pool *Pool) { pool.SetModelRouting("b", []string{"m"}, true) },
+		},
+		{
+			name:    "quota recovery",
+			prepare: func(item *Item) { item.Quota = &QuotaSnapshot{Exceeded: true} },
+			update:  func(pool *Pool) { pool.MergeQuota("b", &QuotaSnapshot{Remaining: 10}) },
+		},
+		{
+			name: "runtime readiness",
+			prepare: func(item *Item) {
+				item.RuntimeState = "starting"
+				item.Ready = new(bool)
+			},
+			update: func(pool *Pool) { pool.SetRuntimeState("b", "ready", time.Time{}, 0, "") },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pool := NewPool(nil, nil)
+				pool.Upsert(Item{ID: "a", Provider: "qoder", Models: []string{"m"}, MaxInFlight: 1})
+				alternate := Item{ID: "b", Provider: "qoder", Models: []string{"m", "other"}}
+				tt.prepare(&alternate)
+				pool.Upsert(alternate)
+				if !pool.Acquire("a") {
+					t.Fatal("acquire primary account slot")
+				}
+				defer pool.Release("a")
+				if alternate.MaxInFlight == 1 {
+					if !pool.Acquire("b") {
+						t.Fatal("acquire alternate account slot")
+					}
+					defer pool.Release("b")
+				}
+				ex := NewChatExecutor(pool, "")
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				loop := ex.newRouteLoop(ctx, "", "", translate.ChatRequest{Model: "m"})
+				type result struct {
+					id  string
+					err error
+				}
+				done := make(chan result, 1)
+				go func() {
+					item, err := loop.selectNext(ex, "m")
+					done <- result{id: item.ID, err: err}
+				}()
+				synctest.Wait()
+				select {
+				case got := <-done:
+					t.Fatalf("request did not queue: %+v", got)
+				default:
+				}
+				tt.update(pool)
+				synctest.Wait()
+				select {
+				case got := <-done:
+					if got.id != "b" || got.err != nil {
+						t.Fatalf("selection after update = %+v, want account b", got)
+					}
+				default:
+					t.Fatal("account update did not wake the queued request")
+				}
+			})
+		})
 	}
 }
 

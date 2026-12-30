@@ -311,7 +311,9 @@ const (
 	// staleRequestScanInterval is the periodic reconcile cadence for abandoned
 	// request rows. Retention remains on its caller-supplied hourly cadence.
 	staleRequestScanInterval = time.Minute
-	staleRequestThreshold    = 6 * time.Hour
+	// StaleRequestThreshold is shared by startup reconciliation and maintenance.
+	// Recent requests may belong to another process during a rolling restart.
+	StaleRequestThreshold = 6 * time.Hour
 )
 
 type logTask struct {
@@ -1624,12 +1626,12 @@ func reconcileStaleOnceForStore(store RequestPersister, reasonCode string) {
 	if typed, found := store.(interface {
 		ReconcileStaleRequestLogsWithReason(context.Context, time.Time, time.Duration, string) (int64, error)
 	}); found {
-		n, err = typed.ReconcileStaleRequestLogsWithReason(context.Background(), now, staleRequestThreshold, reasonCode)
+		n, err = typed.ReconcileStaleRequestLogsWithReason(context.Background(), now, StaleRequestThreshold, reasonCode)
 		ok = true
 	} else if legacy, found := store.(interface {
 		ReconcileStaleRequestLogs(context.Context, time.Time, time.Duration) (int64, error)
 	}); found {
-		n, err = legacy.ReconcileStaleRequestLogs(context.Background(), now, staleRequestThreshold)
+		n, err = legacy.ReconcileStaleRequestLogs(context.Background(), now, StaleRequestThreshold)
 		ok = true
 	}
 	if !ok {

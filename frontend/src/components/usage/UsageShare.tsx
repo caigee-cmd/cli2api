@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { CountUp } from '@/components/overview/CountUp'
 import { formatPercent } from '@/lib/format'
-import { duration, prefersReducedMotion } from '@/lib/motion'
+import { duration } from '@/lib/motion'
+import { prefersReducedMotion } from '@/lib/motionPreferences'
 
 const MAX_PARTS = 8
 const OTHER_ID = '__other__'

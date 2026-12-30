@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { formatLatency } from '@/lib/format'
-import { prefersReducedMotion } from '@/lib/motion'
+import { prefersReducedMotion } from '@/lib/motionPreferences'
 import type { RequestAttempt, RequestLog } from '@/api/logs'
 
 /*

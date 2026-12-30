@@ -2,12 +2,96 @@ package gateway
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
+
+func TestResponsesRelaysRemoveEmptyThinkingFromAssistantText(t *testing.T) {
+	const reason = "<thinking>keep reasoning</thinking>"
+	const arguments = "{\"tag\":\"<thinking></thinking>\"}"
+	const visible = " answer. Use <thinking></thinking> in an example."
+	streamBody := func(events []string) string { return "data: " + strings.Join(events, "\n\ndata: ") + "\n\n" }
+	chat := streamBody([]string{
+		"{\"choices\":[{\"delta\":{\"reasoning_content\":\" \"}}]}",
+		"{\"choices\":[{\"delta\":{\"reasoning_content\":\"" + reason + "\"}}]}",
+		"{\"choices\":[{\"delta\":{\"content\":\"<think\"}}]}",
+		"{\"choices\":[{\"delta\":{\"content\":\"ing> </think\"}}]}",
+		"{\"choices\":[{\"delta\":{\"content\":\"ing>" + visible + "\"}}]}",
+		"{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"tag\\\":\\\"<thinking></thinking>\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+		"[DONE]",
+	})
+	native := streamBody([]string{
+		"{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"" + reason + "\"}",
+		"{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"content_index\":0,\"delta\":\"<think\",\"sequence_number\":1}",
+		"{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"content_index\":0,\"delta\":\"ing> </think\",\"sequence_number\":2}",
+		"{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"content_index\":0,\"delta\":\"ing>" + visible + "\",\"sequence_number\":3}",
+		"{\"type\":\"response.output_text.done\",\"text\":\"<thinking> </thinking>" + visible + "\"}",
+		"{\"type\":\"response.function_call_arguments.done\",\"arguments\":\"{\\\"tag\\\":\\\"<thinking></thinking>\\\"}\"}",
+		"{\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"<thinking> </thinking>" + visible + "\"}]}]}}",
+	})
+	for _, wire := range []string{"converted", "native"} {
+		t.Run(wire, func(t *testing.T) {
+			var out bytes.Buffer
+			var err error
+			if wire == "converted" {
+				_, err = RelayResponsesStream(&out, strings.NewReader(chat), "test", "model", nil)
+			} else {
+				_, err = RelayNativeResponsesStream(&out, strings.NewReader(native), nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var deltas, reasoning strings.Builder
+			var finalText, doneText, toolArguments string
+			for _, line := range strings.Split(out.String(), "\n") {
+				payload, ok := strings.CutPrefix(line, "data: ")
+				if !ok {
+					continue
+				}
+				var event struct {
+					Type, Delta, Text, Arguments string
+					Response                     struct {
+						Output []struct {
+							Type    string
+							Content []struct{ Text string }
+						}
+					}
+				}
+				if err := json.Unmarshal([]byte(payload), &event); err != nil {
+					t.Fatal(err)
+				}
+				switch event.Type {
+				case "response.output_text.delta":
+					deltas.WriteString(event.Delta)
+				case "response.reasoning_summary_text.delta":
+					reasoning.WriteString(event.Delta)
+				case "response.output_text.done":
+					doneText = event.Text
+				case "response.function_call_arguments.done":
+					toolArguments = event.Arguments
+				case "response.completed":
+					for _, item := range event.Response.Output {
+						if item.Type == "message" {
+							finalText = item.Content[0].Text
+						}
+					}
+				}
+			}
+			if deltas.String() != visible || doneText != visible || finalText != visible {
+				t.Fatalf("delta=%q, output_text.done=%q, completed text=%q", deltas.String(), doneText, finalText)
+			}
+			if reasoning.String() != reason || toolArguments != arguments {
+				t.Fatalf("reasoning=%q, tool arguments=%q", reasoning.String(), toolArguments)
+			}
+		})
+	}
+}
 
 func TestRelayNativeResponsesStreamPassthrough(t *testing.T) {
 	upstream := strings.Join([]string{
@@ -58,6 +142,23 @@ func TestRelayNativeResponsesStreamIncomplete(t *testing.T) {
 	if stats.BytesRead != int64(len(upstream)) || stats.SSEEventCount != 2 || stats.LastEvent != "response.output_text.delta" ||
 		!stats.SawOutput || stats.SawUpstreamDone || stats.SawDone {
 		t.Fatalf("stream diagnostics %+v", stats)
+	}
+}
+
+func TestRelayNativeResponsesStreamReturnsAtTerminalFrame(t *testing.T) {
+	for _, tc := range []struct{ event, finish string }{
+		{"response.completed", ""},
+		{"response.incomplete", "length"},
+	} {
+		t.Run(tc.event, func(t *testing.T) {
+			frame := "data: {\"type\":\"" + tc.event + "\",\"response\":{\"id\":\"resp_1\"}}\n\n"
+			body := io.MultiReader(strings.NewReader(frame), iotest.ErrReader(errors.New("read after terminal frame")))
+			var out bytes.Buffer
+			stats, err := RelayNativeResponsesStream(&out, body, nil)
+			if err != nil || !stats.SawDone || stats.FinishReason != tc.finish || out.String() != frame {
+				t.Fatalf("relayed %q with stats %+v and error %v", out.String(), stats, err)
+			}
+		})
 	}
 }
 

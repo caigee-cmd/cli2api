@@ -148,6 +148,20 @@ func GrantsAllowed(provider, region string, allowed []string) bool {
 	return false
 }
 
+// AggregationMemberAllowed checks a configured member before an account is
+// chosen. An unpinned member needs a family grant. Concrete accounts still
+// have to pass the region check during route selection.
+func AggregationMemberAllowed(provider, region string, allowed []string) bool {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		return false
+	}
+	if strings.TrimSpace(region) == "" {
+		return grantsAllowFamily(provider, allowed)
+	}
+	return GrantsAllowed(provider, region, allowed)
+}
+
 // grantsAllowFamily reports whether any entry of the allowlist grants some
 // region of the given family (bare or region-scoped). It answers "may this key
 // use this provider at all", used where only a family is known — for example

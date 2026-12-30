@@ -13,6 +13,7 @@ import (
 
 	"github.com/caigee-cmd/cli2api/internal/accounts"
 	"github.com/caigee-cmd/cli2api/internal/executor"
+	applogs "github.com/caigee-cmd/cli2api/internal/logs"
 	"github.com/caigee-cmd/cli2api/internal/providers"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
@@ -24,14 +25,58 @@ const matrixOpenAISSE = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\
 	"data: [DONE]\n\n"
 
 type matrixProvider struct {
-	outcome       providers.ChatOutcome
-	nonStreamErr  error
-	streamErr     error
-	streamBody    string
-	nativeChatRaw json.RawMessage
-	nativeAnthRaw json.RawMessage
-	nativeAnthSSE string
-	nativeRespSSE string
+	outcome        providers.ChatOutcome
+	nonStreamErr   error
+	streamErr      error
+	streamBody     string
+	streamResolved providers.ResolvedChat
+	nativeChatRaw  json.RawMessage
+	nativeAnthRaw  json.RawMessage
+	nativeAnthSSE  string
+	nativeRespSSE  string
+}
+
+func TestGatewayLogsOutputLimitAsIncomplete(t *testing.T) {
+	chatBody := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	messagesBody := `{"model":"m","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`
+	chat := &matrixProvider{
+		outcome:       providers.ChatOutcome{Content: "partial", FinishReason: "length"},
+		streamBody:    strings.Replace(matrixOpenAISSE, `"finish_reason":"stop"`, `"finish_reason":"length"`, 1),
+		nativeChatRaw: json.RawMessage(`{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}`),
+		nativeAnthRaw: json.RawMessage(`{"type":"message","content":[{"type":"text","text":"partial"}],"stop_reason":"max_tokens"}`),
+	}
+	for _, test := range []struct {
+		name, path, body, terminal string
+		adapter                    providers.Adapter
+	}{
+		{"chat", "/v1/chat/completions", chatBody, `"finish_reason":"length"`, providers.Adapter{Chat: chat}},
+		{"chat stream", "/v1/chat/completions", `{"stream":true,` + chatBody[1:], `"finish_reason":"length"`, providers.Adapter{Chat: chat}},
+		{"messages", "/v1/messages", messagesBody, `"stop_reason":"max_tokens"`, providers.Adapter{Chat: chat}},
+		{"messages stream", "/v1/messages", `{"stream":true,` + messagesBody[1:], `"stop_reason":"max_tokens"`, providers.Adapter{Chat: chat}},
+		{"responses", "/v1/responses", `{"model":"m","input":"hi"}`, `"reason":"max_output_tokens"`, providers.Adapter{Chat: chat}},
+		{"native chat", "/v1/chat/completions", chatBody, `"finish_reason":"length"`, providers.Adapter{
+			Chat: chat, UpstreamDialect: providers.DialectOpenAIChat,
+			NativeEntries: []providers.NativeEntry{providers.NativeEntryChat}, NativeChatNonStream: chat,
+		}},
+		{"native messages", "/v1/messages", messagesBody, `"stop_reason":"max_tokens"`, providers.Adapter{
+			Chat: chat, UpstreamDialect: providers.DialectAnthropicMessages,
+			NativeEntries: []providers.NativeEntry{providers.NativeEntryMessages}, NativeAnthropicNonStream: chat,
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := &recordingRequestStore{}
+			recorder := applogs.NewRequestRecorder(store)
+			defer recorder.Close()
+			response := runCacheUsageGateway(t, test.adapter, "workbuddy", test.path, test.body, recorder)
+			recorder.Close()
+			if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), test.terminal) {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			if entry := latestCacheUsageLog(t, store); entry.Status != accounts.RequestStatusIncomplete || entry.ErrorCode != "" {
+				t.Fatalf("request log status=%s error=%q", entry.Status, entry.ErrorCode)
+			}
+		})
+	}
 }
 
 func (p *matrixProvider) ChatNonStream(context.Context, string, translate.ChatRequest) (providers.ChatOutcome, error) {
@@ -53,7 +98,7 @@ func (p *matrixProvider) ChatStream(context.Context, string, translate.ChatReque
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 		Body:       io.NopCloser(strings.NewReader(body)),
-	}, providers.ResolvedChat{}, nil
+	}, p.streamResolved, nil
 }
 
 func (p *matrixProvider) ChatStreamRaw(context.Context, string, json.RawMessage, translate.ChatRequest, providers.RequestOptions) (*http.Response, providers.ResolvedChat, error) {

@@ -365,6 +365,13 @@ ALTER TABLE account_credential_payloads_v2 RENAME TO account_credential_payloads
 		apply: ensureCredentialPayloadCompositeKey},
 	{filename: requestLifecycleMigrationFilename, sql: requestLifecycleMigrationSQL, apply: applyRequestLifecycleMigration},
 	{filename: secretMigrationMetadataFilename, sql: secretMigrationMetadataSQL, apply: ensureSecretMigrationMetadataColumns},
+	{filename: quotaFactsMigrationFilename, sql: quotaFactsMigrationSQL, apply: migrateQuotaFacts},
+	{filename: usageProvenanceCheckinContractFilename, sql: usageProvenanceCheckinContractSQL, apply: applyUsageProvenanceCheckinContract},
+	{filename: "052_stream_output_diagnostics.sql", sql: `
+ALTER TABLE request_stream_diagnostics ADD COLUMN finish_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE request_stream_diagnostics ADD COLUMN requested_max_output_tokens INTEGER;
+ALTER TABLE request_stream_diagnostics ADD COLUMN catalog_max_output_tokens INTEGER;
+ALTER TABLE request_stream_diagnostics ADD COLUMN sent_max_output_tokens INTEGER;`},
 }
 
 const schemaMigrationsDDL = `

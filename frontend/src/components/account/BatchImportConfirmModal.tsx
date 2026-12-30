@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Button, Modal } from '@heroui/react'
-import { X } from '@phosphor-icons/react'
+import { X } from '@phosphor-icons/react/dist/csr/X'
 import { FilterToggle } from '@/components/ui/FilterToggle'
 import { ProviderMark } from '@/components/ProviderMark'
 import type { ImportDetectResult, ImportRegion } from '@/lib/accountImportDetect'

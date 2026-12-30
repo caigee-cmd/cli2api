@@ -12,17 +12,30 @@ import (
 // declared maximum. When the client omits a limit, it selects the provider
 // maximum. A protocol default is used only when the catalog has no output cap.
 func ResolveMaxOutputTokens(request translate.ChatRequest, maximum, protocolDefault int) int {
-	requested := firstPositiveTokenLimit(request.MaxCompletionTokens, request.MaxTokens)
+	return ResolveOutputTokenLimit(request, maximum, protocolDefault).Sent
+}
+
+// OutputTokenLimit records the positive token limits involved in a provider
+// request. Zero denotes an absent limit.
+type OutputTokenLimit struct {
+	Requested int
+	Catalog   int
+	Sent      int
+}
+
+// ResolveOutputTokenLimit resolves the wire limit and retains its inputs for
+// stream diagnostics.
+func ResolveOutputTokenLimit(request translate.ChatRequest, maximum, protocolDefault int) OutputTokenLimit {
+	requested := RequestedMaxOutputTokens(request)
+	limit := OutputTokenLimit{Requested: requested, Catalog: max(maximum, 0), Sent: requested}
 	if maximum > 0 {
 		if requested <= 0 || requested > maximum {
-			return maximum
+			limit.Sent = maximum
 		}
-		return requested
+	} else if requested <= 0 {
+		limit.Sent = protocolDefault
 	}
-	if requested > 0 {
-		return requested
-	}
-	return protocolDefault
+	return limit
 }
 
 func firstPositiveTokenLimit(values ...json.RawMessage) int {

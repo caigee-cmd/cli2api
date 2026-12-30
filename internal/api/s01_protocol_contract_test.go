@@ -294,6 +294,72 @@ func TestRegionGrantDoesNotEscapeOnChat(t *testing.T) {
 	}
 }
 
+type regionalAggregationChat struct {
+	mu       sync.Mutex
+	accounts []string
+}
+
+func (chat *regionalAggregationChat) ChatNonStream(_ context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
+	chat.mu.Lock()
+	chat.accounts = append(chat.accounts, accountID)
+	chat.mu.Unlock()
+	return providers.ChatOutcome{Model: req.Model, Content: "ok", FinishReason: "stop"}, nil
+}
+
+func (*regionalAggregationChat) ChatStream(context.Context, string, translate.ChatRequest) (*http.Response, providers.ResolvedChat, error) {
+	return nil, providers.ResolvedChat{}, providers.ErrUnsupported
+}
+
+func TestRegionGrantRoutesUnpinnedAggregationWithinAllowedAccounts(t *testing.T) {
+	srv := newS01HTTPServer(t)
+	srv.Gateway.Catalogs = nil
+	chat := &regionalAggregationChat{}
+	srv.Providers.Register(providers.Adapter{ID: "workbuddy", Chat: chat})
+	ctx := context.Background()
+	var cnAccountID string
+	for _, region := range []string{"global", "cn"} {
+		account, err := srv.Manager.Store().Create(ctx, accounts.CreateAccount{
+			Name: "wb-" + region, Provider: "workbuddy", Region: region, Enabled: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if region == "cn" {
+			cnAccountID = account.ID
+		}
+		srv.Pool.Upsert(executor.Item{
+			ID: account.ID, Provider: "workbuddy", Region: region, Runtime: string(providers.RuntimeInProcess),
+			Models: []string{"m"},
+		})
+		srv.Pool.MergeHealth(account.ID, true, true, 0, 0, "")
+	}
+	key, err := srv.Control.Keys.Create(ctx, accounts.CreateAPIKey{
+		Name: "cn-aggregation", Providers: []string{"workbuddy:cn"}, Enabled: true, ModelAggregation: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range []accounts.CreateAggregation{
+		{ID: "flat", Name: "Flat", Enabled: true, Members: []accounts.AggregationMember{{Provider: "workbuddy", Model: "m"}}},
+		{ID: "pipeline", Name: "Pipeline", Enabled: true, Document: `{"version":1,"steps":[{"id":"m","kind":"member","provider":"workbuddy","model":"m"}]}`},
+	} {
+		created, err := srv.Control.Aggregations.Create(ctx, group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hello"}]}`, created.ID)
+		rec := serveS01(t, srv, http.MethodPost, endpoint.ChatCompletionsPath, body, key.Secret)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("model %q returned %d: %s", created.ID, rec.Code, rec.Body.String())
+		}
+	}
+	chat.mu.Lock()
+	defer chat.mu.Unlock()
+	if len(chat.accounts) != 2 || chat.accounts[0] != cnAccountID || chat.accounts[1] != cnAccountID {
+		t.Fatalf("selected accounts = %v, want the CN account for both group forms", chat.accounts)
+	}
+}
+
 type canceledStreamChat struct {
 	cause error
 	calls atomic.Int32
