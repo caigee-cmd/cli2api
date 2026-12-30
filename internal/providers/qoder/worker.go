@@ -111,6 +111,7 @@ func (c WorkerClient) Health(ctx context.Context, workerURL string) (Health, int
 	if err != nil {
 		return Health{}, 0, err
 	}
+	c.authorize(req)
 	resp, err := c.client().Do(req)
 	if err != nil {
 		return Health{}, 0, TransportError{Err: err}
@@ -263,7 +264,7 @@ func LoginCompleteAuthType(syncAuth string, responseBody []byte) string {
 	return "oauth"
 }
 
-func WaitForAuthManager(ctx context.Context, lookup func() (string, bool), timeout, interval time.Duration) (string, error) {
+func WaitForAuthManager(ctx context.Context, lookup func() (string, bool), proxyAPIKey string, timeout, interval time.Duration) (string, error) {
 	if timeout <= 0 {
 		timeout = 90 * time.Second
 	}
@@ -271,7 +272,7 @@ func WaitForAuthManager(ctx context.Context, lookup func() (string, bool), timeo
 		interval = 200 * time.Millisecond
 	}
 	deadline := time.Now().Add(timeout)
-	probe := WorkerClient{HTTP: providers.NewHTTPClient(2 * time.Second)}
+	probe := WorkerClient{HTTP: providers.NewHTTPClient(2 * time.Second), ProxyAPIKey: proxyAPIKey}
 	var lastErr error
 	for {
 		if err := ctx.Err(); err != nil {

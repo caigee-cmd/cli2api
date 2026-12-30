@@ -521,7 +521,7 @@ func (c *Client) Probe(ctx context.Context, accountID string) (providers.Account
 	c.mu.RLock()
 	httpClient := c.healthHTTP
 	c.mu.RUnlock()
-	health, status, err := WorkerClient{HTTP: httpClient}.Health(ctx, workerURL)
+	health, status, err := WorkerClient{HTTP: httpClient, ProxyAPIKey: c.key()}.Health(ctx, workerURL)
 	if err != nil {
 		return providers.AccountHealth{}, err
 	}
@@ -549,7 +549,7 @@ func (c *Client) WorkerAlive(ctx context.Context, accountID string) (bool, error
 	if httpClient == nil {
 		httpClient = providers.NewHTTPClient(2 * time.Second)
 	}
-	health, status, err := WorkerClient{HTTP: httpClient}.Health(ctx, workerURL)
+	health, status, err := WorkerClient{HTTP: httpClient, ProxyAPIKey: c.key()}.Health(ctx, workerURL)
 	if err != nil {
 		return false, err
 	}
@@ -644,7 +644,7 @@ func (c *Client) StartLogin(ctx context.Context, accountID string) (providers.Lo
 			return "", false
 		}
 		return locate(accountID)
-	}, timeout, interval)
+	}, c.key(), timeout, interval)
 	if err != nil {
 		return providers.LoginSession{}, err
 	}

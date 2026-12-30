@@ -13,6 +13,6 @@ var ErrWorkerNotWarm = legacy.ErrWorkerNotWarm
 
 const PATCredentialFormat = legacy.PATCredentialFormat
 
-func WaitForAuthManager(ctx context.Context, lookup func() (string, bool), timeout, interval time.Duration) (string, error) {
-	return legacy.WaitForAuthManager(ctx, lookup, timeout, interval)
+func WaitForAuthManager(ctx context.Context, lookup func() (string, bool), proxyAPIKey string, timeout, interval time.Duration) (string, error) {
+	return legacy.WaitForAuthManager(ctx, lookup, proxyAPIKey, timeout, interval)
 }

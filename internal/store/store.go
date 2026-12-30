@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -91,6 +93,47 @@ func sqliteReadDSN(path string) string {
 	return path + "?" + pragmas
 }
 
+func sqliteMemoryPath(path string) bool {
+	path = strings.TrimSpace(path)
+	lower := strings.ToLower(path)
+	if lower == ":memory:" || strings.HasPrefix(lower, "file::memory:") {
+		return true
+	}
+	if !strings.HasPrefix(lower, "file:") {
+		return false
+	}
+	parsed, err := url.Parse(path)
+	return err == nil && strings.EqualFold(parsed.Scheme, "file") && strings.EqualFold(parsed.Query().Get("mode"), "memory")
+}
+
+// secureSQLiteDataDirectory rejects an existing directory whose mode would
+// expose the database to other local users. Newly created directories already
+// receive the private mode. The operator can fix an existing shared directory
+// explicitly without the application silently changing a host path.
+func secureSQLiteDataDirectory(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	if runtime.GOOS == "windows" || sqliteMemoryPath(path) {
+		return nil
+	}
+	directory := filepath.Dir(path)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("create sqlite directory: %w", err)
+	}
+	info, err := os.Stat(directory)
+	if err != nil {
+		return fmt.Errorf("inspect sqlite directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("sqlite data path parent is not a directory")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return fmt.Errorf("sqlite data directory %q must be private; set its mode to 0700", directory)
+	}
+	return nil
+}
+
 func OpenStore(path string) (*Store, error) {
 	return openStore(path, nil)
 }
@@ -133,7 +176,15 @@ func openStore(path string, keyring *secrets.Keyring) (*Store, error) {
 		return nil, fmt.Errorf("initialize sqlite readers: %w", err)
 	}
 	store.readDB = readDB
-	_ = os.Chmod(path, 0o600)
+	if !sqliteMemoryPath(path) && keyring != nil && runtime.GOOS != "windows" {
+		if err := os.Chmod(path, 0o600); err != nil {
+			_ = readDB.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("secure sqlite database permissions: %w", err)
+		}
+	} else if !sqliteMemoryPath(path) {
+		_ = os.Chmod(path, 0o600)
+	}
 	return store, nil
 }
 

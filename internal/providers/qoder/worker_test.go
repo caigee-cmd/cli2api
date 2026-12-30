@@ -21,11 +21,18 @@ import (
 func TestWorkerClientHealthModelsQuotaAndAdmin(t *testing.T) {
 	var modelsRefresh string
 	var quotaRefresh string
+	var healthAuth string
 	var adminAuth string
 	var adminAccount string
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/health":
+			healthAuth = r.Header.Get("Authorization")
+			if healthAuth != "Bearer proxy-key" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid worker key"})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true, "ready": true, "hot": true, "uid": "u1", "inFlight": 2, "hasAuthManager": true,
 			})
@@ -65,6 +72,9 @@ func TestWorkerClientHealthModelsQuotaAndAdmin(t *testing.T) {
 	health, status, err := client.Health(context.Background(), worker.URL)
 	if err != nil || status != 200 || !health.OK || !health.Ready || health.UID != "u1" {
 		t.Fatalf("health status=%d err=%v health=%+v", status, err, health)
+	}
+	if healthAuth != "Bearer proxy-key" {
+		t.Fatalf("health auth = %q", healthAuth)
 	}
 
 	models, status, _, err := client.Models(context.Background(), worker.URL, true)
@@ -219,6 +229,9 @@ func TestWaitForAuthManagerRetriesUntilReady(t *testing.T) {
 		if r.URL.Path != "/health" {
 			t.Fatalf("path = %s", r.URL.Path)
 		}
+		if got := r.Header.Get("Authorization"); got != "Bearer proxy-key" {
+			t.Errorf("health auth = %q", got)
+		}
 		n := hits.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "hasAuthManager": n >= 3})
 	}))
@@ -226,7 +239,7 @@ func TestWaitForAuthManagerRetriesUntilReady(t *testing.T) {
 
 	got, err := WaitForAuthManager(context.Background(), func() (string, bool) {
 		return worker.URL, true
-	}, time.Second, 10*time.Millisecond)
+	}, "proxy-key", time.Second, 10*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +254,7 @@ func TestWaitForAuthManagerRetriesUntilReady(t *testing.T) {
 func TestWaitForAuthManagerTimesOutWhileConnecting(t *testing.T) {
 	_, err := WaitForAuthManager(context.Background(), func() (string, bool) {
 		return "http://127.0.0.1:1", true
-	}, 40*time.Millisecond, 10*time.Millisecond)
+	}, "proxy-key", 40*time.Millisecond, 10*time.Millisecond)
 	if !errors.Is(err, ErrWorkerNotWarm) {
 		t.Fatalf("err = %v", err)
 	}

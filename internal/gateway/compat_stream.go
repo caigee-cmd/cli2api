@@ -652,7 +652,7 @@ func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) bool {
 				call.ID = delta.ID
 			}
 			if delta.Function.Name != "" {
-				call.Name = delta.Function.Name
+				call.Name = mergeToolName(call.Name, delta.Function.Name)
 			}
 			fragment := argumentFragment(delta.Function.Arguments)
 			call.Arguments = mergeToolArguments(call.Arguments, fragment)
@@ -747,6 +747,24 @@ func mergeToolArguments(base, fragment string) string {
 	}
 	if len(fragment) >= 8 && strings.HasSuffix(base, fragment) {
 		return base
+	}
+	return base + fragment
+}
+
+// mergeToolName joins incremental name deltas while accepting providers that
+// repeat the accumulated name in a later chunk.
+func mergeToolName(base, fragment string) string {
+	if fragment == "" {
+		return base
+	}
+	if base == "" {
+		return fragment
+	}
+	if fragment == base || strings.HasSuffix(base, fragment) {
+		return base
+	}
+	if strings.HasPrefix(fragment, base) {
+		return fragment
 	}
 	return base + fragment
 }
@@ -938,6 +956,7 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 	thinkingStarted := false
 	thinkingBlockIndex := -1
 	toolBlocks := map[int]int{}
+	pendingToolNames := map[int]string{}
 	nextBlock := 0
 	closeThinking := func() error {
 		if !thinkingStarted {
@@ -958,6 +977,27 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 		}
 		textStarted = false
 		return nil
+	}
+	startToolBlock := func(index int, call *proxyToolCall) error {
+		if _, exists := toolBlocks[index]; exists {
+			return nil
+		}
+		if call == nil || call.Name == "" {
+			return nil
+		}
+		if err := closeThinking(); err != nil {
+			return err
+		}
+		if err := closeText(); err != nil {
+			return err
+		}
+		blockIndex := nextBlock
+		nextBlock++
+		toolBlocks[index] = blockIndex
+		if call.ID == "" {
+			call.ID = fmt.Sprintf("toolu_%s_%d", requestID, index)
+		}
+		return writeSSEEvent(writer, "content_block_start", map[string]any{"type": "content_block_start", "index": blockIndex, "content_block": map[string]any{"type": "tool_use", "id": call.ID, "name": translate.RestoreToolCallName(call.Name, toolNames), "input": map[string]any{}}})
 	}
 	stats, output, err := consumeOpenAIStream(body, func(chunk *openAIDeltaFrame, current *streamedChatOutput) error {
 		for _, choice := range chunk.Choices {
@@ -998,35 +1038,34 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 					return err
 				}
 			}
-			for callPosition, delta := range choice.Delta.ToolCalls {
-				if err := closeThinking(); err != nil {
-					return err
-				}
+			for callPosition := range choice.Delta.ToolCalls {
 				index, ok := resolvedCallIndex(current, callPosition)
 				if !ok {
 					continue
 				}
-				_, exists := toolBlocks[index]
-				if !exists && delta.Function.Name != "" {
-					if textStarted {
-						if err := closeText(); err != nil {
+				call := current.toolCalls[index]
+				if call == nil || call.Name == "" {
+					continue
+				}
+				previousName, pending := pendingToolNames[index]
+				pendingToolNames[index] = call.Name
+				if !pending || previousName != call.Name {
+					if choice.FinishReason != "" {
+						if err := startToolBlock(index, call); err != nil {
 							return err
 						}
 					}
-					blockIndex := nextBlock
-					nextBlock++
-					toolBlocks[index] = blockIndex
-					callID := delta.ID
-					if callID == "" {
-						callID = fmt.Sprintf("toolu_%s_%d", requestID, index)
-					}
-					if err := writeSSEEvent(writer, "content_block_start", map[string]any{"type": "content_block_start", "index": blockIndex, "content_block": map[string]any{"type": "tool_use", "id": callID, "name": translate.RestoreToolCallName(delta.Function.Name, toolNames), "input": map[string]any{}}}); err != nil {
+					continue
+				}
+				if err := startToolBlock(index, call); err != nil {
+					return err
+				}
+			}
+			if choice.FinishReason != "" {
+				for index := range pendingToolNames {
+					if err := startToolBlock(index, current.toolCalls[index]); err != nil {
 						return err
 					}
-					exists = true
-				}
-				if !exists {
-					continue
 				}
 			}
 		}
@@ -1041,6 +1080,11 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 	}
 	if err := closeText(); err != nil {
 		return stats, err
+	}
+	for index, call := range output.toolCalls {
+		if err := startToolBlock(index, call); err != nil {
+			return stats, err
+		}
 	}
 	// Arguments are held until the block closes so they can be normalized
 	// first: a damaged buffer would otherwise reach the client as several
@@ -1098,10 +1142,7 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 	reasoningStarted := false
 	reasoningID := "rs_" + requestID
 	reasoningText := strings.Builder{}
-	toolAnnounced := map[int]bool{}
 	toolCallIDs := map[int]string{}
-	toolCallNames := map[int]string{}
-	toolOutputIndexes := map[int]int{}
 	nextOutputIndex := 0
 	reasoningOutputIndex := -1
 	textOutputIndex := -1
@@ -1170,26 +1211,8 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 				if delta.ID != "" {
 					toolCallIDs[index] = delta.ID
 				}
-				if delta.Function.Name != "" {
-					toolCallNames[index] = delta.Function.Name
-				}
 				if toolCallIDs[index] == "" {
 					toolCallIDs[index] = fmt.Sprintf("call_%s_%d", requestID, index)
-				}
-				if delta.Function.Name != "" && !toolAnnounced[index] {
-					toolOutputIndexes[index] = nextOutputIndex
-					nextOutputIndex++
-					item := map[string]any{"id": fmt.Sprintf("fc_%s_%d", requestID, index), "type": "function_call", "status": "in_progress", "call_id": toolCallIDs[index], "name": toolCallNames[index], "arguments": ""}
-					if namespace, name, custom := translate.DecodeCustomToolName(toolCallNames[index]); custom {
-						item = map[string]any{"id": fmt.Sprintf("ctc_%s_%d", requestID, index), "type": "custom_tool_call", "status": "in_progress", "call_id": toolCallIDs[index], "name": name, "input": ""}
-						if namespace != "" {
-							item["namespace"] = namespace
-						}
-					}
-					if err := eventWriter.write("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": toolOutputIndexes[index], "item": item}); err != nil {
-						return err
-					}
-					toolAnnounced[index] = true
 				}
 				// Arguments are not streamed as deltas: a damaged buffer would
 				// reach the client as fragments that never parse. The normalized
@@ -1229,11 +1252,8 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 			}
 		}
 		item := proxyToolCallItem(requestID, callIndex, call)
-		outputIndex, ok := toolOutputIndexes[callIndex]
-		if !ok {
-			outputIndex = nextOutputIndex
-			nextOutputIndex++
-		}
+		outputIndex := nextOutputIndex
+		nextOutputIndex++
 		if namespace, name, custom := translate.DecodeCustomToolName(call.Name); custom {
 			input := ""
 			var payload struct {
@@ -1244,14 +1264,12 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 			} else {
 				input = call.Arguments
 			}
-			if !toolAnnounced[callIndex] {
-				added := map[string]any{"id": item["id"], "type": "custom_tool_call", "status": "in_progress", "call_id": call.ID, "name": name, "input": ""}
-				if namespace != "" {
-					added["namespace"] = namespace
-				}
-				if err := eventWriter.write("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": outputIndex, "item": added}); err != nil {
-					return stats, err
-				}
+			added := map[string]any{"id": item["id"], "type": "custom_tool_call", "status": "in_progress", "call_id": call.ID, "name": name, "input": ""}
+			if namespace != "" {
+				added["namespace"] = namespace
+			}
+			if err := eventWriter.write("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": outputIndex, "item": added}); err != nil {
+				return stats, err
 			}
 			if input != "" {
 				if err := eventWriter.write("response.custom_tool_call_input.delta", map[string]any{"type": "response.custom_tool_call_input.delta", "output_index": outputIndex, "item_id": item["id"], "call_id": call.ID, "delta": input}); err != nil {
@@ -1262,10 +1280,8 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 				return stats, err
 			}
 		} else {
-			if !toolAnnounced[callIndex] {
-				if err := eventWriter.write("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": outputIndex, "item": map[string]any{"id": item["id"], "type": "function_call", "status": "in_progress", "call_id": call.ID, "name": call.Name, "arguments": ""}}); err != nil {
-					return stats, err
-				}
+			if err := eventWriter.write("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": outputIndex, "item": map[string]any{"id": item["id"], "type": "function_call", "status": "in_progress", "call_id": call.ID, "name": call.Name, "arguments": ""}}); err != nil {
+				return stats, err
 			}
 			// The normalized string goes out once, as a single delta followed by
 			// done: clients that concatenate deltas get the same text as clients

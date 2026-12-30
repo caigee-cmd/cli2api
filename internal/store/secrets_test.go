@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -31,6 +32,56 @@ func testKeyring(t *testing.T, activeID string, active []byte, rotations map[str
 		t.Fatalf("new keyring: %v", err)
 	}
 	return ring
+}
+
+func TestOpenStoreWithSecretsRestrictsExistingDataDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows ACLs do not use POSIX mode bits")
+	}
+
+	dataDir := filepath.Join(t.TempDir(), "shared-data")
+	if err := os.Mkdir(dataDir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dataDir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+
+	databasePath := filepath.Join(dataDir, "qoder.db")
+	store, err := OpenStoreWithSecrets(context.Background(), databasePath, testKeyring(t, "active", testMasterKey(0x77), nil), filepath.Join(dataDir, "backups"))
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("secure store opened inside a group-accessible data directory")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "private") {
+		t.Fatalf("open error = %v, want private directory guidance", err)
+	}
+
+	info, err := os.Stat(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o770 {
+		t.Fatalf("data directory mode changed to %04o, want 0770 after fail-closed startup", got)
+	}
+}
+
+func TestSQLiteMemoryPathRequiresARealMemoryURI(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{path: ":memory:", want: true},
+		{path: "file::memory:?cache=shared", want: true},
+		{path: "file:shared?mode=memory&cache=shared", want: true},
+		{path: "/data/database-mode=memory.sqlite", want: false},
+		{path: "relative/mode=memory.db", want: false},
+	}
+	for _, tc := range cases {
+		if got := sqliteMemoryPath(tc.path); got != tc.want {
+			t.Errorf("sqliteMemoryPath(%q) = %t, want %t", tc.path, got, tc.want)
+		}
+	}
 }
 
 type legacySecretFixture struct {

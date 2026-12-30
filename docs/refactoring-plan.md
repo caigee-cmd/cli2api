@@ -103,6 +103,9 @@ last-updated: 2026-12-30
 | R97 | Responses 完整历史误用续接状态上限 | 协议正确性 | 本地完成 |
 | R98 | WorkBuddy 重试上限与实际发送值一致 | 供应商协议 | 本地完成 |
 | R99 | Rolling gateway 启动误结束另一进程请求 | 发布连续性 | 本地完成 |
+| R100 | 旧版 Qoder Worker 健康状态绕过密钥 | 本机信息隔离 | 本地完成 |
+| R101 | SQLite 数据目录权限未强制 | 本机数据隔离 | 本地完成 |
+| R102 | 跨分片工具名被覆盖 | 协议正确性 | 本地完成 |
 
 ---
 
@@ -783,6 +786,24 @@ last-updated: 2026-12-30
 
 - 为满足线上平滑升级而并行启动候选进程时，应用启动曾把 SQLite 中所有未结束的请求都当成崩溃遗留。新进程因此会在首个 SQL 更新中关闭旧进程仍在处理的 SSE 请求记录。
 - 启动只清理超过统一请求日志陈旧阈值的行。回归覆盖已有进程仍在处理的最近 SSE 和超过六小时的崩溃残留。
+
+## R100 旧版 Qoder Worker 健康状态绕过密钥（本地完成）
+
+- /health 在 PROXY_API_KEY 检查之前返回账号、登录 URL 和运行诊断。Worker 虽然只监听 127.0.0.1，本机其他进程仍能在没有 Worker 密钥的情况下读取该响应。
+- /health 现先通过 Worker API 密钥检查。Qoder 运行时探测、登录等待和管理面健康检查统一携带密钥，远端客户端接口不变。
+- 验证：Worker 监听路由回归、Go WorkerClient 密钥头测试、Qoder 运行时登录等待测试，以及 Worker 全套测试。
+
+## R101 SQLite 数据目录权限未强制（本地完成）
+
+- 生产 SQLite 打开路径之前不检查已有数据目录权限，并忽略数据库文件 chmod 0600 失败。在组可读目录和非文件所有者服务进程的组合下，启动仍可能继续使用组可读数据库。
+- 安全启动现在要求 Unix 数据目录仅所有者可访问，已有宽权限目录会以明确错误停止启动。安全 store 也会在数据库文件权限无法收紧时停止。
+- 验证：Linux 目标回归确认已有 0770 数据目录触发安全失败。Windows 因 ACL 不使用 POSIX mode bits，保持宿主 ACL 管理边界。
+
+## R102 跨分片工具名被覆盖（本地完成）
+
+- 上游把函数名分成多个 tool_calls.function.name delta 时，Chat 聚合器和流式归一器会用最后一个分片覆盖前缀。原生 Chat、Anthropic Messages 和 Responses 消费端可能因此看到截断的工具名。
+- 新增与工具参数兼容的增量/累积工具名合并。Messages 等不能在既有 content_block_start 中追加 name 的协议，会在工具名稳定后再声明工具块。Responses 转换也在累计结束后生成带完整名称的 response.output_item.added。
+- 验证：覆盖聚合器、Chat wire stream、Messages 与 Responses 转换的跨分片名称回归。
 
 ## 历史执行顺序
 

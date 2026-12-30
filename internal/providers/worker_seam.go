@@ -132,14 +132,14 @@ type WorkerRuntime interface {
 	AdminAction(action string) (AdminSpec, bool)
 	// WaitForAuthManager blocks until the worker reports its auth manager is
 	// ready, returning the canonical worker URL.
-	WaitForAuthManager(ctx context.Context, lookup func() (string, bool), timeout, interval time.Duration) (string, error)
+	WaitForAuthManager(ctx context.Context, lookup func() (string, bool), proxyAPIKey string, timeout, interval time.Duration) (string, error)
 	// LoginCompleteAuthType maps a successful admin response to the auth type
 	// that should be synced into the credential store ("" means no sync).
 	LoginCompleteAuthType(syncAuth string, responseBody []byte) string
 	// WorkerAdmin forwards one admin HTTP request to the worker.
 	WorkerAdmin(ctx context.Context, workerURL, accountID, proxyAPIKey, method, path, contentType string, body []byte) (status int, header http.Header, responseBody []byte, err error)
 	// WorkerHealth reads /health with a short probe timeout.
-	WorkerHealth(ctx context.Context, workerURL string) (WorkerHealth, int, error)
+	WorkerHealth(ctx context.Context, workerURL, proxyAPIKey string) (WorkerHealth, int, error)
 	// WorkerModels reads /admin/models and normalizes entries into ModelInfo.
 	WorkerModels(ctx context.Context, workerURL, proxyAPIKey string) (models []ModelInfo, status int, rawBody string, err error)
 	// WorkerQuota reads /admin/quota (refresh when force is true).

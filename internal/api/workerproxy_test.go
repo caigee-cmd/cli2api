@@ -24,6 +24,11 @@ func TestWaitForWorkerAuthManagerRetriesUntilReady(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		if got := r.Header.Get("Authorization"); got != "Bearer proxy-key" {
+			t.Errorf("health auth = %q", got)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		n := hits.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok": true, "hasAuthManager": n >= 3,
@@ -33,7 +38,7 @@ func TestWaitForWorkerAuthManagerRetriesUntilReady(t *testing.T) {
 
 	got, err := waitForWorkerAuthManager(context.Background(), func() (string, bool) {
 		return worker.URL, true
-	}, time.Second, 10*time.Millisecond)
+	}, "proxy-key", time.Second, 10*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +53,7 @@ func TestWaitForWorkerAuthManagerRetriesUntilReady(t *testing.T) {
 func TestWaitForWorkerAuthManagerTimesOutWhileConnecting(t *testing.T) {
 	_, err := waitForWorkerAuthManager(context.Background(), func() (string, bool) {
 		return "http://127.0.0.1:1", true
-	}, 40*time.Millisecond, 10*time.Millisecond)
+	}, "proxy-key", 40*time.Millisecond, 10*time.Millisecond)
 	if !errors.Is(err, errWorkerNotWarm) {
 		t.Fatalf("err = %v", err)
 	}
@@ -76,11 +81,21 @@ func TestDeviceLoginWaitsForAuthManagerThenOpens(t *testing.T) {
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/health":
+			if got := r.Header.Get("Authorization"); got != "Bearer secret" {
+				t.Errorf("health auth = %q", got)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			n := healthHits.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true, "hasAuthManager": n >= 2,
 			})
 		case "/admin/login/device":
+			if got := r.Header.Get("Authorization"); got != "Bearer secret" {
+				t.Errorf("admin auth = %q", got)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			if healthHits.Load() < 2 {
 				t.Fatal("login reached worker before AuthManager was ready")
 			}

@@ -162,6 +162,58 @@ func TestStreamWithoutIndexKeepsOneCall(t *testing.T) {
 	}
 }
 
+func TestStreamJoinsSplitToolNameFragments(t *testing.T) {
+	output := feedChunks(t,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_","arguments":"{\"city\":"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}`,
+	)
+	calls := output.calls()
+	if len(calls) != 1 || calls[0].Name != "get_weather" || calls[0].Arguments != `{"city":"Paris"}` {
+		t.Fatalf("calls = %+v", calls)
+	}
+}
+
+func TestRelayOpenAIStreamJoinsSplitToolNameFragments(t *testing.T) {
+	input := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_","arguments":"{\"city\":"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	output := httptest.NewRecorder()
+	stats, err := RelayOpenAIStream(output, strings.NewReader(input))
+	if err != nil || !stats.SawDone {
+		t.Fatalf("stats=%+v err=%v body=%s", stats, err, output.Body.String())
+	}
+	if !strings.Contains(output.Body.String(), `"name":"get_weather"`) {
+		t.Fatalf("split tool name was lost: %s", output.Body.String())
+	}
+}
+
+func TestCompatibilityRelaysPreserveSplitToolNameFragments(t *testing.T) {
+	input := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_","arguments":"{\"city\":"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	relays := map[string]func(io.Writer) error{
+		"messages": func(dst io.Writer) error {
+			_, err := RelayAnthropicStream(dst, strings.NewReader(input), "req", "model")
+			return err
+		},
+		"responses": func(dst io.Writer) error {
+			_, err := RelayResponsesStream(dst, strings.NewReader(input), "req", "model", nil)
+			return err
+		},
+	}
+	for protocol, relay := range relays {
+		t.Run(protocol, func(t *testing.T) {
+			var output strings.Builder
+			if err := relay(&output); err != nil {
+				t.Fatalf("relay error = %v", err)
+			}
+			if !strings.Contains(output.String(), `"name":"get_weather"`) || strings.Contains(output.String(), `"name":"get_"`) {
+				t.Fatalf("split tool name was lost or sent incomplete: %s", output.String())
+			}
+		})
+	}
+}
+
 // Two calls that both report index 0 must stay separate calls.
 func TestStreamZeroIndexPerCallStaysSeparate(t *testing.T) {
 	output := feedChunks(t,

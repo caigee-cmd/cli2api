@@ -34,8 +34,8 @@ func (workerSeam) AdminAction(action string) (providers.AdminSpec, bool) {
 	}, true
 }
 
-func (workerSeam) WaitForAuthManager(ctx context.Context, lookup func() (string, bool), timeout, interval time.Duration) (string, error) {
-	return WaitForAuthManager(ctx, lookup, timeout, interval)
+func (workerSeam) WaitForAuthManager(ctx context.Context, lookup func() (string, bool), proxyAPIKey string, timeout, interval time.Duration) (string, error) {
+	return WaitForAuthManager(ctx, lookup, proxyAPIKey, timeout, interval)
 }
 
 func (workerSeam) LoginCompleteAuthType(syncAuth string, responseBody []byte) string {
@@ -52,8 +52,8 @@ func (workerSeam) WorkerAdmin(ctx context.Context, workerURL, accountID, proxyAP
 	return client.Admin(ctx, workerURL, method, path, contentType, body)
 }
 
-func (workerSeam) WorkerHealth(ctx context.Context, workerURL string) (providers.WorkerHealth, int, error) {
-	client := WorkerClient{HTTP: providers.NewHTTPClient(2 * time.Second)}
+func (workerSeam) WorkerHealth(ctx context.Context, workerURL, proxyAPIKey string) (providers.WorkerHealth, int, error) {
+	client := WorkerClient{HTTP: providers.NewHTTPClient(2 * time.Second), ProxyAPIKey: proxyAPIKey}
 	health, status, err := client.Health(ctx, workerURL)
 	if err != nil {
 		return providers.WorkerHealth{}, status, err

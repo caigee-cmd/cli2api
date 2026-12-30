@@ -33,7 +33,7 @@ func (m *Manager) WorkerAdmin(ctx context.Context, input providers.AdminRequest)
 		return fail("account_not_running", providers.ErrAccountNotRunning)
 	}
 	if spec.WaitForAuthManager {
-		ready, err := worker.WaitForAuthManager(ctx, func() (string, bool) { return url, true }, 90*time.Second, 200*time.Millisecond)
+		ready, err := worker.WaitForAuthManager(ctx, func() (string, bool) { return url, true }, m.ProxyAPIKey(), 90*time.Second, 200*time.Millisecond)
 		if err != nil {
 			return fail("not_ready", err)
 		}

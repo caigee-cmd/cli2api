@@ -730,6 +730,11 @@ function maybeStartServer() {
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, `http://${host}:${port}`);
+      // Health includes per-account state, so it shares the worker API-key
+      // boundary with the management and chat routes.
+      if (!authOK(req)) {
+        return sendJSON(res, 401, { error: { code: "invalid_api_key", message: "unauthorized" } });
+      }
       if (url.pathname === "/health") {
         const mgr = getAuthManager();
         const user = mgr && typeof mgr.getUserInfo === "function" ? mgr.getUserInfo() : null;
@@ -764,10 +769,6 @@ function maybeStartServer() {
             message: loginState.message,
           },
         });
-      }
-      // Management + chat both require PROXY_API_KEY when configured.
-      if (!authOK(req)) {
-        return sendJSON(res, 401, { error: { code: "invalid_api_key", message: "unauthorized" } });
       }
       if (req.method === "GET" && url.pathname === "/admin/models") {
         const refresh = url.searchParams.get("refresh") === "1";

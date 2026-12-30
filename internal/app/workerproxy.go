@@ -10,8 +10,8 @@ import (
 
 var ErrWorkerNotWarm = qoder.ErrWorkerNotWarm
 
-func WaitForWorkerAuthManager(ctx context.Context, lookup func() (string, bool), timeout, interval time.Duration) (string, error) {
-	return qoder.WaitForAuthManager(ctx, lookup, timeout, interval)
+func WaitForWorkerAuthManager(ctx context.Context, lookup func() (string, bool), proxyAPIKey string, timeout, interval time.Duration) (string, error) {
+	return qoder.WaitForAuthManager(ctx, lookup, proxyAPIKey, timeout, interval)
 }
 
 func EntryModelRegions(entry map[string]any) []string { return control.EntryModelRegions(entry) }

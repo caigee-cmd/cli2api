@@ -77,6 +77,9 @@ func OpenStoreWithSecrets(ctx context.Context, path string, keyring *secrets.Key
 	if keyring == nil {
 		return nil, fmt.Errorf("secret keyring required")
 	}
+	if err := secureSQLiteDataDirectory(path); err != nil {
+		return nil, fmt.Errorf("secure sqlite data directory: %w", err)
+	}
 	store, err := openStore(path, keyring)
 	if err != nil {
 		return nil, err

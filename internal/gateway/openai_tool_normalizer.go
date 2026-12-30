@@ -93,7 +93,7 @@ func (n *openAIToolNormalizer) absorbCalls(rawCalls []any) {
 			entry.ID = id
 		}
 		if name != "" {
-			entry.Name = name
+			entry.Name = mergeToolName(entry.Name, name)
 		}
 		merged := mergeToolArguments(entry.Arguments, arguments)
 		if merged != entry.Arguments {

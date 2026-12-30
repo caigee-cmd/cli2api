@@ -203,7 +203,7 @@ func (m *Manager) refreshOne(ctx context.Context, item Item, forceQuota bool) er
 		_ = m.store.Observe(ctx, item.ID, "", "error", err.Error(), KindUnavailable)
 		return err
 	}
-	health, statusCode, err := worker.WorkerHealth(ctx, item.URL)
+	health, statusCode, err := worker.WorkerHealth(ctx, item.URL, m.ProxyAPIKey())
 	if err != nil {
 		if statusCode == 0 {
 			m.applyHealthObservation(ctx, item.ID, healthVersion, AccountHealthObservation{
@@ -483,7 +483,7 @@ func (m *Manager) probeHealthOnly(ctx context.Context, item Item) (bool, error) 
 	if worker == nil {
 		return false, fmt.Errorf("no child-process worker runtime registered for provider %s", item.Provider)
 	}
-	health, statusCode, err := worker.WorkerHealth(probeCtx, item.URL)
+	health, statusCode, err := worker.WorkerHealth(probeCtx, item.URL, m.ProxyAPIKey())
 	if err != nil {
 		return false, err
 	}

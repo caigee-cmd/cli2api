@@ -635,6 +635,26 @@ updater 现在在异步准备/apply 前持久化状态；重启时恢复 host �
 
 定向回归覆盖角色帧之后的换号、三种兼容协议的截断工具参数、无效终止和上游连接在有效终止后仍然打开。Chromium 通过模拟上游验证多行 SSE、错误帧、提前 EOF 和客户端权限失败。
 
+### 2.88 Legacy Qoder Worker 健康状态绕过 API key（本地修复）
+
+旧版 Qoder Worker 的 /health 在 authOK 之前返回账号标识、登录 URL、错误诊断和模型/目录状态。它绑定在 127.0.0.1，但本机其他进程可直接读取。现在 Worker 先校验 PROXY_API_KEY 再处理 /health；Go WorkerClient 的健康探测、运行时健康状态和登录等待都携带 Worker 密钥。
+
+验证覆盖 Go 健康客户端发送的授权头、登录等待使用的授权头、Node Worker 路由顺序和 Worker 全套测试。此修复保护本机 Worker 诊断；标准审计未使用真实上游账号，未断言设备授权 URL 的具体内容或权限。
+
+### 2.89 SQLite 私有目录权限未强制（本地修复）
+
+生产安全 store 原来以 0700 创建数据目录，但对已有目录不检查权限。数据库打开后还会忽略 chmod 0600 错误。在非文件所有者进程通过组权限读写现有 SQLite 文件时，其他组成员可能读取数据库中的账号和请求元数据。外部 keyring 仍加密提供商凭证和 Responses 状态。
+
+Unix 安全 store 现在拒绝已有组/其他用户可访问的数据目录，并将数据库文件权限收紧失败作为启动错误处理。回归在 Linux 目标上复现 0770 目录并验证打开被拒绝。Windows ACL 不由 POSIX mode bits 控制，仍由宿主负责。
+
+### 2.90 跨分片工具名只保留最后一段（本地修复）
+
+兼容流可以将 tool_calls.function.name 分成多个连续的 SSE delta。Chat 累积器和 OpenAI 工具参数归一器之前直接覆盖工具名，因此下游可能只收到最后一个名称分片。Messages 的 content_block_start.name 和 Responses 的 response.output_item.added.item.name 也各自固定为首次已发送名称。
+
+现在工具名按增量或累计字符串合并。Anthropic Messages 转换在名称稳定后才发工具块；Responses 在完整名称可用后发 response.output_item.added。工具参数现有缓冲和归一行为保持统一。
+
+验证覆盖聚合器、Chat SSE 以及 Messages 与 Responses 兼容流中的分片工具名，并保留现有工具参数、工具名清洗和三种协议测试。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
