@@ -673,8 +673,8 @@ func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) bool {
 }
 
 // resolveToolCallIndex keeps fragments with one call together. Stable call IDs
-// identify interleaved calls, while an omitted index falls back to the item's
-// position in the upstream delta.
+// identify interleaved calls. Without an explicit index or call ID, a new
+// name at position zero starts a separate call, matching prior behavior.
 func (o *streamedChatOutput) resolveToolCallIndex(declared *int, id, name string, position, lastIndex int) int {
 	if index, ok := findToolCallIndexByID(o.toolCalls, id); ok {
 		return index
@@ -683,17 +683,34 @@ func (o *streamedChatOutput) resolveToolCallIndex(declared *int, id, name string
 	if declared != nil {
 		index = *declared
 	}
-	if toolCallHasConflictingID(o.toolCalls[index], id) {
-		return maxToolCallIndex(o.toolCalls) + 1
-	}
 	if declared != nil {
+		if toolCallHasConflictingID(o.toolCalls[index], id) {
+			return maxToolCallIndex(o.toolCalls) + 1
+		}
 		return index
 	}
 	startsCall := id != "" || name != ""
-	if !startsCall && lastIndex >= 0 {
+	if startsCall {
+		if position == 0 && !o.callIsDifferent(position, id, name) {
+			return position
+		}
+		return maxToolCallIndex(o.toolCalls) + 1
+	}
+	if lastIndex >= 0 {
 		return lastIndex
 	}
-	return index
+	return position
+}
+
+func (o *streamedChatOutput) callIsDifferent(index int, id, name string) bool {
+	existing := o.toolCalls[index]
+	if existing == nil || (existing.Name == "" && existing.ID == "") {
+		return false
+	}
+	if id != "" && existing.ID != "" {
+		return existing.ID != id
+	}
+	return name != "" && existing.Name != "" && existing.Name != name
 }
 
 func maxToolCallIndex(calls map[int]*proxyToolCall) int {

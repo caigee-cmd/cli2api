@@ -185,6 +185,17 @@ func TestStreamAssemblesMixedIncrementalAndCumulativeNameDeltas(t *testing.T) {
 	}
 }
 
+func TestStreamWithoutIndexKeepsDistinctNamedCallsSeparate(t *testing.T) {
+	output := feedChunks(t,
+		`{"choices":[{"delta":{"tool_calls":[{"function":{"name":"first","arguments":"{\"n\":1}"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"function":{"name":"second","arguments":"{\"n\":2}"}}]},"finish_reason":"tool_calls"}]}`,
+	)
+	calls := output.calls()
+	if len(calls) != 2 || calls[0].Name != "first" || calls[1].Name != "second" {
+		t.Fatalf("calls = %+v", calls)
+	}
+}
+
 func TestStreamJoinsRepeatedNamePieces(t *testing.T) {
 	output := feedChunks(t,
 		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f","arguments":"{}"}}]}}]}`,
@@ -233,8 +244,8 @@ func TestStreamCollapsesRepeatedCompleteToolName(t *testing.T) {
 }
 
 func TestRelayOpenAIStreamJoinsSplitToolNameFragments(t *testing.T) {
-	input := `data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"get_","arguments":"{\"city\":"}}]}}]}` + "\n\n" +
-		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+	input := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_","arguments":"{\"city\":"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
 		"data: [DONE]\n\n"
 	output := httptest.NewRecorder()
 	stats, err := RelayOpenAIStream(output, strings.NewReader(input))
@@ -243,6 +254,20 @@ func TestRelayOpenAIStreamJoinsSplitToolNameFragments(t *testing.T) {
 	}
 	if !strings.Contains(output.Body.String(), `"name":"get_weather"`) {
 		t.Fatalf("split tool name was lost: %s", output.Body.String())
+	}
+}
+
+func TestRelayOpenAIStreamWithoutIndexKeepsDistinctNamedCallsSeparate(t *testing.T) {
+	input := `data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"first","arguments":"{\"n\":1}"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"second","arguments":"{\"n\":2}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	output := httptest.NewRecorder()
+	if _, err := RelayOpenAIStream(output, strings.NewReader(input)); err != nil {
+		t.Fatalf("relay error = %v body=%s", err, output.Body.String())
+	}
+	body := output.Body.String()
+	if !strings.Contains(body, `"name":"first"`) || !strings.Contains(body, `"name":"second"`) {
+		t.Fatalf("distinct tools were merged: %s", body)
 	}
 }
 
@@ -292,7 +317,8 @@ func TestAnthropicStreamDoesNotStartToolBlockForArgumentsOnlyDelta(t *testing.T)
 func TestStreamZeroIndexPerCallStaysSeparate(t *testing.T) {
 	output := feedChunks(t,
 		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"a","arguments":"{\"x\":1}"}}]}}]}`,
-		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"b","arguments":"{\"y\":2}"}}]},"finish_reason":"tool_calls"}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"name":"b","arguments":"{\"y\":"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","function":{"arguments":"2}"}}]},"finish_reason":"tool_calls"}]}`,
 	)
 	calls := output.calls()
 	if len(calls) != 2 {

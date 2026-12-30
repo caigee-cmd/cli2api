@@ -114,20 +114,31 @@ func (n *openAIToolNormalizer) resolveIndex(call map[string]any, id, name string
 	if declared >= 0 {
 		index = declared
 	}
-	if toolCallHasConflictingID(n.calls[index], id) {
-		return n.nextIndex()
-	}
 	if declared >= 0 {
+		if toolCallHasConflictingID(n.calls[index], id) {
+			return n.nextIndex()
+		}
 		return index
 	}
 	startsCall := id != "" || name != ""
 	if startsCall {
-		return index
+		if !n.callIsDifferent(0, id, name) {
+			return 0
+		}
+		return n.nextIndex()
 	}
-	if fallback := n.lastIndex(position); fallback >= 0 {
-		return fallback
+	return n.lastIndex(position)
+}
+
+func (n *openAIToolNormalizer) callIsDifferent(index int, id, name string) bool {
+	existing := n.calls[index]
+	if existing == nil || (existing.Name == "" && existing.ID == "") {
+		return false
 	}
-	return index
+	if id != "" && existing.ID != "" {
+		return existing.ID != id
+	}
+	return name != "" && existing.Name != "" && existing.Name != name
 }
 
 func (n *openAIToolNormalizer) nextIndex() int {

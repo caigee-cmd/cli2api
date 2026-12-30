@@ -651,9 +651,9 @@ Unix 安全 store 现在将数据目录和数据库收紧到 0700 / 0600，无�
 
 兼容流可以将 tool_calls.function.name 分成多个连续的 SSE delta。Chat 累积器和 OpenAI 工具参数归一器之前直接覆盖工具名，因此下游可能只收到最后一个名称分片。Messages 的 content_block_start.name 和 Responses 的 response.output_item.added.item.name 也各自固定为首次已发送名称。
 
-现在工具名合并支持普通增量与累计前缀，并按稳定工具调用 ID 和显式索引关联跨帧片段，后续帧省略 ID 时不会误拆工具调用。Anthropic Messages 不会因纯参数增量提前固定工具名，Responses 在完整名称可用后发 response.output_item.added。工具参数现有缓冲和归一行为保持统一。
+现在工具名合并支持普通增量与累计前缀，并按稳定工具调用 ID 和显式索引关联跨帧片段，后续帧省略 ID 时不会误拆工具调用；同时保留无索引、无 ID 流中的名称差异新调用判定。Anthropic Messages 不会因纯参数增量提前固定工具名，Responses 在完整名称可用后发 response.output_item.added。工具参数现有缓冲和归一行为保持统一。
 
-验证覆盖聚合器、Chat SSE 以及 Messages 与 Responses 兼容流中的普通分片、重复片段、累计前缀、后续帧省略调用 ID 和参数增量延迟声明，并保留现有工具参数、工具名清洗和三种协议测试。
+验证覆盖聚合器、Chat SSE 以及 Messages 与 Responses 兼容流中的普通分片、重复片段、累计前缀、后续帧省略调用 ID、无索引工具调用分离和参数增量延迟声明，并保留现有工具参数、工具名清洗和三种协议测试。
 
 ### 2.91 OpenAI 流式拒答文本跨协议转换丢失（本地修复）
 
