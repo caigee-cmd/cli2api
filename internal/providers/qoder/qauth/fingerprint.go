@@ -5,29 +5,26 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 )
 
-// CosyVersion is the single client/protocol version cli2api presents to
-// Qoder: the cosy-version header, the bearer payload's cosyVersion, the chat
-// body's business.version and the OpenAPI User-Agent all derive from it.
-// 1.1.81 introduced catalog-v7 and model_key on the business block; the
-// current official CLI is 1.1.108, whose COSY signing algorithm, headers and
-// business endpoints are unchanged from 1.1.89. Keep this aligned with the
-// published CLI rather than the older protocol floor. The desktop check-in
-// version stays separate because campaign endpoints use their own identity.
-const CosyVersion = "1.1.108"
+// DefaultCosyVersion matches Qoder desktop 0.6.12's bundled worker
+// (1.2.2-hotfix.2). QD_COSY_VERSION overrides it.
+const DefaultCosyVersion = "1.2.2-hotfix.2"
+
+// CosyVersion is the default protocol version. Live requests use
+// CosyVersionValue so QD_COSY_VERSION applies.
+const CosyVersion = DefaultCosyVersion
+
+// CosyUserAgent is the default undici fingerprint. Live requests use
+// CosyUserAgentValue so QD_COSY_UA applies.
+const CosyUserAgent = "undici"
 
 // DesktopCosyVersion is the Cosy-Version the official desktop app sends on
-// campaign / check-in requests (hub desktop 0.4.8). Distinct from CosyVersion
-// (CLI / reasoning).
+// campaign / check-in requests (hub desktop 0.4.8). Distinct from the worker
+// runtime version used on chat.
 const DesktopCosyVersion = "0.4.8"
-
-// CosyUserAgent is the User-Agent the current official qodercli leaves on
-// COSY requests. The CLI runs on Bun and lets its bundled fetch supply
-// "Bun/1.4.4"; older npm/Node builds sent "undici". Keep the edition split
-// out of this: both regions use the same runtime.
-const CosyUserAgent = "Bun/1.4.4"
 
 // CosyMachineOS mirrors qodercli's `${arch}_${platform}` value for a Linux
 // x86_64 host, which is how cli2api is deployed.
@@ -40,10 +37,13 @@ const CosyClientIP = "169.254.198.161"
 // applyCosyBusinessHeaders adds the business / scene / client-ip headers
 // qodercli sends on every COSY request.
 func applyCosyBusinessHeaders(h http.Header) {
-	h.Set("cosy-business-product", "cli")
+	profile := currentCosyProfile()
+	h.Set("cosy-business-product", profile.businessProduct)
 	h.Set("cosy-business-type", "agent")
-	h.Set("cosy-scene", "assistant")
-	h.Set("cosy-clientip", CosyClientIP)
+	h.Set("cosy-scene", profile.scene)
+	if profile.cli {
+		h.Set("cosy-clientip", CosyClientIP)
+	}
 }
 
 // UserAgent returns the COSY reasoning User-Agent. Official qodercli does not
@@ -51,13 +51,13 @@ func applyCosyBusinessHeaders(h http.Header) {
 // the UA. Region is accepted for call-site compatibility.
 func UserAgent(region *RegionConfig) string {
 	_ = region
-	return CosyUserAgent
+	return CosyUserAgentValue()
 }
 
 // UserAgentForURL returns the COSY User-Agent for a request URL.
 func UserAgentForURL(rawURL string) string {
 	_ = rawURL
-	return CosyUserAgent
+	return CosyUserAgentValue()
 }
 
 // regionForURL infers the edition from a request URL's host.
@@ -87,9 +87,79 @@ func MachineHostname(uid string) string {
 // cosy-machinehostname.
 func applyClientFingerprint(h http.Header, rawURL, uid string, inferSSE bool) {
 	_ = rawURL
-	h.Set("user-agent", CosyUserAgent)
+	h.Set("user-agent", CosyUserAgentValue())
 	h.Set("cosy-machineos", CosyMachineOS)
 	if inferSSE {
 		h.Set("cosy-machinehostname", MachineHostname(uid))
 	}
 }
+
+// cosyProfile is the live desktop/cli request profile. QD_COSY_PROFILE=cli
+// (or legacy) restores the old CLI headers; the default is the desktop app
+// profile from Qoder 0.6.12. Values are read per call so tests and operators
+// can switch without a restart.
+type cosyProfile struct {
+	version         string
+	userAgent       string
+	cli             bool
+	clientType      string
+	dataPolicy      string
+	businessProduct string
+	scene           string
+	sessionType     string
+}
+
+func currentCosyProfile() cosyProfile {
+	profile := cosyProfile{
+		version:         DefaultCosyVersion,
+		userAgent:       "undici",
+		clientType:      "10",
+		dataPolicy:      "disagree",
+		businessProduct: "app",
+		scene:           "app",
+		sessionType:     "app",
+	}
+	if v := strings.TrimSpace(os.Getenv("QD_COSY_VERSION")); v != "" {
+		profile.version = v
+	}
+	if v := strings.TrimSpace(os.Getenv("QD_COSY_UA")); v != "" {
+		profile.userAgent = v
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("QD_COSY_PROFILE"))) {
+	case "cli", "legacy":
+		profile.cli = true
+		profile.clientType = "5"
+		profile.dataPolicy = "agree"
+		profile.businessProduct = "cli"
+		profile.scene = "assistant"
+		profile.sessionType = "qodercli"
+	}
+	if v := strings.TrimSpace(os.Getenv("QD_COSY_CLIENTTYPE")); v != "" {
+		profile.clientType = v
+	}
+	return profile
+}
+
+// CosyVersionValue is the protocol version after QD_COSY_VERSION.
+func CosyVersionValue() string { return currentCosyProfile().version }
+
+// CosyUserAgentValue is the User-Agent after QD_COSY_UA.
+func CosyUserAgentValue() string { return currentCosyProfile().userAgent }
+
+// CosyProfileCLI reports the CLI fallback profile.
+func CosyProfileCLI() bool { return currentCosyProfile().cli }
+
+// CosyClientType is Cosy-ClientType for the active profile.
+func CosyClientType() string { return currentCosyProfile().clientType }
+
+// CosyDataPolicy is Cosy-Data-Policy for the active profile.
+func CosyDataPolicy() string { return currentCosyProfile().dataPolicy }
+
+// CosyBusinessProduct is Cosy-Business-Product for the active profile.
+func CosyBusinessProduct() string { return currentCosyProfile().businessProduct }
+
+// CosyScene is Cosy-Scene for the active profile.
+func CosyScene() string { return currentCosyProfile().scene }
+
+// CosySessionType is the chat body session_type for the active profile.
+func CosySessionType() string { return currentCosyProfile().sessionType }

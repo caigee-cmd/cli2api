@@ -2,6 +2,7 @@ package trae
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -37,5 +38,50 @@ func TestSetUgHeadersNormalizesDeviceID(t *testing.T) {
 	SetUgHeaders(header, Credential{AccessToken: "at"})
 	if got := header.Get("X-Device-Id"); got != "" {
 		t.Fatalf("missing device id must not be sent: %q", got)
+	}
+}
+
+func TestCNChatDeviceNormalizesHeaders(t *testing.T) {
+	header := http.Header{}
+	SetChatHeaders(header, Credential{UID: "u1", DeviceID: "1234567890123456", MachineID: "abc"})
+	if got := header.Get("X-Device-Id"); len(got) != 15 || !isAllDigits(got) {
+		t.Fatalf("device=%q", got)
+	}
+	if got := header.Get("X-Machine-Id"); len(got) != 64 {
+		t.Fatalf("machine=%q", got)
+	}
+	again := http.Header{}
+	SetChatHeaders(again, Credential{UID: "u1", DeviceID: "1234567890123456", MachineID: "abc"})
+	if again.Get("X-Device-Id") != header.Get("X-Device-Id") || again.Get("X-Machine-Id") != header.Get("X-Machine-Id") {
+		t.Fatal("normalized device headers must be stable")
+	}
+
+	kept := http.Header{}
+	SetChatHeaders(kept, Credential{
+		DeviceID:  "123456789012345",
+		MachineID: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	})
+	if kept.Get("X-Device-Id") != "123456789012345" {
+		t.Fatalf("15-digit id rewritten: %s", kept.Get("X-Device-Id"))
+	}
+	if kept.Get("X-Machine-Id") != "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+		t.Fatalf("64-hex machine rewritten: %s", kept.Get("X-Machine-Id"))
+	}
+}
+
+func TestChatHeadersPassPublicKeyPEM(t *testing.T) {
+	priv, pub, err := generateDeviceKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := http.Header{}
+	SetChatHeaders(header, Credential{DevicePrivateKey: priv})
+	if header.Get("X-Device-Public-Key") == "" || !strings.Contains(header.Get("X-Device-Public-Key"), "BEGIN PUBLIC KEY") {
+		t.Fatalf("derived public key missing: %q", header.Get("X-Device-Public-Key"))
+	}
+	stored := http.Header{}
+	SetChatHeaders(stored, Credential{DevicePublicKey: pub})
+	if got := stored.Get("X-Device-Public-Key"); got != strings.TrimSpace(pub) || !strings.Contains(got, "BEGIN PUBLIC KEY") {
+		t.Fatalf("stored publicKeyPEM was not passed through: %q", got)
 	}
 }

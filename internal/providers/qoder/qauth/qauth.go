@@ -124,9 +124,9 @@ func FetchModelCatalog(ctx context.Context, sess *SessionContext, region *Region
 	return CallGet(ctx, sess, ModelListURL(region))
 }
 
-// openAPIUserAgentVersion is the client version the global OpenAPI endpoints
+// openAPIUserAgentVersion() is the client version the global OpenAPI endpoints
 // expect in the User-Agent header. It mirrors the pinned CLI.
-const openAPIUserAgentVersion = CosyVersion
+func openAPIUserAgentVersion() string { return CosyVersionValue() }
 
 // --- Custom Encoding (Qoder Base64 variant) ---
 
@@ -374,7 +374,7 @@ type cosyPayloadStruct struct {
 
 func BuildPayloadB64(info string) string {
 	p := cosyPayloadStruct{
-		CosyVersion: CosyVersion,
+		CosyVersion: CosyVersionValue(),
 		IdeVersion:  "",
 		Info:        info,
 		RequestID:   uuid.New().String(),
@@ -692,7 +692,7 @@ func commonHeaders(machineID, machineToken, machineType, date, sig string) http.
 	h.Set("appcode", appCode)
 	h.Set("accept", "application/json")
 	h.Set("accept-encoding", "identity")
-	h.Set("cosy-version", CosyVersion)
+	h.Set("cosy-version", CosyVersionValue())
 	h.Set("cosy-clienttype", "5")
 	h.Set("date", date)
 	h.Set("signature", sig)
@@ -1014,7 +1014,7 @@ func openAPITokenRequest(ctx context.Context, urlStr string, payload interface{}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "qoder/"+openAPIUserAgentVersion)
+	req.Header.Set("User-Agent", "qoder/"+openAPIUserAgentVersion())
 
 	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
 	if err != nil {
@@ -1101,17 +1101,18 @@ func drainBody(body io.Reader) {
 
 func makeCommonHeaders(sess *SessionContext, date, bearer, accept string) http.Header {
 	h := http.Header{}
-	h.Set("cosy-data-policy", "agree")
+	profile := currentCosyProfile()
+	h.Set("cosy-data-policy", profile.dataPolicy)
 	h.Set("content-type", "application/json")
 	h.Set("cosy-machinetype", sess.MachineType)
-	h.Set("cosy-clienttype", "5")
+	h.Set("cosy-clienttype", profile.clientType)
 	h.Set("cosy-date", date)
 	h.Set("cosy-user", sess.Identity.UID)
 	h.Set("cosy-key", sess.CosyKey)
 	h.Set("accept", accept)
 	h.Set("authorization", bearer)
 	h.Set("accept-encoding", "identity")
-	h.Set("cosy-version", CosyVersion)
+	h.Set("cosy-version", profile.version)
 	h.Set("cosy-machineid", sess.MachineID)
 	h.Set("cosy-machinetoken", sess.MachineToken)
 	h.Set("login-version", "v2")

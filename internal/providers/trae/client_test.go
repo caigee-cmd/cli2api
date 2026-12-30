@@ -716,8 +716,10 @@ func TestChatNonStreamAggregatesToolsAndReasoning(t *testing.T) {
 		if r.URL.Path != pathChat {
 			t.Fatalf("path=%s", r.URL.Path)
 		}
+		deviceID, machineID := cnChatDevice(Credential{UID: "u1", MachineID: "m1", DeviceID: "d1"})
 		if r.Header.Get("Authorization") != "Cloud-IDE-JWT at" || r.Header.Get("X-Uid") != "u1" ||
-			r.Header.Get("X-Ide-Version") != IdeVersion || r.Header.Get("X-Machine-Id") != "m1" {
+			r.Header.Get("X-Ide-Version") != IdeVersion ||
+			r.Header.Get("X-Machine-Id") != machineID || r.Header.Get("X-Device-Id") != deviceID {
 			t.Fatalf("headers missing: %+v", r.Header)
 		}
 		var body map[string]any
@@ -1625,5 +1627,59 @@ func TestChatRoutesByModelScene(t *testing.T) {
 	}
 	if captured["kimi-k2.6"]["function"] != SecondaryScene {
 		t.Fatalf("secondary-scene model function=%v", captured["kimi-k2.6"]["function"])
+	}
+}
+
+func TestPrepareBodyPadsAvailableToolList(t *testing.T) {
+	out := PrepareBody([]byte(`{"model":"glm-5.3","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]}`), PrimaryScene)
+	var body map[string]any
+	if err := json.Unmarshal(out, &body); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := body["available_tool_list"].([]any)
+	if len(list) != 16 {
+		t.Fatalf("available_tool_list len=%d body=%v", len(list), list)
+	}
+	if list[0] != "client_get_weather" {
+		t.Fatalf("first=%v", list[0])
+	}
+	if list[1] != "__trae_client_tool_slot_1" || list[15] != "__trae_client_tool_slot_15" {
+		t.Fatalf("padding=%v", list)
+	}
+
+	none := PrepareBody([]byte(`{"model":"glm-5.3","messages":[{"role":"user","content":"hi"}],"tool_choice":"none","tools":[{"type":"function","function":{"name":"get_weather"}}]}`), PrimaryScene)
+	if err := json.Unmarshal(none, &body); err != nil {
+		t.Fatal(err)
+	}
+	list, _ = body["available_tool_list"].([]any)
+	if len(list) != 16 || list[0] != "__trae_client_tool_slot_0" {
+		t.Fatalf("placeholder list=%v", list)
+	}
+}
+
+func TestAggregateDropsPlaceholderToolCalls(t *testing.T) {
+	raw := "event: output\ndata: {\"response\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"__trae_client_tool_slot_3\",\"arguments\":\"{}\"}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"client_get_weather\",\"arguments\":\"{\\\"city\\\":\\\"hz\\\"}\"}}]}\n\nevent: done\ndata: {\"finish_reason\":\"tool_calls\"}\n\n"
+	agg, err := Aggregate(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(agg)
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				ToolCalls []struct {
+					Function struct {
+						Name string `json:"name"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(encoded, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	calls := parsed.Choices[0].Message.ToolCalls
+	if len(calls) != 1 || calls[0].Function.Name != "get_weather" {
+		t.Fatalf("calls=%+v", calls)
 	}
 }

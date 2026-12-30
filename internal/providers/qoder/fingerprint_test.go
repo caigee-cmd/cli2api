@@ -20,14 +20,14 @@ func TestDirectSignCarriesClientFingerprint(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if h["User-Agent"] != qauth.CosyUserAgent || h["Cosy-Version"] != qauth.CosyVersion {
+		if h["User-Agent"] != qauth.CosyUserAgentValue() || h["Cosy-Version"] != qauth.CosyVersionValue() {
 			t.Fatalf("%s ua=%q ver=%q", region, h["User-Agent"], h["Cosy-Version"])
 		}
-		if h["Cosy-Data-Policy"] != "agree" {
+		if h["Cosy-Data-Policy"] != "disagree" {
 			t.Fatalf("%s data-policy=%q", region, h["Cosy-Data-Policy"])
 		}
-		if h["Cosy-Business-Product"] != "cli" || h["Cosy-Business-Type"] != "agent" ||
-			h["Cosy-Scene"] != "assistant" || h["Cosy-Clientip"] != qauth.CosyClientIP {
+		if h["Cosy-ClientType"] != "10" || h["Cosy-Business-Product"] != "app" || h["Cosy-Business-Type"] != "agent" ||
+			h["Cosy-Scene"] != "app" || h["Cosy-Clientip"] != "" {
 			t.Fatalf("%s business headers incomplete: %+v", region, h)
 		}
 		if h["Cosy-MachineOS"] != qauth.CosyMachineOS || h["Cosy-MachineHostname"] != qauth.MachineHostname("uid-fp") {

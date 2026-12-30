@@ -163,32 +163,34 @@ func (s *Session) Sign(body, rawURL string, now time.Time) (headers map[string]s
 	raw := payload + "\n" + s.cosyKey + "\n" + date + "\n" + body + "\n" + path
 	sum := md5.Sum([]byte(raw))
 	bearer := "Bearer COSY." + payload + "." + hex.EncodeToString(sum[:])
-	return map[string]string{
+	profile := qauthCurrentProfile()
+	headers = map[string]string{
 		"Accept":                "text/event-stream",
 		"Authorization":         bearer,
 		"Cache-Control":         "no-cache",
 		"Content-Type":          "application/json",
-		"Cosy-ClientType":       "5",
-		"Cosy-Data-Policy":      "agree",
+		"Cosy-ClientType":       profile.clientType,
+		"Cosy-Data-Policy":      profile.dataPolicy,
 		"Cosy-Date":             date,
 		"Cosy-Key":              s.cosyKey,
 		"Cosy-MachineId":        s.MachineID,
 		"Cosy-MachineToken":     s.MachineToken,
 		"Cosy-MachineType":      s.MachineType,
 		"Cosy-User":             s.User.uid(),
-		"Cosy-Version":          COSYVersion,
+		"Cosy-Version":          profile.version,
 		"Login-Version":         "v2",
 		"Accept-Encoding":       "identity",
-		"Cosy-Business-Product": "cli",
+		"Cosy-Business-Product": profile.businessProduct,
 		"Cosy-Business-Type":    "agent",
-		"Cosy-Scene":            "assistant",
-		"Cosy-Clientip":         qauth.CosyClientIP,
-		// Inference SSE: Bun UA + machine OS always; hostname SSE-only
-		// (applyClientFingerprint mirrors this on the bearer path).
-		"User-Agent":           qauth.CosyUserAgent,
-		"Cosy-MachineOS":       qauth.CosyMachineOS,
-		"Cosy-MachineHostname": qauth.MachineHostname(s.User.uid()),
-	}, nil
+		"Cosy-Scene":            profile.scene,
+		"User-Agent":            profile.userAgent,
+		"Cosy-MachineOS":        qauth.CosyMachineOS,
+		"Cosy-MachineHostname":  qauth.MachineHostname(s.User.uid()),
+	}
+	if profile.cli {
+		headers["Cosy-Clientip"] = qauth.CosyClientIP
+	}
+	return headers, nil
 }
 
 // EncodeBody is the custom base64 used when the chat URL carries Encode=1.
@@ -434,4 +436,21 @@ func pkcs7Unpad(padded []byte, size int) ([]byte, error) {
 		}
 	}
 	return padded[:len(padded)-pad], nil
+}
+
+type qoderCosyProfile = struct {
+	version, userAgent, clientType, dataPolicy, businessProduct, scene string
+	cli                                                                bool
+}
+
+func qauthCurrentProfile() qoderCosyProfile {
+	return qoderCosyProfile{
+		version:         qauth.CosyVersionValue(),
+		userAgent:       qauth.CosyUserAgentValue(),
+		clientType:      qauth.CosyClientType(),
+		dataPolicy:      qauth.CosyDataPolicy(),
+		businessProduct: qauth.CosyBusinessProduct(),
+		scene:           qauth.CosyScene(),
+		cli:             qauth.CosyProfileCLI(),
+	}
 }

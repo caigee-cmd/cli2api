@@ -1,7 +1,12 @@
 package trae
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"math/big"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/versionfeed"
@@ -92,11 +97,15 @@ func SetSOLOHeaders(header http.Header, credential Credential, stream bool) {
 	header.Set("X-OS-Version", OSVersion)
 	header.Set("X-Device-Brand", DeviceBrand)
 	header.Set("Request-Traffic-Type", "prod")
-	if credential.MachineID != "" {
-		header.Set("X-Machine-Id", credential.MachineID)
+	deviceID, machineID := cnChatDevice(credential)
+	if machineID != "" {
+		header.Set("X-Machine-Id", machineID)
 	}
-	if credential.DeviceID != "" {
-		header.Set("X-Device-Id", credential.DeviceID)
+	if deviceID != "" {
+		header.Set("X-Device-Id", deviceID)
+	}
+	if pub := strings.TrimSpace(resolvedDevicePublicKey(credential)); pub != "" {
+		header.Set("X-Device-Public-Key", pub)
 	}
 }
 
@@ -116,4 +125,32 @@ func SetCatalogHeaders(header http.Header, credential Credential) {
 		header.Set("X-Ide-Version-Code", code)
 		header.Set("X-App-Version-Code", code)
 	}
+}
+
+var (
+	cnDeviceDigits = regexp.MustCompile(`^[0-9]{15}$`)
+	cnMachineHex   = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+)
+
+// cnChatDevice normalizes Trae CN chat headers to a 15-digit device id and a
+// 64-hex machine id. Values that already match are kept; anything else is
+// hashed with the account uid so the pair stays stable. This does not touch
+// ugDeviceID, which still adds the aha- prefix for non-numeric check-in ids.
+func cnChatDevice(credential Credential) (string, string) {
+	uid := strings.TrimSpace(credential.UID)
+	deviceID := strings.TrimSpace(credential.DeviceID)
+	if !cnDeviceDigits.MatchString(deviceID) {
+		sum := sha256.Sum256([]byte("trae-cn-device\x00" + deviceID + "\x00" + uid))
+		number := new(big.Int).SetBytes(sum[:15])
+		span := big.NewInt(900000000000000)
+		number.Mod(number, span)
+		number.Add(number, big.NewInt(100000000000000))
+		deviceID = fmt.Sprintf("%015d", number.Int64())
+	}
+	machineID := strings.TrimSpace(credential.MachineID)
+	if !cnMachineHex.MatchString(machineID) {
+		sum := sha256.Sum256([]byte("trae-cn-machine\x00" + machineID + "\x00" + uid))
+		machineID = hex.EncodeToString(sum[:])
+	}
+	return deviceID, machineID
 }

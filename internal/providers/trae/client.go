@@ -729,7 +729,7 @@ func (c *Client) ExchangeToken(ctx context.Context, accountID string, credential
 // and nonce, one per line. This path normally does not rotate RefreshToken.
 func (c *Client) exchangeDeviceBound(ctx context.Context, accountID string, credential Credential) (Credential, error) {
 	credential = EnsureDevice(EnsureDeviceKey(credential))
-	pubKey := devicePublicKeyPEM(credential.DevicePrivateKey)
+	pubKey := resolvedDevicePublicKey(credential)
 	if pubKey == "" {
 		return credential, fmt.Errorf("device-bound refresh: invalid device key")
 	}
@@ -1242,8 +1242,8 @@ func outcomeFromAggregate(aggregate map[string]any, fallbackModel string) (provi
 	if len(parsed.Choices) > 0 {
 		out.Content = parsed.Choices[0].Message.Content
 		out.Reasoning = parsed.Choices[0].Message.ReasoningContent
-		out.ToolCalls = parsed.Choices[0].Message.ToolCalls
-		hasTools := len(out.ToolCalls) > 0 && string(out.ToolCalls) != "null"
+		out.ToolCalls = filterPlaceholderToolCalls(parsed.Choices[0].Message.ToolCalls)
+		hasTools := len(out.ToolCalls) > 0 && string(out.ToolCalls) != "null" && string(out.ToolCalls) != "[]"
 		out.FinishReason = normalizeFinishReason(parsed.Choices[0].FinishReason, hasTools)
 	}
 	out.PromptTokens = parsed.Usage.PromptTokens
@@ -1258,6 +1258,21 @@ func outcomeFromAggregate(aggregate map[string]any, fallbackModel string) (provi
 	out.CacheReadTokens = cacheRead
 	out.CacheWriteTokens = parsed.Usage.CacheWriteTokens
 	return out, nil
+}
+
+func filterPlaceholderToolCalls(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return raw
+	}
+	items := remapToolCallsJSON(raw)
+	if len(items) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return raw
+	}
+	return encoded
 }
 
 func classifiedError(status int, body []byte) error {

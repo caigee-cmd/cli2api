@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/caigee-cmd/cli2api/internal/providers/qoder/qauth"
 	"github.com/caigee-cmd/cli2api/internal/translate"
 )
 
@@ -72,8 +73,8 @@ func TestBuildPlainChatBodyFillsChatContextForReasoning(t *testing.T) {
 	if body.Version != "3" {
 		t.Fatalf("version = %q, want 3", body.Version)
 	}
-	if body.SessionType != "qodercli" {
-		t.Fatalf("session_type = %q, want qodercli", body.SessionType)
+	if body.SessionType != "app" {
+		t.Fatalf("session_type = %q, want app", body.SessionType)
 	}
 
 	// chat_context must carry the latest user prompt and the model identity.
@@ -97,7 +98,7 @@ func TestBuildPlainChatBodyFillsChatContextForReasoning(t *testing.T) {
 	if !body.Parameters.EnableThinking {
 		t.Fatal("parameters.enable_thinking = false, want true")
 	}
-	if body.Business.ModelKey != "qwen3.8-flash" || body.Business.Version != COSYVersion {
+	if body.Business.ModelKey != "qwen3.8-flash" || body.Business.Version != qauth.CosyVersionValue() {
 		t.Fatalf("business = %+v, want model_key and version %s", body.Business, COSYVersion)
 	}
 }

@@ -81,7 +81,7 @@ func deviceInfo(credential Credential, platformCode, clientVersion string) map[s
 		"OSInfo":        DeviceOSInfo,
 		"OSVersion":     DeviceOSBuild,
 	}
-	if pubKey := devicePublicKeyPEM(credential.DevicePrivateKey); pubKey != "" {
+	if pubKey := resolvedDevicePublicKey(credential); pubKey != "" {
 		info["DevicePublicKey"] = pubKey
 	}
 	return info
@@ -108,4 +108,13 @@ func signDeviceProof(privPEM, payload string) (string, error) {
 		return "", fmt.Errorf("sign device proof: %w", err)
 	}
 	return base64.StdEncoding.EncodeToString(signature), nil
+}
+
+// resolvedDevicePublicKey prefers a stored publicKeyPEM and otherwise derives
+// the SPKI PEM from the private key, so a bound key is not regenerated.
+func resolvedDevicePublicKey(credential Credential) string {
+	if pub := strings.TrimSpace(credential.DevicePublicKey); pub != "" {
+		return pub
+	}
+	return devicePublicKeyPEM(credential.DevicePrivateKey)
 }

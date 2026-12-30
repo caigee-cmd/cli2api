@@ -72,6 +72,9 @@ type directPrepared struct {
 	model   string
 	level   string
 	allowed map[string]struct{}
+	session *Session
+	region  string
+	plain   map[string]any
 }
 
 func (d *Direct) prepare(ctx context.Context, accountID string, req translate.ChatRequest) (directPrepared, error) {
@@ -189,7 +192,10 @@ func (d *Direct) prepare(ctx context.Context, accountID string, req translate.Ch
 		httpReq.Header.Set("X-Model-Key", modelKey)
 		httpReq.Header.Set("X-Model-Source", "system")
 	}
-	return directPrepared{allowed: allowedToolNames(req.Tools), request: httpReq, model: modelKey, level: resolvedReasoningLevel(req)}, nil
+	return directPrepared{
+		allowed: allowedToolNames(req.Tools), request: httpReq, model: modelKey,
+		level: resolvedReasoningLevel(req), session: session, region: region, plain: plain,
+	}, nil
 }
 
 func (d *Direct) ChatNonStream(ctx context.Context, accountID string, req translate.ChatRequest) (providers.ChatOutcome, error) {
@@ -233,7 +239,13 @@ func (d *Direct) chatNonStreamOnce(ctx context.Context, accountID string, req tr
 		return providers.ChatOutcome{}, err
 	}
 	if resp.StatusCode >= 300 {
-		return providers.ChatOutcome{}, upstreamStatusError(resp.StatusCode, raw)
+		lease := d.leaseFor(prepared)
+		lease.ctx = ctx
+		err := upstreamStatusErrorWithLease(resp.StatusCode, raw, lease)
+		if errors.Is(err, errQueueReady) {
+			return d.chatNonStreamOnce(ctx, accountID, req)
+		}
+		return providers.ChatOutcome{}, err
 	}
 	outcome, err := outcomeFromUpstreamSSE(prepared.model, raw, prepared.allowed)
 	if err != nil {
@@ -276,7 +288,13 @@ func (d *Direct) chatStreamOnce(ctx context.Context, accountID string, req trans
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()
 		release()
-		return nil, providers.ResolvedChat{}, upstreamStatusError(resp.StatusCode, raw)
+		lease := d.leaseFor(prepared)
+		lease.ctx = ctx
+		err := upstreamStatusErrorWithLease(resp.StatusCode, raw, lease)
+		if errors.Is(err, errQueueReady) {
+			return d.chatStreamOnce(ctx, accountID, req)
+		}
+		return nil, providers.ResolvedChat{}, err
 	}
 	resp.Body = releaseOnClose{ReadCloser: resp.Body, release: release}
 	guarded, err := ensureMeaningfulUpstream(resp, d.ttfb)
@@ -302,6 +320,10 @@ const defaultQueueRetryAfter = 5 * time.Second
 const clientVersionTooLowMessage = "client version too low (HTTP 430): Qoder requires a newer client version; upgrade cli2api. This is not an account or network problem."
 
 func upstreamStatusError(status int, body []byte) error {
+	return upstreamStatusErrorWithLease(status, body, nil)
+}
+
+func upstreamStatusErrorWithLease(status int, body []byte, lease *queueLease) error {
 	message := strings.TrimSpace(string(body))
 	if message == "" {
 		message = fmt.Sprintf("qoder upstream status %d", status)
@@ -313,6 +335,12 @@ func upstreamStatusError(status int, body []byte) error {
 		retry := busy.RetryAfter
 		if retry <= 0 {
 			retry = defaultQueueRetryAfter
+		}
+		if lease != nil && lease.wait(retry, queueTypeFromBody(body)) {
+			return errQueueReady
+		}
+		if lease != nil {
+			lease.finish()
 		}
 		return &providers.Error{
 			Kind: accounts.KindRateLimit, Status: http.StatusTooManyRequests,
@@ -582,7 +610,7 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 		"version":          "3",
 		"agent_id":         "agent_common",
 		"task_id":          "common",
-		"session_type":     "qodercli",
+		"session_type":     qauth.CosySessionType(),
 		"aliyun_user_type": "",
 		"model_config": map[string]any{
 			"key": modelKey, "display_name": modelKey, "model": "", "format": "openai",
@@ -595,7 +623,7 @@ func BuildPlainChatBody(req translate.ChatRequest, now time.Time) map[string]any
 		"tools":        rawOrEmpty(req.Tools),
 		"parameters":   parameters,
 		"business": map[string]any{
-			"product": "cli", "version": COSYVersion, "type": "agent",
+			"product": qauth.CosyBusinessProduct(), "version": qauth.CosyVersionValue(), "type": "agent",
 			// model_key is what the gateway attributes the charge to. Without
 			// it, models that have no model_config fallback (kmodel_latest and
 			// later) are billed as auto. qodercli 1.1.96 always sends it.
@@ -1590,4 +1618,55 @@ func emptyOrNil(value string) any {
 		return nil
 	}
 	return value
+}
+
+var errQueueReady = errors.New("qoder queue lease ready")
+
+type queueLease struct {
+	ctx     context.Context
+	client  *http.Client
+	session *Session
+	region  string
+	plain   map[string]any
+	began   time.Time
+}
+
+func (d *Direct) leaseFor(prepared directPrepared) *queueLease {
+	if d == nil || prepared.session == nil || prepared.plain == nil {
+		return nil
+	}
+	client := d.http
+	if client == nil {
+		client = http.DefaultClient
+	}
+	return &queueLease{
+		client: client, session: prepared.session, region: prepared.region,
+		plain: prepared.plain, began: d.now(),
+	}
+}
+
+func (q *queueLease) wait(retry time.Duration, queueType string) bool {
+	if q == nil || !queueProtocolEnabled() {
+		return false
+	}
+	requestSetID, requestID, sessionID, _, modelKey := queueLeaseIDs(q.plain)
+	ctx := q.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return queueWait(ctx, q.client, q.session, q.region, requestSetID, modelKey, requestID, sessionID, queueType, retry)
+}
+
+func (q *queueLease) finish() {
+	if q == nil || !queueProtocolEnabled() {
+		return
+	}
+	requestSetID, _, _, _, modelKey := queueLeaseIDs(q.plain)
+	ctx := q.ctx
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+	}
+	queueFinish(ctx, q.client, q.session, q.region, modelKey, requestSetID, "", q.began)
 }

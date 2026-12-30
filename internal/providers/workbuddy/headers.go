@@ -3,7 +3,9 @@ package workbuddy
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"os"
 	"strings"
@@ -192,6 +194,10 @@ func setIdentityHeaders(header http.Header, credential Credential) {
 	// Official chat always sends the department header, empty when the account
 	// has no department. Do not invent X-No-* placeholders.
 	header.Set("X-Department-Info", "")
+	setOAuthIdentityHeaders(header, credential)
+	if token := resolveDeviceToken(credential); token != "" {
+		header.Set("X-Device-Token", token)
+	}
 }
 
 // setDesktopClientHeaders adds the identity the current desktop builds inject
@@ -271,4 +277,62 @@ func SetBillingHeaders(header http.Header, credential Credential) {
 	if credential.Domain != "" {
 		header.Set("X-Domain", credential.Domain)
 	}
+}
+
+const deviceTokenFileEnv = "WORKBUDDY_DEVICE_TOKEN_FILE"
+
+// setOAuthIdentityHeaders adds the bearer identity desktop_compat sends on
+// OAuth chat. API keys (ck_/pt_) stay on X-Auth-Method=api_key and omit
+// X-Userinfo.
+func setOAuthIdentityHeaders(header http.Header, credential Credential) {
+	token := strings.TrimSpace(credential.AccessToken)
+	if token == "" {
+		return
+	}
+	if strings.HasPrefix(token, "ck_") || strings.HasPrefix(token, "pt_") {
+		header.Set("X-Auth-Method", "api_key")
+		return
+	}
+	header.Set("X-Auth-Method", "bearer")
+	userinfo := map[string]string{"uin": credential.UID, "token_source": "bearer"}
+	if credential.EnterpriseID != "" {
+		userinfo["owner_uin"] = credential.EnterpriseID
+	}
+	raw, err := json.Marshal(userinfo)
+	if err != nil {
+		return
+	}
+	header.Set("X-Userinfo", base64.StdEncoding.EncodeToString(raw))
+}
+
+// resolveDeviceToken prefers a live non-empty token file
+// (WORKBUDDY_DEVICE_TOKEN_FILE) and otherwise the account device token.
+// Tokens longer than 128 KiB are ignored.
+func resolveDeviceToken(credential Credential) string {
+	if path := strings.TrimSpace(os.Getenv(deviceTokenFileEnv)); path != "" {
+		if token, ok := readDeviceTokenFile(path); ok {
+			return token
+		}
+	}
+	return boundedDeviceToken(credential.DeviceToken)
+}
+
+func readDeviceTokenFile(path string) (string, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	token := boundedDeviceToken(string(raw))
+	if token == "" {
+		return "", false
+	}
+	return token, true
+}
+
+func boundedDeviceToken(raw string) string {
+	token := strings.TrimSpace(raw)
+	if token == "" || len(token) > 128*1024 {
+		return ""
+	}
+	return token
 }
