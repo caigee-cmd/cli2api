@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -71,6 +72,57 @@ func TestAnthropicStreamMatrix(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCompatibilityRelaysPreserveOpenAIStreamedRefusals(t *testing.T) {
+	const refusal = "I cannot help with that request."
+	input := openAIChunk(map[string]any{"refusal": "I cannot help "}) +
+		openAIChunk(map[string]any{"refusal": "with that request."}) +
+		openAIFinishChunk("content_filter") +
+		"data: [DONE]\n\n"
+
+	chat := httptest.NewRecorder()
+	chatStats, err := RelayOpenAIStream(chat, strings.NewReader(input))
+	if err != nil || !chatStats.SawDone || !strings.Contains(chat.Body.String(), "I cannot help ") || !strings.Contains(chat.Body.String(), "with that request.") {
+		t.Fatalf("Chat refusal was lost: stats=%+v err=%v body=%s", chatStats, err, chat.Body.String())
+	}
+
+	var messages strings.Builder
+	if _, err := RelayAnthropicStream(&messages, strings.NewReader(input), "req_refusal", "m"); err != nil {
+		t.Fatalf("Messages relay: %v", err)
+	}
+	messageEvents := parseAnthropicEvents(t, messages.String())
+	var messageText strings.Builder
+	var messageStop string
+	for _, event := range messageEvents {
+		switch event["type"] {
+		case "content_block_delta":
+			delta, _ := event["delta"].(map[string]any)
+			if delta["type"] == "text_delta" {
+				messageText.WriteString(delta["text"].(string))
+			}
+		case "message_delta":
+			delta, _ := event["delta"].(map[string]any)
+			messageStop, _ = delta["stop_reason"].(string)
+		}
+	}
+	if messageText.String() != refusal || messageStop != "refusal" {
+		t.Fatalf("Messages refusal=%q stop_reason=%q body=%s", messageText.String(), messageStop, messages.String())
+	}
+	if strings.Count(messages.String(), `"type":"text_delta"`) != 2 {
+		t.Fatalf("Messages merged separate refusal deltas: %s", messages.String())
+	}
+
+	var responses strings.Builder
+	stats, err := RelayResponsesStream(&responses, strings.NewReader(input), "req_refusal", "m", nil)
+	if err != nil {
+		t.Fatalf("Responses relay: %v", err)
+	}
+	if stats.FinishReason != "content_filter" || !strings.Contains(responses.String(), "event: response.refusal.delta") ||
+		!strings.Contains(responses.String(), "event: response.refusal.done") || !strings.Contains(responses.String(), "event: response.incomplete") ||
+		!strings.Contains(responses.String(), `"type":"refusal"`) || !strings.Contains(responses.String(), refusal) {
+		t.Fatalf("Responses refusal was lost or misclassified: stats=%+v body=%s", stats, responses.String())
 	}
 }
 

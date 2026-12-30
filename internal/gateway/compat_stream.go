@@ -591,6 +591,7 @@ type openAIStreamChoice struct {
 	Delta        struct {
 		Content          string                `json:"content"`
 		ReasoningContent string                `json:"reasoning_content"`
+		Refusal          string                `json:"refusal"`
 		ToolCalls        []openAIToolCallDelta `json:"tool_calls"`
 	} `json:"delta"`
 }
@@ -598,6 +599,7 @@ type openAIStreamChoice struct {
 type streamedChatOutput struct {
 	content      strings.Builder
 	reasoning    strings.Builder
+	refusal      strings.Builder
 	toolCalls    map[int]*proxyToolCall
 	finishReason string
 	// textBytes counts content bytes for first-token detection even when the
@@ -635,6 +637,13 @@ func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) bool {
 			sawOutput = true
 			if o.collectText {
 				o.reasoning.WriteString(choice.Delta.ReasoningContent)
+			}
+		}
+		if choice.Delta.Refusal != "" {
+			sawOutput = true
+			o.textBytes += len(choice.Delta.Refusal)
+			if o.collectText {
+				o.refusal.WriteString(choice.Delta.Refusal)
 			}
 		}
 		for callPosition, delta := range choice.Delta.ToolCalls {
@@ -1038,6 +1047,22 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 					return err
 				}
 			}
+			if refusal := choice.Delta.Refusal; refusal != "" {
+				if err := closeThinking(); err != nil {
+					return err
+				}
+				if !textStarted {
+					textBlockIndex = nextBlock
+					nextBlock++
+					if err := writeSSEEvent(writer, "content_block_start", map[string]any{"type": "content_block_start", "index": textBlockIndex, "content_block": map[string]any{"type": "text", "text": ""}}); err != nil {
+						return err
+					}
+					textStarted = true
+				}
+				if err := writeAnthropicDeltaEvent(writer, textBlockIndex, "text_delta", "text", refusal); err != nil {
+					return err
+				}
+			}
 			for callPosition := range choice.Delta.ToolCalls {
 				index, ok := resolvedCallIndex(current, callPosition)
 				if !ok {
@@ -1150,9 +1175,16 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 		return StreamRelayStats{}, err
 	}
 	textStarted := false
+	messageStarted := false
 	reasoningStarted := false
+	refusalStarted := false
 	reasoningID := "rs_" + requestID
+	messageOutputIndex := -1
+	messageContentIndex := 0
+	textContentIndex := -1
+	refusalContentIndex := -1
 	reasoningText := strings.Builder{}
+	refusalText := strings.Builder{}
 	toolCallIDs := map[int]string{}
 	nextOutputIndex := 0
 	reasoningOutputIndex := -1
@@ -1172,6 +1204,15 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 		}
 		reasoningStarted = false
 		return nil
+	}
+	startMessage := func() error {
+		if messageStarted {
+			return nil
+		}
+		messageStarted = true
+		messageOutputIndex = nextOutputIndex
+		nextOutputIndex++
+		return eventWriter.write("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": messageOutputIndex, "item": map[string]any{"id": "msg_" + requestID, "type": "message", "status": "in_progress", "role": "assistant", "content": []any{}}})
 	}
 	stats, output, err := consumeOpenAIStream(body, func(chunk *openAIDeltaFrame, current *streamedChatOutput) error {
 		for _, choice := range chunk.Choices {
@@ -1196,18 +1237,39 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 				if err := closeReasoning(); err != nil {
 					return err
 				}
+				if err := startMessage(); err != nil {
+					return err
+				}
 				if !textStarted {
-					textOutputIndex = nextOutputIndex
-					nextOutputIndex++
-					if err := eventWriter.write("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": textOutputIndex, "item": map[string]any{"id": "msg_" + requestID, "type": "message", "status": "in_progress", "role": "assistant", "content": []any{}}}); err != nil {
-						return err
-					}
-					if err := eventWriter.write("response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": 0, "part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}}}); err != nil {
+					textOutputIndex = messageOutputIndex
+					textContentIndex = messageContentIndex
+					messageContentIndex++
+					if err := eventWriter.write("response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": textContentIndex, "part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}}}); err != nil {
 						return err
 					}
 					textStarted = true
 				}
-				if err := eventWriter.write("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": 0, "delta": content}); err != nil {
+				if err := eventWriter.write("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": textContentIndex, "delta": content}); err != nil {
+					return err
+				}
+			}
+			if refusal := choice.Delta.Refusal; refusal != "" {
+				if err := closeReasoning(); err != nil {
+					return err
+				}
+				if err := startMessage(); err != nil {
+					return err
+				}
+				if !refusalStarted {
+					refusalContentIndex = messageContentIndex
+					messageContentIndex++
+					if err := eventWriter.write("response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": "msg_" + requestID, "output_index": messageOutputIndex, "content_index": refusalContentIndex, "part": map[string]any{"type": "refusal", "refusal": ""}}); err != nil {
+						return err
+					}
+					refusalStarted = true
+				}
+				refusalText.WriteString(refusal)
+				if err := eventWriter.write("response.refusal.delta", map[string]any{"type": "response.refusal.delta", "item_id": "msg_" + requestID, "output_index": messageOutputIndex, "content_index": refusalContentIndex, "delta": refusal}); err != nil {
 					return err
 				}
 			}
@@ -1240,18 +1302,33 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 		return stats, err
 	}
 	content := output.content.String()
+	refusal := output.refusal.String()
 	calls := output.calls()
 	if normalizeProxyToolCallArguments(calls) {
 		log.Printf("tool call arguments normalized request_id=%q model=%q finish_reason=%q calls=%d", requestID, model, output.finishReason, len(calls))
 	}
+	messageContent := make([]any, 0, 2)
 	if textStarted {
-		if err := eventWriter.write("response.output_text.done", map[string]any{"type": "response.output_text.done", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": 0, "text": content}); err != nil {
+		if err := eventWriter.write("response.output_text.done", map[string]any{"type": "response.output_text.done", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": textContentIndex, "text": content}); err != nil {
 			return stats, err
 		}
-		if err := eventWriter.write("response.content_part.done", map[string]any{"type": "response.content_part.done", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": 0, "part": map[string]any{"type": "output_text", "text": content, "annotations": []any{}}}); err != nil {
+		if err := eventWriter.write("response.content_part.done", map[string]any{"type": "response.content_part.done", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": textContentIndex, "part": map[string]any{"type": "output_text", "text": content, "annotations": []any{}}}); err != nil {
 			return stats, err
 		}
-		if err := eventWriter.write("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": textOutputIndex, "item": responsesOutputItems(requestID, content, "", nil)[0]}); err != nil {
+		messageContent = append(messageContent, map[string]any{"type": "output_text", "text": content, "annotations": []any{}})
+	}
+	if refusalStarted {
+		if err := eventWriter.write("response.refusal.done", map[string]any{"type": "response.refusal.done", "item_id": "msg_" + requestID, "output_index": messageOutputIndex, "content_index": refusalContentIndex, "refusal": refusal}); err != nil {
+			return stats, err
+		}
+		if err := eventWriter.write("response.content_part.done", map[string]any{"type": "response.content_part.done", "item_id": "msg_" + requestID, "output_index": messageOutputIndex, "content_index": refusalContentIndex, "part": map[string]any{"type": "refusal", "refusal": refusal}}); err != nil {
+			return stats, err
+		}
+		messageContent = append(messageContent, map[string]any{"type": "refusal", "refusal": refusal})
+	}
+	if messageStarted {
+		messageItem := map[string]any{"id": "msg_" + requestID, "type": "message", "status": "completed", "role": "assistant", "content": messageContent}
+		if err := eventWriter.write("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": messageOutputIndex, "item": messageItem}); err != nil {
 			return stats, err
 		}
 	}
@@ -1316,6 +1393,9 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 		derefInt(stats.PromptTokens), derefInt(stats.CompletionTokens), output.finishReason,
 		stats.CacheReadTokens, stats.CacheWriteTokens, stats.CachedTokens, stats.ReasoningTokens,
 	)
+	if refusal != "" {
+		response["output"] = responsesOutputItemsWithRefusal(requestID, content, refusal, output.reasoning.String(), calls)
+	}
 	if err := eventWriter.write(terminal.event, map[string]any{"type": terminal.event, "response": response}); err != nil {
 		return stats, err
 	}

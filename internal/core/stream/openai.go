@@ -42,6 +42,7 @@ func DeltaHasToken(line string) bool {
 			Delta struct {
 				Content          json.RawMessage `json:"content"`
 				ReasoningContent json.RawMessage `json:"reasoning_content"`
+				Refusal          json.RawMessage `json:"refusal"`
 				ToolCalls        json.RawMessage `json:"tool_calls"`
 			} `json:"delta"`
 		} `json:"choices"`
@@ -51,7 +52,8 @@ func DeltaHasToken(line string) bool {
 	}
 	for _, choice := range parsed.Choices {
 		delta := choice.Delta
-		if jsonHasText(delta.Content) || jsonHasText(delta.ReasoningContent) || jsonHasArray(delta.ToolCalls) {
+		if jsonHasText(delta.Content) || jsonHasText(delta.ReasoningContent) ||
+			jsonHasText(delta.Refusal) || jsonHasArray(delta.ToolCalls) {
 			return true
 		}
 	}

@@ -399,6 +399,38 @@ func responsesOutputItems(requestID, content, reasoning string, toolCalls []prox
 	return items
 }
 
+func responsesOutputItemsWithRefusal(requestID, content, refusal, reasoning string, toolCalls []proxyToolCall) []any {
+	items := responsesOutputItems(requestID, content, reasoning, toolCalls)
+	messageIndex := -1
+	for index, raw := range items {
+		message, ok := raw.(map[string]any)
+		if !ok || message["type"] != "message" {
+			continue
+		}
+		messageIndex = index
+		parts, _ := message["content"].([]any)
+		if content == "" {
+			parts = nil
+		}
+		message["content"] = append(parts, map[string]any{"type": "refusal", "refusal": refusal})
+		break
+	}
+	if messageIndex >= 0 {
+		return items
+	}
+	message := map[string]any{
+		"id": "msg_" + requestID, "type": "message", "status": "completed", "role": "assistant",
+		"content": []any{map[string]any{"type": "refusal", "refusal": refusal}},
+	}
+	if reasoning != "" {
+		items = append(items, nil)
+		copy(items[2:], items[1:])
+		items[1] = message
+		return items
+	}
+	return append([]any{message}, items...)
+}
+
 func responseFunctionCallItem(requestID string, callIndex int, call proxyToolCall) map[string]any {
 	return map[string]any{
 		"id": fmt.Sprintf("fc_%s_%d", requestID, callIndex), "type": "function_call", "status": "completed",

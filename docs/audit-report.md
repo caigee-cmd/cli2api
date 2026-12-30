@@ -655,6 +655,14 @@ Unix 安全 store 现在将数据目录和数据库收紧到 0700 / 0600，无�
 
 验证覆盖聚合器、Chat SSE 以及 Messages 与 Responses 兼容流中的分片工具名，并保留现有工具参数、工具名清洗和三种协议测试。
 
+### 2.91 OpenAI 流式拒答文本跨协议转换丢失（本地修复）
+
+OpenAI Chat 的拒答以 choices[].delta.refusal 增量传送。共享流解析结构原来只保留 content、reasoning_content 和工具调用。转换为 Anthropic Messages 或 Responses 时，最终 content_filter 仍被识别，但拒答文本会消失。
+
+现在 Chat、Messages 和 Responses 兼容流共用解码后的拒答增量。Chat 的输出判断将拒答算作可见内容；Messages 把拒答文本作为助手文本事件并返回 stop_reason=refusal；Responses 发出 response.refusal.delta 与 response.refusal.done，在最终输出保留 refusal content part，并返回 response.incomplete。
+
+验证覆盖拆分拒答分片、Chat 原生兼容输出、Messages 文本与终止原因、Responses refusal 事件、完整最终对象和终止事件。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

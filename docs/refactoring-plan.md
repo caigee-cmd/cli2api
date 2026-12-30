@@ -106,6 +106,7 @@ last-updated: 2026-12-30
 | R100 | 旧版 Qoder Worker 健康状态绕过密钥 | 本机信息隔离 | 本地完成 |
 | R101 | SQLite 数据目录权限未强制 | 本机数据隔离 | 本地完成 |
 | R102 | 跨分片工具名被覆盖 | 协议正确性 | 本地完成 |
+| R103 | OpenAI 流式拒答文本跨协议转换丢失 | 协议兼容 | 本地完成 |
 
 ---
 
@@ -804,6 +805,12 @@ last-updated: 2026-12-30
 - 上游把函数名分成多个 tool_calls.function.name delta 时，Chat 聚合器和流式归一器会用最后一个分片覆盖前缀。原生 Chat、Anthropic Messages 和 Responses 消费端可能因此看到截断的工具名。
 - 新增与工具参数兼容的增量/累积工具名合并。Messages 等不能在既有 content_block_start 中追加 name 的协议，会在工具名稳定后再声明工具块。Responses 转换也在累计结束后生成带完整名称的 response.output_item.added。
 - 验证：覆盖聚合器、Chat wire stream、Messages 与 Responses 转换的跨分片名称回归。
+
+## R103 OpenAI 流式拒答文本跨协议转换丢失（本地完成）
+
+- OpenAI Chat 上游可在 choices[].delta.refusal 逐片输出拒答文本。共享解码器之前不含该字段，转换到 Anthropic Messages 或 Responses 时会丢弃文本，只留下 content_filter 终止原因。
+- 共享流解码器和 Chat token 检查现在保留、累计拒答分片。Messages 将其映射为文本内容并沿用 refusal stop reason；Responses 发出 response.refusal.delta / response.refusal.done、refusal content part 和 response.incomplete(content_filter)。
+- 验证：多个 refusal delta、Chat 原生兼容流、Anthropic Messages 转换与 Responses 转换的端到端回归。
 
 ## 历史执行顺序
 
