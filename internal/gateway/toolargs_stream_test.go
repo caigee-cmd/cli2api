@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -44,8 +46,36 @@ func TestRelayOpenAIStreamRequiresOrderedOutputFinishAndDone(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("relay err=%v wantErr=%v stats=%+v body=%s", err, tc.wantErr, stats, w.Body.String())
 			}
-			if tc.wantErr && stats.SawDone != strings.Contains(tc.body, "data: [DONE]") {
-				t.Fatalf("SawDone=%v stats=%+v", stats.SawDone, stats)
+			if tc.wantErr && (!stats.SawUpstreamDone || stats.SawDone || strings.Contains(w.Body.String(), "data: [DONE]")) {
+				t.Fatalf("invalid upstream terminal reached the client: stats=%+v body=%s", stats, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestRelaysRejectUnfinishedToolArgumentsEvenWithUpstreamDone(t *testing.T) {
+	input := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":\"partial"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n" + "data: [DONE]\n\n"
+	relays := map[string]func(*httptest.ResponseRecorder) (StreamRelayStats, error){
+		"chat": func(w *httptest.ResponseRecorder) (StreamRelayStats, error) {
+			return RelayOpenAIStream(w, strings.NewReader(input))
+		},
+		"messages": func(w *httptest.ResponseRecorder) (StreamRelayStats, error) {
+			return RelayAnthropicStream(w, strings.NewReader(input), "req", "model")
+		},
+		"responses": func(w *httptest.ResponseRecorder) (StreamRelayStats, error) {
+			return RelayResponsesStream(w, strings.NewReader(input), "req", "model", nil)
+		},
+	}
+	for protocol, relay := range relays {
+		t.Run(protocol, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			stats, err := relay(w)
+			if err == nil || ClassifyAPIError(err).Code != "upstream_stream_incomplete" || stats.SawDone {
+				t.Fatalf("got %+v, %v, body=%s", stats, err, w.Body.String())
+			}
+			if strings.Contains(w.Body.String(), `"arguments":"{}"`) || strings.Contains(w.Body.String(), "data: [DONE]") {
+				t.Fatalf("unfinished tool was sent as complete: %s", w.Body.String())
 			}
 		})
 	}
@@ -65,6 +95,23 @@ func TestRelayOpenAIStreamToolCallWithFinishInSameChunk(t *testing.T) {
 	if !strings.Contains(recorder.Body.String(), `"name":"get_time"`) {
 		t.Fatalf("tool call was lost:\n%s", recorder.Body.String())
 	}
+}
+
+func TestRelayOpenAIStreamCompletesBeforeUpstreamConnectionCloses(t *testing.T) {
+	input := "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" + "data: [DONE]\n\n"
+	body := io.MultiReader(strings.NewReader(input), streamReadFailure{})
+	w := httptest.NewRecorder()
+	stats, err := RelayOpenAIStream(w, body)
+	if err != nil || !stats.SawDone || !stats.SawUpstreamDone || stats.GatewaySynthesizedDone || strings.Count(w.Body.String(), "data: [DONE]") != 1 {
+		t.Fatalf("got %+v, %v, body=%s", stats, err, w.Body.String())
+	}
+}
+
+type streamReadFailure struct{}
+
+func (streamReadFailure) Read([]byte) (int, error) {
+	return 0, errors.New("read after terminal event")
 }
 
 func TestStreamAccumulatesSplitArguments(t *testing.T) {

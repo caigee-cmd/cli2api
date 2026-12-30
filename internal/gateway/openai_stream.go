@@ -49,9 +49,15 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 	sawOutputBeforeDone := false
 	var frame []string
 	var out []byte
-	var streamErr error
 	normalizer := newOpenAIToolNormalizer()
 	argsFlushed := false
+	incomplete := func() error {
+		err := executor.StreamIncompleteError()
+		if writeErr := writeStructuredStreamError(writer, err); writeErr != nil {
+			return writeErr
+		}
+		return err
+	}
 
 	markOutput := func() {
 		stats.SawOutput = true
@@ -64,6 +70,9 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 	flushToolArguments := func() error {
 		if argsFlushed {
 			return nil
+		}
+		if normalizer.hasIncompleteTools() {
+			return incomplete()
 		}
 		argsFlushed = true
 		frames := normalizer.flushFrames()
@@ -103,9 +112,6 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 		stats.SSEEventCount++
 		stats.LastEvent = eventName
 		if classifiedErr := classifyStreamSSEError(eventName, data); classifiedErr != nil {
-			if streamErr == nil {
-				streamErr = classifiedErr
-			}
 			if err := writeStructuredStreamError(writer, classifiedErr); err != nil {
 				return err
 			}
@@ -191,16 +197,12 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 					payload = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 				}
 				if payload == "[DONE]" {
-
-					if err := flushToolArguments(); err != nil {
-						return err
-					}
 					if !sawDone {
 						sawOutputBeforeDone = stats.SawOutput
 					}
 					sawDone = true
-					stats.SawDone = true
 					stats.SawUpstreamDone = true
+					continue nextLine
 				} else if payload != "" {
 					// Detect output on the original frame: tool normalization
 					// may remove tool_calls and rewrite the line before it is
@@ -310,6 +312,10 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 		}
 		// Reuse one outbound buffer for the whole stream instead of building a
 		// joined string plus a second "\n\n" copy on every frame.
+		if len(lines) == 0 {
+			frame = frame[:0]
+			return nil
+		}
 		out = out[:0]
 		for _, line := range lines {
 			out = append(out, line...)
@@ -329,14 +335,16 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 			if err := flushFrame(); err != nil {
 				return stats, err
 			}
+			// A formal terminal after the finish reason is enough. Some upstream
+			// connections stay open after the event.
+			if sawDone && (stats.FinishReason != "" || !sawOutputBeforeDone) {
+				break
+			}
 			continue
 		}
 		frame = append(frame, line)
 	}
 	if err := scanner.Err(); err != nil {
-		if streamErr != nil {
-			return stats, streamErr
-		}
 		streamErr := executor.StreamReadError(err)
 		if writeErr := writeStructuredStreamError(writer, streamErr); writeErr != nil {
 			return stats, writeErr
@@ -346,45 +354,19 @@ func relayOpenAIStreamWithUsageSource(w http.ResponseWriter, body io.Reader, too
 	if err := flushFrame(); err != nil {
 		return stats, err
 	}
-	if streamErr != nil {
-		return stats, streamErr
+	if (sawDone && (!sawOutputBeforeDone || stats.DoneBeforeFinish)) ||
+		(!sawDone && (stats.FinishReason == "" || !stats.SawOutput)) {
+		return stats, incomplete()
 	}
-	if sawDone && (!sawOutputBeforeDone || stats.DoneBeforeFinish) {
-		streamErr := executor.StreamIncompleteError()
-		if writeErr := writeStructuredStreamError(writer, streamErr); writeErr != nil {
-			return stats, writeErr
-		}
-		return stats, streamErr
+	if err := flushToolArguments(); err != nil {
+		return stats, err
 	}
-	if !sawDone {
-		if stats.FinishReason != "" && stats.SawOutput {
-			// finish_reason without [DONE]: salvage only when tool arguments are
-			// complete enough to flush. Truncated/invented-empty tool turns stay
-			// incomplete so clients do not treat a fake [DONE] as success.
-			if normalizer.hasIncompleteTools() {
-				streamErr := executor.StreamIncompleteError()
-				if writeErr := writeStructuredStreamError(writer, streamErr); writeErr != nil {
-					return stats, writeErr
-				}
-				return stats, streamErr
-			}
-			sawDone = true
-			stats.SawDone = true
-			stats.GatewaySynthesizedDone = true
-			if err := flushToolArguments(); err != nil {
-				return stats, err
-			}
-			if _, err := io.WriteString(writer, "data: [DONE]\n\n"); err != nil {
-				return stats, newStreamWriteError(err)
-			}
-			return stats, nil
-		}
-		streamErr := executor.StreamIncompleteError()
-		if writeErr := writeStructuredStreamError(writer, streamErr); writeErr != nil {
-			return stats, writeErr
-		}
-		return stats, streamErr
+	out = append(out[:0], "data: [DONE]\n\n"...)
+	if _, err := writer.Write(out); err != nil {
+		return stats, newStreamWriteError(err)
 	}
+	stats.SawDone = true
+	stats.GatewaySynthesizedDone = !sawDone
 	return stats, nil
 }
 

@@ -1086,9 +1086,14 @@ func probeStreamBodyInline(ctx context.Context, body io.ReadCloser) (io.ReadClos
 				return nil, Classified{}, nil, false
 			}
 		}
-		if classified, failed := probeFrameFailure(eventName, data); failed {
+		classified, failed, rolePrelude := inspectProbeFrame(eventName, data)
+		if failed {
 			_ = body.Close()
 			return nil, classified, fmt.Errorf("upstream stream failed before the first event: %s", classified.Message), true
+		}
+		if rolePrelude {
+			frameLines = frameLines[:0]
+			return nil, Classified{}, nil, false
 		}
 		if data != "" {
 			return &replayReadCloser{Reader: io.MultiReader(&consumed, reader), Closer: body}, Classified{}, nil, true
@@ -1155,12 +1160,19 @@ func probeStreamBodyInline(ctx context.Context, body io.ReadCloser) (io.ReadClos
 // "event: error" the worker emits when the upstream dies before streaming any
 // token. Content frames (the ones carrying choices) are not failures.
 func probeFrameFailure(eventName, data string) (Classified, bool) {
+	classified, failed, _ := inspectProbeFrame(eventName, data)
+	return classified, failed
+}
+
+// inspectProbeFrame identifies empty OpenAI role announcements so the probe
+// can keep waiting for content or an error, with the original bytes retained.
+func inspectProbeFrame(eventName, data string) (Classified, bool, bool) {
 	data = strings.TrimSpace(data)
 	if data == "" {
 		if strings.EqualFold(eventName, "error") || strings.EqualFold(eventName, "response.failed") {
-			return Classify(0, "upstream stream error", "", "", ""), true
+			return Classify(0, "upstream stream error", "", "", ""), true, false
 		}
-		return Classified{}, false
+		return Classified{}, false, false
 	}
 	var payload map[string]any
 	if json.Unmarshal([]byte(data), &payload) != nil {
@@ -1169,12 +1181,12 @@ func probeFrameFailure(eventName, data string) (Classified, bool) {
 		// error envelopes.
 		var nested string
 		if json.Unmarshal([]byte(data), &nested) == nil {
-			return probeFrameFailure(eventName, nested)
+			return inspectProbeFrame(eventName, nested)
 		}
 		if strings.EqualFold(eventName, "error") || strings.EqualFold(eventName, "response.failed") {
-			return Classify(0, data, "", "", ""), true
+			return Classify(0, data, "", "", ""), true, false
 		}
-		return Classified{}, false
+		return Classified{}, false, false
 	}
 	_, hasChoices := payload["choices"]
 	status := 0
@@ -1208,16 +1220,32 @@ func probeFrameFailure(eventName, data string) (Classified, bool) {
 	message, _ := payload["message"].(string)
 	statusError := status >= 400
 	if eventError || typeError || topLevelError || responseError || statusError || hasCode || hasMsgCode || hasKind {
-		return Classify(status, data, "", "", ""), true
+		return Classify(status, data, "", "", ""), true, false
 	}
 	// A chunk may legitimately contain a nested content field named message.
 	// Treat the weak top-level message signal as an error only when choices do
 	// not already establish that this is a content frame. Strong error markers
 	// above still win when a nonconforming upstream includes both.
 	if !hasChoices && strings.TrimSpace(message) != "" && !strings.EqualFold(strings.TrimSpace(typeName), "message") {
-		return Classify(status, data, "", "", ""), true
+		return Classify(status, data, "", "", ""), true, false
 	}
-	return Classified{}, false
+	choices, ok := payload["choices"].([]any)
+	if !ok || len(choices) == 0 {
+		return Classified{}, false, false
+	}
+	for _, value := range choices {
+		choice, _ := value.(map[string]any)
+		delta, _ := choice["delta"].(map[string]any)
+		if delta["role"] != "assistant" || errorValuePresent(choice["finish_reason"]) {
+			return Classified{}, false, false
+		}
+		for key, value := range delta {
+			if key != "role" && !(key == "content" && (value == nil || value == "")) {
+				return Classified{}, false, false
+			}
+		}
+	}
+	return Classified{}, false, true
 }
 
 func (e ChatExecutor) handleModelAvailabilityFailure(requestID, source, accountID, model string, classified Classified) {

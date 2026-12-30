@@ -4,7 +4,7 @@ import { FilterToggle } from '@/components/ui/FilterToggle'
 import { PageAlert } from '@/components/ui/PageAlert'
 import { CompactSelect, type ComposerOption } from '@/components/access/ChatComposer'
 import type { RawApiFormat } from '@/api/overview'
-import { Button, Chip, Skeleton, TextArea } from '@heroui/react'
+import { Button, Chip, Input, Label, Skeleton, TextArea, TextField } from '@heroui/react'
 import { CheckCircle } from '@phosphor-icons/react/dist/csr/CheckCircle'
 import { Clock } from '@phosphor-icons/react/dist/csr/Clock'
 import { PaperPlaneTilt } from '@phosphor-icons/react/dist/csr/PaperPlaneTilt'
@@ -23,6 +23,10 @@ export function RawApiPanel({
   elapsedMs,
   output,
   responseStatus,
+  httpStatus,
+  requestId,
+  clientKey,
+  onClientKeyChange,
   curl,
   copiedCurl,
   onCopyCurl,
@@ -46,6 +50,10 @@ export function RawApiPanel({
   elapsedMs: number | null
   output: string
   responseStatus: string
+  httpStatus?: number
+  requestId?: string
+  clientKey: string
+  onClientKeyChange: (value: string) => void
   curl: string
   copiedCurl: boolean
   onCopyCurl: () => void
@@ -88,6 +96,12 @@ export function RawApiPanel({
                   ]}
                 />
               </div>
+
+              <TextField value={clientKey} onChange={onClientKeyChange} isDisabled={requestState === 'loading'}>
+                <Label>{t('rawClientKey')}</Label>
+                <Input type="password" autoComplete="off" />
+              </TextField>
+              <p className="text-caption text-muted">{t('rawClientKeyHint')}</p>
 
               {/* Same CompactSelect sizing / tone as Chat composer chips */}
               <div className="flex flex-wrap items-center gap-1">
@@ -163,12 +177,15 @@ export function RawApiPanel({
                   variant="soft"
                   color={requestState === 'success' ? 'success' : requestState === 'error' ? 'danger' : undefined}
                 >
-                  {responseStatus}
+                  {httpStatus ? `HTTP ${httpStatus} · ${responseStatus}` : responseStatus}
                 </Chip>
               </div>
             </div>
 
             <div className="min-h-0 flex-1 px-4 pb-4 sm:px-5 sm:pb-5">
+              {requestId ? (
+                <p className="mono mb-3 break-all text-caption text-muted">{t('rawRequestId')} {requestId}</p>
+              ) : null}
               {requestState === 'idle' ? (
                 <EmptyPanel
                   className="min-h-64"

@@ -1,4 +1,5 @@
 import { apiFetch, ApiError } from './client'
+import { parseFrame, splitFrames } from './sse'
 import type { AccountQuota } from './types'
 
 // The server emits a keepalive comment every 15 seconds. A 45-second silence
@@ -85,40 +86,6 @@ type StreamOptions = {
   signal: AbortSignal
   onEvent: (event: ServerEvent) => void
   onOpen?: () => void
-}
-
-function splitFrames(buffer: string): { frames: string[]; rest: string } {
-  const frames: string[] = []
-  let rest = buffer.replace(/\r\n/g, '\n')
-  let index = rest.indexOf('\n\n')
-  while (index !== -1) {
-    frames.push(rest.slice(0, index))
-    rest = rest.slice(index + 2)
-    index = rest.indexOf('\n\n')
-  }
-  return { frames, rest }
-}
-
-function parseFrame(frame: string): { id?: number; event?: string; data?: string } {
-  const out: { id?: number; event?: string; data?: string } = {}
-  const dataLines: string[] = []
-  for (const line of frame.split('\n')) {
-    if (!line || line.startsWith(':')) continue
-    const colon = line.indexOf(':')
-    const field = colon === -1 ? line : line.slice(0, colon)
-    const rawValue = colon === -1 ? '' : line.slice(colon + 1)
-    const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue
-    if (field === 'id') {
-      const id = Number(value)
-      if (Number.isFinite(id)) out.id = id
-    } else if (field === 'event') {
-      out.event = value
-    } else if (field === 'data') {
-      dataLines.push(value)
-    }
-  }
-  if (dataLines.length) out.data = dataLines.join('\n')
-  return out
 }
 
 /**

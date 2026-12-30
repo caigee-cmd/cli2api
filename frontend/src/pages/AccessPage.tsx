@@ -5,6 +5,7 @@ import { Button, Chip, Tab, Tabs } from '@heroui/react'
 import { ArrowsClockwise } from '@phosphor-icons/react/dist/csr/ArrowsClockwise'
 import { useI18n } from '@/hooks/useI18n'
 import { useOverview } from '@/hooks/useOverview'
+import { ApiError } from '@/api/client'
 import { buildRawPayload, fetchAccounts, fetchModels, streamChat, testRawApi, type RawApiFormat } from '@/api/overview'
 import type { ModelInfo, Overview } from '@/api/types'
 import type { StreamToolCall } from '@/api/overview'
@@ -134,6 +135,8 @@ export function AccessPage() {
   const [chatState, setChatState] = useState<RequestState>('idle')
   const chatAbortRef = useRef<AbortController | null>(null)
   const [output, setOutput] = useState('')
+  const [rawClientKey, setRawClientKey] = useState('')
+  const [rawResponse, setRawResponse] = useState<{ status?: number; requestId?: string }>()
   const [requestState, setRequestState] = useState<RequestState>('idle')
   const [elapsedMs, setElapsedMs] = useState<number | null>(null)
   const [copied, setCopied] = useState<'base' | 'curl' | ''>('')
@@ -184,12 +187,12 @@ export function AccessPage() {
   )
 
   const curl = useMemo(
-    () => `curl -sS ${shellQuote(rawEndpoint)} \\
-  -H "Authorization: Bearer $CLI2API_API_KEY" \\
+    () => `curl -sS --fail-with-body ${shellQuote(rawEndpoint)} \\
+  ${rawFormat === 'messages' ? '-H "x-api-key: $CLI2API_API_KEY" \\\n  -H \'anthropic-version: 2023-06-01\'' : '-H "Authorization: Bearer $CLI2API_API_KEY"'} \\
   -H ${shellQuote('Content-Type: application/json')}${selectedAccount ? ` \\
   -H ${shellQuote(`X-Qoder-Account: ${selectedAccount}`)}` : ''} \\
   -d ${shellQuote(JSON.stringify(payload))}`,
-    [payload, rawEndpoint, selectedAccount],
+    [payload, rawEndpoint, rawFormat, selectedAccount],
   )
 
   if (loading && !overview) return <AccessPageSkeleton />
@@ -201,16 +204,20 @@ export function AccessPage() {
   }
 
   async function onTest() {
+    if (requestState === 'loading') return
     const startedAt = performance.now()
     setRequestState('loading')
     setElapsedMs(null)
     setOutput('')
+    setRawResponse(undefined)
     try {
-      const data = await testRawApi(rawPath, payload, selectedAccount || undefined)
-      setOutput(JSON.stringify(data, null, 2))
+      const response = await testRawApi(rawPath, payload, selectedAccount || undefined, rawClientKey, rawFormat)
+      setOutput(JSON.stringify(response.data, null, 2))
+      setRawResponse(response)
       setRequestState('success')
     } catch (error) {
       setOutput(error instanceof Error ? error.message : String(error))
+      if (error instanceof ApiError) setRawResponse({ status: error.status, requestId: error.requestId })
       setRequestState('error')
     } finally {
       setElapsedMs(Math.round(performance.now() - startedAt))
@@ -219,7 +226,6 @@ export function AccessPage() {
 
   function stopChat() {
     chatAbortRef.current?.abort()
-    chatAbortRef.current = null
   }
 
   function updateActiveMessages(
@@ -312,25 +318,34 @@ export function AccessPage() {
         },
         onUsage: (usage) => patchAssistant(assistantId, { usage }),
       })
+      controller.signal.throwIfAborted()
       patchAssistant(assistantId, (prev) => ({
         status: 'done',
         ...timingPatch(),
         toolCalls: prev.toolCalls?.map((call) => ({ ...call, status: 'success' as const })),
       }))
-      setChatState('success')
+      if (chatAbortRef.current === controller) setChatState('success')
     } catch (error) {
       if (controller.signal.aborted) {
         patchAssistant(assistantId, (prev) => ({
-          status: 'done',
+          status: 'stopped',
           ...timingPatch(),
-          toolCalls: prev.toolCalls?.map((call) => ({ ...call, status: 'success' as const })),
+          toolCalls: prev.toolCalls?.map((call) => ({ ...call, status: 'error' as const })),
         }))
-        setChatState('success')
+        if (chatAbortRef.current === controller) setChatState('idle')
         return
       }
-      const message = error instanceof Error ? error.message : String(error)
-      patchAssistant(assistantId, { status: 'error', error: message, ...timingPatch() })
-      setChatState('error')
+      const message = error instanceof ApiError && error.code === 'upstream_stream_incomplete'
+        ? t('chatStreamIncomplete')
+        : error instanceof Error ? error.message : String(error)
+      patchAssistant(assistantId, (prev) => ({
+        status: 'error',
+        error: message,
+        requestId: error instanceof ApiError ? error.requestId : undefined,
+        ...timingPatch(),
+        toolCalls: prev.toolCalls?.map((call) => ({ ...call, status: 'error' as const })),
+      }))
+      if (chatAbortRef.current === controller) setChatState('error')
     } finally {
       if (chatAbortRef.current === controller) chatAbortRef.current = null
     }
@@ -539,6 +554,10 @@ export function AccessPage() {
             elapsedMs={elapsedMs}
             output={output}
             responseStatus={responseStatus}
+            httpStatus={rawResponse?.status}
+            requestId={rawResponse?.requestId}
+            clientKey={rawClientKey}
+            onClientKeyChange={setRawClientKey}
             curl={curl}
             copiedCurl={copied === 'curl'}
             onCopyCurl={() => void copy(curl, 'curl')}

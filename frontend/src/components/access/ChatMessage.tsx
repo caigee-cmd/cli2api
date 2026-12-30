@@ -128,7 +128,7 @@ export function ChatMessageView({ message }: { message: ThreadMessage }) {
   }
 
   const showSkeleton = message.status === 'streaming' && !message.content && !message.reasoning && !message.toolCalls?.length
-  const canCopy = Boolean(message.content) && message.status === 'done'
+  const canCopy = Boolean(message.content) && message.status !== 'streaming'
   const streaming = message.status === 'streaming'
   const showUsage = Boolean(message.usage && message.usage.credits != null)
   const showLatency =
@@ -157,9 +157,7 @@ export function ChatMessageView({ message }: { message: ThreadMessage }) {
         />
       ) : null}
       {message.toolCalls?.length ? <ToolCallList calls={message.toolCalls} /> : null}
-      {message.status === 'error' ? (
-        <PageAlert status="danger" title={t('requestFailed')} description={message.error || ''} />
-      ) : showSkeleton ? (
+      {showSkeleton ? (
         <div className="space-y-2 pt-0.5">
           <Skeleton className="h-3 w-28 rounded-lg" />
           <Skeleton className="h-3 w-full rounded-lg" />
@@ -170,6 +168,14 @@ export function ChatMessageView({ message }: { message: ThreadMessage }) {
         <div className="access-bubble access-bubble--assistant px-0.5 py-0">
           <ContentSegments text={message.content} streaming={streaming} />
         </div>
+      ) : null}
+      {message.status === 'error' ? (
+        <PageAlert status="danger" title={t('requestFailed')} description={message.error} />
+      ) : message.status === 'stopped' ? (
+        <p role="status" className="text-caption text-muted">{t('chatStopped')}</p>
+      ) : null}
+      {message.requestId ? (
+        <p className="mono break-all text-caption text-muted">{t('rawRequestId')} {message.requestId}</p>
       ) : null}
       {(canCopy || showUsage || showLatency) ? (
         <div className="access-msg-foot space-y-1 px-0.5 pt-0.5">

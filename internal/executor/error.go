@@ -67,9 +67,9 @@ func ClassifyUpstreamBody(status int, body string) error {
 	return NewExecutionError(Classify(status, body, "", "", ""), nil)
 }
 
-// StreamIncompleteError is a mid-body stream that ended without [DONE].
+// StreamIncompleteError reports an upstream stream without a valid completion.
 func StreamIncompleteError() error {
-	return newUnavailableStreamError("upstream_stream_incomplete", "stream ended before [DONE]", 502, nil)
+	return newUnavailableStreamError("upstream_stream_incomplete", "upstream stream did not complete with a valid response", 502, nil)
 }
 
 // StreamReadError wraps a mid-body stream read failure.

@@ -6,12 +6,14 @@ export { CONSOLE_API_VERSION, CONSOLE_API_VERSION_HEADER, versionedApiPath } fro
 export class ApiError extends Error {
   status: number
   code?: string
+  requestId?: string
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, requestId?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.code = code
+    this.requestId = requestId
   }
 }
 
@@ -44,6 +46,10 @@ export async function api<T = any>(path: string, opts: RequestInit = {}, keyOver
     const detail = err instanceof Error ? err.message : String(err || '')
     throw new ApiError(detail ? `network error: ${detail}` : 'network error', 0)
   }
+  return readAPIResponse<T>(res)
+}
+
+export async function readAPIResponse<T>(res: Response): Promise<T> {
   const text = await res.text()
   let data: any
   try {
@@ -55,7 +61,7 @@ export async function api<T = any>(path: string, opts: RequestInit = {}, keyOver
     const raw = typeof data === 'string' ? data : text
     const looksHTML = /<!doctype html|<html[\s>]/i.test(raw)
     const msg = data?.error?.message || data?.message || (looksHTML ? `${res.status} ${res.statusText}` : (raw || res.statusText))
-    throw new ApiError(msg, res.status, data?.error?.code)
+    throw new ApiError(msg, res.status, data?.error?.code, res.headers.get('X-Request-Id') || undefined)
   }
   return data as T
 }

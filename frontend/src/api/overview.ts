@@ -1,4 +1,5 @@
-import { api, apiFetch, ApiError } from './client'
+import { api, apiFetch, ApiError, readAPIResponse } from './client'
+import { parseFrame, splitFrames } from './sse'
 import type { CheckinRecord, ModelCoverageReport, Overview } from './types'
 
 export function fetchOverviewSummary(keyOverride?: string) {
@@ -291,14 +292,27 @@ export function buildRawPayload(format: RawApiFormat, model: string, content: st
 }
 
 /** POST to a public /v1 route (chat completions, messages, or responses). */
-export function testRawApi(path: string, body: unknown, accountId?: string) {
+export async function testRawApi(path: string, body: unknown, accountId: string | undefined, clientKey: string, format: RawApiFormat) {
+  const url = new URL(path, window.location.origin)
+  if (url.origin !== window.location.origin) throw new Error('The API test requires a local gateway endpoint')
   const headers: Record<string, string> = {}
   if (accountId) headers['X-Qoder-Account'] = accountId
-  return api(path, {
+  const key = clientKey.trim()
+  if (format === 'messages') {
+    headers['anthropic-version'] = '2023-06-01'
+    if (key) headers['x-api-key'] = key
+  }
+  const response = await apiFetch(url.pathname, {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
-  })
+    redirect: 'error',
+  }, format === 'messages' && key ? '' : key || undefined)
+  const data = await readAPIResponse<unknown>(response)
+  if (!data || typeof data !== 'object') {
+    throw new ApiError('Expected a JSON response from the gateway', response.status, 'invalid_response', response.headers.get('X-Request-Id') || undefined)
+  }
+  return { data, status: response.status, requestId: response.headers.get('X-Request-Id') || '' }
 }
 
 export type StreamChatContentPart =
@@ -343,32 +357,30 @@ export type StreamChatHandlers = {
 
 function mergeToolCallDeltas(existing: StreamToolCall[], patches: unknown): StreamToolCall[] {
   if (!Array.isArray(patches)) return existing
-  const next = existing.map((item) => ({
-    ...item,
-    function: item.function ? { ...item.function } : undefined,
-  }))
+  const next = new Map(existing.map((item) => [item.index, item]))
+  let nextIndex = existing.length ? existing[existing.length - 1].index + 1 : 0
   for (const patch of patches) {
     if (!patch || typeof patch !== 'object') continue
     const raw = patch as Record<string, unknown>
-    const index = typeof raw.index === 'number' ? raw.index : next.length
-    while (next.length <= index) {
-      next.push({ index: next.length, function: { name: '', arguments: '' } })
-    }
-    const target = next[index]
-    target.index = index
+    const index = raw.index ?? nextIndex
+    if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) continue
+    nextIndex = Math.max(nextIndex, index + 1)
+    const previous = next.get(index)
+    const target: StreamToolCall = { ...previous, index, function: { ...previous?.function } }
     if (typeof raw.id === 'string' && raw.id) target.id = raw.id
     if (typeof raw.type === 'string' && raw.type) target.type = raw.type
     const fn = raw.function
     if (fn && typeof fn === 'object') {
       const fnRaw = fn as Record<string, unknown>
-      if (!target.function) target.function = { name: '', arguments: '' }
-      if (typeof fnRaw.name === 'string' && fnRaw.name) target.function.name = fnRaw.name
+      const targetFunction = target.function ??= {}
+      if (typeof fnRaw.name === 'string' && fnRaw.name) targetFunction.name = fnRaw.name
       if (typeof fnRaw.arguments === 'string' && fnRaw.arguments) {
-        target.function.arguments = (target.function.arguments || '') + fnRaw.arguments
+        targetFunction.arguments = (targetFunction.arguments || '') + fnRaw.arguments
       }
     }
+    next.set(index, target)
   }
-  return next
+  return [...next.values()].sort((a, b) => a.index - b.index)
 }
 
 function normalizeStreamMessages(content: string | StreamChatMessage[]): StreamChatMessage[] {
@@ -399,28 +411,24 @@ export async function streamChat(
     signal: handlers.signal,
   })
 
-  if (!res.ok) {
-    const text = await res.text()
-    let data: any
-    try {
-      data = text ? JSON.parse(text) : null
-    } catch {
-      data = text
-    }
-    const raw = typeof data === 'string' ? data : text
-    const looksHTML = /<!doctype html|<html[\s>]/i.test(raw)
-    const msg = data?.error?.message || data?.message || (looksHTML ? `${res.status} ${res.statusText}` : (raw || res.statusText))
-    throw new ApiError(msg, res.status, data?.error?.code)
+  if (!res.ok) await readAPIResponse(res)
+
+  const requestId = res.headers.get('X-Request-Id') || undefined
+  const incomplete = () => new ApiError('The stream ended before a complete response arrived', res.status, 'upstream_stream_incomplete', requestId)
+  if (res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'text/event-stream') {
+    await res.body?.cancel().catch(() => {})
+    throw new ApiError('Expected an event stream from the gateway', res.status, 'invalid_response', requestId)
   }
 
   const reader = res.body?.getReader()
-  if (!reader) throw new Error('No response body')
+  if (!reader) throw incomplete()
 
   const decoder = new TextDecoder()
   let buffer = ''
   let full = ''
   let reasoning = ''
   let toolCalls: StreamToolCall[] = []
+  let sawOutput = false
 
   const readUsageCredits = (raw: Record<string, unknown>): number | undefined => {
     for (const key of ['credits', 'credit', 'consumed_credits', 'ConsumedCredits'] as const) {
@@ -430,60 +438,76 @@ export async function streamChat(
     return undefined
   }
 
-  const consumeLine = (line: string) => {
-    const trimmed = line.trim()
-    if (!trimmed.startsWith('data:')) return false
-    const payload = trimmed.slice(5).trim()
-    if (!payload) return false
-    if (payload === '[DONE]') return true
+  const consumeFrame = (frame: string) => {
+    const { event, data } = parseFrame(frame)
+    const payload = data?.trim() || ''
+    if (!payload && event !== 'error') return false
+    if (payload === '[DONE]' && event !== 'error') {
+      if (!sawOutput) throw incomplete()
+      return true
+    }
+    let json
     try {
-      const json = JSON.parse(payload)
-      const usageRaw = json?.usage
-      if (usageRaw && typeof usageRaw === 'object') {
-        const raw = usageRaw as Record<string, unknown>
-        const usage: StreamChatUsage = {
-          prompt_tokens: typeof raw.prompt_tokens === 'number' ? raw.prompt_tokens : undefined,
-          completion_tokens: typeof raw.completion_tokens === 'number' ? raw.completion_tokens : undefined,
-          total_tokens: typeof raw.total_tokens === 'number' ? raw.total_tokens : undefined,
-          credits: readUsageCredits(raw),
-          source: typeof raw.source === 'string' ? raw.source : undefined,
-        }
-        handlers.onUsage?.(usage)
-      }
-      const delta = json?.choices?.[0]?.delta
-      if (!delta || typeof delta !== 'object') return false
-      const contentDelta = delta.content
-      if (typeof contentDelta === 'string' && contentDelta) {
-        full += contentDelta
-        handlers.onContent?.(contentDelta, full)
-      }
-      const reasoningDelta = delta.reasoning_content
-      if (typeof reasoningDelta === 'string' && reasoningDelta) {
-        reasoning += reasoningDelta
-        handlers.onReasoning?.(reasoningDelta, reasoning)
-      }
-      if (delta.tool_calls) {
-        toolCalls = mergeToolCallDeltas(toolCalls, delta.tool_calls)
-        handlers.onToolCalls?.(toolCalls)
-      }
+      json = JSON.parse(payload)
     } catch {
-      // ignore incomplete JSON frames
+      if (event === 'error') throw new ApiError(payload || 'Stream failed', res.status, undefined, requestId)
+      if (payload) throw new ApiError('The gateway returned an invalid stream event', res.status, 'invalid_response', requestId)
+      return false
+    }
+    const error = json?.error
+    if (error || event === 'error') {
+      const message = typeof error === 'string' ? error : error?.message || json?.message || 'Stream failed'
+      throw new ApiError(message, error?.status || res.status, error?.code, requestId)
+    }
+    const usageRaw = json?.usage
+    if (usageRaw && typeof usageRaw === 'object') {
+      const raw = usageRaw as Record<string, unknown>
+      const usage: StreamChatUsage = {
+        prompt_tokens: typeof raw.prompt_tokens === 'number' ? raw.prompt_tokens : undefined,
+        completion_tokens: typeof raw.completion_tokens === 'number' ? raw.completion_tokens : undefined,
+        total_tokens: typeof raw.total_tokens === 'number' ? raw.total_tokens : undefined,
+        credits: readUsageCredits(raw),
+        source: typeof raw.source === 'string' ? raw.source : undefined,
+      }
+      handlers.onUsage?.(usage)
+    }
+    const delta = json?.choices?.[0]?.delta
+    if (!delta || typeof delta !== 'object') return false
+    const contentDelta = delta.content
+    if (typeof contentDelta === 'string' && contentDelta) {
+      sawOutput = true
+      full += contentDelta
+      handlers.onContent?.(contentDelta, full)
+    }
+    const reasoningDelta = delta.reasoning_content
+    if (typeof reasoningDelta === 'string' && reasoningDelta) {
+      sawOutput = true
+      reasoning += reasoningDelta
+      handlers.onReasoning?.(reasoningDelta, reasoning)
+    }
+    if (delta.tool_calls) {
+      toolCalls = mergeToolCallDeltas(toolCalls, delta.tool_calls)
+      sawOutput ||= toolCalls.some((call) => Boolean(call.function?.name))
+      handlers.onToolCalls?.(toolCalls)
     }
     return false
   }
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    const lines = buffer.split('\n')
-    buffer = lines.pop() || ''
-    for (const line of lines) {
-      if (consumeLine(line)) return full
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
+      const { frames, rest } = splitFrames(buffer)
+      buffer = rest
+      for (const frame of frames) {
+        if (consumeFrame(frame)) return full
+      }
+      if (done) throw incomplete()
     }
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
-  if (buffer.trim()) consumeLine(buffer)
-  return full
 }
 
 

@@ -43,8 +43,9 @@ export type ThreadMessage = {
   ttfb_ms?: number
   /** Client-measured total stream duration (ms). */
   latency_ms?: number
-  status: 'pending' | 'streaming' | 'done' | 'error'
+  status: 'pending' | 'streaming' | 'done' | 'error' | 'stopped'
   error?: string
+  requestId?: string
 }
 
 export const TEXT_ATTACHMENT_EXTS = new Set([

@@ -923,11 +923,12 @@ func TestChatStreamProxyFreezesHintWhenCommitDuringFirstAttempt(t *testing.T) {
 // The worker turns an upstream failure before the first token into a structured
 // SSE error event. That event arrives before anything reaches the client, so it
 // must trigger a retry on another account instead of ending the stream.
-func TestChatStreamProxyFailsOverStructuredErrorFirstEvent(t *testing.T) {
+func TestChatStreamProxyFailsOverStructuredErrorAfterRolePrelude(t *testing.T) {
 	var bHits atomic.Int32
 	a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n")
 		io.WriteString(w, "event: error\ndata: {\"error\":{\"message\":\"upstream_stream_interrupted: socket closed\",\"type\":\"api_error\",\"code\":\"upstream_stream_interrupted\",\"kind\":\"unavailable\",\"status\":502,\"failover\":true}}\n\n")
 	}))
 	defer a.Close()

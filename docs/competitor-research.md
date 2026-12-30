@@ -6,10 +6,19 @@ status: canonical
 read-when: 需要在“自己实现还是复用成熟方案”之间做判断时
 summary: 本轮实际核验过的开源 AI 网关及其可借鉴/不可照搬的设计；标注每个结论的核查深度。
 related: [docs/ARCHITECTURE_TARGET.md, docs/ARCHITECTURE_SUMMARY.md, docs/audit-report.md, docs/refactoring-plan.md]
-last-updated: 2026-12-26
+last-updated: 2026-12-30
 ---
 
 # 竞品与开源项目研究（2026-12-23）
+
+## 2026-12-30 在线复核
+
+| 项目 | GitHub 更新记录 | 本轮核对和应用 |
+|---|---|---|
+| CLIProxyAPI | [v8.1.41](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.41) | 核对了 [账号冷却实现](https://github.com/router-for-me/CLIProxyAPI/blob/ca3da71e2d62c4a08c41539b24cbb854a0c85db5/sdk/cliproxy/auth/conductor_cooldown.go)，继续在调度层处理重试、换号和冷却。 |
+| Sub2API | [v0.2.33](https://github.com/Wei-Shaw/sub2api/releases/tag/v0.2.33) | 核对了发布说明中有关首段输出超时和切换的改动。CLI2API 新增角色声明帧之后收到可重试错误的回归。 |
+| Bifrost | [路由插件 v1.4.6](https://github.com/maximhq/bifrost/releases/tag/plugins/routing/v1.4.6) | 对照 [流式回归用例](https://github.com/maximhq/bifrost/blob/74ee83a43a9b656f7fb4623e8badeae00e7fb822/core/streamfallback_test.go)，验证响应已提交后继续使用当前流的错误语义。 |
+| CC Switch | [v4.0.65](https://github.com/farion1231/cc-switch/releases/tag/v4.0.65) | 对照 [客户端配置入口](https://github.com/farion1231/cc-switch/blob/0263bbd149451920325bb4fcaa30c52ce78e9a8b/README.md)，让控制台使用客户端自己的密钥测试对应协议和权限。 |
 
 ## 0. 核查深度说明
 

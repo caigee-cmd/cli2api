@@ -152,7 +152,7 @@ func TestStreamFlushWriterFlushesEachWrite(t *testing.T) {
 func TestRelayOpenAIStreamRequiresDone(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	_, err := relayOpenAIStream(recorder, strings.NewReader("data: partial\n\n"))
-	if err == nil || !strings.Contains(err.Error(), "before [DONE]") {
+	if err == nil || !strings.Contains(recorder.Body.String(), `"code":"upstream_stream_incomplete"`) {
 		t.Fatalf("err = %v", err)
 	}
 }

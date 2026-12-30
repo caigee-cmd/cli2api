@@ -29,7 +29,6 @@ export function displayUserText(text: string, attachments: ChatAttachment[]) {
 export function toApiMessages(history: ThreadMessage[], nextUser: StreamChatMessage): StreamChatMessage[] {
   const prior: StreamChatMessage[] = []
   for (const message of history) {
-    if (message.status === 'error' && message.role === 'assistant' && !message.content) continue
     if (message.role === 'user') {
       prior.push({
         role: 'user',
@@ -37,7 +36,7 @@ export function toApiMessages(history: ThreadMessage[], nextUser: StreamChatMess
       })
       continue
     }
-    if (message.content) {
+    if (message.status === 'done' && message.content) {
       prior.push({ role: 'assistant', content: message.content })
     }
   }

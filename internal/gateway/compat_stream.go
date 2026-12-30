@@ -768,8 +768,7 @@ func (o *streamedChatOutput) calls() []proxyToolCall {
 	return calls
 }
 
-// hasIncompleteTools mirrors openAIToolNormalizer: finish_reason without [DONE]
-// must not salvage a turn whose tool arguments would only normalize by inventing.
+// hasIncompleteTools mirrors openAIToolNormalizer for translated streams.
 func (o *streamedChatOutput) hasIncompleteTools() bool {
 	named := 0
 	unfinished := false
@@ -828,6 +827,7 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 		beforeContent := output.textBytes
 		beforeFinish := output.finishReason
 		sawOutput := output.apply(chunk)
+		stats.FinishReason = output.finishReason
 		stats.SawOutput = stats.SawOutput || sawOutput
 		if stats.SawUpstreamDone && output.finishReason != beforeFinish {
 			stats.DoneBeforeFinish = true
@@ -860,9 +860,12 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 		if classified := classifyStreamSSEError(eventName, data); classified != nil {
 			return classified
 		}
-		if payloadText == "[DONE]" {
+		if payloadText == "[DONE]" && !stats.SawUpstreamDone {
+			if err := flushText(); err != nil {
+				return err
+			}
 			stats.SawUpstreamDone = true
-			return flushText()
+			return nil
 		}
 		payload := json.RawMessage(payloadText)
 		// json.Unmarshal validates the payload itself; a separate json.Valid
@@ -888,6 +891,9 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 			if err := flush(); err != nil {
 				return stats, output, err
 			}
+			if stats.SawUpstreamDone && output.finishReason != "" {
+				break
+			}
 			continue
 		}
 		frame = append(frame, line)
@@ -901,15 +907,8 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 	if err := flushText(); err != nil {
 		return stats, output, err
 	}
-	if !stats.SawUpstreamDone {
-		// Several OpenAI-compatible gateways close the connection after the
-		// finish_reason frame without writing [DONE]. Once a finish reason is
-		// present and tool arguments are complete enough, the turn is
-		// structurally salvageable; unfinished tool args stay incomplete so
-		// converters do not invent a successful tool_use / function_call turn.
-		if output.finishReason == "" || output.hasIncompleteTools() {
-			return stats, output, executor.StreamIncompleteError()
-		}
+	if output.hasIncompleteTools() || stats.DoneBeforeFinish || (!stats.SawUpstreamDone && output.finishReason == "") {
+		return stats, output, executor.StreamIncompleteError()
 	}
 	stats.SawDone = true
 	return stats, output, nil

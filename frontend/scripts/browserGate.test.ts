@@ -499,6 +499,49 @@ try {
   await page.getByRole('button', { name: 'English' }).click()
   await page.locator('html[lang="en"]').waitFor({ state: 'attached', timeout: 8000 })
   await page.getByRole('heading', { name: 'Overview' }).waitFor({ state: 'visible', timeout: 8000 })
+
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [{ id: 'test-model', provider: 'qoder' }] } }))
+  let chatStream = ': heartbeat\r\n\r\ndata: {"choices":[\r\ndata: {"delta":{"content":"Partial reply"}}]}\r\n\r\n' +
+    'event: error\r\ndata: {"error":{"code":"upstream_error","message":"Upstream connection closed","status":502}}\r\n\r\ndata: [DONE]\r\n\r\n'
+  await page.route('**/api/v1/chat', (route) => route.fulfill({
+    contentType: 'text/event-stream', headers: { 'x-request-id': 'req-access-chat' }, body: chatStream,
+  }))
+  await page.goto(`${origin}/access`, { waitUntil: 'domcontentloaded' })
+  const prompt = page.getByRole('textbox', { name: 'Prompt', exact: true })
+  await prompt.fill('First prompt')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await page.getByText('Upstream connection closed').waitFor()
+  await page.getByText('Partial reply', { exact: true }).waitFor()
+  await page.getByText('Request ID req-access-chat', { exact: true }).waitFor()
+
+  chatStream = 'data: {"choices":[{"delta":{"content":"Second partial reply"}}]}\n\n'
+  await prompt.fill('Second prompt')
+  const nextChat = page.waitForRequest('**/api/v1/chat')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  assert.equal((await nextChat).postDataJSON().messages.some((message) => message.role === 'assistant'), false)
+  await page.getByText(/response ended early/).waitFor()
+
+  await page.getByRole('tab', { name: 'Raw API' }).click()
+  await page.getByText('Messages', { exact: true }).click()
+  await page.getByLabel('Client API key (optional)').fill('browser-test-client-key')
+  await page.route('**/v1/messages', (route) => route.fulfill({
+    status: 403, headers: { 'x-request-id': 'req-access-raw' },
+    json: { type: 'error', error: { type: 'permission_error', message: 'Model access denied' } },
+  }))
+  const rawRequest = page.waitForRequest('**/v1/messages')
+  await page.getByRole('button', { name: 'Send request', exact: true }).click()
+  const rawHeaders = (await rawRequest).headers()
+  assert.equal(rawHeaders['x-api-key'], 'browser-test-client-key')
+  assert.equal(rawHeaders['anthropic-version'], '2023-06-01')
+  assert.equal(rawHeaders.authorization, undefined)
+  await page.getByText('HTTP 403 · Request failed', { exact: true }).waitFor()
+  await page.getByText('Request ID req-access-raw', { exact: true }).waitFor()
+  assert.equal(await page.locator('pre').getByText('browser-test-client-key', { exact: false }).count(), 0)
+  await page.unroute('**/api/v1/models')
+  await page.unroute('**/api/v1/chat')
+  await page.unroute('**/v1/messages')
+
+  await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' })
   await page.getByRole('button', { name: '中文' }).click()
   await page.locator('html[lang="zh-CN"]').waitFor({ state: 'attached', timeout: 8000 })
   await page.getByRole('heading', { name: '概览' }).waitFor({ state: 'visible', timeout: 8000 })

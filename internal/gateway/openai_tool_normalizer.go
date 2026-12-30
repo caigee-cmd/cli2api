@@ -160,8 +160,8 @@ func (n *openAIToolNormalizer) lastIndex(position int) int {
 	return position
 }
 
-// hasIncompleteTools is true when a finish_reason arrived without [DONE] and
-// the absorbed tool calls cannot be flushed as a complete turn: nameless
+// hasIncompleteTools reports whether the absorbed tool calls cannot be
+// flushed as a complete turn: nameless
 // fragments, tool_calls finish with no named call, or arguments that would
 // only normalize by inventing an empty object.
 func (n *openAIToolNormalizer) hasIncompleteTools() bool {
