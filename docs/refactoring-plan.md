@@ -803,8 +803,8 @@ last-updated: 2026-12-30
 ## R102 跨分片工具名被覆盖（本地完成）
 
 - 上游把函数名分成多个 tool_calls.function.name delta 时，Chat 聚合器和流式归一器会用最后一个分片覆盖前缀。原生 Chat、Anthropic Messages 和 Responses 消费端可能因此看到截断的工具名。
-- 新增与工具参数兼容的增量/累积工具名合并。Messages 等不能在既有 content_block_start 中追加 name 的协议，会在工具名稳定后再声明工具块。Responses 转换也在累计结束后生成带完整名称的 response.output_item.added。
-- 验证：覆盖聚合器、Chat wire stream、Messages 与 Responses 转换的跨分片名称回归。
+- 新增支持增量片段、累计前缀与混合输入的工具名合并。工具调用按稳定 ID 和显式索引关联，后续帧缺少 ID 时仍合并到原调用。Messages 等不能在既有 content_block_start 中追加 name 的协议，不会因纯参数增量提前固定名称。Responses 转换在完整名称可用后生成带完整名称的 response.output_item.added。
+- 验证：覆盖聚合器、Chat wire stream、Messages 与 Responses 转换的普通分片、重复字符、累计前缀、混合输入、缺少 ID 的续帧和参数增量延迟声明。
 
 ## R103 OpenAI 流式拒答文本跨协议转换丢失（本地完成）
 

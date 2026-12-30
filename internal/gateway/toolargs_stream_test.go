@@ -165,7 +165,7 @@ func TestStreamWithoutIndexKeepsOneCall(t *testing.T) {
 func TestStreamJoinsSplitToolNameFragments(t *testing.T) {
 	output := feedChunks(t,
 		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_","arguments":"{\"city\":"}}]}}]}`,
-		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}`,
 	)
 	calls := output.calls()
 	if len(calls) != 1 || calls[0].Name != "get_weather" || calls[0].Arguments != `{"city":"Paris"}` {
@@ -173,9 +173,68 @@ func TestStreamJoinsSplitToolNameFragments(t *testing.T) {
 	}
 }
 
+func TestStreamAssemblesMixedIncrementalAndCumulativeNameDeltas(t *testing.T) {
+	output := feedChunks(t,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"g"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather"}}]},"finish_reason":"tool_calls"}]}`,
+	)
+	calls := output.calls()
+	if len(calls) != 1 || calls[0].Name != "get_weather" {
+		t.Fatalf("calls = %+v", calls)
+	}
+}
+
+func TestStreamJoinsRepeatedNamePieces(t *testing.T) {
+	output := feedChunks(t,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f","arguments":"{}"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"o"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"o"}}]},"finish_reason":"tool_calls"}]}`,
+	)
+	calls := output.calls()
+	if len(calls) != 1 || calls[0].Name != "foo" {
+		t.Fatalf("calls = %+v", calls)
+	}
+}
+
+func TestStreamUsesCumulativeToolNameWhenUpstreamRepeatsPrefixes(t *testing.T) {
+	output := feedChunks(t,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f","arguments":"{}"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"fo"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"foo"}}]},"finish_reason":"tool_calls"}]}`,
+	)
+	calls := output.calls()
+	if len(calls) != 1 || calls[0].Name != "foo" {
+		t.Fatalf("calls = %+v", calls)
+	}
+}
+
+func TestStreamAcceptsAccumulatedNameAfterSplitFragments(t *testing.T) {
+	output := feedChunks(t,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_","arguments":"{}"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"weather"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_weather"}}]},"finish_reason":"tool_calls"}]}`,
+	)
+	calls := output.calls()
+	if len(calls) != 1 || calls[0].Name != "get_weather" {
+		t.Fatalf("calls = %+v", calls)
+	}
+}
+
+func TestStreamCollapsesRepeatedCompleteToolName(t *testing.T) {
+	output := feedChunks(t,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_weather","arguments":"{}"}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_weather"}}]},"finish_reason":"tool_calls"}]}`,
+	)
+	calls := output.calls()
+	if len(calls) != 1 || calls[0].Name != "get_weather" {
+		t.Fatalf("calls = %+v", calls)
+	}
+}
+
 func TestRelayOpenAIStreamJoinsSplitToolNameFragments(t *testing.T) {
-	input := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_","arguments":"{\"city\":"}}]}}]}` + "\n\n" +
-		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+	input := `data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"get_","arguments":"{\"city\":"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
 		"data: [DONE]\n\n"
 	output := httptest.NewRecorder()
 	stats, err := RelayOpenAIStream(output, strings.NewReader(input))
@@ -188,8 +247,8 @@ func TestRelayOpenAIStreamJoinsSplitToolNameFragments(t *testing.T) {
 }
 
 func TestCompatibilityRelaysPreserveSplitToolNameFragments(t *testing.T) {
-	input := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_","arguments":"{\"city\":"}}]}}]}` + "\n\n" +
-		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+	input := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_","arguments":"{\"city\":"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
 		"data: [DONE]\n\n"
 	relays := map[string]func(io.Writer) error{
 		"messages": func(dst io.Writer) error {
@@ -211,6 +270,21 @@ func TestCompatibilityRelaysPreserveSplitToolNameFragments(t *testing.T) {
 				t.Fatalf("split tool name was lost or sent incomplete: %s", output.String())
 			}
 		})
+	}
+}
+
+func TestAnthropicStreamDoesNotStartToolBlockForArgumentsOnlyDelta(t *testing.T) {
+	input := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_","arguments":""}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"weather"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	var output strings.Builder
+	if _, err := RelayAnthropicStream(&output, strings.NewReader(input), "req", "model"); err != nil {
+		t.Fatalf("relay error = %v", err)
+	}
+	body := output.String()
+	if !strings.Contains(body, `"name":"get_weather"`) || strings.Contains(body, `"name":"get_"`) {
+		t.Fatalf("Anthropic stream exposed an incomplete tool name: %s", body)
 	}
 }
 

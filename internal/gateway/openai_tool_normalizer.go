@@ -93,7 +93,7 @@ func (n *openAIToolNormalizer) absorbCalls(rawCalls []any) {
 			entry.ID = id
 		}
 		if name != "" {
-			entry.Name = mergeToolName(entry.Name, name)
+			appendToolNameFragment(entry, name)
 		}
 		merged := mergeToolArguments(entry.Arguments, arguments)
 		if merged != entry.Arguments {
@@ -103,38 +103,31 @@ func (n *openAIToolNormalizer) absorbCalls(rawCalls []any) {
 }
 
 func (n *openAIToolNormalizer) resolveIndex(call map[string]any, id, name string, position int) int {
+	if index, ok := findToolCallIndexByID(n.calls, id); ok {
+		return index
+	}
 	declared := -1
 	if value, ok := call["index"].(float64); ok {
 		declared = int(value)
 	}
-	startsCall := id != "" || name != ""
-	if declared >= 0 && !startsCall {
-		return declared
+	index := position
+	if declared >= 0 {
+		index = declared
+	}
+	if toolCallHasConflictingID(n.calls[index], id) {
+		return n.nextIndex()
 	}
 	if declared >= 0 {
-		if n.callIsDifferent(declared, id, name) {
-			return n.nextIndex()
-		}
-		return declared
+		return index
 	}
+	startsCall := id != "" || name != ""
 	if startsCall {
-		if n.callIsDifferent(0, id, name) {
-			return n.nextIndex()
-		}
-		return 0
+		return index
 	}
-	return n.lastIndex(position)
-}
-
-func (n *openAIToolNormalizer) callIsDifferent(index int, id, name string) bool {
-	existing := n.calls[index]
-	if existing == nil || (existing.Name == "" && existing.ID == "") {
-		return false
+	if fallback := n.lastIndex(position); fallback >= 0 {
+		return fallback
 	}
-	if id != "" && existing.ID != "" {
-		return existing.ID != id
-	}
-	return name != "" && existing.Name != "" && existing.Name != name
+	return index
 }
 
 func (n *openAIToolNormalizer) nextIndex() int {

@@ -15,6 +15,41 @@ type proxyToolCall struct {
 	Arguments string
 }
 
+func appendToolNameFragment(call *proxyToolCall, fragment string) {
+	if call == nil || fragment == "" {
+		return
+	}
+	if call.Name == "" {
+		call.Name = fragment
+		return
+	}
+	if fragment == call.Name {
+		return
+	}
+	if strings.HasPrefix(fragment, call.Name) {
+		call.Name = fragment
+		return
+	}
+	call.Name += fragment
+}
+
+func findToolCallIndexByID(calls map[int]*proxyToolCall, id string) (int, bool) {
+	if id == "" {
+		return 0, false
+	}
+	found := -1
+	for index, call := range calls {
+		if call != nil && call.ID == id && (found < 0 || index < found) {
+			found = index
+		}
+	}
+	return found, found >= 0
+}
+
+func toolCallHasConflictingID(call *proxyToolCall, id string) bool {
+	return call != nil && call.ID != "" && id != "" && call.ID != id
+}
+
 func proxyToolCallItem(requestID string, callIndex int, call proxyToolCall) map[string]any {
 	namespace, name, custom := translate.DecodeCustomToolName(call.Name)
 	if !custom {

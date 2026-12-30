@@ -661,7 +661,7 @@ func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) bool {
 				call.ID = delta.ID
 			}
 			if delta.Function.Name != "" {
-				call.Name = mergeToolName(call.Name, delta.Function.Name)
+				appendToolNameFragment(call, delta.Function.Name)
 			}
 			fragment := argumentFragment(delta.Function.Arguments)
 			call.Arguments = mergeToolArguments(call.Arguments, fragment)
@@ -672,43 +672,28 @@ func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) bool {
 	return sawOutput
 }
 
-// resolveToolCallIndex keeps fragments with one call together. Upstreams that
-// omit `index` either keep streaming the same call (no id/name, fold into
-// the previous one) or start a new call (id or name present, next slot).
+// resolveToolCallIndex keeps fragments with one call together. Stable call IDs
+// identify interleaved calls, while an omitted index falls back to the item's
+// position in the upstream delta.
 func (o *streamedChatOutput) resolveToolCallIndex(declared *int, id, name string, position, lastIndex int) int {
-	startsCall := id != "" || name != ""
-	switch {
-	case declared != nil && !startsCall:
-		return *declared
-	case declared != nil && startsCall:
-		if o.callIsDifferent(*declared, id, name) {
-			return maxToolCallIndex(o.toolCalls) + 1
-		}
-		return *declared
-	case startsCall:
-		if position == 0 && !o.callIsDifferent(0, id, name) {
-			return 0
-		}
+	if index, ok := findToolCallIndexByID(o.toolCalls, id); ok {
+		return index
+	}
+	index := position
+	if declared != nil {
+		index = *declared
+	}
+	if toolCallHasConflictingID(o.toolCalls[index], id) {
 		return maxToolCallIndex(o.toolCalls) + 1
-	case lastIndex >= 0:
+	}
+	if declared != nil {
+		return index
+	}
+	startsCall := id != "" || name != ""
+	if !startsCall && lastIndex >= 0 {
 		return lastIndex
-	default:
-		return position
 	}
-}
-
-// callIsDifferent reports whether this delta starts a new call on an index
-// that already holds one. Two calls of the same tool are common, so the
-// call id is what separates them; a name-only comparison would merge them.
-func (o *streamedChatOutput) callIsDifferent(index int, id, name string) bool {
-	existing := o.toolCalls[index]
-	if existing == nil || (existing.Name == "" && existing.ID == "") {
-		return false
-	}
-	if id != "" && existing.ID != "" {
-		return existing.ID != id
-	}
-	return name != "" && existing.Name != "" && existing.Name != name
+	return index
 }
 
 func maxToolCallIndex(calls map[int]*proxyToolCall) int {
@@ -756,24 +741,6 @@ func mergeToolArguments(base, fragment string) string {
 	}
 	if len(fragment) >= 8 && strings.HasSuffix(base, fragment) {
 		return base
-	}
-	return base + fragment
-}
-
-// mergeToolName joins incremental name deltas while accepting providers that
-// repeat the accumulated name in a later chunk.
-func mergeToolName(base, fragment string) string {
-	if fragment == "" {
-		return base
-	}
-	if base == "" {
-		return fragment
-	}
-	if fragment == base || strings.HasSuffix(base, fragment) {
-		return base
-	}
-	if strings.HasPrefix(fragment, base) {
-		return fragment
 	}
 	return base + fragment
 }
@@ -1063,13 +1030,13 @@ func relayAnthropicStreamWithToolNamesAndSource(writer io.Writer, body io.Reader
 					return err
 				}
 			}
-			for callPosition := range choice.Delta.ToolCalls {
+			for callPosition, delta := range choice.Delta.ToolCalls {
 				index, ok := resolvedCallIndex(current, callPosition)
 				if !ok {
 					continue
 				}
 				call := current.toolCalls[index]
-				if call == nil || call.Name == "" {
+				if call == nil || call.Name == "" || delta.Function.Name == "" {
 					continue
 				}
 				previousName, pending := pendingToolNames[index]
