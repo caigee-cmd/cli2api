@@ -271,6 +271,33 @@ func TestRelayOpenAIStreamWithoutIndexKeepsDistinctNamedCallsSeparate(t *testing
 	}
 }
 
+func TestCompatibilityRelaysWithoutIndexKeepDistinctToolsSeparate(t *testing.T) {
+	input := `data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"first","arguments":"{\"n\":1}"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"second","arguments":"{\"n\":2}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	relays := map[string]func(io.Writer) error{
+		"messages": func(dst io.Writer) error {
+			_, err := RelayAnthropicStream(dst, strings.NewReader(input), "req", "model")
+			return err
+		},
+		"responses": func(dst io.Writer) error {
+			_, err := RelayResponsesStream(dst, strings.NewReader(input), "req", "model", nil)
+			return err
+		},
+	}
+	for protocol, relay := range relays {
+		t.Run(protocol, func(t *testing.T) {
+			var output strings.Builder
+			if err := relay(&output); err != nil {
+				t.Fatalf("relay error = %v", err)
+			}
+			if !strings.Contains(output.String(), `"name":"first"`) || !strings.Contains(output.String(), `"name":"second"`) {
+				t.Fatalf("distinct tools were merged: %s", output.String())
+			}
+		})
+	}
+}
+
 func TestCompatibilityRelaysPreserveSplitToolNameFragments(t *testing.T) {
 	input := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"get_","arguments":"{\"city\":"}}]}}]}` + "\n\n" +
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +

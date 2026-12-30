@@ -107,6 +107,7 @@ last-updated: 2026-12-30
 | R101 | SQLite 数据目录权限未强制 | 本机数据隔离 | 本地完成 |
 | R102 | 跨分片工具名被覆盖 | 协议正确性 | 本地完成 |
 | R103 | OpenAI 流式拒答文本跨协议转换丢失 | 协议兼容 | 本地完成 |
+| R104 | 缺少工具调用索引时不同调用被合并 | 协议正确性 | 本地完成 |
 
 ---
 
@@ -811,6 +812,12 @@ last-updated: 2026-12-30
 - OpenAI Chat 上游可在 choices[].delta.refusal 逐片输出拒答文本。共享解码器之前不含该字段，转换到 Anthropic Messages 或 Responses 时会丢弃文本，只留下 content_filter 终止原因。
 - 共享流解码器和 Chat token 检查现在保留、累计拒答分片。Messages 将其映射为文本内容并沿用 refusal stop reason；Responses 发出 response.refusal.delta / response.refusal.done、refusal content part 和 response.incomplete(content_filter)。
 - 验证：多个 refusal delta、Chat 原生兼容流、Anthropic Messages 转换与 Responses 转换的端到端回归。
+
+## R104 缺少工具调用索引时不同调用被合并（本地完成）
+
+- 工具名聚合修复将上游 delta 数组位置用作没有显式索引时的调用索引。两个单项 SSE 帧分别发出不同工具名时，Chat 聚合器会把它们拼成一个调用。
+- 恢复无索引路径通过工具名差异识别新调用的行为。显式索引分片仍合并，同一调用后续省略 ID 的帧仍可按索引续接。
+- 验证：覆盖两个无索引、无 ID 调用的聚合器以及 Chat、Messages、Responses wire stream 回归，并重复执行工具名协议用例。
 
 ## 历史执行顺序
 
