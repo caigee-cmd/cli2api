@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Compare against the PR base, push parent, local main, or explicit $BENCH_BASE.
-# and fail when a benchmark regresses significantly by more than 10%.
+# Fail when a benchmark regresses significantly by more than 10%.
 # Works on shallow PR checkouts and when no local main ref exists.
 first_parent_base() {
   local parent_sha
