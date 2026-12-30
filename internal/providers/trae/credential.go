@@ -103,6 +103,9 @@ type Credential struct {
 	// DevicePrivateKey is the PEM EC P-256 key backing the device proof the v3
 	// code exchange requires. Never leaves the store.
 	DevicePrivateKey string `json:"device_private_key,omitempty"`
+	// DevicePublicKey is the PEM public half. Chat and bound refresh prefer the
+	// stored value, and derive it from DevicePrivateKey when it was not copied.
+	DevicePublicKey string `json:"publicKeyPEM,omitempty"`
 	// RefreshClientID records which OAuth client minted RefreshToken when it is
 	// not the current login client (accounts created before the PKCE switch).
 	RefreshClientID string `json:"refresh_client_id,omitempty"`
@@ -282,11 +285,14 @@ func EnsureDevice(credential Credential) Credential {
 // EnsureDeviceKey creates an EC P-256 device keypair when the credential has
 // none, so the v3 code exchange can present a device public key.
 func EnsureDeviceKey(credential Credential) Credential {
-	if strings.TrimSpace(credential.DevicePrivateKey) != "" {
-		return credential
+	if strings.TrimSpace(credential.DevicePrivateKey) == "" {
+		if priv, pub, err := generateDeviceKey(); err == nil {
+			credential.DevicePrivateKey = priv
+			credential.DevicePublicKey = pub
+		}
 	}
-	if priv, _, err := generateDeviceKey(); err == nil {
-		credential.DevicePrivateKey = priv
+	if strings.TrimSpace(credential.DevicePublicKey) == "" {
+		credential.DevicePublicKey = devicePublicKeyPEM(credential.DevicePrivateKey)
 	}
 	return credential
 }

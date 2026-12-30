@@ -10,21 +10,21 @@ import (
 )
 
 func TestUserAgentIsBun(t *testing.T) {
-	if got := UserAgent(CN); got != CosyUserAgent {
+	if got := UserAgent(CN); got != CosyUserAgentValue() {
 		t.Fatalf("CN UA=%q want %q", got, CosyUserAgent)
 	}
-	if got := UserAgent(Global); got != CosyUserAgent {
+	if got := UserAgent(Global); got != CosyUserAgentValue() {
 		t.Fatalf("global UA=%q want %q", got, CosyUserAgent)
 	}
-	if UserAgentForURL("https://api2.qoder.sh/algo/x") != CosyUserAgent ||
-		UserAgentForURL("https://gateway.qoder.com.cn/algo/x") != CosyUserAgent {
+	if UserAgentForURL("https://api2.qoder.sh/algo/x") != CosyUserAgentValue() ||
+		UserAgentForURL("https://gateway.qoder.com.cn/algo/x") != CosyUserAgentValue() {
 		t.Fatal("URL UA must be the Bun fingerprint for both editions")
 	}
-	if openAPIUserAgentVersion != CosyVersion {
+	if openAPIUserAgentVersion() != CosyVersionValue() {
 		t.Fatal("OpenAPI UA version must follow CosyVersion")
 	}
-	if CosyVersion != "1.1.108" {
-		t.Fatalf("CosyVersion=%q want 1.1.108", CosyVersion)
+	if CosyVersionValue() != "1.2.2-hotfix.2" {
+		t.Fatalf("CosyVersion=%q want 1.2.2-hotfix.2", CosyVersionValue())
 	}
 	if DesktopCosyVersion != "0.4.8" {
 		t.Fatalf("DesktopCosyVersion=%q want 0.4.8", DesktopCosyVersion)
@@ -59,17 +59,17 @@ func TestBearerHeadersFingerprint(t *testing.T) {
 	sess := newTestSession(t)
 
 	_, _ = CallGet(context.Background(), sess, srv.URL+"/algo/api/x")
-	if got.Get("Cosy-Version") != CosyVersion || got.Get("User-Agent") != CosyUserAgent {
+	if got.Get("Cosy-Version") != CosyVersionValue() || got.Get("User-Agent") != CosyUserAgentValue() {
 		t.Fatalf("json headers: ver=%q ua=%q", got.Get("Cosy-Version"), got.Get("User-Agent"))
 	}
-	if got.Get("Cosy-Data-Policy") != "agree" {
-		t.Fatalf("data-policy=%q want agree", got.Get("Cosy-Data-Policy"))
+	if got.Get("Cosy-Data-Policy") != "disagree" {
+		t.Fatalf("data-policy=%q want disagree", got.Get("Cosy-Data-Policy"))
 	}
-	if got.Get("Cosy-Business-Product") != "cli" || got.Get("Cosy-Business-Type") != "agent" ||
-		got.Get("Cosy-Scene") != "assistant" || got.Get("Cosy-Clientip") != CosyClientIP {
-		t.Fatalf("business headers missing: product=%q type=%q scene=%q ip=%q",
+	if got.Get("Cosy-Business-Product") != "app" || got.Get("Cosy-Business-Type") != "agent" ||
+		got.Get("Cosy-Scene") != "app" || got.Get("Cosy-ClientType") != "10" || got.Get("Cosy-Clientip") != "" {
+		t.Fatalf("business headers missing: product=%q type=%q scene=%q type=%q ip=%q",
 			got.Get("Cosy-Business-Product"), got.Get("Cosy-Business-Type"),
-			got.Get("Cosy-Scene"), got.Get("Cosy-Clientip"))
+			got.Get("Cosy-Scene"), got.Get("Cosy-ClientType"), got.Get("Cosy-Clientip"))
 	}
 	// machineos on all COSY requests; hostname SSE-only.
 	if got.Get("Cosy-MachineOS") != CosyMachineOS {
@@ -83,7 +83,7 @@ func TestBearerHeadersFingerprint(t *testing.T) {
 	if got.Get("Cosy-MachineOS") != CosyMachineOS || got.Get("Cosy-MachineHostname") != MachineHostname("uid-test") {
 		t.Fatalf("sse headers os=%q host=%q", got.Get("Cosy-MachineOS"), got.Get("Cosy-MachineHostname"))
 	}
-	if got.Get("User-Agent") != CosyUserAgent {
+	if got.Get("User-Agent") != CosyUserAgentValue() {
 		t.Fatalf("sse UA=%q", got.Get("User-Agent"))
 	}
 }

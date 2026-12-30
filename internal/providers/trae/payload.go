@@ -2,6 +2,7 @@ package trae
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/caigee-cmd/cli2api/internal/translate"
@@ -77,6 +78,9 @@ func PrepareBody(src []byte, fn string) []byte {
 
 	normalizeToolChoice(obj)
 	normalizeTools(obj)
+	// Trae CN rejects 0-9 available_tool_list entries with 403 access_rejected
+	// [U002]. Real tools use the client_ prefix; pad to 16 with placeholders.
+	obj["available_tool_list"] = availableToolList(obj["tools"])
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return src
@@ -182,4 +186,57 @@ func normalizeTools(obj map[string]any) {
 		return
 	}
 	obj["tools"] = out
+}
+
+const (
+	availableToolSlots = 16
+	toolSlotPrefix     = "__trae_client_tool_slot_"
+	clientToolPrefix   = "client_"
+)
+
+// availableToolList builds the name list Trae CN counts before accepting a
+// chat. Real tools are written as client_<name>; the list is always at least
+// 16 entries, padded with __trae_client_tool_slot_<index>.
+func availableToolList(raw any) []string {
+	names := make([]string, 0, availableToolSlots)
+	seen := map[string]struct{}{}
+	if list, ok := raw.([]any); ok {
+		for _, item := range list {
+			tool, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			fn, _ := tool["function"].(map[string]any)
+			name, _ := fn["name"].(string)
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			label := clientToolPrefix + name
+			if _, dup := seen[label]; dup {
+				continue
+			}
+			seen[label] = struct{}{}
+			names = append(names, label)
+		}
+	}
+	length := availableToolSlots
+	if len(names) > length {
+		length = len(names)
+	}
+	out := make([]string, length)
+	for i := 0; i < length; i++ {
+		if i < len(names) {
+			out[i] = names[i]
+			continue
+		}
+		out[i] = fmt.Sprintf("%s%d", toolSlotPrefix, i)
+	}
+	return out
+}
+
+// isPlaceholderTool reports a padded slot name that must not be relayed as a
+// client tool call.
+func isPlaceholderTool(name string) bool {
+	return strings.HasPrefix(strings.TrimSpace(name), toolSlotPrefix)
 }

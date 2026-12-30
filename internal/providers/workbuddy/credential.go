@@ -116,6 +116,9 @@ type Credential struct {
 	UID          string `json:"uid"`
 	EnterpriseID string `json:"enterprise_id"`
 	Nickname     string `json:"nickname"`
+	// DeviceToken is the account-level X-Device-Token. A non-empty
+	// WORKBUDDY_DEVICE_TOKEN_FILE wins over it.
+	DeviceToken string `json:"device_token,omitempty"`
 }
 
 // DecodeCredential accepts both the canonical flat payload and the nested
@@ -132,6 +135,7 @@ func DecodeCredential(payload []byte) (Credential, error) {
 			RefreshToken string `json:"refreshToken"`
 			ExpiresAt    int64  `json:"expiresAt"`
 			Domain       string `json:"domain"`
+			DeviceToken  string `json:"deviceToken"`
 		} `json:"auth"`
 	}
 	if err := json.Unmarshal(payload, &nested); err == nil &&
@@ -144,6 +148,7 @@ func DecodeCredential(payload []byte) (Credential, error) {
 			UID:          nested.Account.UID,
 			EnterpriseID: nested.Account.EnterpriseID,
 			Nickname:     nested.Account.Nickname,
+			DeviceToken:  nested.Auth.DeviceToken,
 		}, nil
 	}
 	var flat struct {
@@ -154,6 +159,7 @@ func DecodeCredential(payload []byte) (Credential, error) {
 		UID          string `json:"uid"`
 		EnterpriseID string `json:"enterprise_id"`
 		Nickname     string `json:"nickname"`
+		DeviceToken  string `json:"device_token"`
 	}
 	if err := json.Unmarshal(payload, &flat); err == nil && flat.AccessToken != "" {
 		return Credential{
@@ -164,6 +170,7 @@ func DecodeCredential(payload []byte) (Credential, error) {
 			UID:          flat.UID,
 			EnterpriseID: flat.EnterpriseID,
 			Nickname:     flat.Nickname,
+			DeviceToken:  flat.DeviceToken,
 		}, nil
 	}
 	// Also accept flat upstream-style camelCase keys.
@@ -175,6 +182,7 @@ func DecodeCredential(payload []byte) (Credential, error) {
 		UID          string `json:"uid"`
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
+		DeviceToken  string `json:"deviceToken"`
 	}
 	if err := json.Unmarshal(payload, &camel); err == nil && camel.AccessToken != "" {
 		return Credential(camel), nil

@@ -543,7 +543,12 @@ func mergeSoloToolCalls(merged map[int]map[string]any, order *[]int, raw json.Ra
 			call["function"] = function
 		}
 		if name, _ := fn["name"].(string); name != "" {
-			function["name"] = name
+			if isPlaceholderTool(name) {
+				delete(merged, index)
+				*order = dropIndex(*order, index)
+				continue
+			}
+			function["name"] = stripClientToolPrefix(name)
 		}
 		switch args := fn["arguments"].(type) {
 		case string:
@@ -594,6 +599,11 @@ func remapToolCallsJSON(raw json.RawMessage) []any {
 		if fn, ok := item["function"].(map[string]any); ok {
 			delete(fn, "namespace")
 			delete(fn, "partial_arguments")
+			if name, _ := fn["name"].(string); isPlaceholderTool(name) {
+				continue
+			} else if name != "" {
+				fn["name"] = stripClientToolPrefix(name)
+			}
 		}
 		if item["type"] == nil {
 			item["type"] = "function"
@@ -625,4 +635,22 @@ func toolCallItems(raw json.RawMessage) []map[string]any {
 func classifiedFromSolo(se streamError) error {
 	body, _ := json.Marshal(map[string]any{"code": se.Code, "message": se.Message})
 	return wrapClassified(Classify(0, string(body)), se.codeString())
+}
+
+func dropIndex(order []int, index int) []int {
+	out := order[:0]
+	for _, item := range order {
+		if item != index {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func stripClientToolPrefix(name string) string {
+	name = strings.TrimSpace(name)
+	if strings.HasPrefix(name, clientToolPrefix) {
+		return strings.TrimPrefix(name, clientToolPrefix)
+	}
+	return name
 }
