@@ -1073,6 +1073,7 @@ func ResponsesResponseToAnthropicMessage(raw []byte, model, requestID string) (j
 	}
 	blocks := make([]any, 0)
 	hasToolUse := false
+	hasRefusal := false
 	for i, itemRaw := range output {
 		field := fmt.Sprintf("output[%d]", i)
 		item, err := protocolObject(itemRaw, field, target)
@@ -1099,7 +1100,12 @@ func ResponsesResponseToAnthropicMessage(raw []byte, model, requestID string) (j
 					}
 					blocks = append(blocks, map[string]any{"type": "text", "text": text})
 				case "refusal":
-					return nil, protocolFieldError(partField+".type", target, "Responses refusal content cannot be converted losslessly")
+					text, err := protocolString(part["refusal"], partField+".refusal", target)
+					if err != nil {
+						return nil, err
+					}
+					blocks = append(blocks, map[string]any{"type": "text", "text": text})
+					hasRefusal = true
 				default:
 					return nil, protocolFieldError(partField+".type", target, "unsupported Responses output content %q", rawMapString(part, "type"))
 				}
@@ -1139,6 +1145,9 @@ func ResponsesResponseToAnthropicMessage(raw []byte, model, requestID string) (j
 		}
 	}
 	stopReason := "end_turn"
+	if hasRefusal {
+		stopReason = "refusal"
+	}
 	if hasToolUse {
 		stopReason = "tool_use"
 	} else if status == "incomplete" {

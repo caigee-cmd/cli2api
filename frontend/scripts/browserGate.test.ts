@@ -521,6 +521,15 @@ try {
   assert.equal((await nextChat).postDataJSON().messages.some((message) => message.role === 'assistant'), false)
   await page.getByText(/response ended early/).waitFor()
 
+  chatStream = 'data: {"choices":[{"delta":{"refusal":"I cannot "}}]}\n\n' +
+    'data: {"choices":[{"delta":{"refusal":"help with that request."},"finish_reason":"content_filter"}]}\n\n' +
+    'data: [DONE]\n\n'
+  await prompt.fill('Third prompt')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await page.getByText('I cannot help with that request.', { exact: true }).waitFor({ timeout: 4000 })
+  await page.getByRole('button', { name: 'Send', exact: true }).waitFor()
+  assert.equal(await page.getByText(/response ended early/).count(), 1)
+
   await page.getByRole('tab', { name: 'Raw API' }).click()
   await page.getByText('Messages', { exact: true }).click()
   await page.getByLabel('Client API key (optional)').fill('browser-test-client-key')

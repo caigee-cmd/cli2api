@@ -862,6 +862,7 @@ func decodeChatOutcome(fallbackModel string, body []byte) (providers.ChatOutcome
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
 				Content          string          `json:"content"`
+				Refusal          string          `json:"refusal"`
 				ReasoningContent string          `json:"reasoning_content"`
 				ToolCalls        json.RawMessage `json:"tool_calls"`
 			} `json:"message"`
@@ -893,6 +894,7 @@ func decodeChatOutcome(fallbackModel string, body []byte) (providers.ChatOutcome
 	// than inventing "estimate". Gateway already omits empty usage.source.
 	if len(parsed.Choices) > 0 {
 		outcome.Content = parsed.Choices[0].Message.Content
+		outcome.Refusal = parsed.Choices[0].Message.Refusal
 		outcome.Reasoning = parsed.Choices[0].Message.ReasoningContent
 		outcome.ToolCalls = parsed.Choices[0].Message.ToolCalls
 		if parsed.Choices[0].FinishReason != "" {

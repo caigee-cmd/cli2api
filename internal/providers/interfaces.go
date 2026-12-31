@@ -157,6 +157,7 @@ type LoginCompleter interface {
 type ChatOutcome struct {
 	Model            string
 	Content          string
+	Refusal          string
 	Reasoning        string
 	ToolCalls        json.RawMessage
 	FinishReason     string

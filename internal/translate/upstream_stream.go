@@ -34,6 +34,7 @@ type upstreamFrameDecoder func(eventType, payload string, state *upstreamDecodeS
 type upstreamDelta struct {
 	content   string
 	reasoning string
+	refusal   string
 	tools     []upstreamToolDelta
 	role      bool
 }
@@ -105,6 +106,9 @@ func writeOpenAIChatStream(dst io.Writer, src io.Reader, model string, decode up
 			}
 			if delta.reasoning != "" {
 				out["reasoning_content"] = delta.reasoning
+			}
+			if delta.refusal != "" {
+				out["refusal"] = delta.refusal
 			}
 			if len(delta.tools) > 0 {
 				state.sawTool = true
@@ -249,6 +253,10 @@ func decodeUpstreamResponses(eventType, payload string, state *upstreamDecodeSta
 		if text := upstreamJSONString(event, "delta"); text != "" {
 			return []upstreamDelta{{content: text}}, false, nil
 		}
+	case "response.refusal.delta":
+		if text := upstreamJSONString(event, "delta"); text != "" {
+			return []upstreamDelta{{refusal: text}}, false, nil
+		}
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		if text := upstreamJSONString(event, "delta"); text != "" {
 			return []upstreamDelta{{reasoning: text}}, false, nil
@@ -279,6 +287,12 @@ func decodeUpstreamResponses(eventType, payload string, state *upstreamDecodeSta
 		return state.completedFunctionCalls(event), true, nil
 	case "response.incomplete":
 		state.finish = "length"
+		if response, ok := event["response"].(map[string]any); ok {
+			if details, ok := response["incomplete_details"].(map[string]any); ok &&
+				upstreamJSONString(details, "reason") == "content_filter" {
+				state.finish = "content_filter"
+			}
+		}
 		state.observeResponsesUsage(event["response"])
 		return state.completedFunctionCalls(event), true, nil
 	case "response.failed", "error":

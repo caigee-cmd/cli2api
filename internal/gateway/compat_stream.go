@@ -1261,7 +1261,7 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 			}
 			if refusal := choice.Delta.Refusal; refusal != "" {
 				if refusalContentIndex < 0 {
-					index, err := startMessagePart(map[string]any{"type": "refusal", "refusal": ""})
+					index, err := startMessagePart(responseRefusalPart(""))
 					if err != nil {
 						return err
 					}
@@ -1305,7 +1305,7 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 				return stats, err
 			}
 		} else {
-			part = map[string]any{"type": "refusal", "refusal": refusal}
+			part = responseRefusalPart(refusal)
 			if err := eventWriter.write("response.refusal.done", map[string]any{"type": "response.refusal.done", "item_id": messageID, "output_index": messageOutputIndex, "content_index": index, "refusal": refusal}); err != nil {
 				return stats, err
 			}

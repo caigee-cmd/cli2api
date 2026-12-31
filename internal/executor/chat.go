@@ -92,6 +92,7 @@ func allowLazyCatalogRefresh(model, provider, region string) bool {
 type ChatResult struct {
 	Model            string
 	Content          string
+	Refusal          string
 	Reasoning        string
 	ToolCalls        json.RawMessage
 	FinishReason     string
@@ -2787,6 +2788,7 @@ func (e ChatExecutor) chatInProcessNonStreamAttempt(ctx, requestCtx context.Cont
 	return ChatResult{
 		Model:            outcome.Model,
 		Content:          outcome.Content,
+		Refusal:          outcome.Refusal,
 		Reasoning:        outcome.Reasoning,
 		ToolCalls:        outcome.ToolCalls,
 		FinishReason:     outcome.FinishReason,
@@ -3118,6 +3120,7 @@ func decodeChatResult(req translate.ChatRequest, body []byte) (ChatResult, error
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
 				Content          string          `json:"content"`
+				Refusal          string          `json:"refusal"`
 				ReasoningContent string          `json:"reasoning_content"`
 				ToolCalls        json.RawMessage `json:"tool_calls"`
 			} `json:"message"`
@@ -3127,6 +3130,7 @@ func decodeChatResult(req translate.ChatRequest, body []byte) (ChatResult, error
 		return ChatResult{}, fmt.Errorf("decode worker response: %w; body=%s", err, truncateErr(string(body)))
 	}
 	content := ""
+	refusal := ""
 	reasoning := ""
 	var toolCalls json.RawMessage
 	// Pass-through: do not invent finish_reason "stop" when upstream omits it.
@@ -3134,6 +3138,7 @@ func decodeChatResult(req translate.ChatRequest, body []byte) (ChatResult, error
 	finishReason := ""
 	if len(parsed.Choices) > 0 {
 		content = parsed.Choices[0].Message.Content
+		refusal = parsed.Choices[0].Message.Refusal
 		reasoning = parsed.Choices[0].Message.ReasoningContent
 		toolCalls = parsed.Choices[0].Message.ToolCalls
 		if parsed.Choices[0].FinishReason != "" {
@@ -3166,6 +3171,7 @@ func decodeChatResult(req translate.ChatRequest, body []byte) (ChatResult, error
 	return ChatResult{
 		Model:            model,
 		Content:          content,
+		Refusal:          refusal,
 		Reasoning:        reasoning,
 		ToolCalls:        toolCalls,
 		FinishReason:     finishReason,

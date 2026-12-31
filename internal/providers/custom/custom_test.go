@@ -215,6 +215,43 @@ func TestChatNonStreamOpenAI(t *testing.T) {
 	}
 }
 
+func TestChatNonStreamOpenAIPreservesRefusal(t *testing.T) {
+	const refusal = "I cannot help with that request."
+	for _, test := range []struct {
+		name, contentType, payload string
+	}{
+		{
+			name: "stream", contentType: "text/event-stream",
+			payload: `data: {"choices":[{"delta":{"refusal":"I cannot help "},"finish_reason":null}]}` + "\n\n" +
+				`data: {"choices":[{"delta":{"refusal":"with that request."},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}` + "\n\n" +
+				"data: [DONE]\n\n",
+		},
+		{
+			name: "JSON fallback", contentType: "application/json",
+			payload: `{"choices":[{"message":{"role":"assistant","content":null,"refusal":"` + refusal + `"},"finish_reason":"content_filter"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", test.contentType)
+				_, _ = io.WriteString(w, test.payload)
+			}))
+			defer server.Close()
+			client, accountID, _ := newTestClient(Credential{APIKey: "sk-test", BaseURL: server.URL, Protocol: ProtocolOpenAI})
+			outcome, err := client.ChatNonStream(t.Context(), accountID, chatRequest("gpt-4o"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if outcome.Refusal != refusal || outcome.Content != "" || outcome.FinishReason != "content_filter" {
+				t.Fatalf("unexpected outcome: %+v", outcome)
+			}
+			if outcome.PromptTokens != 3 || outcome.CompletionTokens != 2 || outcome.UsageSource != "upstream" {
+				t.Fatalf("unexpected usage: %+v", outcome)
+			}
+		})
+	}
+}
+
 func TestChatNonStreamAnthropic(t *testing.T) {
 	const stream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n" +
 		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n" +
@@ -717,9 +754,9 @@ func TestChatContentDeltaPayloadGate(t *testing.T) {
 			}
 		})
 	}
-	content, reasoning, ok := chatPlainContentDelta(`{"choices":[{"delta":{"content":"hi","reasoning_content":"r"}}]}`)
-	if !ok || content != "hi" || reasoning != "r" {
-		t.Fatalf("chatPlainContentDelta content=%q reasoning=%q ok=%v", content, reasoning, ok)
+	content, reasoning, refusal, ok := chatPlainContentDelta(`{"choices":[{"delta":{"content":"hi","reasoning_content":"r","refusal":"unable"}}]}`)
+	if !ok || content != "hi" || reasoning != "r" || refusal != "unable" {
+		t.Fatalf("chatPlainContentDelta content=%q reasoning=%q refusal=%q ok=%v", content, reasoning, refusal, ok)
 	}
 	outcome, err := collectChatSSE(strings.NewReader(strings.Join([]string{
 		`data: {"choices":[{"delta":{"content":"hi"}}]}`,

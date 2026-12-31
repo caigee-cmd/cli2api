@@ -473,8 +473,8 @@ export async function streamChat(
     }
     const delta = json?.choices?.[0]?.delta
     if (!delta || typeof delta !== 'object') return false
-    const contentDelta = delta.content
-    if (typeof contentDelta === 'string' && contentDelta) {
+    for (const contentDelta of [delta.content, delta.refusal]) {
+      if (typeof contentDelta !== 'string' || !contentDelta) continue
       sawOutput = true
       full += contentDelta
       handlers.onContent?.(contentDelta, full)

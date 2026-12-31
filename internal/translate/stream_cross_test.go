@@ -158,6 +158,26 @@ func TestResponsesSSEToOpenAIChatOmitsFinishOnCompletedWithoutReason(t *testing.
 	}
 }
 
+func TestResponsesSSEToOpenAIChatPreservesRefusal(t *testing.T) {
+	input := `data: {"type":"response.refusal.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Unable to "}` + "\n\n" +
+		`data: {"type":"response.refusal.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"continue."}` + "\n\n" +
+		`data: {"type":"response.refusal.done","item_id":"msg_1","output_index":0,"content_index":0,"refusal":"Unable to continue."}` + "\n\n" +
+		`data: {"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"content_filter"},"usage":{"input_tokens":2,"output_tokens":1}}}` + "\n\n"
+
+	var out strings.Builder
+	if err := ResponsesSSEToOpenAIChat(&out, strings.NewReader(input), "m"); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"refusal":"Unable to "`, `"refusal":"continue."`, `"finish_reason":"content_filter"`, "data: [DONE]"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in %s", want, out.String())
+		}
+	}
+	if strings.Count(out.String(), `"refusal":`) != 2 {
+		t.Fatalf("refusal deltas duplicated or lost: %s", out.String())
+	}
+}
+
 func TestAnthropicToOpenAIStreamDropsDocumentSignature(t *testing.T) {
 	found := false
 	for _, drop := range anthropicToOpenAIStreamDrops() {

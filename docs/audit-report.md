@@ -6,7 +6,7 @@ status: canonical
 read-when: 需要了解本轮审计范围、证据来源、已修复与未修复缺陷时
 summary: 基于生产快照、基准测试和代码走查的项目审计结论；缺陷按证据分级，修复项标注提交。
 related: [docs/ARCHITECTURE_TARGET.md, docs/ARCHITECTURE_SUMMARY.md, docs/refactoring-plan.md, docs/competitor-research.md, docs/PERF.md]
-last-updated: 2026-12-29
+last-updated: 2026-12-31
 ---
 
 # CLI2API 审计报告
@@ -699,6 +699,12 @@ Chat 流转为 Responses 时，晚到的推理段会复用推理项 ID 和之前
 
 现在按 `output_index` 保存各项的完成事件，终止响应直接使用这些输出。推理段使用独立 ID，消息按 `content_index` 完成内容，生成的工具调用 ID 在后续事件中一致。文本事件按协议带上空的 `logprobs` 数组。兼容流回归比较完成事件与 `response.completed` 或 `response.incomplete` 的相同项，覆盖晚到推理、拒答和缺少 ID 的工具调用。[OpenAI Responses 事件参考](https://developers.openai.com/api/reference/resources/responses/streaming-events/) · [Python SDK 流式解析](https://github.com/openai/openai-python/blob/main/src/openai/lib/streaming/responses/_responses.py)
 
+### 2.97 兼容入口与控制台丢失模型拒答（本地修复）
+
+非流式 Chat 中间结果缺少 `refusal`，导致旧版 Qoder Worker 和自定义 OpenAI 上游给出说明时，兼容入口仍会返回空正文。Responses 上游转为 Chat 时还会把 `content_filter` 误报成长度限制。控制台试聊把仅含拒答文本的完整 SSE 流显示成中途断开。
+
+现在非流式 Chat 和 Responses 分别保留协议中的拒答字段，Messages 把说明作为助手文本并保留拒答结束状态。Responses 上游的拒答增量可转换为 Chat 和 Messages。控制台通过现有消息气泡显示拒答。模拟上游覆盖分片与单次 JSON 响应，Chromium 回归验证拒答正常展示和真正的中断仍显示提示。 [Chat SDK 消息字段](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_message.py) · [Responses SDK 拒答项](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_refusal.py) · [Messages SDK 结束原因](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/stop_reason.py)
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 
@@ -795,12 +801,13 @@ Chat 流转为 Responses 时，晚到的推理段会复用推理项 ID 和之前
 - 生产 Linux 固定版本刷新、备份与 updater 状态收敛已有运维记录（见本报告 §2.44、§2.63、§2.77）。
 - 生产前端 9 个主页面 × 深浅色 × 1280/768/420 视觉验收已有 Chromium 记录（见 §6）。
 - 生产容器日志已覆盖 WorkBuddy/Trae/CodeArts 的流量观察，但不足以替代所有 provider 的协议级在线断言。
+- 2026-12-31 在本机 WSL2 Ubuntu 26.04、Docker 29.1.3 和 Compose v2.40.3 上使用独立测试卷运行实际更新回滚。候选容器改写了 SQLite 并返回 readiness 503。更新器重新创建旧版本容器，恢复原镜像、数据卷和附加网络别名。`docker cp` 取出的 SQLite 通过 `quick_check` 和备份 SHA-256 一致性校验。宿主更新器二进制的 SHA-256 与演练前一致。
 
 ### 7.3 仍无证据或需真实环境补充
 
-- 未在真实 Linux 主机完成一次完整 apply → recreate → readiness 失败 → rollback（镜像 + SQLite + updater binary）验收；当前只有模拟 Docker runner 和故障注入。
+- 待在生产 Linux 部署模板和维护窗口验证完整 apply → recreate → readiness 失败 → rollback 流程，以及宿主 updater 已被替换时的恢复。独立 Docker 演练覆盖了 readiness 失败时已经改写数据库的情况。
 - macOS LaunchAgent、Windows Scheduled Task 的真实宿主端到端验收尚未执行；仅完成 asset matrix、脚本解析和模拟 runner 测试。
-- 真实 Docker/Compose 环境的 `docker cp` 恢复、真实 network/mount identity 校验尚未执行。
+- 待使用生产网络和挂载配置复核 `docker cp`、网络别名和数据卷身份。
 - 所有当前启用账号的 Provider 尚未逐一完成真实请求的已声明协议入口矩阵；每个 Provider 仍需按 PLAN 的已模拟/已真实验证/部分验证/无证据四态分别记录，并遵守最低价模型与 0.10 美元等值预算。
 - 生产 3010 公网暴露、SSH root 密码登录、宿主机安全补丁更新属于运维状态，需在维护窗口完成实际端口/SSH/补丁 preflight 证据；代码 preflight 已实现但不能替代宿主机执行。
 

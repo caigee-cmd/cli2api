@@ -7,7 +7,7 @@ import (
 )
 
 func TestAnthropicMessageResponseIncludesCacheUsage(t *testing.T) {
-	resp := anthropicMessageResponse("req", "model", "ok", "", nil, "stop", 100, 20, ptrInt(64), ptrInt(12))
+	resp := anthropicMessageResponse("req", "model", "ok", "", "", nil, "stop", 100, 20, ptrInt(64), ptrInt(12))
 	usage, ok := resp["usage"].(map[string]any)
 	if !ok {
 		t.Fatalf("usage = %#v", resp["usage"])
@@ -69,7 +69,7 @@ func TestAnthropicStopReasonMapsContentFilterToRefusal(t *testing.T) {
 }
 
 func TestAnthropicMessageResponseOmitsInventedEmptyTextAndStop(t *testing.T) {
-	resp := anthropicMessageResponse("req", "model", "", "", nil, "", 0, 0, nil, nil)
+	resp := anthropicMessageResponse("req", "model", "", "", "", nil, "", 0, 0, nil, nil)
 	content, ok := resp["content"].([]any)
 	if !ok {
 		t.Fatalf("content = %#v", resp["content"])

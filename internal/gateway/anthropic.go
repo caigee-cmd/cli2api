@@ -179,7 +179,7 @@ func (h *Handler) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	for i := range toolCalls {
 		toolCalls[i].Name = translate.RestoreToolCallName(toolCalls[i].Name, execution.ToolNames)
 	}
-	writeJSON(w, http.StatusOK, anthropicMessageResponse(execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), result.Content, result.Reasoning, toolCalls, result.FinishReason, result.PromptTokens, result.CompletionTokens, result.CacheReadTokens, result.CacheWriteTokens))
+	writeJSON(w, http.StatusOK, anthropicMessageResponse(execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), result.Content, result.Refusal, result.Reasoning, toolCalls, result.FinishReason, result.PromptTokens, result.CompletionTokens, result.CacheReadTokens, result.CacheWriteTokens))
 }
 
 func (h *Handler) handleAnthropicMessagesStream(w http.ResponseWriter, r *http.Request, execution Execution) {
@@ -476,13 +476,16 @@ func shouldRectifyAnthropicModel(model string) bool {
 	}
 }
 
-func anthropicMessageResponse(requestID, model, content, reasoning string, toolCalls []proxyToolCall, finishReason string, promptTokens, completionTokens int, cacheReadTokens, cacheWriteTokens *int) map[string]any {
+func anthropicMessageResponse(requestID, model, content, refusal, reasoning string, toolCalls []proxyToolCall, finishReason string, promptTokens, completionTokens int, cacheReadTokens, cacheWriteTokens *int) map[string]any {
 	blocks := make([]any, 0, 2+len(toolCalls))
 	if reasoning != "" {
 		blocks = append(blocks, map[string]any{"type": "thinking", "thinking": reasoning})
 	}
 	if content != "" {
 		blocks = append(blocks, map[string]any{"type": "text", "text": content})
+	}
+	if refusal != "" {
+		blocks = append(blocks, map[string]any{"type": "text", "text": refusal})
 	}
 	for _, call := range toolCalls {
 		arguments, _ := translate.NormalizeToolCallArguments(call.Arguments)

@@ -163,7 +163,7 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	response := responsesResponse(
 		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), time.Now().Unix(),
 		responsesTerminalForFinishReason(result.FinishReason),
-		responsesOutputItems(execution.RequestID, result.Content, result.Reasoning, decodeOpenAIToolCalls(result.ToolCalls)),
+		responsesOutputItems(execution.RequestID, result.Content, result.Refusal, result.Reasoning, decodeOpenAIToolCalls(result.ToolCalls)),
 		responsesUsage(result.PromptTokens, result.CompletionTokens, result.CacheReadTokens, result.CacheWriteTokens, result.CachedTokens, nil),
 	)
 	translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
@@ -374,16 +374,23 @@ func responsesResponse(requestID, model string, createdAt int64, terminal respon
 	return response
 }
 
-func responsesOutputItems(requestID, content, reasoning string, toolCalls []proxyToolCall) []any {
+func responsesOutputItems(requestID, content, refusal, reasoning string, toolCalls []proxyToolCall) []any {
 	content = stream.StripEmptyThinkingPrefix(content)
 	items := make([]any, 0, 2+len(toolCalls))
 	if strings.TrimSpace(reasoning) != "" {
 		items = append(items, map[string]any{"id": "rs_" + requestID, "type": "reasoning", "status": "completed", "summary": []any{map[string]any{"type": "summary_text", "text": reasoning}}})
 	}
-	if content != "" || len(toolCalls) == 0 {
+	if content != "" || refusal != "" || len(toolCalls) == 0 {
+		parts := make([]any, 0, 2)
+		if content != "" || refusal == "" {
+			parts = append(parts, responseOutputTextPart(content))
+		}
+		if refusal != "" {
+			parts = append(parts, responseRefusalPart(refusal))
+		}
 		items = append(items, map[string]any{
 			"id": "msg_" + requestID, "type": "message", "status": "completed", "role": "assistant",
-			"content": []any{responseOutputTextPart(content)},
+			"content": parts,
 		})
 	}
 	for callIndex, call := range toolCalls {
@@ -394,6 +401,10 @@ func responsesOutputItems(requestID, content, reasoning string, toolCalls []prox
 
 func responseOutputTextPart(text string) map[string]any {
 	return map[string]any{"type": "output_text", "text": text, "annotations": []any{}, "logprobs": []any{}}
+}
+
+func responseRefusalPart(refusal string) map[string]any {
+	return map[string]any{"type": "refusal", "refusal": refusal}
 }
 
 func responseFunctionCallItem(requestID string, callIndex int, call proxyToolCall) map[string]any {

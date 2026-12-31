@@ -13,6 +13,7 @@ import (
 type sseAggregate struct {
 	content   strings.Builder
 	reasoning strings.Builder
+	refusal   strings.Builder
 	tools     map[int]*collectedTool
 	order     []int
 	usage     streamUsage
@@ -33,7 +34,7 @@ type streamUsage struct {
 }
 
 // chatContentDeltaPayload is the cheap gate before the full aggregate decode.
-// Content/reasoning deltas without tool_calls, usage, error, or a non-null
+// Text deltas without tool_calls, usage, error, or a non-null
 // finish_reason take a smaller typed struct (same idea as Zhipu / FreeMilk / Kimi).
 func chatContentDeltaPayload(data string) bool {
 	if strings.Contains(data, `"tool_calls"`) || strings.Contains(data, `"usage"`) || strings.Contains(data, `"error"`) {
@@ -42,23 +43,25 @@ func chatContentDeltaPayload(data string) bool {
 	return !strings.Contains(data, `"finish_reason":"`) && !strings.Contains(data, `"finish_reason": "`)
 }
 
-func chatPlainContentDelta(data string) (content, reasoning string, ok bool) {
+func chatPlainContentDelta(data string) (content, reasoning, refusal string, ok bool) {
 	var chunk struct {
 		Choices []struct {
 			Delta struct {
 				Content          string `json:"content"`
 				ReasoningContent string `json:"reasoning_content"`
+				Refusal          string `json:"refusal"`
 			} `json:"delta"`
 		} `json:"choices"`
 	}
 	if json.Unmarshal([]byte(data), &chunk) != nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	for _, choice := range chunk.Choices {
 		content += choice.Delta.Content
 		reasoning += choice.Delta.ReasoningContent
+		refusal += choice.Delta.Refusal
 	}
-	return content, reasoning, true
+	return content, reasoning, refusal, true
 }
 
 func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error) {
@@ -83,9 +86,10 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 			continue
 		}
 		if chatContentDeltaPayload(data) {
-			if deltaContent, deltaReasoning, ok := chatPlainContentDelta(data); ok {
+			if deltaContent, deltaReasoning, deltaRefusal, ok := chatPlainContentDelta(data); ok {
 				agg.content.WriteString(deltaContent)
 				agg.reasoning.WriteString(deltaReasoning)
+				agg.refusal.WriteString(deltaRefusal)
 				continue
 			}
 		}
@@ -98,6 +102,7 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 				Delta struct {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
+					Refusal          string `json:"refusal"`
 					ToolCalls        []struct {
 						Index    int    `json:"index"`
 						ID       string `json:"id"`
@@ -140,6 +145,7 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 		for _, choice := range chunk.Choices {
 			agg.content.WriteString(choice.Delta.Content)
 			agg.reasoning.WriteString(choice.Delta.ReasoningContent)
+			agg.refusal.WriteString(choice.Delta.Refusal)
 			if choice.FinishReason != "" {
 				agg.finish = choice.FinishReason
 				sawFinish = true
@@ -168,6 +174,7 @@ func collectChatSSE(body io.Reader, model string) (providers.ChatOutcome, error)
 		Model:        model,
 		Content:      agg.content.String(),
 		Reasoning:    agg.reasoning.String(),
+		Refusal:      agg.refusal.String(),
 		FinishReason: agg.finish,
 	}
 	if agg.usage.present {
@@ -212,6 +219,7 @@ func jsonCompletionToSSE(raw []byte, model string) ([]byte, error) {
 			Message struct {
 				Content          string `json:"content"`
 				ReasoningContent string `json:"reasoning_content"`
+				Refusal          string `json:"refusal"`
 				ToolCalls        []struct {
 					ID       string `json:"id"`
 					Function struct {
@@ -266,6 +274,9 @@ func jsonCompletionToSSE(raw []byte, model string) ([]byte, error) {
 	}
 	if choice.Message.ReasoningContent != "" {
 		delta["reasoning_content"] = choice.Message.ReasoningContent
+	}
+	if choice.Message.Refusal != "" {
+		delta["refusal"] = choice.Message.Refusal
 	}
 	if len(choice.Message.ToolCalls) > 0 {
 		calls := make([]any, 0, len(choice.Message.ToolCalls))

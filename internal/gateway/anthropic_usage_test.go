@@ -25,7 +25,7 @@ func TestAnthropicInputTokensExcludeCacheShares(t *testing.T) {
 }
 
 func TestAnthropicMessageResponseSplitsInputFromCache(t *testing.T) {
-	resp := anthropicMessageResponse("req", "model", "ok", "", nil, "stop", 100, 20, ptrInt(64), ptrInt(12))
+	resp := anthropicMessageResponse("req", "model", "ok", "", "", nil, "stop", 100, 20, ptrInt(64), ptrInt(12))
 	usage := resp["usage"].(map[string]any)
 	if usage["input_tokens"] != 24 || usage["output_tokens"] != 20 {
 		t.Fatalf("usage = %#v", usage)

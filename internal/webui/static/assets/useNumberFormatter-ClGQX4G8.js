@@ -1,1 +1,0 @@
-import{Dt as e}from"./IconBase.es-9OA4qtkB.js";import{t}from"./NumberFormatter-CGJG-dtk.js";import{Ot as n,Tt as r}from"./index-CVblba-f.js";var i=n(r(),1);function a(n={}){let{locale:r}=e();return i.useMemo(()=>new t(r,n),[r,n])}export{a as t};

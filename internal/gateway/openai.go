@@ -254,6 +254,12 @@ func (h *Handler) HandleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	if res.Reasoning != "" {
 		message["reasoning_content"] = res.Reasoning
 	}
+	if res.Refusal != "" {
+		message["refusal"] = res.Refusal
+		if res.Content == "" {
+			message["content"] = nil
+		}
+	}
 	if len(res.ToolCalls) > 0 && string(res.ToolCalls) != "null" {
 		message["tool_calls"] = json.RawMessage(res.ToolCalls)
 		if res.Content == "" {

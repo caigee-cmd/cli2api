@@ -163,6 +163,59 @@ func newCompatibilityServer(t *testing.T, worker http.HandlerFunc) (*Server, fun
 	return server, upstream.Close
 }
 
+func TestCompatibilityNonStreamPreservesWorkerRefusal(t *testing.T) {
+	const refusal = "I cannot help with that request."
+	server, closeServer := newCompatibilityServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "glm-5.2",
+			"choices": []any{map[string]any{
+				"message":       map[string]any{"role": "assistant", "content": nil, "refusal": refusal},
+				"finish_reason": "content_filter",
+			}},
+			"usage": map[string]any{"prompt_tokens": 7, "completion_tokens": 2},
+		})
+	})
+	defer closeServer()
+	for _, test := range []struct {
+		name, path, body string
+		handle           http.HandlerFunc
+		want             []string
+	}{
+		{
+			name: "chat", path: "/v1/chat/completions",
+			body:   `{"model":"qoder/glm-5.2","messages":[{"role":"user","content":"hello"}]}`,
+			handle: server.handleChatCompletions,
+			want:   []string{`"content":null`, `"refusal":"` + refusal + `"`, `"finish_reason":"content_filter"`},
+		},
+		{
+			name: "messages", path: "/v1/messages",
+			body:   `{"model":"qoder/glm-5.2","max_tokens":32,"messages":[{"role":"user","content":"hello"}]}`,
+			handle: server.handleAnthropicMessages,
+			want:   []string{`"text":"` + refusal + `"`, `"type":"text"`, `"stop_reason":"refusal"`},
+		},
+		{
+			name: "responses", path: "/v1/responses",
+			body:   `{"model":"qoder/glm-5.2","input":"hello"}`,
+			handle: server.handleResponses,
+			want:   []string{`"refusal":"` + refusal + `"`, `"type":"refusal"`, `"status":"incomplete"`, `"reason":"content_filter"`},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			test.handle(rec, httptest.NewRequest(http.MethodPost, test.path, strings.NewReader(test.body)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			for _, want := range test.want {
+				if !strings.Contains(rec.Body.String(), want) {
+					t.Errorf("missing %s in %s", want, rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
 func TestAnthropicMessagesNonStreamTranslatesTools(t *testing.T) {
 	server, closeServer := newCompatibilityServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {

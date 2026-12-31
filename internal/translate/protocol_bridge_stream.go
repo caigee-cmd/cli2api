@@ -404,6 +404,7 @@ func ResponsesSSEToAnthropicSSE(dst io.Writer, src io.Reader, model, requestID s
 	responseModel := strings.TrimSpace(model)
 	started := false
 	terminal := false
+	hasRefusal := false
 	nextBlock := 0
 	blocksByOutput := map[int]*protocolBridgeBlock{}
 	order := make([]*protocolBridgeBlock, 0)
@@ -544,7 +545,8 @@ func ResponsesSSEToAnthropicSSE(dst io.Writer, src io.Reader, model, requestID s
 			return err
 		case "response.content_part.added":
 			return ensureStarted()
-		case "response.output_text.delta":
+		case "response.output_text.delta", "response.refusal.delta":
+			hasRefusal = hasRefusal || eventType == "response.refusal.delta"
 			outputIndex := rawInt(event["output_index"])
 			block, err := blockForDelta(outputIndex)
 			if err != nil {
@@ -611,7 +613,7 @@ func ResponsesSSEToAnthropicSSE(dst io.Writer, src io.Reader, model, requestID s
 				}
 			}
 			return closeBlock(block)
-		case "response.content_part.done", "response.output_text.done", "response.function_call_arguments.done", "response.reasoning_summary_part.added", "response.reasoning_summary_part.done", "response.reasoning_summary_text.done":
+		case "response.content_part.done", "response.output_text.done", "response.refusal.done", "response.function_call_arguments.done", "response.reasoning_summary_part.added", "response.reasoning_summary_part.done", "response.reasoning_summary_text.done":
 			return nil
 		case "response.completed", "response.incomplete":
 			var response map[string]json.RawMessage
@@ -627,6 +629,9 @@ func ResponsesSSEToAnthropicSSE(dst io.Writer, src io.Reader, model, requestID s
 				return err
 			}
 			stopReason := "end_turn"
+			if hasRefusal {
+				stopReason = "refusal"
+			}
 			hasTool := false
 			for _, block := range order {
 				if block.kind == "function_call" {
@@ -645,7 +650,7 @@ func ResponsesSSEToAnthropicSSE(dst io.Writer, src io.Reader, model, requestID s
 					case "content_filter":
 						stopReason = "refusal"
 					}
-				} else if !hasTool {
+				} else if !hasTool && !hasRefusal {
 					stopReason = "max_tokens"
 				}
 			}

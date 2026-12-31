@@ -1,1 +1,0 @@
-import{ht as e}from"./index-CVblba-f.js";function t(){let{overview:t,loading:n}=e();return{enabled:!!t?.proxy?.cross_provider_model_pool,loading:n}}export{t};

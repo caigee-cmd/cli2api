@@ -217,7 +217,7 @@ func TestAdapterStartLoginWaitsForAuthManager(t *testing.T) {
 func TestDecodeChatOutcomeOmitsInventedFinishAndUsageSource(t *testing.T) {
 	outcome, err := decodeChatOutcome("m", []byte(`{
 		"model":"m",
-		"choices":[{"message":{"content":"OK"}}],
+		"choices":[{"message":{"content":"OK","refusal":"Unable to continue."}}],
 		"usage":{"prompt_tokens":1,"completion_tokens":1}
 	}`))
 	if err != nil {
@@ -231,7 +231,7 @@ func TestDecodeChatOutcomeOmitsInventedFinishAndUsageSource(t *testing.T) {
 	if outcome.UsageSource != "" {
 		t.Fatalf("must not invent usage source: %q", outcome.UsageSource)
 	}
-	if outcome.Content != "OK" || outcome.PromptTokens != 1 || outcome.CompletionTokens != 1 {
+	if outcome.Content != "OK" || outcome.Refusal != "Unable to continue." || outcome.PromptTokens != 1 || outcome.CompletionTokens != 1 {
 		t.Fatalf("outcome = %+v", outcome)
 	}
 }

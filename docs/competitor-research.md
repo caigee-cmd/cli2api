@@ -6,7 +6,7 @@ status: canonical
 read-when: 需要在“自己实现还是复用成熟方案”之间做判断时
 summary: 本轮实际核验过的开源 AI 网关及其可借鉴/不可照搬的设计；标注每个结论的核查深度。
 related: [docs/ARCHITECTURE_TARGET.md, docs/ARCHITECTURE_SUMMARY.md, docs/audit-report.md, docs/refactoring-plan.md]
-last-updated: 2026-12-30
+last-updated: 2026-12-31
 ---
 
 # 竞品与开源项目研究（2026-12-23）
@@ -21,6 +21,21 @@ last-updated: 2026-12-30
 | CC Switch | [v4.0.65](https://github.com/farion1231/cc-switch/releases/tag/v4.0.65) | 对照 [客户端配置入口](https://github.com/farion1231/cc-switch/blob/0263bbd149451920325bb4fcaa30c52ce78e9a8b/README.md)，让控制台使用客户端自己的密钥测试对应协议和权限。 |
 | LiteLLM | [v1.116.0](https://github.com/BerriAI/litellm/releases/tag/v1.116.0) · 2026-12-29 | 发布说明和 [工具名重建器](https://github.com/BerriAI/litellm/blob/2bcc4599be251664695a92a41050165bf97aea86/litellm/litellm_core_utils/streaming_chunk_builder_utils.py) 核对了 refusal 分片保留与工具名 piece assembly。另读了 [HTTP client TTL issue #24929](https://github.com/BerriAI/litellm/issues/24929)，将共享客户端缓存的淘汰与生命周期列为审查重点。CLI2API 新增三协议回归并修复名称截断、refusal 文本丢失和 Qoder Bridge 代理竞态。 |
 | Bifrost | [transport v2.10.0](https://github.com/maximhq/bifrost/releases/tag/transports/v2.10.0) · 2026-12-28 | 对照 [网络配置说明](https://github.com/maximhq/bifrost/blob/dev/docs/deployment-guides/config-json/client.mdx)，复核代理配置与共享 transport 的边界。最新 transport 发布继续修复流式执行和路由边界，本轮保持首个输出后的终止和错误诊断回归，不以项目宣传性能数作本机对照。 |
+
+## 2026-12-31 GitHub 活跃度复核
+
+以下星标和推送日期来自 GitHub 仓库 API，日期为 UTC。此前已做源码级比较的项目继续作为路由与协议回归的参考。
+
+| 项目 | 星标 | 最近推送 |
+|---|---:|---|
+| [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) | 61,551 | 2026-12-30 |
+| [Sub2API](https://github.com/Wei-Shaw/sub2api) | 48,412 | 2026-12-31 |
+| [Bifrost](https://github.com/maximhq/bifrost) | 10,772 | 2026-12-31 |
+| [New API](https://github.com/QuantumNous/new-api) | 54,455 | 2026-12-30 |
+| [LiteLLM](https://github.com/BerriAI/litellm) | 66,445 | 2026-12-31 |
+| [CC Switch](https://github.com/farion1231/cc-switch) | 165,328 | 2026-12-30 |
+
+在 New API 当前提交复核了 RelayKit 的 OpenAI 响应类型。CLI2API 的拒答修复用官方 SDK 字段确认协议含义，以本仓库的三入口回归和浏览器测试验证。 [New API 固定提交](https://github.com/QuantumNous/new-api/blob/910718fc6bc3e70d3acfce74ddea47fd8d0556f6/relaykit/dto/openai_response.go) · [本仓库审计 §2.97](audit-report.md#297-兼容入口与控制台丢失模型拒答本地修复)
 
 ## 0. 核查深度说明
 

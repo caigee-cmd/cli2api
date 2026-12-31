@@ -1,1 +1,0 @@
-import{Yt as e}from"./IconBase.es-9OA4qtkB.js";import{Ot as t,Tt as n}from"./index-CVblba-f.js";var r=t(n(),1);function i(t,n){let i=r.useRef(!0),a=r.useRef(null),o=e(t);r.useEffect(()=>(i.current=!0,()=>{i.current=!1}),[]),r.useEffect(()=>{let e=a.current;i.current?i.current=!1:(!e||n.some((t,n)=>!Object.is(t,e[n])))&&o(),a.current=n},n)}export{i as t};

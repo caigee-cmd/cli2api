@@ -177,6 +177,47 @@ func TestResponsesAndAnthropicNonStreamResponses(t *testing.T) {
 	}
 }
 
+func TestResponsesToAnthropicPreservesRefusal(t *testing.T) {
+	for _, status := range []string{"completed", "incomplete"} {
+		t.Run(status, func(t *testing.T) {
+			response := `{"id":"resp_1","status":"` + status + `","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"refusal","refusal":"Unable to continue."}]}],"usage":{"input_tokens":2,"output_tokens":1}`
+			if status == "incomplete" {
+				response += `,"incomplete_details":{"reason":"content_filter"}`
+			}
+			response += "}"
+			result, err := ResponsesResponseToAnthropicMessage([]byte(response), "m", "req")
+			if err != nil {
+				t.Errorf("response conversion: %v", err)
+			} else {
+				message := decodeJSONMap(t, result)
+				blocks, _ := message["content"].([]any)
+				if len(blocks) != 1 || blocks[0].(map[string]any)["type"] != "text" ||
+					blocks[0].(map[string]any)["text"] != "Unable to continue." || message["stop_reason"] != "refusal" {
+					t.Errorf("unexpected Anthropic response: %s", result)
+				}
+			}
+
+			stream := `data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1","content":[]}}` + "\n\n" +
+				`data: {"type":"response.refusal.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Unable to "}` + "\n\n" +
+				`data: {"type":"response.refusal.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"continue."}` + "\n\n" +
+				`data: {"type":"response.refusal.done","item_id":"msg_1","output_index":0,"content_index":0,"refusal":"Unable to continue."}` + "\n\n" +
+				`data: {"type":"response.` + status + `","response":` + response + "}\n\n"
+			var out strings.Builder
+			if err := ResponsesSSEToAnthropicSSE(&out, strings.NewReader(stream), "m", "req"); err != nil {
+				t.Fatalf("stream conversion: %v", err)
+			}
+			for _, want := range []string{`"text":"Unable to "`, `"text":"continue."`, `"stop_reason":"refusal"`, "event: message_stop"} {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("missing %q in %s", want, out.String())
+				}
+			}
+			if strings.Count(out.String(), "Unable to ") != 1 {
+				t.Fatalf("refusal duplicated or lost: %s", out.String())
+			}
+		})
+	}
+}
+
 func TestProtocolBridgeStreamConversions(t *testing.T) {
 	anthropicSSE := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"usage\":{\"input_tokens\":2}}}\n\n" +
 		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +

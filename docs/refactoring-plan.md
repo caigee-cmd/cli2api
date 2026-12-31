@@ -6,7 +6,7 @@ status: current
 read-when: 继续处理本轮审计遗留项、或决定下一批改动顺序时
 summary: 按证据与性价比排序的改造清单；每项给出根因、方案、涉及模块、收益、风险、验证与完成标准。
 related: [docs/audit-report.md, docs/ARCHITECTURE_TARGET.md, docs/REFACTORING.md]
-last-updated: 2026-12-30
+last-updated: 2026-12-31
 ---
 
 # 改造计划（审计后续）
@@ -112,6 +112,7 @@ last-updated: 2026-12-30
 | R106 | Qoder PAT Bridge 代理配置并发读写竞态 | 运行时正确性 | 本地完成 |
 | R107 | Qoder 目录等待忽略调用方截止时间 | 运行时可靠性 | 本地完成 |
 | R108 | Responses 流的最终结果与事件索引不一致 | 协议正确性 | 本地完成 |
+| R109 | 非流式兼容与控制台试聊丢失拒答 | 协议正确性 / 控制台 | 本地完成 |
 
 ---
 
@@ -846,6 +847,12 @@ last-updated: 2026-12-30
 - 把 `response.output_item.done` 按声明的索引保存并用于终止事件。隔开的推理段使用各自的 ID 和摘要，正文和拒答按最初声明的内容索引输出。
 - 统一工具调用的生成 ID 和响应创建时间。文本事件补齐 Responses 事件定义中的 `logprobs` 数组。
 - 回归比较流事件与最终响应中的项、内容顺序和调用 ID，覆盖成功与内容过滤两种终止状态。
+
+## R109 非流式兼容与控制台试聊丢失拒答（本地完成）
+
+共享非流式结果保留拒答文本，协议输出层按 Chat、Responses 或 Messages 的字段表达。Responses SSE 转为 Chat 时保留 `content_filter`，转换为 Messages 时传递拒答说明。控制台试聊的拒答分片进入现有消息正文，避免误报中断。
+
+验证覆盖 Worker 兼容入口、自定义 OpenAI 上游的 SSE 和 JSON、Responses 到 Chat 与 Messages 的转换，以及 Chromium 中拒答展示和流中断提示。
 
 ## 历史执行顺序
 
