@@ -19,7 +19,9 @@ concurrency:
 jobs:
   macos-updater:
     timeout-minutes: 20
-    runs-on: macos-latest
+    # Use the Intel macOS 15 pool for this small native updater check. The
+    # arm64 pool has repeatedly remained queued until GitHub cancels the job.
+    runs-on: macos-15-large
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
