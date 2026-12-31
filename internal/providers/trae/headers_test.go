@@ -2,7 +2,6 @@ package trae
 
 import (
 	"net/http"
-	"strings"
 	"testing"
 )
 
@@ -69,19 +68,32 @@ func TestCNChatDeviceNormalizesHeaders(t *testing.T) {
 	}
 }
 
-func TestChatHeadersPassPublicKeyPEM(t *testing.T) {
+// The device public key belongs only in DeviceInfo.DevicePublicKey on the
+// login/exchange JSON body. A PEM header value contains newlines, which
+// net/http rejects with "invalid header field value", so chat/catalog headers
+// must never carry the public key.
+func TestChatHeadersOmitPublicKeyHeader(t *testing.T) {
 	priv, pub, err := generateDeviceKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	header := http.Header{}
-	SetChatHeaders(header, Credential{DevicePrivateKey: priv})
-	if header.Get("X-Device-Public-Key") == "" || !strings.Contains(header.Get("X-Device-Public-Key"), "BEGIN PUBLIC KEY") {
-		t.Fatalf("derived public key missing: %q", header.Get("X-Device-Public-Key"))
-	}
-	stored := http.Header{}
-	SetChatHeaders(stored, Credential{DevicePublicKey: pub})
-	if got := stored.Get("X-Device-Public-Key"); got != strings.TrimSpace(pub) || !strings.Contains(got, "BEGIN PUBLIC KEY") {
-		t.Fatalf("stored publicKeyPEM was not passed through: %q", got)
+	for name, credential := range map[string]Credential{
+		"private key only": {DevicePrivateKey: priv},
+		"stored public key": {DevicePublicKey: pub},
+	} {
+		header := http.Header{}
+		SetChatHeaders(header, credential)
+		if got := header.Get("X-Device-Public-Key"); got != "" {
+			t.Fatalf("%s: X-Device-Public-Key must not be sent: %q", name, got)
+		}
+		for key, values := range header {
+			for _, value := range values {
+				for _, r := range value {
+					if r == '\n' || r == '\r' {
+						t.Fatalf("%s: header %s contains a newline: %q", name, key, value)
+					}
+				}
+			}
+		}
 	}
 }

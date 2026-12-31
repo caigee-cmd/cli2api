@@ -104,9 +104,6 @@ func SetSOLOHeaders(header http.Header, credential Credential, stream bool) {
 	if deviceID != "" {
 		header.Set("X-Device-Id", deviceID)
 	}
-	if pub := strings.TrimSpace(resolvedDevicePublicKey(credential)); pub != "" {
-		header.Set("X-Device-Public-Key", pub)
-	}
 }
 
 func SetChatHeaders(header http.Header, credential Credential) {
