@@ -808,6 +808,7 @@ Anthropic 或 Responses 上游在已经发送正文后直接关闭连接时，�
 - 生产前端 9 个主页面 × 深浅色 × 1280/768/420 视觉验收已有 Chromium 记录（见 §6）。
 - 生产容器日志已覆盖 WorkBuddy/Trae/CodeArts 的流量观察，但不足以替代所有 provider 的协议级在线断言。
 - 2026-12-31 在本机 WSL2 Ubuntu 26.04、Docker 29.1.3 和 Compose v2.40.3 上使用独立测试卷运行实际更新回滚。候选容器改写了 SQLite 并返回 readiness 503。更新器重新创建旧版本容器，恢复原镜像、数据卷和附加网络别名。`docker cp` 取出的 SQLite 通过 `quick_check` 和备份 SHA-256 一致性校验。宿主更新器二进制的 SHA-256 与演练前一致。
+- 2026-12-31 对 `c23d2e23cf075231a587aa6695bd7e6eef921c34` 完成标准安全扫描。公共网关、控制台、legacy worker 管理面、provider egress/SSRF、SQLite 凭据、SSE、updater 和前端供应链面均无可报告发现。扫描报告保留在 Codex Security artifact 中，验证范围是仓库源码和测试，不替代生产宿主机证据。
 
 ### 7.3 仍无证据或需真实环境补充
 
