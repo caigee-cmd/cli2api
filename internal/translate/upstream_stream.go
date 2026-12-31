@@ -71,6 +71,7 @@ func writeOpenAIChatStream(dst io.Writer, src io.Reader, model string, decode up
 	state := &upstreamDecodeState{toolIndex: -1, toolByID: map[string]int{}}
 	id := upstreamNewID("chatcmpl-")
 	created := time.Now().Unix()
+	sawTerminal := false
 	emit := func(delta map[string]any, finish any, usage map[string]any) error {
 		choice := map[string]any{"index": 0, "delta": delta}
 		if finish != nil && finish != "" {
@@ -94,6 +95,9 @@ func writeOpenAIChatStream(dst io.Writer, src io.Reader, model string, decode up
 		deltas, done, err := decode(eventType, data, state)
 		if err != nil {
 			return false, err
+		}
+		if done {
+			sawTerminal = true
 		}
 		for _, delta := range deltas {
 			out := map[string]any{}
@@ -140,6 +144,9 @@ func writeOpenAIChatStream(dst io.Writer, src io.Reader, model string, decode up
 	})
 	if err != nil && err != io.EOF {
 		return err
+	}
+	if !sawTerminal {
+		return io.ErrUnexpectedEOF
 	}
 	finish := state.finish
 	// A tool call that ended "normally" must be tool_calls. length and

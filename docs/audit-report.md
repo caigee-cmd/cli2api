@@ -705,6 +705,12 @@ Chat 流转为 Responses 时，晚到的推理段会复用推理项 ID 和之前
 
 现在非流式 Chat 和 Responses 分别保留协议中的拒答字段，Messages 把说明作为助手文本并保留拒答结束状态。Responses 上游的拒答增量可转换为 Chat 和 Messages。控制台通过现有消息气泡显示拒答。模拟上游覆盖分片与单次 JSON 响应，Chromium 回归验证拒答正常展示和真正的中断仍显示提示。 [Chat SDK 消息字段](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_message.py) · [Responses SDK 拒答项](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_output_refusal.py) · [Messages SDK 结束原因](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/types/stop_reason.py)
 
+### 2.98 跨协议 SSE 截断被误合成为成功（本地修复）
+
+Anthropic 或 Responses 上游在已经发送正文后直接关闭连接时，单跳转换器原来仍会发送一个空的 Chat 终止帧和 `[DONE]`。下游客户端会把供应商断流显示成完整回答，网关也失去中断诊断。
+
+转换器现在必须观察到 `message_stop`、`response.completed` 或 `response.incomplete` 才能生成 Chat 终止帧。正式终止事件之前的 EOF 返回 `io.ErrUnexpectedEOF`，由网关继续按上游流中断记录和返回错误。回归覆盖 Anthropic、Responses 的正文后 EOF，并确认不会写入 `[DONE]`。
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

@@ -113,6 +113,7 @@ last-updated: 2026-12-31
 | R107 | Qoder 目录等待忽略调用方截止时间 | 运行时可靠性 | 本地完成 |
 | R108 | Responses 流的最终结果与事件索引不一致 | 协议正确性 | 本地完成 |
 | R109 | 非流式兼容与控制台试聊丢失拒答 | 协议正确性 / 控制台 | 本地完成 |
+| R110 | 跨协议 SSE 截断被误合成为成功 | 协议正确性 / 可观测性 | 本地完成 |
 
 ---
 
@@ -853,6 +854,12 @@ last-updated: 2026-12-31
 共享非流式结果保留拒答文本，协议输出层按 Chat、Responses 或 Messages 的字段表达。Responses SSE 转为 Chat 时保留 `content_filter`，转换为 Messages 时传递拒答说明。控制台试聊的拒答分片进入现有消息正文，避免误报中断。
 
 验证覆盖 Worker 兼容入口、自定义 OpenAI 上游的 SSE 和 JSON、Responses 到 Chat 与 Messages 的转换，以及 Chromium 中拒答展示和流中断提示。
+
+## R110 跨协议 SSE 截断被误合成为成功（本地完成）
+
+Anthropic 和 Responses 的单跳 SSE 转换器保存正式终止事件状态。上游正文后 EOF 会返回截断错误，不会生成 Chat `[DONE]` 或空的成功终止帧。
+
+验证覆盖两种上游协议的正文后 EOF、跨协议转换回归、网关协议矩阵和 race 测试。
 
 ## 历史执行顺序
 

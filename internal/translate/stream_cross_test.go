@@ -1,6 +1,8 @@
 package translate
 
 import (
+	"errors"
+	"io"
 	"strings"
 	"testing"
 )
@@ -175,6 +177,47 @@ func TestResponsesSSEToOpenAIChatPreservesRefusal(t *testing.T) {
 	}
 	if strings.Count(out.String(), `"refusal":`) != 2 {
 		t.Fatalf("refusal deltas duplicated or lost: %s", out.String())
+	}
+}
+
+func TestCrossProtocolStreamRejectsEOFBeforeTerminalEvent(t *testing.T) {
+	tests := []struct {
+		name    string
+		convert func(io.Writer, io.Reader) error
+		input   string
+	}{
+		{
+			name: "anthropic",
+			convert: func(dst io.Writer, src io.Reader) error {
+				return AnthropicSSEToOpenAIChat(dst, src, "m")
+			},
+			input: "event: message_start\n" +
+				"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n" +
+				"event: content_block_delta\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+		},
+		{
+			name: "responses",
+			convert: func(dst io.Writer, src io.Reader) error {
+				return ResponsesSSEToOpenAIChat(dst, src, "m")
+			},
+			input: "event: response.created\n" +
+				"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n" +
+				"event: response.output_text.delta\n" +
+				"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var out strings.Builder
+			err := test.convert(&out, strings.NewReader(test.input))
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("error=%v, want io.ErrUnexpectedEOF", err)
+			}
+			if strings.Contains(out.String(), "data: [DONE]") {
+				t.Fatalf("truncated stream was completed: %s", out.String())
+			}
+		})
 	}
 }
 
