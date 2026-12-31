@@ -300,7 +300,7 @@ func TestGatewayProtocolMatrixCompatStream(t *testing.T) {
 				t.Fatalf("messages stream missing %q: %s", want, raw)
 			}
 		}
-		events := parseAnthropicEvents(t, raw)
+		events := parseStreamEvents(t, raw)
 		validateAnthropicEventOrder(t, events)
 	})
 

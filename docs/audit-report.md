@@ -687,6 +687,18 @@ CI 的 `push` 事件在当前提交检出后解析 `origin/main`，该远端跟�
 
 核对 [Bifrost transport v2.10.0](https://github.com/maximhq/bifrost/releases/tag/transports/v2.10.0) 的网络配置说明和 [LiteLLM HTTP client 缓存问题](https://github.com/BerriAI/litellm/issues/24929) 后，保留了请求级代理解析和显式生命周期边界，没有把可变代理配置写进共享无锁 client 状态。
 
+### 2.95 Qoder 目录等待忽略调用方截止时间（本地修复）
+
+Qoder PAT Bridge 每隔 50 毫秒轮询目录刷新状态。刷新尚未结束时，其他调用即使超过自身截止时间也会继续等待。刷新失败后，已在等待的请求还可能依次重试同一次上游查询。空目录响应也会覆盖 Bridge 缓存里的上次模型列表。
+
+同一账号的重叠调用现在共享刷新结果。上游刷新使用独立的 30 秒请求时限，每个调用按自己的上下文等待。后台刷新仍向运行时返回空结果，路由所用的上次模型列表会保留。模拟上游与并发回归覆盖等待者超时、发起方取消后其他调用共享上游结果、空目录后的模型解析和下一次刷新。
+
+### 2.96 Responses 流的最终结果与事件索引不一致（本地修复）
+
+Chat 流转为 Responses 时，晚到的推理段会复用推理项 ID 和之前的文本缓冲。拒答先于正文时，消息完成事件会改变内容索引。终止事件另行重建输出数组，可能遗漏分段推理或漏掉流中生成的工具调用 ID。
+
+现在按 `output_index` 保存各项的完成事件，终止响应直接使用这些输出。推理段使用独立 ID，消息按 `content_index` 完成内容，生成的工具调用 ID 在后续事件中一致。文本事件按协议带上空的 `logprobs` 数组。兼容流回归比较完成事件与 `response.completed` 或 `response.incomplete` 的相同项，覆盖晚到推理、拒答和缺少 ID 的工具调用。[OpenAI Responses 事件参考](https://developers.openai.com/api/reference/resources/responses/streaming-events/) · [Python SDK 流式解析](https://github.com/openai/openai-python/blob/main/src/openai/lib/streaming/responses/_responses.py)
+
 ## 3. 已确认但本轮未修复（按风险排序）
 
 

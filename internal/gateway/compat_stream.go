@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"sort"
 	"strconv"
@@ -598,17 +599,14 @@ type openAIStreamChoice struct {
 
 type streamedChatOutput struct {
 	content      strings.Builder
-	reasoning    strings.Builder
 	refusal      strings.Builder
 	toolCalls    map[int]*proxyToolCall
 	finishReason string
 	// textBytes counts content bytes for first-token detection even when the
 	// converter does not need the text itself.
 	textBytes int
-	// collectText keeps the accumulated content/reasoning. Only the Responses
-	// converter needs the full text (it becomes output_text.done); the
-	// Anthropic converter emits every delta as it arrives, so retaining a
-	// megabyte-long completion there was pure waste.
+	// collectText keeps text and refusal for Responses done events. Messages
+	// emits each delta without buffering the complete text.
 	collectText bool
 	// resolved maps a chunk's tool_call position to the call index it belongs
 	// to, so converters can reuse the same grouping the accumulator chose.
@@ -635,9 +633,6 @@ func (o *streamedChatOutput) apply(chunk *openAIDeltaFrame) bool {
 		}
 		if choice.Delta.ReasoningContent != "" {
 			sawOutput = true
-			if o.collectText {
-				o.reasoning.WriteString(choice.Delta.ReasoningContent)
-			}
 		}
 		if choice.Delta.Refusal != "" {
 			sawOutput = true
@@ -831,7 +826,7 @@ func consumeOpenAIStream(body io.Reader, handle func(*openAIDeltaFrame, *streame
 			} else if !reasoningStarted {
 				delta.ReasoningContent = ""
 			}
-			if delta.Content != "" || len(delta.ToolCalls) > 0 {
+			if delta.Content != "" || delta.Refusal != "" || len(delta.ToolCalls) > 0 {
 				reasoningStarted = false
 			}
 		}
@@ -1135,6 +1130,7 @@ type responsesEventWriter struct {
 	writer         io.Writer
 	sequenceNumber int
 	toolNames      map[string]translate.ResponseToolName
+	output         []any
 }
 
 func (w *responsesEventWriter) write(event string, payload any) error {
@@ -1146,68 +1142,94 @@ func (w *responsesEventWriter) write(event string, payload any) error {
 	return writeSSEEvent(w.writer, event, payload)
 }
 
+func (w *responsesEventWriter) startItem(item map[string]any) (int, error) {
+	index := len(w.output)
+	w.output = append(w.output, nil)
+	return index, w.write("response.output_item.added", map[string]any{
+		"type": "response.output_item.added", "output_index": index, "item": item,
+	})
+}
+
+func (w *responsesEventWriter) finishItem(index int, item map[string]any) error {
+	w.output[index] = item
+	return w.write("response.output_item.done", map[string]any{
+		"type": "response.output_item.done", "output_index": index, "item": item,
+	})
+}
+
 func RelayResponsesStream(writer io.Writer, body io.Reader, requestID, model string, names map[string]translate.ResponseToolName) (StreamRelayStats, error) {
 	return relayResponsesStreamWithSource(writer, body, requestID, model, names, "")
 }
 
 func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID, model string, names map[string]translate.ResponseToolName, defaultUsageSource string) (StreamRelayStats, error) {
-	eventWriter := responsesEventWriter{writer: writer, toolNames: names}
+	eventWriter := responsesEventWriter{writer: writer, toolNames: names, output: make([]any, 0, 2)}
 	responseID := "resp_" + requestID
+	messageID := "msg_" + requestID
 	created := time.Now().Unix()
 	inProgress := map[string]any{"id": responseID, "object": "response", "created_at": created, "status": "in_progress", "model": model, "output": []any{}}
 	if err := eventWriter.write("response.created", map[string]any{"type": "response.created", "response": inProgress}); err != nil {
 		return StreamRelayStats{}, err
 	}
-	textStarted := false
-	messageStarted := false
-	reasoningStarted := false
-	refusalStarted := false
-	reasoningID := "rs_" + requestID
+	var reasoningID string
 	messageOutputIndex := -1
-	messageContentIndex := 0
+	messageContent := make([]any, 0, 2)
 	textContentIndex := -1
 	refusalContentIndex := -1
-	reasoningText := strings.Builder{}
-	refusalText := strings.Builder{}
-	toolCallIDs := map[int]string{}
-	nextOutputIndex := 0
+	var reasoningText strings.Builder
 	reasoningOutputIndex := -1
-	textOutputIndex := -1
 	closeReasoning := func() error {
-		if !reasoningStarted {
+		if reasoningOutputIndex < 0 {
 			return nil
 		}
-		if err := eventWriter.write("response.reasoning_summary_text.done", map[string]any{"type": "response.reasoning_summary_text.done", "item_id": reasoningID, "output_index": reasoningOutputIndex, "summary_index": 0, "text": reasoningText.String()}); err != nil {
+		text := reasoningText.String()
+		if err := eventWriter.write("response.reasoning_summary_text.done", map[string]any{"type": "response.reasoning_summary_text.done", "item_id": reasoningID, "output_index": reasoningOutputIndex, "summary_index": 0, "text": text}); err != nil {
 			return err
 		}
-		if err := eventWriter.write("response.reasoning_summary_part.done", map[string]any{"type": "response.reasoning_summary_part.done", "item_id": reasoningID, "output_index": reasoningOutputIndex, "summary_index": 0, "part": map[string]any{"type": "summary_text", "text": reasoningText.String()}}); err != nil {
+		part := map[string]any{"type": "summary_text", "text": text}
+		if err := eventWriter.write("response.reasoning_summary_part.done", map[string]any{"type": "response.reasoning_summary_part.done", "item_id": reasoningID, "output_index": reasoningOutputIndex, "summary_index": 0, "part": part}); err != nil {
 			return err
 		}
-		if err := eventWriter.write("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": reasoningOutputIndex, "item": map[string]any{"id": reasoningID, "type": "reasoning", "status": "completed", "summary": []any{map[string]any{"type": "summary_text", "text": reasoningText.String()}}}}); err != nil {
+		if err := eventWriter.finishItem(reasoningOutputIndex, map[string]any{
+			"id": reasoningID, "type": "reasoning", "status": "completed", "summary": []any{part},
+		}); err != nil {
 			return err
 		}
-		reasoningStarted = false
+		reasoningOutputIndex = -1
+		reasoningText.Reset()
 		return nil
 	}
-	startMessage := func() error {
-		if messageStarted {
-			return nil
+	startMessagePart := func(part map[string]any) (int, error) {
+		if messageOutputIndex < 0 {
+			index, err := eventWriter.startItem(map[string]any{
+				"id": messageID, "type": "message", "status": "in_progress", "role": "assistant", "content": []any{},
+			})
+			if err != nil {
+				return -1, err
+			}
+			messageOutputIndex = index
 		}
-		messageStarted = true
-		messageOutputIndex = nextOutputIndex
-		nextOutputIndex++
-		return eventWriter.write("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": messageOutputIndex, "item": map[string]any{"id": "msg_" + requestID, "type": "message", "status": "in_progress", "role": "assistant", "content": []any{}}})
+		index := len(messageContent)
+		messageContent = append(messageContent, nil)
+		return index, eventWriter.write("response.content_part.added", map[string]any{
+			"type": "response.content_part.added", "item_id": messageID, "output_index": messageOutputIndex, "content_index": index, "part": part,
+		})
 	}
-	stats, output, err := consumeOpenAIStream(body, func(chunk *openAIDeltaFrame, current *streamedChatOutput) error {
+	stats, output, err := consumeOpenAIStream(body, func(chunk *openAIDeltaFrame, _ *streamedChatOutput) error {
 		for _, choice := range chunk.Choices {
 			if reasoning := choice.Delta.ReasoningContent; reasoning != "" {
-				if !reasoningStarted {
-					reasoningStarted = true
-					reasoningOutputIndex = nextOutputIndex
-					nextOutputIndex++
-					if err := eventWriter.write("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": reasoningOutputIndex, "item": map[string]any{"id": reasoningID, "type": "reasoning", "status": "in_progress", "summary": []any{}}}); err != nil {
+				if reasoningOutputIndex < 0 {
+					if reasoningID == "" {
+						reasoningID = "rs_" + requestID
+					} else {
+						reasoningID = "rs_" + requestID + "_" + strconv.Itoa(len(eventWriter.output))
+					}
+					index, err := eventWriter.startItem(map[string]any{
+						"id": reasoningID, "type": "reasoning", "status": "in_progress", "summary": []any{},
+					})
+					if err != nil {
 						return err
 					}
+					reasoningOutputIndex = index
 					if err := eventWriter.write("response.reasoning_summary_part.added", map[string]any{"type": "response.reasoning_summary_part.added", "item_id": reasoningID, "output_index": reasoningOutputIndex, "summary_index": 0, "part": map[string]any{"type": "summary_text", "text": ""}}); err != nil {
 						return err
 					}
@@ -1217,63 +1239,37 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 					return err
 				}
 			}
-			if content := choice.Delta.Content; content != "" {
+			if choice.Delta.Content != "" || choice.Delta.Refusal != "" || len(choice.Delta.ToolCalls) > 0 {
 				if err := closeReasoning(); err != nil {
 					return err
 				}
-				if err := startMessage(); err != nil {
-					return err
-				}
-				if !textStarted {
-					textOutputIndex = messageOutputIndex
-					textContentIndex = messageContentIndex
-					messageContentIndex++
-					if err := eventWriter.write("response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": textContentIndex, "part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}}}); err != nil {
+			}
+			if content := choice.Delta.Content; content != "" {
+				if textContentIndex < 0 {
+					index, err := startMessagePart(responseOutputTextPart(""))
+					if err != nil {
 						return err
 					}
-					textStarted = true
+					textContentIndex = index
 				}
-				if err := eventWriter.write("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": textContentIndex, "delta": content}); err != nil {
+				if err := eventWriter.write("response.output_text.delta", map[string]any{
+					"type": "response.output_text.delta", "item_id": messageID, "output_index": messageOutputIndex,
+					"content_index": textContentIndex, "delta": content, "logprobs": []any{},
+				}); err != nil {
 					return err
 				}
 			}
 			if refusal := choice.Delta.Refusal; refusal != "" {
-				if err := closeReasoning(); err != nil {
-					return err
-				}
-				if err := startMessage(); err != nil {
-					return err
-				}
-				if !refusalStarted {
-					refusalContentIndex = messageContentIndex
-					messageContentIndex++
-					if err := eventWriter.write("response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": "msg_" + requestID, "output_index": messageOutputIndex, "content_index": refusalContentIndex, "part": map[string]any{"type": "refusal", "refusal": ""}}); err != nil {
+				if refusalContentIndex < 0 {
+					index, err := startMessagePart(map[string]any{"type": "refusal", "refusal": ""})
+					if err != nil {
 						return err
 					}
-					refusalStarted = true
+					refusalContentIndex = index
 				}
-				refusalText.WriteString(refusal)
-				if err := eventWriter.write("response.refusal.delta", map[string]any{"type": "response.refusal.delta", "item_id": "msg_" + requestID, "output_index": messageOutputIndex, "content_index": refusalContentIndex, "delta": refusal}); err != nil {
+				if err := eventWriter.write("response.refusal.delta", map[string]any{"type": "response.refusal.delta", "item_id": messageID, "output_index": messageOutputIndex, "content_index": refusalContentIndex, "delta": refusal}); err != nil {
 					return err
 				}
-			}
-			for callPosition, delta := range choice.Delta.ToolCalls {
-				index, ok := resolvedCallIndex(current, callPosition)
-				if !ok {
-					continue
-				}
-				if err := closeReasoning(); err != nil {
-					return err
-				}
-				if delta.ID != "" {
-					toolCallIDs[index] = delta.ID
-				}
-				if toolCallIDs[index] == "" {
-					toolCallIDs[index] = fmt.Sprintf("call_%s_%d", requestID, index)
-				}
-				// Arguments are not streamed as deltas: a damaged buffer would
-				// reach the client as fragments that never parse. The normalized
-				// full string is delivered once in response.function_call_arguments.done.
 			}
 		}
 		return nil
@@ -1291,70 +1287,68 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 	if normalizeProxyToolCallArguments(calls) {
 		log.Printf("tool call arguments normalized request_id=%q model=%q finish_reason=%q calls=%d", requestID, model, output.finishReason, len(calls))
 	}
-	messageContent := make([]any, 0, 2)
-	if textStarted {
-		if err := eventWriter.write("response.output_text.done", map[string]any{"type": "response.output_text.done", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": textContentIndex, "text": content}); err != nil {
-			return stats, err
-		}
-		if err := eventWriter.write("response.content_part.done", map[string]any{"type": "response.content_part.done", "item_id": "msg_" + requestID, "output_index": textOutputIndex, "content_index": textContentIndex, "part": map[string]any{"type": "output_text", "text": content, "annotations": []any{}}}); err != nil {
-			return stats, err
-		}
-		messageContent = append(messageContent, map[string]any{"type": "output_text", "text": content, "annotations": []any{}})
-	}
-	if refusalStarted {
-		if err := eventWriter.write("response.refusal.done", map[string]any{"type": "response.refusal.done", "item_id": "msg_" + requestID, "output_index": messageOutputIndex, "content_index": refusalContentIndex, "refusal": refusal}); err != nil {
-			return stats, err
-		}
-		if err := eventWriter.write("response.content_part.done", map[string]any{"type": "response.content_part.done", "item_id": "msg_" + requestID, "output_index": messageOutputIndex, "content_index": refusalContentIndex, "part": map[string]any{"type": "refusal", "refusal": refusal}}); err != nil {
-			return stats, err
-		}
-		messageContent = append(messageContent, map[string]any{"type": "refusal", "refusal": refusal})
-	}
-	if messageStarted {
-		messageItem := map[string]any{"id": "msg_" + requestID, "type": "message", "status": "completed", "role": "assistant", "content": messageContent}
-		if err := eventWriter.write("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": messageOutputIndex, "item": messageItem}); err != nil {
+	if messageOutputIndex < 0 && len(calls) == 0 {
+		// Preserve the empty assistant message for turns without text or tools.
+		textContentIndex, err = startMessagePart(responseOutputTextPart(""))
+		if err != nil {
 			return stats, err
 		}
 	}
-	for callIndex, call := range calls {
-		if call.ID == "" {
-			call.ID = toolCallIDs[callIndex]
-			if call.ID == "" {
-				call.ID = fmt.Sprintf("call_%s_%d", requestID, callIndex)
-			}
-		}
-		item := proxyToolCallItem(requestID, callIndex, call)
-		outputIndex := nextOutputIndex
-		nextOutputIndex++
-		if namespace, name, custom := translate.DecodeCustomToolName(call.Name); custom {
-			input := ""
-			var payload struct {
-				Input string `json:"input"`
-			}
-			if json.Unmarshal([]byte(call.Arguments), &payload) == nil {
-				input = payload.Input
-			} else {
-				input = call.Arguments
-			}
-			added := map[string]any{"id": item["id"], "type": "custom_tool_call", "status": "in_progress", "call_id": call.ID, "name": name, "input": ""}
-			if namespace != "" {
-				added["namespace"] = namespace
-			}
-			if err := eventWriter.write("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": outputIndex, "item": added}); err != nil {
+	for index := range messageContent {
+		var part map[string]any
+		if index == textContentIndex {
+			part = responseOutputTextPart(content)
+			if err := eventWriter.write("response.output_text.done", map[string]any{
+				"type": "response.output_text.done", "item_id": messageID, "output_index": messageOutputIndex,
+				"content_index": index, "text": content, "logprobs": []any{},
+			}); err != nil {
 				return stats, err
 			}
+		} else {
+			part = map[string]any{"type": "refusal", "refusal": refusal}
+			if err := eventWriter.write("response.refusal.done", map[string]any{"type": "response.refusal.done", "item_id": messageID, "output_index": messageOutputIndex, "content_index": index, "refusal": refusal}); err != nil {
+				return stats, err
+			}
+		}
+		messageContent[index] = part
+		if err := eventWriter.write("response.content_part.done", map[string]any{"type": "response.content_part.done", "item_id": messageID, "output_index": messageOutputIndex, "content_index": index, "part": part}); err != nil {
+			return stats, err
+		}
+	}
+	if messageOutputIndex >= 0 {
+		messageItem := map[string]any{"id": messageID, "type": "message", "status": "completed", "role": "assistant", "content": messageContent}
+		if err := eventWriter.finishItem(messageOutputIndex, messageItem); err != nil {
+			return stats, err
+		}
+	}
+	// Tool calls are emitted after their complete names and normalized arguments are known.
+	for callIndex, call := range calls {
+		if call.ID == "" {
+			call.ID = fmt.Sprintf("call_%s_%d", requestID, callIndex)
+		}
+		item := proxyToolCallItem(requestID, callIndex, call)
+		added := maps.Clone(item)
+		added["status"] = "in_progress"
+		input, custom := item["input"].(string)
+		if custom {
+			added["input"] = ""
+		} else {
+			added["arguments"] = ""
+		}
+		outputIndex, err := eventWriter.startItem(added)
+		if err != nil {
+			return stats, err
+		}
+		if custom {
 			if input != "" {
 				if err := eventWriter.write("response.custom_tool_call_input.delta", map[string]any{"type": "response.custom_tool_call_input.delta", "output_index": outputIndex, "item_id": item["id"], "call_id": call.ID, "delta": input}); err != nil {
 					return stats, err
 				}
 			}
-			if err := eventWriter.write("response.custom_tool_call_input.done", map[string]any{"type": "response.custom_tool_call_input.done", "output_index": outputIndex, "item_id": item["id"], "call_id": call.ID, "name": name, "input": input}); err != nil {
+			if err := eventWriter.write("response.custom_tool_call_input.done", map[string]any{"type": "response.custom_tool_call_input.done", "output_index": outputIndex, "item_id": item["id"], "call_id": call.ID, "name": item["name"], "input": input}); err != nil {
 				return stats, err
 			}
 		} else {
-			if err := eventWriter.write("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": outputIndex, "item": map[string]any{"id": item["id"], "type": "function_call", "status": "in_progress", "call_id": call.ID, "name": call.Name, "arguments": ""}}); err != nil {
-				return stats, err
-			}
 			// The normalized string goes out once, as a single delta followed by
 			// done: clients that concatenate deltas get the same text as clients
 			// that read the done event, and neither ever sees a broken fragment.
@@ -1367,19 +1361,14 @@ func relayResponsesStreamWithSource(writer io.Writer, body io.Reader, requestID,
 				return stats, err
 			}
 		}
-		if err := eventWriter.write("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": outputIndex, "item": item}); err != nil {
+		if err := eventWriter.finishItem(outputIndex, item); err != nil {
 			return stats, err
 		}
 	}
 	terminal := responsesTerminalForFinishReason(output.finishReason)
-	response := responsesResponse(
-		requestID, model, content, output.reasoning.String(), calls,
-		derefInt(stats.PromptTokens), derefInt(stats.CompletionTokens), output.finishReason,
-		stats.CacheReadTokens, stats.CacheWriteTokens, stats.CachedTokens, stats.ReasoningTokens,
+	response := responsesResponse(requestID, model, created, terminal, eventWriter.output,
+		responsesUsage(derefInt(stats.PromptTokens), derefInt(stats.CompletionTokens), stats.CacheReadTokens, stats.CacheWriteTokens, stats.CachedTokens, stats.ReasoningTokens),
 	)
-	if refusal != "" {
-		response["output"] = responsesOutputItemsWithRefusal(requestID, content, refusal, output.reasoning.String(), calls)
-	}
 	if err := eventWriter.write(terminal.event, map[string]any{"type": terminal.event, "response": response}); err != nil {
 		return stats, err
 	}

@@ -161,9 +161,10 @@ func (h *Handler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response := responsesResponse(
-		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), result.Content, result.Reasoning,
-		decodeOpenAIToolCalls(result.ToolCalls), result.PromptTokens, result.CompletionTokens, result.FinishReason,
-		result.CacheReadTokens, result.CacheWriteTokens, result.CachedTokens, nil,
+		execution.RequestID, firstNonEmpty(result.Model, execution.PublicModel), time.Now().Unix(),
+		responsesTerminalForFinishReason(result.FinishReason),
+		responsesOutputItems(execution.RequestID, result.Content, result.Reasoning, decodeOpenAIToolCalls(result.ToolCalls)),
+		responsesUsage(result.PromptTokens, result.CompletionTokens, result.CacheReadTokens, result.CacheWriteTokens, result.CachedTokens, nil),
 	)
 	translate.RestoreResponseToolNames(response, execution.ResponseToolNames)
 	if stateCtx != nil && stateCtx.Store != nil {
@@ -362,18 +363,10 @@ func responsesRequestStatus(finishReason string) string {
 	return accounts.RequestStatusOK
 }
 
-func responsesResponse(
-	requestID, model, content, reasoning string,
-	toolCalls []proxyToolCall,
-	promptTokens, completionTokens int,
-	finishReason string,
-	cacheReadTokens, cacheWriteTokens, cachedTokens, reasoningTokens *int,
-) map[string]any {
-	terminal := responsesTerminalForFinishReason(finishReason)
+func responsesResponse(requestID, model string, createdAt int64, terminal responsesTerminal, items []any, usage map[string]any) map[string]any {
 	response := map[string]any{
-		"id": "resp_" + requestID, "object": "response", "created_at": time.Now().Unix(), "status": terminal.status, "model": model,
-		"output": responsesOutputItems(requestID, content, reasoning, toolCalls),
-		"usage":  responsesUsage(promptTokens, completionTokens, cacheReadTokens, cacheWriteTokens, cachedTokens, reasoningTokens),
+		"id": "resp_" + requestID, "object": "response", "created_at": createdAt, "status": terminal.status, "model": model,
+		"output": items, "usage": usage,
 	}
 	if terminal.incompleteDetails != nil {
 		response["incomplete_details"] = terminal.incompleteDetails
@@ -390,7 +383,7 @@ func responsesOutputItems(requestID, content, reasoning string, toolCalls []prox
 	if content != "" || len(toolCalls) == 0 {
 		items = append(items, map[string]any{
 			"id": "msg_" + requestID, "type": "message", "status": "completed", "role": "assistant",
-			"content": []any{map[string]any{"type": "output_text", "text": content, "annotations": []any{}}},
+			"content": []any{responseOutputTextPart(content)},
 		})
 	}
 	for callIndex, call := range toolCalls {
@@ -399,36 +392,8 @@ func responsesOutputItems(requestID, content, reasoning string, toolCalls []prox
 	return items
 }
 
-func responsesOutputItemsWithRefusal(requestID, content, refusal, reasoning string, toolCalls []proxyToolCall) []any {
-	items := responsesOutputItems(requestID, content, reasoning, toolCalls)
-	messageIndex := -1
-	for index, raw := range items {
-		message, ok := raw.(map[string]any)
-		if !ok || message["type"] != "message" {
-			continue
-		}
-		messageIndex = index
-		parts, _ := message["content"].([]any)
-		if content == "" {
-			parts = nil
-		}
-		message["content"] = append(parts, map[string]any{"type": "refusal", "refusal": refusal})
-		break
-	}
-	if messageIndex >= 0 {
-		return items
-	}
-	message := map[string]any{
-		"id": "msg_" + requestID, "type": "message", "status": "completed", "role": "assistant",
-		"content": []any{map[string]any{"type": "refusal", "refusal": refusal}},
-	}
-	if reasoning != "" {
-		items = append(items, nil)
-		copy(items[2:], items[1:])
-		items[1] = message
-		return items
-	}
-	return append([]any{message}, items...)
+func responseOutputTextPart(text string) map[string]any {
+	return map[string]any{"type": "output_text", "text": text, "annotations": []any{}, "logprobs": []any{}}
 }
 
 func responseFunctionCallItem(requestID string, callIndex int, call proxyToolCall) map[string]any {

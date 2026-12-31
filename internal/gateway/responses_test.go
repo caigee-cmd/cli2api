@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -51,7 +52,7 @@ func TestStreamLogStatusKeepsCompletedDisconnectSuccessful(t *testing.T) {
 }
 
 func TestResponsesResponseMapsLengthToIncomplete(t *testing.T) {
-	response := responsesResponse("req", "model", "", "reasoning", nil, 10, 32, "length", nil, nil, nil, nil)
+	response := responsesResponse("req", "model", 0, responsesTerminalForFinishReason("length"), nil, nil)
 	if response["status"] != "incomplete" {
 		t.Fatalf("status=%v", response["status"])
 	}
@@ -118,6 +119,115 @@ func TestRelayResponsesStreamReportsMissingUpstreamDone(t *testing.T) {
 	stats, err = RelayResponsesStream(io.Discard, strings.NewReader(upstream), "req", "model", nil)
 	if err != nil || !stats.SawDone || stats.SawUpstreamDone || !stats.GatewaySynthesizedDone {
 		t.Fatalf("expected synthesized terminal, got %+v, error %v", stats, err)
+	}
+}
+
+func TestResponsesStreamTerminalMatchesEmittedItems(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		input     string
+		finish    string
+		terminal  string
+		itemTypes []string
+		partTypes []string
+	}{
+		{
+			name: "reasoning resumes after text",
+			input: openAIChunk(map[string]any{"reasoning_content": "first"}) +
+				openAIChunk(map[string]any{"content": "answer"}) +
+				openAIChunk(map[string]any{"reasoning_content": "second"}) +
+				openAIChunk(map[string]any{"content": " continued"}),
+			finish: "stop", terminal: "response.completed",
+			itemTypes: []string{"reasoning", "message", "reasoning"}, partTypes: []string{"output_text"},
+		},
+		{
+			name: "refusal then text and a tool without an ID",
+			input: openAIChunk(map[string]any{"refusal": "refusal"}) +
+				openAIChunk(map[string]any{"content": "explanation"}) +
+				openAIChunk(map[string]any{"tool_calls": []any{map[string]any{
+					"index": 2, "function": map[string]any{"name": "inspect", "arguments": `{}`},
+				}}}),
+			finish: "content_filter", terminal: "response.incomplete",
+			itemTypes: []string{"message", "function_call"}, partTypes: []string{"refusal", "output_text"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var relay strings.Builder
+			upstream := test.input + openAIFinishChunk(test.finish) + "data: [DONE]\n\n"
+			if _, err := RelayResponsesStream(&relay, strings.NewReader(upstream), "req", "model", nil); err != nil {
+				t.Fatal(err)
+			}
+			added := make(map[int]map[string]any)
+			done := make(map[int]map[string]any)
+			ids := make(map[string]bool)
+			parts := make(map[int]map[string]any)
+			var created float64
+			var final []any
+			for _, event := range parseStreamEvents(t, relay.String()) {
+				switch event["type"] {
+				case "response.created":
+					created = event["response"].(map[string]any)["created_at"].(float64)
+				case "response.output_item.added":
+					index := int(event["output_index"].(float64))
+					item := event["item"].(map[string]any)
+					id := item["id"].(string)
+					if index != len(added) || id == "" || ids[id] {
+						t.Fatalf("duplicate or out-of-order output item %d: %v", index, item)
+					}
+					added[index] = item
+					ids[id] = true
+				case "response.content_part.done":
+					parts[int(event["content_index"].(float64))] = event["part"].(map[string]any)
+				case "response.output_text.delta", "response.output_text.done":
+					if logprobs, ok := event["logprobs"].([]any); !ok || len(logprobs) > 0 {
+						t.Fatalf("expected empty logprobs on %s, got %v", event["type"], event["logprobs"])
+					}
+				case "response.output_item.done":
+					index := int(event["output_index"].(float64))
+					item := event["item"].(map[string]any)
+					if done[index] != nil || added[index]["id"] != item["id"] {
+						t.Fatalf("invalid completed item %d: %v", index, item)
+					}
+					done[index] = item
+				case test.terminal:
+					response := event["response"].(map[string]any)
+					if created <= 0 || response["created_at"] != created {
+						t.Fatalf("created_at changed from %v to %v", created, response["created_at"])
+					}
+					final, _ = response["output"].([]any)
+				}
+			}
+			if len(final) != len(test.itemTypes) || len(done) != len(final) || len(added) != len(final) {
+				t.Fatalf("output count added=%d done=%d final=%v", len(added), len(done), final)
+			}
+			for index, kind := range test.itemTypes {
+				item := done[index]
+				if item["type"] != kind || !reflect.DeepEqual(final[index], item) {
+					t.Fatalf("output %d final=%v, done=%v, want %s", index, final[index], item, kind)
+				}
+				if kind == "message" {
+					content := item["content"].([]any)
+					if len(content) != len(test.partTypes) || len(parts) != len(content) {
+						t.Fatalf("message content = %v, part events = %v", content, parts)
+					}
+					for partIndex, part := range content {
+						if parts[partIndex]["type"] != test.partTypes[partIndex] || !reflect.DeepEqual(part, parts[partIndex]) {
+							t.Fatalf("content %d final=%v, done=%v", partIndex, part, parts[partIndex])
+						}
+					}
+				}
+			}
+			if test.finish == "stop" {
+				for index, expected := range map[int]string{0: "first", 2: "second"} {
+					summary := done[index]["summary"].([]any)[0].(map[string]any)
+					if summary["text"] != expected {
+						t.Fatalf("reasoning %d = %v, want %q", index, summary, expected)
+					}
+				}
+			} else if callID, _ := done[1]["call_id"].(string); callID == "" || callID != added[1]["call_id"] {
+				t.Fatalf("tool call ID changed from %v to %q", added[1]["call_id"], callID)
+			}
+		})
 	}
 }
 

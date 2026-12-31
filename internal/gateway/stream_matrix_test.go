@@ -63,7 +63,7 @@ func TestAnthropicStreamMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatalf("relay: %v (stats=%+v)", err, stats)
 			}
-			events := parseAnthropicEvents(t, out.String())
+			events := parseStreamEvents(t, out.String())
 			validateAnthropicEventOrder(t, events)
 			if tc.name == "empty text" && len(events) > 1 {
 				// message_start + message_delta + message_stop are still valid.
@@ -92,7 +92,7 @@ func TestCompatibilityRelaysPreserveOpenAIStreamedRefusals(t *testing.T) {
 	if _, err := RelayAnthropicStream(&messages, strings.NewReader(input), "req_refusal", "m"); err != nil {
 		t.Fatalf("Messages relay: %v", err)
 	}
-	messageEvents := parseAnthropicEvents(t, messages.String())
+	messageEvents := parseStreamEvents(t, messages.String())
 	var messageText strings.Builder
 	var messageStop string
 	for _, event := range messageEvents {
@@ -183,7 +183,7 @@ func TestRelayResponsesStreamIncompleteWhenToolArgsUnfinishedWithoutDone(t *test
 	}
 }
 
-func parseAnthropicEvents(t *testing.T, raw string) []map[string]any {
+func parseStreamEvents(t *testing.T, raw string) []map[string]any {
 	t.Helper()
 	var events []map[string]any
 	for _, block := range strings.Split(raw, "\n\n") {
@@ -198,12 +198,12 @@ func parseAnthropicEvents(t *testing.T, raw string) []map[string]any {
 		}
 		var event map[string]any
 		if err := json.Unmarshal([]byte(data), &event); err != nil {
-			t.Fatalf("invalid anthropic event %q: %v", data, err)
+			t.Fatalf("invalid SSE event %q: %v", data, err)
 		}
 		events = append(events, event)
 	}
 	if len(events) == 0 {
-		t.Fatalf("no anthropic events: %s", raw)
+		t.Fatalf("no SSE events: %s", raw)
 	}
 	return events
 }

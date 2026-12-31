@@ -66,12 +66,11 @@ type Bridge struct {
 	// catalog caches the model/list response with a TTL; single-flighted so a
 	// thundering herd of routing decisions does not pile parallel model/list
 	// calls onto the gateway.
-	catalogMu    sync.Mutex
-	catalog      []map[string]any // raw model entries, ready for ModelInfos
-	catalogRaw   map[string]any   // raw model/list response for ExtractCatalog callers
-	catalogTs    int64            // unix seconds
-	catalogInflt bool
-	// catalogFetch overrides CatalogModels in RoutingCatalog (tests only).
+	catalogMu        sync.Mutex
+	catalog          catalogSnapshot
+	catalogFetchedAt time.Time
+	catalogCall      *catalogCall
+	// catalogFetch replaces the upstream catalog fetch in tests.
 	catalogFetch func(ctx context.Context) ([]map[string]any, error)
 
 	// account caches the /user/status + quota/usage snapshot. Both are
@@ -93,6 +92,17 @@ type Bridge struct {
 	openAPIExpMs   int64
 }
 
+type catalogSnapshot struct {
+	entries []map[string]any
+	raw     map[string]any
+}
+
+type catalogCall struct {
+	done     chan struct{}
+	snapshot catalogSnapshot
+	err      error
+}
+
 // refreshMarginMs renews the session this long before the reported expiry.
 const refreshMarginMs = int64(2 * 3600 * 1000) // 2 hours
 
@@ -103,6 +113,9 @@ const unknownExpiryTTL = 30 * time.Minute
 
 // catalogTTL bounds how long a fetched model/list response is trusted.
 const catalogTTL = 10 * time.Minute
+
+// catalogRefreshTimeout is the upstream deadline for a shared catalog refresh.
+const catalogRefreshTimeout = 30 * time.Second
 
 // accountTTL bounds how long a cached /user/status result is trusted.
 const accountTTL = time.Hour
@@ -565,97 +578,81 @@ func (b *Bridge) ForceRefresh(ctx context.Context) error {
 	return b.doRenew(ctx, true)
 }
 
-// CatalogModels returns the model/list entries as the []map[string]any shape
-// cli2api's ModelInfos expects, with a TTL cache and single-flight. The raw
-// response is also available via CatalogRaw for callers that need the
-// Qoder-2API-Go-style ExtractCatalog form.
+// CatalogModels returns the model/list entries, sharing an in-progress refresh.
 func (b *Bridge) CatalogModels(ctx context.Context) ([]map[string]any, error) {
-	ctx = b.proxyCtx(ctx)
-	if cached, ok := b.lookupCatalog(); ok {
-		return cached, nil
+	catalog, err := b.loadCatalog(ctx, false)
+	return catalog.entries, err
+}
+
+// CatalogRaw returns the raw model/list response, refreshing stale data.
+func (b *Bridge) CatalogRaw(ctx context.Context) (map[string]any, error) {
+	catalog, err := b.loadCatalog(ctx, false)
+	return catalog.raw, err
+}
+
+// RoutingCatalog returns the catalog for per-request model resolution
+// from the last usable snapshot. A cold cache shares the catalog refresh.
+func (b *Bridge) RoutingCatalog(ctx context.Context) ([]map[string]any, error) {
+	catalog, err := b.loadCatalog(ctx, true)
+	return catalog.entries, err
+}
+
+func (b *Bridge) loadCatalog(ctx context.Context, allowStale bool) (catalogSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return catalogSnapshot{}, err
 	}
 	b.catalogMu.Lock()
-	for b.catalogInflt {
+	if len(b.catalog.entries) > 0 && (allowStale || time.Since(b.catalogFetchedAt) <= catalogTTL) {
+		catalog := b.catalog
 		b.catalogMu.Unlock()
-		time.Sleep(50 * time.Millisecond)
-		if cached, ok := b.lookupCatalog(); ok {
-			return cached, nil
-		}
-		b.catalogMu.Lock()
+		return catalog, nil
 	}
-	b.catalogInflt = true
+	call := b.catalogCall
+	if call == nil {
+		call = &catalogCall{done: make(chan struct{})}
+		b.catalogCall = call
+		// A caller leaving should release its wait without canceling the work
+		// shared by other catalog readers.
+		go b.refreshCatalog(context.WithoutCancel(ctx), call)
+	}
 	b.catalogMu.Unlock()
-	defer func() {
-		b.catalogMu.Lock()
-		b.catalogInflt = false
-		b.catalogMu.Unlock()
-	}()
+	select {
+	case <-ctx.Done():
+		return catalogSnapshot{}, ctx.Err()
+	case <-call.done:
+		return call.snapshot, call.err
+	}
+}
 
+func (b *Bridge) refreshCatalog(ctx context.Context, call *catalogCall) {
+	ctx, cancel := context.WithTimeout(ctx, catalogRefreshTimeout)
+	defer cancel()
+	call.snapshot, call.err = b.fetchCatalog(b.proxyCtx(ctx))
+	b.catalogMu.Lock()
+	if call.err == nil && len(call.snapshot.entries) > 0 {
+		b.catalog = call.snapshot
+		b.catalogFetchedAt = time.Now()
+	}
+	b.catalogCall = nil
+	close(call.done)
+	b.catalogMu.Unlock()
+}
+
+func (b *Bridge) fetchCatalog(ctx context.Context) (catalogSnapshot, error) {
+	if b.catalogFetch != nil {
+		entries, err := b.catalogFetch(ctx)
+		return catalogSnapshot{entries: entries}, err
+	}
 	if err := b.EnsureFreshSession(ctx); err != nil {
 		log.Printf("[qoder-bridge] WARN ensure_fresh_session failed (%v); catalog unavailable", err)
-		return nil, err
+		return catalogSnapshot{}, err
 	}
 	raw, err := qauth.FetchModelCatalog(ctx, b.currentSess(), b.Region)
 	if err != nil {
 		log.Printf("[qoder-bridge] WARN model/list failed (%v)", err)
-		return nil, err
+		return catalogSnapshot{}, err
 	}
-	entries := extractModelEntries(raw)
-	b.catalogMu.Lock()
-	b.catalogRaw = raw
-	b.catalog = entries
-	b.catalogTs = time.Now().Unix()
-	b.catalogMu.Unlock()
-	return entries, nil
-}
-
-// CatalogRaw returns the cached raw model/list response, fetching it if stale
-// or missing. Used by callers that need the Qoder-2API-Go-style ExtractCatalog
-// form (display_name → key map) rather than the entry array.
-func (b *Bridge) CatalogRaw(ctx context.Context) (map[string]any, error) {
-	if _, err := b.CatalogModels(ctx); err != nil {
-		return nil, err
-	}
-	b.catalogMu.Lock()
-	defer b.catalogMu.Unlock()
-	return b.catalogRaw, nil
-}
-
-// RoutingCatalog returns the catalog for per-request model resolution
-// without adding a network call to the hot path: any in-memory snapshot is
-// used as-is, even past its TTL (the background refresh keeps it current).
-// Only a cold or failed cache triggers a synchronous fetch, which
-// CatalogModels single-flights and stores into the same cache.
-func (b *Bridge) RoutingCatalog(ctx context.Context) ([]map[string]any, error) {
-	b.catalogMu.Lock()
-	cached := b.catalog
-	b.catalogMu.Unlock()
-	if cached != nil {
-		return cached, nil
-	}
-	if b.catalogFetch != nil {
-		entries, err := b.catalogFetch(ctx)
-		if err == nil {
-			b.catalogMu.Lock()
-			b.catalog = entries
-			b.catalogTs = time.Now().Unix()
-			b.catalogMu.Unlock()
-		}
-		return entries, err
-	}
-	return b.CatalogModels(ctx)
-}
-
-func (b *Bridge) lookupCatalog() ([]map[string]any, bool) {
-	b.catalogMu.Lock()
-	defer b.catalogMu.Unlock()
-	if b.catalog == nil {
-		return nil, false
-	}
-	if time.Since(time.Unix(b.catalogTs, 0)) > catalogTTL {
-		return nil, false
-	}
-	return b.catalog, true
+	return catalogSnapshot{entries: extractModelEntries(raw), raw: raw}, nil
 }
 
 // extractModelEntries pulls the model entry array out of a /model/list
